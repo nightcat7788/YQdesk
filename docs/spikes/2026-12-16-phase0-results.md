@@ -68,3 +68,45 @@
 
 结论：DXGI 与 wgpu 均枚举到 `Intel(R) Arc(TM) 130T GPU (16GB)`（vendor_id 32902 = 0x8086 Intel），
 wgpu 存在 `Dx12` 后端适配器，满足 Phase 0 验证预期。
+
+## Task 5：抓屏对照——WGC vs DXGI 桌面复制（2026-12-17）
+
+`--mode capture`，3072x1920 桌面，`--seconds 15`，release 构建，AC 供电。
+测量期间其他 phase 0 任务在本机并行编译/测量（notes 里有 "measured under concurrent load"）。
+新增 `--tick`：`fixed` = 每 2ms tick 动画窗口；`dwmflush` = 每次 `DwmFlush()`（等一次合成器帧完成）后立即 tick 一次，再以 1ms 超时轮询到拿到该周期的帧。用来回答"Task 4 的 30Hz 中位数是仪器假象还是抓屏路径本身的性质"。
+
+| 指标（ms） | WGC fixed | WGC dwmflush | DXGI fixed | DXGI dwmflush |
+|---|---|---|---|---|
+| frame_interval p50 | **33.333** | **33.332** | **16.683** | **16.705** |
+| frame_interval p95 | 33.334 | 33.334 | 18.051 | 18.710 |
+| capture_latency p50 | 0.000* | 0.000* | 0.585 | 1.352 |
+| capture_latency p95 | 0.000* | 0.000* | 1.018 | 2.359 |
+| capture_poll p50 | 2.397 | 1.116 | 8.165 | 0.661 |
+| 帧数 n | 542 | 584 | 901 | 898 |
+
+\* WGC 的 capture_latency 在这两次运行里几乎全部饱和为 0：542 帧里 537 帧、584 帧里 571 帧的
+`SystemRelativeTime` 时间戳晚于 `received_at`（notes 的 "stamps postdated receipt"），即 WGC 给出的
+时间戳系统性偏晚（落在取帧时刻之后），不是真的零延迟。
+
+结论：
+1. **`DwmFlush` 同步绘制不改变交付帧率**：WGC 在两种 tick 下都是 33.33ms（30Hz），DXGI 在两种 tick
+   下都是 16.7ms（60Hz）。Task 4 的 30Hz 不是 2ms 固定 tick 绘制节拍的仪器假象——把绘制精确同步到
+   合成器帧（每帧一次 tick）也一样 30Hz。这是 WGC 抓屏路径在本机上的性质（帧池每两个合成器帧交付一个）。
+2. **DXGI 桌面复制在本机上交付真正的 60Hz**，两种 tick 模式都是；WGC 是 30Hz。
+3. DXGI 的 capture_latency 含每帧安全 `CopyResource`（复制到自有纹理 + 完整 GPU 等待后才
+   `ReleaseFrame`），即便如此 p50 也只有 0.6–1.4ms。
+4. DXGI 的 `LastPresentTime == 0`（指针/元数据更新）按设计被丢弃：四次运行 pointer-only skips 都是 0
+   （测量期间无鼠标移动）；`capture_poll`（fixed 模式 8.2ms）是 2ms 超时轮询在 DXGI 内部阻塞到下一帧
+   的实际等待，不是开销。
+
+```bash
+cargo run --release -p media-loop -- --mode capture --source wgc  --tick fixed    --seconds 15 --out docs/spikes/reports/capture-wgc-tickfixed.json
+cargo run --release -p media-loop -- --mode capture --source wgc  --tick dwmflush --seconds 15 --out docs/spikes/reports/capture-wgc-dwmflush.json
+cargo run --release -p media-loop -- --mode capture --source dxgi --tick fixed    --seconds 15 --out docs/spikes/reports/capture-dxgi.json
+cargo run --release -p media-loop -- --mode capture --source dxgi --tick dwmflush --seconds 15 --out docs/spikes/reports/capture-dxgi-dwmflush.json
+```
+
+测试备注：`dxgi_returns_none_on_static_screen` 在本机桌面持续以 60Hz 变化（其他任务在并行运行测量）
+时无法满足"静止 2 秒"的前提：共运行 14 次（含每 45s 的 10 连复跑），每次 10/10 拿到帧（时间戳连续
+推进，间隔 ~16.7ms，证明是真实合成器提交而非重放）。实现本身已由 probe 验证：真实推进的
+`LastPresentTime`、~1ms 延迟、首帧 origin clamp 正常。待桌面空闲时可重跑。

@@ -43,6 +43,12 @@ pub struct Args {
     #[arg(long, default_value_t = 0)]
     pub monitor: u32,
 
+    /// Capture pacing for `--mode capture`: `fixed` ticks the animation
+    /// every 2ms; `dwmflush` paces one animation tick plus a 1ms-timeout
+    /// poll cycle per DwmFlush-completed compositor frame.
+    #[arg(long, default_value = "fixed")]
+    pub tick: String,
+
     /// Video codec: `h264`, `hevc`, `av1`.
     #[arg(long, default_value = "h264")]
     pub codec: String,

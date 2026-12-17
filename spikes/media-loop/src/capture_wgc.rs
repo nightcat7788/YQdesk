@@ -14,7 +14,6 @@ use windows::Win32::Foundation::{E_FAIL, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
-use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -22,7 +21,7 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 
 use windows::core::{BOOL, Error, Interface, factory, init_mta};
 
-use crate::capture::{Capture, CapturedFrame};
+use crate::capture::{Capture, CapturedFrame, QpcOrigin, instant_from_qpc_100ns, qpc_origin_pair};
 use crate::d3d11::Gpu;
 
 /// Monitor capture: one `GraphicsCaptureItem` per monitor, a two-buffer
@@ -32,9 +31,7 @@ pub struct WgcCapture {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     size: (u32, u32),
-    qpc_origin: i64,
-    qpc_freq: i64,
-    instant_origin: Instant,
+    origin: QpcOrigin,
     // Timestamp clamps, reported via `stamp_clamp_counts` so a saturating
     // zero latency is never mistaken for a measured zero.
     stamps_before_origin: u64,
@@ -54,7 +51,7 @@ impl WgcCapture {
 
             let device = direct3d_device(&gpu.device)?;
             let size = item.Size()?;
-            let (qpc_origin, qpc_freq, instant_origin) = qpc_calibration()?;
+            let origin = qpc_origin_pair()?;
 
             let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &device,
@@ -69,40 +66,24 @@ impl WgcCapture {
                 pool,
                 session,
                 size: (size.Width as u32, size.Height as u32),
-                qpc_origin,
-                qpc_freq,
-                instant_origin,
+                origin,
                 stamps_before_origin: 0,
                 stamps_after_receipt: 0,
             })
         }
     }
 
-    /// Stamp clamps seen so far: (stamps that predated session creation and
-    /// were clamped to the origin instant, stamps that postdated the receive
-    /// instant and therefore read as a saturating zero latency).
-    pub fn stamp_clamp_counts(&self) -> (u64, u64) {
-        (self.stamps_before_origin, self.stamps_after_receipt)
-    }
-
     /// Converts a frame's `SystemRelativeTime` onto this process's `Instant`
-    /// clock. `TimeSpan` counts in 100ns units from boot on the QPC clock;
-    /// the raw QPC origin recorded at creation normalizes to the same units,
-    /// so the delta is exact and `Instant`-relative. Returns the instant
-    /// plus whether it was clamped: a stamp that predates session creation
-    /// (only possible in the first moments) is clamped to the origin. A
-    /// stamp that *postdates* receipt is not and cannot be fixed here;
-    /// downstream `received_at - captured_at` saturates to zero for those,
-    /// and they are counted in `stamps_after_receipt`.
+    /// clock via the shared `instant_from_qpc_100ns` mapping (`TimeSpan`
+    /// counts in 100ns units on the QPC clock, like DXGI's
+    /// `LastPresentTime`). Returns the instant plus whether it was clamped:
+    /// a stamp that predates session creation (only possible in the first
+    /// moments) is clamped to the origin. A stamp that *postdates* receipt
+    /// is not and cannot be fixed here; downstream `received_at -
+    /// captured_at` saturates to zero for those, and they are counted in
+    /// `stamps_after_receipt`.
     fn instant_at(&self, frame_time: TimeSpan) -> (Instant, bool) {
-        let origin_100ns = (self.qpc_origin as i128) * 10_000_000 / self.qpc_freq as i128;
-        let delta_100ns = frame_time.duration as i128 - origin_100ns;
-        let clamped = delta_100ns < 0;
-        let delta_ns = (delta_100ns * 100).max(0) as u64;
-        (
-            self.instant_origin + Duration::from_nanos(delta_ns),
-            clamped,
-        )
+        instant_from_qpc_100ns(self.origin, frame_time.duration as i128)
     }
 
     /// Unwraps the frame's WinRT surface into the plain `ID3D11Texture2D`
@@ -133,7 +114,9 @@ impl WgcCapture {
             height: desc.Height,
             captured_at,
             received_at,
-            frame,
+            // The stamp is always the compositor's `SystemRelativeTime`.
+            from_last_present: true,
+            frame: Some(frame),
         })
     }
 }
@@ -141,6 +124,13 @@ impl WgcCapture {
 impl Capture for WgcCapture {
     fn size(&self) -> (u32, u32) {
         self.size
+    }
+
+    /// Stamp clamps seen so far: (stamps that predated session creation and
+    /// were clamped to the origin instant, stamps that postdated the receive
+    /// instant and therefore read as a saturating zero latency).
+    fn stamp_clamp_counts(&self) -> (u64, u64) {
+        (self.stamps_before_origin, self.stamps_after_receipt)
     }
 
     fn next_frame(&mut self, timeout: Duration) -> windows::core::Result<Option<CapturedFrame>> {
@@ -167,20 +157,6 @@ impl Drop for WgcCapture {
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }
-}
-
-/// Reads `QueryPerformanceCounter` paired with `Instant::now()`, back to
-/// back, right before the session starts. On Windows both clocks share the
-/// QPC tick source, so this pair converts every frame timestamp the session
-/// produces afterwards onto the process `Instant` timeline.
-fn qpc_calibration() -> windows::core::Result<(i64, i64, Instant)> {
-    let mut freq = 0i64;
-    let mut qpc = 0i64;
-    unsafe {
-        QueryPerformanceFrequency(&mut freq)?;
-        QueryPerformanceCounter(&mut qpc)?;
-    }
-    Ok((qpc, freq, Instant::now()))
 }
 
 /// The nth monitor in `EnumDisplayMonitors` order (0 = first, which on a

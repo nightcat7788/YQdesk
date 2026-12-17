@@ -4,6 +4,7 @@
 pub mod anim_window;
 pub mod args;
 pub mod capture;
+pub mod capture_dxgi;
 pub mod capture_wgc;
 pub mod color;
 pub mod d3d11;
