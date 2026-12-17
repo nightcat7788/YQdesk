@@ -3,5 +3,6 @@
 
 pub mod args;
 pub mod d3d11;
+pub mod encoder;
 pub mod gpu_wait;
 pub mod synth;

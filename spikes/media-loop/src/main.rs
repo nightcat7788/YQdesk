@@ -29,6 +29,7 @@ fn main() {
 fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     match args.mode.as_str() {
         "synthetic" => run_synthetic(args),
+        "encode" => media_loop::encoder::run_encode(args),
         other => return Err(format!("unknown mode {other:?}").into()),
     }
 }

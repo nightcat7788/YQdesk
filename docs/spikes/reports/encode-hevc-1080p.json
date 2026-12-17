@@ -1,0 +1,53 @@
+{
+  "title": "media-loop encode Hevc 1920x1080",
+  "env": {
+    "cpu": "Intel(R) Core(TM) Ultra 5 225H",
+    "on_ac": true,
+    "os_build": "26300.10075",
+    "ram_gb": 31.49742889404297
+  },
+  "network_label": "none",
+  "stages": [
+    {
+      "name": "encode_submit_ms",
+      "unit": "ms",
+      "count": 600,
+      "p50": 1.6582,
+      "p95": 3.2171699999999985,
+      "p99": 5.653959,
+      "mean": 1.909893666666668,
+      "max": 27.6409
+    },
+    {
+      "name": "encode_latency_ms",
+      "unit": "ms",
+      "count": 600,
+      "p50": 7.90825,
+      "p95": 14.988759999999994,
+      "p99": 16.811777999999997,
+      "mean": 9.129544333333337,
+      "max": 37.2442
+    },
+    {
+      "name": "frame_bytes",
+      "unit": "bytes",
+      "count": 600,
+      "p50": 12500.0,
+      "p95": 12500.0,
+      "p99": 12500.0,
+      "mean": 11250.055,
+      "max": 12500.0
+    }
+  ],
+  "notes": [
+    "resolution: 1920x1080, frames: 600, codec: Hevc, fps: 60, target bitrate: 6000 kbit/s CBR, gop: 30",
+    "encoder: Intel® Hardware H265 Encoder MF (Hevc)",
+    "hardware encoders on render GPU: Intel® Quick Sync Video H.264 Encoder MF (H264); Intel® Hardware H265 Encoder MF (Hevc)",
+    "bitrate_kbps_actual: 5400.0",
+    "encode_submit_ms measures only the IMFTransform::ProcessInput call; encode_latency_ms spans submitted_at (before ProcessInput) to ready_at (after the coded bytes are copied out)",
+    "frames output: 600, first frame keyframe: true",
+    "power: AC",
+    "build profile: release",
+    "synthetic NV12 content changes every frame (media_loop::synth::make_nv12_pattern)"
+  ]
+}
