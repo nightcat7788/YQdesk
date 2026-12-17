@@ -35,6 +35,10 @@ pub struct WgcCapture {
     qpc_origin: i64,
     qpc_freq: i64,
     instant_origin: Instant,
+    // Timestamp clamps, reported via `stamp_clamp_counts` so a saturating
+    // zero latency is never mistaken for a measured zero.
+    stamps_before_origin: u64,
+    stamps_after_receipt: u64,
 }
 
 impl WgcCapture {
@@ -68,28 +72,56 @@ impl WgcCapture {
                 qpc_origin,
                 qpc_freq,
                 instant_origin,
+                stamps_before_origin: 0,
+                stamps_after_receipt: 0,
             })
         }
+    }
+
+    /// Stamp clamps seen so far: (stamps that predated session creation and
+    /// were clamped to the origin instant, stamps that postdated the receive
+    /// instant and therefore read as a saturating zero latency).
+    pub fn stamp_clamp_counts(&self) -> (u64, u64) {
+        (self.stamps_before_origin, self.stamps_after_receipt)
     }
 
     /// Converts a frame's `SystemRelativeTime` onto this process's `Instant`
     /// clock. `TimeSpan` counts in 100ns units from boot on the QPC clock;
     /// the raw QPC origin recorded at creation normalizes to the same units,
-    /// so the delta is exact and `Instant`-relative.
-    fn instant_at(&self, frame_time: TimeSpan) -> Instant {
+    /// so the delta is exact and `Instant`-relative. Returns the instant
+    /// plus whether it was clamped: a stamp that predates session creation
+    /// (only possible in the first moments) is clamped to the origin. A
+    /// stamp that *postdates* receipt is not and cannot be fixed here;
+    /// downstream `received_at - captured_at` saturates to zero for those,
+    /// and they are counted in `stamps_after_receipt`.
+    fn instant_at(&self, frame_time: TimeSpan) -> (Instant, bool) {
         let origin_100ns = (self.qpc_origin as i128) * 10_000_000 / self.qpc_freq as i128;
         let delta_100ns = frame_time.duration as i128 - origin_100ns;
-        // A frame cannot predate the session; clamp instead of panicking if
-        // a driver reports a marginally stale timestamp.
+        let clamped = delta_100ns < 0;
         let delta_ns = (delta_100ns * 100).max(0) as u64;
-        self.instant_origin + Duration::from_nanos(delta_ns)
+        (
+            self.instant_origin + Duration::from_nanos(delta_ns),
+            clamped,
+        )
     }
 
     /// Unwraps the frame's WinRT surface into the plain `ID3D11Texture2D`
-    /// the rest of the pipeline copies from.
-    fn into_captured(&self, frame: Direct3D11CaptureFrame) -> windows::core::Result<CapturedFrame> {
+    /// the rest of the pipeline copies from. The frame itself travels inside
+    /// the `CapturedFrame`: dropping it hands one of the pool's two buffers
+    /// back to the pool, so the texture stays valid exactly as long as the
+    /// `CapturedFrame` is held.
+    fn into_captured(
+        &mut self,
+        frame: Direct3D11CaptureFrame,
+    ) -> windows::core::Result<CapturedFrame> {
         let received_at = Instant::now();
-        let captured_at = self.instant_at(frame.SystemRelativeTime()?);
+        let (captured_at, clamped_at_origin) = self.instant_at(frame.SystemRelativeTime()?);
+        if clamped_at_origin {
+            self.stamps_before_origin += 1;
+        }
+        if captured_at > received_at {
+            self.stamps_after_receipt += 1;
+        }
         let surface = frame.Surface()?;
         let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
         let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
@@ -101,6 +133,7 @@ impl WgcCapture {
             height: desc.Height,
             captured_at,
             received_at,
+            frame,
         })
     }
 }

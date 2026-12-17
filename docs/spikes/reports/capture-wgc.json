@@ -11,42 +11,53 @@
     {
       "name": "frame_interval_ms",
       "unit": "ms",
-      "count": 452,
-      "p50": 16.6668,
-      "p95": 33.3336,
-      "p99": 33.334549,
-      "mean": 22.05008871681418,
-      "max": 33.3369
+      "count": 572,
+      "p50": 33.33255,
+      "p95": 33.3343,
+      "p99": 33.33672899999999,
+      "mean": 26.107180944055887,
+      "max": 50.0081
     },
     {
       "name": "capture_latency_ms",
       "unit": "ms",
-      "count": 453,
+      "count": 573,
       "p50": 0.0,
-      "p95": 0.0,
-      "p99": 0.6140800000000047,
-      "mean": 0.030695584988962476,
-      "max": 5.7335
+      "p95": 13.255419999999997,
+      "p99": 26.05018799999997,
+      "mean": 1.5484746945898777,
+      "max": 37.138
     },
     {
       "name": "capture_poll_ms",
       "unit": "ms",
-      "count": 453,
-      "p50": 1.4818,
-      "p95": 2.58662,
-      "p99": 3.002632000000001,
-      "mean": 1.5523971302428252,
-      "max": 4.6998
+      "count": 5906,
+      "p50": 2.3712999999999997,
+      "p95": 2.611825,
+      "p99": 2.927485,
+      "mean": 2.2754460548594633,
+      "max": 6.0150999999999994
+    },
+    {
+      "name": "capture_poll_hit_ms",
+      "unit": "ms",
+      "count": 573,
+      "p50": 1.3963999999999999,
+      "p95": 2.53,
+      "p99": 2.9255439999999995,
+      "mean": 1.4628211169284462,
+      "max": 3.2203
     }
   ],
   "notes": [
     "source: wgc, monitor: 0, capture size: 3072x1920",
     "anim window: 320x240 logical (process is not DPI-aware), ticked every 2ms so every compositor frame carries fresh content",
-    "duration: 10s, next_frame timeout: 2ms, poll calls that expired without a frame: 3530",
+    "duration: 15s, next_frame timeout: 2ms, poll calls that expired without a frame: 5333",
+    "captured_at clamps: 0 stamps predated session creation (clamped to the origin instant), 492 stamps postdated receipt (their latency saturates to 0)",
     "frames whose size differs from the capture size: 0",
     "render adapter: Intel(R) Arc(TM) 130T GPU (16GB) (vendor 0x8086)",
     "power: AC",
     "build profile: release",
-    "frame_interval_ms: delta of consecutive captured_at stamps; capture_latency_ms: received_at - captured_at (WGC stamps a frame at its compositor time and the pool delivers at that same instant, so ~0ms is expected with a fast consumer); capture_poll_ms: time spent blocked inside next_frame"
+    "frame_interval_ms: delta of consecutive captured_at stamps; capture_latency_ms: received_at - captured_at computed with saturating_duration_since, so stamps that postdate receipt read as zero (counted in the clamp note above); capture_poll_ms: time blocked inside every next_frame call, timeouts included; capture_poll_hit_ms: same, calls that returned a frame only"
   ]
 }

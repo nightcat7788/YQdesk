@@ -36,7 +36,9 @@ struct AnimState {
 }
 
 pub struct AnimWindow {
-    hwnd: HWND,
+    /// The native window handle; the window is destroyed when this
+    /// `AnimWindow` is dropped.
+    pub hwnd: HWND,
     class_name: &'static [u16],
     hinstance: HINSTANCE,
     state: *mut AnimState,
