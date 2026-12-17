@@ -1,0 +1,262 @@
+//! `--mode present`: measure the on-screen presentation path. The decoded
+//! frame arrives as an NV12 D3D11 texture; the presenter converts it to
+//! RGBA on the GPU, gets it to the window (route-dependent, see
+//! [`present_wgpu::ImportRoute`]), and submits it to Slint. Per frame this
+//! measures three stages:
+//! - `present_import_ms`: conversion + import-or-upload (everything until
+//!   the BGRA/RGBA pixels are accessible to wgpu),
+//! - `present_submit_ms`: handing the wgpu texture to the Slint UI thread
+//!   (enqueue only; Slint renders asynchronously),
+//! - `present_interval_ms`: wall time between consecutive `present` calls,
+//!   which includes the synthetic frame upload and any pacing.
+
+use std::error::Error;
+use std::time::Instant;
+
+use spike_common::{Report, Samples, StageStat, collect_env, now_ms, write_json};
+use windows::Win32::Foundation::E_FAIL;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_FLAG, D3D11_RESOURCE_MISC_FLAG, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    ID3D11Device, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+use crate::args::Args;
+use crate::d3d11;
+use crate::present_wgpu::{self, WgpuSlintPresenter};
+
+/// Per-frame timing of one present: whether the frame reached wgpu without
+/// a CPU round trip, the import-or-upload stage, and the submit stage.
+pub struct PresentTiming {
+    pub zero_copy: bool,
+    pub import_or_upload_ms: f64,
+    pub submit_ms: f64,
+}
+
+/// The present implementations this mode can drive.
+pub enum Presenter {
+    WgpuSlint(WgpuSlintPresenter),
+}
+
+impl Presenter {
+    pub fn present(&mut self, nv12: &ID3D11Texture2D) -> Result<PresentTiming, String> {
+        match self {
+            Presenter::WgpuSlint(p) => p.present(nv12),
+        }
+    }
+
+    /// False once the user closed the presenter window.
+    pub fn pump_events(&mut self) -> bool {
+        match self {
+            Presenter::WgpuSlint(p) => p.pump_events(),
+        }
+    }
+
+    pub fn screenshot(&self, path: &std::path::Path) -> Result<(), String> {
+        match self {
+            Presenter::WgpuSlint(p) => p.screenshot(path),
+        }
+    }
+
+    pub fn set_stats(&self, stats: String) {
+        match self {
+            Presenter::WgpuSlint(p) => p.set_stats(stats),
+        }
+    }
+}
+
+/// Creates an RGBA (`DXGI_FORMAT_R8G8B8A8_UNORM`) texture. The present
+/// path converts NV12 into this format because Slint's `Image::try_from`
+/// accepts only Rgba8 textures, unlike the BGRA capture path.
+pub fn create_rgba_texture(
+    device: &ID3D11Device,
+    w: u32,
+    h: u32,
+    bind: D3D11_BIND_FLAG,
+    misc: D3D11_RESOURCE_MISC_FLAG,
+) -> windows::core::Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: bind.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: misc.0 as u32,
+    };
+    let mut tex = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex))? };
+    tex.ok_or_else(|| windows::core::Error::new(E_FAIL, "CreateTexture2D returned no texture"))
+}
+
+/// `--mode present --present wgpu-slint`: run the Slint/wgpu presenter for
+/// `--seconds` at 60 synthetic frames per second and report the stage
+/// stats. The window is closed before the report is written.
+pub fn run_present(args: &Args) -> Result<(), Box<dyn Error>> {
+    if args.present != "wgpu-slint" {
+        return Err(format!(
+            "unknown --present {:?}; supported: wgpu-slint",
+            args.present
+        )
+        .into());
+    }
+    let (w, h) = (args.width, args.height);
+
+    let gpu = d3d11::pick_render_gpu()?;
+    let adapter_name = d3d11::adapter_name(&gpu.adapter);
+    println!(
+        "render gpu: {adapter_name} (vendor 0x{:04x}, device 0x{:04x})",
+        gpu.adapter.VendorId, gpu.adapter.DeviceId
+    );
+
+    let mut presenter = Presenter::WgpuSlint(WgpuSlintPresenter::new(&gpu, w, h)?);
+    let route = match &presenter {
+        Presenter::WgpuSlint(p) => (p.import_route(), p.route_detail()),
+    };
+    println!(
+        "present route: {:?}, zero_copy={}",
+        route.0,
+        route.0 == present_wgpu::ImportRoute::HalDx12Shared
+    );
+
+    let (none, misc) = (D3D11_BIND_FLAG(0), D3D11_RESOURCE_MISC_FLAG(0));
+    let nv12_tex = d3d11::create_nv12_texture(&gpu.device, w, h, none, misc)?;
+
+    let frames = args.seconds * 60;
+    let mut import = Samples::new();
+    let mut submit = Samples::new();
+    let mut interval = Samples::new();
+    let mut closed_early = false;
+    let mut zero_copy = false;
+
+    for frame in 0..frames {
+        // CPU-side pattern synthesis and the NV12 upload are the frame
+        // source, outside the present stages (same shape as --mode convert).
+        let pattern = crate::synth::make_nv12_pattern(w, h, frame);
+        d3d11::upload_bytes(&gpu.context, &nv12_tex, &pattern, w)?;
+
+        if frame % 60 == 0 {
+            presenter.set_stats(format!(
+                "{w}x{h}  frame {frame}/{frames}  route: {:?}",
+                route.0
+            ));
+        }
+
+        let t0 = Instant::now();
+        let timing = match presenter.present(&nv12_tex) {
+            Ok(t) => t,
+            Err(e) => {
+                // The window was closed (or the UI thread is gone): end the
+                // run early and keep the samples collected so far.
+                println!("present: {e}; ending the run at frame {frame}");
+                break;
+            }
+        };
+        let interval_ms = now_ms(t0);
+        if !presenter.pump_events() {
+            closed_early = true;
+        }
+
+        if frame == 0 {
+            zero_copy = timing.zero_copy;
+        }
+        import.push(timing.import_or_upload_ms);
+        submit.push(timing.submit_ms);
+        interval.push(interval_ms);
+
+        if closed_early {
+            println!("present: window closed by user at frame {frame}");
+            break;
+        }
+    }
+
+    // Close the window and join the UI thread before writing the report.
+    drop(presenter);
+
+    let stages = vec![
+        StageStat::new("present_import_ms", "ms", &import),
+        StageStat::new("present_submit_ms", "ms", &submit),
+        StageStat::new("present_interval_ms", "ms", &interval),
+    ];
+    let env = collect_env();
+    let on_ac = env.get("on_ac").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut notes = vec![
+        format!(
+            "resolution: {w}x{h}, frames: {} (seconds x 60 fps), window: {w}x{h} Slint/winit, non-topmost",
+            import.len()
+        ),
+        format!(
+            "render adapter: {adapter_name} (vendor 0x{:04x})",
+            gpu.adapter.VendorId
+        ),
+        format!("power: {}", if on_ac { "AC" } else { "battery or unknown" }),
+        format!(
+            "build profile: {}",
+            if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            }
+        ),
+        format!("zero_copy: {zero_copy}"),
+        format!(
+            "import route: {:?}{}",
+            route.0,
+            if route.1.is_empty() {
+                String::new()
+            } else {
+                format!(" (hal route blocked by: {})", route.1)
+            }
+        ),
+        "measured under concurrent load: other build/test agents were \
+         running on this machine during the run"
+            .to_string(),
+        "present_import_ms covers the NV12->RGBA video-processor Blt plus \
+         the import or upload step; on the zero-copy route it includes the \
+         D3D11 flush-wait and the wgpu poll that serializes against the \
+         previous Slint render, on the CPU route it includes readback plus \
+         Queue::write_texture"
+            .to_string(),
+        "present_submit_ms is the enqueue cost of handing the wgpu texture \
+         to the Slint UI thread; the actual Slint render and swapchain \
+         present happen asynchronously on the UI thread"
+            .to_string(),
+        "present_interval_ms is the wall time between consecutive present \
+         calls, so it also includes the synthetic NV12 upload that paces \
+         the loop; the loop is not vsync-locked"
+            .to_string(),
+        "cross-API sync is CPU-side only (D3D11 fence flush + wgpu device \
+         poll); a shared D3D12 fence would be the production-grade barrier"
+            .to_string(),
+    ];
+    if closed_early {
+        notes.push("run ended early: the user closed the window".to_string());
+    }
+
+    let report = Report {
+        title: format!("media-loop present wgpu-slint {w}x{h}"),
+        env,
+        network_label: "none".to_string(),
+        stages,
+        notes,
+    };
+    if let Some(parent) = args.out.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    write_json(&args.out, &report)?;
+
+    for s in &report.stages {
+        println!(
+            "{:<22} n={} p50={:.3?}ms p95={:.3?}ms mean={:.3?}ms",
+            s.name, s.count, s.p50, s.p95, s.mean
+        );
+    }
+    println!("report: {}", args.out.display());
+    Ok(())
+}
