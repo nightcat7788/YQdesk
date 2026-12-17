@@ -2,13 +2,16 @@
 //! frame arrives as an NV12 D3D11 texture; the presenter converts it to
 //! RGBA on the GPU, gets it to the window (route-dependent, see
 //! [`present_wgpu::ImportRoute`]), and submits it to Slint. Per frame this
-//! measures three stages:
+//! measures four stages:
 //! - `present_import_ms`: conversion + import-or-upload (everything until
 //!   the BGRA/RGBA pixels are accessible to wgpu),
 //! - `present_submit_ms`: handing the wgpu texture to the Slint UI thread
 //!   (enqueue only; Slint renders asynchronously),
-//! - `present_interval_ms`: wall time between consecutive `present` calls,
-//!   which includes the synthetic frame upload and any pacing.
+//! - `present_call_ms`: the duration of the `present()` call itself
+//!   (import + submit together),
+//! - `present_interval_ms`: the gap between consecutive `present()` calls,
+//!   measured start-to-start from the second frame on, so it includes the
+//!   per-frame synthetic NV12 synthesis and upload that precede each call.
 
 use std::error::Error;
 use std::time::Instant;
@@ -131,13 +134,17 @@ pub fn run_present(args: &Args) -> Result<(), Box<dyn Error>> {
     let frames = args.seconds * 60;
     let mut import = Samples::new();
     let mut submit = Samples::new();
+    let mut call = Samples::new();
     let mut interval = Samples::new();
     let mut closed_early = false;
     let mut zero_copy = false;
+    let mut prev_present_start: Option<Instant> = None;
 
     for frame in 0..frames {
         // CPU-side pattern synthesis and the NV12 upload are the frame
         // source, outside the present stages (same shape as --mode convert).
+        // They sit between two present() calls, so they show up in
+        // present_interval_ms, not in the per-call stages.
         let pattern = crate::synth::make_nv12_pattern(w, h, frame);
         d3d11::upload_bytes(&gpu.context, &nv12_tex, &pattern, w)?;
 
@@ -149,6 +156,14 @@ pub fn run_present(args: &Args) -> Result<(), Box<dyn Error>> {
         }
 
         let t0 = Instant::now();
+        // The interval stage is the gap between consecutive present()
+        // starts (the brief's 相邻两次 present 的间隔); the first frame has
+        // no predecessor, so it contributes no interval sample.
+        if let Some(prev) = prev_present_start {
+            interval.push(now_ms(prev));
+        }
+        prev_present_start = Some(t0);
+
         let timing = match presenter.present(&nv12_tex) {
             Ok(t) => t,
             Err(e) => {
@@ -158,7 +173,7 @@ pub fn run_present(args: &Args) -> Result<(), Box<dyn Error>> {
                 break;
             }
         };
-        let interval_ms = now_ms(t0);
+        let call_ms = now_ms(t0);
         if !presenter.pump_events() {
             closed_early = true;
         }
@@ -168,7 +183,7 @@ pub fn run_present(args: &Args) -> Result<(), Box<dyn Error>> {
         }
         import.push(timing.import_or_upload_ms);
         submit.push(timing.submit_ms);
-        interval.push(interval_ms);
+        call.push(call_ms);
 
         if closed_early {
             println!("present: window closed by user at frame {frame}");
@@ -182,6 +197,7 @@ pub fn run_present(args: &Args) -> Result<(), Box<dyn Error>> {
     let stages = vec![
         StageStat::new("present_import_ms", "ms", &import),
         StageStat::new("present_submit_ms", "ms", &submit),
+        StageStat::new("present_call_ms", "ms", &call),
         StageStat::new("present_interval_ms", "ms", &interval),
     ];
     let env = collect_env();
@@ -227,9 +243,14 @@ pub fn run_present(args: &Args) -> Result<(), Box<dyn Error>> {
          to the Slint UI thread; the actual Slint render and swapchain \
          present happen asynchronously on the UI thread"
             .to_string(),
-        "present_interval_ms is the wall time between consecutive present \
-         calls, so it also includes the synthetic NV12 upload that paces \
-         the loop; the loop is not vsync-locked"
+        "present_call_ms is the duration of the present() call itself \
+         (import + submit stages together)"
+            .to_string(),
+        "present_interval_ms is the gap between consecutive present() \
+         calls, measured start-to-start (first frame has no predecessor, \
+         so its count is one less); it includes the per-frame synthetic \
+         NV12 synthesis and upload that precede each call; the loop is \
+         not vsync-locked"
             .to_string(),
         "cross-API sync is CPU-side only (D3D11 fence flush + wgpu device \
          poll); a shared D3D12 fence would be the production-grade barrier"

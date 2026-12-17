@@ -36,6 +36,7 @@ use windows_d3d12::Win32::Graphics::Dxgi as w62_dxgi;
 use crate::color::ColorConverter;
 use crate::d3d11::{self, Gpu};
 use crate::gpu_wait::gpu_flush_and_wait;
+use spike_common::now_ms;
 
 // The generated Slint component (`MainWindow` from ui/spike.slint).
 slint::include_modules!();
@@ -305,7 +306,7 @@ impl WgpuSlintPresenter {
                 );
             }
         }
-        let import_or_upload_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let import_or_upload_ms = now_ms(t0);
 
         let t1 = Instant::now();
         let tex = match self.route {
@@ -315,7 +316,7 @@ impl WgpuSlintPresenter {
         self.tx
             .send(UiMsg::Frame(tex))
             .map_err(|_| "Slint UI thread is gone".to_string())?;
-        let submit_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let submit_ms = now_ms(t1);
 
         Ok(crate::present::PresentTiming {
             zero_copy: self.zero_copy,

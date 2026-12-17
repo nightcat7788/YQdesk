@@ -12,31 +12,41 @@
       "name": "present_import_ms",
       "unit": "ms",
       "count": 600,
-      "p50": 0.8565,
-      "p95": 3.9977999999999994,
-      "p99": 5.569630999999996,
-      "mean": 1.2946173333333328,
-      "max": 30.712799999999998
+      "p50": 0.6192500000000001,
+      "p95": 1.9887749999999988,
+      "p99": 3.1114839999999986,
+      "mean": 0.7963231666666664,
+      "max": 12.0901
     },
     {
       "name": "present_submit_ms",
       "unit": "ms",
       "count": 600,
-      "p50": 0.0013,
-      "p95": 0.0027149999999999865,
-      "p99": 0.00552199999999998,
-      "mean": 0.0015748333333333378,
-      "max": 0.0336
+      "p50": 0.0009,
+      "p95": 0.0021,
+      "p99": 0.0047,
+      "mean": 0.0010448333333333338,
+      "max": 0.0131
+    },
+    {
+      "name": "present_call_ms",
+      "unit": "ms",
+      "count": 600,
+      "p50": 0.6229500000000001,
+      "p95": 1.991909999999999,
+      "p99": 3.115100999999998,
+      "mean": 0.7998365000000005,
+      "max": 12.0941
     },
     {
       "name": "present_interval_ms",
       "unit": "ms",
-      "count": 600,
-      "p50": 0.85905,
-      "p95": 4.00011,
-      "p99": 5.572129999999996,
-      "mean": 1.2974926666666662,
-      "max": 30.7147
+      "count": 599,
+      "p50": 4.9620999999999995,
+      "p95": 7.677530000000002,
+      "p99": 9.035563999999999,
+      "mean": 5.253306677796326,
+      "max": 15.6631
     }
   ],
   "notes": [
@@ -49,7 +59,8 @@
     "measured under concurrent load: other build/test agents were running on this machine during the run",
     "present_import_ms covers the NV12->RGBA video-processor Blt plus the import or upload step; on the zero-copy route it includes the D3D11 flush-wait and the wgpu poll that serializes against the previous Slint render, on the CPU route it includes readback plus Queue::write_texture",
     "present_submit_ms is the enqueue cost of handing the wgpu texture to the Slint UI thread; the actual Slint render and swapchain present happen asynchronously on the UI thread",
-    "present_interval_ms is the wall time between consecutive present calls, so it also includes the synthetic NV12 upload that paces the loop; the loop is not vsync-locked",
+    "present_call_ms is the duration of the present() call itself (import + submit stages together)",
+    "present_interval_ms is the gap between consecutive present() calls, measured start-to-start (first frame has no predecessor, so its count is one less); it includes the per-frame synthetic NV12 synthesis and upload that precede each call; the loop is not vsync-locked",
     "cross-API sync is CPU-side only (D3D11 fence flush + wgpu device poll); a shared D3D12 fence would be the production-grade barrier"
   ]
 }

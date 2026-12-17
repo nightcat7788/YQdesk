@@ -33,9 +33,12 @@ wgpu-hal 30.0.2 sources):
    adapters, and pick the one whose DXGI LUID equals `pick_render_gpu`'s
    adapter (`Adapter::as_hal::<Dx12>()` → `hal::dx12::Adapter::as_raw()` →
    `GetDesc1()`).
-3. wgpu's D3D12 device is reachable although `hal::dx12::Device`'s raw
-   field is private: `wgpu::Queue::as_hal::<Dx12>()` →
+3. wgpu's D3D12 device is reachable from two public paths in wgpu-hal
+   30.0.2: `hal::dx12::Device::raw_device()` (device.rs:457) and, the one
+   the code uses, `wgpu::Queue::as_hal::<Dx12>()` →
    `hal::dx12::Queue::as_raw()` → `ID3D12CommandQueue::GetDevice()`.
+   Both hand back wgpu's own D3D12 device, which is what
+   `OpenSharedHandle` needs.
 4. The converted RGBA frame goes into a D3D11 texture created with
    `D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE`; its
    NT handle (`IDXGIResource1::CreateSharedHandle`) is opened on wgpu's
@@ -102,25 +105,49 @@ correct pixels to the wgpu renderer.
 
 ### Measurement
 
-`docs/spikes/reports/present-wgpu-slint.json`, release build, AC power,
-1920x1080, 600 frames (10 s x 60 fps), measured under concurrent load
-(other build/test agents were running):
+Executed commands (release build, AC power, 1920x1080, 600 frames =
+10 s x 60 fps, measured under concurrent load — other build/test agents
+were running):
 
-| stage | n | p50 (ms) | p95 (ms) | mean (ms) |
-|---|---|---|---|---|
-| `present_import_ms` | 600 | 0.857 | 3.998 | 1.295 |
-| `present_submit_ms` | 600 | 0.001 | 0.003 | 0.002 |
-| `present_interval_ms` | 600 | 0.859 | 4.000 | 1.297 |
+```
+cargo run --release -p media-loop -- --mode present --present wgpu-slint \
+  --width 1920 --height 1080 --seconds 10 \
+  --out docs/spikes/reports/present-wgpu-slint.json
+```
+
+(`cargo run` from the worktree root; the `--release` flag is the
+difference from the brief's Run line — all published numbers are from
+release builds.) Test command:
+
+```
+cargo test -p media-loop -- --ignored wgpu_slint
+```
+
+Report: `docs/spikes/reports/present-wgpu-slint.json`. Stage definitions:
+`present_import_ms` = NV12→RGBA conversion + import-or-upload (until the
+pixels are accessible to wgpu); `present_submit_ms` = handing the wgpu
+texture to the Slint UI thread; `present_call_ms` = duration of the
+whole `present()` call; `present_interval_ms` = gap between consecutive
+`present()` calls, measured start-to-start, which includes the per-frame
+synthetic NV12 synthesis and upload that precede each call.
+
+| stage | n | p50 (ms) | p95 (ms) | p99 (ms) | mean (ms) |
+|---|---|---|---|---|---|
+| `present_import_ms` | 600 | 0.619 | 1.989 | 3.111 | 0.796 |
+| `present_submit_ms` | 600 | 0.001 | 0.002 | 0.005 | 0.001 |
+| `present_call_ms` | 600 | 0.623 | 1.992 | 3.115 | 0.800 |
+| `present_interval_ms` | 599 | 4.962 | 7.678 | 9.036 | 5.253 |
 
 `zero_copy: true`, route `HalDx12Shared`. Headline finding: the loop is
-**not vsync-paced** — `present_interval_ms` sits near 0.9 ms (≈1.1 kHz),
-far below the 16.7 ms a display-refresh-bound loop would show. The
-interval stage as defined measures the media thread's own pace (NV12
-upload enqueue + NV12→RGBA Blt + D3D11 flush-wait + wgpu poll + frame
-handoff); Slint/winit redraws are requested asynchronously from the UI
+**not vsync-paced** — the start-to-start interval sits near 5 ms
+(≈200 Hz), below the 16.7 ms a display-refresh-bound loop would show.
+That gap decomposes into ~0.6 ms `present()` call (NV12→RGBA Blt +
+D3D11 flush-wait + wgpu poll + frame handoff — see `present_call_ms`)
+plus ~4.4 ms of synthetic NV12 synthesis and upload that precede each
+call; Slint/winit redraws are requested asynchronously from the UI
 thread, so the on-screen cadence is decoupled from this loop. A
 vsync-locked pipeline would need an explicit frame callback/pacing hook
 (future work); the 16.7 ms expectation from the plan applies only to a
 display-bound loop. `present_submit_ms` confirms the handoff itself is
-free (sub-microsecond channel enqueue); the GPU-visible cost lives in the
+free (microsecond channel enqueue); the GPU-visible cost lives in the
 import stage.
