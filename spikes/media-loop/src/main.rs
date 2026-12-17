@@ -35,6 +35,7 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
         "convert" => color::run_convert(args),
         "encode" => media_loop::encoder::run_encode(args),
         "decode" => media_loop::decoder::run_decode(args),
+        "present" => media_loop::present::run_present(args),
         other => return Err(format!("unknown mode {other:?}").into()),
     }
 }
