@@ -1510,6 +1510,7 @@ dependencies = [
 name = "iroh-probe"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "clap",
  "futures-lite",
  "iroh",
@@ -1517,6 +1518,7 @@ dependencies = [
  "serde_json",
  "spike-common",
  "tokio",
+ "windows 0.101.0",
 ]
 
 [[package]]

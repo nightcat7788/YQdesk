@@ -1,0 +1,36 @@
+{
+  "title": "datagram",
+  "env": {
+    "cpu": "Intel(R) Core(TM) Ultra 5 225H",
+    "on_ac": true,
+    "os_build": "26300.10075",
+    "ram_gb": 31.49742889404297
+  },
+  "network_label": "loopback",
+  "stages": [
+    {
+      "name": "rtt_ms",
+      "unit": "ms",
+      "count": 4990,
+      "p50": 0.40255,
+      "p95": 1.5904,
+      "p99": 2.1055759999999992,
+      "mean": 0.5949296793587181,
+      "max": 10.113199999999999
+    }
+  ],
+  "notes": [
+    "build profile: release",
+    "measured_at_system_ms=1797547824269.9724",
+    "cli args: C:\\YQwork\\YQdesk\\.worktrees\\iroh\\target\\release\\iroh-probe.exe ctrl --addr-file target/host.addr --relay disabled datagram --msgs-per-sec 500 --seconds 10 --out docs/spikes/reports/iroh-datagram-loopback.json",
+    "msgs_per_sec=500",
+    "seconds=10",
+    "iroh 1.7 Connection exposes send_datagram/read_datagram; max_datagram_size()=Some(1414) (None = disabled/unpeer-supported)",
+    "mode=datagrams",
+    "sent=4990 echoed=4990 send_errors=0 (loss=0.00%)",
+    "rtt measured with Instant in the controller process (send to echo received)",
+    "relay=disabled",
+    "timer_resolution_1ms=true (timeBeginPeriod; tickers quantize to ~15.6ms when false)",
+    "elapsed_s=10.510"
+  ]
+}
