@@ -541,7 +541,11 @@ async fn run_datagram_cmd(
     report.notes.push(format!("seconds={seconds}"));
     report.notes.push(format!(
         "iroh 1.7 Connection exposes send_datagram/read_datagram; \
-         max_datagram_size()={:?} (None = disabled/unpeer-supported)",
+         max_datagram_size()={:?} (None = disabled/unpeer-supported) is a \
+         path-MTU-derived value for THIS path and varies between runs \
+         (previous loopback runs measured 1414 and 1162); on real paths it \
+         is typically ~1200, which shrinks the payload budget for \
+         mouse-trail datagrams accordingly",
         data.max_datagram_size
     ));
     report.notes.push(format!("mode={mode_label}"));

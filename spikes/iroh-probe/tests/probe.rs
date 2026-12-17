@@ -284,6 +284,10 @@ async fn start_scenario_host(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn priority_scenario_reports_both_rounds() {
+    // 1 s rounds with a 10 ms cadence need the 1 ms system timer resolution:
+    // at the ~15.6 ms Windows default the >=50-sample floors would sit on
+    // only ~14 ticks of margin on a busy machine.
+    let _timer = iroh_probe::timer_res::TimerGuard::acquire();
     let (addr, host, host_task) = start_scenario_host(HostScenario::Priority).await;
     let ctrl =
         iroh_probe::endpoint::build_endpoint(iroh_probe::endpoint::RelayOpt::Disabled, false)
@@ -317,6 +321,9 @@ async fn priority_scenario_reports_both_rounds() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stop_scenario_saves_bytes_and_last_frame_intact() {
+    // 1 s rounds with a 5 ms frame cadence: same timer-resolution reasoning
+    // as the priority test (see there).
+    let _timer = iroh_probe::timer_res::TimerGuard::acquire();
     let (addr, host, host_task) = start_scenario_host(HostScenario::Stop).await;
     let ctrl =
         iroh_probe::endpoint::build_endpoint(iroh_probe::endpoint::RelayOpt::Disabled, false)
@@ -360,6 +367,9 @@ async fn stop_scenario_saves_bytes_and_last_frame_intact() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn datagram_scenario_pings_over_loopback() {
+    // 1 s of 100 msg/s pings needs the 1 ms timer resolution (see the
+    // priority test for the margin math).
+    let _timer = iroh_probe::timer_res::TimerGuard::acquire();
     let (addr, host, host_task) = start_scenario_host(HostScenario::Datagram).await;
     let ctrl =
         iroh_probe::endpoint::build_endpoint(iroh_probe::endpoint::RelayOpt::Disabled, false)

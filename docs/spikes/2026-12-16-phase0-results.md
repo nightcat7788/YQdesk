@@ -76,7 +76,9 @@ wgpu 存在 `Dx12` 后端适配器，满足 Phase 0 验证预期。
 `spike_common::system_time_ms`（被控端写前打戳、控制端读后打戳），数据报 RTT 用
 控制端进程内 `Instant`。三个报告都记录了 `timer_resolution_1ms=true`
 （`timeBeginPeriod(1)`：tokio 定时器在 Windows 默认 ~15.6ms 粒度下会把 10ms/5ms/2ms
-的节奏拉长到 ~64Hz，探针全程把系统计时分辨率提到 1ms）。每轮测量前用 tasklist 确认
+的节奏拉长到 ~64Hz，探针全程把系统计时分辨率提到 1ms）。注：Task 12 的已提交数字
+是在未提高计时分辨率时测的（该守卫是进程级的，2026-12-17 才加入）；那三个场景
+没有 <16ms 的定时器节奏，影响可忽略。每轮测量前用 tasklist 确认
 60 秒无 cargo.exe/rustc.exe/iroh-probe.exe/media-loop*.exe（15s 轮询），运行期间复查
 均为 0。
 
@@ -103,7 +105,11 @@ target\release\iroh-probe.exe ctrl --addr-file target/host.addr --relay disabled
 "高优先级流的排队数据总是先发"，但在这个 8 流饱和 + 环回 ~1.4Gbps 的条件下，
 `set_priority(10)` 没有降低 64B 消息的单程延迟。对 7.3 的影响：QUIC 流优先级
 不能指望零成本生效，媒体层必须准备在应用层自己做优先级排队（例如独立连接、
-或验证 `set_incremental`/`send_fairness` 等调度参数后再定）。
+或验证 `set_incremental`/`send_fairness` 等调度参数后再定）。**这个负结果只
+适用于本机环回；在 7.3 定稿前必须在限速（throttled）或真实网络上复查**——
+复查实验需要：一条有瓶颈的路径；两轮都施加高于链路速率的 bulk 负载，使发送端
+持续积压（permanently backlogged）；与本次相同的 ≥600 样本轮次；并把
+`network_label` 更新为真实网络标签。
 
 ### 2) 停止发送（stop）
 
@@ -144,14 +150,18 @@ target\release\iroh-probe.exe ctrl --addr-file target/host.addr --relay disabled
 **API 确认：iroh 1.7 的 `Connection` 直接暴露 `send_datagram(Bytes)` /
 `read_datagram()`（还有 `send_datagram_wait`/`read_many_datagrams`/
 `max_datagram_size`），默认开启**——传输配置里 noq 默认
-`datagram_receive_buffer_size = Some(…)`；探测到的 `max_datagram_size()=Some(1414)`。
+`datagram_receive_buffer_size = Some(…)`；探测到的 `max_datagram_size()` 是
+**由路径 MTU 推导、随路径和运行变化的值**：两次环回运行分别测得 1414 和 1162；
+真实路径上通常更小（≈1200），鼠标轨迹数据报的载荷预算要按 ~1200 留。
 无需额外传输配置即可使用。因此走数据报 ping-pong（500 msg/s，64 字节，
 被控端原样回显），RTT 用控制端进程内 `Instant` 计时：
 
-- RTT：count 4990（10 秒窗口内实际发出的全部 4990 条都收到回显并被计时），
-  **p50 0.403ms，p95 1.590ms**，mean 0.595ms，max 10.113ms。
-- 丢包：0/4990（环回），本地 `send_datagram` 无失败。
+- RTT：count 4992（10 秒窗口内实际发出的全部 4992 条都收到回显并被计时），
+  **p50 0.324ms，p95 1.277ms**，mean 0.441ms，max 4.522ms。（该报告 JSON 在
+  fix round 1 中随 note 文案更新重新生成过；重测数字与首轮同量级。）
+- 丢包：0/4992（环回），本地 `send_datagram` 无失败。
 
 **结论**：iroh 1.7 数据报可用且环回 RTT 亚毫秒级，鼠标轨迹可以直接走
 `send_datagram`；不需要回退到"每条消息一条流"的方案
-（该回退路径已实现：`StreamPerMessage`，仅在 `max_datagram_size()=None` 时启用）。
+（该回退路径已实现：`StreamPerMessage`，仅在 `max_datagram_size()=None` 时启用；
+**本机未执行，未验证**）。
