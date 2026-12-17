@@ -1,0 +1,34 @@
+{
+  "title": "throughput",
+  "env": {
+    "cpu": "Intel(R) Core(TM) Ultra 5 225H",
+    "on_ac": true,
+    "os_build": "26300.10075",
+    "ram_gb": 31.49742889404297
+  },
+  "network_label": "loopback",
+  "stages": [
+    {
+      "name": "throughput",
+      "unit": "Mbps",
+      "count": 10,
+      "p50": 977.9881777754456,
+      "p95": 1001.7158668117213,
+      "p99": 1002.1382933346313,
+      "mean": 977.6745128727429,
+      "max": 1002.2438999653588
+    }
+  ],
+  "notes": [
+    "build profile: release",
+    "measured_at_system_ms=1797544212451.0752",
+    "cli args: target\\release\\iroh-probe.exe ctrl --addr-file target/host.addr --relay disabled throughput --streams 4 --chunk-kb 256 --seconds 10 --recv-window-mb 8 --stream-window-mb 8 --max-streams 64 --out docs/spikes/reports/iroh-tp-loopback-w8.json",
+    "streams=4",
+    "chunk_kb=256",
+    "writer_errors=0",
+    "seconds=10",
+    "total_mb=1252.80",
+    "relay=disabled",
+    "recv_window_mb=Some(8) stream_window_mb=Some(8) max_streams=Some(64) (unset = probe default 64KiB per stream)"
+  ]
+}
