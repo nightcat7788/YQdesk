@@ -1,8 +1,6 @@
 //! GPU synchronization: flush the immediate context and block until the
 //! driver has actually finished all queued work.
 
-use std::time::Duration;
-
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_QUERY_DESC, D3D11_QUERY_EVENT, ID3D11DeviceContext,
 };
@@ -29,18 +27,22 @@ pub fn gpu_flush_and_wait(context: &ID3D11DeviceContext) -> windows::core::Resul
         context.End(&query);
         query
     };
-    // Poll until the event query is signaled. Tight spin first (the common
-    // case finishes in microseconds), then back off to a tiny sleep so an
-    // idle wait does not burn a whole core.
-    let mut spins = 0u32;
+    // Poll until the event query is signaled. Spin only: `thread::sleep`
+    // rounds up to the Windows scheduler tick (~1-2 ms even for a 50 us
+    // request), which would oversleep every wait and bias every measured
+    // stage in this crate by that much. Waits here are milliseconds at
+    // most, so burning the core for their duration is the right trade for
+    // a measurement tool; `yield_now` every 4096 misses keeps other
+    // runnable threads moving.
+    let mut misses = 0u32;
     unsafe {
         loop {
             match context.GetData(&query, None, 0, 0) {
                 Ok(()) => return Ok(()),
                 Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => {
-                    spins += 1;
-                    if spins > 100_000 {
-                        std::thread::sleep(Duration::from_micros(50));
+                    misses += 1;
+                    if misses % 4096 == 0 {
+                        std::thread::yield_now();
                     } else {
                         std::hint::spin_loop();
                     }
