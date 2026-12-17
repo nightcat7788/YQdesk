@@ -1,0 +1,34 @@
+{
+  "title": "media-loop decode H264 1920x1080",
+  "env": {
+    "cpu": "Intel(R) Core(TM) Ultra 5 225H",
+    "on_ac": true,
+    "os_build": "26300.10075",
+    "ram_gb": 31.49742889404297
+  },
+  "network_label": "none",
+  "stages": [
+    {
+      "name": "decode_latency_ms",
+      "unit": "ms",
+      "count": 600,
+      "p50": 2.00605,
+      "p95": 3.7265249999999996,
+      "p99": 5.8984089999999965,
+      "mean": 2.2546133333333347,
+      "max": 8.6865
+    }
+  ],
+  "notes": [
+    "resolution: 1920x1080, frames: 600, codec: H264, dump fps: 60",
+    "decoder: Microsoft H264 Video Decoder MF (H264)",
+    "decoders usable on render GPU: Microsoft H264 Video Decoder MF (H264); AV1VideoExtensio (Av1)",
+    "decode_wall_fps: 408.5 (frames decoded divided by wall time of the decode loop; the loop submits one frame at a time, which serialises the hardware pipeline)",
+    "decode_latency_ms pairs each output with its producing input FIFO (decoder output order == input order); the submit stamp is taken immediately before IMFTransform::ProcessInput, the ready stamp after CopySubresourceRegion and gpu_flush_and_wait",
+    "decoded frames: 600; measured under concurrent load (parallel phase 0 tasks building on the same host)",
+    "input: target/h264-1080p.bin (YQMF1 dump, see spikes/media-loop/src/encoder.rs header)",
+    "power: AC",
+    "build profile: release",
+    "decoder runs in low-latency mode (CODECAPI_AVLowLatencyMode, best effort); output textures are caller-owned copies of the MFT's decode surfaces"
+  ]
+}
