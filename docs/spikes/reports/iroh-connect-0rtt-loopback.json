@@ -1,0 +1,50 @@
+{
+  "title": "connect",
+  "env": {
+    "cpu": "Intel(R) Core(TM) Ultra 5 225H",
+    "on_ac": true,
+    "os_build": "26300.10075",
+    "ram_gb": 31.49742889404297
+  },
+  "network_label": "loopback",
+  "stages": [
+    {
+      "name": "dial_ms",
+      "unit": "ms",
+      "count": 20,
+      "p50": 19.6682,
+      "p95": 30.890285000000002,
+      "p99": 31.314137,
+      "mean": 20.590635,
+      "max": 31.420099999999998
+    },
+    {
+      "name": "first_byte_ms",
+      "unit": "ms",
+      "count": 20,
+      "p50": 22.93215,
+      "p95": 35.271625,
+      "p99": 37.19936499999999,
+      "mean": 24.227455000000003,
+      "max": 37.6813
+    },
+    {
+      "name": "dial_0rtt_ms",
+      "unit": "ms",
+      "count": 20,
+      "p50": 15.138399999999999,
+      "p95": 23.746050000000004,
+      "p99": 27.843209999999992,
+      "mean": 16.243875,
+      "max": 28.8675
+    }
+  ],
+  "notes": [
+    "n=20",
+    "via_relay_count=0",
+    "relay=disabled",
+    "first_byte_ms measured from dial start to the host's echo of a 21-byte probe payload",
+    "0rtt_accepted_count=20/20",
+    "elapsed_s=0.899"
+  ]
+}

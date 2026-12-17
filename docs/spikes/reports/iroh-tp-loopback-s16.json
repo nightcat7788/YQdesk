@@ -1,0 +1,30 @@
+{
+  "title": "throughput",
+  "env": {
+    "cpu": "Intel(R) Core(TM) Ultra 5 225H",
+    "on_ac": true,
+    "os_build": "26300.10075",
+    "ram_gb": 31.49742889404297
+  },
+  "network_label": "loopback",
+  "stages": [
+    {
+      "name": "throughput",
+      "unit": "Mbps",
+      "count": 10,
+      "p50": 222.54999386902304,
+      "p95": 234.83520307185577,
+      "p99": 234.84450485557764,
+      "mean": 224.06029417727137,
+      "max": 234.8468303015081
+    }
+  ],
+  "notes": [
+    "streams=16",
+    "chunk_kb=256",
+    "seconds=10",
+    "total_mb=266.91",
+    "relay=disabled",
+    "recv_window_mb=None stream_window_mb=None max_streams=None (unset = probe default 64KiB per stream)"
+  ]
+}
