@@ -38,9 +38,15 @@ pub async fn run_host(ep: ProbeEndpoint, cfg: HostConfig) -> Result<(), String> 
         let Some(incoming) = ep.endpoint.accept().await else {
             return Ok(()); // endpoint closed
         };
-        let conn = incoming
-            .await
-            .map_err(|e| format!("host accept: {e}"))?;
+        // A failed inbound handshake (bad ALPN, peer reset, ...) must not end
+        // the host: log it and keep accepting.
+        let conn = match incoming.await {
+            Ok(conn) => conn,
+            Err(e) => {
+                eprintln!("iroh-probe host: inbound handshake failed: {e}");
+                continue;
+            }
+        };
         let cfg = cfg.clone();
         tokio::task::spawn(async move {
             serve_connection(conn, cfg).await;

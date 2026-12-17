@@ -4,10 +4,10 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use spike_common::{write_json, StageStat};
+use spike_common::{StageStat, write_json};
 
-use iroh_probe::endpoint::{build_endpoint_on, build_endpoint_opts, RelayOpt, TransportWindows};
-use iroh_probe::host::{run_host, HostConfig};
+use iroh_probe::endpoint::{RelayOpt, TransportWindows, build_endpoint_on, build_endpoint_opts};
+use iroh_probe::host::{HostConfig, run_host};
 use iroh_probe::scenarios::{connect, throughput};
 use iroh_probe::{addr, make_report};
 
@@ -125,6 +125,14 @@ fn windows_from(
     }
 }
 
+/// The exact command line of this run, for the report notes.
+fn cli_args_note() -> String {
+    format!(
+        "cli args: {}",
+        std::env::args().collect::<Vec<_>>().join(" ")
+    )
+}
+
 fn note_windows(notes: &mut Vec<String>, windows: &TransportWindows) {
     notes.push(format!(
         "recv_window_mb={:?} stream_window_mb={:?} max_streams={:?} (unset = probe default 64KiB per stream)",
@@ -145,10 +153,7 @@ async fn run_host_cmd(
     let text = addr::encode_addr(&addr)?;
     std::fs::write(&addr_out, text)
         .map_err(|e| format!("write addr file {}: {e}", addr_out.display()))?;
-    eprintln!(
-        "iroh-probe host: addr written to {}",
-        addr_out.display()
-    );
+    eprintln!("iroh-probe host: addr written to {}", addr_out.display());
     let cfg = HostConfig {
         echo_streams: mode == "echo",
         sink_streams,
@@ -180,9 +185,8 @@ async fn run_connect_cmd(
     }
 
     let mut report = make_report("connect", network_label.as_deref());
-    report
-        .stages
-        .push(StageStat::new("dial_ms", "ms", &dial));
+    report.notes.push(cli_args_note());
+    report.stages.push(StageStat::new("dial_ms", "ms", &dial));
     report
         .stages
         .push(StageStat::new("first_byte_ms", "ms", &first_byte));
@@ -199,19 +203,19 @@ async fn run_connect_cmd(
 
     if zero_rtt {
         match connect::run_connect_0rtt(&ep, &addr, n).await? {
-            Some(zresults) => {
+            Some((zresults, attempted)) => {
                 let mut z = spike_common::Samples::new();
                 let accepted = zresults.iter().filter(|r| r.accepted).count();
                 for r in &zresults {
                     z.push(r.dial_0rtt_ms);
                 }
+                report.stages.push(StageStat::new("dial_0rtt_ms", "ms", &z));
                 report
-                    .stages
-                    .push(StageStat::new("dial_0rtt_ms", "ms", &z));
-                report.notes.push(format!(
-                    "0rtt_accepted_count={accepted}/{}",
-                    zresults.len()
-                ));
+                    .notes
+                    .push(format!("0rtt_attempted_count={attempted}/{n}"));
+                report
+                    .notes
+                    .push(format!("0rtt_accepted_count={accepted}/{}", zresults.len()));
             }
             None => {
                 report
@@ -221,9 +225,10 @@ async fn run_connect_cmd(
         }
     }
 
-    report.notes.push(format!("elapsed_s={:.3}", start.elapsed().as_secs_f64()));
-    write_json(&out, &report)
-        .map_err(|e| format!("write report {}: {e}", out.display()))?;
+    report
+        .notes
+        .push(format!("elapsed_s={:.3}", start.elapsed().as_secs_f64()));
+    write_json(&out, &report).map_err(|e| format!("write report {}: {e}", out.display()))?;
     eprintln!(
         "iroh-probe ctrl connect: dial_ms p50={:?} p95={:?}; first_byte_ms p50={:?} p95={:?}; report at {}",
         dial.percentile(50.0),
@@ -250,15 +255,17 @@ async fn run_throughput_cmd(
     let addr = addr::decode_addr(&text)?;
     let ep = build_endpoint_opts(relay.clone(), false, windows).await?;
 
-    let (result, samples) =
+    let (result, samples, writer_errors) =
         throughput::run_throughput_report(&ep, &addr, streams, chunk_kb, seconds).await?;
 
     let mut report = make_report("throughput", network_label.as_deref());
+    report.notes.push(cli_args_note());
     report
         .stages
         .push(StageStat::new("throughput", "Mbps", &samples));
     report.notes.push(format!("streams={streams}"));
     report.notes.push(format!("chunk_kb={chunk_kb}"));
+    report.notes.push(format!("writer_errors={writer_errors}"));
     report.notes.push(format!("seconds={seconds}"));
     report.notes.push(format!(
         "total_mb={:.2}",
@@ -266,8 +273,7 @@ async fn run_throughput_cmd(
     ));
     report.notes.push(format!("relay={}", relay.as_label()));
     note_windows(&mut report.notes, &windows);
-    write_json(&out, &report)
-        .map_err(|e| format!("write report {}: {e}", out.display()))?;
+    write_json(&out, &report).map_err(|e| format!("write report {}: {e}", out.display()))?;
     eprintln!(
         "iroh-probe ctrl throughput: {} streams x {}KB chunk = {:.1} Mbps; report at {}",
         result.streams,
@@ -308,11 +314,7 @@ async fn main() {
             network_label,
             cmd,
         } => match cmd {
-            CtrlCmd::Connect {
-                n,
-                zero_rtt,
-                out,
-            } => {
+            CtrlCmd::Connect { n, zero_rtt, out } => {
                 run_connect_cmd(addr_file, relay, network_label, n, zero_rtt, out).await
             }
             CtrlCmd::Throughput {

@@ -4,8 +4,8 @@
 //! controller as bytes accepted by the local QUIC writer, which on a sink
 //! host with backpressure tracks the bytes the host actually read.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::task::JoinSet;
@@ -31,9 +31,12 @@ pub async fn run_throughput_report(
     streams: u32,
     chunk_kb: u32,
     seconds: u32,
-) -> Result<(ThroughputResult, Samples), String> {
+) -> Result<(ThroughputResult, Samples, u64), String> {
     if streams == 0 {
         return Err("streams must be at least 1".to_string());
+    }
+    if chunk_kb == 0 {
+        return Err("chunk_kb must be at least 1".to_string());
     }
     if seconds == 0 {
         return Err("seconds must be at least 1".to_string());
@@ -47,6 +50,7 @@ pub async fn run_throughput_report(
         .map_err(|e| format!("throughput dial: {e}"))?;
 
     let total = Arc::new(AtomicU64::new(0));
+    let writer_errors = Arc::new(AtomicU64::new(0));
     let start = Instant::now();
     let deadline = start + Duration::from_secs(u64::from(seconds));
 
@@ -55,12 +59,15 @@ pub async fn run_throughput_report(
         let conn = conn.clone();
         let chunk = chunk.clone();
         let total = total.clone();
+        let writer_errors = writer_errors.clone();
         tasks.spawn(async move {
             let Ok(mut send) = conn.open_uni().await else {
+                writer_errors.fetch_add(1, Ordering::Relaxed);
                 return;
             };
             while Instant::now() < deadline {
                 if send.write_all(&chunk).await.is_err() {
+                    writer_errors.fetch_add(1, Ordering::Relaxed);
                     break;
                 }
                 total.fetch_add(chunk.len() as u64, Ordering::Relaxed);
@@ -103,6 +110,7 @@ pub async fn run_throughput_report(
             chunk_kb,
         },
         samples,
+        writer_errors.load(Ordering::Relaxed),
     ))
 }
 
@@ -116,5 +124,5 @@ pub async fn run_throughput(
 ) -> Result<ThroughputResult, String> {
     run_throughput_report(ep, addr, streams, chunk_kb, seconds)
         .await
-        .map(|(result, _)| result)
+        .map(|(result, _, _)| result)
 }

@@ -3,10 +3,10 @@
 
 use std::time::Instant;
 
+use iroh::EndpointAddr;
 use iroh::endpoint::{
     ConnectOptions, Connection, OutgoingZeroRttConnection, VarInt, ZeroRttStatus,
 };
-use iroh::EndpointAddr;
 
 use crate::endpoint::{ALPN, ProbeEndpoint};
 
@@ -73,12 +73,15 @@ pub struct ZeroRttResult {
 /// without it, 0-RTT cannot even be attempted.
 ///
 /// Returns `Ok(None)` when `into_0rtt` could not be attempted on any dial
-/// (no resumption ticket), so the caller can record "not done".
+/// (no resumption ticket), so the caller can record "not done". Otherwise it
+/// returns the per-dial results plus the number of dials where `into_0rtt`
+/// was actually attempted (a dial whose `into_0rtt` handed back the plain
+/// `Connecting` was not attempted and is not in the results).
 pub async fn run_connect_0rtt(
     ep: &ProbeEndpoint,
     addr: &EndpointAddr,
     n: u32,
-) -> Result<Option<Vec<ZeroRttResult>>, String> {
+) -> Result<Option<(Vec<ZeroRttResult>, u32)>, String> {
     // Warm-up: seed the session ticket with one normal dial.
     {
         let conn = ep
@@ -91,6 +94,7 @@ pub async fn run_connect_0rtt(
     }
 
     let mut results = Vec::new();
+    let mut attempted = 0u32;
     for i in 0..n {
         let t0 = Instant::now();
         let connecting = ep
@@ -102,7 +106,10 @@ pub async fn run_connect_0rtt(
         // connection, or hands back the plain Connecting when 0-RTT cannot
         // even be attempted (e.g. no resumption ticket yet).
         let zconn = match connecting.into_0rtt() {
-            Ok(zconn) => zconn,
+            Ok(zconn) => {
+                attempted += 1;
+                zconn
+            }
             Err(connecting) => {
                 // Finish this dial normally; later dials may still attempt.
                 let conn = connecting
@@ -148,7 +155,7 @@ pub async fn run_connect_0rtt(
     if results.is_empty() {
         return Ok(None);
     }
-    Ok(Some(results))
+    Ok(Some((results, attempted)))
 }
 
 /// Sends the probe payload on a fresh uni stream and reads the host's echo.
@@ -160,8 +167,7 @@ async fn echo_round_trip(conn: &Connection) -> Result<(), String> {
     send.write_all(PROBE_PAYLOAD)
         .await
         .map_err(|e| format!("write probe: {e}"))?;
-    send.finish()
-        .map_err(|e| format!("finish probe: {e}"))?;
+    send.finish().map_err(|e| format!("finish probe: {e}"))?;
 
     read_echo(conn).await
 }

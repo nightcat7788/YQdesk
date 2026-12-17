@@ -18,13 +18,10 @@ async fn report_or_timeout(
     rx: &mut mpsc::UnboundedReceiver<StopReport>,
     limit: Duration,
 ) -> Option<StopReport> {
-    or(
-        async { rx.recv().await },
-        async {
-            tokio::time::sleep(limit).await;
-            None
-        },
-    )
+    or(async { rx.recv().await }, async {
+        tokio::time::sleep(limit).await;
+        None
+    })
     .await
 }
 
@@ -193,16 +190,21 @@ async fn stop_only_affects_the_stopped_stream() {
 
     // Assertion 1: stopped() for streams 1 and 2 resolves within 2 seconds
     // (reports may arrive in either order and carry the 1-based stream number
-    // from the payload tag).
+    // from the payload tag). The stop code must be the one the controller
+    // sent: STOP_CODE (0), so later tasks can rely on code semantics.
     let mut seen = Vec::new();
     for _ in [1usize, 2] {
         match report_or_timeout(&mut stopped_rx, TWO_SECONDS).await {
-            Some(rep) => seen.push(rep.0),
+            Some(rep) => seen.push(rep),
             None => panic!("no stopped() report within 2 seconds; got {seen:?}"),
         }
     }
     seen.sort_unstable();
-    assert_eq!(seen, vec![1, 2], "expected stop reports for streams 1 and 2");
+    assert_eq!(
+        seen,
+        vec![(1, Some(STOP_CODE as u64)), (2, Some(STOP_CODE as u64))],
+        "expected stop reports for streams 1 and 2 with stop code {STOP_CODE}"
+    );
 
     // Assertion 2: stopped() for streams 3 and 4 does NOT resolve within 2
     // seconds. `or` + timer: the timer branch must win (None).

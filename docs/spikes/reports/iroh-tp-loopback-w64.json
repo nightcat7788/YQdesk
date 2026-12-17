@@ -12,18 +12,22 @@
       "name": "throughput",
       "unit": "Mbps",
       "count": 10,
-      "p50": 305.8868885854258,
-      "p95": 355.5480927763191,
-      "p99": 369.43955798608675,
-      "mean": 307.21667203350955,
-      "max": 372.91242428852865
+      "p50": 1009.5736837172989,
+      "p95": 1177.6066711616486,
+      "p99": 1228.4160858749813,
+      "mean": 1049.0731269006453,
+      "max": 1241.1184395533144
     }
   ],
   "notes": [
+    "build profile: release",
+    "measured_at_system_ms=1797544320348.567",
+    "cli args: target\\release\\iroh-probe.exe ctrl --addr-file target/host.addr --relay disabled throughput --streams 4 --chunk-kb 256 --seconds 10 --recv-window-mb 64 --stream-window-mb 64 --max-streams 64 --out docs/spikes/reports/iroh-tp-loopback-w64.json",
     "streams=4",
     "chunk_kb=256",
+    "writer_errors=0",
     "seconds=10",
-    "total_mb=340.31",
+    "total_mb=1256.60",
     "relay=disabled",
     "recv_window_mb=Some(64) stream_window_mb=Some(64) max_streams=Some(64) (unset = probe default 64KiB per stream)"
   ]

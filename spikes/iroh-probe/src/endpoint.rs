@@ -3,7 +3,7 @@
 
 use std::str::FromStr;
 
-use iroh::endpoint::{presets, QuicTransportConfig, VarInt};
+use iroh::endpoint::{QuicTransportConfig, VarInt, presets};
 use iroh::{Endpoint, RelayMode, RelayUrl};
 
 /// The ALPN protocol the probe speaks. The host registers it when listening;

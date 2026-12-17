@@ -10,17 +10,30 @@ pub mod endpoint;
 pub mod host;
 pub mod scenarios;
 
-pub use endpoint::{build_endpoint, ProbeEndpoint, RelayOpt, ALPN};
+pub use endpoint::{ALPN, ProbeEndpoint, RelayOpt, build_endpoint};
 
 /// Report skeleton for a probe run. Without an explicit `--network-label`
 /// the run is two processes on the same machine, so the label defaults to
 /// `"loopback"`; such numbers must never be presented as network performance.
+///
+/// Every report records its build profile in the notes: performance numbers
+/// are only comparable between reports with the same profile.
 pub fn make_report(title: &str, network_label: Option<&str>) -> spike_common::Report {
     spike_common::Report {
         title: title.to_string(),
         env: spike_common::collect_env(),
         network_label: network_label.unwrap_or("loopback").to_string(),
         stages: Vec::new(),
-        notes: Vec::new(),
+        notes: vec![
+            format!(
+                "build profile: {}",
+                if cfg!(debug_assertions) {
+                    "debug"
+                } else {
+                    "release"
+                }
+            ),
+            format!("measured_at_system_ms={}", spike_common::system_time_ms()),
+        ],
     }
 }
