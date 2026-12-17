@@ -1,0 +1,49 @@
+{
+  "title": "media-loop synthetic 3072x1920",
+  "env": {
+    "cpu": "Intel(R) Core(TM) Ultra 5 225H",
+    "on_ac": true,
+    "os_build": "26300.10075",
+    "ram_gb": 31.49742889404297
+  },
+  "network_label": "none",
+  "stages": [
+    {
+      "name": "upload_bgra_ms",
+      "unit": "ms",
+      "count": 600,
+      "p50": 5.4013,
+      "p95": 7.564564999999998,
+      "p99": 9.150223999999998,
+      "mean": 5.574173666666667,
+      "max": 34.1113
+    },
+    {
+      "name": "readback_nv12_ms",
+      "unit": "ms",
+      "count": 600,
+      "p50": 6.53515,
+      "p95": 9.646014999999997,
+      "p99": 13.397707999999994,
+      "mean": 8.888883999999997,
+      "max": 1250.2561
+    },
+    {
+      "name": "readback_bgra_ms",
+      "unit": "ms",
+      "count": 600,
+      "p50": 13.817499999999999,
+      "p95": 19.948844999999995,
+      "p99": 24.904372999999996,
+      "mean": 14.391263999999993,
+      "max": 30.940700000000003
+    }
+  ],
+  "notes": [
+    "resolution: 3072x1920, frames: 600",
+    "render adapter: Intel(R) Arc(TM) 130T GPU (16GB) (vendor 0x8086)",
+    "power: AC",
+    "build profile: release",
+    "each stage's timer includes gpu_flush_and_wait, so values are full completion costs (CPU->GPU or GPU->CPU), not enqueue costs"
+  ]
+}
