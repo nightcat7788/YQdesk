@@ -9,8 +9,14 @@ use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_FLAG, D3D11_RESOURCE_MISC_
 fn pick_render_gpu_matches_primary_monitor() {
     let gpu = media_loop::d3d11::pick_render_gpu().unwrap();
     let name = String::from_utf16_lossy(&gpu.adapter.Description);
-    assert!(!name.contains("Basic Render") && !name.contains("Virtual"), "选中了 {name}");
-    assert_eq!(gpu.adapter.VendorId, 0x8086, "这台开发机上应是 Intel 核显，选中了 {name}");
+    assert!(
+        !name.contains("Basic Render") && !name.contains("Virtual"),
+        "选中了 {name}"
+    );
+    assert_eq!(
+        gpu.adapter.VendorId, 0x8086,
+        "这台开发机上应是 Intel 核显，选中了 {name}"
+    );
 }
 
 #[test]
@@ -38,7 +44,11 @@ fn gpu_flush_and_wait_actually_waits() {
     let b = media_loop::d3d11::create_nv12_texture(&gpu.device, 3840, 2160, none, misc).unwrap();
     let t0 = std::time::Instant::now();
     // SAFETY: both textures are valid NV12 resources of the same device.
-    for _ in 0..32 { unsafe { gpu.context.CopyResource(&b, &a); } }
+    for _ in 0..32 {
+        unsafe {
+            gpu.context.CopyResource(&b, &a);
+        }
+    }
     media_loop::gpu_wait::gpu_flush_and_wait(&gpu.context).unwrap();
     assert!(t0.elapsed().as_secs_f64() * 1000.0 > 0.05);
 }

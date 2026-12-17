@@ -9,16 +9,16 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_FEATURE_LEVEL_11_0,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
     D3D11_BIND_FLAG, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_FLAG, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_FLAG, D3D11_SDK_VERSION,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
-};
-use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ERROR_NOT_FOUND,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_FLAG, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+    ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ERROR_NOT_FOUND, IDXGIFactory1,
 };
 
 /// The render GPU: the device/context pair plus the adapter description
@@ -61,7 +61,11 @@ pub fn pick_render_gpu() -> windows::core::Result<Gpu> {
             }
             if drives_primary_display(&adapter)? {
                 let (device, context) = create_device(&adapter)?;
-                return Ok(Gpu { device, context, adapter: desc });
+                return Ok(Gpu {
+                    device,
+                    context,
+                    adapter: desc,
+                });
             }
             index += 1;
         }
@@ -74,8 +78,15 @@ pub fn pick_render_gpu() -> windows::core::Result<Gpu> {
 
 /// True when one of the adapter's outputs has desktop coordinates that
 /// contain the desktop origin (0,0) - i.e. it drives the primary monitor.
-fn drives_primary_display(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1) -> windows::core::Result<bool> {
-    let origin = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+fn drives_primary_display(
+    adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1,
+) -> windows::core::Result<bool> {
+    let origin = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
     let mut index = 0u32;
     unsafe {
         loop {
@@ -87,7 +98,8 @@ fn drives_primary_display(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter
             let desc = output.GetDesc()?;
             // Outputs not attached to the desktop carry a degenerate
             // (0,0,0,0) rect; only truly attached ones can own the origin.
-            if desc.AttachedToDesktop.as_bool() && rect_contains(&desc.DesktopCoordinates, &origin) {
+            if desc.AttachedToDesktop.as_bool() && rect_contains(&desc.DesktopCoordinates, &origin)
+            {
                 return Ok(true);
             }
             index += 1;
@@ -173,7 +185,10 @@ fn create_texture(
         MipLevels: 1,
         ArraySize: 1,
         Format: format,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: bind.0 as u32,
         CPUAccessFlags: 0,
@@ -195,7 +210,10 @@ pub fn upload_bytes(
     row_bytes: u32,
 ) -> windows::core::Result<()> {
     if row_bytes == 0 {
-        return Err(windows::core::Error::new(E_FAIL, "row_bytes must be nonzero"));
+        return Err(windows::core::Error::new(
+            E_FAIL,
+            "row_bytes must be nonzero",
+        ));
     }
     let depth_pitch = (data.len() as u32).div_ceil(row_bytes) * row_bytes;
     unsafe {
@@ -231,7 +249,10 @@ pub fn readback_bytes(
             MipLevels: 1,
             ArraySize: 1,
             Format: src_desc.Format,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Usage: D3D11_USAGE_STAGING,
             BindFlags: 0,
             CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,

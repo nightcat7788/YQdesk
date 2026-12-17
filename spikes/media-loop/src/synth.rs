@@ -7,8 +7,12 @@
 pub fn make_bgra_pattern(w: u32, h: u32, frame_no: u32) -> Vec<u8> {
     let (w, h) = (w as usize, h as usize);
     let mut buf = vec![0u8; w * h * 4];
-    let gx: Vec<u8> = (0..w).map(|x| ((x * 255) / w.saturating_sub(1).max(1)) as u8).collect();
-    let gy: Vec<u8> = (0..h).map(|y| ((y * 255) / h.saturating_sub(1).max(1)) as u8).collect();
+    let gx: Vec<u8> = (0..w)
+        .map(|x| ((x * 255) / w.saturating_sub(1).max(1)) as u8)
+        .collect();
+    let gy: Vec<u8> = (0..h)
+        .map(|y| ((y * 255) / h.saturating_sub(1).max(1)) as u8)
+        .collect();
     let sq = 64.min(w).min(h);
     let sx = ((frame_no as u64 * 13) as usize) % (w.saturating_sub(sq) + 1);
     let sy = ((frame_no as u64 * 7) as usize) % (h.saturating_sub(sq) + 1);
@@ -19,7 +23,11 @@ pub fn make_bgra_pattern(w: u32, h: u32, frame_no: u32) -> Vec<u8> {
             let px = (y * w + x) * 4;
             buf[px] = gx[x];
             buf[px + 1] = g;
-            buf[px + 2] = if ((x >> 6) ^ checker_row) & 1 == 1 { 90 } else { 30 };
+            buf[px + 2] = if ((x >> 6) ^ checker_row) & 1 == 1 {
+                90
+            } else {
+                30
+            };
             buf[px + 3] = 255;
         }
     }

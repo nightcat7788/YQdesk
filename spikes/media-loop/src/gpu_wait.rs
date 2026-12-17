@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11DeviceContext, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
+    D3D11_QUERY_DESC, D3D11_QUERY_EVENT, ID3D11DeviceContext,
 };
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 
@@ -13,14 +13,19 @@ use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
 pub fn gpu_flush_and_wait(context: &ID3D11DeviceContext) -> windows::core::Result<()> {
     let query = unsafe {
         context.Flush();
-        let desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
+        let desc = D3D11_QUERY_DESC {
+            Query: D3D11_QUERY_EVENT,
+            MiscFlags: 0,
+        };
         let device = context.GetDevice()?;
         let mut query = None;
         device.CreateQuery(&desc, Some(&mut query))?;
-        let query = query.ok_or_else(|| windows::core::Error::new(
-            windows::Win32::Foundation::E_FAIL,
-            "CreateQuery returned no query",
-        ))?;
+        let query = query.ok_or_else(|| {
+            windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "CreateQuery returned no query",
+            )
+        })?;
         context.End(&query);
         query
     };
