@@ -119,3 +119,58 @@ fn warp_adapter_lists_no_hardware_encoders() {
         );
     }
 }
+
+/// 管线化提交（`--mode encode-pipeline` 的核心循环）必须保持输出的数量与顺
+/// 序：120 帧、深度 4 —— 恰好 120 个输出，`frame_no` 0..119 按提交顺序到达，
+/// 第一帧是关键帧。
+#[test]
+#[ignore = "需要硬件编码器"]
+fn pipelined_encode_keeps_order_and_count() {
+    use media_loop::encoder::{Codec, EncoderConfig, MfEncoder, encode_pipelined};
+    let (w, h, n, depth) = (1920u32, 1080u32, 120u32, 4usize);
+    let gpu = media_loop::d3d11::pick_render_gpu().unwrap();
+    let (none, misc) = (D3D11_BIND_FLAG(0), D3D11_RESOURCE_MISC_FLAG(0));
+    // 与测量模式一致的纹理池：深度 8 + 3 备用，共 11 张，先上传后计时。
+    let pool: Vec<_> = (0..11)
+        .map(|_| media_loop::d3d11::create_nv12_texture(&gpu.device, w, h, none, misc).unwrap())
+        .collect();
+    for (i, tex) in pool.iter().enumerate() {
+        media_loop::d3d11::upload_bytes(
+            &gpu.context,
+            tex,
+            &media_loop::synth::make_nv12_pattern(w, h, i as u32),
+            w,
+        )
+        .unwrap();
+    }
+    let mut enc = MfEncoder::new(
+        &gpu,
+        &EncoderConfig {
+            codec: Codec::H264,
+            width: w,
+            height: h,
+            fps: 60,
+            bitrate_kbps: 6000,
+            gop: 30,
+        },
+    )
+    .unwrap();
+    let mut seen: Vec<(u64, bool)> = Vec::new();
+    let pass = encode_pipelined(
+        &mut enc,
+        &pool,
+        n as usize,
+        depth,
+        30,
+        &mut |_idx, frame| {
+            seen.push((frame.frame_no, frame.keyframe));
+        },
+    )
+    .unwrap();
+    assert_eq!(pass.outputs, n as usize, "必须恰好输出 120 帧");
+    assert_eq!(seen.len(), n as usize);
+    assert!(seen[0].1, "第一帧应是关键帧");
+    for (idx, (frame_no, _)) in seen.iter().enumerate() {
+        assert_eq!(*frame_no, idx as u64, "输出必须按提交顺序 0..119 到达");
+    }
+}

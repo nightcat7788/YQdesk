@@ -32,6 +32,7 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
         "synthetic" => run_synthetic(args),
         "convert" => color::run_convert(args),
         "encode" => media_loop::encoder::run_encode(args),
+        "encode-pipeline" => media_loop::encoder::run_encode_pipeline(args),
         other => return Err(format!("unknown mode {other:?}").into()),
     }
 }

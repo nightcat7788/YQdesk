@@ -57,6 +57,7 @@ use windows::core::{Interface, PWSTR};
 
 use crate::args::Args;
 use crate::d3d11::{self, Gpu};
+use crate::gpu_wait::gpu_flush_and_wait;
 use crate::synth;
 
 /// Adapter enumeration works through `MFTEnum2` with the
@@ -167,6 +168,11 @@ pub struct EncoderInfo {
 pub struct EncodedFrame {
     pub data: Vec<u8>,
     pub keyframe: bool,
+    /// Input frame number as the MFT echoed it back through the output
+    /// sample's timestamp (`sample_time / frame_ticks`); falls back to the
+    /// sequential output count when the MFT provides no usable timestamp.
+    /// Lets callers prove that outputs kept submission order.
+    pub frame_no: u64,
     pub submitted_at: Instant,
     pub ready_at: Instant,
 }
@@ -184,6 +190,9 @@ pub struct MfEncoder {
     codec_api: Option<ICodecAPI>,
     frame_ticks: i64,
     sample_time: i64,
+    /// Count of outputs produced so far; the fallback identity for
+    /// `EncodedFrame::frame_no` when the MFT echoes no timestamp.
+    output_seq: u64,
     submitted: VecDeque<Instant>,
     /// Frames already pulled out of the MFT but not yet returned to the
     /// caller; served before new output so none is ever lost.
@@ -371,6 +380,7 @@ impl MfEncoder {
                 output_type,
                 frame_ticks: (10_000_000i64 / cfg.fps.max(1) as i64),
                 sample_time: 0,
+                output_seq: 0,
                 submitted: VecDeque::new(),
                 pending: VecDeque::new(),
                 need_input: false,
@@ -490,6 +500,118 @@ impl MfEncoder {
         }
     }
 
+    /// Pipelined submission: waits (pumping events and taking every output
+    /// that becomes ready while waiting, so the MFT is never blocked on us)
+    /// until the MFT posts `METransformNeedInput`, then runs one
+    /// `ProcessInput`. Returns every output completed during the call —
+    /// frames already pulled into the pending queue first, then anything
+    /// that became ready alongside or right after this submission. The
+    /// caller stays responsible for pulling the remaining outstanding
+    /// outputs with `wait_output`. Unlike `encode`, this never stops to
+    /// deliver one output per submission, which is what lets several frames
+    /// be in flight at once.
+    pub fn submit(
+        &mut self,
+        nv12: &ID3D11Texture2D,
+        force_keyframe: bool,
+    ) -> Result<Vec<EncodedFrame>, String> {
+        if force_keyframe {
+            if let Some(api) = &self.codec_api {
+                codec_set_ui4(api, &CODECAPI_AVEncVideoForceKeyFrame, 1, "force keyframe");
+            }
+        }
+        let mut ready: Vec<EncodedFrame> = self.pending.drain(..).collect();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            self.pump_events()?;
+            if self.need_input {
+                break;
+            }
+            // The MFT will not post METransformNeedInput while output is
+            // pending, so take output while waiting or we deadlock.
+            if self.have_output {
+                self.have_output = false;
+                if let Some(frame) = self.take_output()? {
+                    ready.push(frame);
+                }
+                continue;
+            }
+            if Instant::now() >= deadline {
+                return Err("timed out waiting for METransformNeedInput".to_string());
+            }
+            std::thread::sleep(PIPELINE_POLL);
+        }
+        self.need_input = false;
+
+        unsafe {
+            // Wrap the GPU texture; no pixel ever crosses to the CPU here.
+            let buffer =
+                MFCreateDXGISurfaceBuffer(&<ID3D11Texture2D as Interface>::IID, nv12, 0, false)
+                    .map_err(err_string("MFCreateDXGISurfaceBuffer"))?;
+            let sample = MFCreateSample().map_err(err_string("MFCreateSample"))?;
+            sample
+                .AddBuffer(&buffer)
+                .map_err(err_string("IMFSample::AddBuffer"))?;
+            sample
+                .SetSampleTime(self.sample_time)
+                .map_err(err_string("SetSampleTime"))?;
+            sample
+                .SetSampleDuration(self.frame_ticks)
+                .map_err(err_string("SetSampleDuration"))?;
+            self.sample_time += self.frame_ticks;
+
+            let submitted_at = Instant::now();
+            self.transform
+                .ProcessInput(0, &sample, 0)
+                .map_err(err_string("ProcessInput"))?;
+            self.last_process_input_ms = now_ms(submitted_at);
+            self.submitted.push_back(submitted_at);
+        }
+
+        // Deliver whatever completed in the meantime immediately: latency is
+        // ready_at - submitted_at, so parking outputs in the MFT would
+        // inflate it and stall the MFT's output queue.
+        self.pump_events()?;
+        if self.have_output {
+            self.have_output = false;
+            if let Some(frame) = self.take_output()? {
+                ready.push(frame);
+            }
+        }
+        Ok(ready)
+    }
+
+    /// Blocks until one output is ready (or the timeout expires): pumps
+    /// events and pulls the output as soon as `METransformHaveOutput`
+    /// arrives. Serves frames already pulled into the pending queue first.
+    /// Returns `None` on timeout or once the MFT reports
+    /// `METransformDrainComplete` with nothing left to pull.
+    pub fn wait_output(&mut self, timeout: Duration) -> Result<Option<EncodedFrame>, String> {
+        if let Some(frame) = self.pending.pop_front() {
+            return Ok(Some(frame));
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.pump_events()?;
+            if self.have_output {
+                self.have_output = false;
+                match self.take_output()? {
+                    Some(frame) => return Ok(Some(frame)),
+                    // The type-change renegotiation path can eat the event;
+                    // keep waiting, the MFT will post the output again.
+                    None => continue,
+                }
+            }
+            if self.drain_complete && self.pending.is_empty() {
+                return Ok(None);
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(PIPELINE_POLL);
+        }
+    }
+
     /// Consumes all currently queued media events, setting the per-event
     /// readiness flags the submit/drain loops act on. Every `GetEvent` error
     /// except `MF_E_NO_EVENTS_AVAILABLE` (the empty queue) propagates: a real
@@ -551,6 +673,19 @@ impl MfEncoder {
                             .GetUINT32(&MFSampleExtension_CleanPoint)
                             .map(|v| v != 0)
                             .unwrap_or(false);
+                        // The input frame number this output answers: the MFT
+                        // echoes the input sample's timestamp, which we set to
+                        // frame_no * frame_ticks per submitted frame. When the
+                        // MFT gives no usable timestamp, fall back to the
+                        // sequential output count (order then trivially holds).
+                        let seq = self.output_seq;
+                        self.output_seq += 1;
+                        let frame_no = sample
+                            .GetSampleTime()
+                            .ok()
+                            .filter(|t| *t >= 0 && self.frame_ticks > 0)
+                            .map(|t| (t / self.frame_ticks) as u64)
+                            .unwrap_or(seq);
                         let contiguous = sample
                             .ConvertToContiguousBuffer()
                             .map_err(err_string("ConvertToContiguousBuffer"))?;
@@ -570,6 +705,7 @@ impl MfEncoder {
                         return Ok(Some(EncodedFrame {
                             data,
                             keyframe,
+                            frame_no,
                             submitted_at,
                             ready_at,
                         }));
@@ -970,6 +1106,365 @@ pub fn run_encode(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     println!("bitrate_kbps_actual: {bitrate_kbps_actual:.1}");
+    println!("report: {}", args.out.display());
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `--mode encode-pipeline`: pipelined throughput/latency driver.
+// ---------------------------------------------------------------------------
+
+/// Poll interval for the event-driven waits of the pipelined driver. Short
+/// enough to add at most a fraction of a millisecond of artificial delay to a
+/// frame's measured latency, long enough to keep the CPU mostly idle while
+/// the MFT works.
+const PIPELINE_POLL: Duration = Duration::from_micros(200);
+
+/// Statistics of one pipelined pass at a fixed app-side depth.
+pub struct PipelinePass {
+    /// Coded frames handed to the sink (== `frames` on success).
+    pub outputs: usize,
+    /// High-water mark of frames submitted but not yet delivered: how many
+    /// the MFT actually accepted at once, bounded by the app-side cap.
+    pub max_inflight: usize,
+    /// Just before the first `submit()` of the pass.
+    pub first_submit_at: Instant,
+    /// `ready_at` of the last frame delivered by the pass.
+    pub last_output_at: Instant,
+    /// Per output: `ready_at - submitted_at`, in milliseconds.
+    pub latency_ms: Samples,
+    /// Per submit: the `IMFTransform::ProcessInput` call cost, in ms.
+    pub submit_ms: Samples,
+    /// Outputs whose echoed frame number went backwards versus the previous
+    /// output (order violations; 0 means outputs kept submission order).
+    pub out_of_order: usize,
+    /// True when the tail had to be force-flushed with an explicit MFT drain
+    /// command because `wait_output` timed out with frames outstanding.
+    pub tail_drained: bool,
+}
+
+/// Hands one delivered output to the caller's sink and books it into the
+/// pass's statistics.
+fn deliver_output(
+    frame: EncodedFrame,
+    sink: &mut dyn FnMut(usize, &EncodedFrame),
+    pass: &mut PipelinePass,
+    returned: &mut usize,
+    prev_frame_no: &mut Option<u64>,
+) {
+    let ms = (frame.ready_at - frame.submitted_at).as_secs_f64() * 1000.0;
+    pass.latency_ms.push(ms);
+    if let Some(prev) = *prev_frame_no {
+        if frame.frame_no < prev {
+            pass.out_of_order += 1;
+        }
+    }
+    *prev_frame_no = Some(frame.frame_no);
+    pass.last_output_at = frame.ready_at;
+    sink(*returned, &frame);
+    *returned += 1;
+    pass.outputs += 1;
+}
+
+/// Waits for exactly one output of a frame known to be outstanding. If the
+/// MFT stops posting `METransformHaveOutput` while frames are still in
+/// flight, force-flushes the tail with the drain command (recorded in
+/// `pass.tail_drained`, so the throughput window stays honest).
+fn take_one_output(
+    encoder: &mut MfEncoder,
+    sink: &mut dyn FnMut(usize, &EncodedFrame),
+    pass: &mut PipelinePass,
+    returned: &mut usize,
+    prev_frame_no: &mut Option<u64>,
+) -> Result<(), String> {
+    match encoder.wait_output(Duration::from_secs(5))? {
+        Some(frame) => {
+            deliver_output(frame, sink, pass, returned, prev_frame_no);
+            Ok(())
+        }
+        None => {
+            pass.tail_drained = true;
+            let frame = encoder.drain(Duration::from_secs(5))?.ok_or_else(|| {
+                "encoder stalled: fewer outputs than frames submitted".to_string()
+            })?;
+            deliver_output(frame, sink, pass, returned, prev_frame_no);
+            Ok(())
+        }
+    }
+}
+
+/// Runs `frames` frames through `encoder` with an app-side pipeline cap of
+/// `depth`: submit the next frame whenever fewer than `depth` frames are
+/// outstanding, and take an output first once the cap is reached. The MFT's
+/// own `NeedInput` gating decides how many it really accepts; `depth` is only
+/// the app-side cap, and the high-water mark of frames actually in flight is
+/// reported in `PipelinePass::max_inflight`.
+///
+/// Textures are consumed round-robin (frame `i` takes
+/// `textures[i % textures.len()]`); the caller must have uploaded every
+/// texture before calling and must provide at least `depth + 3` so a texture
+/// is never resubmitted while the MFT may still hold it.
+///
+/// `force_keyframe_every` mirrors GOP keyframes: frame `i` asks for an IDR
+/// when `i % force_keyframe_every == 0` (0 or 1 disables forcing). Every
+/// delivered output goes to `sink` with its 0-based delivery index.
+pub fn encode_pipelined(
+    encoder: &mut MfEncoder,
+    textures: &[ID3D11Texture2D],
+    frames: usize,
+    depth: usize,
+    force_keyframe_every: u32,
+    sink: &mut dyn FnMut(usize, &EncodedFrame),
+) -> Result<PipelinePass, String> {
+    assert!(depth >= 1, "pipeline depth must be at least 1");
+    assert!(
+        textures.len() >= depth + 3,
+        "texture pool must hold at least depth + 3 textures (got {}, depth {depth})",
+        textures.len()
+    );
+
+    let mut pass = PipelinePass {
+        outputs: 0,
+        max_inflight: 0,
+        first_submit_at: Instant::now(),
+        last_output_at: Instant::now(),
+        latency_ms: Samples::new(),
+        submit_ms: Samples::new(),
+        out_of_order: 0,
+        tail_drained: false,
+    };
+    let mut prev_frame_no: Option<u64> = None;
+    let mut submitted = 0usize;
+    let mut returned = 0usize;
+
+    for i in 0..frames {
+        // Submission rule: submit whenever fewer than `depth` frames are
+        // outstanding. `submit` itself pumps events and delivers any output
+        // that becomes ready while waiting, so the MFT is never blocked on us.
+        if submitted - returned < depth {
+            if i == 0 {
+                pass.first_submit_at = Instant::now();
+            }
+            let force_keyframe = force_keyframe_every > 1 && (i as u32) % force_keyframe_every == 0;
+            for frame in encoder.submit(&textures[i % textures.len()], force_keyframe)? {
+                deliver_output(frame, sink, &mut pass, &mut returned, &mut prev_frame_no);
+            }
+            pass.submit_ms.push(encoder.last_process_input_ms);
+            submitted += 1;
+            pass.max_inflight = pass.max_inflight.max(submitted - returned);
+        }
+        // Cap reached: take an output before submitting anything else.
+        if submitted - returned >= depth {
+            take_one_output(encoder, sink, &mut pass, &mut returned, &mut prev_frame_no)?;
+        }
+    }
+    // Deliver the outstanding tail so `outputs` covers every submitted frame,
+    // still inside the throughput window (its end is the last output).
+    while returned < submitted {
+        take_one_output(encoder, sink, &mut pass, &mut returned, &mut prev_frame_no)?;
+    }
+    Ok(pass)
+}
+
+/// `--mode encode-pipeline`: hardware encoder throughput and latency with the
+/// pipeline full. One run measures the four pipeline depths 1, 2, 4 and 8 as
+/// separate stages of one report; each depth gets a fresh `MfEncoder` (MFT
+/// internal state reset), 30 untimed warm-up frames, then `--frames` timed
+/// frames fed exclusively from a pool of 11 pre-uploaded NV12 textures, so
+/// the timed region contains no pattern generation and no upload.
+pub fn run_encode_pipeline(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
+    let codec = Codec::parse(&args.codec)
+        .ok_or_else(|| format!("unknown codec {:?} (expected h264|hevc|av1)", args.codec))?;
+    let (w, h) = (args.width, args.height);
+    let fps = 60u32;
+    let gop = args.gop.max(1);
+    let warmup_frames = 30usize;
+    let depths = [1usize, 2, 4, 8];
+    let pool_size = 11usize; // depth 8 + 3 spare
+
+    let gpu = d3d11::pick_render_gpu()?;
+    let adapter = d3d11::adapter_name(&gpu.adapter);
+    println!("render gpu: {adapter}");
+
+    let available = MfEncoder::list_hardware(&gpu)?;
+    if available.is_empty() {
+        return Err("no hardware encoder found on the render GPU".into());
+    }
+    for info in &available {
+        println!("  hardware encoder: {} ({:?})", info.name, info.codec);
+    }
+    let Some(chosen) = available.iter().find(|e| e.codec == codec) else {
+        return Err(format!("no hardware {codec:?} encoder on the render GPU").into());
+    };
+    println!("using: {} ({codec:?})", chosen.name);
+
+    // Build and upload the texture pool before any timing. The timed loops
+    // below only feed pool textures, frame `i` taking texture `i % pool_size`;
+    // consecutive frames always differ because the moving block jumps, and
+    // with at most 8 frames in flight a texture is never resubmitted while
+    // the MFT may still hold it (11 = depth 8 + 3 spare).
+    let (none, misc) = (D3D11_BIND_FLAG(0), D3D11_RESOURCE_MISC_FLAG(0));
+    let pool: Vec<_> = (0..pool_size)
+        .map(|_| d3d11::create_nv12_texture(&gpu.device, w, h, none, misc))
+        .collect::<Result<_, _>>()?;
+    for (i, tex) in pool.iter().enumerate() {
+        let pattern = synth::make_nv12_pattern(w, h, i as u32);
+        d3d11::upload_bytes(&gpu.context, tex, &pattern, w)?;
+    }
+    gpu_flush_and_wait(&gpu.context)?;
+
+    let mut stages = Vec::new();
+    let mut notes = vec![
+        format!(
+            "command: {}",
+            std::env::args().collect::<Vec<_>>().join(" ")
+        ),
+        format!(
+            "resolution: {w}x{h}, timed frames per depth: {}, codec: {codec:?}, fps: {fps},              target bitrate: {} kbit/s CBR, gop: {gop}",
+            args.frames, args.bitrate_kbps
+        ),
+        format!("encoder: {} ({codec:?})", chosen.name),
+        format!(
+            "synthetic NV12 content cycles every {pool_size} frames              (media_loop::synth::make_nv12_pattern, i = 0..{pool_size}): the {pool_size} pool              textures are built and uploaded once before any timing, so the timed region              contains no pattern generation and no upload; pool = depth 8 + 3 spare so a              texture is never resubmitted while the MFT may still hold it"
+        ),
+        format!(
+            "per depth: fresh MfEncoder (MFT internal state reset), {warmup_frames} untimed              warm-up frames, then {} timed frames; submission rule: submit the next frame              whenever fewer than d frames are outstanding, take an output first once d are              outstanding; d is only the app-side cap, the MFT's own NeedInput gating decides              how many it really accepts (recorded as max_inflight_d{{d}})",
+            args.frames
+        ),
+        format!(
+            "encode_submit_ms_d{{d}} measures only the IMFTransform::ProcessInput call;              encode_latency_ms_d{{d}} spans submitted_at (just before ProcessInput) to              ready_at (after the coded bytes are copied out); throughput_fps_d{{d}} = timed              frames / wall time from the first submission to the last output"
+        ),
+    ];
+
+    for &d in &depths {
+        let mut encoder = MfEncoder::new(
+            &gpu,
+            &EncoderConfig {
+                codec,
+                width: w,
+                height: h,
+                fps,
+                bitrate_kbps: args.bitrate_kbps,
+                gop,
+            },
+        )?;
+
+        // Warm-up: same pipelined submission rule, untimed, samples discarded.
+        encode_pipelined(&mut encoder, &pool, warmup_frames, d, gop, &mut |_, _| {})?;
+
+        // Timed pass.
+        let mut frame_bytes = Samples::new();
+        let mut total_bytes = 0u64;
+        let mut echo_mismatch = 0usize;
+        let mut first_keyframe: Option<bool> = None;
+        let pass = encode_pipelined(
+            &mut encoder,
+            &pool,
+            args.frames as usize,
+            d,
+            gop,
+            &mut |idx, frame| {
+                if first_keyframe.is_none() {
+                    first_keyframe = Some(frame.keyframe);
+                }
+                if frame.frame_no != warmup_frames as u64 + idx as u64 {
+                    echo_mismatch += 1;
+                }
+                frame_bytes.push(frame.data.len() as f64);
+                total_bytes += frame.data.len() as u64;
+            },
+        )?;
+        drop(encoder);
+
+        let wall_s = (pass.last_output_at - pass.first_submit_at).as_secs_f64();
+        let throughput = pass.outputs as f64 / wall_s;
+        let bitrate_kbps_actual = total_bytes as f64 * 8.0 / 1000.0 / wall_s;
+        notes.push(format!(
+            "throughput_fps_d{d}: {throughput:.2} ({} frames / {wall_s:.3} s),              max_inflight_d{d}: {} (app-side cap {d}){}",
+            pass.outputs,
+            pass.max_inflight,
+            if pass.tail_drained {
+                ", tail flushed via MFT drain command"
+            } else {
+                ""
+            }
+        ));
+        notes.push(format!(
+            "depth {d}: latency p50 {:.3} ms / p95 {:.3} ms, submit p50 {:.3} ms, outputs {},              first frame keyframe {}, timestamp echo mismatches {}, actual bitrate              {bitrate_kbps_actual:.0} kbit/s over the throughput window",
+            pass.latency_ms.percentile(50.0).unwrap_or(0.0),
+            pass.latency_ms.percentile(95.0).unwrap_or(0.0),
+            pass.submit_ms.percentile(50.0).unwrap_or(0.0),
+            pass.outputs,
+            first_keyframe
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| "none".into()),
+            echo_mismatch,
+        ));
+        stages.push(StageStat::new(
+            &format!("encode_latency_ms_d{d}"),
+            "ms",
+            &pass.latency_ms,
+        ));
+        stages.push(StageStat::new(
+            &format!("encode_submit_ms_d{d}"),
+            "ms",
+            &pass.submit_ms,
+        ));
+        stages.push(StageStat::new(
+            &format!("frame_bytes_d{d}"),
+            "bytes",
+            &frame_bytes,
+        ));
+
+        println!(
+            "depth {d}: {throughput:.2} fps sustained, max_inflight {}, latency p50 {:.3} /              p95 {:.3} ms, submit p50 {:.3} ms",
+            pass.max_inflight,
+            pass.latency_ms.percentile(50.0).unwrap_or(0.0),
+            pass.latency_ms.percentile(95.0).unwrap_or(0.0),
+            pass.submit_ms.percentile(50.0).unwrap_or(0.0),
+        );
+    }
+
+    let env = collect_env();
+    let on_ac = env.get("on_ac").and_then(|v| v.as_bool()).unwrap_or(false);
+    notes.push(format!(
+        "power: {}",
+        if on_ac { "AC" } else { "battery or unknown" }
+    ));
+    notes.push(format!(
+        "build profile: {}",
+        if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        }
+    ));
+
+    let report = Report {
+        title: format!("media-loop encode-pipeline {codec:?} {w}x{h} (depths 1/2/4/8)"),
+        env,
+        network_label: "none".to_string(),
+        stages,
+        notes,
+    };
+    if let Some(parent) = args.out.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    write_json(&args.out, &report)?;
+
+    for stage in &report.stages {
+        println!(
+            "{:<24} n={} p50={:.3}{} p95={:.3}{} mean={:.3}{}",
+            stage.name,
+            stage.count,
+            stage.p50.unwrap_or(0.0),
+            stage.unit,
+            stage.p95.unwrap_or(0.0),
+            stage.unit,
+            stage.mean.unwrap_or(0.0),
+            stage.unit
+        );
+    }
     println!("report: {}", args.out.display());
     Ok(())
 }
