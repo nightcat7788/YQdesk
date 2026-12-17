@@ -12,6 +12,7 @@ use clap::Parser;
 use spike_common::{Report, Samples, StageStat, collect_env, now_ms, write_json};
 
 use media_loop::args::Args;
+use media_loop::color;
 use media_loop::d3d11;
 use media_loop::gpu_wait::gpu_flush_and_wait;
 use media_loop::synth;
@@ -29,6 +30,7 @@ fn main() {
 fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     match args.mode.as_str() {
         "synthetic" => run_synthetic(args),
+        "convert" => color::run_convert(args),
         other => return Err(format!("unknown mode {other:?}").into()),
     }
 }

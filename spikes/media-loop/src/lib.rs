@@ -2,6 +2,7 @@
 //! between GPU memory and CPU memory on the render GPU.
 
 pub mod args;
+pub mod color;
 pub mod d3d11;
 pub mod gpu_wait;
 pub mod synth;
