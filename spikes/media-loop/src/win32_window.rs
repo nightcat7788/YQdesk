@@ -30,10 +30,15 @@ pub struct Win32Window {
     /// The native window handle; the window is destroyed when this
     /// `Win32Window` is dropped.
     pub hwnd: HWND,
-    /// Client-area width in pixels (what a swap chain should cover).
+    /// The *requested* client-area width in pixels - what the swap chain
+    /// targets. The OS clamps the actual client area when this does not
+    /// fit the screen (`actual_client` reports what the window got;
+    /// `DXGI_SCALING_STRETCH` bridges the difference).
     pub width: u32,
-    /// Client-area height in pixels.
+    /// The *requested* client-area height in pixels.
     pub height: u32,
+    /// The client area the window actually received after any OS clamp.
+    actual_client: (u32, u32),
     class_name: &'static [u16],
     hinstance: HINSTANCE,
     state: *mut WindowState,
@@ -91,7 +96,15 @@ impl Win32Window {
             // requested size and `DXGI_SCALING_STRETCH` fits it to the
             // client area, so the measured stages are unaffected.
             let mut client = RECT::default();
-            GetClientRect(hwnd, &mut client).map_err(|e| format!("GetClientRect: {e}"))?;
+            if let Err(e) = GetClientRect(hwnd, &mut client) {
+                // `Self` was never constructed, so its `Drop` will not run;
+                // tear the window down by hand before bailing out.
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(hwnd);
+                let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), Some(hinstance));
+                drop(Box::from_raw(state));
+                return Err(format!("GetClientRect: {e}"));
+            }
             let client_w = (client.right - client.left) as u32;
             let client_h = (client.bottom - client.top) as u32;
             if client_w != width || client_h != height {
@@ -104,6 +117,7 @@ impl Win32Window {
 
             Ok(Self {
                 hwnd,
+                actual_client: (client_w, client_h),
                 width,
                 height,
                 class_name,
@@ -144,6 +158,12 @@ impl Win32Window {
             }
         }
         Ok(name)
+    }
+
+    /// The client area the window actually received, which the OS may have
+    /// clamped below the requested size on a smaller screen.
+    pub fn actual_client(&self) -> (u32, u32) {
+        self.actual_client
     }
 
     /// Dispatches the window's pending messages without blocking. Returns

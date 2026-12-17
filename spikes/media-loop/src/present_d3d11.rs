@@ -6,14 +6,16 @@
 //! measured against.
 //!
 //! Per frame the presenter runs `GetBuffer(0)` -> NV12->BGRA
-//! `VideoProcessorBlt` into the back buffer -> `Present1(0, 0)` (sync
-//! interval 0). The brief expected the loop to be paced near the display
-//! refresh by flip-model back-pressure; measured on this stack (Intel Arc
-//! 130T iGPU, Windows 11, DWM-composed window), `Present1` with sync
-//! interval 0 never blocks, so the loop runs as fast as synthesis + blt +
-//! present enqueue allow (~5-6 ms per 1080p frame) - the same qualitative
-//! behavior as the Slint/wgpu loop of Task 9. A display-paced loop would
-//! need sync interval 1 or a frame-latency waitable object.
+//! `VideoProcessorBlt` into the back buffer -> flush-and-wait (the import
+//! timestamp is completion-inclusive, like Task 9's) -> `Present1(0, 0)`
+//! (sync interval 0). The brief expected the loop to be paced near the
+//! display refresh by flip-model back-pressure; measured on this stack
+//! (Intel Arc 130T iGPU, Windows 11, DWM-composed window), `Present1`
+//! with sync interval 0 never blocks, so the loop runs as fast as
+//! synthesis + blt + flush-wait + present enqueue allow (~5-7 ms per
+//! 1080p frame) - the same qualitative behavior as the Slint/wgpu loop of
+//! Task 9. A display-paced loop would need sync interval 1 or a
+//! frame-latency waitable object.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -121,10 +123,12 @@ impl D3d11Presenter {
     }
 
     /// Converts `nv12` into the swap chain's current back buffer (a GPU-side
-    /// video-processor blt, no CPU involvement) and presents it. Both stages
-    /// are enqueue costs on this path: the blt is only flushed when the
-    /// screenshot needs finished pixels, and the present is handed to DXGI,
-    /// where flip-model back-pressure provides the frame pacing.
+    /// video-processor blt, no CPU involvement) and presents it. The import
+    /// stage is a completion cost, matching Task 9's definition: the timer
+    /// stops after a flush-and-wait, so the blt has finished on the GPU when
+    /// the timestamp is taken. The submit stage is the `Present1` call;
+    /// with sync interval 0 it returned without ever blocking in
+    /// measurement, so the loop is not paced by the display (module doc).
     pub fn present(&mut self, nv12: &ID3D11Texture2D) -> Result<PresentTiming, String> {
         let t0 = Instant::now();
         let back_buffer: ID3D11Texture2D =
@@ -132,11 +136,17 @@ impl D3d11Presenter {
         self.converter
             .nv12_to_bgra(&self.context, nv12, &back_buffer, self.width, self.height)
             .map_err(|e| format!("nv12->bgra blt: {e}"))?;
+        // The same CPU-side barrier the Slint route pays inside its import
+        // stage: wait until the blt has finished so the import timestamp is
+        // completion-inclusive (and the back buffer is known-ready when
+        // Present1 hands it to DXGI).
+        gpu_flush_and_wait(&self.context).map_err(|e| format!("d3d11 flush: {e}"))?;
         let import_or_upload_ms = now_ms(t0);
 
         let t1 = Instant::now();
-        // Sync interval 0: no vsync wait inside Present1 itself; the pacing
-        // comes from DXGI blocking once the flip queue is full.
+        // Sync interval 0: measured on this stack Present1 returns without
+        // waiting on the compositor, so this stage is an enqueue cost and
+        // the loop is not display-paced.
         let params = DXGI_PRESENT_PARAMETERS::default();
         unsafe { self.swap_chain.Present1(0, DXGI_PRESENT(0), &params) }
             .ok()
@@ -153,6 +163,17 @@ impl D3d11Presenter {
     /// True while the presenter's window is still open.
     pub fn pump_events(&mut self) -> bool {
         self.window.pump_events()
+    }
+
+    /// The window's actual client area when the OS clamped it below the
+    /// requested swap-chain size (`None` when they match).
+    pub fn clamped_client(&self) -> Option<(u32, u32)> {
+        let (cw, ch) = self.window.actual_client();
+        if cw != self.width || ch != self.height {
+            Some((cw, ch))
+        } else {
+            None
+        }
     }
 
     /// Captures the presenter's own window through WGC (the single-frame

@@ -176,8 +176,10 @@ render GPU straight into the swap chain's back buffer and shown with
   hop, then `QueryInterface` to `IDXGIFactory2`), `CreateSwapChainForHwnd`
   with `DXGI_FORMAT_B8G8R8A8_UNORM`, `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL`, 2
   buffers, `DXGI_SCALING_STRETCH`. Per frame: `GetBuffer(0)` →
-  `nv12_to_bgra` blt into the back buffer → `Present1(0, 0)`. Both stages
-  are enqueue costs; no flush inside the timed path. `screenshot` reuses
+  `nv12_to_bgra` blt into the back buffer → `gpu_flush_and_wait` (the
+  import timestamp is completion-inclusive, matching Task 9's import
+  definition) → `Present1(0, 0)` (enqueue; measured to never block on the
+  compositor at sync interval 0). `screenshot` reuses
   `capture_window::capture_window` (Task 3's single-frame WGC capture) on
   the presenter's own HWND after a `gpu_flush_and_wait`.
 - `present.rs`: `Presenter::D3d11(D3d11Presenter)`; `--present d3d11`
@@ -233,34 +235,48 @@ cargo test -p media-loop -- --ignored d3d11_presenter
 Report: `docs/spikes/reports/present-d3d11.json`. Count: **600 frames**
 (10 s x 60 fps target; the run itself finished in ~3.3 s because the loop
 is not display-paced, see below). Render adapter: Intel(R) Arc(TM) 130T
-GPU (16GB), vendor 0x8086.
+GPU (16GB), vendor 0x8086. The screen clamped the window's client area to
+1540x941; the swap chain stayed 1920x1080 and `DXGI_SCALING_STRETCH` fits
+it to the window, so the timed stages (blt and present on the full
+1920x1080 back buffer) measure the intended workload.
 
 | stage | n | p50 (ms) | p95 (ms) | p99 (ms) | mean (ms) |
 |---|---|---|---|---|---|
-| `present_import_ms` | 600 | 0.628 | 1.019 | 1.421 | 0.670 |
-| `present_submit_ms` | 600 | 0.166 | 0.326 | 0.618 | 0.195 |
-| `present_call_ms` | 600 | 0.813 | 1.299 | 1.821 | 0.866 |
-| `present_interval_ms` | 599 | 5.087 | 9.574 | 10.524 | 5.849 |
+| `present_import_ms` | 600 | 0.705 | 1.077 | 1.207 | 0.735 |
+| `present_submit_ms` | 600 | 0.189 | 0.340 | 0.721 | 0.213 |
+| `present_call_ms` | 600 | 0.908 | 1.330 | 1.694 | 0.951 |
+| `present_interval_ms` | 599 | 5.312 | 9.793 | 10.496 | 6.093 |
 
 `zero_copy: true`. Side-by-side with Task 9's wgpu+Slint row (same
 machine, same 1920x1080 synthetic source, both release, both under
-concurrent load — import and call medians):
+concurrent load). Both routes' `present_import_ms` are completion costs —
+conversion blt plus a wait for the GPU to finish it — so the import
+medians are directly comparable:
 
 | route | `present_import_ms` p50 | `present_call_ms` p50 | `present_interval_ms` p50 | vsync-paced? |
 |---|---|---|---|---|
 | Task 9 wgpu + Slint (`HalDx12Shared`) | 0.619 ms | 0.623 ms | 4.962 ms | no (~5 ms) |
-| Task 10 D3D11 flip direct | 0.628 ms | 0.813 ms | 5.087 ms | no (~5 ms) |
+| Task 10 D3D11 flip direct | 0.705 ms | 0.908 ms | 5.312 ms | no (~5 ms) |
 
 Headline finding: the brief expected `present_interval_ms` to sit near
 16.7 ms here (flip-model back-pressure pacing the loop). It does not:
 with sync interval 0 into a DWM-composed window, `Present1` returns
-without ever blocking (`present_submit_ms` p50 = 0.166 ms), so the loop
-runs free at a ~5.1 ms median — qualitatively the same as the Slint loop.
+without ever blocking (`present_submit_ms` p50 = 0.189 ms), so the loop
+runs free at a ~5.3 ms median — qualitatively the same as the Slint loop.
 The plan's 16.7 ms applies only to a display-bound loop; getting there
 needs sync interval 1 or a `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`
-pacing hook (future work). Within the present call itself, the D3D11
-route is ~0.19 ms slower in median than Slint's handoff route
-(0.813 vs 0.623 ms): Slint's import already pays the flush-wait +
-wgpu poll inside its import stage, while the D3D11 route defers all GPU
-completion to DXGI (import = blt enqueue only, 0.628 ms, essentially the
-same blt cost Slint measured before its barrier).
+pacing hook (future work).
+
+Comparison, re-derived after the import fix (the first version of this
+section compared an enqueue-only D3D11 import against Task 9's
+completion-inclusive import — invalid, replaced by the numbers above):
+with both imports completion-inclusive, the direct route's whole present
+call is ~0.29 ms slower in median than Slint's (0.908 vs 0.623 ms). The
+difference is the extra work the D3D11 route does that Task 9 defers:
+its flush-wait covers the *blt itself* finishing on the GPU before the
+timestamp, and then `Present1` re-serializes against that finished blt,
+where Slint's route folds the barrier into the wgpu poll it already had
+to pay. Even so the two routes land within ~0.1 ms on the import stage
+(0.705 vs 0.619 ms) — the NV12→BGRA conversion plus completion costs
+about the same on either path, and the direct route removes the wgpu
+import, the UI thread and the cross-API sync entirely.

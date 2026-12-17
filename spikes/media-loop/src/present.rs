@@ -190,13 +190,26 @@ pub fn run_present(args: &Args) -> Result<(), Box<dyn Error>> {
         "d3d11" => {
             let p = D3d11Presenter::new(&gpu, w, h)?;
             println!("present route: D3D11 flip-model swap chain, zero_copy=true");
-            let notes = vec![
+            // If the screen clamped the window below the requested frame,
+            // record what the window actually got (the swap chain keeps the
+            // requested size; DXGI_SCALING_STRETCH bridges the difference).
+            let mut notes = Vec::new();
+            if let Some((cw, ch)) = p.clamped_client() {
+                notes.push(format!(
+                    "window client area clamped by the screen to {cw}x{ch}; \
+                     the swap chain keeps {w}x{h} and DXGI_SCALING_STRETCH \
+                     fits it to the window"
+                ));
+            }
+            notes.extend([
                 "measured under concurrent load: other build/test agents were \
                  running on this machine during the run"
                     .to_string(),
                 "present_import_ms covers the NV12->BGRA video-processor blt \
-                 into the swap chain back buffer (GetBuffer(0) each frame); \
-                 enqueue cost, no flush or readback inside the timed stage"
+                 into the swap chain back buffer (GetBuffer(0) each frame) \
+                 plus a D3D11 flush-and-wait, so like the Slint route it is \
+                 a completion cost: the blt has finished on the GPU when the \
+                 import timestamp is taken"
                     .to_string(),
                 "present_submit_ms is the duration of the \
                  IDXGISwapChain1::Present1(0, 0) call (sync interval 0); \
@@ -220,7 +233,7 @@ pub fn run_present(args: &Args) -> Result<(), Box<dyn Error>> {
                  -> BGRA back buffer -> flip-model present, all on one D3D11 \
                  device, so no cross-API sync exists here at all"
                     .to_string(),
-            ];
+            ]);
             (
                 Presenter::D3d11(p),
                 format!("media-loop present d3d11 {w}x{h}"),
