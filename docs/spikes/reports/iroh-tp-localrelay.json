@@ -1,0 +1,36 @@
+{
+  "title": "throughput",
+  "env": {
+    "cpu": "Intel(R) Core(TM) Ultra 5 225H",
+    "on_ac": true,
+    "os_build": "26300.10075",
+    "ram_gb": 31.49742889404297
+  },
+  "network_label": "local-relay",
+  "stages": [
+    {
+      "name": "throughput",
+      "unit": "Mbps",
+      "count": 10,
+      "p50": 1230.0340655855916,
+      "p95": 1251.2746316649416,
+      "p99": 1252.4346519051503,
+      "mean": 1180.5383609366133,
+      "max": 1252.7246569652025
+    }
+  ],
+  "notes": [
+    "build profile: release",
+    "measured_at_system_ms=1797551580233.9915",
+    "cli args: C:\\YQwork\\YQdesk\\.worktrees\\iroh\\target\\release\\iroh-probe.exe ctrl --addr-file target/host-lr-sink.addr --relay http://[::1]:3340 --relay-only --network-label local-relay throughput --streams 4 --chunk-kb 256 --seconds 10 --out docs/spikes/reports/iroh-tp-localrelay.json",
+    "streams=4",
+    "chunk_kb=256",
+    "writer_errors=0",
+    "seconds=10",
+    "total_mb=1515.48",
+    "relay=custom:http://[::1]:3340",
+    "relay_only=true",
+    "via_relay=true",
+    "recv_window_mb=None stream_window_mb=None max_streams=None (unset = probe default 64KiB per stream)"
+  ]
+}

@@ -1,0 +1,36 @@
+{
+  "title": "throughput",
+  "env": {
+    "cpu": "Intel(R) Core(TM) Ultra 5 225H",
+    "on_ac": true,
+    "os_build": "26300.10075",
+    "ram_gb": 31.49742889404297
+  },
+  "network_label": "n0-relay",
+  "stages": [
+    {
+      "name": "throughput",
+      "unit": "Mbps",
+      "count": 20,
+      "p50": 1016.0830333661982,
+      "p95": 1069.217161019063,
+      "p99": 1071.0802650507771,
+      "mean": 996.8319499688299,
+      "max": 1071.5460410587057
+    }
+  ],
+  "notes": [
+    "build profile: release",
+    "measured_at_system_ms=1797551707596.0159",
+    "cli args: C:\\YQwork\\YQdesk\\.worktrees\\iroh\\target\\release\\iroh-probe.exe ctrl --addr-file target/host-n0-sink.addr --relay default --relay-only --network-label n0-relay throughput --streams 4 --chunk-kb 256 --seconds 20 --out docs/spikes/reports/iroh-tp-n0relay.json",
+    "streams=4",
+    "chunk_kb=256",
+    "writer_errors=0",
+    "seconds=20",
+    "total_mb=2655.31",
+    "relay=default",
+    "relay_only=true",
+    "via_relay=true",
+    "recv_window_mb=None stream_window_mb=None max_streams=None (unset = probe default 64KiB per stream)"
+  ]
+}
