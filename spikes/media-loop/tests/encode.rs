@@ -67,3 +67,55 @@ fn encodes_120_frames_at_about_the_requested_bitrate() {
         "实际码率 {kbps} kbps，目标 6000"
     );
 }
+
+/// 负面证明：适配器过滤（`MFTEnum2` + `MFT_ENUM_ADAPTER_LUID`）确实生效。
+/// WARP 是软件适配器，其上没有任何硬件编码器 MFT，`list_hardware` 必须返回
+/// 空表（Task 7 review Minor 3）。
+#[test]
+#[ignore = "需要构造 WARP 适配器的 D3D11 设备"]
+fn warp_adapter_lists_no_hardware_encoders() {
+    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0};
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+        ID3D11DeviceContext,
+    };
+    use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIAdapter1, IDXGIDevice};
+    use windows::core::Interface;
+
+    unsafe {
+        let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        let mut level = Default::default();
+        let no_adapter: Option<&IDXGIAdapter> = None;
+        D3D11CreateDevice(
+            no_adapter,
+            D3D_DRIVER_TYPE_WARP,
+            Default::default(),
+            D3D11_CREATE_DEVICE_FLAG(0),
+            Some(&[D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            Some(&mut level),
+            Some(&mut context),
+        )
+        .unwrap();
+        let device = device.unwrap();
+        let context = context.unwrap();
+        let dxgi: IDXGIDevice = device.cast().unwrap();
+        let adapter_base: IDXGIAdapter = dxgi.GetAdapter().unwrap();
+        let adapter: IDXGIAdapter1 = adapter_base.cast().unwrap();
+        let desc = adapter.GetDesc1().unwrap();
+        let gpu = media_loop::d3d11::Gpu {
+            device,
+            context,
+            adapter: desc,
+        };
+        let list = media_loop::encoder::MfEncoder::list_hardware(&gpu).unwrap();
+        assert!(
+            list.is_empty(),
+            "WARP 适配器 ({}) 上不应列到任何硬件编码器: {:?}",
+            media_loop::d3d11::adapter_name(&gpu.adapter),
+            list.iter().map(|e| &e.name).collect::<Vec<_>>()
+        );
+    }
+}

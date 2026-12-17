@@ -399,7 +399,7 @@ impl MfEncoder {
         }
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            self.pump_events();
+            self.pump_events()?;
             if self.need_input {
                 break;
             }
@@ -445,7 +445,7 @@ impl MfEncoder {
         }
 
         // Grab output that has become ready in the meantime.
-        self.pump_events();
+        self.pump_events()?;
         if self.have_output {
             self.have_output = false;
             if let Some(frame) = self.take_output()? {
@@ -475,7 +475,7 @@ impl MfEncoder {
             if let Some(frame) = self.pending.pop_front() {
                 return Ok(Some(frame));
             }
-            self.pump_events();
+            self.pump_events()?;
             if self.have_output {
                 self.have_output = false;
                 return self.take_output();
@@ -491,8 +491,11 @@ impl MfEncoder {
     }
 
     /// Consumes all currently queued media events, setting the per-event
-    /// readiness flags the submit/drain loops act on.
-    fn pump_events(&mut self) {
+    /// readiness flags the submit/drain loops act on. Every `GetEvent` error
+    /// except `MF_E_NO_EVENTS_AVAILABLE` (the empty queue) propagates: a real
+    /// event-generator error must surface to the caller instead of burning
+    /// its timeout and surfacing as a bogus "timed out waiting for NeedInput".
+    fn pump_events(&mut self) -> Result<(), String> {
         unsafe {
             loop {
                 match self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
@@ -507,10 +510,11 @@ impl MfEncoder {
                         }
                     }
                     Err(err) if err.code() == MF_E_NO_EVENTS_AVAILABLE => break,
-                    Err(_) => break,
+                    Err(err) => return Err(format!("GetEvent: {err}")),
                 }
             }
         }
+        Ok(())
     }
 
     /// Runs one `ProcessOutput` and copies the coded bytes out of the output
@@ -521,20 +525,60 @@ impl MfEncoder {
     fn take_output(&mut self) -> Result<Option<EncodedFrame>, String> {
         unsafe {
             let mut retries = 0u32;
-            let buffers = loop {
+            loop {
                 let mut buffers = [MFT_OUTPUT_DATA_BUFFER::default()];
                 if !self.mft_provides_output_samples {
                     buffers[0].pSample =
                         core::mem::ManuallyDrop::new(Some(self.make_output_sample()?));
                 }
                 let mut status = 0u32;
-                match self.transform.ProcessOutput(0, &mut buffers, &mut status) {
-                    Ok(()) => break buffers,
+                let result = self.transform.ProcessOutput(0, &mut buffers, &mut status);
+                // Whatever ProcessOutput returned, take the sample back out of
+                // the ManuallyDrop first: the client-provided sample (or the
+                // MFT-provided one, if the MFT filled it in before failing)
+                // must be released on every error path too, not only on
+                // success. Dropping it at the end of an arm releases it.
+                let sample = core::mem::ManuallyDrop::take(&mut buffers[0].pSample);
+                match result {
+                    Ok(()) => {
+                        if buffers[0].dwStatus & MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE.0 as u32 != 0
+                        {
+                            return Err("encoder changed its output type mid-stream".to_string());
+                        }
+                        let sample: IMFSample =
+                            sample.ok_or("ProcessOutput returned no output sample")?;
+                        let keyframe = sample
+                            .GetUINT32(&MFSampleExtension_CleanPoint)
+                            .map(|v| v != 0)
+                            .unwrap_or(false);
+                        let contiguous = sample
+                            .ConvertToContiguousBuffer()
+                            .map_err(err_string("ConvertToContiguousBuffer"))?;
+                        let mut ptr = std::ptr::null_mut::<u8>();
+                        let mut max_len = 0u32;
+                        let mut cur_len = 0u32;
+                        contiguous
+                            .Lock(&mut ptr, Some(&mut max_len), Some(&mut cur_len))
+                            .map_err(err_string("IMFMediaBuffer::Lock"))?;
+                        let mut data = vec![0u8; cur_len as usize];
+                        data.copy_from_slice(std::slice::from_raw_parts(ptr, cur_len as usize));
+                        contiguous
+                            .Unlock()
+                            .map_err(err_string("IMFMediaBuffer::Unlock"))?;
+                        let ready_at = Instant::now();
+                        let submitted_at = self.submitted.pop_front().unwrap_or(ready_at);
+                        return Ok(Some(EncodedFrame {
+                            data,
+                            keyframe,
+                            submitted_at,
+                            ready_at,
+                        }));
+                    }
                     Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
                     Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE && retries < 4 => {
                         retries += 1;
                         self.renegotiate_output_type()?;
-                        self.pump_events();
+                        self.pump_events()?;
                         if !self.have_output {
                             return Ok(None);
                         }
@@ -542,39 +586,7 @@ impl MfEncoder {
                     }
                     Err(err) => return Err(format!("ProcessOutput: {err}")),
                 }
-            };
-            if buffers[0].dwStatus & MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE.0 as u32 != 0 {
-                return Err("encoder changed its output type mid-stream".to_string());
             }
-            let [output] = buffers;
-            let sample: IMFSample = core::mem::ManuallyDrop::into_inner(output.pSample)
-                .ok_or("ProcessOutput returned no output sample")?;
-            let keyframe = sample
-                .GetUINT32(&MFSampleExtension_CleanPoint)
-                .map(|v| v != 0)
-                .unwrap_or(false);
-            let contiguous = sample
-                .ConvertToContiguousBuffer()
-                .map_err(err_string("ConvertToContiguousBuffer"))?;
-            let mut ptr = std::ptr::null_mut::<u8>();
-            let mut max_len = 0u32;
-            let mut cur_len = 0u32;
-            contiguous
-                .Lock(&mut ptr, Some(&mut max_len), Some(&mut cur_len))
-                .map_err(err_string("IMFMediaBuffer::Lock"))?;
-            let mut data = vec![0u8; cur_len as usize];
-            data.copy_from_slice(std::slice::from_raw_parts(ptr, cur_len as usize));
-            contiguous
-                .Unlock()
-                .map_err(err_string("IMFMediaBuffer::Unlock"))?;
-            let ready_at = Instant::now();
-            let submitted_at = self.submitted.pop_front().unwrap_or(ready_at);
-            Ok(Some(EncodedFrame {
-                data,
-                keyframe,
-                submitted_at,
-                ready_at,
-            }))
         }
     }
 
@@ -692,9 +704,13 @@ fn enumerate_hardware_encoders(gpu: &Gpu, codec: Codec) -> Result<Vec<IMFActivat
             return Ok(Vec::new());
         }
         let slice = std::slice::from_raw_parts(activations, count as usize);
+        // MFTEnum2 hands out each IMFActivate already AddRef'd for the caller:
+        // transfer that reference out of the array (ptr::read) instead of
+        // cloning it, which would leak the reference held by the array slot
+        // (CoTaskMemFree below frees only the array memory, not the COM refs).
         let out: Vec<IMFActivate> = slice
             .iter()
-            .filter_map(|slot| slot.as_ref().cloned())
+            .filter_map(|slot| std::ptr::read(slot))
             .collect();
         CoTaskMemFree(Some(activations.cast()));
         Ok(out)
