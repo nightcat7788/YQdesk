@@ -45,3 +45,22 @@ fn frame_latency_is_sane() {
         latency.percentile(50.0)
     );
 }
+
+#[test]
+#[ignore = "需要桌面会话和显卡"]
+fn dxgi_returns_none_on_static_screen() {
+    // 不开动画窗口。屏幕静止时桌面复制不应产帧。屏幕上可能有光标闪烁之类的干扰，所以试 10 次，至少 8 次应是没有帧。
+    let gpu = media_loop::d3d11::pick_render_gpu().unwrap();
+    let mut cap = media_loop::capture_dxgi::DxgiCapture::new(&gpu, 0).unwrap();
+    let mut none = 0;
+    for _ in 0..10 {
+        if cap
+            .next_frame(std::time::Duration::from_millis(200))
+            .unwrap()
+            .is_none()
+        {
+            none += 1;
+        }
+    }
+    assert!(none >= 8, "静止画面下 10 次里有 {} 次拿到了帧", 10 - none);
+}
