@@ -8,7 +8,7 @@ use spike_common::{StageStat, write_json};
 
 use iroh_probe::endpoint::{RelayOpt, TransportWindows, build_endpoint_on, build_endpoint_opts};
 use iroh_probe::host::{HostConfig, HostScenario, run_host, run_scenario_host};
-use iroh_probe::scenarios::{connect, datagram, priority, stop, throughput};
+use iroh_probe::scenarios::{connect, datagram, priority, stop, switch, throughput};
 use iroh_probe::{addr, make_report};
 
 #[derive(Parser)]
@@ -56,10 +56,11 @@ enum Cmd {
         /// Defaults to "0.0.0.0:0" (all IPv4 interfaces, random port).
         #[arg(long, default_value = "0.0.0.0:0")]
         bind_addr: String,
-        /// Task 13 measurement scenario: `priority`, `stop`, or `datagram`.
-        /// Replaces the echo/sink modes; every connection is then driven by
-        /// the scenario's command bi stream from the controller.
-        #[arg(long, value_parser = ["priority", "stop", "datagram"])]
+        /// Task 13 measurement scenario: `priority`, `stop`, `datagram`, or
+        /// `switch` (Task 14). Replaces the echo/sink modes; every connection
+        /// is then driven by the scenario's command bi stream from the
+        /// controller.
+        #[arg(long, value_parser = ["priority", "stop", "datagram", "switch"])]
         scenario: Option<String>,
     },
     /// Run the probe controller (控制端) against a host address file.
@@ -70,6 +71,11 @@ enum Cmd {
         /// Relay mode: `default`, `disabled`, or a relay URL.
         #[arg(long, value_parser, default_value = "disabled")]
         relay: RelayOpt,
+        /// Strip every direct address from the dialled address so the
+        /// connection is forced through a relay. Requires the host address
+        /// to carry a relay URL (start the host with `--relay`).
+        #[arg(long)]
+        relay_only: bool,
         /// Label for the network in reports (defaults to "loopback").
         #[arg(long)]
         network_label: Option<String>,
@@ -157,6 +163,18 @@ enum CtrlCmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Measure session survival across a network switch: the host sends a
+    /// timestamped message every 10 ms; run `tools/switch-network.ps1`
+    /// mid-run from another terminal to disable and re-enable the wired
+    /// adapter. Gaps between consecutive arrivals are accounted per message.
+    Switch {
+        /// Duration of the run, in seconds.
+        #[arg(long, default_value_t = 60)]
+        seconds: u32,
+        /// Output report JSON path.
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 fn windows_from(
@@ -179,6 +197,20 @@ fn cli_args_note() -> String {
     )
 }
 
+/// Applies `--relay-only` to a decoded host address: strips every direct
+/// address so the dial is forced through a relay. Errors when the address
+/// has no relay URL at all (see `addr::force_relay_only`).
+fn apply_relay_only(
+    addr: iroh::EndpointAddr,
+    relay_only: bool,
+) -> Result<iroh::EndpointAddr, String> {
+    if relay_only {
+        addr::force_relay_only(addr)
+    } else {
+        Ok(addr)
+    }
+}
+
 fn note_windows(notes: &mut Vec<String>, windows: &TransportWindows) {
     notes.push(format!(
         "recv_window_mb={:?} stream_window_mb={:?} max_streams={:?} (unset = probe default 64KiB per stream)",
@@ -195,7 +227,14 @@ async fn run_host_cmd(
     bind_addr: String,
     scenario: Option<String>,
 ) -> Result<(), String> {
-    let ep = build_endpoint_on(relay, true, windows, Some(&bind_addr)).await?;
+    let ep = build_endpoint_on(relay.clone(), true, windows, Some(&bind_addr)).await?;
+    // With relays enabled, wait until the endpoint has actually contacted
+    // its relay: `addr()` is a snapshot, and taken straight after bind it
+    // would carry only direct IPs, no relay URL — not dialable through the
+    // relay path (Task 14: --relay-only needs that URL in the file).
+    if !matches!(relay, RelayOpt::Disabled) {
+        ep.endpoint.online().await;
+    }
     let addr = ep.endpoint.addr();
     let text = addr::encode_addr(&addr)?;
     std::fs::write(&addr_out, text)
@@ -215,6 +254,7 @@ async fn run_host_cmd(
 async fn run_connect_cmd(
     addr_file: PathBuf,
     relay: RelayOpt,
+    relay_only: bool,
     network_label: Option<String>,
     n: u32,
     zero_rtt: bool,
@@ -222,7 +262,7 @@ async fn run_connect_cmd(
 ) -> Result<(), String> {
     let text = std::fs::read_to_string(&addr_file)
         .map_err(|e| format!("read addr file {}: {e}", addr_file.display()))?;
-    let addr = addr::decode_addr(&text)?;
+    let addr = apply_relay_only(addr::decode_addr(&text)?, relay_only)?;
     let ep = build_endpoint_opts(relay.clone(), false, TransportWindows::default()).await?;
 
     let start = std::time::Instant::now();
@@ -247,6 +287,13 @@ async fn run_connect_cmd(
         results.iter().filter(|r| r.via_relay).count()
     ));
     report.notes.push(format!("relay={}", relay.as_label()));
+    report.notes.push(format!("relay_only={relay_only}"));
+    if relay_only {
+        report.notes.push(format!(
+            "dial address held {} relay URL(s), direct addresses stripped before dialing",
+            addr.addrs.len()
+        ));
+    }
     report.notes.push(format!(
         "first_byte_ms measured from dial start to the host's echo of a {}-byte probe payload",
         connect::PROBE_PAYLOAD_LEN
@@ -294,6 +341,7 @@ async fn run_connect_cmd(
 async fn run_throughput_cmd(
     addr_file: PathBuf,
     relay: RelayOpt,
+    relay_only: bool,
     network_label: Option<String>,
     streams: u32,
     chunk_kb: u32,
@@ -303,7 +351,7 @@ async fn run_throughput_cmd(
 ) -> Result<(), String> {
     let text = std::fs::read_to_string(&addr_file)
         .map_err(|e| format!("read addr file {}: {e}", addr_file.display()))?;
-    let addr = addr::decode_addr(&text)?;
+    let addr = apply_relay_only(addr::decode_addr(&text)?, relay_only)?;
     let ep = build_endpoint_opts(relay.clone(), false, windows).await?;
 
     let (result, samples, writer_errors) =
@@ -323,6 +371,14 @@ async fn run_throughput_cmd(
         result.mbps * seconds as f64 / 8.0
     ));
     report.notes.push(format!("relay={}", relay.as_label()));
+    report.notes.push(format!("relay_only={relay_only}"));
+    report.notes.push(format!("via_relay={}", result.via_relay));
+    if relay_only && !result.via_relay {
+        report.notes.push(
+            "INVALID RUN: --relay-only set but the connection did not take a relay path"
+                .to_string(),
+        );
+    }
     note_windows(&mut report.notes, &windows);
     write_json(&out, &report).map_err(|e| format!("write report {}: {e}", out.display()))?;
     eprintln!(
@@ -338,6 +394,7 @@ async fn run_throughput_cmd(
 async fn run_priority_cmd(
     addr_file: PathBuf,
     relay: RelayOpt,
+    relay_only: bool,
     network_label: Option<String>,
     bulk_streams: u32,
     seconds: u32,
@@ -345,7 +402,7 @@ async fn run_priority_cmd(
 ) -> Result<(), String> {
     let text = std::fs::read_to_string(&addr_file)
         .map_err(|e| format!("read addr file {}: {e}", addr_file.display()))?;
-    let addr = addr::decode_addr(&text)?;
+    let addr = apply_relay_only(addr::decode_addr(&text)?, relay_only)?;
     let ep = build_endpoint_opts(relay.clone(), false, TransportWindows::default()).await?;
 
     let start = std::time::Instant::now();
@@ -423,6 +480,7 @@ async fn run_priority_cmd(
 async fn run_stop_cmd(
     addr_file: PathBuf,
     relay: RelayOpt,
+    relay_only: bool,
     network_label: Option<String>,
     frame_bytes: u32,
     seconds: u32,
@@ -430,7 +488,7 @@ async fn run_stop_cmd(
 ) -> Result<(), String> {
     let text = std::fs::read_to_string(&addr_file)
         .map_err(|e| format!("read addr file {}: {e}", addr_file.display()))?;
-    let addr = addr::decode_addr(&text)?;
+    let addr = apply_relay_only(addr::decode_addr(&text)?, relay_only)?;
     let ep = build_endpoint_opts(relay.clone(), false, TransportWindows::default()).await?;
 
     let start = std::time::Instant::now();
@@ -511,6 +569,7 @@ async fn run_stop_cmd(
 async fn run_datagram_cmd(
     addr_file: PathBuf,
     relay: RelayOpt,
+    relay_only: bool,
     network_label: Option<String>,
     msgs_per_sec: u32,
     seconds: u32,
@@ -518,7 +577,7 @@ async fn run_datagram_cmd(
 ) -> Result<(), String> {
     let text = std::fs::read_to_string(&addr_file)
         .map_err(|e| format!("read addr file {}: {e}", addr_file.display()))?;
-    let addr = addr::decode_addr(&text)?;
+    let addr = apply_relay_only(addr::decode_addr(&text)?, relay_only)?;
     let ep = build_endpoint_opts(relay.clone(), false, TransportWindows::default()).await?;
 
     let start = std::time::Instant::now();
@@ -599,6 +658,70 @@ async fn run_datagram_cmd(
     Ok(())
 }
 
+async fn run_switch_cmd(
+    addr_file: PathBuf,
+    relay: RelayOpt,
+    relay_only: bool,
+    network_label: Option<String>,
+    seconds: u32,
+    out: PathBuf,
+) -> Result<(), String> {
+    let text = std::fs::read_to_string(&addr_file)
+        .map_err(|e| format!("read addr file {}: {e}", addr_file.display()))?;
+    let addr = apply_relay_only(addr::decode_addr(&text)?, relay_only)?;
+    let ep = build_endpoint_opts(relay.clone(), false, TransportWindows::default()).await?;
+
+    let start = std::time::Instant::now();
+    let data = switch::run_switch_report(&ep, &addr, seconds).await?;
+    let r = &data.result;
+
+    let mut report = make_report("switch", network_label.as_deref());
+    report.notes.push(cli_args_note());
+    report
+        .stages
+        .push(StageStat::new("arrival_gap_ms", "ms", &data.gap_samples));
+    report.notes.push(format!(
+        "survived={} max_gap_ms={:.3} gaps_over_100ms={}",
+        r.survived, r.max_gap_ms, r.gaps_over_100ms
+    ));
+    report.notes.push(format!("seconds={seconds}"));
+    report.notes.push(format!(
+        "host cadence: one {}-byte timestamped message every {} ms on one uni stream",
+        switch::SWITCH_MSG_BYTES,
+        switch::SWITCH_INTERVAL_MS
+    ));
+    report.notes.push(format!(
+        "received={} last_seq={} (a jump in seq means lost data)",
+        data.received, data.last_seq
+    ));
+    report.notes.push(format!(
+        "survived = messages kept arriving until within {:.0} ms of the run's end and the \
+         connection did not close early",
+        switch::END_GRACE_MS
+    ));
+    report.notes.push(format!("relay={}", relay.as_label()));
+    report.notes.push(format!("relay_only={relay_only}"));
+    report.notes.push(format!("via_relay={}", data.via_relay));
+    report.notes.push(format!(
+        "timer_resolution_1ms={} (timeBeginPeriod; tickers quantize to ~15.6ms when false)",
+        iroh_probe::timer_res::resolution_raised()
+    ));
+    report
+        .notes
+        .push(format!("elapsed_s={:.3}", start.elapsed().as_secs_f64()));
+    write_json(&out, &report).map_err(|e| format!("write report {}: {e}", out.display()))?;
+    eprintln!(
+        "iroh-probe ctrl switch: survived={} max_gap_ms={:.3} gaps_over_100ms={} received={}; \
+         report at {}",
+        r.survived,
+        r.max_gap_ms,
+        r.gaps_over_100ms,
+        data.received,
+        out.display()
+    );
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
     // Hold 1 ms system timer resolution for the whole run: tokio tickers
@@ -633,11 +756,21 @@ async fn main() {
         Cmd::Ctrl {
             addr_file,
             relay,
+            relay_only,
             network_label,
             cmd,
         } => match cmd {
             CtrlCmd::Connect { n, zero_rtt, out } => {
-                run_connect_cmd(addr_file, relay, network_label, n, zero_rtt, out).await
+                run_connect_cmd(
+                    addr_file,
+                    relay,
+                    relay_only,
+                    network_label,
+                    n,
+                    zero_rtt,
+                    out,
+                )
+                .await
             }
             CtrlCmd::Throughput {
                 streams,
@@ -651,6 +784,7 @@ async fn main() {
                 run_throughput_cmd(
                     addr_file,
                     relay,
+                    relay_only,
                     network_label,
                     streams,
                     chunk_kb,
@@ -665,19 +799,51 @@ async fn main() {
                 seconds,
                 out,
             } => {
-                run_priority_cmd(addr_file, relay, network_label, bulk_streams, seconds, out).await
+                run_priority_cmd(
+                    addr_file,
+                    relay,
+                    relay_only,
+                    network_label,
+                    bulk_streams,
+                    seconds,
+                    out,
+                )
+                .await
             }
             CtrlCmd::Stop {
                 frame_bytes,
                 seconds,
                 out,
-            } => run_stop_cmd(addr_file, relay, network_label, frame_bytes, seconds, out).await,
+            } => {
+                run_stop_cmd(
+                    addr_file,
+                    relay,
+                    relay_only,
+                    network_label,
+                    frame_bytes,
+                    seconds,
+                    out,
+                )
+                .await
+            }
             CtrlCmd::Datagram {
                 msgs_per_sec,
                 seconds,
                 out,
             } => {
-                run_datagram_cmd(addr_file, relay, network_label, msgs_per_sec, seconds, out).await
+                run_datagram_cmd(
+                    addr_file,
+                    relay,
+                    relay_only,
+                    network_label,
+                    msgs_per_sec,
+                    seconds,
+                    out,
+                )
+                .await
+            }
+            CtrlCmd::Switch { seconds, out } => {
+                run_switch_cmd(addr_file, relay, relay_only, network_label, seconds, out).await
             }
         },
     };

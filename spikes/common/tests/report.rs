@@ -1,7 +1,9 @@
 #[test]
 fn report_json_has_every_required_field() {
     let mut s = spike_common::Samples::new();
-    for v in 1..=100 { s.push(v as f64); }
+    for v in 1..=100 {
+        s.push(v as f64);
+    }
     let report = spike_common::Report {
         title: "t".into(),
         env: spike_common::collect_env(),

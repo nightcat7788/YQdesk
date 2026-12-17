@@ -6,4 +6,5 @@ pub mod connect;
 pub mod datagram;
 pub mod priority;
 pub mod stop;
+pub mod switch;
 pub mod throughput;

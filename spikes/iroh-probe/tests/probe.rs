@@ -403,3 +403,40 @@ async fn datagram_scenario_pings_over_loopback() {
     host.endpoint.close().await;
     let _ = host_task.await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn switch_scenario_survives_on_loopback() {
+    // 2 s of 10 ms messages needs the 1 ms timer resolution (see the
+    // priority test for the margin math).
+    let _timer = iroh_probe::timer_res::TimerGuard::acquire();
+    let (addr, host, host_task) = start_scenario_host(HostScenario::Switch).await;
+    let ctrl =
+        iroh_probe::endpoint::build_endpoint(iroh_probe::endpoint::RelayOpt::Disabled, false)
+            .await
+            .unwrap();
+
+    let data = iroh_probe::scenarios::switch::run_switch_report(&ctrl, &addr, 2)
+        .await
+        .expect("switch round over loopback");
+
+    // 2 s at 10 ms = ~200 messages; tolerate half for scheduling slop.
+    assert!(data.received >= 100, "received: {}", data.received);
+    assert!(data.result.survived, "loopback must not drop the session");
+    assert_eq!(
+        data.result.gaps_over_100ms, 0,
+        "no gap over 100 ms is expected on loopback"
+    );
+    assert!(
+        data.result.max_gap_ms < 100.0,
+        "max gap {} ms on loopback",
+        data.result.max_gap_ms
+    );
+    // One reliable ordered stream: the last seq equals the message count.
+    assert_eq!(data.last_seq, u64::from(data.received));
+    // One gap sample per received message after the first.
+    assert_eq!(data.gap_samples.len() as u64, u64::from(data.received) - 1);
+
+    ctrl.endpoint.close().await;
+    host.endpoint.close().await;
+    let _ = host_task.await;
+}

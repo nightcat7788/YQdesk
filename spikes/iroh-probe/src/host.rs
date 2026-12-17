@@ -8,7 +8,7 @@ use std::str::FromStr;
 use iroh::endpoint::{Connection, RecvStream, WriteError};
 
 use crate::endpoint::ProbeEndpoint;
-use crate::scenarios::{datagram, priority, stop};
+use crate::scenarios::{datagram, priority, stop, switch};
 
 /// Per-connection host behavior.
 #[derive(Debug, Clone)]
@@ -123,6 +123,8 @@ pub enum HostScenario {
     Stop,
     /// Datagram ping-pong (or per-message stream fallback).
     Datagram,
+    /// One 10 ms timestamped message stream for the network-switch test.
+    Switch,
 }
 
 impl FromStr for HostScenario {
@@ -133,8 +135,9 @@ impl FromStr for HostScenario {
             "priority" => Ok(Self::Priority),
             "stop" => Ok(Self::Stop),
             "datagram" => Ok(Self::Datagram),
+            "switch" => Ok(Self::Switch),
             other => Err(format!(
-                "unknown scenario {other:?} (expected priority|stop|datagram)"
+                "unknown scenario {other:?} (expected priority|stop|datagram|switch)"
             )),
         }
     }
@@ -170,6 +173,7 @@ fn scenario_name(scenario: HostScenario) -> &'static str {
         HostScenario::Priority => "priority",
         HostScenario::Stop => "stop",
         HostScenario::Datagram => "datagram",
+        HostScenario::Switch => "switch",
     }
 }
 
@@ -194,6 +198,10 @@ async fn serve_scenario_connection(conn: Connection, scenario: HostScenario) -> 
             let cmd = datagram::parse_datagram_command(&line)?;
             drop(bi_send); // datagram echoes don't use the command stream
             datagram::serve_datagram(conn, cmd).await
+        }
+        HostScenario::Switch => {
+            let cmd = switch::parse_switch_command(&line)?;
+            switch::serve_switch(conn, bi_send, cmd).await
         }
     }
 }
@@ -235,6 +243,10 @@ mod tests {
         assert_eq!(
             "datagram".parse::<HostScenario>().unwrap(),
             HostScenario::Datagram
+        );
+        assert_eq!(
+            "switch".parse::<HostScenario>().unwrap(),
+            HostScenario::Switch
         );
         assert!("echo".parse::<HostScenario>().is_err());
         assert!("".parse::<HostScenario>().is_err());

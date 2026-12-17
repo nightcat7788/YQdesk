@@ -21,6 +21,9 @@ pub struct ThroughputResult {
     pub mbps: f64,
     pub streams: u32,
     pub chunk_kb: u32,
+    /// Whether the run's single connection took a relay-selected path.
+    /// With `--relay-only` every report must show true, or it is invalid.
+    pub via_relay: bool,
 }
 
 /// Runs the throughput scenario, returning the aggregate rate plus the
@@ -48,6 +51,7 @@ pub async fn run_throughput_report(
         .connect(addr.clone(), ALPN)
         .await
         .map_err(|e| format!("throughput dial: {e}"))?;
+    let via_relay = conn.paths().iter().any(|p| p.is_selected() && p.is_relay());
 
     let total = Arc::new(AtomicU64::new(0));
     let writer_errors = Arc::new(AtomicU64::new(0));
@@ -108,6 +112,7 @@ pub async fn run_throughput_report(
             mbps,
             streams,
             chunk_kb,
+            via_relay,
         },
         samples,
         writer_errors.load(Ordering::Relaxed),
