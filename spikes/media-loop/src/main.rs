@@ -1,7 +1,9 @@
-//! media-loop CLI entry. `--mode synthetic` measures what it costs to move
-//! one synthetic frame between GPU memory and CPU memory: one BGRA upload
-//! and two readbacks (NV12 and BGRA) per frame, each stage timed through a
-//! full GPU flush-and-wait so the numbers are completion costs.
+//! media-loop CLI entry. `--mode` selects what to measure; every mode lives in
+//! its own module so the modes can be built and reviewed independently.
+//! `--mode synthetic` measures what it costs to move one synthetic frame
+//! between GPU memory and CPU memory: one BGRA upload and two readbacks (NV12
+//! and BGRA) per frame, each stage timed through a full GPU flush-and-wait so
+//! the numbers are completion costs.
 
 use std::error::Error;
 use std::time::Instant;
@@ -22,10 +24,16 @@ fn main() {
     }
 }
 
+/// Dispatches one `--mode` value. A new mode is one new arm placed right
+/// before the fallback, calling into its own module.
 fn run(args: &Args) -> Result<(), Box<dyn Error>> {
-    if args.mode != "synthetic" {
-        return Err(format!("unknown mode {:?}; only \"synthetic\" exists", args.mode).into());
+    match args.mode.as_str() {
+        "synthetic" => run_synthetic(args),
+        other => return Err(format!("unknown mode {other:?}").into()),
     }
+}
+
+fn run_synthetic(args: &Args) -> Result<(), Box<dyn Error>> {
     let (w, h) = (args.width, args.height);
 
     let gpu = d3d11::pick_render_gpu()?;
@@ -83,9 +91,19 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     let on_ac = env.get("on_ac").and_then(|v| v.as_bool()).unwrap_or(false);
     let notes = vec![
         format!("resolution: {w}x{h}, frames: {}", args.frames),
-        format!("render adapter: {adapter_name} (vendor 0x{:04x})", gpu.adapter.VendorId),
+        format!(
+            "render adapter: {adapter_name} (vendor 0x{:04x})",
+            gpu.adapter.VendorId
+        ),
         format!("power: {}", if on_ac { "AC" } else { "battery or unknown" }),
-        format!("build profile: {}", if cfg!(debug_assertions) { "debug" } else { "release" }),
+        format!(
+            "build profile: {}",
+            if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            }
+        ),
         "each stage's timer includes gpu_flush_and_wait, so values are full \
          completion costs (CPU->GPU or GPU->CPU), not enqueue costs"
             .to_string(),
@@ -105,11 +123,7 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     for s in &report.stages {
         println!(
             "{:<18} n={} p50={:.3?}ms p95={:.3?}ms mean={:.3?}ms",
-            s.name,
-            s.count,
-            s.p50,
-            s.p95,
-            s.mean
+            s.name, s.count, s.p50, s.p95, s.mean
         );
     }
     println!("report: {}", args.out.display());
