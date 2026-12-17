@@ -98,6 +98,19 @@ wgpu 存在 `Dx12` 后端适配器，满足 Phase 0 验证预期。
 4. DXGI 的 `LastPresentTime == 0`（指针/元数据更新）按设计被丢弃：四次运行 pointer-only skips 都是 0
    （测量期间无鼠标移动）；`capture_poll`（fixed 模式 8.2ms）是 2ms 超时轮询在 DXGI 内部阻塞到下一帧
    的实际等待，不是开销。
+5. **静止画面产不出新帧，产品要按需补帧**：桌面内容不变时桌面复制不产帧——`AcquireNextFrame` 只会
+   等到超时返回 `DXGI_ERROR_WAIT_TIMEOUT`（`capture_dxgi.rs` ~186），指针/元数据更新也被当作非帧
+   丢弃（`LastPresentTime == 0`，~200-203）。因此"没有变化就没有帧"是抓屏路径的常态而非异常：假设
+   固定 16.7ms 一帧的管线在静止画面上要么停转（等帧不来）、要么空转（忙等超时）；产品必须按需/事件
+   驱动地取帧，并在超时时自行合成帧（如响应一次客户端请求，或按保活间隔补一帧），不能指望抓屏源
+   恒定供帧。钉住的测试 `dxgi_returns_none_on_static_screen` 尚未通过仅仅是因为其他并行任务让桌面
+   持续动画——14 次运行都是 10/10 拿到帧，且时间戳连续推进（间隔 ~16.7ms，是真实合成器提交而非
+   同一帧重放），行为本身已由临时 probe 确认（推进的 `LastPresentTime`、~1ms 延迟、首帧 origin
+   clamp 正常）；待静默复测轮在空闲桌面重跑。
+6. **偏差记录**：brief 允许无时间戳的更新回退用 `received_at` 充当 `captured_at`（`from_last_present`
+   标明来源）；实现改为直接丢弃指针-only 帧（见结论 4），使两个后端的 `from_last_present` 恒为
+   `true`。原因：`received_at` 充当的戳与合成器提交无关，会把"收到间隔"混进 `frame_interval_ms`，
+   污染帧间隔分布。
 
 ```bash
 cargo run --release -p media-loop -- --mode capture --source wgc  --tick fixed    --seconds 15 --out docs/spikes/reports/capture-wgc-tickfixed.json
@@ -106,7 +119,3 @@ cargo run --release -p media-loop -- --mode capture --source dxgi --tick fixed  
 cargo run --release -p media-loop -- --mode capture --source dxgi --tick dwmflush --seconds 15 --out docs/spikes/reports/capture-dxgi-dwmflush.json
 ```
 
-测试备注：`dxgi_returns_none_on_static_screen` 在本机桌面持续以 60Hz 变化（其他任务在并行运行测量）
-时无法满足"静止 2 秒"的前提：共运行 14 次（含每 45s 的 10 连复跑），每次 10/10 拿到帧（时间戳连续
-推进，间隔 ~16.7ms，证明是真实合成器提交而非重放）。实现本身已由 probe 验证：真实推进的
-`LastPresentTime`、~1ms 延迟、首帧 origin clamp 正常。待桌面空闲时可重跑。
