@@ -14,5 +14,7 @@ pub mod encoder;
 pub mod gpu_wait;
 pub mod imgutil;
 pub mod present;
+pub mod present_d3d11;
 pub mod present_wgpu;
 pub mod synth;
+pub mod win32_window;
