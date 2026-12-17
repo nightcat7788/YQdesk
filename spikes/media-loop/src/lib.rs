@@ -13,6 +13,7 @@ pub mod decoder;
 pub mod encoder;
 pub mod gpu_wait;
 pub mod imgutil;
+pub mod loop_run;
 pub mod present;
 pub mod present_d3d11;
 pub mod present_wgpu;
