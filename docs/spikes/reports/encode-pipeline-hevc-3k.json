@@ -1,0 +1,150 @@
+{
+  "title": "media-loop encode-pipeline Hevc 3072x1920 (depths 1/2/4/8)",
+  "env": {
+    "cpu": "Intel(R) Core(TM) Ultra 5 225H",
+    "on_ac": true,
+    "os_build": "26300.10075",
+    "ram_gb": 31.49742889404297
+  },
+  "network_label": "none",
+  "stages": [
+    {
+      "name": "encode_latency_ms_d1",
+      "unit": "ms",
+      "count": 600,
+      "p50": 6.48125,
+      "p95": 13.411034999999938,
+      "p99": 16.236078000000003,
+      "mean": 7.162101833333333,
+      "max": 17.473200000000002
+    },
+    {
+      "name": "encode_submit_ms_d1",
+      "unit": "ms",
+      "count": 600,
+      "p50": 0.6245,
+      "p95": 1.4130649999999998,
+      "p99": 2.114165,
+      "mean": 0.734525833333333,
+      "max": 3.3046
+    },
+    {
+      "name": "frame_bytes_d1",
+      "unit": "bytes",
+      "count": 600,
+      "p50": 31248.0,
+      "p95": 31252.0,
+      "p99": 31252.0,
+      "mean": 29665.93,
+      "max": 31252.0
+    },
+    {
+      "name": "encode_latency_ms_d2",
+      "unit": "ms",
+      "count": 600,
+      "p50": 6.83315,
+      "p95": 9.996229999999999,
+      "p99": 11.890715999999998,
+      "mean": 7.327658833333338,
+      "max": 14.4125
+    },
+    {
+      "name": "encode_submit_ms_d2",
+      "unit": "ms",
+      "count": 600,
+      "p50": 0.8033999999999999,
+      "p95": 3.993245,
+      "p99": 4.120475999999998,
+      "mean": 1.1341725000000002,
+      "max": 6.1955
+    },
+    {
+      "name": "frame_bytes_d2",
+      "unit": "bytes",
+      "count": 600,
+      "p50": 31248.0,
+      "p95": 31252.0,
+      "p99": 31252.0,
+      "mean": 29665.93,
+      "max": 31252.0
+    },
+    {
+      "name": "encode_latency_ms_d4",
+      "unit": "ms",
+      "count": 600,
+      "p50": 6.880599999999999,
+      "p95": 8.28453,
+      "p99": 9.253728999999998,
+      "mean": 7.022784333333338,
+      "max": 12.2684
+    },
+    {
+      "name": "encode_submit_ms_d4",
+      "unit": "ms",
+      "count": 600,
+      "p50": 1.0364499999999999,
+      "p95": 1.7385899999999999,
+      "p99": 2.2571419999999995,
+      "mean": 1.0723155,
+      "max": 3.0237
+    },
+    {
+      "name": "frame_bytes_d4",
+      "unit": "bytes",
+      "count": 600,
+      "p50": 31248.0,
+      "p95": 31252.0,
+      "p99": 31252.0,
+      "mean": 29665.93,
+      "max": 31252.0
+    },
+    {
+      "name": "encode_latency_ms_d8",
+      "unit": "ms",
+      "count": 600,
+      "p50": 6.7243,
+      "p95": 8.206275000000002,
+      "p99": 9.213984,
+      "mean": 6.903665166666658,
+      "max": 15.5178
+    },
+    {
+      "name": "encode_submit_ms_d8",
+      "unit": "ms",
+      "count": 600,
+      "p50": 0.87645,
+      "p95": 1.5334449999999997,
+      "p99": 1.8412249999999977,
+      "mean": 0.9340853333333331,
+      "max": 8.019200000000001
+    },
+    {
+      "name": "frame_bytes_d8",
+      "unit": "bytes",
+      "count": 600,
+      "p50": 31248.0,
+      "p95": 31252.0,
+      "p99": 31252.0,
+      "mean": 29665.93,
+      "max": 31252.0
+    }
+  ],
+  "notes": [
+    "command: C:\\YQwork\\YQdesk\\.worktrees\\media-encode-pipeline\\target\\release\\media-loop.exe --mode encode-pipeline --codec hevc --width 3072 --height 1920 --frames 600 --gop 30 --bitrate-kbps 15000 --out docs/spikes/reports/encode-pipeline-hevc-3k.json",
+    "resolution: 3072x1920, timed frames per depth: 600, codec: Hevc, fps: 60,              target bitrate: 15000 kbit/s CBR, gop: 30",
+    "encoder: Intel® Hardware H265 Encoder MF (Hevc)",
+    "synthetic NV12 content cycles every 11 frames              (media_loop::synth::make_nv12_pattern, i = 0..11): the 11 pool              textures are built and uploaded once before any timing, so the timed region              contains no pattern generation and no upload; pool = depth 8 + 3 spare so a              texture is never resubmitted while the MFT may still hold it",
+    "per depth: fresh MfEncoder (MFT internal state reset), 30 untimed              warm-up frames, then 600 timed frames; submission rule: submit the next frame              whenever fewer than d frames are outstanding, take an output first once d are              outstanding; d is only the app-side cap, the MFT's own NeedInput gating decides              how many it really accepts (recorded as max_inflight_d{d})",
+    "encode_submit_ms_d{d} measures only the IMFTransform::ProcessInput call;              encode_latency_ms_d{d} spans submitted_at (just before ProcessInput) to              ready_at (after the coded bytes are copied out); throughput_fps_d{d} = timed              frames / wall time from the first submission to the last output",
+    "throughput_fps_d1: 139.18 (600 frames / 4.311 s),              max_inflight_d1: 1 (app-side cap 1)",
+    "depth 1: latency p50 6.481 ms / p95 13.411 ms, submit p50 0.625 ms, outputs 600,              first frame keyframe true, timestamp echo mismatches 0, actual bitrate              33030 kbit/s over the throughput window",
+    "throughput_fps_d2: 136.12 (600 frames / 4.408 s),              max_inflight_d2: 1 (app-side cap 2)",
+    "depth 2: latency p50 6.833 ms / p95 9.996 ms, submit p50 0.803 ms, outputs 600,              first frame keyframe true, timestamp echo mismatches 0, actual bitrate              32305 kbit/s over the throughput window",
+    "throughput_fps_d4: 141.89 (600 frames / 4.229 s),              max_inflight_d4: 1 (app-side cap 4)",
+    "depth 4: latency p50 6.881 ms / p95 8.285 ms, submit p50 1.036 ms, outputs 600,              first frame keyframe true, timestamp echo mismatches 0, actual bitrate              33675 kbit/s over the throughput window",
+    "throughput_fps_d8: 144.40 (600 frames / 4.155 s),              max_inflight_d8: 1 (app-side cap 8)",
+    "depth 8: latency p50 6.724 ms / p95 8.206 ms, submit p50 0.876 ms, outputs 600,              first frame keyframe true, timestamp echo mismatches 0, actual bitrate              34271 kbit/s over the throughput window",
+    "power: AC",
+    "build profile: release"
+  ]
+}
