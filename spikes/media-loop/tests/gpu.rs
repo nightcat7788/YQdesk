@@ -37,41 +37,51 @@ fn upload_then_readback_round_trips() {
 #[test]
 #[ignore = "需要真实显卡"]
 fn gpu_flush_and_wait_actually_waits() {
-    // 连续做 32 次 4K NV12 纹理之间的拷贝，然后等。断言两件事：
-    // 1) 只量等待本身：32 次拷贝（约 400 MB）不可能在 0.5ms 内完成，
+    // 连续做 64 次 4K NV12 纹理之间的拷贝（约 800 MB），然后等。断言两件事：
+    // 1) 只量等待本身：64 次拷贝在安静时约需 8-22ms，不可能在 0.5ms 内完成，
     //    所以 wait_ms > 0.5 能抓住“没等 GPU 就返回”的实现；
-    // 2) 队列清空后的第二次等待必须明显更快，抓住“固定睡一段时间”的实现。
+    // 2) 队列清空后的空转等待必须明显更快，抓住“固定睡一段时间”的实现。
+    //    空转取 5 次等待的最小值（间隔 10ms）：共享 GPU 的桌面上偶发的
+    //    第三方负载卡顿可能拖慢其中一次，但拖不满五次。
     let gpu = media_loop::d3d11::pick_render_gpu().unwrap();
     let (none, misc) = (D3D11_BIND_FLAG(0), D3D11_RESOURCE_MISC_FLAG(0));
     let a = media_loop::d3d11::create_nv12_texture(&gpu.device, 3840, 2160, none, misc).unwrap();
     let b = media_loop::d3d11::create_nv12_texture(&gpu.device, 3840, 2160, none, misc).unwrap();
     let t_enqueue = std::time::Instant::now();
     // SAFETY: both textures are valid NV12 resources of the same device.
-    for _ in 0..32 {
+    for _ in 0..64 {
         unsafe {
             gpu.context.CopyResource(&b, &a);
         }
     }
     let enqueue_ms = t_enqueue.elapsed().as_secs_f64() * 1000.0;
-    // Time ONLY the wait: the enqueues have returned, the 32 copies are
+    // Time ONLY the wait: the enqueues have returned, the 64 copies are
     // still queued inside the GPU.
     let t_wait = std::time::Instant::now();
     media_loop::gpu_wait::gpu_flush_and_wait(&gpu.context).unwrap();
     let wait_ms = t_wait.elapsed().as_secs_f64() * 1000.0;
-    // Second wait with nothing pending.
-    let t_idle = std::time::Instant::now();
-    media_loop::gpu_wait::gpu_flush_and_wait(&gpu.context).unwrap();
-    let idle_ms = t_idle.elapsed().as_secs_f64() * 1000.0;
+    // Five idle waits with nothing pending, spaced 10 ms apart; one desktop
+    // stall cannot cover all five, so the minimum reflects the real cost.
+    let mut idle_samples = Vec::new();
+    for _ in 0..5 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let t_idle = std::time::Instant::now();
+        media_loop::gpu_wait::gpu_flush_and_wait(&gpu.context).unwrap();
+        idle_samples.push(t_idle.elapsed().as_secs_f64() * 1000.0);
+    }
+    let idle_ms = idle_samples.iter().copied().fold(f64::INFINITY, f64::min);
 
-    println!("enqueue_ms={enqueue_ms:.3} wait_ms={wait_ms:.3} idle_ms={idle_ms:.3}");
+    println!(
+        "enqueue_ms={enqueue_ms:.3} wait_ms={wait_ms:.3} idle_ms_min={idle_ms:.3} idle_samples={idle_samples:.3?}"
+    );
     assert!(
         wait_ms > 0.5,
-        "wait_ms={wait_ms:.3} 未超过 0.5ms：32 次 4K NV12 拷贝不可能这么快完成，gpu_flush_and_wait 可能没等 GPU"
+        "wait_ms={wait_ms:.3} 未超过 0.5ms：64 次 4K NV12 拷贝不可能这么快完成，gpu_flush_and_wait 可能没等 GPU"
     );
-    // 本机 Intel 驱动上，紧跟 400MB 拷贝突发之后的"空转"等待也要 0.5-3.5ms
+    // 本机 Intel 驱动上，紧跟拷贝突发之后的"空转"等待也要 0.5-3.5ms
     // 才能拿到事件信号（稳态空队列实测只有 ~0.14ms），所以判别"固定睡一段
     // 时间"的实现不能卡 wait/4：正确实现的比例实测 0.11-0.31，会被 /4 误伤。
-    // 固定睡眠的作弊实现两次等待耗时几乎相同（比例 ≈ 1），/2 有充分余量。
+    // 固定睡眠的作弊实现每次等待耗时几乎相同（比例 ≈ 1），/2 有充分余量。
     assert!(
         idle_ms < wait_ms / 2.0,
         "idle_ms={idle_ms:.3} 未明显小于 wait_ms={wait_ms:.3}：实现可能只是固定睡一段时间"
