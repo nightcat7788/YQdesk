@@ -7,6 +7,8 @@ pub mod capture;
 pub mod capture_wgc;
 pub mod color;
 pub mod d3d11;
+pub mod decoder;
 pub mod encoder;
 pub mod gpu_wait;
+pub mod imgutil;
 pub mod synth;
