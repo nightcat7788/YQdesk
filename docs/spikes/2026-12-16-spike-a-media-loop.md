@@ -151,3 +151,116 @@ vsync-locked pipeline would need an explicit frame callback/pacing hook
 display-bound loop. `present_submit_ms` confirms the handoff itself is
 free (microsecond channel enqueue); the GPU-visible cost lives in the
 import stage.
+
+## 上屏路径二：D3D11 直接呈现（Task 10）
+
+Goal: the upper bound for Task 9's route — the same synthetic NV12 frames
+shown through a plain flip-model DXGI swap chain owned by a plain Win32
+window, no wgpu, no Slint, no UI thread. Frames converted NV12→BGRA on the
+render GPU straight into the swap chain's back buffer and shown with
+`IDXGISwapChain1::Present1(0, 0)`; the pixels never leave GPU memory, so
+`zero_copy = true` by construction and there is no cross-API sync at all
+(single D3D11 device end to end).
+
+### What was built
+
+- `win32_window.rs`: `Win32Window` — `CreateWindowExW` normal overlapped
+  window (not topmost), `AdjustWindowRect` sizes the outer window so the
+  client area equals the requested frame size (Windows clamps it on a
+  smaller screen; `DXGI_SCALING_STRETCH` then fits the 1920x1080 back
+  buffer to the actual client area), non-blocking `PeekMessageW` pump whose
+  wndproc flags `WM_CLOSE` so `pump_events()` reports a user-closed window,
+  `Drop` destroys the window so no run leaves one behind.
+- `present_d3d11.rs`: `D3d11Presenter` — `ColorConverter` (one instance,
+  warmed), factory reached device → adapter → factory (each `GetParent` one
+  hop, then `QueryInterface` to `IDXGIFactory2`), `CreateSwapChainForHwnd`
+  with `DXGI_FORMAT_B8G8R8A8_UNORM`, `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL`, 2
+  buffers, `DXGI_SCALING_STRETCH`. Per frame: `GetBuffer(0)` →
+  `nv12_to_bgra` blt into the back buffer → `Present1(0, 0)`. Both stages
+  are enqueue costs; no flush inside the timed path. `screenshot` reuses
+  `capture_window::capture_window` (Task 3's single-frame WGC capture) on
+  the presenter's own HWND after a `gpu_flush_and_wait`.
+- `present.rs`: `Presenter::D3d11(D3d11Presenter)`; `--present d3d11`
+  routes through the same `run_present` loop as `wgpu-slint`, so the two
+  presenters emit identical stages (`present_import_ms`, `present_submit_ms`,
+  `present_call_ms`, `present_interval_ms`).
+
+Windows 0.101 API facts that forced adjustments to the brief's plan:
+
+1. `IDXGIDevice::GetParent` gives the **adapter**, not the factory (the
+   factory is the adapter's parent); a direct `GetParent::<IDXGIFactory2>`
+   fails with E_NOINTERFACE. The presenter walks device → adapter →
+   factory1 → casts to factory2. A fresh global `CreateDXGIFactory1`
+   factory also works, but the device's own factory is the canonical pair.
+2. `Present1(0, 0, null)` **access-violates inside the driver** on this
+   stack (Intel Arc 130T iGPU, Windows 11). `Present(0, 0)` works; passing
+   a **zeroed `DXGI_PRESENT_PARAMETERS`** (DirtyRectsCount = 0 → whole
+   frame dirty) makes `Present1` work. The presenter uses the zeroed
+   struct — the brief's `Present1(0, 0)` otherwise unchanged.
+3. `DXGI_SWAP_EFFECT`/`DXGI_SCALING` constants live in
+   `Win32::Graphics::Dxgi` in windows 0.101, not in `...::Dxgi::Common`.
+
+### Step 4: visual check
+
+`spikes/media-loop/target/d3d11.png` (WGC capture of the presenter's own
+window): normal window titled "YQdesk media-loop present" (title bar with
+min/max/close, not topmost); the synthetic NV12 pattern fills the client
+area — horizontal Y gradient black→white across the width — with the
+moving 64px detail block visible near the top-left where frame 9 of the
+test puts it. No Slint stats overlay on this route (no UI toolkit; the
+progress goes to stdout). NV12→BGRA conversion and flip present deliver
+correct pixels.
+
+### Measurement
+
+Executed commands (release build, AC power, measured under concurrent
+load — other build/test agents were running; the controller re-measures in
+a quiet window later):
+
+```
+cargo run --release -p media-loop -- --mode present --present d3d11 \
+  --width 1920 --height 1080 --seconds 10 \
+  --out docs/spikes/reports/present-d3d11.json
+```
+
+(`cargo run` from the worktree root, `--release` per controller ruling
+R20.) Test command:
+
+```
+cargo test -p media-loop -- --ignored d3d11_presenter
+```
+
+Report: `docs/spikes/reports/present-d3d11.json`. Count: **600 frames**
+(10 s x 60 fps target; the run itself finished in ~3.3 s because the loop
+is not display-paced, see below). Render adapter: Intel(R) Arc(TM) 130T
+GPU (16GB), vendor 0x8086.
+
+| stage | n | p50 (ms) | p95 (ms) | p99 (ms) | mean (ms) |
+|---|---|---|---|---|---|
+| `present_import_ms` | 600 | 0.628 | 1.019 | 1.421 | 0.670 |
+| `present_submit_ms` | 600 | 0.166 | 0.326 | 0.618 | 0.195 |
+| `present_call_ms` | 600 | 0.813 | 1.299 | 1.821 | 0.866 |
+| `present_interval_ms` | 599 | 5.087 | 9.574 | 10.524 | 5.849 |
+
+`zero_copy: true`. Side-by-side with Task 9's wgpu+Slint row (same
+machine, same 1920x1080 synthetic source, both release, both under
+concurrent load — import and call medians):
+
+| route | `present_import_ms` p50 | `present_call_ms` p50 | `present_interval_ms` p50 | vsync-paced? |
+|---|---|---|---|---|
+| Task 9 wgpu + Slint (`HalDx12Shared`) | 0.619 ms | 0.623 ms | 4.962 ms | no (~5 ms) |
+| Task 10 D3D11 flip direct | 0.628 ms | 0.813 ms | 5.087 ms | no (~5 ms) |
+
+Headline finding: the brief expected `present_interval_ms` to sit near
+16.7 ms here (flip-model back-pressure pacing the loop). It does not:
+with sync interval 0 into a DWM-composed window, `Present1` returns
+without ever blocking (`present_submit_ms` p50 = 0.166 ms), so the loop
+runs free at a ~5.1 ms median — qualitatively the same as the Slint loop.
+The plan's 16.7 ms applies only to a display-bound loop; getting there
+needs sync interval 1 or a `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`
+pacing hook (future work). Within the present call itself, the D3D11
+route is ~0.19 ms slower in median than Slint's handoff route
+(0.813 vs 0.623 ms): Slint's import already pays the flush-wait +
+wgpu poll inside its import stage, while the D3D11 route defers all GPU
+completion to DXGI (import = blt enqueue only, 0.628 ms, essentially the
+same blt cost Slint measured before its barrier).

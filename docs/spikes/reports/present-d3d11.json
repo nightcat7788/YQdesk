@@ -1,0 +1,65 @@
+{
+  "title": "media-loop present d3d11 1920x1080",
+  "env": {
+    "cpu": "Intel(R) Core(TM) Ultra 5 225H",
+    "on_ac": true,
+    "os_build": "26300.10075",
+    "ram_gb": 31.49742889404297
+  },
+  "network_label": "none",
+  "stages": [
+    {
+      "name": "present_import_ms",
+      "unit": "ms",
+      "count": 600,
+      "p50": 0.62845,
+      "p95": 1.018885,
+      "p99": 1.420564,
+      "mean": 0.6695761666666666,
+      "max": 2.7380999999999998
+    },
+    {
+      "name": "present_submit_ms",
+      "unit": "ms",
+      "count": 600,
+      "p50": 0.16565000000000002,
+      "p95": 0.3263549999999998,
+      "p99": 0.6184949999999992,
+      "mean": 0.1945988333333333,
+      "max": 2.5541
+    },
+    {
+      "name": "present_call_ms",
+      "unit": "ms",
+      "count": 600,
+      "p50": 0.8126,
+      "p95": 1.2992049999999997,
+      "p99": 1.8212629999999994,
+      "mean": 0.8663054999999997,
+      "max": 5.2962
+    },
+    {
+      "name": "present_interval_ms",
+      "unit": "ms",
+      "count": 599,
+      "p50": 5.0865,
+      "p95": 9.57418,
+      "p99": 10.524318,
+      "mean": 5.848523539232057,
+      "max": 13.6434
+    }
+  ],
+  "notes": [
+    "resolution: 1920x1080, frames: 600 (seconds x 60 fps), window: 1920x1080 Win32 (CreateWindowExW), non-topmost",
+    "render adapter: Intel(R) Arc(TM) 130T GPU (16GB) (vendor 0x8086)",
+    "power: AC",
+    "build profile: release",
+    "zero_copy: true",
+    "measured under concurrent load: other build/test agents were running on this machine during the run",
+    "present_import_ms covers the NV12->BGRA video-processor blt into the swap chain back buffer (GetBuffer(0) each frame); enqueue cost, no flush or readback inside the timed stage",
+    "present_submit_ms is the duration of the IDXGISwapChain1::Present1(0, 0) call (sync interval 0); measured on this stack it returns without blocking on the compositor, so the loop is not vsync-paced (a display-paced loop would need sync interval 1 or a frame-latency waitable object)",
+    "present_call_ms is the duration of the present() call itself (import + submit stages together)",
+    "present_interval_ms is the gap between consecutive present() calls, measured start-to-start (first frame has no predecessor, so its count is one less); it includes the per-frame synthetic NV12 synthesis and upload that precede each call; the brief expected a flip-model-back-pressure-paced ~16.7 ms median, but the measured loop runs free at a ~5-6 ms median, qualitatively the same as the Slint/wgpu loop of Task 9",
+    "the frame never leaves GPU memory on this route: NV12 texture -> BGRA back buffer -> flip-model present, all on one D3D11 device, so no cross-API sync exists here at all"
+  ]
+}
