@@ -27,8 +27,8 @@ use yq_core::transport::controller::ControllerSession;
 use yq_core::transport::controller::{ConnectError, connect_controller};
 use yq_core::transport::endpoint::{EndpointConfig, build_endpoint};
 
-use yq_platform_windows::gpu::pick_render_gpu;
-use yq_platform_windows::media::controller_decoder;
+use yq_platform_windows::gpu::{Gpu, pick_render_gpu};
+use yq_platform_windows::media::controller_decoder_on;
 use yq_platform_windows::present::{SlintPresenter, VideoBridge};
 use yq_platform_windows::slint_ui::{UiGlobals, UiHandle, VideoView};
 
@@ -105,17 +105,20 @@ pub fn run(opts: ControllerOpts) -> Result<(), AppError> {
     runtime.block_on(with_ui_teardown(
         &host,
         TEARDOWN_BOUND,
-        flow(opts, ticket, pins, &host, handoff),
+        flow(opts, ticket, pins, &host, handoff, gpu),
     ))
 }
 
 /// 主流程：建端点 → 连接 → 解码器和 presenter → 接收管线 → 等离开条件。
+/// `gpu` 就是窗口所用（`run` 里挑好）的那块渲染 GPU：解码器也建在它上面，
+/// 一个主控端只有一块 D3D11 设备（界面线程只从它读适配器 LUID，共享安全）。
 async fn flow(
     opts: ControllerOpts,
     ticket: Ticket,
     pins: Option<(&PinStore, &str)>,
     host: &UiHost,
     handoff: UiHandoff,
+    gpu: Gpu,
 ) -> Result<(), AppError> {
     let UiHandoff {
         window,
@@ -161,16 +164,9 @@ async fn flow(
     let welcome = session.welcome();
     let (width, height) = (welcome.width, welcome.height);
     window.set_physical_size(width as u32, height as u32);
-    let (decode_gpu, decoder) = controller_decoder(welcome.codec, width, height)?;
-    let presenter = SlintPresenter::new(
-        &decode_gpu,
-        device,
-        queue,
-        width as u32,
-        height as u32,
-        view,
-    )
-    .map_err(AppError::from)?;
+    let decoder = controller_decoder_on(&gpu, welcome.codec, width, height)?;
+    let presenter = SlintPresenter::new(&gpu, device, queue, width as u32, height as u32, view)
+        .map_err(AppError::from)?;
     let receiver = run_receiver(
         Arc::clone(&session),
         decoder,

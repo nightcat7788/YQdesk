@@ -56,15 +56,32 @@ pub fn controlled_media(
     })
 }
 
-/// Builds the controller side's decode hardware: a second D3D11 device on
-/// the render GPU plus a hardware [`MfDecoder`] of `codec` at `width` x
-/// `height` bound to it.
+/// Builds the controller side's decode hardware on the *given* [`Gpu`]: a
+/// hardware [`MfDecoder`] of `codec` at `width` x `height` bound to the
+/// D3D11 device that `gpu` already carries.
+///
+/// Sharing the render `Gpu` with the UI thread is safe: the Slint side
+/// only reads the adapter LUID from it (`create_wgpu_manual` creates its
+/// own wgpu device on that adapter), so the window and the decoder end up
+/// on one adapter and the controller holds one D3D11 device instead of
+/// two.
+pub fn controller_decoder_on(
+    gpu: &Gpu,
+    codec: Codec,
+    width: u16,
+    height: u16,
+) -> Result<MfDecoder, PlatformError> {
+    MfDecoder::new(gpu, codec, width, height)
+}
+
+/// Picks the render GPU and builds the controller side's decode hardware
+/// on it: see [`controller_decoder_on`].
 pub fn controller_decoder(
     codec: Codec,
     width: u16,
     height: u16,
 ) -> Result<(Gpu, MfDecoder), PlatformError> {
     let gpu = pick_render_gpu()?;
-    let decoder = MfDecoder::new(&gpu, codec, width, height)?;
+    let decoder = controller_decoder_on(&gpu, codec, width, height)?;
     Ok((gpu, decoder))
 }

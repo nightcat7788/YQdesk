@@ -5,13 +5,17 @@
 //!
 //! Per run: the ticket file is deleted first (a stale file would let the
 //! next controller connect with the previous token and waste the run), a
-//! fresh token/ticket is published (`.tmp` first, then renamed), and
-//! `accept_controller` is looped — it returns `Timeout` every 30 s, and
-//! iroh handshakes only progress while `accept()` is being polled, so the
-//! loop stays inside `accept_controller` until the run's deadline. The
-//! endpoint handle stays alive for the whole run (dropping the last one
-//! would close everything); at teardown it is closed under a bounded
-//! timeout (review A-M3, the app's discipline).
+//! fresh token/ticket is published (`.tmp` first, then renamed), the
+//! controlled media (GPU pick + DXGI capture + encoder MFT) starts
+//! building on a blocking task **before** the accept loop — so the build
+//! overlaps the wait, and the frames can start the moment the controller
+//! is accepted — and `accept_controller` is looped — it returns `Timeout`
+//! every 30 s, and iroh handshakes only progress while `accept()` is
+//! being polled, so the loop stays inside `accept_controller` until the
+//! run's deadline. Every early return aborts the build task so no build
+//! outlives the role. The endpoint handle stays alive for the whole run
+//! (dropping the last one would close everything); at teardown it is
+//! closed under a bounded timeout (review A-M3, the app's discipline).
 
 use std::io::ErrorKind;
 use std::path::Path;
@@ -162,8 +166,19 @@ async fn run_rounds(node: &NodeEndpoint, args: &ControlledArgs) -> Result<(), St
             total = args.runs,
             "waiting for a controller to connect"
         );
+
+        // 媒体在等待连接时就开始建（GPU 选择 + DXGI 捕获 + 编码器 MFT，
+        // 400–800 ms）：与控制器的拨号/握手重叠，连接一被接受就能发帧。
+        // 捕获会话与编码器因此在等待期间就存在——DxgiCapture 本就会重建
+        // 被桌面收走的会话。任何提前返回（超时/Busy/拒绝/accept 错误）都
+        // 中止构建任务，不让它活过这一轮。
+        let (width, height, bitrate_kbps) = (args.width, args.height, args.bitrate_kbps);
+        let media_task = tokio::task::spawn_blocking(move || {
+            controlled_media(Codec::H264, width, height, bitrate_kbps, 120, 0, false)
+        });
         let session = loop {
             if Instant::now() >= deadline {
+                media_task.abort();
                 return Err(format!(
                     "no controller connected for run {run} before the deadline"
                 ));
@@ -171,15 +186,20 @@ async fn run_rounds(node: &NodeEndpoint, args: &ControlledArgs) -> Result<(), St
             match accept_controller(node, token, offer.clone(), false).await {
                 Ok(AcceptOutcome::Session(session)) => break session,
                 Ok(AcceptOutcome::Busy) => {
+                    media_task.abort();
                     return Err("the controller was told the bench is busy".to_string());
                 }
                 Ok(AcceptOutcome::Rejected(reason)) => {
+                    media_task.abort();
                     return Err(format!("the controller was rejected: {reason:?}"));
                 }
                 // 30 秒没人来：回到 accept 循环里继续等（iroh 的握手只在
                 // accept() 被轮询时才有进展）。
                 Err(AcceptError::Timeout) => continue,
-                Err(e) => return Err(format!("accepting the controller: {e}")),
+                Err(e) => {
+                    media_task.abort();
+                    return Err(format!("accepting the controller: {e}"));
+                }
             }
         };
         // 票据的使命已结束：立刻删掉，后续运行的控制器绝无可能读到它。
@@ -187,16 +207,11 @@ async fn run_rounds(node: &NodeEndpoint, args: &ControlledArgs) -> Result<(), St
 
         tracing::info!(run, "controller connected; starting the sender");
         let session = Arc::new(session);
-        let media = controlled_media(
-            Codec::H264,
-            args.width,
-            args.height,
-            args.bitrate_kbps,
-            120,
-            0,
-            false,
-        )
-        .map_err(|e| format!("building the controlled media: {e}"))?;
+        // 连接已接受：现在收下建好的媒体（等待期间构建早已完成或完成在即）。
+        let media = media_task
+            .await
+            .map_err(|e| format!("the controlled media build task failed: {e}"))?
+            .map_err(|e| format!("building the controlled media: {e}"))?;
         let mut sender = run_sender(
             Arc::clone(&session),
             media.capture,
