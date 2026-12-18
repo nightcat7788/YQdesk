@@ -1,29 +1,14 @@
-//! UI 句柄：需要桌面会话和显卡，因此在锁定的桌面上跳过（`--ignored` 才会运行）。
+//! 跨线程 UI 更新的桌面测试。Slint 平台是进程全局且线程亲和的——同一个
+//! 二进制里的第二个测试会得到 “The Slint platform was initialized in
+//! another thread”（缺陷 4 的原始形态：三个测试挤在一个 `ui.rs` 里，
+//! 先跑的那个在自己线程上选走了平台）。所以每个需要界面的测试单独一个
+//! 文件（一个二进制一个平台），见仓库决定（fix F8）。
+//! 需要桌面会话和显卡，默认忽略：
+//! `cargo test -p yq-app-desktop --test ui_handles_cross_thread -- --ignored --nocapture --test-threads=1`。
 
 use yq_app_desktop::ui::{MainWindowHandle, StreamWindowHandle};
 
 fn assert_send<T: Send>(_: &T) {}
-
-#[test]
-#[ignore = "需要桌面会话和显卡"]
-fn main_window_handle_creates_and_setters_do_not_panic() {
-    let handle = MainWindowHandle::new().unwrap();
-    handle.set_ticket("TICKET test-ticket".into());
-    handle.set_status("等待主控端连接".into());
-    handle.set_detail("".into());
-    handle.show().unwrap();
-}
-
-#[test]
-#[ignore = "需要桌面会话和显卡"]
-fn stream_window_handle_creates_and_setters_do_not_panic() {
-    let handle = StreamWindowHandle::new().unwrap();
-    handle.set_stats("0 fps  0 kbps".into());
-    handle.set_status("连接中…".into());
-    handle.set_physical_size(1280, 720);
-    let _component = handle.component();
-    handle.show().unwrap();
-}
 
 #[test]
 #[ignore = "需要桌面会话和显卡"]
