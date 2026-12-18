@@ -16,7 +16,7 @@
 | 换网：切换期间画面能停多久、切换后是否从中继升级回直连 | 7.2 | **仍未验证（部分）**：机制的一半已证实——`--relay-only` 强制拨号/握手走中继后，同机会话毫秒级升级回直连（结束重采样 20/20 direct；`iroh-connect-localrelay.json`、`iroh-tp-localrelay.json` 的路径重采样）；"切换期间画面能停多久"必须等用户执行换网步骤（`tools/switch-network.ps1`，管理员权限 + 8 秒有线网卡中断）。出处：docs/spikes/2026-12-16-spike-b-iroh-transport.md 第 1/2/4 节 |
 | `portmapper_config` 支持 UPnP/NAT-PMP/PCP 里的哪几种 | 7.2 | **仍未验证**：本次未测端口映射（本机无真实 NAT 环境） |
 | iroh 在目标网络上的打洞实际成功率 | 7.2 | **仍未验证**：本机未装 WSL2、无第二台机器、手机热点待用户执行；回环/本地中继的路径数据不能当跨 NAT 数据。出处：spike-b 第 2 节 |
-| QUIC 窗口与并行流（"要调大窗口、并行开流才能跑满千兆/万兆"） | 7.2 | **已验证（环回部分）**：默认 64 KiB 流窗口 + 4 条并行流 p50 1410 Mbps（1 流 1148、16 流 1230），窗口加大到 1/8/64 MB 无增益（1190/978/1010 Mbps）——环回上吞吐不是窗口瓶颈，默认窗口已够千兆级。长延迟（高带宽时延积）/万兆链路未测，该子项保持【待验证】（已回写 7.2）。出处：`docs/spikes/reports/iroh-tp-loopback-s1/s4/s16/w1/w8/w64.json` |
+| QUIC 窗口与并行流（"要调大窗口、并行开流才能跑满千兆/万兆"） | 7.2 | **已验证（环回部分）**：默认 64 KiB 流窗口（探针自己的默认 `DEFAULT_STREAM_WINDOW_KB = 64`，非 iroh 出厂的 ≈1.2 MiB 默认）+ 4 条并行流 p50 1410 Mbps（1 流 1148、16 流 1230），窗口加大到 1/8/64 MB 无增益（1190/978/1010 Mbps）——环回上吞吐不是窗口瓶颈，默认窗口已够千兆级。长延迟（高带宽时延积）/万兆链路未测，该子项保持【待验证】（已回写 7.2）。出处：`docs/spikes/reports/iroh-tp-loopback-s1/s4/s16/w1/w8/w64.json` |
 | 纯中继稳态吞吐（本次补标） | 7.2 | **仍未验证**：`--relay-only` 只约束拨号/握手，同机上 iroh 毫秒级升级直连，稳态中继吞吐测不到（两个中继运行的 1047/1062 Mbps 是升级后直连的上界）。关闭方式：两台不能直连的机器，或 iroh 1.7 `unstable-custom-transports` 的 `PathSelector` 钉住 relay 路径。出处：spike-b 第 3 节。【待验证】标注已回写 7.2 |
 | AV1 全链 | 7.5 | **仍未验证**：开发机 iGPU 无 AV1 编码器（MFTEnum2 硬件枚举为空），AV1 全链无法在本机验证 |
 | AMD HEVC 编码器适配 | 7.5 | **仍未验证**：本机只有 Intel 核显，无 AMD 硬件 |
@@ -34,7 +34,7 @@
 | 编号 | 判定 | 实测 |
 |---|---|---|
 | 0.1 环境与工具链 | **达标** | rustc 1.100.1 stable-msvc + MSVC 14.44.35207 + Windows SDK 10.0.26100.0；`windows` 0.101.0 + `wgpu` 30.0.2 的程序构建运行，wgpu 枚举到 Dx12 后端的 Intel Arc 130T（本文工具链/依赖版本/Step 5 三节） |
-| 0.2 原型 A（媒体回路） | **达标**（两个子项按标准本身标"未验证"） | 1080p60 ≤ 15ms：14.122ms p50（dxgi→d3d11）/ 13.709ms p50（dxgi→wgpu-slint），均 ~60fps、全链 `zero_copy=true`；4K60 合成源 ≤ 25ms：12.146ms p50 @60.0fps（Slint 行 19.995ms 但 48.9fps）；两条路径的延迟与代码量已记录（704 vs 430 行专有代码）。HEVC 全链未验证（本机无 HEVC 解码器）；4K 抓屏未验证（无 4K 屏）。出处：spike-a 第 4/6 节、`loop-*.json` |
+| 0.2 原型 A（媒体回路） | **达标**（两个子项按标准本身标"未验证"） | 1080p60 ≤ 15ms：14.122ms p50（dxgi→d3d11）/ 13.709ms p50（dxgi→wgpu-slint），均 ~60fps、全链 `zero_copy=true`；4K60 合成源 ≤ 25ms：12.146ms p50 @59.9fps（Slint 行 19.995ms 但 48.7fps）；两条路径的延迟与代码量已记录（704 vs 430 行专有代码）。HEVC 全链未验证（本机无 HEVC 解码器）；4K 抓屏未验证（无 4K 屏）。出处：spike-a 第 4/6 节、`loop-*.json` |
 | 0.3 原型 B（iroh 传输） | **部分达标** | 首帧时间分布**有数据**（回环 dial p50 6.14/p95 9.31ms、首字节 7.73/12.46ms；本地中继 dial 2.75/7.12、首字节 3.34/9.30ms）；直连比例**有数据**（回环 100% 直连；中继拨号运行 100% 毫秒级升级回直连；跨 NAT 未验证）；中继吞吐**部分有数据**（中继辅助拨号 1047/1062 Mbps，稳态纯中继未测得）；换网恢复时间**未验证**（待用户执行换网步骤）。附加回答：流优先级环回无增益（默认 p50 1.983/p95 7.693ms vs 优先 2.220/9.400ms）、停止发送亚毫秒生效（`stopped()` p50 0.354ms、省 78.1% 字节）、数据报可用（RTT p50 0.324ms、`max_datagram_size` 由路径 MTU 推导 1162–1414）。出处：spike-b 第 1–5 节、本文 Task 13 节、`iroh-*.json` |
 | 0.4 CrossDesk 基线 | **未验证** | 未开始——安装并运行 CrossDesk 待用户同意；同机首帧/文件速度/画面延迟的手工测量与手机拍摄由用户执行 |
 
@@ -43,7 +43,7 @@
 - **上屏路径**：首选共享 NT 句柄 → wgpu-hal D3D12 `texture_from_raw` 进 wgpu/Slint（零拷贝成立、1080p 全链 13.709ms p50、界面与视频同一渲染栈、工具栏浮层自然）；备选自写 D3D11 flip-model 呈现器（专有代码少 274 行、无 UI 线程与跨 API 同步、4K 上屏环节 1.06 vs 7.52ms），Slint 层另画。两条路的显示节拍都要自己做：D3D11 路在合成桌面 vsync-paced（安静 interval ≈16.6ms）但锁屏/忙时会失去节拍，Slint 路不受显示节律约束（interval ≈7.1ms）——产品用 SyncInterval 1 或 frame-latency waitable object；spike 的跨 API 同步是 CPU 侧，产品形态是共享 D3D12 fence。出处：spike-a 第 5 节、`present-*.json`。
 - **Windows 抓屏接口**：DXGI 桌面复制为主路（安静桌面 60Hz 节拍稳定、p95 ≈18ms 贴着 60Hz、`LastPresentTime` 给出真实采集延迟 0.689/1.061ms p50/p95、静止画面行为明确）；WGC 兜底（安静时 p50 16.667ms 也是 60Hz，但 p95 ≈33.3ms 混合交付、`SystemRelativeTime` 不能当采集时间戳；忙时会话曾整体退化 30Hz——R19b 证明那是繁忙会话假象，不是 API 性质）。锁屏（安全桌面）下桌面复制直接拒绝访问（0x80070005），产品要处理会话锁屏。出处：spike-a 第 3 节、本文 R19/R19b 节、`capture-*.json`。
 - **默认编码格式与协商规则**：主控端上报解码能力、被控端选双方都支持的最优项；默认 HEVC、其次 H.264，H.264 是所有机器都能跑的保底。本机教训写进了 7.5：开发机无 HEVC Video Extension，HEVC 解码不可用而编码可用，所以本机全链对照用 H.264——能力协商必须按端点实测，不能按型号假设。量级参考：HEVC 编码环 4K ≈ 20.3ms p50（安静值）；编码器单帧在飞即可（Intel MFT 不收第二帧，4K 单帧服务 ≈9ms < 16.7ms 帧预算），1080p 单飞（depth 1）H.264 203 / HEVC 198 fps，加深在飞可到 237（H.264）、3K ≈ 130–140fps（安静值）。出处：spike-a 第 4 节 HEVC 行、`encode-pipeline-h264-3k.json` / `encode-pipeline-hevc-3k.json` / `encode-pipeline-h264-1080p.json` / `encode-pipeline-hevc-1080p.json`（注记 `throughput_fps_d1..d8`：H.264 1080p 203.05/217.00/228.50/237.37，HEVC 1080p 197.81/222.24/216.22/176.82；H.264 3K 131.68/138.86/140.08/140.38，HEVC 3K 127.53/138.09/137.98/137.95）、本文 R19 节。
-- **QUIC 窗口/流设置**：默认 64 KiB 流窗口 vs 1/8/64 MB——环回吞吐 ≈1.0–1.4 Gbps（默认窗口 4 流最佳 p50 1410 Mbps），不是窗口瓶颈；并行流 1→4 有增益（1148→1410 Mbps），16 流无进一步增益。第 1 步不必先调窗口；吞吐的剩余上限（pacing/每路径处理/syscall）未定位，是第 1 步的吞吐工作项（发送合批、socket 缓冲、pacing 配置）。出处：`docs/spikes/reports/iroh-tp-loopback-*.json`。
+- **QUIC 窗口/流设置**：默认 64 KiB 流窗口（探针默认 `DEFAULT_STREAM_WINDOW_KB = 64`；iroh 出厂默认 ≈1.2 MiB）vs 1/8/64 MB——环回吞吐 ≈1.0–1.4 Gbps（默认窗口 4 流最佳 p50 1410 Mbps），不是窗口瓶颈；并行流 1→4 有增益（1148→1410 Mbps），16 流无进一步增益。第 1 步不必先调窗口；吞吐的剩余上限（pacing/每路径处理/syscall）未定位，是第 1 步的吞吐工作项（发送合批、socket 缓冲、pacing 配置）。出处：`docs/spikes/reports/iroh-tp-loopback-*.json`。
 - **中继够不够 4K**：诚实结论——中继辅助拨号的运行测得 ≈1 Gbps（本地中继 1047、公共中继 1062 Mbps），但两条连接都在毫秒内升级为直连，**纯中继稳态吞吐未验证**（【待验证】已回写 7.2）。已有数据支持的结论是：中继拨号/握手路径无问题；一旦 iroh 能升级直连，带宽远超 4K 码率需求（50–150 Mbps 的 ~7 倍）。关闭方式：两台不能直连的机器，或 iroh `unstable-custom-transports` 的 `PathSelector`。出处：spike-b 第 3 节。
 - **跨 NAT 打洞**：**未验证**——本机未装 WSL2、无第二台机器、手机热点待用户执行。iroh 真实跨 NAT 的直连成功率与 `portmapper_config` 的映射支持范围都保持【待验证】。
 
@@ -52,7 +52,7 @@
 | 项 | 需要用户做什么 |
 |---|---|
 | CrossDesk 基线（Task 15） | 同意在本机安装并运行 CrossDesk（免注册，装上即分配设备 ID/密码）；同机首帧、文件速度、画面延迟、操作手感的 10 次手工测量与 240 帧手机拍摄由用户执行 |
-| 换网测试（Task 14 第 5 步） | 以管理员运行 `tools/switch-network.ps1`（禁用有线网卡 8 秒后自动恢复），按 spike-b 第 4 节的步骤直连/`--relay-only` 各 5 轮 |
+| 换网测试（Task 14 第 5 步） | 以管理员运行 `tools/switch-network.ps1`（禁用有线网卡 8 秒后自动恢复；Ctrl+C/脚本错误经 `finally` 自动恢复，但 8 秒窗口内强杀进程会留下禁用状态——此时在管理员终端执行 `Enable-NetAdapter -Name '<网卡名>'` 手动恢复，并用 `Get-NetAdapter` 确认状态为 Up；脚本禁用前也会打印这一命令），按 spike-b 第 4 节的步骤直连/`--relay-only` 各 5 轮 |
 | `dxgi_returns_none_on_static_screen` | 解锁桌面、鼠标键盘静止约 2 秒时重跑（R19b 的三次尝试都因用户正在使用桌面而失败） |
 | `frame_latency_is_sane` | 解锁桌面时重跑（R19b 已通过过一次；锁屏会话下必败——动画窗口不被合成） |
 | HEVC 解码 | 从 Microsoft Store 安装"HEVC 视频扩展"（可选，不阻塞） |
@@ -180,7 +180,7 @@ wgpu 存在 `Dx12` 后端适配器，满足 Phase 0 验证预期。
 > WGC p95 ≈33.3ms（16.7/33.3 混合交付），以及 WGC 的 `SystemRelativeTime` 不能当采集时间戳（可复算
 > 的计数：安静 `capture-wgc.json` 注记 "captured_at clamps: 0 stamps predated session creation
 > (clamped to the origin instant), 680 stamps postdated receipt"，即 683 帧里 680 帧戳晚于收到；
-> Task 11 loop 的 wgc 行同注记 3096 帧里 3095 帧。原先"≈86% 的帧戳晚于收到"来自已被 R19b 覆盖的
+> Task 11 loop 的 wgc 行同注记 3097 帧里 3095 帧。原先"≈86% 的帧戳晚于收到"来自已被 R19b 覆盖的
 > 忙时会话 JSON，不再可从任何提交 JSON 复算）。推荐 DXGI 为主路的依据改为"交付稳定性 + 时间戳可用 + 静止画面行为"，
 > 不再是帧率。前后值见下方 `## 安静环境复测（R19）` 的 capture 三行（p50 33.333/33.332/33.333 →
 > 16.667/16.668/16.667）与 `docs/spikes/2026-12-16-spike-a-media-loop.md` 第 3 节。原文保留不改。
@@ -477,7 +477,8 @@ target\release\iroh-probe.exe ctrl --addr-file target/host.addr --relay disabled
 
 **结论（按要求写明）：优先轮没有变好，反而一致地略差**（p95 比值 1.22；单独重复跑
 一轮复现同样方向：default p50 1.374/p95 5.531，prioritized p50 2.372/p95 10.595，
-排除了轮次顺序/温漂的解释——第一轮在热身后反而更快）。noq 1.7 的调度器语义是
+排除了轮次顺序/温漂的解释——第一轮在热身后反而更快；重复轮仅在任务报告中
+留档，未提交 JSON）。noq 1.7 的调度器语义是
 "高优先级流的排队数据总是先发"，但在这个 8 流饱和 + 环回 ~1.4Gbps 的条件下，
 `set_priority(10)` 没有降低 64B 消息的单程延迟。对 7.3 的影响：QUIC 流优先级
 不能指望零成本生效，媒体层必须准备在应用层自己做优先级排队（例如独立连接、
@@ -560,21 +561,23 @@ target\release\iroh-probe.exe ctrl --addr-file target/host.addr --relay disabled
 |---|---|---|---|---|---|---|---|
 | dxgi→d3d11 h264 1080p | 3597 (59.9fps) | **14.122 / 25.984** | 0.688 | 1.849 | 8.582 | 1.818 | 1.197 |
 | dxgi→wgpu-slint h264 1080p | 3600 (59.8fps) | **13.709 / 16.737** | 0.587 | 1.673 | 9.085 | 1.783 | 0.634 |
-| wgc→d3d11 h264 1080p（对照） | 3096 (51.6fps) | 时间戳伪影* | 0* | 0* | 5.093 | 2.034 | 1.325 |
-| dxgi→wgpu-slint h264 3k | 1612 (26.9fps) | 34.152 / 66.771 | 10.739 | 11.537 | 19.522 | 2.123 | 0.769 |
-| dxgi→d3d11 h264 3k | 2842 (47.3fps) | 24.444 / 35.737 | 10.805 | 11.512 | 10.358 | 1.918 | 1.089 |
-| syn→wgpu-slint h264 4k | 2932 (48.9fps) | 19.995 / 26.691 | — | — | 9.963 | 2.092 | 7.517 |
-| syn→d3d11 h264 4k | 3600 (60.0fps) | **12.146 / 13.475** | — | — | 8.700 | 2.206 | 1.058 |
+| wgc→d3d11 h264 1080p（对照） | 3097 (51.6fps) | 时间戳伪影* | 0* | 0* | 5.093 | 2.034 | 1.325 |
+| dxgi→wgpu-slint h264 3k | 1613 (26.8fps) | 34.152 / 66.771 | 10.739 | 11.537 | 19.522 | 2.123 | 0.769 |
+| dxgi→d3d11 h264 3k | 2843 (47.3fps) | 24.444 / 35.737 | 10.805 | 11.512 | 10.358 | 1.918 | 1.089 |
+| syn→wgpu-slint h264 4k | 2932 (48.7fps) | 19.995 / 26.691 | — | — | 9.963 | 2.092 | 7.517 |
+| syn→d3d11 h264 4k | 3601 (59.9fps) | **12.146 / 13.475** | — | — | 8.700 | 2.206 | 1.058 |
 | syn→d3d11 hevc 4k | 未验证 | `no Hevc decoder MFT found for the render GPU (adapter hardware list and inbox/Store decoder list are both empty)` | | | | | |
 
-\* wgc 行 captured_at 来自 SystemRelativeTime，3096 帧里 3095 帧晚于收到，
+帧数列是各 JSON 注记的 presented 数（完成整链的帧），fps 是 JSON 注记的
+observed chain cadence（实测链路节奏）。
+\* wgc 行 captured_at 来自 SystemRelativeTime，3097 帧里 3095 帧晚于收到，
 capture_latency/convert_submit/total_ms 从收到之后才起算（时间戳伪影），
 只作节奏对照。3K 两行与 4K wgpu 行未到 60fps：串行 depth-1 链处理时间
 （3K ≈ 20.5ms、Slint 4K present 7.5ms + 渲染争用）超 16.7ms 帧预算。
 
 通过标准判定（0.2 原型 A）：1080p60 ≤ 15ms **达标**（14.122 / 13.709ms p50，
 均 ~60fps，zero_copy=true）；4K60 合成源 ≤ 25ms **达标**（12.146ms p50
-@60fps，zero_copy=true；Slint 上屏 19.995ms p50 但 48.9fps）；两条路径的
+@59.9fps，zero_copy=true；Slint 上屏 19.995ms p50 但 48.7fps）；两条路径的
 延迟与代码量**有记录**（wgpu/Slint 704 行 vs d3d11 430 行专有代码）。结论
 详见 `docs/spikes/2026-12-16-spike-a-media-loop.md`。
 

@@ -62,7 +62,7 @@ capture → convert → encode → decode → present，每一环单独测过（
 
 （WGC dwmflush 行同样：忙时 p50 33.332 → 安静 16.668。`\*` WGC 的
 capture_latency 饱和为 0 是时间戳伪影：多数帧的 `SystemRelativeTime` 晚于
-收到时刻——Task 11 loop 的 wgc 行 3096 帧里 3095 帧如此，不是真的零延迟。）
+收到时刻——Task 11 loop 的 wgc 行 3097 帧里 3095 帧如此，不是真的零延迟。）
 
 结论（按安静值修正）：
 
@@ -76,7 +76,7 @@ capture_latency 饱和为 0 是时间戳伪影：多数帧的 `SystemRelativeTim
    `CopyResource` + GPU 等待），是可用的采集时间戳；WGC 的
    `SystemRelativeTime` 不能当采集时间戳用（可复算的计数：安静
    `capture-wgc.json` 的 "captured_at clamps" 注记——683 帧里 680 帧戳晚于
-   收到；Task 11 loop 的 wgc 行同注记 3096 帧里 3095 帧。早前"≈86%"的
+   收到；Task 11 loop 的 wgc 行同注记 3097 帧里 3095 帧。早前"≈86%"的
    说法来自已被 R19b 覆盖的忙时 JSON，不再可复算），采集
    延迟只能靠 DXGI 的戳。
 3. **静止画面产不出帧**（DXGI）：桌面不变时 `AcquireNextFrame` 超时
@@ -125,7 +125,12 @@ HaveOutput 事件晚 ~2ms，不等就会把一整个帧间隔泄进 decode 环�
 任务实现者在程序外用 tasklist 做的（每次运行前，时间戳在 task-11-report），
 程序本身不校验；本次已把 `load_note()` 的默认句改为如实标注出处
 （"quiet window checked by the operator via tasklist before the run (this
-program does not verify it)"），已提交的 JSON 不改。
+program does not verify it)"），已提交的 JSON 不改。已提交的
+`capture-*.json` / `present-*.json` 同样带着代码早先无条件写死的固定句
+（"measured under concurrent load …"）；R19/R19b 的复测在每次运行前由实现者
+核查了安静窗口（时间戳见本文 R19 节、结果文档 R19 节），固定句与实情不符。
+自本次修改起，capture/present 两个模式与 loop 一样改用同一句如实标注出处的
+`load_note()`（`MEDIA_LOOP_LOAD_NOTE` 可按次覆盖）。
 
 ### 1080p（从 3K 抓屏缩到 1920x1080；合成行无抓屏）
 
@@ -133,10 +138,12 @@ program does not verify it)"），已提交的 JSON 不改。
 |---|---|---|---|---|---|---|---|---|
 | dxgi → d3d11 h264 | 3597 | 59.9 fps | 0.688 / 13.530 | 1.849 / 14.595 | 8.582 / 10.742 | 1.818 / 2.491 | 1.197 / 1.843 | **14.122 / 25.984** |
 | dxgi → wgpu-slint h264 | 3600 | 59.8 fps | 0.587 / 3.811 | 1.673 / 4.472 | 9.085 / 12.092 | 1.783 / 2.308 | 0.634 / 0.975 | **13.709 / 16.737** |
-| wgc → d3d11 h264（对照行） | 3096 | 51.6 fps | 0.000* / 0.000* | 0.000* / 0.000* | 5.093 / 5.483 | 2.034 / 2.801 | 1.325 / 2.326 | 0.878* / 4.631* |
+| wgc → d3d11 h264（对照行） | 3097 | 51.6 fps | 0.000* / 0.000* | 0.000* / 0.000* | 5.093 / 5.483 | 2.034 / 2.801 | 1.325 / 2.326 | 0.878* / 4.631* |
 
-格式：p50 / p95（ms）。\* wgc 行的 captured_at 来自 `SystemRelativeTime`，
-3096 帧里 3095 帧晚于收到时刻——该行的 capture_latency/convert_submit/
+格式：p50 / p95（ms）。帧数列是 JSON 注记的 presented 数（完成整链的帧），
+fps 列是 JSON 注记的 observed chain cadence（实测链路节奏）。
+\* wgc 行的 captured_at 来自 `SystemRelativeTime`，
+3097 帧里 3095 帧晚于收到时刻——该行的 capture_latency/convert_submit/
 total_ms 是时间戳伪影（从收到之后才起算），只作节奏对照行，不作延迟记录
 （见第 3 节结论 2）。该行 frame_interval p50 16.667 / p95 33.334。
 
@@ -144,8 +151,8 @@ total_ms 是时间戳伪影（从收到之后才起算），只作节奏对照�
 
 | 行 | 帧/60s | 实测节奏 | capture_latency | convert_submit | encode_latency | decode_latency | present_submit | **total_ms** |
 |---|---|---|---|---|---|---|---|---|
-| dxgi → wgpu-slint h264 | 1612 | 26.9 fps | 10.739 / 33.230 | 11.537 / 34.181 | 19.522 / 39.255 | 2.123 / 3.031 | 0.769 / 1.249 | **34.152 / 66.771** |
-| dxgi → d3d11 h264 | 2842 | 47.3 fps | 10.805 / 16.455 | 11.512 / 17.319 | 10.358 / 16.398 | 1.918 / 2.617 | 1.089 / 1.687 | **24.444 / 35.737** |
+| dxgi → wgpu-slint h264 | 1613 | 26.8 fps | 10.739 / 33.230 | 11.537 / 34.181 | 19.522 / 39.255 | 2.123 / 3.031 | 0.769 / 1.249 | **34.152 / 66.771** |
+| dxgi → d3d11 h264 | 2843 | 47.3 fps | 10.805 / 16.455 | 11.512 / 17.319 | 10.358 / 16.398 | 1.918 / 2.617 | 1.089 / 1.687 | **24.444 / 35.737** |
 
 3K 60fps 不可持续：单环安静值（encode 16.8 + convert 0.5 + decode 2.2 +
 present ~1 ≈ 20.5ms 处理）已超 16.7ms 帧预算，串行 depth-1 回路必然掉帧
@@ -156,8 +163,8 @@ Slint 渲染线程在同一 iGPU 上持续占用，把 encode 从 ~10ms 抬到 ~
 
 | 行 | 帧/60s | 实测节奏 | encode_latency | decode_latency | present_submit | **total_ms** |
 |---|---|---|---|---|---|---|
-| syn → wgpu-slint h264 | 2932 | 48.9 fps | 9.963 / 13.478 | 2.092 / 2.672 | 7.517 / 12.193 | **19.995 / 26.691** |
-| syn → d3d11 h264 | 3600 | 60.0 fps | 8.700 / 9.882 | 2.206 / 2.999 | 1.058 / 1.448 | **12.146 / 13.475** |
+| syn → wgpu-slint h264 | 2932 | 48.7 fps | 9.963 / 13.478 | 2.092 / 2.672 | 7.517 / 12.193 | **19.995 / 26.691** |
+| syn → d3d11 h264 | 3601 | 59.9 fps | 8.700 / 9.882 | 2.206 / 2.999 | 1.058 / 1.448 | **12.146 / 13.475** |
 
 （合成行按 R28/R25 不报 capture_latency/convert_submit：无抓屏、无转换，
 帧源在计时环开始前已在显存。）
@@ -290,7 +297,7 @@ HalDx12Shared，未触发。
 | loop 行 present_submit p50（1080p） | 0.634 ms | 1.197 ms |
 | loop 行 present_submit p50（4K 合成） | 7.517 ms | 1.058 ms |
 | 1080p 全链 total_ms p50（dxgi 抓屏行） | 13.709 | 14.122 |
-| 4K 全链 total_ms p50（合成源行） | 19.995（48.9 fps） | 12.146（60.0 fps） |
+| 4K 全链 total_ms p50（合成源行） | 19.995（48.7 fps） | 12.146（59.9 fps） |
 
 （Task 9/10 首测的 0.619/0.705 import、0.908 call、5.3ms interval 是并行
 负载会话的值，已按 R19b 安静值替换并在 R19/R19b 的 before→after 表留档。）
@@ -327,10 +334,11 @@ Slint 层另画。两者导入途径、延迟、代码量均已记录（本节 +
 | 标准 | 结果 |
 |---|---|
 | 1080p60 抓到到呈现提交的中位数 ≤ 15ms，中途没有 CPU 拷贝画面 | **达标**。dxgi→d3d11：14.122ms p50（p95 25.984），3597 帧 ≈ 59.9 fps；dxgi→wgpu-slint：13.709ms p50（p95 16.737），3600 帧 ≈ 59.8 fps。zero_copy=true（两行，无整帧 CPU 拷贝；唯一 CPU 拷贝是码流，7.5 允许）。注意 p95 25.98 的尾部来自 capture-paced 排队（上一帧处理时下一帧排队），产品用重叠管线消除。 |
-| 4K60（合成画面源）≤ 25ms | **达标**。syn→d3d11：12.146ms p50（p95 13.475），3600/3600 帧 @60.0 fps，零拷贝；syn→wgpu-slint：19.995ms p50（p95 26.691）也 ≤25，但回路只有 48.9 fps（Slint 4K present 7.5ms + 渲染争用），该行帧数 2932 < 3000 的节奏线。HEVC 4K 全链：**未验证**（解码器缺失，错误原文在第 4 节）。 |
+| 4K60（合成画面源）≤ 25ms | **达标**。syn→d3d11：12.146ms p50（p95 13.475），3601/3601 帧 @59.9 fps，零拷贝；syn→wgpu-slint：19.995ms p50（p95 26.691）也 ≤25，但回路只有 48.7 fps（Slint 4K present 7.5ms + 渲染争用），该行帧数 2932 < 3000 的节奏线。HEVC 4K 全链：**未验证**（解码器缺失，错误原文在第 4 节）。 |
 | 两条路径的延迟和代码量有记录 | **有**。两条上屏路径的单环数字（第 5.3 节表 + `present-*.json`）、loop 行内 present 环、HalDx12Shared / flip-model 导入途径、代码行数（704 vs 430 行专有代码）全部记录在案。 |
 
-count ≥ 3000 的节奏线：行 1（3600）、行 2（3597）、行 6（3600）、行 7
-（3096）达标；行 3（1612，3K 链处理超帧预算）、行 4（2842，同因较轻）、
+count ≥ 3000 的节奏线：行 1（3600）、行 2（3597）、行 6（3601）、行 7
+（3097）达标；行 3（1613，3K 链处理超帧预算）、行 4（2843，同因较轻）、
 行 5（2932，Slint 4K present 拖慢）未达——都以实测节奏如实记录，原因是
-串行 depth-1 回路的处理时间超过 16.7ms，不是测量缺陷。
+串行 depth-1 回路的处理时间超过 16.7ms，不是测量缺陷。各行帧数是 JSON
+注记的 presented 数、节奏是 JSON 注记的 observed chain cadence。
