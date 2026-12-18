@@ -638,6 +638,13 @@ fn single_sample_stage(name: &str, value_ms: f64) -> StageStat {
 /// stages (`glass_to_glass_ms`, `capture_to_recv_ms`) and are counted in a
 /// note.
 ///
+/// The stream stages are the plan's definitions, all from `FrameTrace`:
+/// `glass_to_glass_ms` = render done − capture; `capture_to_recv_ms` =
+/// payload complete − capture (sender and wire only); `decode_ms` = decode
+/// done − payload complete, which includes the time the decode thread
+/// still spends on the previous frame; `render_ms` = render done −
+/// submitted; `frame_interval_ms` = consecutive submissions.
+///
 /// The breakdown tiles the interval t0 → first render: `ff_connect_ms`
 /// (t0 → connect returned), `ff_decoder_ms` (connect done → decoder ready;
 /// with the pre-built decoder this is the remaining wait for a build that

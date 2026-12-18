@@ -20,9 +20,13 @@
 //!    100 unidirectional stream slots iroh allows per connection — hoarding
 //!    streams would block the sender's `open_uni`. A complete frame goes
 //!    into the slot (newest wins; the evicted one counts as `dropped_stale`
-//!    and records a break point), a late frame counts as `late` and records
-//!    a break point, every other error is only logged. Breaks only record —
-//!    sending the request is unit 5's job.
+//!    and records a break point) carrying `recv_done_ns`, the moment its
+//!    payload was complete — the report's `capture_to_recv_ms` and
+//!    `decode_ms` both start there, so time the decode thread spends on an
+//!    earlier frame lands in the decode stage, not in the sender's. A late
+//!    frame counts as `late` and records a break point, every other error
+//!    is only logged. Breaks only record — sending the request is unit 5's
+//!    job.
 //! 3. **decode thread** (`std::thread`): takes the newest complete frame,
 //!    skips non-keyframes while `awaiting_keyframe` is set (counted nowhere
 //!    in [`ReceiverReport`]), decodes, and presents, appending a
@@ -140,9 +144,12 @@ impl Default for ReceiverConfig {
 pub struct FrameTrace {
     pub seq: u64,
     pub capture_ns: u64,
-    /// When the accept task read the frame's header.
+    /// When the frame's header was read.
     pub header_ns: u64,
-    /// When the decode thread took the complete frame out of the slot.
+    /// When the frame's payload was complete (stamped by the read task,
+    /// before the frame enters the decode slot). The report's
+    /// `capture_to_recv_ms` ends and `decode_ms` starts here: what the
+    /// decode thread does before it takes this frame counts as decode time.
     pub recv_done_ns: u64,
     pub decode_done_ns: u64,
     /// What `presenter.present` returned.
@@ -179,11 +186,14 @@ pub struct ReceiverSnapshot {
 #[error("the pipeline must be started inside a Tokio runtime")]
 pub struct NoRuntime;
 
-/// A complete frame in the decode slot, carrying the accept stamp along.
+/// A complete frame in the decode slot, carrying the header and the arrival
+/// stamps along.
 struct CompleteFrame {
     coded: CodedFrame,
     /// When the accept task read the frame's header.
     header_ns: u64,
+    /// When the frame's payload was complete.
+    recv_done_ns: u64,
 }
 
 /// State shared by the five execution units.
@@ -636,12 +646,14 @@ async fn read_task(
     let deadline = Instant::now() + frame_deadline;
     match stream.read_payload(deadline).await {
         Ok(data) => {
+            let recv_done_ns = monotonic_ns();
             // 槽满时挤掉旧帧：LatestSlot 的挤掉计数就是 dropped_stale。被挤掉
             // 的帧没进过解码器，它之后的 P 帧链就断了：按失步记断点（断点
             // 前进会唤醒请求路径）；请求本身由 report 任务统一发（R35b）
             if let Some(evicted) = pipeline.complete.put(CompleteFrame {
                 coded: CodedFrame { header, data },
                 header_ns,
+                recv_done_ns,
             }) {
                 pipeline.break_sync(evicted.coded.header.seq);
             }
@@ -678,7 +690,6 @@ fn decode_loop<D: Decoder, P: Presenter>(
         let Some(frame) = pipeline.complete.take(POLL) else {
             continue;
         };
-        let recv_done_ns = monotonic_ns();
         // 等关键帧期间跳过一切非关键帧：既不解码，也不计入任何统计
         if pipeline.awaiting() && !frame.coded.header.is_keyframe() {
             continue;
@@ -702,7 +713,7 @@ fn decode_loop<D: Decoder, P: Presenter>(
                             seq: frame.coded.header.seq,
                             capture_ns: frame.coded.header.capture_ns,
                             header_ns: frame.header_ns,
-                            recv_done_ns,
+                            recv_done_ns: frame.recv_done_ns,
                             decode_done_ns,
                             submitted_ns,
                             render_done_ns: None,
