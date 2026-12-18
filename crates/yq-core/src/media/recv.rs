@@ -1,14 +1,17 @@
 //! The controller-side receiver pipeline: accept → read → decode → present.
 //!
 //! Five execution units cooperate through one [`LatestSlot`] of capacity 1,
-//! a trace ring buffer and three watch channels, under one rule: latency
-//! never accumulates. A late frame is abandoned and answered with a keyframe
-//! request; a slow decoder only ever holds one frame.
+//! a trace ring buffer and four watch channels, under one rule: latency
+//! never accumulates. A late frame is abandoned; every `KeyframeRequest`
+//! comes from the report task (unit 5), which re-asks while the receiver
+//! waits for a keyframe; a slow decoder only ever holds one frame.
 //!
 //! 1. **accept task** (`tokio::spawn`): waits for
 //!    [`ControllerSession::next_frame_stream`], stamps the header time,
-//!    counts the stream as received, detects sequence gaps (a gap sets
-//!    `awaiting_keyframe` and asks the sender for a keyframe), and hands
+//!    counts the stream as received, detects sequence gaps (a gap records a
+//!    break point via [`Pipeline::break_sync`]), records a break point when
+//!    the very first accepted header is not a keyframe (the stream opens
+//!    without the keyframe everything after it references), and hands
 //!    each stream to its own read task. The stream wait races the stop
 //!    flag, so `stop()` lands even while parked on an idle connection.
 //! 2. **read task** (`tokio::spawn`, one per frame): `read_payload` under
@@ -17,9 +20,9 @@
 //!    100 unidirectional stream slots iroh allows per connection — hoarding
 //!    streams would block the sender's `open_uni`. A complete frame goes
 //!    into the slot (newest wins; the evicted one counts as `dropped_stale`
-//!    and breaks sync — when the eviction is what broke it, a keyframe is
-//!    requested), a late frame counts as `late` and also triggers a keyframe
-//!    request, every other error is only logged.
+//!    and records a break point), a late frame counts as `late` and records
+//!    a break point, every other error is only logged. Breaks only record —
+//!    sending the request is unit 5's job.
 //! 3. **decode thread** (`std::thread`): takes the newest complete frame,
 //!    skips non-keyframes while `awaiting_keyframe` is set (counted nowhere
 //!    in [`ReceiverReport`]), decodes, and presents, appending a
@@ -37,8 +40,13 @@
 //!    up covered or minimized).
 //! 5. **report task** (`tokio::spawn`): every `report_interval` sends
 //!    [`ControlMessage::ReceiverReport`] and refreshes the snapshot (p50 of
-//!    the most recent traces, fps of the trailing second). It also watches
-//!    `session.wait_closed()`: when the connection closes every unit stops.
+//!    the most recent traces, fps of the trailing second). It is also the
+//!    one place that sends [`ControlMessage::KeyframeRequest`]: woken when
+//!    the break point advances (the break paths bump a `watch` epoch), it
+//!    asks for the newest recorded break point — no two requests closer
+//!    than [`KEYFRAME_REQUEST_FLOOR`], the same point re-asked after
+//!    [`KEYFRAME_RETRY`]. It also watches `session.wait_closed()`: when the
+//!    connection closes every unit stops.
 //!
 //! The pipeline holds the `Arc<ControllerSession>` for as long as its tasks
 //! run: dropping the last endpoint handle would close the connection
@@ -91,6 +99,14 @@ const WINDOW_NS: u64 = 1_000_000_000;
 
 /// No break point recorded: any decoded keyframe resyncs.
 const NO_BREAK: u64 = u64::MAX;
+
+/// 下限：任意两条关键帧请求之间至少隔这么久。解码线程卡死时（2 秒
+/// OUTPUT_WAIT）每来一帧都会推进断点，这个下限把重请求压到每秒至多 20 条。
+const KEYFRAME_REQUEST_FLOOR: Duration = Duration::from_millis(50);
+
+/// 重试：还在等同一个断点的关键帧时，隔这么久再要一次——被等的那个关键帧
+/// 本身也可能在途中被挤掉，请求发出后可能石沉大海。
+const KEYFRAME_RETRY: Duration = Duration::from_millis(200);
 
 /// Receiver configuration; see [`ReceiverConfig::default`] for the shipped values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,8 +213,14 @@ struct Pipeline {
     /// of the newest break (a gap, a late frame, or a frame evicted from the
     /// slot before it was decoded). [`NO_BREAK`] while none is recorded. A
     /// decoded keyframe clears `awaiting_keyframe` only past this point; the
-    /// newest break wins, an older break never moves it back.
+    /// newest break wins, an older break never moves it back. While
+    /// `awaiting_keyframe` is set, the report task asks the sender for a
+    /// keyframe past this point.
     broken_after: AtomicU64,
+    /// 断点推进的唤醒通道：[`Pipeline::break_sync`] 在断点前进时 +1，report
+    /// 任务在它的 select 臂上等变化——它是唯一发 `KeyframeRequest` 的地方。
+    /// `send_modify` 同步执行，不依赖异步上下文。
+    request_epoch_tx: watch::Sender<u64>,
     /// Submission timestamps of presented frames, pruned by the report task.
     submitted_times: Mutex<Vec<u64>>,
     /// Traces of rendered frames, oldest first, capped at
@@ -227,25 +249,35 @@ impl Pipeline {
         self.signal_stop();
     }
 
-    /// Marks the stream out of sync from `after_seq + 1` on. Returns true when
-    /// this call is what broke it — the receiver was in sync until now, or was
-    /// still in the pristine startup state (awaiting its first keyframe, no
-    /// break recorded) — and the caller then asks the sender for a keyframe.
-    /// While a break is already being handled, further breaks send nothing.
+    /// Marks the stream out of sync from `after_seq + 1` on. Returns whether
+    /// the break point advanced in this call (including the first break ever)
+    /// — when it did, the request path is woken so the report task asks for a
+    /// keyframe; it never sends anything itself.
     fn break_sync(&self, after_seq: u64) -> bool {
-        let was_in_sync = !self.awaiting_keyframe.swap(true, Ordering::Relaxed)
-            || self.broken_after.load(Ordering::Relaxed) == NO_BREAK;
-        // 断点取最新：比已记录断点更小的序号不把断点往回挪
-        let _ = self
-            .broken_after
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                Some(if current == NO_BREAK {
-                    after_seq
-                } else {
-                    current.max(after_seq)
-                })
-            });
-        was_in_sync
+        self.awaiting_keyframe.store(true, Ordering::Relaxed);
+        // 断点取最新：更小（或相同）的序号不动断点；NO_BREAK 是哨兵，第一次
+        // 记录断点必须直接替换它（max 会把 u64::MAX 留在原地）
+        let previous =
+            match self
+                .broken_after
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                    Some(if current == NO_BREAK {
+                        after_seq
+                    } else {
+                        current.max(after_seq)
+                    })
+                }) {
+                Ok(previous) => previous,
+                // 闭包永不返回 None，到不了这里；按“断点未动”处理
+                Err(current) => current,
+            };
+        let advanced = previous == NO_BREAK || after_seq > previous;
+        if advanced {
+            // 唤醒请求路径（report 任务的 select 臂）；接收者全部退场也安全
+            self.request_epoch_tx
+                .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        }
+        advanced
     }
 }
 
@@ -287,6 +319,7 @@ pub fn run_receiver<D: Decoder + 'static, P: Presenter + 'static>(
     let running = AtomicBool::new(true);
     let (snapshot_tx, snapshot_rx) = watch::channel(ReceiverSnapshot::default());
     let (first_frame_tx, first_frame_rx) = watch::channel(None);
+    let (request_epoch_tx, request_epoch_rx) = watch::channel(0u64);
     let pipeline = Arc::new(Pipeline {
         stop_tx,
         running,
@@ -302,6 +335,7 @@ pub fn run_receiver<D: Decoder + 'static, P: Presenter + 'static>(
         // 没有它引用的帧，解出来也只是垃圾
         awaiting_keyframe: AtomicBool::new(true),
         broken_after: AtomicU64::new(NO_BREAK),
+        request_epoch_tx,
         submitted_times: Mutex::new(Vec::new()),
         traces: Mutex::new(VecDeque::new()),
         pending: Mutex::new(Vec::new()),
@@ -334,11 +368,12 @@ pub fn run_receiver<D: Decoder + 'static, P: Presenter + 'static>(
         }
     };
 
-    // Unit 5: report task.
+    // Unit 5: report task; it is also the one unit that sends KeyframeRequests.
     let report = tokio::spawn(report_task(
         Arc::clone(&session),
         Arc::clone(&pipeline),
         stop_rx.clone(),
+        request_epoch_rx,
         cfg,
     ));
 
@@ -498,22 +533,21 @@ async fn accept_task(
                 let header_ns = monotonic_ns();
                 pipeline.received.fetch_add(1, Ordering::Relaxed);
                 let seq = stream.header.seq;
-                // 序号缺口：中间的帧丢了，要一条关键帧才能重新同步
+                // 序号缺口：中间的帧丢了，要一条关键帧才能重新同步——只记
+                // 断点，请求由 report 任务统一发（R35b）
                 if let Some(prev) = last_seq
                     && seq > prev + 1
                 {
                     pipeline.break_sync(prev);
-                    if let Err(err) = session
-                        .send_control(ControlMessage::KeyframeRequest { after_seq: prev })
-                        .await
-                    {
-                        debug!(error = %err, "sending KeyframeRequest failed");
-                    }
+                }
+                // 流的开头就不是关键帧（首条头且无关键帧标志）：它后面引用的
+                // 关键帧永远等不来——记一个断点，让 report 任务去要一条
+                if last_seq.is_none() && !stream.header.is_keyframe() {
+                    pipeline.break_sync(seq.saturating_sub(1));
                 }
                 last_seq = Some(seq);
                 pipeline.last_seq.store(seq, Ordering::Relaxed);
                 let read = tokio::spawn(read_task(
-                    Arc::clone(&session),
                     Arc::clone(&pipeline),
                     stream,
                     header_ns,
@@ -543,7 +577,6 @@ async fn accept_task(
 /// Unit 2: reads one frame's payload under its deadline, then drops the
 /// stream right away to free its concurrency slot.
 async fn read_task(
-    session: Arc<ControllerSession>,
     pipeline: Arc<Pipeline>,
     stream: FrameStream,
     header_ns: u64,
@@ -555,39 +588,21 @@ async fn read_task(
     match stream.read_payload(deadline).await {
         Ok(data) => {
             // 槽满时挤掉旧帧：LatestSlot 的挤掉计数就是 dropped_stale。被挤掉
-            // 的帧没进过解码器，它之后的 P 帧链就断了：按失步处理；正是这次
-            // 调用打断同步的还要一条关键帧请求，已在等待中就不再发——更早的
-            // 那条请求仍在兑现途中。
+            // 的帧没进过解码器，它之后的 P 帧链就断了：按失步记断点（断点
+            // 前进会唤醒请求路径）；请求本身由 report 任务统一发（R35b）
             if let Some(evicted) = pipeline.complete.put(CompleteFrame {
                 coded: CodedFrame { header, data },
                 header_ns,
             }) {
-                let after_seq = evicted.coded.header.seq;
-                if pipeline.break_sync(after_seq) {
-                    debug!(
-                        after_seq,
-                        "a frame was evicted before decode; requesting a keyframe"
-                    );
-                    if let Err(err) = session
-                        .send_control(ControlMessage::KeyframeRequest { after_seq })
-                        .await
-                    {
-                        debug!(error = %err, "sending KeyframeRequest failed");
-                    }
-                }
+                pipeline.break_sync(evicted.coded.header.seq);
             }
         }
         Err(FrameReadError::Late) => {
             pipeline.late.fetch_add(1, Ordering::Relaxed);
             let after_seq = header.seq.saturating_sub(1);
             debug!(seq = header.seq, after_seq, "a frame arrived late");
+            // 迟到即失步：只记断点，请求由 report 任务统一发（R35b）
             pipeline.break_sync(after_seq);
-            if let Err(err) = session
-                .send_control(ControlMessage::KeyframeRequest { after_seq })
-                .await
-            {
-                debug!(error = %err, "sending KeyframeRequest failed");
-            }
         }
         Err(err) => {
             warn!(error = %err, seq = header.seq, "reading a frame payload failed");
@@ -757,20 +772,33 @@ fn record_rendered(pipeline: &Pipeline, trace: FrameTrace) {
     }
 }
 
-/// Unit 5: reports, refreshes the snapshot, and stops everything when the
-/// connection closes.
+/// Unit 5: reports, refreshes the snapshot, sends every `KeyframeRequest`,
+/// and stops everything when the connection closes.
 async fn report_task(
     session: Arc<ControllerSession>,
     pipeline: Arc<Pipeline>,
     mut stop_rx: watch::Receiver<bool>,
+    mut request_rx: watch::Receiver<u64>,
     cfg: ReceiverConfig,
 ) {
     let mut ticker = tokio::time::interval(cfg.report_interval);
     let mut closed = false;
     let mut stopping = false;
+    // 请求步骤的去重状态：上次请求的断点与时刻（从没请求过 = “很久以前”）
+    let mut last_requested_after: Option<u64> = None;
+    let mut last_request_ns: Option<Instant> = None;
     while !closed && !stopping {
         tokio::select! {
-            _ = ticker.tick() => {}
+            _ = ticker.tick() => {
+                // 每次报告前都跑一遍请求步骤：被下限压住的点在下一个 tick 再问
+                request_keyframes(
+                    &session,
+                    &pipeline,
+                    &mut last_requested_after,
+                    &mut last_request_ns,
+                )
+                .await;
+            }
             _ = session.wait_closed(), if !closed => {
                 closed = true;
                 // 连接一关，所有单元都要停下来
@@ -778,6 +806,17 @@ async fn report_task(
             }
             changed = stop_rx.changed() => {
                 stopping = changed.is_err() || *stop_rx.borrow();
+            }
+            _ = request_rx.changed() => {
+                // 断点前进的即时唤醒：只跑请求步骤，不构建报告
+                request_keyframes(
+                    &session,
+                    &pipeline,
+                    &mut last_requested_after,
+                    &mut last_request_ns,
+                )
+                .await;
+                continue;
             }
         }
 
@@ -822,5 +861,41 @@ async fn report_task(
             awaiting_keyframe: pipeline.awaiting_keyframe.load(Ordering::Relaxed),
             last_seq: pipeline.last_seq.load(Ordering::Relaxed),
         });
+    }
+}
+
+/// 请求步骤（R35b）：唯一发出 [`ControlMessage::KeyframeRequest`] 的地方。
+/// 等待关键帧时向最新断点要一条；同一断点在 [`KEYFRAME_RETRY`] 内不重复要，
+/// 任意两条请求之间至少隔 [`KEYFRAME_REQUEST_FLOOR`]。被下限压住的点不算
+/// 丢：下一个报告 tick 会带着同一（或更新的）断点重新评估。
+async fn request_keyframes(
+    session: &ControllerSession,
+    pipeline: &Pipeline,
+    last_requested_after: &mut Option<u64>,
+    last_request_ns: &mut Option<Instant>,
+) {
+    if !pipeline.awaiting_keyframe.load(Ordering::Relaxed) {
+        return;
+    }
+    let wanted = pipeline.broken_after.load(Ordering::Relaxed);
+    if wanted == NO_BREAK {
+        // 还没有具体断点，没有“哪一帧之后”可指：发送端本就以关键帧开流
+        return;
+    }
+    // 从没请求过算“很久以前”：两个下限都拦不住第一次
+    let since = last_request_ns.map(|at| at.elapsed());
+    if *last_requested_after == Some(wanted) && since.is_some_and(|since| since < KEYFRAME_RETRY) {
+        return;
+    }
+    if since.is_some_and(|since| since < KEYFRAME_REQUEST_FLOOR) {
+        return;
+    }
+    *last_requested_after = Some(wanted);
+    *last_request_ns = Some(Instant::now());
+    if let Err(err) = session
+        .send_control(ControlMessage::KeyframeRequest { after_seq: wanted })
+        .await
+    {
+        debug!(error = %err, after_seq = wanted, "sending KeyframeRequest failed");
     }
 }

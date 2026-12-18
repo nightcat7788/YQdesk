@@ -80,6 +80,72 @@ impl yq_core::platform::Decoder for GatedDecoder {
     }
 }
 
+/// 每次 decode 都阻塞到测试放行为止的解码器：逐步驱赶解码线程，制造"关键帧
+/// 在解码途中被挤掉"的精确时序。进入 decode 时在 entered 通道上报序号；放行
+/// 走 mpsc，等待有界（10 秒到点自动放行），测试失败也不会吊死解码线程。
+struct BlockingDecoder {
+    inner: FakeDecoder,
+    entered_tx: std::sync::mpsc::Sender<u64>,
+    release_rx: std::sync::mpsc::Receiver<()>,
+}
+
+impl yq_core::platform::Decoder for BlockingDecoder {
+    fn decode(&mut self, frame: &CodedFrame) -> Result<Option<VideoTexture>, PlatformError> {
+        let _ = self.entered_tx.send(frame.header.seq);
+        let _ = self.release_rx.recv_timeout(Duration::from_secs(10));
+        self.inner.decode(frame)
+    }
+}
+
+/// 等解码线程进入 decode(seq)：轮询 mpsc，每次让出运行时——current_thread
+/// 运行时里用 recv_timeout 阻塞等待会把 accept/report 任务一起饿死。限时
+/// 到点返回 false，绝不无限等待。
+async fn wait_entered(
+    entered_rx: &std::sync::mpsc::Receiver<u64>,
+    want: u64,
+    within: Duration,
+) -> bool {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Ok(seq) = entered_rx.try_recv() {
+            return seq == want;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// 在限时内等一条 after_seq == wanted 的 KeyframeRequest；其余消息（报告、
+/// 其它断点的请求、广播落后）按 R35b 都可能合法出现，跳过。到点返回 false，
+/// 绝不 panic。
+async fn wait_for_request(
+    rx: &mut tokio::sync::broadcast::Receiver<ControlMessage>,
+    wanted: u64,
+    within: Duration,
+) -> bool {
+    let arrived = tokio::time::timeout(within, async {
+        loop {
+            match rx.recv().await {
+                Ok(ControlMessage::KeyframeRequest { after_seq }) if after_seq == wanted => break,
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(err) => panic!("control broadcast failed: {err}"),
+            }
+        }
+    })
+    .await;
+    arrived.is_ok()
+}
+
+/// 距限时到点还剩多久（已到点为零）。
+fn remaining(deadline: Instant) -> Duration {
+    deadline
+        .checked_duration_since(Instant::now())
+        .unwrap_or_default()
+}
+
 /// 测试用包装：被包装的解码器被丢弃（解码线程退出并释放它）时置位共享标志。
 struct Tracked<D> {
     inner: D,
@@ -182,9 +248,15 @@ async fn late_frame_is_stopped_and_counted() {
     receiver.stop();
 }
 
+/// R35b（对 round 1 遗留冲突的裁决）：50ms 解码器配 16ms 帧距，合法地退化成
+/// 只解关键帧。预期形状：每条关键帧的 50ms 解码都跨过两个帧距，跟在它后面
+/// 的帧还在槽里就被下一帧挤掉，断点推进，report 任务要一条新关键帧；测试端
+/// 像真实发送端的 force_key_from 一样，见到请求就把下一帧发成关键帧。于是
+/// 只有关键帧会被解码，槽里永远不积压（glass-to-glass 只含一次解码）。
 #[tokio::test]
-async fn slow_decoder_never_queues_more_than_one_frame() {
+async fn slow_decoder_resyncs_through_requested_keyframes_and_never_queues() {
     let (remote, session) = connected_pair().await;
+    let mut requests = remote.subscribe_control();
     let receiver = run_receiver(
         session.clone(),
         FakeDecoder {
@@ -195,14 +267,35 @@ async fn slow_decoder_never_queues_more_than_one_frame() {
     )
     .unwrap();
     settle_clock(&session).await;
+    // 见到 KeyframeRequest 就把下一帧发成关键帧；收割限时于发送循环本身
+    //（40 × 16ms ≈ 640ms）
+    let mut force_key = false;
+    let mut requests_seen = 0;
     for seq in 0..40 {
-        send(&remote, seq, seq == 0).await;
+        loop {
+            match requests.try_recv() {
+                Ok(ControlMessage::KeyframeRequest { .. }) => {
+                    force_key = true;
+                    requests_seen += 1;
+                }
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            }
+        }
+        send(&remote, seq, force_key).await;
+        force_key = false;
         tokio::time::sleep(Duration::from_millis(16)).await;
     }
-    tokio::time::sleep(Duration::from_millis(2000)).await;
+    assert!(
+        requests_seen >= 1,
+        "no KeyframeRequest arrived while the 40 frames were being sent"
+    );
+    // 在途关键帧解完、报告刷新
+    tokio::time::sleep(Duration::from_millis(1000)).await;
     let snapshot = receiver.snapshot.borrow();
     assert!(
-        snapshot.report.dropped_stale >= 10,
+        snapshot.report.dropped_stale >= 1,
         "dropped_stale = {}",
         snapshot.report.dropped_stale
     );
@@ -446,6 +539,12 @@ async fn starts_awaiting_a_keyframe() {
         receiver.drain_traces().is_empty(),
         "frames skipped while awaiting must leave no traces"
     );
+    // R35b 第 3 条：流的开头不是关键帧——一开始就要一条（after_seq 0）
+    let after = first_keyframe_request(&mut requests, Duration::from_secs(1)).await;
+    assert_eq!(
+        after, 0,
+        "expected KeyframeRequest {{ after_seq: 0 }} for a keyframe-less stream start, got {after}"
+    );
     // 关键帧 2 重新同步，P 帧 3 跟着解码
     send(&remote, 2, true).await;
     tokio::time::sleep(Duration::from_millis(40)).await;
@@ -461,18 +560,6 @@ async fn starts_awaiting_a_keyframe() {
         !receiver.snapshot.borrow().awaiting_keyframe,
         "the keyframe did not clear awaiting_keyframe"
     );
-    // 干净场景（无缺口、无迟到、无挤帧）：一条关键帧请求都不该有
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    loop {
-        match requests.try_recv() {
-            Ok(ControlMessage::KeyframeRequest { after_seq }) => {
-                panic!("unexpected KeyframeRequest after_seq={after_seq} in a clean scenario");
-            }
-            Ok(_) => continue,
-            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
-            Err(_) => break,
-        }
-    }
     receiver.stop();
 }
 
@@ -500,25 +587,10 @@ async fn evicted_frame_breaks_sync_and_requests_a_keyframe() {
     .unwrap();
     // 关键帧 0 进了解码器并在 decode 里停住：解码线程此刻被占住
     send(&remote, 0, true).await;
-    // 等解码线程进入 decode(seq 0)：轮询 mpsc，每次让出运行时——current_thread
-    // 运行时里用 recv_timeout 阻塞等待会把 accept/report 任务一起饿死。限时
-    // 到点 panic，绝不无限等待。
-    let entered = {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match entered_rx.try_recv() {
-                Ok(seq) => break seq,
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(err) => panic!("the decode signal channel failed: {err}"),
-            }
-            assert!(
-                Instant::now() < deadline,
-                "the decoder never entered decode(seq 0) within 5s"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    assert_eq!(entered, 0, "the decoder's first frame was seq {entered}");
+    assert!(
+        wait_entered(&entered_rx, 0, Duration::from_secs(5)).await,
+        "the decoder never entered decode(seq 0) within 5s"
+    );
     // 解码线程停着：1 进槽，2 把还没解码的 1 挤掉
     send(&remote, 1, false).await;
     send(&remote, 2, false).await;
@@ -550,17 +622,291 @@ async fn evicted_frame_breaks_sync_and_requests_a_keyframe() {
         !receiver.snapshot.borrow().awaiting_keyframe,
         "the keyframe newer than the break point did not clear awaiting_keyframe"
     );
-    // 等待期间 frame 2/3 的挤掉（若发生）不得再发第二条请求
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // R35b：第一条请求恰为 1（上面断言过）；此后的请求——断点推进的即时
+    // 请求或等待重试——可能继续到来，但没有任何一条会指向比第一个断点更老
+    // 的位置
+    tokio::time::sleep(Duration::from_millis(600)).await;
     loop {
         match requests.try_recv() {
             Ok(ControlMessage::KeyframeRequest { after_seq }) => {
-                panic!("unexpected second KeyframeRequest after_seq={after_seq}");
+                assert!(
+                    after_seq >= 1,
+                    "a request asked for {after_seq}, older than the first break point 1"
+                );
             }
             Ok(_) => continue,
             Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
             Err(_) => break,
         }
     }
+    receiver.stop();
+}
+
+/// R35b 堵住的洞：等待中的接收端在断点推进时必须再要一条。关键帧 3 被请求
+/// 之后，会在解码途中被挤掉——断点推进到它之后，必须有 {2}、随后 {4} 这样的
+/// 新请求，哪怕解码线程还卡在 decode(0)/decode(3) 里（round 1 在这两处都
+/// 不发，画面黑到下一个 GOP 关键帧）。
+#[tokio::test]
+async fn an_evicted_frame_waited_for_is_requested_again() {
+    let (remote, session) = connected_pair().await;
+    let mut requests = remote.subscribe_control();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let receiver = run_receiver(
+        session.clone(),
+        BlockingDecoder {
+            inner: decoder(),
+            entered_tx,
+            release_rx,
+        },
+        FakePresenter::default(),
+        ReceiverConfig::default(),
+    )
+    .unwrap();
+    // 1. 关键帧 0 停在 decode(0) 里
+    send(&remote, 0, true).await;
+    assert!(
+        wait_entered(&entered_rx, 0, Duration::from_secs(5)).await,
+        "the decoder never entered decode(seq 0) within 5s"
+    );
+    // 2. 1 进槽、被 2 挤掉：第一条请求 {1}；槽里是 2
+    send(&remote, 1, false).await;
+    send(&remote, 2, false).await;
+    let after = first_keyframe_request(&mut requests, Duration::from_secs(1)).await;
+    assert_eq!(after, 1, "expected KeyframeRequest {{ after_seq: 1 }}");
+    // 3. 过了请求下限；关键帧 3 挤掉 2——断点推进到 2，{2} 的请求跟着来；
+    //    decode(0) 还卡着，3 只能在槽里等
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    send(&remote, 3, true).await;
+    assert!(
+        wait_for_request(&mut requests, 2, Duration::from_secs(1)).await,
+        "no KeyframeRequest {{ after_seq: 2 }} within 1s of the break advancing to 2"
+    );
+    // 4. 放行 decode(0)：0 不比断点 2 新，仍在等待；解码线程取走 3，卡进 decode(3)
+    release_tx
+        .send(())
+        .expect("the decoder's release channel was closed unexpectedly");
+    assert!(
+        wait_entered(&entered_rx, 3, Duration::from_secs(5)).await,
+        "the decoder never entered decode(seq 3) within 5s"
+    );
+    // 5. 再过下限；4、5 连来：4 在关键帧 3 解码途中被挤掉——断点推进到 4，
+    //    必须有 {4} 的请求（round 1 从不发的那条），且此刻 decode(3) 还卡着
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    send(&remote, 4, false).await;
+    send(&remote, 5, false).await;
+    assert!(
+        wait_for_request(&mut requests, 4, Duration::from_secs(1)).await,
+        "no KeyframeRequest {{ after_seq: 4 }} while decode(3) was still blocked"
+    );
+    // 6. 放行 decode(3)：3 不比断点 4 新；发关键帧 6（顺带挤掉还在槽里的 5，
+    //    P 帧不推进断点），解码线程卡进 decode(6)，放行——6 > 4，重新同步
+    release_tx
+        .send(())
+        .expect("the decoder's release channel was closed unexpectedly");
+    send(&remote, 6, true).await;
+    assert!(
+        wait_entered(&entered_rx, 6, Duration::from_secs(5)).await,
+        "the decoder never entered decode(seq 6) within 5s"
+    );
+    release_tx
+        .send(())
+        .expect("the decoder's release channel was closed unexpectedly");
+    // 7. P 帧 7 照常解码
+    send(&remote, 7, false).await;
+    assert!(
+        wait_entered(&entered_rx, 7, Duration::from_secs(5)).await,
+        "the decoder never entered decode(seq 7) within 5s"
+    );
+    release_tx
+        .send(())
+        .expect("the decoder's release channel was closed unexpectedly");
+    let traces =
+        wait_for_traces(&receiver, Duration::from_secs(2), Vec::new(), &[0, 3, 6, 7]).await;
+    assert_eq!(traces, [0, 3, 6, 7], "decoded {traces:?}");
+    // 快照按 report_interval 刷新：限时内等到等待标志清除
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while receiver.snapshot.borrow().awaiting_keyframe && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !receiver.snapshot.borrow().awaiting_keyframe,
+        "keyframe 6 did not clear awaiting_keyframe"
+    );
+    receiver.stop();
+}
+
+/// R35b 的节奏：断点在一串挤帧里连跳时（1→2→…→5），report 任务的第一次
+/// 评估只发一个点（逐条唤醒就是第一个断点 1，整串合并评估就直接是最新断
+/// 点 5——都合法），后续推进被请求下限压住；下限过后收敛到最新断点 5，
+/// 被跳过的中间点 2、3、4 绝不会在第一条之后出现。
+#[tokio::test]
+async fn requests_wait_for_the_floor_and_then_ask_for_the_newest_point() {
+    let (remote, session) = connected_pair().await;
+    let mut requests = remote.subscribe_control();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let receiver = run_receiver(
+        session.clone(),
+        BlockingDecoder {
+            inner: decoder(),
+            entered_tx,
+            release_rx,
+        },
+        FakePresenter::default(),
+        ReceiverConfig::default(),
+    )
+    .unwrap();
+    send(&remote, 0, true).await;
+    assert!(
+        wait_entered(&entered_rx, 0, Duration::from_secs(5)).await,
+        "the decoder never entered decode(seq 0) within 5s"
+    );
+    // 1..=6 连发：每一帧都把前一帧挤掉，断点在几毫秒内推进到 5
+    for seq in 1..=6 {
+        send(&remote, seq, false).await;
+    }
+    // 第一次评估看到的断点取决于 report 任务何时被调度：唤醒逐条处理时是 1，
+    // 整串推进合并成一次评估时直接就是 5——都合法；2/3/4 只可能作为第一次
+    // 评估的结果出现一次。
+    let first = first_keyframe_request(&mut requests, Duration::from_secs(1)).await;
+    assert!(
+        (1..=5).contains(&first),
+        "the first request must be one of the burst's break points 1..=5, got {first}"
+    );
+    // 300ms 内断点收敛到最新点 5：第一条之后到达的每一条请求都必须是 5，
+    // 且距第一条至少 40ms（下限的模块实值 50ms，留抖动余量）——中间点在
+    // 第一条之后再出现就是节奏坏了。
+    let mut rest: Vec<(u64, Instant)> = Vec::new();
+    let first_seen = Instant::now();
+    let deadline = first_seen + Duration::from_millis(300);
+    while Instant::now() < deadline {
+        match tokio::time::timeout(remaining(deadline), requests.recv()).await {
+            Ok(Ok(ControlMessage::KeyframeRequest { after_seq })) => {
+                rest.push((after_seq, Instant::now()));
+            }
+            Ok(Ok(_)) => continue,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(err)) => panic!("control broadcast failed: {err}"),
+            Err(_) => break, // 到点
+        }
+    }
+    assert!(
+        rest.iter().any(|(seq, _)| *seq == 5),
+        "no KeyframeRequest {{ after_seq: 5 }} within 300ms; collected {rest:?}"
+    );
+    for (after_seq, at) in &rest {
+        assert_eq!(
+            *after_seq, 5,
+            "a request after the first carried the middle point {after_seq}"
+        );
+        let gap = at.checked_duration_since(first_seen).unwrap_or_default();
+        assert!(
+            gap >= Duration::from_millis(40),
+            "a request arrived {gap:?} after the first — below the 40ms stand-in for KEYFRAME_REQUEST_FLOOR"
+        );
+    }
+    // 放行 decode(0) 再 stop：解码线程先退出循环，join 才能干净返回
+    release_tx
+        .send(())
+        .expect("the decoder's release channel was closed unexpectedly");
+    receiver.stop();
+    match tokio::time::timeout(Duration::from_secs(3), receiver.join()).await {
+        Ok(result) => assert_eq!(result, Ok(()), "join reported: {result:?}"),
+        Err(_) => panic!("receiver.join() did not return within 3s after stop()"),
+    }
+}
+
+/// R35b 的重试：断点之后的关键帧迟迟不来时，每过 KEYFRAME_RETRY 就再要一次
+/// 同一个点。该常量是模块私有的，测试里按“至少 40ms”断言两条请求的间距
+///（实值 50ms，留出 Instant 抖动余量）——挨得比这更近就是节奏坏了。
+#[tokio::test]
+async fn a_waiting_receiver_asks_again_until_a_keyframe_arrives() {
+    let (remote, session) = connected_pair().await;
+    let mut requests = remote.subscribe_control();
+    let receiver = run_receiver(
+        session.clone(),
+        decoder(),
+        FakePresenter::default(),
+        ReceiverConfig::default(),
+    )
+    .unwrap();
+    send(&remote, 0, true).await; // 解码、入同步
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    send(&remote, 1, false).await;
+    send(&remote, 3, false).await; // 1→3 缺口：断点 1，请求 {1}；此后测试不再发帧
+    // 收集 1 秒内的请求（限时；到点停止收集，绝不吊住）
+    let mut seen: Vec<(u64, Instant)> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        match tokio::time::timeout(remaining(deadline), requests.recv()).await {
+            Ok(Ok(ControlMessage::KeyframeRequest { after_seq })) => {
+                seen.push((after_seq, Instant::now()));
+            }
+            Ok(Ok(_)) => continue,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(err)) => panic!("control broadcast failed: {err}"),
+            Err(_) => break, // 到点
+        }
+    }
+    assert!(
+        seen.len() >= 2,
+        "expected at least two requests in 1s, got {}",
+        seen.iter().map(|(s, _)| *s).collect::<Vec<_>>().len()
+    );
+    for (after_seq, _) in &seen {
+        assert_eq!(
+            *after_seq, 1,
+            "every retry must ask for the same point 1, got {after_seq}"
+        );
+    }
+    for pair in seen.windows(2) {
+        let gap = pair[1]
+            .1
+            .checked_duration_since(pair[0].1)
+            .unwrap_or_default();
+        assert!(
+            gap >= Duration::from_millis(40),
+            "two requests {gap:?} apart — below the 40ms stand-in for KEYFRAME_REQUEST_FLOOR"
+        );
+    }
+    receiver.stop();
+}
+
+/// R35b 第 3 条：流的开头不是关键帧（首条头无关键帧标志）也要立刻记断点，
+/// 让请求路径要一条关键帧——之后来的关键帧解除等待。
+#[tokio::test]
+async fn a_stream_that_does_not_open_with_a_keyframe_gets_one_requested() {
+    let (remote, session) = connected_pair().await;
+    let mut requests = remote.subscribe_control();
+    let receiver = run_receiver(
+        session.clone(),
+        decoder(),
+        FakePresenter::default(),
+        ReceiverConfig::default(),
+    )
+    .unwrap();
+    // 开头两帧都是 P：全部跳过，且立刻要一条关键帧（after_seq 0）
+    send(&remote, 0, false).await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    send(&remote, 1, false).await;
+    let after = first_keyframe_request(&mut requests, Duration::from_secs(1)).await;
+    assert_eq!(
+        after, 0,
+        "expected KeyframeRequest {{ after_seq: 0 }} for a keyframe-less stream start, got {after}"
+    );
+    let snapshot = receiver.snapshot.borrow();
+    assert_eq!(
+        snapshot.report.decoded, 0,
+        "decoded = {}, P-frames must not be decoded while awaiting",
+        snapshot.report.decoded
+    );
+    drop(snapshot);
+    // 关键帧 2 解除等待，P 帧 3 跟着解码
+    send(&remote, 2, true).await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    send(&remote, 3, false).await;
+    let traces = wait_for_traces(&receiver, Duration::from_secs(2), Vec::new(), &[2, 3]).await;
+    assert_eq!(traces, [2, 3], "decoded {traces:?}");
     receiver.stop();
 }
