@@ -2,3 +2,20 @@
 //!
 //! Every module declaration below must stay wrapped in `#[cfg(windows)]` so
 //! this crate compiles as an empty crate on non-Windows targets.
+
+#[cfg(windows)]
+pub mod anim_window;
+#[cfg(windows)]
+pub mod capture_dxgi;
+#[cfg(windows)]
+pub mod capture_wgc;
+#[cfg(windows)]
+pub mod color;
+#[cfg(windows)]
+pub mod gpu;
+#[cfg(windows)]
+pub mod gpu_wait;
+#[cfg(windows)]
+pub mod synth;
+#[cfg(windows)]
+pub mod texture;

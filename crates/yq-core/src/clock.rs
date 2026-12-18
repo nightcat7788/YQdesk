@@ -8,14 +8,32 @@
 use std::sync::OnceLock;
 use std::time::Instant;
 
+/// The single instant every monotonic timestamp is measured from: captured
+/// once, at the first clock read of the process.
+fn monotonic_origin() -> Instant {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    *ORIGIN.get_or_init(Instant::now)
+}
+
 /// Nanoseconds elapsed on this process' monotonic clock since its first call.
 ///
-/// The origin is a [`OnceLock`]<Instant> captured once, so repeated calls
+/// The origin is captured once (see [`monotonic_origin`]), so repeated calls
 /// observe a single `Instant` and the value never goes backwards.
 pub fn monotonic_ns() -> u64 {
-    static ORIGIN: OnceLock<Instant> = OnceLock::new();
-    let origin = ORIGIN.get_or_init(Instant::now);
-    origin.elapsed().as_nanos() as u64
+    monotonic_origin().elapsed().as_nanos() as u64
+}
+
+/// Converts an [`Instant`] onto the [`monotonic_ns`] timeline: the
+/// nanoseconds between the clock's origin and `t`.
+///
+/// Saturates to 0 when `t` predates the origin. Windows capture stamps are
+/// mapped onto an `Instant` first (via the QPC calibration pair in the
+/// platform crate) and onto the `monotonic_ns` timeline here, so capture
+/// timestamps and the latency math around them share one clock.
+pub fn monotonic_ns_at(t: Instant) -> u64 {
+    t.checked_duration_since(monotonic_origin())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
 }
 
 /// One Ping/Pong estimate: how far the controlled clock runs ahead of the
@@ -118,5 +136,29 @@ impl ClockSync {
     pub fn glass_to_glass_ns(&self, capture_ns: u64, render_done_ns: u64) -> Option<i64> {
         let offset = self.offset_ns()?;
         i64::try_from(render_done_ns as i128 - capture_ns as i128 + offset as i128).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monotonic_ns_at_maps_onto_the_same_timeline_and_saturates() {
+        // Captured before the origin is initialized, so it predates the
+        // clock origin and must saturate to 0.
+        let before_origin = Instant::now();
+        let origin_ns = monotonic_ns();
+        let at_now = monotonic_ns_at(Instant::now());
+        let diff_ms = (at_now as i64 - origin_ns as i64).abs() / 1_000_000;
+        assert!(
+            diff_ms < 10,
+            "monotonic_ns_at(Instant::now()) 距 monotonic_ns() 差 {diff_ms}ms，不在同一时间线上"
+        );
+        assert_eq!(
+            monotonic_ns_at(before_origin),
+            0,
+            "origin 之前的 Instant 应饱和为 0"
+        );
     }
 }
