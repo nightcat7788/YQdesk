@@ -5,14 +5,19 @@
 //! The parent picks the scenario's stages from that file. Logs go to
 //! stderr only.
 //!
-//! Timing facts (rulings): the window, the GPU and the endpoint are all
-//! up before `t0` — `t0` is taken immediately before `connect_controller`,
-//! the moment the app's user would click connect — so `first_frame_ms`
-//! (`first render_done_ns − t0` from the receiver's `first_frame` watch)
-//! covers connect, decoder, presenter/receiver start, stream start and
-//! the first render, exactly what the app's FIRST_FRAME covers. The
-//! window-ready time before t0 is reported separately as
-//! `ff_before_t0_ms` and stays outside `first_frame_ms`. Glass-to-glass
+//! Timing facts (rulings): `t0` is taken immediately before
+//! `connect_controller` — the moment the app's user could click connect —
+//! and by then the window is on screen **and has already rendered once**
+//! (the controller waits for the window's first `AfterRendering` before
+//! the exclusion and t0: a user cannot click before the window rendered),
+//! with the GPU and the endpoint up and the decoder pre-build already
+//! running since before the window came up. So `first_frame_ms` (first
+//! `render_done_ns − t0` from the receiver's `first_frame` watch) covers
+//! connect, the decoder wait (the build itself began before t0), the
+//! presenter/receiver start, stream start and the first render — exactly
+//! what the app's FIRST_FRAME covers. The pre-t0 time (entry of `run` →
+//! window rendered once and excluded from capture) is reported separately
+//! as `ff_before_t0_ms` and stays outside `first_frame_ms`. Glass-to-glass
 //! uses the trace's own `glass_to_glass_ns` (`render_done − capture +
 //! clock offset`, same convention as `yq_core::media::recv`). The
 //! presenter is built on the session thread with the same wgpu
@@ -24,6 +29,7 @@
 
 use std::io::ErrorKind;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -96,14 +102,18 @@ impl UiHandle for BenchWindowHandle {
 
 /// What the UI `build` closure hands back to the session loop: the weak
 /// handle (overlay updates and the later resize), the `globals.device` /
-/// `globals.queue` clones the presenter must be built on, and the
-/// `VideoView`. No presenter yet — it is built on the session thread once
-/// the negotiated size is known.
+/// `globals.queue` clones the presenter must be built on, the `VideoView`,
+/// and the window's first-render observer (t0 waits for it). No presenter
+/// yet — it is built on the session thread once the negotiated size is
+/// known.
 struct UiProducts {
     weak: slint::Weak<BenchControllerWindow>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     view: VideoView,
+    /// 0 until the window rendered for the first time, then the
+    /// `monotonic_ns()` of that moment (see `VideoView::first_render`).
+    first_render: Arc<AtomicU64>,
 }
 
 /// Entry point of the `_controller` child role.
@@ -186,11 +196,11 @@ async fn session_run(
     outcome
 }
 
-/// The session itself: window and exclusion first (both before t0, see the
-/// module header), then dial, measure, and shut the UI down. The endpoint
-/// is closed bounded by `session_run` after this returns. Every exit path
-/// shuts the UI thread down — including a failed connect with the window
-/// already shown.
+/// The session itself: window, first render and exclusion first (all before
+/// t0, see the module header), then dial, measure, and shut the UI down.
+/// The endpoint is closed bounded by `session_run` after this returns. Every
+/// exit path shuts the UI thread down — including a failed connect with the
+/// window already shown — and drops the decoder pre-build handle.
 async fn connect_and_measure(
     node: &NodeEndpoint,
     ticket: Ticket,
@@ -219,11 +229,28 @@ async fn connect_and_measure(
             device,
             queue,
             view,
+            first_render,
         } = products
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
             .ok_or("the UI build did not hand back the window products")?;
+
+        // 窗口已显示（show() 返回）不等于渲染过：Slint 的渲染器要等事件循
+        // 环转起来才画第一帧（fix F6 的探测：首个事件循环 turn 在 show() 后
+        // 约 760–830 ms）。规则 R38 把 t0 定义为“应用使用者能点连接的时
+        // 刻”——窗口还没渲染过，用户也点不了——所以先等首次 AfterRendering
+        // （盖戳即首帧时刻，上限 30 s），再做抓屏排除，然后才取 t0。
+        let render_deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if first_render.load(Ordering::SeqCst) != 0 {
+                break;
+            }
+            if Instant::now() >= render_deadline {
+                return Err("the window did not render for the first time within 30 s".to_string());
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
 
         // 窗口已出来：把自己从抓屏里排除（除非明确要求不排除）；失败写进备
         // 注，不中止测量。查找有 2 s 的等待余量：HWND 是事件循环起来之后的
@@ -239,10 +266,11 @@ async fn connect_and_measure(
                 Err(e) => format!("controller window excluded from capture: failed: {e}"),
             }
         };
+        // ff_before_t0_ms 的终点：窗口渲染过一次、抓屏排除也做完了。
         let before_t0_ns = monotonic_ns();
 
-        // t0 紧贴 connect_controller：此刻窗口、GPU、端点都已就绪——与应用
-        // 使用者点下“连接”的那一刻同一时刻。
+        // t0 紧贴 connect_controller：此刻窗口已渲染、GPU、端点都已就绪——
+        // 与应用使用者点下“连接”的那一刻同一时刻。
         let t0 = monotonic_ns();
         let session = Arc::new(
             connect_controller(node, &ticket, caps, 0, None)
@@ -250,6 +278,11 @@ async fn connect_and_measure(
                 .map_err(|e| format!("connecting: {e}"))?,
         );
         let connect_done_ns = monotonic_ns();
+        // 分解阶段的边界（F6 评审）：decoder_started 紧贴 connect_done——
+        // welcome 的读取和它的日志行因此落在 ff_decoder_ms 里，[connect 完
+        // 成, 解码器开始] 不再是任何阶段都不管的空档。预建时这一段就是
+        // “等一个 t0 之前就开建的构建”的剩余等待。
+        let decoder_started_ns = monotonic_ns();
 
         let welcome = session.welcome();
         tracing::info!(
@@ -265,7 +298,6 @@ async fn connect_and_measure(
         // join 是阻塞调用，丢给 blocking 线程；线程 panic 按错误处理，不是
         // unwrap。不可用（其他编解码器）就按协商出的编解码器和尺寸现建——
         // 与从前一样；预建句柄就地丢弃，没有路径等它。
-        let decoder_started_ns = monotonic_ns();
         let decoder = if can_reuse_prebuilt(welcome.codec) {
             tokio::task::spawn_blocking(move || decoder_build.join())
                 .await
@@ -366,11 +398,13 @@ fn build_window(
     ui.show().map_err(|e| format!("showing the window: {e}"))?;
 
     let video_view = VideoView::new(ui.window(), show_frame, set_stats);
+    let first_render = video_view.first_render();
     *products.lock().unwrap_or_else(|e| e.into_inner()) = Some(UiProducts {
         weak: ui.as_weak(),
         device: globals.device.clone(),
         queue: globals.queue.clone(),
         view: video_view,
+        first_render,
     });
     Ok(Box::new(BenchWindowHandle { weak: ui.as_weak() }))
 }
@@ -401,7 +435,6 @@ async fn run_measurement(
     presenter: SlintPresenter,
     m: Measurement<'_>,
 ) -> Result<(), String> {
-    let receiver_started_ns = monotonic_ns();
     let receiver = run_receiver(
         Arc::clone(session),
         decoder,
@@ -483,7 +516,6 @@ async fn run_measurement(
         connect_done_ns: m.connect_done_ns,
         decoder_started_ns: m.decoder_started_ns,
         decoder_ready_ns: m.decoder_ready_ns,
-        receiver_started_ns,
         receiver_ready_ns,
         before_t0_ns: m.before_t0_ns,
         entered_ns: m.entered_ns,
@@ -532,7 +564,6 @@ struct ReportInput<'a> {
     connect_done_ns: u64,
     decoder_started_ns: u64,
     decoder_ready_ns: u64,
-    receiver_started_ns: u64,
     receiver_ready_ns: u64,
     before_t0_ns: u64,
     entered_ns: u64,
@@ -569,11 +600,15 @@ fn single_sample_stage(name: &str, value_ms: f64) -> StageStat {
 /// note.
 ///
 /// The breakdown tiles the interval t0 → first render: `ff_connect_ms`
-/// (t0 → connect returned), `ff_decoder_ms` (decoder build started →
-/// ready), `ff_start_ms` (decoder ready → `run_receiver` returned),
-/// `ff_stream_ms` (receiver started → first frame rendered); the four add
-/// up to `first_frame_ms`. `ff_before_t0_ms` (entry of `run` → window
-/// shown and excluded) lies before t0 and must stay outside.
+/// (t0 → connect returned), `ff_decoder_ms` (connect done → decoder ready;
+/// with the pre-built decoder this is the remaining wait for a build that
+/// began before t0, and the welcome read plus its log line fall inside),
+/// `ff_start_ms` (decoder ready → `run_receiver` returned),
+/// `ff_stream_ms` (receiver ready → first frame rendered); the four add up
+/// to `first_frame_ms` within a 1 ms tolerance — checked by
+/// [`breakdown_tiling_gap`], and a violation becomes a note instead of
+/// staying silent. `ff_before_t0_ms` (entry of `run` → window rendered
+/// once and excluded from capture) lies before t0 and must stay outside.
 fn build_report(input: ReportInput<'_>) -> Report {
     let mut glass_to_glass = Samples::new();
     let mut capture_to_recv = Samples::new();
@@ -612,27 +647,25 @@ fn build_report(input: ReportInput<'_>) -> Report {
     ];
     let ms_between =
         |from_ns: u64, to_ns: u64| -> f64 { to_ns.saturating_sub(from_ns) as f64 / 1e6 };
+    // 四个分解阶段的边界（见本函数的文档）：首帧存在时它们必须恰好铺满
+    // t0 → 首帧。
+    let ff_connect_ms = ms_between(input.t0, input.connect_done_ns);
+    let ff_decoder_ms = ms_between(input.decoder_started_ns, input.decoder_ready_ns);
+    let ff_start_ms = ms_between(input.decoder_ready_ns, input.receiver_ready_ns);
     let ff_stream_ms = input
         .first_render_ns
-        .map(|render| ms_between(input.receiver_started_ns, render));
-    if let Some(first_render_ns) = input.first_render_ns {
-        let ms = ms_between(input.t0, first_render_ns);
+        .map(|render| ms_between(input.receiver_ready_ns, render));
+    let first_frame_ms = input
+        .first_render_ns
+        .map(|render| ms_between(input.t0, render));
+    if let Some(ms) = first_frame_ms {
         let mut first_frame = Samples::new();
         first_frame.push(ms);
         stages.push(StageStat::new("first_frame_ms", "ms", &first_frame));
     }
-    stages.push(single_sample_stage(
-        "ff_connect_ms",
-        ms_between(input.t0, input.connect_done_ns),
-    ));
-    stages.push(single_sample_stage(
-        "ff_decoder_ms",
-        ms_between(input.decoder_started_ns, input.decoder_ready_ns),
-    ));
-    stages.push(single_sample_stage(
-        "ff_start_ms",
-        ms_between(input.decoder_ready_ns, input.receiver_ready_ns),
-    ));
+    stages.push(single_sample_stage("ff_connect_ms", ff_connect_ms));
+    stages.push(single_sample_stage("ff_decoder_ms", ff_decoder_ms));
+    stages.push(single_sample_stage("ff_start_ms", ff_start_ms));
     if let Some(ms) = ff_stream_ms {
         stages.push(single_sample_stage("ff_stream_ms", ms));
     }
@@ -681,6 +714,24 @@ fn build_report(input: ReportInput<'_>) -> Report {
             .to_string(),
     ];
     let mut notes = notes;
+    // 铺满检查（F6 评审的重要发现）：四个分解阶段之和偏离 first_frame_ms
+    // 超过 1 ms 就写进备注，不再沉默。
+    if let (Some(first_frame_ms), Some(stream_ms)) = (first_frame_ms, ff_stream_ms)
+        && let Some(gap) = breakdown_tiling_gap(
+            first_frame_ms,
+            ff_connect_ms,
+            ff_decoder_ms,
+            ff_start_ms,
+            stream_ms,
+        )
+    {
+        notes.push(format!(
+            "the first-frame breakdown does not tile first_frame_ms: the four \
+             stages sum to {:.1} ms but first_frame_ms is {:.1} ms (gap {gap:+.1} ms)",
+            ff_connect_ms + ff_decoder_ms + ff_start_ms + stream_ms,
+            first_frame_ms,
+        ));
+    }
     if clock_included != input.traces.len() {
         // 评审 A-M1：被剔除的原因有两个，备注要都说出来。
         notes.push(format!(
@@ -743,6 +794,25 @@ fn build_report(input: ReportInput<'_>) -> Report {
     }
 }
 
+/// The tiling check for the first-frame breakdown (pure): the four inside
+/// stages (connect, decoder, start, stream) must add up to `first_frame_ms`
+/// within a 1 ms tolerance — they are millisecond-rounded subtractions of
+/// the same monotonic clock, so sub-millisecond float error is expected.
+/// Returns `None` when they tile, `Some(gap)` with
+/// `first_frame_ms − sum` when they do not (positive: the stages leave a
+/// hole in the interval uncovered; negative: they overlap or overshoot).
+fn breakdown_tiling_gap(
+    first_frame_ms: f64,
+    connect_ms: f64,
+    decoder_ms: f64,
+    start_ms: f64,
+    stream_ms: f64,
+) -> Option<f64> {
+    let sum = connect_ms + decoder_ms + start_ms + stream_ms;
+    let gap = first_frame_ms - sum;
+    if gap.abs() <= 1.0 { None } else { Some(gap) }
+}
+
 /// The primary display's resolution and refresh rate for the notes.
 #[cfg(windows)]
 fn primary_display_note() -> String {
@@ -791,4 +861,28 @@ fn shutdown_ui(ui: UiThread) -> Result<(), String> {
     waiter
         .join()
         .map_err(|_| "the UI join thread panicked".to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::breakdown_tiling_gap;
+
+    #[test]
+    fn a_tiling_breakdown_passes_the_check() {
+        assert_eq!(breakdown_tiling_gap(41.0, 5.0, 6.0, 7.0, 23.0), None);
+    }
+
+    #[test]
+    fn sub_millisecond_rounding_is_not_a_gap() {
+        // 各段都是同一单调钟减法的毫秒换算：亚毫秒的舍入不算不铺满。
+        assert_eq!(breakdown_tiling_gap(41.0, 5.2, 6.3, 7.1, 22.7), None);
+    }
+
+    #[test]
+    fn a_non_tiling_breakdown_reports_the_gap() {
+        // F6 评审发现的历史缺陷形状：[connect 完成, 解码器开始] 掉在所有
+        // 阶段之外——四段之和 36.0，first_frame 41.0，缺口 +5.0。
+        let gap = breakdown_tiling_gap(41.0, 5.0, 6.0, 7.0, 18.0).unwrap_or(f64::NAN);
+        assert!((gap - 5.0).abs() < 1e-9, "gap is +5.0 ms, got {gap}");
+    }
 }
