@@ -4,6 +4,13 @@
 //! samples are aggregated into one `first_frame_ms` stage (p50/p95/p99
 //! via `Samples`), written to `--out`.
 //!
+//! Each controller child report also carries the breakdown of
+//! `first_frame_ms` (the `ff_*` stages, see `crate::controller`); the
+//! per-run breakdowns are collected across runs and reported as two
+//! notes next to the per-run notes. The final report keeps exactly one
+//! stage — `first_frame_ms` — the breakdown only appears in the notes
+//! (medians over the runs, via `Samples`).
+//!
 //! Between two runs the parent gives the controlled side a short grace
 //! period: it deletes the previous ticket and publishes a fresh one the
 //! moment the previous connection closes, so by the time the next
@@ -74,6 +81,11 @@ pub fn run_first_frame(opts: FirstFrameOpts) -> Result<Report, String> {
     std::thread::sleep(crate::stream::CHILD_GRACE);
 
     let mut samples = Samples::new();
+    let mut connect = Samples::new();
+    let mut decoder = Samples::new();
+    let mut start = Samples::new();
+    let mut stream = Samples::new();
+    let mut before_t0 = Samples::new();
     let mut base_notes: Option<Vec<String>> = None;
     let mut run_notes = Vec::new();
     // 第一轮子报告的环境快照进最终报告（评审 A3，与 stream 报告一致）。
@@ -110,6 +122,14 @@ pub fn run_first_frame(opts: FirstFrameOpts) -> Result<Report, String> {
         ensure_stage_measured(&child, "first_frame_ms")?;
         let first_frame_ms = stage_p50(&child, "first_frame_ms")?;
         samples.push(first_frame_ms);
+        // 首帧存在则五个分解阶段都存在（ff_stream_ms 随 first_frame_ms 一起
+        // 写入，见 build_report）；这里逐轮收集中位数用的样本。
+        let breakdown = parse_first_frame_breakdown(&child)?;
+        connect.push(breakdown.connect_ms);
+        decoder.push(breakdown.decoder_ms);
+        start.push(breakdown.start_ms);
+        stream.push(breakdown.stream_ms);
+        before_t0.push(breakdown.before_t0_ms);
         if base_notes.is_none() {
             base_notes = Some(child_notes(&child)?);
             env = child.get("env").cloned().unwrap_or(Value::Null);
@@ -126,6 +146,9 @@ pub fn run_first_frame(opts: FirstFrameOpts) -> Result<Report, String> {
 
     let mut notes = base_notes.ok_or("no child report was produced")?;
     notes.extend(run_notes);
+    notes.extend(first_frame_breakdown_notes(
+        &connect, &decoder, &start, &stream, &before_t0, opts.runs,
+    ));
     let report = Report {
         title: format!(
             "first-frame {FIRST_FRAME_WIDTH}x{FIRST_FRAME_HEIGHT} scene loopback {} runs",
@@ -133,10 +156,144 @@ pub fn run_first_frame(opts: FirstFrameOpts) -> Result<Report, String> {
         ),
         env,
         network_label: NETWORK_LABEL.to_string(),
-        // 首帧报告只有 first_frame_ms 一个阶段。
+        // 首帧报告只有 first_frame_ms 一个阶段；分解只出现在备注里。
         stages: vec![StageStat::new("first_frame_ms", "ms", &samples)],
         notes,
     };
     write_json(&opts.out, &report).map_err(|e| format!("writing {}: {e}", opts.out.display()))?;
     Ok(report)
+}
+
+/// One run's first-frame breakdown as parsed from the controller child's
+/// report: one sample per stage, all in ms (the stage definitions and
+/// their boundaries are documented in `crate::controller`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FirstFrameBreakdown {
+    connect_ms: f64,
+    decoder_ms: f64,
+    start_ms: f64,
+    stream_ms: f64,
+    before_t0_ms: f64,
+}
+
+/// Parses the breakdown stages out of a controller child report.
+fn parse_first_frame_breakdown(child: &Value) -> Result<FirstFrameBreakdown, String> {
+    Ok(FirstFrameBreakdown {
+        connect_ms: stage_p50(child, "ff_connect_ms")?,
+        decoder_ms: stage_p50(child, "ff_decoder_ms")?,
+        start_ms: stage_p50(child, "ff_start_ms")?,
+        stream_ms: stage_p50(child, "ff_stream_ms")?,
+        before_t0_ms: stage_p50(child, "ff_before_t0_ms")?,
+    })
+}
+
+/// The two breakdown notes for the final report, next to the per-run
+/// notes: medians over the runs, computed with `Samples`.
+fn first_frame_breakdown_notes(
+    connect: &Samples,
+    decoder: &Samples,
+    start: &Samples,
+    stream: &Samples,
+    before_t0: &Samples,
+    runs: u32,
+) -> Vec<String> {
+    let median = |samples: &Samples| samples.percentile(50.0).unwrap_or(f64::NAN);
+    vec![
+        format!(
+            "first-frame breakdown (medians over {runs} runs): connect {:.1} ms, \
+             decoder {:.1} ms, start {:.1} ms, stream {:.1} ms",
+            median(connect),
+            median(decoder),
+            median(start),
+            median(stream),
+        ),
+        format!(
+            "before t0, not in first_frame_ms: window rendered once and excluded \
+             from capture after {:.1} ms (medians over {runs} runs)",
+            median(before_t0),
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use yq_core::stats::Samples;
+
+    use super::{FirstFrameBreakdown, first_frame_breakdown_notes, parse_first_frame_breakdown};
+
+    /// A controller child report with the five breakdown stages: every
+    /// value is read from the stage's p50.
+    #[test]
+    fn parse_reads_the_breakdown_stages() {
+        let child = json!({
+            "stages": [
+                {"name": "first_frame_ms", "unit": "ms", "count": 1, "p50": 41.0},
+                {"name": "ff_connect_ms", "unit": "ms", "count": 1, "p50": 5.0},
+                {"name": "ff_decoder_ms", "unit": "ms", "count": 1, "p50": 6.0},
+                {"name": "ff_start_ms", "unit": "ms", "count": 1, "p50": 7.0},
+                {"name": "ff_stream_ms", "unit": "ms", "count": 1, "p50": 23.0},
+                {"name": "ff_before_t0_ms", "unit": "ms", "count": 1, "p50": 620.0},
+                {"name": "glass_to_glass_ms", "unit": "ms", "count": 9, "p50": 12.0},
+            ]
+        });
+        assert_eq!(
+            parse_first_frame_breakdown(&child),
+            Ok(FirstFrameBreakdown {
+                connect_ms: 5.0,
+                decoder_ms: 6.0,
+                start_ms: 7.0,
+                stream_ms: 23.0,
+                before_t0_ms: 620.0,
+            })
+        );
+    }
+
+    /// A missing breakdown stage is an error naming the stage (the run
+    /// cannot be summarized without it).
+    #[test]
+    fn parse_fails_when_a_breakdown_stage_is_missing() {
+        let child = json!({
+            "stages": [
+                {"name": "ff_connect_ms", "unit": "ms", "count": 1, "p50": 5.0},
+            ]
+        });
+        let error = parse_first_frame_breakdown(&child).unwrap_err();
+        assert!(
+            error.contains("ff_decoder_ms"),
+            "error names the missing stage: {error}"
+        );
+    }
+
+    /// The two notes carry the per-stage medians over the runs, formatted
+    /// exactly (connect + decoder + start + stream are the inside stages;
+    /// before_t0 is outside first_frame_ms).
+    #[test]
+    fn breakdown_notes_report_the_medians() {
+        let push_all = |values: &[f64]| {
+            let mut s = Samples::new();
+            for v in values {
+                s.push(*v);
+            }
+            s
+        };
+        // 四个样本的中位数是线性插值（1, 2, 3, 10 → 2.5）。
+        let connect = push_all(&[1.0, 2.0, 3.0, 10.0]);
+        let decoder = push_all(&[6.0, 7.0]);
+        let start = push_all(&[7.5]);
+        let stream = push_all(&[23.0, 24.0, 25.0]);
+        let before_t0 = push_all(&[600.0, 620.0, 640.0]);
+        let notes = first_frame_breakdown_notes(&connect, &decoder, &start, &stream, &before_t0, 3);
+        assert_eq!(notes.len(), 2, "exactly two breakdown notes");
+        assert_eq!(
+            notes[0],
+            "first-frame breakdown (medians over 3 runs): connect 2.5 ms, \
+             decoder 6.5 ms, start 7.5 ms, stream 24.0 ms"
+        );
+        assert_eq!(
+            notes[1],
+            "before t0, not in first_frame_ms: window rendered once and excluded \
+             from capture after 620.0 ms (medians over 3 runs)"
+        );
+    }
 }

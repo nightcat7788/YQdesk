@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Notify, mpsc, watch};
+use tokio::task::JoinHandle;
 use windows::Win32::Foundation::{GetLastError, GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -22,6 +23,7 @@ use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, Glo
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 
 use yq_core::media::send::{SenderConfig, SenderSnapshot, run_sender};
+use yq_core::platform::PlatformError;
 use yq_core::protocol::{Codec, DisplayInfo};
 use yq_core::ticket::{TICKET_TTL, Ticket, generate_token, new_ticket};
 use yq_core::transport::controlled::ControlledSession;
@@ -29,7 +31,7 @@ use yq_core::transport::controlled::{AcceptError, AcceptOutcome, VideoOffer, acc
 use yq_core::transport::endpoint::{EndpointConfig, NodeEndpoint, build_endpoint};
 
 use yq_platform_windows::gpu::{Gpu, pick_render_gpu};
-use yq_platform_windows::media::controlled_media;
+use yq_platform_windows::media::{ControlledMedia, controlled_media};
 use yq_platform_windows::slint_ui::{UiGlobals, UiHandle, UiThread, spawn_ui_thread};
 
 use crate::ui::MainWindowHandle;
@@ -99,12 +101,15 @@ pub fn run(opts: ControlledOpts) -> Result<(), AppError> {
         .build()
         .map_err(|e| AppError::Startup(format!("tokio 运行时：{e}")))?;
     // 每条退出路径都以“请求界面退出并限时确认”收尾（with_ui_teardown）。
-    runtime.block_on(with_ui_teardown(
+    let outcome = runtime.block_on(with_ui_teardown(
         &host,
         UI_TEARDOWN_BOUND,
         flow(opts, &host, window, requests_rx, current_ticket),
-    ))
-    // 运行时在这里（调用方线程上）销毁；界面看护线程随进程结束。
+    ));
+    // 运行时收尾不无限期等后台阻塞任务：等待期间开建的媒体构建可能还在
+    // 跑（上限 crate::RUNTIME_SHUTDOWN_BOUND）。界面看护线程随进程结束。
+    runtime.shutdown_timeout(crate::RUNTIME_SHUTDOWN_BOUND);
+    outcome
 }
 
 /// 主循环：建端点 →（换）票据 → 接受连接 → 串流 → 收尾换票，直到窗口关闭。
@@ -129,7 +134,13 @@ async fn flow(
     let mut gone = host.gone();
     // None 表示“下一轮必须换新票”（启动、重新生成、断开之后）。
     let mut ticket: Option<Ticket> = None;
+    // 在途媒体构建：等待连接期间就把捕获和编码器建好（见
+    // [`PendingBuild::start`]），任何退出路径由它的 Drop 中止。
+    let mut build = PendingBuild(None);
     loop {
+        // 没有在途构建就启动一个；Timeout/握手失败后保留，下一轮接着用。
+        build.start(&opts);
+
         let must_renew = match ticket.as_ref() {
             None => true,
             Some(current) => ticket_remaining(current) < RENEW_AHEAD,
@@ -171,7 +182,7 @@ async fn flow(
 
         match outcome {
             Err(AcceptError::Timeout) => {
-                // 没人来：快过期的票换新，否则原票继续等。
+                // 没人来：快过期的票换新，否则原票继续等；在途构建保留。
                 if ticket_remaining(current) < RENEW_AHEAD {
                     ticket = None;
                 }
@@ -205,12 +216,28 @@ async fn flow(
                     opts.width, opts.height, opts.bitrate_kbps, opts.display
                 ));
                 let session = Arc::new(session);
-                match stream(session, opts.clone(), &mut gone, &mut requests_rx).await {
+                // 控制器连上的此刻收下建好的媒体；构建失败在这里浮出——
+                // 与从前 stream 里现建的位置一致。
+                let media = match build.take() {
+                    Some(task) => match task.await {
+                        Ok(Ok(media)) => media,
+                        Ok(Err(error)) => return Err(AppError::from(error)),
+                        Err(error) => {
+                            return Err(AppError::Startup(format!("媒体构建任务：{error}")));
+                        }
+                    },
+                    // 循环顶部保证了在途构建；这个分支只为类型完整兜底。
+                    None => {
+                        return Err(AppError::Startup("内部错误：没有在途的媒体构建".into()));
+                    }
+                };
+                match stream(session, media, opts.clone(), &mut gone, &mut requests_rx).await {
                     Ok(StreamEnd::UiGone) => return Ok(()),
                     Ok(StreamEnd::Continue) => {
                         window.set_status("等待主控端连接".into());
                         window.set_detail(WAITING_DETAIL.into());
-                        // 断开后换新票据（重新打印 TICKET）。
+                        // 断开后换新票据（重新打印 TICKET）；下一轮顶部会
+                        // 起一轮新的构建。
                         ticket = None;
                         continue;
                     }
@@ -221,23 +248,59 @@ async fn flow(
     }
 }
 
-/// 串流一路会话：建媒体和发送管线，等“会话关闭 / 发送端自弃 / 两个按钮 /
+/// 在途媒体构建任务（一轮 spawn_blocking）。流程的任何退出路径（窗口关
+/// 闭、请求通道关闭、致命错误）都会走到 Drop，把还没完成的构建中止——
+/// 构建不许活过流程。阻塞任务一旦已开跑就中止不掉：那是 spawn_blocking
+/// 的语义，任务结束后产物随之丢弃，无害。
+struct PendingBuild(Option<JoinHandle<Result<ControlledMedia, PlatformError>>>);
+
+impl Drop for PendingBuild {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
+impl PendingBuild {
+    /// 没有在途构建就启动一轮。捕获会话和编码器在被控端等待主控端期间
+    /// 就存在——这正是这样做的目的：还没连接就先有采集，控制器连上后立
+    /// 刻能出帧。桌面收走捕获会话也没关系：`DxgiCapture` 自己会重建。
+    /// offer 的尺寸在 accept 之前就是已知的，这里没有任何猜测。
+    fn start(&mut self, opts: &ControlledOpts) {
+        if self.0.is_none() {
+            let (width, height, bitrate_kbps, display) =
+                (opts.width, opts.height, opts.bitrate_kbps, opts.display);
+            self.0 = Some(tokio::task::spawn_blocking(move || {
+                controlled_media(
+                    Codec::H264,
+                    width,
+                    height,
+                    bitrate_kbps,
+                    120,
+                    display,
+                    false,
+                )
+            }));
+        }
+    }
+
+    /// 取走在途构建（调用方接管 await；取走后 Drop 不再中止它）。
+    fn take(&mut self) -> Option<JoinHandle<Result<ControlledMedia, PlatformError>>> {
+        self.0.take()
+    }
+}
+
+/// 串流一路会话：用交给它的媒体（等待连接期间就已建好，见
+/// [`PendingBuild`]）建发送管线，等“会话关闭 / 发送端自弃 / 两个按钮 /
 /// 界面关闭”里最早的一件，然后按序收尾。
 async fn stream(
     session: Arc<ControlledSession>,
+    media: ControlledMedia,
     opts: ControlledOpts,
     gone: &mut watch::Receiver<bool>,
     requests_rx: &mut mpsc::UnboundedReceiver<Request>,
 ) -> Result<StreamEnd, AppError> {
-    let media = controlled_media(
-        Codec::H264,
-        opts.width,
-        opts.height,
-        opts.bitrate_kbps,
-        120,
-        opts.display,
-        false,
-    )?;
     let sender = run_sender(
         Arc::clone(&session),
         media.capture,

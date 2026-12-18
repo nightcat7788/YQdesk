@@ -61,10 +61,10 @@ use windows::Win32::Media::MediaFoundation::{
     MF_E_DXGI_VIDEO_DEVICE_LOCKED, MF_E_NO_EVENTS_AVAILABLE, MF_E_NO_MORE_TYPES, MF_E_NOTACCEPTING,
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_E_TRANSFORM_TYPE_NOT_SET,
     MF_E_VIDEO_DEVICE_LOCKED, MF_EVENT_FLAG_NO_WAIT, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC,
-    MF_TRANSFORM_ASYNC_UNLOCK, MFCreateAttributes, MFCreateDXGIDeviceManager,
-    MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFMediaType_Video, MFSampleExtension_CleanPoint, MFT_CATEGORY_VIDEO_DECODER,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE,
+    MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MFCreateAttributes,
+    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFMediaType_Video, MFSampleExtension_CleanPoint, MFT_CATEGORY_VIDEO_DECODER,
     MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_ALL, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
     MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
@@ -189,6 +189,9 @@ pub struct MfDecoder {
     drain_complete: bool,
     drain_started: bool,
     mft_provides_output_samples: bool,
+    /// `display_aperture` has already warned once (per decoder instance)
+    /// about an aperture whose offsets are not the top-left corner.
+    aperture_offset_warned: bool,
 }
 
 impl MfDecoder {
@@ -346,6 +349,7 @@ impl MfDecoder {
                 drain_complete: false,
                 drain_started: false,
                 mft_provides_output_samples,
+                aperture_offset_warned: false,
             })
         }
     }
@@ -768,9 +772,13 @@ impl MfDecoder {
     }
 
     /// Copies one decoded subresource into a fresh caller-owned NV12 texture
-    /// (cropped to the configured size in case the driver decoded into an
-    /// aligned, e.g. 1088-high, surface), waits for the copy, and hands out
-    /// only that copy.
+    /// (cropped to the stream's visible size - `width`/`height`, which
+    /// follow the renegotiated output type - in case the driver decoded
+    /// into an aligned, e.g. 1088-high, surface), waits for the copy, and
+    /// hands out only that copy. The "smaller than configured" guard below
+    /// is now unreachable in consistent state (both sizes come from the
+    /// same negotiated type) and kept only against a driver reporting a
+    /// surface smaller than its own type.
     fn copy_out_texture(
         &mut self,
         decoded: &ID3D11Texture2D,
@@ -826,7 +834,14 @@ impl MfDecoder {
 
     /// Re-applies the MFT's offered output type after a stream change (it
     /// carries the real stream parameters; the frame size must not be
-    /// overridden here).
+    /// overridden here). Both tracked sizes follow the stream:
+    /// `output_size` from the type's `MF_MT_FRAME_SIZE` (the coded,
+    /// 16-aligned size the decode surface must have) and `width`/`height`
+    /// from the type's visible picture size ([`visible_size`]), which
+    /// sizes the owned NV12 texture `copy_out_texture` hands out. Missing
+    /// the latter update is what rejected or silently cropped every frame
+    /// of a stream whose size differs from the size the decoder was built
+    /// for (the start-up diagnostic's D1/D2).
     fn renegotiate_output_type(&mut self) -> Result<(), PlatformError> {
         unsafe {
             let new_type = self
@@ -839,7 +854,29 @@ impl MfDecoder {
             self.output_type = new_type;
             let frame_size = self.output_type.GetUINT64(&MF_MT_FRAME_SIZE).ok();
             if let Some(packed) = frame_size {
-                self.output_size = ((packed >> 32) as u32, packed as u32);
+                let frame = ((packed >> 32) as u32, packed as u32);
+                self.output_size = frame;
+                // The visible size derives from the same type, before
+                // `copy_out_texture` reads `width`/`height` again. Both
+                // output paths (`take_output_client` and
+                // `take_output_provided`) renegotiate through here, so no
+                // path keeps a stale visible size. The offsets are read but
+                // ignored; a non-(0, 0) pair warns once per instance.
+                let aperture = display_aperture(&self.output_type);
+                if let Some((x, y)) = aperture.offsets
+                    && !self.aperture_offset_warned
+                {
+                    self.aperture_offset_warned = true;
+                    tracing::warn!(
+                        "the display aperture's offset ({x}, {y}) is not the \
+                         top-left corner; keeping the top-left crop as before \
+                         and following only the aperture's extent"
+                    );
+                }
+                let (width, height) =
+                    visible_size(frame, aperture.extent, (self.width, self.height));
+                self.width = width;
+                self.height = height;
             }
             Ok(())
         }
@@ -873,6 +910,113 @@ impl Decoder for MfDecoder {
         };
         Ok(ready.map(|tex| WinTexture::new(tex).as_video_texture()))
     }
+}
+
+/// Derives the visible picture size from a renegotiated decoder output
+/// type. `frame` is the type's `MF_MT_FRAME_SIZE` (the coded size the MFT
+/// decodes into, padded up to 16 per dimension, e.g. 1920x1088 for 1080p),
+/// `aperture` the size from the type's `MF_MT_MINIMUM_DISPLAY_APERTURE`
+/// when it carries one, `configured` the size the decoder tracked before
+/// the renegotiation (its construction size or the previous stream's
+/// size).
+///
+/// Candidates, tried in this order:
+///
+/// 1. **the display aperture** - the MFT's own statement of the visible
+///    picture rect, clamped to the coded frame (the crop box can only
+///    shrink what the frame carries, never grow it, so an oversized
+///    aperture cannot make every frame fail the surface guard in
+///    `copy_out_texture`). This is what this machine's decoder (the inbox
+///    "Microsoft H264 Video Decoder MF", sync path) actually renegotiates
+///    with: a scratch run (2026-12-18) showed every renegotiated type
+///    carrying `MF_MT_MINIMUM_DISPLAY_APERTURE` with the exact stream size
+///    alongside the coded frame size - 1920x1080 on a 1920x1088 frame,
+///    1366x768 on a 1376x768 frame, unpadded 1280x720 and 2560x1600 on
+///    their own frames;
+/// 2. **the frame size**, when it is not exactly the configured size
+///    padded up to 16 per dimension: such a frame size is a real stream
+///    size (a smaller stream like 1280x720 against a 1920x1080 build, or
+///    a larger 16-aligned stream like 2560x1600), not padding;
+/// 3. **the configured size**, when the frame size is exactly the
+///    configured size padded up to 16 (1920x1088 for 1920x1080): the
+///    extra rows/columns are decode-surface padding, not picture.
+fn visible_size(
+    frame: (u32, u32),
+    aperture: Option<(u32, u32)>,
+    configured: (u32, u32),
+) -> (u32, u32) {
+    if let Some((w, h)) = aperture {
+        // The aperture crops the coded frame; it can never enlarge it. An
+        // aperture larger than its frame (a bogus type) tracked verbatim
+        // would make `copy_out_texture`'s "decoded surface smaller than
+        // configured" guard fail on every frame, because the decoded
+        // surface is the frame's size - clamp instead.
+        return (w.min(frame.0), h.min(frame.1));
+    }
+    let padded = (
+        configured.0.next_multiple_of(16),
+        configured.1.next_multiple_of(16),
+    );
+    if frame == padded { configured } else { frame }
+}
+
+/// `MF_MT_MINIMUM_DISPLAY_APERTURE` decoded: the aperture's offset (`Some`
+/// when it is not the top-left corner, 16.16 fixed point scaled to a
+/// float; handed to the caller for the once-per-instance warning) and its
+/// extent (the visible size; `None` when missing or degenerate, which
+/// makes the caller fall back to [`visible_size`]'s frame-size
+/// candidates).
+struct Aperture {
+    offsets: Option<(f64, f64)>,
+    extent: Option<(u32, u32)>,
+}
+
+/// Reads a decoder output type's `MF_MT_MINIMUM_DISPLAY_APERTURE`: a
+/// 16-byte `MFVideoArea` blob whose leading two `MFOffset`s are the
+/// aperture's offset (read and reported so the caller can warn about
+/// non-top-left values, but otherwise still ignored - the crop box stays
+/// top-left-anchored) and whose trailing `SIZE` is the aperture's extent.
+fn display_aperture(media_type: &IMFMediaType) -> Aperture {
+    let mut blob = [0u8; 16];
+    let mut written = 0u32;
+    let read = unsafe {
+        media_type
+            .GetBlob(
+                &MF_MT_MINIMUM_DISPLAY_APERTURE,
+                &mut blob,
+                Some(&mut written),
+            )
+            .is_ok()
+    };
+    if !read || written != 16 {
+        return Aperture {
+            offsets: None,
+            extent: None,
+        };
+    }
+    let le32 = |range: std::ops::Range<usize>| {
+        let mut bytes = [0u8; 4];
+        bytes.copy_from_slice(&blob[range]);
+        bytes
+    };
+    // MFOffset is 16.16 fixed point: `fract` in the low half, the integer
+    // part in the high half, so the whole word scales by 1/65536.
+    let (ox, oy) = (
+        i32::from_le_bytes(le32(0..4)),
+        i32::from_le_bytes(le32(4..8)),
+    );
+    let offsets = if ox != 0 || oy != 0 {
+        Some((f64::from(ox) / 65536.0, f64::from(oy) / 65536.0))
+    } else {
+        None
+    };
+    let cx = i32::from_le_bytes(le32(8..12));
+    let cy = i32::from_le_bytes(le32(12..16));
+    let extent = match (u32::try_from(cx), u32::try_from(cy)) {
+        (Ok(w), Ok(h)) if w > 0 && h > 0 => Some((w, h)),
+        _ => None,
+    };
+    Aperture { offsets, extent }
 }
 
 /// Builds the compressed input media type: codec's elementary stream,
@@ -1096,7 +1240,7 @@ impl MfDecoder {
 
 #[cfg(test)]
 mod tests {
-    use super::MfDecoder;
+    use super::{MfDecoder, visible_size};
     use yq_core::platform::PlatformError;
     use yq_core::protocol::Codec;
 
@@ -1106,5 +1250,76 @@ mod tests {
         if let Err(e) = MfDecoder::lookup_subtype_for_test(Codec::Hevc) {
             assert!(matches!(e, PlatformError::Unsupported(_)), "got {e:?}");
         }
+    }
+
+    #[test]
+    fn visible_size_prefers_the_display_aperture() {
+        // The aperture is the MFT's statement of the visible picture rect:
+        // 1366x768 visible on a 1376x768 coded frame (the odd-width case
+        // this machine's decoder actually renegotiates to).
+        assert_eq!(
+            visible_size((1376, 768), Some((1366, 768)), (1920, 1080)),
+            (1366, 768)
+        );
+    }
+
+    #[test]
+    fn visible_size_clamps_an_aperture_larger_than_its_frame() {
+        // An aperture larger than its own coded frame (a bogus output type)
+        // is clamped to the frame: tracked verbatim it would make
+        // `copy_out_texture`'s "decoded surface smaller than configured"
+        // guard fail on every frame, because the decoded surface is the
+        // frame's size, not the aperture's. The crop box can only shrink
+        // what the frame carries, never grow it.
+        assert_eq!(
+            visible_size((1280, 720), Some((1920, 1080)), (1280, 720)),
+            (1280, 720)
+        );
+        // Component-wise: one oversized dimension clamps, the other stays.
+        assert_eq!(
+            visible_size((1920, 1080), Some((3840, 500)), (1920, 1080)),
+            (1920, 500)
+        );
+    }
+
+    #[test]
+    fn visible_size_strips_exact_16_padding_of_the_configured_size() {
+        // 1920x1088 is exactly 1920x1080 padded up to 16: the bottom rows
+        // are decode-surface padding, not picture.
+        assert_eq!(visible_size((1920, 1088), None, (1920, 1080)), (1920, 1080));
+    }
+
+    #[test]
+    fn visible_size_follows_a_smaller_frame_size() {
+        // A frame size that is not the tracked size's 16-padding is a real
+        // smaller stream (the D1 case).
+        assert_eq!(visible_size((1280, 720), None, (1920, 1080)), (1280, 720));
+    }
+
+    #[test]
+    fn visible_size_follows_a_larger_frame_size() {
+        // A 16-aligned frame larger than the tracked size is a real larger
+        // stream (the D2 case), not padding.
+        assert_eq!(visible_size((2560, 1600), None, (1920, 1080)), (2560, 1600));
+    }
+
+    #[test]
+    fn visible_size_machine_case_larger_stream_reports_the_aperture() {
+        // What this machine's decoder renegotiates to (scratch run,
+        // 2026-12-18): a 1280x720-built decoder fed a 1080p stream reports
+        // frame size 1920x1088 (16-padded coded size) with a
+        // MINIMUM_DISPLAY_APERTURE of 1920x1080 - the aperture carries the
+        // true visible size where the raw frame size would overstate it.
+        assert_eq!(
+            visible_size((1920, 1088), Some((1920, 1080)), (1280, 720)),
+            (1920, 1080)
+        );
+        // The same type shape on the matched-size renegotiation (the
+        // control scenario renegotiates too, to 1920x1088 + aperture
+        // 1920x1080).
+        assert_eq!(
+            visible_size((1920, 1088), Some((1920, 1080)), (1920, 1080)),
+            (1920, 1080)
+        );
     }
 }
