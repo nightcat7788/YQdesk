@@ -8170,6 +8170,8 @@ name = "yq-app-desktop"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "iroh",
+ "serde_json",
  "slint",
  "slint-build",
  "tempfile",
@@ -8177,6 +8179,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows 0.101.0",
  "yq-core",
  "yq-platform-windows",
 ]
