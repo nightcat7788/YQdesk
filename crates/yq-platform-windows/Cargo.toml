@@ -17,7 +17,15 @@ tracing.workspace = true
 [build-dependencies]
 slint-build.workspace = true
 
+[dev-dependencies]
+# `testutil` supplies connected_pair/settle_clock/FakePresenter to the
+# in-process loop test; tokio runs the pipelines' runtime.
+yq-core = { workspace = true, features = ["testutil"] }
+tokio.workspace = true
+
 # The skeleton wires up every dependency the later phase 1A tasks will
-# use; allow cargo's unused-dependency lint until then.
+# use; allow cargo's unused-dependency lint until then. (All regular
+# dependencies are in use since the media tasks; `slint-build` still waits
+# for the Slint UI task's build script.)
 [lints.cargo]
 unused_dependencies = "allow"
