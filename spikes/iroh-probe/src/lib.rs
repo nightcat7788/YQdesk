@@ -9,6 +9,7 @@ pub mod addr;
 pub mod endpoint;
 pub mod host;
 pub mod scenarios;
+pub mod timer_res;
 
 pub use endpoint::{ALPN, ProbeEndpoint, RelayOpt, build_endpoint};
 

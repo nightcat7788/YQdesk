@@ -90,7 +90,9 @@ impl StageStat {
 #[test]
 fn percentile_interpolates_linearly() {
     let mut s = Samples::new();
-    for v in 1..=10 { s.push(v as f64); }
+    for v in 1..=10 {
+        s.push(v as f64);
+    }
     assert_eq!(s.percentile(0.0), Some(1.0));
     assert_eq!(s.percentile(50.0), Some(5.5));
     assert!((s.percentile(95.0).unwrap() - 9.55).abs() < 1e-9);

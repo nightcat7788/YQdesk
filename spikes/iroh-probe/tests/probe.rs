@@ -249,3 +249,202 @@ fn report_is_labelled_loopback() {
         "wsl2-nat"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Task 13 scenario integration tests: each drives the real host loop
+// (`run_scenario_host`) against the real controller-side run function, with
+// short rounds so the suite stays fast.
+// ---------------------------------------------------------------------------
+
+use iroh_probe::host::{HostScenario, run_scenario_host};
+
+/// Starts a scenario host in the background. Returns the host's address, the
+/// host endpoint (to close at the end), and the host task's join handle.
+/// Closing both endpoints ends the accept loop, so joining the task reflects
+/// a clean shutdown rather than a leaked task.
+async fn start_scenario_host(
+    scenario: HostScenario,
+) -> (
+    iroh::EndpointAddr,
+    iroh_probe::ProbeEndpoint,
+    tokio::task::JoinHandle<()>,
+) {
+    let host = iroh_probe::endpoint::build_endpoint(iroh_probe::endpoint::RelayOpt::Disabled, true)
+        .await
+        .unwrap();
+    let addr = host.endpoint.addr();
+    let host_task = tokio::task::spawn({
+        let host = host.clone();
+        async move {
+            let _ = run_scenario_host(host, scenario).await;
+        }
+    });
+    (addr, host, host_task)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn priority_scenario_reports_both_rounds() {
+    // 1 s rounds with a 10 ms cadence need the 1 ms system timer resolution:
+    // at the ~15.6 ms Windows default the >=50-sample floors would sit on
+    // only ~14 ticks of margin on a busy machine.
+    let _timer = iroh_probe::timer_res::TimerGuard::acquire();
+    let (addr, host, host_task) = start_scenario_host(HostScenario::Priority).await;
+    let ctrl =
+        iroh_probe::endpoint::build_endpoint(iroh_probe::endpoint::RelayOpt::Disabled, false)
+            .await
+            .unwrap();
+
+    let data = iroh_probe::scenarios::priority::run_priority_report(&ctrl, &addr, 2, 1)
+        .await
+        .expect("priority rounds over loopback");
+
+    // 1 second at 10 ms cadence: at least half the expected messages must
+    // have been timed in each round (jitter-tolerant lower bound).
+    assert!(
+        data.default_samples.len() >= 50,
+        "default round samples: {}",
+        data.default_samples.len()
+    );
+    assert!(
+        data.prioritized_samples.len() >= 50,
+        "prioritized round samples: {}",
+        data.prioritized_samples.len()
+    );
+    assert!(data.result.default_p50_ms >= 0.0);
+    assert!(data.result.default_p95_ms >= data.result.default_p50_ms);
+    assert!(data.result.prioritized_p95_ms >= data.result.prioritized_p50_ms);
+
+    ctrl.endpoint.close().await;
+    host.endpoint.close().await;
+    let _ = host_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_scenario_saves_bytes_and_last_frame_intact() {
+    // 1 s rounds with a 5 ms frame cadence: same timer-resolution reasoning
+    // as the priority test (see there).
+    let _timer = iroh_probe::timer_res::TimerGuard::acquire();
+    let (addr, host, host_task) = start_scenario_host(HostScenario::Stop).await;
+    let ctrl =
+        iroh_probe::endpoint::build_endpoint(iroh_probe::endpoint::RelayOpt::Disabled, false)
+            .await
+            .unwrap();
+
+    // 128 KiB frames: comfortably larger than the probe's 64 KiB per-stream
+    // receive window, so stopped streams really are cut off mid-frame.
+    let frame_bytes = 128 * 1024;
+    let data = iroh_probe::scenarios::stop::run_stop_report(&ctrl, &addr, frame_bytes, 1)
+        .await
+        .expect("stop rounds over loopback");
+
+    // The stop round must have produced stopped() observations and saved
+    // bytes (streams are header-only read, so every stale stop cuts off the
+    // blocked remainder of the frame).
+    assert!(
+        !data.result.stopped_observed_ms.is_empty(),
+        "no stopped() observations"
+    );
+    assert!(
+        data.result.bytes_saved_percent > 0.0,
+        "bytes saved: {}",
+        data.result.bytes_saved_percent
+    );
+    assert!(
+        data.result.other_streams_intact,
+        "unstopped/control streams did not arrive intact"
+    );
+    // The control round shows what not stopping costs: ~full writes.
+    assert!(
+        data.control_round.written_percent > 90.0,
+        "control round wrote only {}%",
+        data.control_round.written_percent
+    );
+
+    ctrl.endpoint.close().await;
+    host.endpoint.close().await;
+    let _ = host_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn datagram_scenario_pings_over_loopback() {
+    // 1 s of 100 msg/s pings needs the 1 ms timer resolution (see the
+    // priority test for the margin math).
+    let _timer = iroh_probe::timer_res::TimerGuard::acquire();
+    let (addr, host, host_task) = start_scenario_host(HostScenario::Datagram).await;
+    let ctrl =
+        iroh_probe::endpoint::build_endpoint(iroh_probe::endpoint::RelayOpt::Disabled, false)
+            .await
+            .unwrap();
+
+    let data = iroh_probe::scenarios::datagram::run_datagram_report(&ctrl, &addr, 100, 1)
+        .await
+        .expect("datagram pings over loopback");
+
+    // iroh 1.7 exposes datagrams on both default endpoints: the Supported
+    // variant is expected, with most pings echoed back.
+    assert!(
+        data.max_datagram_size.is_some(),
+        "max_datagram_size() returned None"
+    );
+    match &data.result {
+        iroh_probe::scenarios::datagram::DatagramResult::Supported {
+            rtt_p50_ms,
+            rtt_p95_ms,
+        } => {
+            assert!(*rtt_p50_ms >= 0.0);
+            assert!(*rtt_p95_ms >= *rtt_p50_ms);
+        }
+        other => panic!("expected Supported, got {other:?}"),
+    }
+    assert!(data.echoed >= 50, "echoed: {}", data.echoed);
+    assert_eq!(data.rtt_samples.len() as u64, data.echoed);
+
+    ctrl.endpoint.close().await;
+    host.endpoint.close().await;
+    let _ = host_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn switch_scenario_survives_on_loopback() {
+    // 2 s of 10 ms messages needs the 1 ms timer resolution (see the
+    // priority test for the margin math).
+    let _timer = iroh_probe::timer_res::TimerGuard::acquire();
+    let (addr, host, host_task) = start_scenario_host(HostScenario::Switch).await;
+    let ctrl =
+        iroh_probe::endpoint::build_endpoint(iroh_probe::endpoint::RelayOpt::Disabled, false)
+            .await
+            .unwrap();
+
+    let data = iroh_probe::scenarios::switch::run_switch_report(&ctrl, &addr, 2)
+        .await
+        .expect("switch round over loopback");
+
+    // 2 s at 10 ms = ~200 messages; tolerate half for scheduling slop.
+    assert!(data.received >= 100, "received: {}", data.received);
+    assert!(data.result.survived, "loopback must not drop the session");
+    assert_eq!(
+        data.result.gaps_over_100ms, 0,
+        "no gap over 100 ms is expected on loopback"
+    );
+    assert!(
+        data.result.max_gap_ms < 100.0,
+        "max gap {} ms on loopback",
+        data.result.max_gap_ms
+    );
+    // One reliable ordered stream: the last seq equals the message count.
+    assert_eq!(data.last_seq, u64::from(data.received));
+    // Every message carried the host's system_time_ms stamp, and the shared
+    // one-machine clock never went backwards.
+    assert_eq!(data.host_stamps, data.received);
+    assert_eq!(data.host_stamp_backward_jumps, 0);
+    // One gap sample per received message after the first.
+    assert_eq!(data.gap_samples.len() as u64, u64::from(data.received) - 1);
+    // Path sampling: no relay configured, so both the dial-time snapshot and
+    // the end-of-run re-sample must read "direct".
+    assert!(!data.via_relay);
+    assert_eq!(data.path_end, "direct");
+
+    ctrl.endpoint.close().await;
+    host.endpoint.close().await;
+    let _ = host_task.await;
+}

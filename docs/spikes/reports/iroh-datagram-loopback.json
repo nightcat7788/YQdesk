@@ -1,0 +1,36 @@
+{
+  "title": "datagram",
+  "env": {
+    "cpu": "Intel(R) Core(TM) Ultra 5 225H",
+    "on_ac": true,
+    "os_build": "26300.10075",
+    "ram_gb": 31.49742889404297
+  },
+  "network_label": "loopback",
+  "stages": [
+    {
+      "name": "rtt_ms",
+      "unit": "ms",
+      "count": 4992,
+      "p50": 0.32385,
+      "p95": 1.2769749999999997,
+      "p99": 1.7486520000000048,
+      "mean": 0.44070090144230745,
+      "max": 4.5222999999999995
+    }
+  ],
+  "notes": [
+    "build profile: release",
+    "measured_at_system_ms=1797548738550.7722",
+    "cli args: C:\\YQwork\\YQdesk\\.worktrees\\iroh\\target\\release\\iroh-probe.exe ctrl --addr-file target/host.addr --relay disabled datagram --msgs-per-sec 500 --seconds 10 --out docs/spikes/reports/iroh-datagram-loopback.json",
+    "msgs_per_sec=500",
+    "seconds=10",
+    "iroh 1.7 Connection exposes send_datagram/read_datagram; max_datagram_size()=Some(1162) (None = disabled/unpeer-supported) is a path-MTU-derived value for THIS path and varies between runs (previous loopback runs measured 1414 and 1162); on real paths it is typically ~1200, which shrinks the payload budget for mouse-trail datagrams accordingly",
+    "mode=datagrams",
+    "sent=4992 echoed=4992 send_errors=0 (loss=0.00%)",
+    "rtt measured with Instant in the controller process (send to echo received)",
+    "relay=disabled",
+    "timer_resolution_1ms=true (timeBeginPeriod; tickers quantize to ~15.6ms when false)",
+    "elapsed_s=10.507"
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "title": "connect",
+  "env": {
+    "cpu": "Intel(R) Core(TM) Ultra 5 225H",
+    "on_ac": true,
+    "os_build": "26300.10075",
+    "ram_gb": 31.49742889404297
+  },
+  "network_label": "local-relay",
+  "stages": [
+    {
+      "name": "dial_ms",
+      "unit": "ms",
+      "count": 20,
+      "p50": 2.7545,
+      "p95": 7.115985000000009,
+      "p99": 16.92279699999998,
+      "mean": 3.5363049999999996,
+      "max": 19.374499999999998
+    },
+    {
+      "name": "first_byte_ms",
+      "unit": "ms",
+      "count": 20,
+      "p50": 3.3402,
+      "p95": 9.298205000000008,
+      "p99": 18.985240999999984,
+      "mean": 4.59413,
+      "max": 21.407
+    }
+  ],
+  "notes": [
+    "build profile: release",
+    "measured_at_system_ms=1797552646507.452",
+    "cli args: C:\\YQwork\\YQdesk\\.worktrees\\iroh\\target\\release\\iroh-probe.exe ctrl --addr-file target/host-lr-echo.addr --relay http://[::1]:3340 --relay-only --network-label local-relay connect --n 20 --out docs/spikes/reports/iroh-connect-localrelay.json",
+    "n=20",
+    "via_relay_count=1",
+    "via_relay_end_count=0 (paths() re-sampled after the echo round trip, before close; the dial-time count is a snapshot and can differ once iroh upgrades the path)",
+    "relay=custom:http://[::1]:3340",
+    "relay_only=true",
+    "dial address held 1 relay URL(s), direct addresses stripped before dialing",
+    "first_byte_ms measured from dial start to the host's echo of a 21-byte probe payload",
+    "elapsed_s=0.094"
+  ]
+}

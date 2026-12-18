@@ -10,14 +10,26 @@ use iroh::endpoint::{
 
 use crate::endpoint::{ALPN, ProbeEndpoint};
 
+/// Whether the connection's selected path is currently a relay path
+/// (`paths()` snapshot; `None` = no selected path counts as not-relay).
+fn selected_is_relay(conn: &Connection) -> bool {
+    crate::endpoint::selected_path_is_relay(conn).unwrap_or(false)
+}
+
 /// One measured dial: `dial_ms` spans `Endpoint::connect` (QUIC handshake
 /// included), `first_byte_ms` spans dial start until the host's echo of the
 /// probe payload has been read back.
+///
+/// `via_relay` is the dial-time snapshot of the selected path;
+/// `via_relay_end` is the same question re-sampled after the echo round
+/// trip, right before the connection closes. The two can differ once iroh
+/// upgrades or migrates the path after the handshake.
 #[derive(Debug, Clone)]
 pub struct ConnectResult {
     pub dial_ms: f64,
     pub first_byte_ms: f64,
     pub via_relay: bool,
+    pub via_relay_end: bool,
 }
 
 /// Payload echoed by the host for the first-byte measurement.
@@ -43,17 +55,22 @@ pub async fn run_connect(
             .await
             .map_err(|e| format!("dial {i}: {e}"))?;
         let dial_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        // Dial-time snapshot of the selected path.
+        let via_relay = selected_is_relay(&conn);
 
         echo_round_trip(&conn).await?;
         let first_byte_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-        let via_relay = conn.paths().iter().any(|p| p.is_selected() && p.is_relay());
+        // End-of-connection re-sample: paths() is a snapshot and the path
+        // may have changed while the round trip ran.
+        let via_relay_end = selected_is_relay(&conn);
         close_conn(&conn);
 
         results.push(ConnectResult {
             dial_ms,
             first_byte_ms,
             via_relay,
+            via_relay_end,
         });
     }
     Ok(results)
