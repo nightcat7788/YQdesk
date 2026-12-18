@@ -11,49 +11,49 @@
     {
       "name": "frame_interval_ms",
       "unit": "ms",
-      "count": 584,
-      "p50": 33.3318,
-      "p95": 33.3342,
-      "p99": 33.337016999999996,
-      "mean": 25.94165017123287,
-      "max": 166.6606
+      "count": 837,
+      "p50": 16.668100000000003,
+      "p95": 33.3361,
+      "p99": 33.336999999999996,
+      "mean": 23.954646714456384,
+      "max": 83.3322
     },
     {
       "name": "capture_latency_ms",
       "unit": "ms",
-      "count": 585,
+      "count": 838,
       "p50": 0.0,
       "p95": 0.0,
-      "p99": 11.52912799999941,
-      "mean": 0.8343806837606838,
-      "max": 177.81920000000002
+      "p99": 0.0,
+      "mean": 0.18070584725536992,
+      "max": 74.33670000000001
     },
     {
       "name": "capture_poll_ms",
       "unit": "ms",
-      "count": 7636,
-      "p50": 1.1158,
-      "p95": 1.577825,
-      "p99": 1.740594999999999,
-      "mean": 1.1568616553169206,
-      "max": 4.8223
+      "count": 8200,
+      "p50": 1.1211,
+      "p95": 1.581,
+      "p99": 1.807503,
+      "mean": 1.1639213292682922,
+      "max": 5.239
     },
     {
       "name": "capture_poll_hit_ms",
       "unit": "ms",
-      "count": 585,
-      "p50": 0.9261999999999999,
-      "p95": 1.4924999999999997,
-      "p99": 1.6281199999999982,
-      "mean": 0.8733316239316247,
-      "max": 2.0181999999999998
+      "count": 838,
+      "p50": 1.08655,
+      "p95": 1.5594199999999998,
+      "p99": 1.6558380000000001,
+      "mean": 0.9388873508353227,
+      "max": 4.6311
     }
   ],
   "notes": [
     "source: wgc, tick mode: DwmFlush, monitor: 0, capture size: 3072x1920",
     "anim window: 320x240 logical (process is not DPI-aware), one tick immediately after each DwmFlush() completes (one tick per compositor frame), then polled with a 1ms timeout until that cycle's frame arrives or 50ms elapse",
-    "duration: 15s, next_frame timeout: 1ms, poll calls that expired without a frame: 7051",
-    "captured_at clamps: 0 stamps predated session creation (clamped to the origin instant), 571 stamps postdated receipt (their latency saturates to 0)",
+    "duration: 20s, next_frame timeout: 1ms, poll calls that expired without a frame: 7362",
+    "captured_at clamps: 0 stamps predated session creation (clamped to the origin instant), 835 stamps postdated receipt (their latency saturates to 0)",
     "frames whose size differs from the capture size: 0",
     "measured under concurrent load: other phase 0 agents were building and measuring on this machine in parallel",
     "render adapter: Intel(R) Arc(TM) 130T GPU (16GB) (vendor 0x8086)",

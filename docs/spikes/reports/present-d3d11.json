@@ -12,41 +12,41 @@
       "name": "present_import_ms",
       "unit": "ms",
       "count": 600,
-      "p50": 0.7051000000000001,
-      "p95": 1.077445,
-      "p99": 1.206621,
-      "mean": 0.7353764999999998,
-      "max": 4.8371
+      "p50": 0.80365,
+      "p95": 1.2209249999999998,
+      "p99": 1.479022,
+      "mean": 0.8558010000000007,
+      "max": 5.0259
     },
     {
       "name": "present_submit_ms",
       "unit": "ms",
       "count": 600,
-      "p50": 0.1889,
-      "p95": 0.3395249999999997,
-      "p99": 0.7209389999999994,
-      "mean": 0.2131219999999999,
-      "max": 3.706
+      "p50": 8.418399999999998,
+      "p95": 11.049224999999996,
+      "p99": 11.743551,
+      "mean": 8.230521999999999,
+      "max": 29.7007
     },
     {
       "name": "present_call_ms",
       "unit": "ms",
       "count": 600,
-      "p50": 0.9076,
-      "p95": 1.3299699999999997,
-      "p99": 1.6940959999999996,
-      "mean": 0.9509685000000008,
-      "max": 6.9577
+      "p50": 9.176549999999999,
+      "p95": 11.826624999999998,
+      "p99": 12.567802,
+      "mean": 9.090921333333329,
+      "max": 34.7331
     },
     {
       "name": "present_interval_ms",
       "unit": "ms",
       "count": 599,
-      "p50": 5.3123,
-      "p95": 9.793450000000002,
-      "p99": 10.496233999999998,
-      "mean": 6.092901168614353,
-      "max": 14.4558
+      "p50": 16.5989,
+      "p95": 19.498920000000005,
+      "p99": 20.624426,
+      "mean": 16.588364607679452,
+      "max": 45.058800000000005
     }
   ],
   "notes": [
@@ -55,7 +55,6 @@
     "power: AC",
     "build profile: release",
     "zero_copy: true",
-    "window client area clamped by the screen to 1540x941; the swap chain keeps 1920x1080 and DXGI_SCALING_STRETCH fits it to the window",
     "measured under concurrent load: other build/test agents were running on this machine during the run",
     "present_import_ms covers the NV12->BGRA video-processor blt into the swap chain back buffer (GetBuffer(0) each frame) plus a D3D11 flush-and-wait, so like the Slint route it is a completion cost: the blt has finished on the GPU when the import timestamp is taken",
     "present_submit_ms is the duration of the IDXGISwapChain1::Present1(0, 0) call (sync interval 0); measured on this stack it returns without blocking on the compositor, so the loop is not vsync-paced (a display-paced loop would need sync interval 1 or a frame-latency waitable object)",

@@ -11,48 +11,48 @@
     {
       "name": "frame_interval_ms",
       "unit": "ms",
-      "count": 901,
-      "p50": 16.6825,
-      "p95": 18.051000000000002,
-      "p99": 18.7866,
-      "mean": 16.660029411764683,
-      "max": 20.607899999999997
+      "count": 900,
+      "p50": 16.689300000000003,
+      "p95": 17.991915,
+      "p99": 18.770787,
+      "mean": 16.681310444444428,
+      "max": 32.557500000000005
     },
     {
       "name": "capture_latency_ms",
       "unit": "ms",
-      "count": 902,
-      "p50": 0.5846,
-      "p95": 1.018284999999999,
-      "p99": 2.0450160000000017,
-      "mean": 0.6487822616407983,
-      "max": 9.143500000000001
+      "count": 901,
+      "p50": 0.6885,
+      "p95": 1.0608,
+      "p99": 1.6946999999999999,
+      "mean": 0.7247527192008876,
+      "max": 7.4039
     },
     {
       "name": "capture_poll_ms",
       "unit": "ms",
-      "count": 1703,
-      "p50": 8.1653,
-      "p95": 15.579559999999992,
-      "p99": 16.764981999999996,
-      "mean": 8.145314679976517,
-      "max": 17.3268
+      "count": 1693,
+      "p50": 8.1811,
+      "p95": 15.562119999999998,
+      "p99": 16.750152,
+      "mean": 8.247612404016545,
+      "max": 17.9578
     },
     {
       "name": "capture_poll_hit_ms",
       "unit": "ms",
-      "count": 902,
-      "p50": 7.872299999999999,
-      "p95": 16.045109999999998,
-      "p99": 16.867701000000004,
-      "mean": 7.829430376940136,
-      "max": 17.3268
+      "count": 901,
+      "p50": 7.4469,
+      "p95": 16.165499999999998,
+      "p99": 16.8696,
+      "mean": 7.70237347391787,
+      "max": 17.9578
     }
   ],
   "notes": [
     "source: dxgi, tick mode: Fixed, monitor: 0, capture size: 3072x1920",
     "anim window: 320x240 logical (process is not DPI-aware), ticked every 2ms so every compositor frame carries fresh content",
-    "duration: 15s, next_frame timeout: 2ms, poll calls that expired without a frame: 801",
+    "duration: 15s, next_frame timeout: 2ms, poll calls that expired without a frame: 792",
     "captured_at clamps: 0 stamps predated session creation (clamped to the origin instant), 0 stamps postdated receipt (their latency saturates to 0)",
     "frames whose size differs from the capture size: 0",
     "measured under concurrent load: other phase 0 agents were building and measuring on this machine in parallel",

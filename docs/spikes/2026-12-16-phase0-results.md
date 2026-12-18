@@ -126,7 +126,7 @@ cargo run --release -p media-loop -- --mode capture --source dxgi --tick dwmflus
 
 **安静窗口协议与一次重要的工具修正**：窗口 = 60 秒内 tasklist 无 `cargo.exe`/`rustc.exe`/`media-loop*.exe`/`iroh-probe.exe`，每 15s 轮询、5 次连续干净才成立，每次运行前重新建立。轮询检查器做过阳性对照（放一个名为 `cargo.exe` 的无害进程，脚本必须报 BUSY；移除后必须报 QUIET）。首次实现用 `tasklist /FO CSV`，阳性对照证明该输出形式在 Git Bash 管道里完全看不到进程（纯表格形式正常），15:00–15:31 的一轮检查因此全部作废，全部计算类运行在修正后的检查器下重跑；本节只认修正后（v3）的时间戳。
 
-**锁屏**：本机会话自 15:00 之前起锁屏（`LockApp.exe` + `LogonUI.exe` 常驻），前台轮询等待解锁约 4.5 小时（至 19:41）未果。锁屏不影响纯计算模式，synthetic/convert/encode/encode-pipeline/decode 共 22 次运行全部在 v3 安静窗口内完成并入库；但抓屏与 present 依赖桌面合成：锁屏下 WGC 三次尝试各只收到 2–3 帧（正常应 ~570 帧），DXGI 桌面复制直接 `拒绝访问 (0x80070005)`，present 两个模式各试跑一次跑完、数字未采纳。因此 capture/present 七个 JSON 本轮**无法有效复测**，JSON 已回滚为提交值（下表 before=after，标注"复测受阻：会话锁屏"）；这七项仍保持原 "measured under concurrent load" 标签，待解锁后补测。
+**锁屏**：本机会话自 15:00 之前起锁屏（`LockApp.exe` + `LogonUI.exe` 常驻），前台轮询等待解锁约 4.5 小时（至 19:41）未果。锁屏不影响纯计算模式，synthetic/convert/encode/encode-pipeline/decode 共 22 次运行全部在 v3 安静窗口内完成并入库；但抓屏与 present 依赖桌面合成：锁屏下 WGC 三次尝试各只收到 2–3 帧（正常应 ~570 帧），DXGI 桌面复制直接 `拒绝访问 (0x80070005)`，present 两个模式各试跑一次跑完、数字未采纳。JSON 当时已回滚为提交值。**R19b 补测（同日 20:41–20:50）**：会话解锁后（并等到 Task 11 的循环矩阵结束、连续 3 分钟无任何 media-loop.exe），这七条命令在各自的 v3 安静窗口内全部重跑成功并入库，下表中这七行已是真实的前后值（before 仍取自 target/reports-before-r19/）。
 
 ### 实际运行命令（工作目录 `C:\YQwork\YQdesk`）
 
@@ -136,12 +136,12 @@ cargo build --release -p media-loop
 ./target/release/media-loop.exe --mode synthetic --width 1920 --height 1080 --frames 600 --out docs/spikes/reports/synthetic-1080p.json
 ./target/release/media-loop.exe --mode synthetic --width 3072 --height 1920 --frames 600 --out docs/spikes/reports/synthetic-3k.json
 ./target/release/media-loop.exe --mode synthetic --width 3840 --height 2160 --frames 600 --out docs/spikes/reports/synthetic-4k.json
-# capture（Tasks 4、5）——以下五条为锁屏尝试，输出已记录、JSON 未采纳（见上）
+# capture（Tasks 4、5）——锁屏期间尝试过（WGC 只收 2-3 帧、DXGI 拒绝访问，无效）；R19b 于 20:41-20:47 解锁后重跑并入库
 ./target/release/media-loop.exe --mode capture --source wgc  --tick fixed    --seconds 15 --out docs/spikes/reports/capture-wgc.json
 ./target/release/media-loop.exe --mode capture --source wgc  --tick fixed    --seconds 20 --out docs/spikes/reports/capture-wgc-tickfixed.json
 ./target/release/media-loop.exe --mode capture --source wgc  --tick dwmflush --seconds 20 --out docs/spikes/reports/capture-wgc-dwmflush.json
-./target/release/media-loop.exe --mode capture --source dxgi --tick fixed    --seconds 15 --out docs/spikes/reports/capture-dxgi.json        # 失败：拒绝访问 (0x80070005)
-./target/release/media-loop.exe --mode capture --source dxgi --tick dwmflush --seconds 15 --out docs/spikes/reports/capture-dxgi-dwmflush.json # 失败：拒绝访问 (0x80070005)
+./target/release/media-loop.exe --mode capture --source dxgi --tick fixed    --seconds 15 --out docs/spikes/reports/capture-dxgi.json        # 锁屏尝试失败；R19b 解锁后重跑成功
+./target/release/media-loop.exe --mode capture --source dxgi --tick dwmflush --seconds 15 --out docs/spikes/reports/capture-dxgi-dwmflush.json # 锁屏尝试失败；R19b 解锁后重跑成功
 # convert（Task 6）
 ./target/release/media-loop.exe --mode convert --source synthetic --width 1920 --height 1080 --out docs/spikes/reports/convert-1080p.json
 ./target/release/media-loop.exe --mode convert --source synthetic --width 3072 --height 1920 --out docs/spikes/reports/convert-3k.json
@@ -165,7 +165,7 @@ cargo build --release -p media-loop
 ./target/release/media-loop.exe --mode encode --codec h264 --width 3072 --height 1920 --frames 600 --bitrate-kbps 15000 --dump target/h264-3072x1920.bin --out target/encode-for-dump-3k.json
 ./target/release/media-loop.exe --mode decode --codec h264 --width 1920  --height 1080 --input target/h264-1080p.bin     --out docs/spikes/reports/decode-h264-1080p.json
 ./target/release/media-loop.exe --mode decode --codec h264 --width 3072 --height 1920 --input target/h264-3072x1920.bin --out docs/spikes/reports/decode-h264-3072x1920.json
-# present（Tasks 9、10）——以下两条为锁屏尝试，跑完但数字未采纳
+# present（Tasks 9、10）——锁屏期间尝试过（跑完但数字未采纳）；R19b 于 20:49-20:50 解锁后重跑并入库
 ./target/release/media-loop.exe --mode present --present wgpu-slint --width 1920 --height 1080 --seconds 10 --out docs/spikes/reports/present-wgpu-slint.json
 ./target/release/media-loop.exe --mode present --present d3d11      --width 1920 --height 1080 --seconds 10 --out docs/spikes/reports/present-d3d11.json
 ```
@@ -174,26 +174,26 @@ cargo build --release -p media-loop
 
 | 文件 | stage | count | p50 | p95 | 备注 |
 |---|---|---|---|---|---|
-| `capture-dxgi-dwmflush.json` | `capture_latency_ms` | 899 → 899 | 1.352 → 1.352 | 2.359 → 2.359 | 复测受阻：会话锁屏 |
-| `capture-dxgi-dwmflush.json` | `capture_poll_hit_ms` | 899 → 899 | 0.661 → 0.661 | 1.029 → 1.029 | 复测受阻：会话锁屏 |
-| `capture-dxgi-dwmflush.json` | `capture_poll_ms` | 899 → 899 | 0.661 → 0.661 | 1.029 → 1.029 | 复测受阻：会话锁屏 |
-| `capture-dxgi-dwmflush.json` | `frame_interval_ms` | 898 → 898 | 16.705 → 16.705 | 18.71 → 18.71 | 复测受阻：会话锁屏 |
-| `capture-dxgi.json` | `capture_latency_ms` | 902 → 902 | 0.585 → 0.585 | 1.018 → 1.018 | 复测受阻：会话锁屏 |
-| `capture-dxgi.json` | `capture_poll_hit_ms` | 902 → 902 | 7.872 → 7.872 | 16.045 → 16.045 | 复测受阻：会话锁屏 |
-| `capture-dxgi.json` | `capture_poll_ms` | 1703 → 1703 | 8.165 → 8.165 | 15.58 → 15.58 | 复测受阻：会话锁屏 |
-| `capture-dxgi.json` | `frame_interval_ms` | 901 → 901 | 16.683 → 16.683 | 18.051 → 18.051 | 复测受阻：会话锁屏 |
-| `capture-wgc-dwmflush.json` | `capture_latency_ms` | 585 → 585 | 0 → 0 | 0 → 0 | 复测受阻：会话锁屏 |
-| `capture-wgc-dwmflush.json` | `capture_poll_hit_ms` | 585 → 585 | 0.926 → 0.926 | 1.492 → 1.492 | 复测受阻：会话锁屏 |
-| `capture-wgc-dwmflush.json` | `capture_poll_ms` | 7636 → 7636 | 1.116 → 1.116 | 1.578 → 1.578 | 复测受阻：会话锁屏 |
-| `capture-wgc-dwmflush.json` | `frame_interval_ms` | 584 → 584 | 33.332 → 33.332 | 33.334 → 33.334 | 复测受阻：会话锁屏 |
-| `capture-wgc-tickfixed.json` | `capture_latency_ms` | 543 → 543 | 0 → 0 | 0 → 0 | 复测受阻：会话锁屏 |
-| `capture-wgc-tickfixed.json` | `capture_poll_hit_ms` | 543 → 543 | 1.344 → 1.344 | 2.51 → 2.51 | 复测受阻：会话锁屏 |
-| `capture-wgc-tickfixed.json` | `capture_poll_ms` | 5911 → 5911 | 2.397 → 2.397 | 2.653 → 2.653 | 复测受阻：会话锁屏 |
-| `capture-wgc-tickfixed.json` | `frame_interval_ms` | 542 → 542 | 33.333 → 33.333 | 33.334 → 33.334 | 复测受阻：会话锁屏 |
-| `capture-wgc.json` | `capture_latency_ms` | 573 → 573 | 0 → 0 | 13.255 → 13.255 | 复测受阻：会话锁屏 |
-| `capture-wgc.json` | `capture_poll_hit_ms` | 573 → 573 | 1.396 → 1.396 | 2.53 → 2.53 | 复测受阻：会话锁屏 |
-| `capture-wgc.json` | `capture_poll_ms` | 5906 → 5906 | 2.371 → 2.371 | 2.612 → 2.612 | 复测受阻：会话锁屏 |
-| `capture-wgc.json` | `frame_interval_ms` | 572 → 572 | 33.333 → 33.333 | 33.334 → 33.334 | 复测受阻：会话锁屏 |
+| `capture-dxgi-dwmflush.json` | `capture_latency_ms` | 899 → 900 | 1.352 → 1.239 | 2.359 → 1.797 |  |
+| `capture-dxgi-dwmflush.json` | `capture_poll_hit_ms` | 899 → 900 | 0.661 → 0.73 | 1.029 → 1.078 |  |
+| `capture-dxgi-dwmflush.json` | `capture_poll_ms` | 899 → 900 | 0.661 → 0.73 | 1.029 → 1.078 |  |
+| `capture-dxgi-dwmflush.json` | `frame_interval_ms` | 898 → 899 | 16.705 → 16.702 | 18.71 → 18.357 |  |
+| `capture-dxgi.json` | `capture_latency_ms` | 902 → 901 | 0.585 → 0.689 | 1.018 → 1.061 |  |
+| `capture-dxgi.json` | `capture_poll_hit_ms` | 902 → 901 | 7.872 → 7.447 | 16.045 → 16.165 |  |
+| `capture-dxgi.json` | `capture_poll_ms` | 1703 → 1693 | 8.165 → 8.181 | 15.58 → 15.562 |  |
+| `capture-dxgi.json` | `frame_interval_ms` | 901 → 900 | 16.683 → 16.689 | 18.051 → 17.992 |  |
+| `capture-wgc-dwmflush.json` | `capture_latency_ms` | 585 → 838 | 0 → 0 | 0 → 0 |  |
+| `capture-wgc-dwmflush.json` | `capture_poll_hit_ms` | 585 → 838 | 0.926 → 1.087 | 1.492 → 1.559 |  |
+| `capture-wgc-dwmflush.json` | `capture_poll_ms` | 7636 → 8200 | 1.116 → 1.121 | 1.578 → 1.581 |  |
+| `capture-wgc-dwmflush.json` | `frame_interval_ms` | 584 → 837 | 33.332 → 16.668 **-50%** | 33.334 → 33.336 |  |
+| `capture-wgc-tickfixed.json` | `capture_latency_ms` | 543 → 918 | 0 → 0 | 0 → 0 |  |
+| `capture-wgc-tickfixed.json` | `capture_poll_hit_ms` | 543 → 918 | 1.344 → 1.341 | 2.51 → 2.477 |  |
+| `capture-wgc-tickfixed.json` | `capture_poll_ms` | 5911 → 7892 | 2.397 → 2.316 | 2.653 → 2.68 |  |
+| `capture-wgc-tickfixed.json` | `frame_interval_ms` | 542 → 917 | 33.333 → 16.667 **-50%** | 33.334 → 33.334 |  |
+| `capture-wgc.json` | `capture_latency_ms` | 573 → 683 | 0 → 0 | 13.255 → 0 |  |
+| `capture-wgc.json` | `capture_poll_hit_ms` | 573 → 683 | 1.396 → 1.38 | 2.53 → 2.508 |  |
+| `capture-wgc.json` | `capture_poll_ms` | 5906 → 5977 | 2.371 → 2.341 | 2.612 → 2.677 |  |
+| `capture-wgc.json` | `frame_interval_ms` | 572 → 682 | 33.333 → 16.667 **-50%** | 33.334 → 33.334 |  |
 | `convert-1080p.json` | `convert_gpu_ms` | 600 → 600 | 0.036 → 0.03 | 0.116 → 0.175 |  |
 | `convert-1080p.json` | `convert_submit_ms` | 600 → 600 | 0.617 → 0.594 | 0.996 → 0.974 |  |
 | `convert-2560x1600.json` | `convert_gpu_ms` | 600 → 600 | 0.041 → 0.03 **-25%** | 0.111 → 0.175 |  |
@@ -292,14 +292,14 @@ cargo build --release -p media-loop
 | `encode-pipeline-hevc-4k.json` | `frame_bytes_d2` | 600 → 600 | 62500 → 62500 | 62500 → 62500 |  |
 | `encode-pipeline-hevc-4k.json` | `frame_bytes_d4` | 600 → 600 | 62500 → 62500 | 62500 → 62500 |  |
 | `encode-pipeline-hevc-4k.json` | `frame_bytes_d8` | 600 → 600 | 62500 → 62500 | 62500 → 62500 |  |
-| `present-d3d11.json` | `present_call_ms` | 600 → 600 | 0.908 → 0.908 | 1.33 → 1.33 | 复测受阻：会话锁屏 |
-| `present-d3d11.json` | `present_import_ms` | 600 → 600 | 0.705 → 0.705 | 1.077 → 1.077 | 复测受阻：会话锁屏 |
-| `present-d3d11.json` | `present_interval_ms` | 599 → 599 | 5.312 → 5.312 | 9.793 → 9.793 | 复测受阻：会话锁屏 |
-| `present-d3d11.json` | `present_submit_ms` | 600 → 600 | 0.189 → 0.189 | 0.34 → 0.34 | 复测受阻：会话锁屏 |
-| `present-wgpu-slint.json` | `present_call_ms` | 600 → 600 | 0.623 → 0.623 | 1.992 → 1.992 | 复测受阻：会话锁屏 |
-| `present-wgpu-slint.json` | `present_import_ms` | 600 → 600 | 0.619 → 0.619 | 1.989 → 1.989 | 复测受阻：会话锁屏 |
-| `present-wgpu-slint.json` | `present_interval_ms` | 599 → 599 | 4.962 → 4.962 | 7.678 → 7.678 | 复测受阻：会话锁屏 |
-| `present-wgpu-slint.json` | `present_submit_ms` | 600 → 600 | 0.001 → 0.001 | 0.002 → 0.002 | 复测受阻：会话锁屏 |
+| `present-d3d11.json` | `present_call_ms` | 600 → 600 | 0.908 → 9.177 **+911%** | 1.33 → 11.827 |  |
+| `present-d3d11.json` | `present_import_ms` | 600 → 600 | 0.705 → 0.804 | 1.077 → 1.221 |  |
+| `present-d3d11.json` | `present_interval_ms` | 599 → 599 | 5.312 → 16.599 **+212%** | 9.793 → 19.499 |  |
+| `present-d3d11.json` | `present_submit_ms` | 600 → 600 | 0.189 → 8.418 **+4357%** | 0.34 → 11.049 |  |
+| `present-wgpu-slint.json` | `present_call_ms` | 600 → 600 | 0.623 → 0.844 **+36%** | 1.992 → 3.433 |  |
+| `present-wgpu-slint.json` | `present_import_ms` | 600 → 600 | 0.619 → 0.837 **+35%** | 1.989 → 3.429 |  |
+| `present-wgpu-slint.json` | `present_interval_ms` | 599 → 599 | 4.962 → 7.088 **+43%** | 7.678 → 11.058 |  |
+| `present-wgpu-slint.json` | `present_submit_ms` | 600 → 600 | 0.001 → 0.001 **+22%** | 0.002 → 0.003 |  |
 | `synthetic-1080p.json` | `readback_bgra_ms` | 600 → 600 | 6.098 → 9.188 **+51%** | 8.927 → 12.538 |  |
 | `synthetic-1080p.json` | `readback_nv12_ms` | 600 → 600 | 2.672 → 4.064 **+52%** | 4.362 → 5.526 |  |
 | `synthetic-1080p.json` | `upload_bgra_ms` | 600 → 600 | 0.816 → 1.378 **+69%** | 1.356 → 1.876 |  |
@@ -343,6 +343,13 @@ cargo build --release -p media-loop
 | FB-capture-dxgi-dwmflush | 19:48:51 | 锁屏尝试：`拒绝访问 (0x80070005)` |
 | FB-present-wgpu-slint | 19:50:06 | 锁屏尝试：跑完但锁屏桌面非验证窗口，数字未采纳，JSON 回滚 |
 | FB-present-d3d11 | 19:51:45 | 锁屏尝试：跑完但锁屏桌面非验证窗口，数字未采纳，JSON 回滚 |
+| R19b-capture-wgc | 20:41:34 | 入库（先等 Task 11 的循环矩阵结束：20:30-20:38 期间 BUSY，其后连续 3 分钟无 media-loop.exe） |
+| R19b-capture-wgc-tickfixed | 20:43:14 | 入库 |
+| R19b-capture-wgc-dwmflush | 20:44:47 | 入库 |
+| R19b-capture-dxgi | 20:46:17 | 入库 |
+| R19b-capture-dxgi-dwmflush | 20:47:43 | 入库 |
+| R19b-present-wgpu-slint | 20:49:07 | 入库 |
+| R19b-present-d3d11 | 20:50:24 | 入库 |
 
 另记录：15:00–15:31 有一轮计算类运行，其前置检查被阳性对照证明是盲检（`tasklist /FO CSV` 在管道里看不到进程），该轮数字被 16:36–17:10 的 v3 复跑覆盖（两次复跑数值一致性也印证了机器上并无并发构建负载）。捕获窗口证据时还发现等待解锁的脚本曾误报 UNLOCKED（tasklist 偶发空输出），修正为"必须看到 explorer.exe 且 >100 行才算有效轮询"。
 
@@ -353,11 +360,18 @@ cargo build --release -p media-loop
 3. `cargo test --workspace`——**通过**：全部 target 0 failed（非忽略测试共 7 个：3+1+2+1，全过）。
 4. `cargo test -p media-loop -- --ignored`（另用 `--no-fail-fast` 跑完整套）——13 个忽略测试中 **11 通过、2 失败**：color 1、encode 4、gpu 3、present 2（`d3d11_presenter_shows_frame`、`wgpu_slint_shows_frame_and_overlay`）、roundtrip 1 全过；失败的正是上面 capture.rs 的两个，原因均为锁屏环境。注意 present 相关测试在锁屏下通过，说明 present 路径不依赖被合成的桌面，但其测量数字仍按协议不计入本轮结论。
 
+R19b（解锁后重测，用户正在使用机器）：
+5. `cargo test -p media-loop -- --ignored dxgi_returns_none_on_static_screen`——3 次尝试（20:51:26 / 20:52:37 / 20:53:42，间隔约 1 分钟），**全部 FAILED**，原因与锁屏轮完全不同：桌面复制 API 正常出帧，三次都在同一断言失败——`静止画面下 10 次里有 10 次拿到了帧`（capture.rs:65）。用户正在使用机器、桌面不静止，这正是该测试的设计场景，属环境限制而非代码缺陷。
+6. `cargo test -p media-loop --no-fail-fast -- --ignored`（R19b）——13 个忽略测试 **12 通过、1 失败**：`frame_latency_is_sane` 本轮**通过**（5.65s，抓帧充足），失败的仅剩 `dxgi_returns_none_on_static_screen`（上述"桌面不静止"原因）。
+7. `cargo test --workspace`（R19b）——全部通过，0 failed（含 Task 13/14 新增的 iroh probe 测试，最大单 target 36 passed）。
+
 ### 读数（详见 task-r19-report）
 
 - 编解码与转换类在安静机器上普遍**变好**：`encode_submit_ms` -21%～-35%（h264/hevc 1080p、pipeline 3k/4k）、hevc `encode_latency_ms` -22%～-33%、`decode_latency_ms` -15%～-26%、`convert_gpu_ms` -25%～-31%。方向与"并发负载污染"假设一致。
 - synthetic 的 upload/readback **全体变慢 +41%～+69%**，且两轮复跑（盲检轮与 v3 轮）数值几乎一致——这是 12-16 与 12-17 之间真实的机器状态差异，不是负载抖动；最可能是 GPU 功率/时钟状态不同（前一轮四任务并行持续把 iGPU 顶在高频，本轮安静/锁屏下帧间降频，单帧带宽型操作付出升频代价），也不排除驱动或散热状态差异，需受控实验才能定论。encode-pipeline-h264-1080p 的 latency +30%～+43% 同方向。
 - frame_bytes 与 count 在所有模式上逐字节/逐帧一致，说明测量本身是稳定的。
+- capture/present（R19b 解锁补测）：WGC 三种 tick 的 frame_interval p50 全部由 33.33ms（30Hz）变为 **16.667ms（60Hz）**（p95 仍有 33.3ms 成分，交付呈逐帧/隔帧混合）——Task 5 结论 2 把 30Hz 归为"WGC 抓屏路径的性质"在安静解锁桌面上不成立，繁忙会话下才是 30Hz；DXGI 两种 tick 保持 ~16.7ms 不变。
+- present-d3d11 在解锁桌面上 Present 真正等待垂直同步：submit 0.189→8.418ms、call 0.908→9.177ms、present_interval 5.312→16.599ms（60Hz 节拍）；繁忙/锁屏会话下它几乎立即返回，之前的 5.3ms 只是循环节拍而非合成器节拍。present-wgpu-slint 的 import/call/interval 上升 35%～43%（interval 4.962→7.088ms）。
 ## iroh 探针：优先级、停止发送、数据报（Task 13）
 
 三个场景全部 `--release` 双进程跑在同一台机器的环回上（`network_label=loopback`，
