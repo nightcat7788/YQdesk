@@ -1,0 +1,64 @@
+{
+  "title": "media-loop capture wgc 3072x1920",
+  "env": {
+    "cpu": "Intel(R) Core(TM) Ultra 5 225H",
+    "on_ac": true,
+    "os_build": "26300.10075",
+    "ram_gb": 31.49742889404297
+  },
+  "network_label": "none",
+  "stages": [
+    {
+      "name": "frame_interval_ms",
+      "unit": "ms",
+      "count": 917,
+      "p50": 16.6668,
+      "p95": 33.3336,
+      "p99": 33.334084,
+      "mean": 21.86478462377314,
+      "max": 33.334999999999994
+    },
+    {
+      "name": "capture_latency_ms",
+      "unit": "ms",
+      "count": 918,
+      "p50": 0.0,
+      "p95": 0.0,
+      "p99": 0.0,
+      "mean": 0.0609735294117647,
+      "max": 44.000299999999996
+    },
+    {
+      "name": "capture_poll_ms",
+      "unit": "ms",
+      "count": 7892,
+      "p50": 2.3158,
+      "p95": 2.6800149999999996,
+      "p99": 2.98089,
+      "mean": 2.246242080587935,
+      "max": 6.3213
+    },
+    {
+      "name": "capture_poll_hit_ms",
+      "unit": "ms",
+      "count": 918,
+      "p50": 1.3406,
+      "p95": 2.4771799999999997,
+      "p99": 3.008924000000001,
+      "mean": 1.369021677559913,
+      "max": 6.3213
+    }
+  ],
+  "notes": [
+    "source: wgc, tick mode: Fixed, monitor: 0, capture size: 3072x1920",
+    "anim window: 320x240 logical (process is not DPI-aware), ticked every 2ms so every compositor frame carries fresh content",
+    "duration: 20s, next_frame timeout: 2ms, poll calls that expired without a frame: 6974",
+    "captured_at clamps: 0 stamps predated session creation (clamped to the origin instant), 916 stamps postdated receipt (their latency saturates to 0)",
+    "frames whose size differs from the capture size: 0",
+    "measured under concurrent load: other phase 0 agents were building and measuring on this machine in parallel",
+    "render adapter: Intel(R) Arc(TM) 130T GPU (16GB) (vendor 0x8086)",
+    "power: AC",
+    "build profile: release",
+    "frame_interval_ms: delta of consecutive captured_at stamps; capture_latency_ms: received_at - captured_at computed with saturating_duration_since, so stamps that postdate receipt read as zero (counted in the clamp note above); capture_poll_ms: time blocked inside every next_frame call, timeouts included; capture_poll_hit_ms: same, calls that returned a frame only"
+  ]
+}

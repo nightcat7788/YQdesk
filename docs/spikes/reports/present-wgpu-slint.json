@@ -1,0 +1,66 @@
+{
+  "title": "media-loop present wgpu-slint 1920x1080",
+  "env": {
+    "cpu": "Intel(R) Core(TM) Ultra 5 225H",
+    "on_ac": true,
+    "os_build": "26300.10075",
+    "ram_gb": 31.49742889404297
+  },
+  "network_label": "none",
+  "stages": [
+    {
+      "name": "present_import_ms",
+      "unit": "ms",
+      "count": 600,
+      "p50": 0.8369,
+      "p95": 3.4289999999999976,
+      "p99": 4.609992999999998,
+      "mean": 1.203810333333334,
+      "max": 15.023
+    },
+    {
+      "name": "present_submit_ms",
+      "unit": "ms",
+      "count": 600,
+      "p50": 0.0011,
+      "p95": 0.0027049999999999956,
+      "p99": 0.004901999999999998,
+      "mean": 0.001348000000000001,
+      "max": 0.0094
+    },
+    {
+      "name": "present_call_ms",
+      "unit": "ms",
+      "count": 600,
+      "p50": 0.8443,
+      "p95": 3.4328249999999976,
+      "p99": 4.615241999999997,
+      "mean": 1.2085661666666667,
+      "max": 15.0262
+    },
+    {
+      "name": "present_interval_ms",
+      "unit": "ms",
+      "count": 599,
+      "p50": 7.0885,
+      "p95": 11.05784,
+      "p99": 13.683529999999992,
+      "mean": 7.81008747913188,
+      "max": 20.7104
+    }
+  ],
+  "notes": [
+    "resolution: 1920x1080, frames: 600 (seconds x 60 fps), window: 1920x1080 Slint/winit, non-topmost",
+    "render adapter: Intel(R) Arc(TM) 130T GPU (16GB) (vendor 0x8086)",
+    "power: AC",
+    "build profile: release",
+    "zero_copy: true",
+    "import route: HalDx12Shared",
+    "measured under concurrent load: other build/test agents were running on this machine during the run",
+    "present_import_ms covers the NV12->RGBA video-processor Blt plus the import or upload step; on the zero-copy route it includes the D3D11 flush-wait and the wgpu poll that serializes against the previous Slint render, on the CPU route it includes readback plus Queue::write_texture",
+    "present_submit_ms is the enqueue cost of handing the wgpu texture to the Slint UI thread; the actual Slint render and swapchain present happen asynchronously on the UI thread",
+    "present_call_ms is the duration of the present() call itself (import + submit stages together)",
+    "present_interval_ms is the gap between consecutive present() calls, measured start-to-start (first frame has no predecessor, so its count is one less); it includes the per-frame synthetic NV12 synthesis and upload that precede each call; the loop is not vsync-locked",
+    "cross-API sync is CPU-side only (D3D11 fence flush + wgpu device poll); a shared D3D12 fence would be the production-grade barrier"
+  ]
+}

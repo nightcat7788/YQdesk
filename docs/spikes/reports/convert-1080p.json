@@ -1,0 +1,41 @@
+{
+  "title": "media-loop convert 1920x1080",
+  "env": {
+    "cpu": "Intel(R) Core(TM) Ultra 5 225H",
+    "on_ac": true,
+    "os_build": "26300.10075",
+    "ram_gb": 31.49742889404297
+  },
+  "network_label": "none",
+  "stages": [
+    {
+      "name": "convert_submit_ms",
+      "unit": "ms",
+      "count": 600,
+      "p50": 0.5938000000000001,
+      "p95": 0.97421,
+      "p99": 1.7682269999999998,
+      "mean": 0.6457968333333337,
+      "max": 19.099899999999998
+    },
+    {
+      "name": "convert_gpu_ms",
+      "unit": "ms",
+      "count": 600,
+      "p50": 0.03025,
+      "p95": 0.17517999999999956,
+      "p99": 0.3483139999999999,
+      "mean": 0.053478,
+      "max": 0.65
+    }
+  ],
+  "notes": [
+    "source: synthetic (track ruling R10) - WGC capture is not in this base, so each frame uploads a 3072x1920 synthetic BGRA pattern; VideoProcessorBlt cost is content-independent, which keeps the stage numbers valid",
+    "resolution: 3072x1920 BGRA -> 1920x1080 NV12, frames: 600 (seconds x 60 fps)",
+    "render adapter: Intel(R) Arc(TM) 130T GPU (16GB) (vendor 0x8086)",
+    "power: AC",
+    "build profile: release",
+    "colour spaces pinned once per run: input stream DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, output DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709 (BT.709 limited range); stream auto processing disabled",
+    "convert_submit_ms times the VideoProcessorBlt call itself (views and colour-space state are prepared once per run, outside the timer); convert_gpu_ms times gpu_flush_and_wait for that submission; the upload and its own completion wait sit outside both timers"
+  ]
+}

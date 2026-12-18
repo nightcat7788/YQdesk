@@ -1,0 +1,15 @@
+[package]
+name = "toolchain-check"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+windows = { version = "0.101.0", features = [
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Direct3D",
+    "Win32_Foundation",
+    "Win32_System_Com",
+] }
+wgpu = "30"
+serde_json = "1"

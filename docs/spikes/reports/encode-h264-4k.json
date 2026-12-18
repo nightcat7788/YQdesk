@@ -1,0 +1,53 @@
+{
+  "title": "media-loop encode H264 3840x2160",
+  "env": {
+    "cpu": "Intel(R) Core(TM) Ultra 5 225H",
+    "on_ac": true,
+    "os_build": "26300.10075",
+    "ram_gb": 31.49742889404297
+  },
+  "network_label": "none",
+  "stages": [
+    {
+      "name": "encode_submit_ms",
+      "unit": "ms",
+      "count": 600,
+      "p50": 1.2636,
+      "p95": 2.2426749999999998,
+      "p99": 4.259113999999997,
+      "mean": 1.442026833333334,
+      "max": 15.6974
+    },
+    {
+      "name": "encode_latency_ms",
+      "unit": "ms",
+      "count": 600,
+      "p50": 21.3806,
+      "p95": 31.23983999999998,
+      "p99": 36.44734899999999,
+      "mean": 22.352428833333338,
+      "max": 47.3907
+    },
+    {
+      "name": "frame_bytes",
+      "unit": "bytes",
+      "count": 600,
+      "p50": 62498.0,
+      "p95": 62500.0,
+      "p99": 62500.0,
+      "mean": 56248.18,
+      "max": 62500.0
+    }
+  ],
+  "notes": [
+    "resolution: 3840x2160, frames: 600, codec: H264, fps: 60, target bitrate: 30000 kbit/s CBR, gop: 30",
+    "encoder: Intel® Quick Sync Video H.264 Encoder MF (H264)",
+    "hardware encoders on render GPU: Intel® Quick Sync Video H.264 Encoder MF (H264); Intel® Hardware H265 Encoder MF (Hevc)",
+    "bitrate_kbps_actual: 26999.1",
+    "encode_submit_ms measures only the IMFTransform::ProcessInput call; encode_latency_ms spans submitted_at (before ProcessInput) to ready_at (after the coded bytes are copied out)",
+    "frames output: 600, first frame keyframe: true",
+    "power: AC",
+    "build profile: release",
+    "synthetic NV12 content changes every frame (media_loop::synth::make_nv12_pattern)"
+  ]
+}

@@ -1,0 +1,66 @@
+{
+  "title": "media-loop capture dxgi 3072x1920",
+  "env": {
+    "cpu": "Intel(R) Core(TM) Ultra 5 225H",
+    "on_ac": true,
+    "os_build": "26300.10075",
+    "ram_gb": 31.49742889404297
+  },
+  "network_label": "none",
+  "stages": [
+    {
+      "name": "frame_interval_ms",
+      "unit": "ms",
+      "count": 899,
+      "p50": 16.7016,
+      "p95": 18.35691,
+      "p99": 19.247555999999992,
+      "mean": 16.667468298109004,
+      "max": 20.527299999999997
+    },
+    {
+      "name": "capture_latency_ms",
+      "unit": "ms",
+      "count": 900,
+      "p50": 1.23865,
+      "p95": 1.7966749999999998,
+      "p99": 2.2893039999999996,
+      "mean": 1.275959111111111,
+      "max": 3.6862000000000004
+    },
+    {
+      "name": "capture_poll_ms",
+      "unit": "ms",
+      "count": 900,
+      "p50": 0.73,
+      "p95": 1.0781049999999999,
+      "p99": 1.257449,
+      "mean": 0.7449846666666665,
+      "max": 2.1670000000000003
+    },
+    {
+      "name": "capture_poll_hit_ms",
+      "unit": "ms",
+      "count": 900,
+      "p50": 0.73,
+      "p95": 1.0781049999999999,
+      "p99": 1.257449,
+      "mean": 0.7449846666666665,
+      "max": 2.1670000000000003
+    }
+  ],
+  "notes": [
+    "source: dxgi, tick mode: DwmFlush, monitor: 0, capture size: 3072x1920",
+    "anim window: 320x240 logical (process is not DPI-aware), one tick immediately after each DwmFlush() completes (one tick per compositor frame), then polled with a 1ms timeout until that cycle's frame arrives or 50ms elapse",
+    "duration: 15s, next_frame timeout: 1ms, poll calls that expired without a frame: 0",
+    "captured_at clamps: 0 stamps predated session creation (clamped to the origin instant), 0 stamps postdated receipt (their latency saturates to 0)",
+    "frames whose size differs from the capture size: 0",
+    "measured under concurrent load: other phase 0 agents were building and measuring on this machine in parallel",
+    "pointer-only updates skipped: 0 AcquireNextFrame calls returned LastPresentTime=0 (cursor or metadata-only change); they are released and dropped, so every counted frame carries the compositor's stamp (from_last_present = true)",
+    "dxgi capture_latency_ms includes the per-frame safety CopyResource into an owned texture plus a full GPU wait (the duplicated image is only valid until ReleaseFrame), so it runs a little above the WGC path by that copy cost",
+    "render adapter: Intel(R) Arc(TM) 130T GPU (16GB) (vendor 0x8086)",
+    "power: AC",
+    "build profile: release",
+    "frame_interval_ms: delta of consecutive captured_at stamps; capture_latency_ms: received_at - captured_at computed with saturating_duration_since, so stamps that postdate receipt read as zero (counted in the clamp note above); capture_poll_ms: time blocked inside every next_frame call, timeouts included; capture_poll_hit_ms: same, calls that returned a frame only"
+  ]
+}

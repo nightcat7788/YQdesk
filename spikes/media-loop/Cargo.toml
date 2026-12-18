@@ -1,0 +1,60 @@
+[package]
+name = "media-loop"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+spike-common = { path = "../common" }
+windows = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Foundation",
+    "Graphics_Capture",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Performance",
+    "Win32_System_Variant",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Direct3D12",
+    "Win32_System_Threading",
+    "Win32_Security",
+] }
+clap = { version = "4", features = ["derive"] }
+# Same windows major wgpu-hal 30 (the wgpu re-exported by slint) builds
+# against: the hal import route needs D3D12 types from THIS version to hand
+# to `texture_from_raw`. Renamed so it can coexist with `windows` 0.101.
+windows-d3d12 = { package = "windows", version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+# Slint is used under its royalty-free license option (the crate is
+# triple-licensed GPL-3.0-only / LicenseRef-Slint-Royalty-free-2.0 /
+# LicenseRef-Slint-Software-3.0). The default feature set is mirrored here
+# with the GL `renderer-femtovg` replaced by the wgpu-30 renderer this
+# spike presents through.
+slint = { version = "~1.19", default-features = false, features = [
+    "std",
+    "backend-default",
+    "renderer-femtovg-wgpu",
+    "accessibility",
+    "compat-1-2",
+    "unstable-wgpu-30",
+] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+pollster = "0.4"
+
+[build-dependencies]
+slint-build = "~1.19"

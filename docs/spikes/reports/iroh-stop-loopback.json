@@ -1,0 +1,39 @@
+{
+  "title": "stop",
+  "env": {
+    "cpu": "Intel(R) Core(TM) Ultra 5 225H",
+    "on_ac": true,
+    "os_build": "26300.10075",
+    "ram_gb": 31.49742889404297
+  },
+  "network_label": "loopback",
+  "stages": [
+    {
+      "name": "stopped_observed_ms",
+      "unit": "ms",
+      "count": 1997,
+      "p50": 0.35400390625,
+      "p95": 1.4860351562499998,
+      "p99": 2.415810546875,
+      "mean": 0.5144011182789809,
+      "max": 6.131591796875
+    }
+  ],
+  "notes": [
+    "build profile: release",
+    "measured_at_system_ms=1797547638102.842",
+    "cli args: C:\\YQwork\\YQdesk\\.worktrees\\iroh\\target\\release\\iroh-probe.exe ctrl --addr-file target/host.addr --relay disabled stop --frame-bytes 262144 --seconds 10 --out docs/spikes/reports/iroh-stop-loopback.json",
+    "frame_bytes=262144 (8-byte frame-number header + payload)",
+    "seconds_per_round=10 interval_ms=5 stop_code=0",
+    "stop round: controller reads 8-byte headers only and calls stop(0) on every stream older than the newest; frame bodies are not read during the round",
+    "stop->stopped() latency = host's stopped() resolution timestamp minus controller's stop-issue timestamp, both system_time_ms (one machine, shared clock)",
+    "stop_round: frames_opened=1998 stopped_events=1997 finished_events=0 written_percent=21.9 (host bytes actually written / frames x frame_bytes)",
+    "control_round (no stop, controller fully drains every frame): frames_opened=1998 finished_events=1998 written_percent=100.0",
+    "bytes accounting granularity: 8192-byte chunks; stop-round totals snapshot before the last (never-stopped) frame is drained, so saved percent is a lower bound",
+    "other_streams_intact=true (stop round: the never-stopped last frame arrived complete and pattern-correct; control round: 1998/1998 frames complete)",
+    "bytes_saved_percent=78.1 = 100 - stop_round_written_percent",
+    "relay=disabled",
+    "timer_resolution_1ms=true (timeBeginPeriod; tickers quantize to ~15.6ms when false)",
+    "elapsed_s=21.018"
+  ]
+}
