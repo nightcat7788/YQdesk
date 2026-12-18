@@ -44,6 +44,12 @@ mod imp {
         RAISED.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Platform-correct report-note text for the timer policy: on Windows
+    /// the coarse ~15.6 ms default is the thing the guard works around.
+    pub fn policy_note() -> &'static str {
+        "Windows: timeBeginPeriod(1); when false, tickers quantize to ~15.6ms"
+    }
+
     impl TimerGuard {
         /// Raises the system timer resolution to 1 ms. Never fatal: on
         /// failure the guard is inert and the probe continues at the default
@@ -91,6 +97,12 @@ mod imp {
             assert!(raised3);
             drop(g3);
         }
+
+        #[test]
+        fn note_names_the_windows_mechanism() {
+            assert!(policy_note().contains("timeBeginPeriod"));
+            assert!(policy_note().contains("15.6"));
+        }
     }
 }
 
@@ -115,6 +127,13 @@ mod imp {
         }
     }
 
+    /// Platform-correct report-note text for the timer policy: off-Windows
+    /// there is no coarse-timer quantisation and nothing to raise, so the
+    /// note must not claim the ~15.6 ms Windows behaviour applies.
+    pub fn policy_note() -> &'static str {
+        "non-Windows: no ~15.6ms coarse-timer quantisation exists, nothing to raise"
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -125,7 +144,13 @@ mod imp {
             assert!(guard.is_ok());
             assert!(!resolution_raised());
         }
+
+        #[test]
+        fn note_does_not_claim_windows_quantisation() {
+            assert!(!policy_note().contains("quantize"));
+            assert!(policy_note().contains("non-Windows"));
+        }
     }
 }
 
-pub use imp::{TimerGuard, raise_timer_resolution, resolution_raised};
+pub use imp::{TimerGuard, policy_note, raise_timer_resolution, resolution_raised};

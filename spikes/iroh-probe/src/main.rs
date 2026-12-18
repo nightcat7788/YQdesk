@@ -2,6 +2,7 @@
 //! dispatch into the library scenarios. All logic lives in the lib.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use spike_common::{StageStat, write_json};
@@ -232,8 +233,21 @@ async fn run_host_cmd(
     // its relay: `addr()` is a snapshot, and taken straight after bind it
     // would carry only direct IPs, no relay URL — not dialable through the
     // relay path (Task 14: --relay-only needs that URL in the file).
+    // Bounded so a host pointed at an unreachable relay fails fast instead
+    // of parking forever without writing the address file.
     if !matches!(relay, RelayOpt::Disabled) {
-        ep.endpoint.online().await;
+        const RELAY_ONLINE_TIMEOUT: Duration = Duration::from_secs(10);
+        if tokio::time::timeout(RELAY_ONLINE_TIMEOUT, ep.endpoint.online())
+            .await
+            .is_err()
+        {
+            return Err(format!(
+                "host relay not online within {}s (relay={}); check the relay is reachable \
+                 (--relay <url> or default). No address file was written.",
+                RELAY_ONLINE_TIMEOUT.as_secs(),
+                relay.as_label()
+            ));
+        }
     }
     let addr = ep.endpoint.addr();
     let text = addr::encode_addr(&addr)?;
@@ -285,6 +299,11 @@ async fn run_connect_cmd(
     report.notes.push(format!(
         "via_relay_count={}",
         results.iter().filter(|r| r.via_relay).count()
+    ));
+    report.notes.push(format!(
+        "via_relay_end_count={} (paths() re-sampled after the echo round trip, before close; \
+         the dial-time count is a snapshot and can differ once iroh upgrades the path)",
+        results.iter().filter(|r| r.via_relay_end).count()
     ));
     report.notes.push(format!("relay={}", relay.as_label()));
     report.notes.push(format!("relay_only={relay_only}"));
@@ -372,10 +391,18 @@ async fn run_throughput_cmd(
     ));
     report.notes.push(format!("relay={}", relay.as_label()));
     report.notes.push(format!("relay_only={relay_only}"));
-    report.notes.push(format!("via_relay={}", result.via_relay));
-    if relay_only && !result.via_relay {
+    report.notes.push(format!(
+        "path_dial={} path_end={} (paths() snapshots: right after the handshake, and \
+         re-sampled after the run before close; --relay-only strips every direct dial \
+         candidate, so the dial/handshake can only traverse the relay, but iroh is free \
+         to upgrade to a direct path afterwards)",
+        result.via_relay, result.via_relay_end
+    ));
+    if relay_only && !result.via_relay_end {
         report.notes.push(
-            "INVALID RUN: --relay-only set but the connection did not take a relay path"
+            "PATH UPGRADED TO DIRECT: the selected path at end-of-run is not relay, so the \
+             Mbps number is NOT pure relay-path throughput (the dial and handshake still \
+             went through the relay)"
                 .to_string(),
         );
     }
@@ -438,8 +465,9 @@ async fn run_priority_cmd(
     );
     report.notes.push(format!("relay={}", relay.as_label()));
     report.notes.push(format!(
-        "timer_resolution_1ms={} (timeBeginPeriod; tickers quantize to ~15.6ms when false)",
-        iroh_probe::timer_res::resolution_raised()
+        "timer_resolution_1ms={} ({})",
+        iroh_probe::timer_res::resolution_raised(),
+        iroh_probe::timer_res::policy_note()
     ));
     let r = &data.result;
     let ratio = if r.default_p95_ms > 0.0 {
@@ -547,8 +575,9 @@ async fn run_stop_cmd(
     ));
     report.notes.push(format!("relay={}", relay.as_label()));
     report.notes.push(format!(
-        "timer_resolution_1ms={} (timeBeginPeriod; tickers quantize to ~15.6ms when false)",
-        iroh_probe::timer_res::resolution_raised()
+        "timer_resolution_1ms={} ({})",
+        iroh_probe::timer_res::resolution_raised(),
+        iroh_probe::timer_res::policy_note()
     ));
     report
         .notes
@@ -636,8 +665,9 @@ async fn run_datagram_cmd(
     }
     report.notes.push(format!("relay={}", relay.as_label()));
     report.notes.push(format!(
-        "timer_resolution_1ms={} (timeBeginPeriod; tickers quantize to ~15.6ms when false)",
-        iroh_probe::timer_res::resolution_raised()
+        "timer_resolution_1ms={} ({})",
+        iroh_probe::timer_res::resolution_raised(),
+        iroh_probe::timer_res::policy_note()
     ));
     report
         .notes
@@ -703,8 +733,22 @@ async fn run_switch_cmd(
     report.notes.push(format!("relay_only={relay_only}"));
     report.notes.push(format!("via_relay={}", data.via_relay));
     report.notes.push(format!(
-        "timer_resolution_1ms={} (timeBeginPeriod; tickers quantize to ~15.6ms when false)",
-        iroh_probe::timer_res::resolution_raised()
+        "path_end={} (paths() re-sampled at the end of the run, before close; after a \
+         network switch this is where the session actually ended up — the dial-time \
+         via_relay above is only a snapshot)",
+        data.path_end
+    ));
+    report.notes.push(format!(
+        "host system_time_ms stamps received={} backward_jumps={} (stamp = \
+         spike_common::system_time_ms, Unix epoch ms written by the host right before \
+         each send; both processes on one machine share one clock, so backward jumps \
+         should be 0)",
+        data.host_stamps, data.host_stamp_backward_jumps
+    ));
+    report.notes.push(format!(
+        "timer_resolution_1ms={} ({})",
+        iroh_probe::timer_res::resolution_raised(),
+        iroh_probe::timer_res::policy_note()
     ));
     report
         .notes

@@ -71,31 +71,59 @@ Write-Host "Plan           : disable -> wait $OffSeconds s -> re-enable"
 Write-Host "THIS TOUCHES THE MACHINE'S NETWORK. Press Ctrl+C within 5 s to abort..."
 Start-Sleep -Seconds 5
 
-# Re-enable helper, used on both the success path and the error path.
+# Re-enable helper, used on the success path, the error path and the
+# finally safety net.
 function Restore-Adapter {
     Enable-NetAdapter -Name $name -Confirm:$false
     Write-Host "Adapter '$name' re-enabled." -ForegroundColor Green
 }
+
+# Tracks whether the adapter is verifiably re-enabled. `catch` below does
+# NOT run on Ctrl+C (PowerShell only runs the `finally` block then), so the
+# finally block uses this flag to re-enable no matter how we exit.
+$enabled = $false
 
 try {
     Disable-NetAdapter -Name $name -Confirm:$false
     Write-Host "Adapter '$name' disabled; waiting $OffSeconds s..."
     Start-Sleep -Seconds $OffSeconds
     Restore-Adapter
+    $enabled = $true
 }
 catch {
     Write-Host "ERROR during switch: $_" -ForegroundColor Red
     Write-Host "Restoring adapter state..."
     try {
         Restore-Adapter
+        $enabled = $true
     }
     catch {
+        Write-Host "Restore attempt in catch failed: $_" -ForegroundColor Yellow
+    }
+    if (-not $enabled) {
         Write-Host "RE-ENABLE FAILED for '$name': $_" -ForegroundColor Red
         Write-Host "Restore it manually with:"
         Write-Host "  Enable-NetAdapter -Name '$name'"
-        exit 1
     }
     exit 1
+}
+finally {
+    # The safety net: runs on every exit path INCLUDING Ctrl+C and `exit`
+    # inside catch (the catch block above does not run for Ctrl+C). If the
+    # adapter was not verifiably re-enabled, try once more; if that fails
+    # too, print the manual restore command and fail loudly.
+    if (-not $enabled) {
+        Write-Host "Finally block: adapter may still be disabled; re-enabling now..."
+        try {
+            Restore-Adapter
+        }
+        catch {
+            Write-Host "RE-ENABLE FAILED for '$name': $_" -ForegroundColor Red
+            Write-Host "Restore it manually with:"
+            Write-Host "  Enable-NetAdapter -Name '$name'"
+            exit 1
+        }
+    }
 }
 
 Write-Host "Done: adapter '$name' toggled off for $OffSeconds s and restored."

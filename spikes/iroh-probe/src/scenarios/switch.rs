@@ -129,6 +129,21 @@ pub fn decode_switch_message(buf: &[u8]) -> Result<(u64, f64), String> {
     Ok((seq, host_ms))
 }
 
+/// Counts how often the host's stamped clock went backwards between
+/// consecutive messages. Pure helper so the cross-process timestamp rule
+/// (stamps must be surfaced, not silently dropped) is unit-testable:
+/// equal stamps are fine (sub-ms cadence, millisecond clock), only a
+/// strictly smaller following stamp counts.
+pub fn count_backward_jumps(host_stamps_ms: &[f64]) -> u32 {
+    let mut jumps = 0;
+    for pair in host_stamps_ms.windows(2) {
+        if pair[1] < pair[0] {
+            jumps += 1;
+        }
+    }
+    jumps
+}
+
 /// Host-side (被控端) loop for one switch round: sends a timestamped message
 /// every [`SWITCH_INTERVAL_MS`] on one outbound uni stream until the round's
 /// deadline, then finishes the stream. `bi_send` (the controller's command
@@ -173,12 +188,25 @@ pub async fn serve_switch(
 #[derive(Debug, Clone)]
 pub struct SwitchReportData {
     pub result: SwitchResult,
-    /// Whether the dialled connection's selected path is a relay path.
+    /// Dial-time snapshot: the selected path was a relay path right after
+    /// the handshake.
     pub via_relay: bool,
+    /// End-of-run re-sample of the selected path (`paths()` is a snapshot;
+    /// after a network switch iroh may have migrated or upgraded the path).
+    /// This is the quantity the switch test is about: where did the session
+    /// actually end up.
+    pub path_end: &'static str,
     /// Number of messages received.
     pub received: u32,
     /// Last message sequence number seen (1-based; a jump means lost data).
     pub last_seq: u64,
+    /// Number of received messages that carried the host's
+    /// `system_time_ms` stamp (== `received` when every message decoded).
+    pub host_stamps: u32,
+    /// Number of times the host's stamped clock went backwards between
+    /// consecutive messages (cross-process clock sanity; see the plan's
+    /// timestamp rule).
+    pub host_stamp_backward_jumps: u32,
     /// Per-message inter-arrival gaps (ms), one sample per received message
     /// after the first.
     pub gap_samples: Samples,
@@ -214,7 +242,7 @@ pub async fn run_switch_report(
         .connect(addr.clone(), ALPN)
         .await
         .map_err(|e| format!("switch dial: {e}"))?;
-    let via_relay = conn.paths().iter().any(|p| p.is_selected() && p.is_relay());
+    let via_relay = crate::endpoint::selected_path_is_relay(&conn).unwrap_or(false);
     let (mut cmd_send, _cmd_recv) = conn
         .open_bi()
         .await
@@ -232,6 +260,7 @@ pub async fn run_switch_report(
     let end = t0 + run + Duration::from_millis(500);
 
     let mut arrivals_ms: Vec<f64> = Vec::new();
+    let mut host_stamps_ms: Vec<f64> = Vec::new();
     let mut last_seq = 0u64;
     let mut closed_before_end = false;
     let mut buf = [0u8; SWITCH_MSG_BYTES];
@@ -242,8 +271,9 @@ pub async fn run_switch_report(
         }
         match tokio::time::timeout(end - now, msg_recv.read_exact(&mut buf)).await {
             Ok(Ok(())) => {
-                let (seq, _) = decode_switch_message(&buf)?;
+                let (seq, host_ms) = decode_switch_message(&buf)?;
                 last_seq = seq;
+                host_stamps_ms.push(host_ms);
                 arrivals_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
             }
             // Host finished its stream: round over (normal path when the
@@ -261,6 +291,10 @@ pub async fn run_switch_report(
             Err(_) => break,
         }
     }
+    // End-of-run re-sample BEFORE closing: after a network switch this says
+    // where the session actually ended up (relay or direct).
+    let path_end =
+        crate::endpoint::path_relay_label(crate::endpoint::selected_path_is_relay(&conn));
     conn.close(iroh::endpoint::VarInt::from(0u32), b"done");
 
     let result = account_switch_run(&arrivals_ms, seconds as f64 * 1000.0, closed_before_end);
@@ -271,8 +305,11 @@ pub async fn run_switch_report(
     Ok(SwitchReportData {
         result,
         via_relay,
+        path_end,
         received: arrivals_ms.len() as u32,
         last_seq,
+        host_stamps: host_stamps_ms.len() as u32,
+        host_stamp_backward_jumps: count_backward_jumps(&host_stamps_ms),
         gap_samples,
     })
 }
@@ -319,6 +356,19 @@ mod tests {
     fn switch_message_rejects_wrong_size() {
         assert!(decode_switch_message(&[0u8; 15]).is_err());
         assert!(decode_switch_message(&[0u8; 17]).is_err());
+    }
+
+    /// Equal or increasing host stamps (the normal case: a 10 ms cadence on
+    /// a 1 ms-resolution millisecond clock) produce no backward jumps.
+    #[test]
+    fn backward_jumps_count_only_decreasing_stamps() {
+        assert_eq!(count_backward_jumps(&[]), 0);
+        assert_eq!(count_backward_jumps(&[1000.0]), 0);
+        assert_eq!(count_backward_jumps(&[1000.0, 1010.0, 1020.0]), 0);
+        // Equal stamps are fine (10 ms cadence, 1 ms clock granularity).
+        assert_eq!(count_backward_jumps(&[1000.0, 1000.0, 1001.0]), 0);
+        assert_eq!(count_backward_jumps(&[1000.0, 990.0]), 1);
+        assert_eq!(count_backward_jumps(&[1000.0, 990.0, 995.0, 994.0]), 2);
     }
 
     /// A 60 s run with a perfect 10 ms cadence: survived, no gap over 100 ms.

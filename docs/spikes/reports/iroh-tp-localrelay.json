@@ -12,25 +12,26 @@
       "name": "throughput",
       "unit": "Mbps",
       "count": 10,
-      "p50": 1230.0340655855916,
-      "p95": 1251.2746316649416,
-      "p99": 1252.4346519051503,
-      "mean": 1180.5383609366133,
-      "max": 1252.7246569652025
+      "p50": 943.2592850877622,
+      "p95": 1035.4171709236164,
+      "p99": 1044.8481879829549,
+      "mean": 939.607665644596,
+      "max": 1047.2059422477894
     }
   ],
   "notes": [
     "build profile: release",
-    "measured_at_system_ms=1797551580233.9915",
+    "measured_at_system_ms=1797552796493.512",
     "cli args: C:\\YQwork\\YQdesk\\.worktrees\\iroh\\target\\release\\iroh-probe.exe ctrl --addr-file target/host-lr-sink.addr --relay http://[::1]:3340 --relay-only --network-label local-relay throughput --streams 4 --chunk-kb 256 --seconds 10 --out docs/spikes/reports/iroh-tp-localrelay.json",
     "streams=4",
     "chunk_kb=256",
     "writer_errors=0",
     "seconds=10",
-    "total_mb=1515.48",
+    "total_mb=1309.01",
     "relay=custom:http://[::1]:3340",
     "relay_only=true",
-    "via_relay=true",
+    "path_dial=true path_end=false (paths() snapshots: right after the handshake, and re-sampled after the run before close; --relay-only strips every direct dial candidate, so the dial/handshake can only traverse the relay, but iroh is free to upgrade to a direct path afterwards)",
+    "PATH UPGRADED TO DIRECT: the selected path at end-of-run is not relay, so the Mbps number is NOT pure relay-path throughput (the dial and handshake still went through the relay)",
     "recv_window_mb=None stream_window_mb=None max_streams=None (unset = probe default 64KiB per stream)"
   ]
 }

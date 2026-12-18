@@ -3,7 +3,7 @@
 
 use std::str::FromStr;
 
-use iroh::endpoint::{QuicTransportConfig, VarInt, presets};
+use iroh::endpoint::{Connection, QuicTransportConfig, VarInt, presets};
 use iroh::{Endpoint, RelayMode, RelayUrl};
 
 /// The ALPN protocol the probe speaks. The host registers it when listening;
@@ -49,6 +49,29 @@ impl RelayOpt {
 #[derive(Debug, Clone)]
 pub struct ProbeEndpoint {
     pub endpoint: Endpoint,
+}
+
+/// Whether the connection's currently selected path is a relay path.
+/// `None` when no path is selected right now (e.g. mid-migration).
+///
+/// `Connection::paths()` is a snapshot: during a run it can change (network
+/// switch, path upgrade), so callers that care about the *final* path must
+/// re-sample at the end of the run, not just at dial time.
+pub fn selected_path_is_relay(conn: &Connection) -> Option<bool> {
+    conn.paths()
+        .iter()
+        .find(|p| p.is_selected())
+        .map(|p| p.is_relay())
+}
+
+/// Report-note label for [`selected_path_is_relay`]'s answer: "relay",
+/// "direct", or "none" (no selected path at sampling time).
+pub fn path_relay_label(selected_is_relay: Option<bool>) -> &'static str {
+    match selected_is_relay {
+        Some(true) => "relay",
+        Some(false) => "direct",
+        None => "none",
+    }
 }
 
 /// Transport-window overrides for one probe process. `None` keeps the probe
@@ -138,4 +161,16 @@ pub async fn build_endpoint_on(
         .await
         .map_err(|e| format!("endpoint bind failed: {e}"))?;
     Ok(ProbeEndpoint { endpoint })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::path_relay_label;
+
+    #[test]
+    fn path_label_covers_all_answers() {
+        assert_eq!(path_relay_label(Some(true)), "relay");
+        assert_eq!(path_relay_label(Some(false)), "direct");
+        assert_eq!(path_relay_label(None), "none");
+    }
 }

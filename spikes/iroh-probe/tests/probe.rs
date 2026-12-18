@@ -433,8 +433,16 @@ async fn switch_scenario_survives_on_loopback() {
     );
     // One reliable ordered stream: the last seq equals the message count.
     assert_eq!(data.last_seq, u64::from(data.received));
+    // Every message carried the host's system_time_ms stamp, and the shared
+    // one-machine clock never went backwards.
+    assert_eq!(data.host_stamps, data.received);
+    assert_eq!(data.host_stamp_backward_jumps, 0);
     // One gap sample per received message after the first.
     assert_eq!(data.gap_samples.len() as u64, u64::from(data.received) - 1);
+    // Path sampling: no relay configured, so both the dial-time snapshot and
+    // the end-of-run re-sample must read "direct".
+    assert!(!data.via_relay);
+    assert_eq!(data.path_end, "direct");
 
     ctrl.endpoint.close().await;
     host.endpoint.close().await;
