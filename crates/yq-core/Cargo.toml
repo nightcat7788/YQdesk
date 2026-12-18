@@ -23,8 +23,3 @@ tracing-subscriber.workspace = true
 tempfile.workspace = true
 # Lets integration tests under tests/ use yq_core::testutil without --features.
 yq-core = { path = ".", features = ["testutil"] }
-
-# The skeleton wires up every dependency the later phase 1A tasks will
-# use; allow cargo's unused-dependency lint until then.
-[lints.cargo]
-unused_dependencies = "allow"

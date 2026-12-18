@@ -18,6 +18,17 @@
 //! The bitrate is set once here in [`MfEncoder::new`] before streaming starts
 //! (`CODECAPI_AVEncCommonMeanBitRate`); there is deliberately no runtime
 //! bitrate change in this plan.
+//!
+//! Poisoning: the MFT pairs one output to one input, in order. If the
+//! single-frame path ever times out waiting for an output (the `OUTPUT_WAIT`
+//! bound in [`Encoder::encode`]), the stale output would answer every later
+//! call one frame late — bytes, keyframe flags and latency stats all shift by
+//! one frame while every call "succeeds", so a downstream consecutive-failure
+//! stop would never fire. [`MfEncoder`] therefore poisons itself on that
+//! timeout: every entry point (`encode`/`encode_nv12`/`submit`/
+//! `wait_output`/`drain`) then fails with an "encoder poisoned: …"
+//! [`PlatformError::Other`] naming the cause, and the stream must be
+//! restarted.
 
 use std::cell::Cell;
 use std::collections::{HashSet, VecDeque};
@@ -84,8 +95,12 @@ thread_local! {
 /// [`crate::decoder::MfDecoder`] directly. Idempotent and cheap: a
 /// thread-local flag keeps every call after the first from touching COM at
 /// all. Best effort: S_OK and S_FALSE mean the thread just joined, and
-/// `RPC_E_CHANGED_MODE` means the thread already has an apartment - all
-/// three proceed; anything else is logged and reported as `false`.
+/// `RPC_E_CHANGED_MODE` means the thread already has *an* apartment -
+/// possibly an STA, not necessarily the MTA - and that is still treated as
+/// success: the code relies on the hardware MFTs and D3D11/MF interfaces it
+/// drives being free-threaded (agile, with the free-threaded marshaler
+/// registered), so direct calls are correct from any apartment. Anything
+/// else is logged and reported as `false`.
 /// Never balances with `CoUninitialize`: the thread stays in the MTA for
 /// its whole lifetime, which is what the SAFETY contracts on
 /// [`MfEncoder`]/[`crate::decoder::MfDecoder`] rely on.
@@ -263,6 +278,21 @@ pub struct MfEncoder {
     drain_started: bool,
     mft_provides_output_samples: bool,
     output_cb_size: u32,
+    /// Set once the input/output pairing broke (see the module header's
+    /// poisoning paragraph): the reason is named in every later error. Never
+    /// cleared — the misalignment is not recoverable mid-stream.
+    poisoned: Option<String>,
+}
+
+/// The typed error every entry point returns once the encoder is poisoned.
+/// A free function of the reason, so tests can assert its shape without
+/// hardware.
+fn poisoned_error(reason: Option<&str>) -> PlatformError {
+    PlatformError::Other(format!(
+        "encoder poisoned: {} — the input/output pairing is broken, every later \
+         call fails and the stream must be restarted",
+        reason.unwrap_or("unknown reason")
+    ))
 }
 
 impl MfEncoder {
@@ -463,7 +493,28 @@ impl MfEncoder {
                 drain_started: false,
                 mft_provides_output_samples,
                 output_cb_size: stream_info.cbSize,
+                poisoned: None,
             })
+        }
+    }
+
+    /// Marks the encoder poisoned (`reason` names the first cause) and
+    /// returns the error every later call gets.
+    fn poison(&mut self, reason: String) -> PlatformError {
+        if self.poisoned.is_none() {
+            tracing::warn!(reason = %reason, "encoder poisoned; every later call will fail");
+            self.poisoned = Some(reason);
+        }
+        poisoned_error(self.poisoned.as_deref())
+    }
+
+    /// Poisoned on every later call through this `#[cfg(test)]` helper, so
+    /// the entry points' guard can be asserted without manufacturing a
+    /// genuine output timeout.
+    #[cfg(test)]
+    fn poison_for_test(&mut self) {
+        if self.poisoned.is_none() {
+            self.poisoned = Some("test injection".into());
         }
     }
 
@@ -476,11 +527,16 @@ impl MfEncoder {
     /// one is already ready (possibly from an earlier submission). This is
     /// the spike's single-frame encode path; [`Encoder::encode`] layers the
     /// BGRA -> NV12 conversion and the one-output-per-input contract on top.
+    /// A poisoned encoder (see the module header) fails here like everywhere
+    /// else instead of handing out a stale frame.
     pub fn encode_nv12(
         &mut self,
         nv12: &ID3D11Texture2D,
         force_keyframe: bool,
     ) -> Result<Option<EncodedFrame>, PlatformError> {
+        if self.poisoned.is_some() {
+            return Err(poisoned_error(self.poisoned.as_deref()));
+        }
         // This is a public entry point too: it must work on a pipeline thread
         // that never ran init_mf, so join the MTA before touching COM.
         ensure_mta();
@@ -553,12 +609,16 @@ impl MfEncoder {
     /// caller stays responsible for pulling the remaining outstanding
     /// outputs with [`MfEncoder::wait_output`]. Unlike [`MfEncoder::encode_nv12`],
     /// this never stops to deliver one output per submission, which is what
-    /// lets several frames be in flight at once.
+    /// lets several frames be in flight at once. A poisoned encoder (see the
+    /// module header) fails here instead of submitting into a broken pairing.
     pub fn submit(
         &mut self,
         nv12: &ID3D11Texture2D,
         force_keyframe: bool,
     ) -> Result<Vec<EncodedFrame>, PlatformError> {
+        if self.poisoned.is_some() {
+            return Err(poisoned_error(self.poisoned.as_deref()));
+        }
         ensure_mta();
         if force_keyframe && let Some(api) = &self.codec_api {
             codec_set_ui4(api, &CODECAPI_AVEncVideoForceKeyFrame, 1, "force keyframe");
@@ -626,11 +686,15 @@ impl MfEncoder {
     /// events and pulls the output as soon as `METransformHaveOutput`
     /// arrives. Serves frames already pulled into the pending queue first.
     /// Returns `None` on timeout or once the MFT reports
-    /// `METransformDrainComplete` with nothing left to pull.
+    /// `METransformDrainComplete` with nothing left to pull. A poisoned
+    /// encoder (see the module header) fails here like everywhere else.
     pub fn wait_output(
         &mut self,
         timeout: Duration,
     ) -> Result<Option<EncodedFrame>, PlatformError> {
+        if self.poisoned.is_some() {
+            return Err(poisoned_error(self.poisoned.as_deref()));
+        }
         ensure_mta();
         if let Some(frame) = self.pending.pop_front() {
             return Ok(Some(frame));
@@ -659,8 +723,12 @@ impl MfEncoder {
 
     /// Waits up to `timeout` for pending output after a drain command.
     /// Returns `None` once the encoder reports `METransformDrainComplete`
-    /// with no more output pending, or on timeout.
+    /// with no more output pending, or on timeout. A poisoned encoder (see
+    /// the module header) fails here like everywhere else.
     pub fn drain(&mut self, timeout: Duration) -> Result<Option<EncodedFrame>, PlatformError> {
+        if self.poisoned.is_some() {
+            return Err(poisoned_error(self.poisoned.as_deref()));
+        }
         ensure_mta();
         let deadline = Instant::now() + timeout;
         if !self.drain_started {
@@ -863,6 +931,9 @@ impl Encoder for MfEncoder {
         frame: CapturedFrame,
         force_keyframe: bool,
     ) -> Result<EncodedBytes, PlatformError> {
+        if self.poisoned.is_some() {
+            return Err(poisoned_error(self.poisoned.as_deref()));
+        }
         ensure_mta();
         let bgra = WinTexture::from_video(&frame.texture)?;
         let (w, h) = (u32::from(self.width), u32::from(self.height));
@@ -887,8 +958,15 @@ impl Encoder for MfEncoder {
             None => self.wait_output(OUTPUT_WAIT)?,
         };
         let Some(out) = ready else {
-            return Err(PlatformError::Other(
-                "encoder produced no output within 2 s of ProcessInput".into(),
+            // The output for this input did not arrive within the bound. It
+            // will surface later and answer the *next* call one frame late
+            // (bytes, keyframe flag and latency stats all shifted) while
+            // appearing to succeed — poison the encoder instead, so the
+            // sender's stop rule ends the stream with a named reason.
+            return Err(self.poison(
+                "no output within 2 s of ProcessInput; the stale output would \
+                 answer every later call one frame late"
+                    .into(),
             ));
         };
         Ok(EncodedBytes {
@@ -1014,7 +1092,14 @@ fn friendly_name(activation: &IMFActivate) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::ensure_mta;
+    use super::poisoned_error;
+    use crate::gpu::{create_bgra_texture, create_nv12_texture, pick_render_gpu};
+    use crate::texture::WinTexture;
+    use yq_core::platform::{CapturedFrame, Encoder};
+    use yq_core::protocol::{Codec, DisplayInfo};
 
     #[test]
     fn fresh_thread_joins_mta_and_helper_reports_success() {
@@ -1030,5 +1115,74 @@ mod tests {
         })
         .join()
         .expect("test thread must not panic");
+    }
+
+    #[test]
+    fn poisoned_error_carries_the_prefix_and_the_reason() {
+        let err = poisoned_error(Some("no output within 2 s"));
+        assert!(
+            err.to_string()
+                .starts_with("encoder poisoned: no output within 2 s"),
+            "the typed error must carry the prefix and the reason, got: {err}"
+        );
+        let err = poisoned_error(None);
+        assert!(
+            err.to_string().contains("encoder poisoned: unknown reason"),
+            "a missing reason must still carry the prefix, got: {err}"
+        );
+    }
+
+    /// 入口点守卫：毒化之后 `encode`/`encode_nv12`/`submit`/`wait_output`/
+    /// `drain` 每一个都必须立刻报带 "encoder poisoned" 前缀的类型化错误，
+    /// 而不是把过期输出当成功交出去。需要真实硬件编码器（守卫本身在任何
+    /// COM 调用之前，所以毒化后调用安全）。
+    #[test]
+    #[ignore = "需要桌面会话和显卡"]
+    fn poisoned_encoder_fails_every_entry_point() {
+        let gpu = pick_render_gpu().unwrap();
+        let (w, h) = (320u32, 240u32);
+        let mut enc =
+            super::MfEncoder::new(&gpu, Codec::H264, w as u16, h as u16, 1000, 30).unwrap();
+        enc.poison_for_test();
+
+        let (none, misc) = (
+            windows::Win32::Graphics::Direct3D11::D3D11_BIND_FLAG(0),
+            windows::Win32::Graphics::Direct3D11::D3D11_RESOURCE_MISC_FLAG(0),
+        );
+        let bgra = create_bgra_texture(&gpu.device, w, h, none, misc).unwrap();
+        let nv12 = create_nv12_texture(
+            &gpu.device,
+            w,
+            h,
+            windows::Win32::Graphics::Direct3D11::D3D11_BIND_RENDER_TARGET,
+            misc,
+        )
+        .unwrap();
+        let frame = CapturedFrame {
+            texture: WinTexture::new(bgra).as_video_texture(),
+            capture_ns: yq_core::clock::monotonic_ns(),
+            display: DisplayInfo {
+                display_id: 0,
+                width: w as u16,
+                height: h as u16,
+            },
+        };
+
+        // `Result::unwrap_err` needs `T: Debug`, which the encoded types do
+        // not implement - pattern-match instead of deriving Debug.
+        fn assert_poisoned<T>(what: &str, res: Result<T, yq_core::platform::PlatformError>) {
+            let Err(err) = res else {
+                panic!("{what} must fail on a poisoned encoder")
+            };
+            assert!(
+                err.to_string().contains("encoder poisoned"),
+                "{what} must report the typed poisoned error, got: {err}"
+            );
+        }
+        assert_poisoned("encode", Encoder::encode(&mut enc, frame, false));
+        assert_poisoned("encode_nv12", enc.encode_nv12(&nv12, false));
+        assert_poisoned("submit", enc.submit(&nv12, false));
+        assert_poisoned("wait_output", enc.wait_output(Duration::from_millis(1)));
+        assert_poisoned("drain", enc.drain(Duration::from_millis(1)));
     }
 }

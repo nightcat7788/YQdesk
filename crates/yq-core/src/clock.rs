@@ -73,8 +73,11 @@ pub fn estimate_offset(t1: u64, t2: u64, t3: u64, t4: u64) -> Result<ClockSample
         return Err(ClockError);
     }
     let offset = ((t2 - t1) + (t3 - t4)) / 2; // i128 division truncates toward zero
+    // 伪造的样本（三个拒绝规则都挡不住的那种）可以把 offset 推出 i64；
+    // 溢出就拒绝这个样本，而不是悄悄回绕。
+    let offset_ns = i64::try_from(offset).map_err(|_| ClockError)?;
     Ok(ClockSample {
-        offset_ns: offset as i64,
+        offset_ns,
         rtt_ns: rtt as u64,
     })
 }
@@ -142,6 +145,19 @@ impl ClockSync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fabricated_pong_with_huge_controlled_stamps_is_rejected_not_wrapped() {
+        // t1=0、t2=t3=u64::MAX、t4 很小：三条拒绝规则（t4>=t1、t3>=t2、rtt
+        // 不超 1s）全部通过，但 offset ≈ 2^64 远超 i64。样本必须被拒绝，
+        // 而不是 `as i64` 回绕成一个看似正常的值。
+        let t4 = 1_000u64; // rtt = t4 - (t3 - t2) = t4，不超 1s
+        let sample = estimate_offset(0, u64::MAX, u64::MAX, t4);
+        assert!(
+            sample.is_err(),
+            "a wrapped offset sample must be rejected, got {sample:?}"
+        );
+    }
 
     #[test]
     fn monotonic_ns_at_maps_onto_the_same_timeline_and_saturates() {

@@ -187,6 +187,10 @@ fn pipelined_encode_keeps_order_and_count() {
     }
     assert_eq!(seen.len(), n as usize, "必须恰好输出 120 帧");
     assert!(seen[0].1, "第一帧应是关键帧");
+    // 注意：这条顺序断言只在 MFT 回显输入时间戳（`EncodedFrame::frame_no`
+    // 由 sample time / frame_ticks 换算）的机器上才有意义。MFT 不回显时间
+    // 戳时，`frame_no` 回退为顺序输出计数，它天然 0..119 递增——断言仍然
+    // 通过，但只是空洞地证明了计数器在自增，并没有证明真实的输出顺序。
     for (idx, (frame_no, _)) in seen.iter().enumerate() {
         assert_eq!(*frame_no, idx as u64, "输出必须按提交顺序 0..119 到达");
     }
