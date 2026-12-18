@@ -13,6 +13,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+slint.workspace = true
 windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_Foundation",
@@ -21,9 +22,9 @@ windows = { workspace = true, features = [
     "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
+    # 主显示器分辨率/刷新率备注：EnumDisplaySettingsW / DEVMODEW（controller.rs）。
+    "Win32_Graphics_Gdi",
 ] }
 
-# The skeleton wires up every dependency the later phase 1A tasks will
-# use; allow cargo's unused-dependency lint until then.
-[lints.cargo]
-unused_dependencies = "allow"
+[dev-dependencies]
+tempfile.workspace = true
