@@ -1,0 +1,45 @@
+// 主控端串流窗口：画面铺满窗口，右上角半透明统计浮层（照
+// spikes/media-loop/ui/spike.slint 的样式）。画面出来之前居中显示 status。
+// 窗口尺寸由 Rust 代码用物理像素设置（.slint 的尺寸是逻辑像素），这里不写死。
+export component StreamWindow inherits Window {
+    title: "YQdesk";
+    background: black;
+
+    in-out property <image> frame;
+    in-out property <string> stats;
+    in-out property <string> status;
+
+    // 画面元素画在它上面；第一帧到达后这行字就被盖住了。
+    Text {
+        text: root.status;
+        color: white;
+        font-size: 16px;
+        width: 100%;
+        height: 100%;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+    }
+
+    Image {
+        source: root.frame;
+        width: 100%;
+        height: 100%;
+    }
+
+    Rectangle {
+        x: parent.width - self.width - 8px;
+        y: 8px;
+        width: overlay_text.preferred-width + 16px;
+        height: overlay_text.preferred-height + 12px;
+        background: rgba(0, 0, 0, 0.55);
+        border-radius: 6px;
+
+        overlay_text := Text {
+            text: root.stats;
+            color: white;
+            x: 8px;
+            y: 6px;
+            font-size: 13px;
+        }
+    }
+}
