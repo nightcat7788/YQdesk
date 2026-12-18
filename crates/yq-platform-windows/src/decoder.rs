@@ -77,7 +77,7 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4};
 use windows::core::{GUID, Interface, PWSTR};
 
-use crate::encoder::init_mf;
+use crate::encoder::{ensure_mta, init_mf};
 use crate::gpu::{Gpu, create_nv12_texture};
 use crate::gpu_wait::gpu_flush_and_wait;
 use crate::texture::WinTexture;
@@ -491,6 +491,7 @@ impl MfDecoder {
     /// (async) / `MF_E_TRANSFORM_NEED_MORE_INPUT` (sync) with no more output
     /// pending, or on timeout.
     pub fn drain(&mut self, timeout: Duration) -> Result<Option<VideoTexture>, PlatformError> {
+        ensure_mta();
         let tex = self.drain_internal(timeout)?;
         Ok(tex.map(|tex| WinTexture::new(tex).as_video_texture()))
     }
@@ -845,18 +846,22 @@ impl MfDecoder {
     }
 }
 
-// SAFETY: `MfDecoder` holds only COM interface pointers that were obtained
-// after the calling thread joined the multithreaded apartment (`init_mf`
-// runs before any MFT is activated), where interface pointers may be used
-// directly from any thread of the process - no marshaling or apartment
-// affinity applies. Every MFT call is serialized through `&mut self`, so
-// `Send` introduces no shared access. The `windows` crate grants exactly
-// this `Send` (even `Sync`) to the D3D11 interface types stored alongside;
-// the Media Foundation interfaces merely ship without the generated impls.
+// SAFETY: `MfDecoder` holds only COM interface pointers obtained while the
+// constructing thread was in the multithreaded apartment (`init_mf` runs
+// before any MFT is activated). In the MTA such pointers may be used
+// directly from any thread that has joined that apartment - and every
+// public entry point (`decode`/`drain`) runs [`ensure_mta`] first, so
+// whichever thread the `Send` moves the decoder to is in the MTA before any
+// COM call happens. All MFT calls are additionally serialized through
+// `&mut self`, so `Send` introduces no shared access. The `windows` crate
+// grants exactly this `Send` (even `Sync`) to the D3D11 interface types
+// stored alongside; the Media Foundation interfaces merely ship without the
+// generated impls.
 unsafe impl Send for MfDecoder {}
 
 impl Decoder for MfDecoder {
     fn decode(&mut self, frame: &CodedFrame) -> Result<Option<VideoTexture>, PlatformError> {
+        ensure_mta();
         let keyframe = frame.header.is_keyframe();
         let ready = match self.decode_internal(&frame.data, keyframe)? {
             Some(tex) => Some(tex),
@@ -974,14 +979,17 @@ fn enum_all_decoders(codec: Codec) -> Result<Vec<IMFActivate>, PlatformError> {
     }
     let mut out = Vec::new();
     if count > 0 && !activations.is_null() {
-        let slice = unsafe { std::slice::from_raw_parts(activations, count as usize) };
-        for slot in slice {
-            let Some(activate) = slot.as_ref().cloned() else {
-                continue;
-            };
-            out.push(activate);
-        }
+        // MFTEnumEx hands out each IMFActivate already AddRef'd for the
+        // caller: transfer that reference out of the array (ptr::read)
+        // instead of cloning it, which would leak the reference held by the
+        // array slot (CoTaskMemFree below frees only the array memory, not
+        // the COM refs).
         unsafe {
+            let slice = std::slice::from_raw_parts(activations, count as usize);
+            out = slice
+                .iter()
+                .filter_map(|slot| std::ptr::read(slot))
+                .collect();
             CoTaskMemFree(Some(activations.cast()));
         }
     }
@@ -1037,9 +1045,13 @@ fn enumerate_hardware_decoders(gpu: &Gpu, codec: Codec) -> Result<Vec<IMFActivat
             return Ok(Vec::new());
         }
         let slice = std::slice::from_raw_parts(activations, count as usize);
+        // MFTEnum2 hands out each IMFActivate already AddRef'd for the caller:
+        // transfer that reference out of the array (ptr::read) instead of
+        // cloning it, which would leak the reference held by the array slot
+        // (CoTaskMemFree below frees only the array memory, not the COM refs).
         let out: Vec<IMFActivate> = slice
             .iter()
-            .filter_map(|slot| slot.as_ref().cloned())
+            .filter_map(|slot| std::ptr::read(slot))
             .collect();
         CoTaskMemFree(Some(activations.cast()));
         Ok(out)
