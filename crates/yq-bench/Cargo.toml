@@ -17,12 +17,13 @@ slint.workspace = true
 windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_Foundation",
-    # collect_env 的注册表/电源/内存探测（从 spike-common 移植）需要的特性，
-    # 工作区表里没有这三项。
+    # collect_env 的注册表/电源/内存探测（从 spike-common 移植）需要的特性：
+    # 只有下面这三项工作区表里没有。
     "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     # 主显示器分辨率/刷新率备注：EnumDisplaySettingsW / DEVMODEW（controller.rs）。
+    # 这一项工作区表里已有，这里只是随备注出处显式声明。
     "Win32_Graphics_Gdi",
 ] }
 

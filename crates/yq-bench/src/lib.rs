@@ -19,9 +19,11 @@ mod controlled;
 mod controller;
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use report::{BenchThresholds, check_first_frame, check_stream};
+use yq_core::transport::NodeEndpoint;
 
 pub use first_frame::{FirstFrameOpts, run_first_frame};
 pub use stream::{Source, StreamOpts, run_stream};
@@ -221,6 +223,27 @@ pub(crate) fn install_child_tracing() {
         .with_writer(std::io::stderr)
         .with_env_filter(filter)
         .try_init();
+}
+
+/// The bound on the bounded endpoint close the child roles perform at
+/// teardown.
+pub(crate) const ENDPOINT_CLOSE_BOUND: Duration = Duration::from_secs(3);
+
+/// Closes the endpoint under [`ENDPOINT_CLOSE_BOUND`] (review A-M3; the
+/// same teardown discipline as `yq-app-desktop`): iroh's `Endpoint::close`
+/// is async, and an unbounded wait has no place in teardown. A timeout is
+/// only logged — the process exits right after, and the drop that follows
+/// is the same last-handle close the app falls back to.
+pub(crate) async fn close_endpoint(node: &NodeEndpoint) {
+    if tokio::time::timeout(ENDPOINT_CLOSE_BOUND, node.endpoint.close())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            "the endpoint did not close within {} s; dropping it",
+            ENDPOINT_CLOSE_BOUND.as_secs()
+        );
+    }
 }
 
 /// Current Unix time in milliseconds (`measured_at_system_ms` note).

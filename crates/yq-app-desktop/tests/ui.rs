@@ -50,26 +50,21 @@ fn handles_are_send_and_updatable_from_another_thread() {
     // 置位；看门狗 10 秒后强制退出事件循环，让“更新丢了”表现为断言失败
     // 而不是测试挂死。
     let verified = Arc::new(AtomicBool::new(false));
-    let quit = Arc::new(AtomicBool::new(false));
 
-    let watchdog_quit = quit.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(10));
-        watchdog_quit.store(true, Ordering::SeqCst);
         let _ = slint::quit_event_loop();
     });
 
     let stream_weak = stream.component();
     std::thread::scope(|scope| {
         let verified = verified.clone();
-        let quit = quit.clone();
         scope.spawn(move || {
             stream.set_status("来自工作线程".into());
             stream_weak
                 .upgrade_in_event_loop(move |window| {
                     assert_eq!(window.get_status(), "来自工作线程");
                     verified.store(true, Ordering::SeqCst);
-                    quit.store(true, Ordering::SeqCst);
                     let _ = slint::quit_event_loop();
                 })
                 .expect("事件循环代理随组件一起创建");

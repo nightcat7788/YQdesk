@@ -1,5 +1,7 @@
 // 被控端主窗口：显示连接票据、连接状态和明细，并提供复制/重新生成/断开按钮。
-// 窗口尺寸由 Rust 代码用物理像素设置（.slint 的尺寸是逻辑像素），这里不写死。
+// 主窗口不设固定尺寸，取内容的首选大小（逻辑像素，Slint 自行布局）——对小
+// 对话框来说这正是想要的行为；只有串流窗口由 Rust 用物理像素设置尺寸（与
+// 编码帧大小一致）。
 import { Button, LineEdit } from "std-widgets.slint";
 
 export component MainWindow inherits Window {

@@ -18,8 +18,8 @@ const TICKET_DEADLINE: Duration = Duration::from_secs(30);
 const CONTROLLER_DEADLINE: Duration = Duration::from_secs(20);
 /// 被控端被杀之后等主控端退出的期限。
 const AFTER_KILL_DEADLINE: Duration = Duration::from_secs(10);
-/// 启动主控端后给“连接建立”留的时间（之后杀掉被控端）。
-const CONNECT_GRACE: Duration = Duration::from_secs(3);
+/// 等主控端打印 `CONNECTED`（连接建立）的期限。
+const CONNECTED_DEADLINE: Duration = Duration::from_secs(30);
 
 /// `Drop` 时杀掉并回收子进程：断言失败也不能在用户桌面上留孤儿窗口。
 struct KillOnDrop(Child);
@@ -108,9 +108,9 @@ fn controller_shows_a_frame_from_a_controlled_process() {
     let _ = controlled.0.wait();
 }
 
-/// 连接正常结束的回归：主控端不带 `--exit-after-first-frame`，等它连上
-/// （留 3 s 建链宽限）之后杀掉被控端；主控端必须把“连接结束”当作正常
-/// 收尾，在被杀后 10 s 内以 0 退出。
+/// 连接正常结束的回归：主控端不带 `--exit-after-first-frame`，等它打印
+/// `CONNECTED`（30 s 期限，不依赖首帧）确认连接真的建立之后杀掉被控端；
+/// 主控端必须把“连接结束”当作正常收尾，在被杀后 10 s 内以 0 退出。
 #[test]
 #[ignore = "需要桌面会话和显卡"]
 fn controller_exits_zero_when_the_connection_ends() {
@@ -129,8 +129,9 @@ fn controller_exits_zero_when_the_connection_ends() {
     };
     let mut controller = controller;
 
-    // 给连接建立留出时间；不依赖首帧（也不检查它），会话在跑即可。
-    std::thread::sleep(CONNECT_GRACE);
+    // 等 `CONNECTED` 而不是睡固定宽限（评审 A5）：高负载下握手可能比 3 s
+    // 慢，固定宽限会让测试因与回归无关的原因失败。
+    wait_for_connected(&mut controller);
 
     let killed_at = Instant::now();
     let _ = controlled.0.kill();
@@ -153,6 +154,52 @@ fn controller_exits_zero_when_the_connection_ends() {
         "连接正常结束必须以 0 退出，得到：{status}"
     );
     // KillOnDrop 兜底主控端残留窗口的清理（含断言失败的路径）。
+}
+
+/// 从主控端标准输出里等以 `CONNECTED` 开头的一行，期限 30 s（裁决 R34）。
+/// 在专用线程上按行读（与 [`read_ticket`] 同一模式）；超时报 panic，
+/// 绝不 `unwrap()` 一个限时等待。
+fn wait_for_connected(controller: &mut KillOnDrop) {
+    let Some(stdout) = controller.0.stdout.take() else {
+        panic!("主控端的标准输出没有接上管道");
+    };
+    let (line_tx, line_rx) = channel();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines() {
+            match line {
+                Ok(line) => {
+                    if line_tx.send(line).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let deadline = Instant::now() + CONNECTED_DEADLINE;
+    loop {
+        let remaining = match deadline.checked_duration_since(Instant::now()) {
+            Some(remaining) => remaining,
+            None => panic!(
+                "{} s 内没有等到主控端的 CONNECTED 行",
+                CONNECTED_DEADLINE.as_secs()
+            ),
+        };
+        match line_rx.recv_timeout(remaining) {
+            Ok(line) if line.starts_with("CONNECTED") => return,
+            // 标准输出只应有协议行；其他行忽略，继续等。
+            Ok(_) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
+                "{} s 内没有等到主控端的 CONNECTED 行",
+                CONNECTED_DEADLINE.as_secs()
+            ),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("主控端在给出 CONNECTED 之前就退出了")
+            }
+        }
+    }
 }
 
 /// 拉起被控端：`--relay disabled --width 1280 --height 720`；标准输出接

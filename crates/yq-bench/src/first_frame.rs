@@ -13,12 +13,14 @@
 
 use std::time::Duration;
 
+use serde_json::Value;
 use yq_core::stats::{Samples, StageStat};
 
 use crate::report::{NETWORK_LABEL, Report, write_json};
 use crate::stream::{
-    ChildGuard, Source, child_notes, controlled_command, controller_command, create_parent_dirs,
-    ensure_success, load_note, make_work_dir, parse_report_json, resolve_bench_exe, stage_p50,
+    ChildGuard, Source, WorkDirGuard, child_notes, controlled_command, controller_command,
+    create_parent_dirs, ensure_stage_measured, ensure_success, load_note, parse_report_json,
+    resolve_bench_exe, stage_p50,
 };
 use crate::{ControlledArgs, ControllerArgs};
 
@@ -48,8 +50,8 @@ pub fn run_first_frame(opts: FirstFrameOpts) -> Result<Report, String> {
     }
     let load = load_note(opts.skip_quiet_window);
     let bench_exe = resolve_bench_exe()?;
-    let work = make_work_dir()?;
-    let ticket = work.join("ticket.txt");
+    let work = WorkDirGuard::create()?;
+    let ticket = work.path().join("ticket.txt");
     create_parent_dirs(&opts.out)?;
 
     let mut children = ChildGuard::default();
@@ -74,9 +76,11 @@ pub fn run_first_frame(opts: FirstFrameOpts) -> Result<Report, String> {
     let mut samples = Samples::new();
     let mut base_notes: Option<Vec<String>> = None;
     let mut run_notes = Vec::new();
+    // 第一轮子报告的环境快照进最终报告（评审 A3，与 stream 报告一致）。
+    let mut env = Value::Null;
 
     for run in 1..=opts.runs {
-        let child_report = work.join(format!("controller-run-{run}.json"));
+        let child_report = work.path().join(format!("controller-run-{run}.json"));
         children.spawn(
             controller_command(
                 &bench_exe,
@@ -101,10 +105,14 @@ pub fn run_first_frame(opts: FirstFrameOpts) -> Result<Report, String> {
         let text = std::fs::read_to_string(&child_report)
             .map_err(|e| format!("reading {}: {e}", child_report.display()))?;
         let child = parse_report_json(&text)?;
+        // 没有一帧渲染出来就没有测量可言（评审 A1）：first_frame_ms 缺失或
+        // count == 0 都按运行失败处理。
+        ensure_stage_measured(&child, "first_frame_ms")?;
         let first_frame_ms = stage_p50(&child, "first_frame_ms")?;
         samples.push(first_frame_ms);
         if base_notes.is_none() {
             base_notes = Some(child_notes(&child)?);
+            env = child.get("env").cloned().unwrap_or(Value::Null);
         }
         run_notes.push(format!("first_frame run {run}: {first_frame_ms:.1} ms"));
     }
@@ -123,13 +131,12 @@ pub fn run_first_frame(opts: FirstFrameOpts) -> Result<Report, String> {
             "first-frame {FIRST_FRAME_WIDTH}x{FIRST_FRAME_HEIGHT} scene loopback {} runs",
             opts.runs,
         ),
-        env: serde_json::Value::Null,
+        env,
         network_label: NETWORK_LABEL.to_string(),
         // 首帧报告只有 first_frame_ms 一个阶段。
         stages: vec![StageStat::new("first_frame_ms", "ms", &samples)],
         notes,
     };
     write_json(&opts.out, &report).map_err(|e| format!("writing {}: {e}", opts.out.display()))?;
-    let _ = std::fs::remove_dir_all(&work);
     Ok(report)
 }
