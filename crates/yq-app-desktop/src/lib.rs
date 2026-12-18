@@ -1,0 +1,121 @@
+//! `yq-app-desktop` 库：命令行解析、选项转换、数据目录与 UI 线程句柄。
+//!
+//! 解析放在库里（`main.rs` 只调 `Cli::parse()`）；被控端/主控端的运行逻辑由
+//! Task 17b 以 `pub mod` 的形式接在 `lib.rs` 上。
+
+pub mod paths;
+pub mod ui;
+
+use clap::{Parser, Subcommand};
+use yq_core::transport::RelayOpt;
+
+/// `yq-app-desktop` 的命令行。
+#[derive(Parser, Debug)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// 子命令。
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// 被控端：显示票据，等待主控端连接。
+    Controlled(ControlledArgs),
+    /// 主控端：用票据连接，显示串流窗口。
+    Controller(ControllerArgs),
+}
+
+/// `controlled` 子命令的参数。
+#[derive(clap::Args, Debug)]
+pub struct ControlledArgs {
+    /// 中继选择：`disabled`（仅直连）或 `default`（公共中继）。
+    #[arg(long, default_value = "default")]
+    pub relay: String,
+    /// 要采集的显示器序号。
+    #[arg(long, default_value_t = 0)]
+    pub display: u8,
+    /// 采集画面宽度（像素）。
+    #[arg(long, default_value_t = 1920)]
+    pub width: u16,
+    /// 采集画面高度（像素）。
+    #[arg(long, default_value_t = 1080)]
+    pub height: u16,
+    /// 目标视频码率（kbit/s）。
+    #[arg(long, default_value_t = 8000)]
+    pub bitrate_kbps: u32,
+}
+
+/// `controller` 子命令的参数。
+#[derive(clap::Args, Debug)]
+pub struct ControllerArgs {
+    /// 被控端给出的连接票据。
+    pub ticket: String,
+    /// 跳过身份固定（只给冒烟测试用）。
+    #[arg(long)]
+    pub no_pin: bool,
+    /// 首帧解码后打印 `FIRST_FRAME <毫秒>` 并退出（只给冒烟测试用）。
+    #[arg(long)]
+    pub exit_after_first_frame: bool,
+}
+
+/// 被控端校验后的选项。
+#[derive(Debug, Clone)]
+pub struct ControlledOpts {
+    pub relay: RelayOpt,
+    pub display: u8,
+    pub width: u16,
+    pub height: u16,
+    pub bitrate_kbps: u32,
+}
+
+/// 主控端选项。
+#[derive(Debug, Clone)]
+pub struct ControllerOpts {
+    pub ticket: String,
+    pub no_pin: bool,
+    pub exit_after_first_frame: bool,
+}
+
+impl TryFrom<ControlledArgs> for ControlledOpts {
+    type Error = AppError;
+
+    fn try_from(args: ControlledArgs) -> Result<Self, Self::Error> {
+        let relay = match args.relay.as_str() {
+            "disabled" => RelayOpt::Disabled,
+            "default" => RelayOpt::Default,
+            other => {
+                return Err(AppError::Startup(format!(
+                    "未知的 --relay 值 {other:?}：可选 disabled（仅直连）或 default（公共中继）"
+                )));
+            }
+        };
+        Ok(Self {
+            relay,
+            display: args.display,
+            width: args.width,
+            height: args.height,
+            bitrate_kbps: args.bitrate_kbps,
+        })
+    }
+}
+
+impl From<ControllerArgs> for ControllerOpts {
+    fn from(args: ControllerArgs) -> Self {
+        Self {
+            ticket: args.ticket,
+            no_pin: args.no_pin,
+            exit_after_first_frame: args.exit_after_first_frame,
+        }
+    }
+}
+
+/// 应用层错误。
+#[derive(Debug, thiserror::Error)]
+pub enum AppError {
+    #[error("startup: {0}")]
+    Startup(String),
+    #[error(transparent)]
+    Connect(#[from] yq_core::transport::controller::ConnectError),
+    #[error(transparent)]
+    Platform(#[from] yq_core::platform::PlatformError),
+}
