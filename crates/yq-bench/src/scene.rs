@@ -11,8 +11,7 @@ use std::cell::Cell;
 use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{
-    COLORREF, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT,
-    WPARAM,
+    COLORREF, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, EndPaint, FillRect, HBRUSH,
@@ -23,8 +22,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect,
     GetWindowLongPtrW, HCURSOR, HICON, IsWindow, MSG, PM_REMOVE, PeekMessageW, RegisterClassW,
-    SetWindowLongPtrW, TranslateMessage, UnregisterClassW, WM_PAINT, WM_QUIT, WNDCLASS_STYLES,
-    WNDCLASSW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    SetWindowLongPtrW, TranslateMessage, WM_PAINT, WM_QUIT, WNDCLASS_STYLES, WNDCLASSW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
@@ -51,8 +50,6 @@ pub struct SceneWindow {
     /// The native window handle; the window is destroyed when this
     /// `SceneWindow` is dropped.
     pub hwnd: HWND,
-    class_name: &'static [u16],
-    hinstance: HINSTANCE,
     state: *mut SceneState,
 }
 
@@ -100,47 +97,44 @@ impl SceneWindow {
             let _ = InvalidateRect(Some(hwnd), None, false);
             let _ = UpdateWindow(hwnd);
 
-            Ok(Self {
-                hwnd,
-                class_name,
-                hinstance,
-                state,
-            })
+            Ok(Self { hwnd, state })
         }
     }
 
-    /// Registers the window class once per process. The class name is
-    /// leaked on purpose: Windows may reference it for the rest of the
-    /// process.
+    /// Registers the window class once per process; the class is never
+    /// unregistered, so any number of `SceneWindow` instances can be
+    /// created afterwards — sequential or concurrent. A genuine
+    /// `RegisterClassW` failure is remembered and returned to every later
+    /// caller.
     fn register_class(hinstance: HINSTANCE) -> Result<&'static [u16], String> {
-        static CLASS_NAME: OnceLock<&'static [u16]> = OnceLock::new();
-        let name = CLASS_NAME.get_or_init(|| {
-            let wide = "yq_bench_scene_window"
-                .encode_utf16()
-                .chain(core::iter::once(0))
-                .collect::<Vec<_>>();
-            Box::leak(wide.into_boxed_slice()) as &'static [u16]
-        });
-        let wc = WNDCLASSW {
-            style: WNDCLASS_STYLES(0),
-            lpfnWndProc: Some(scene_wnd_proc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: hinstance,
-            hIcon: HICON::default(),
-            hCursor: HCURSOR::default(),
-            hbrBackground: HBRUSH::default(),
-            lpszMenuName: PCWSTR::null(),
-            lpszClassName: PCWSTR(name.as_ptr()),
-        };
-        if unsafe { RegisterClassW(&wc) } == 0 {
-            // A second SceneWindow in one process just reuses the class.
-            let err = unsafe { GetLastError() };
-            if err != ERROR_CLASS_ALREADY_EXISTS {
-                return Err(format!("RegisterClassW: {err}"));
-            }
-        }
-        Ok(name)
+        static REGISTERED: OnceLock<Result<&'static [u16], String>> = OnceLock::new();
+        REGISTERED
+            .get_or_init(|| {
+                // The class name is leaked on purpose: Windows may reference
+                // it for the rest of the process.
+                let wide = "yq_bench_scene_window"
+                    .encode_utf16()
+                    .chain(core::iter::once(0))
+                    .collect::<Vec<_>>();
+                let name: &'static [u16] = Box::leak(wide.into_boxed_slice());
+                let wc = WNDCLASSW {
+                    style: WNDCLASS_STYLES(0),
+                    lpfnWndProc: Some(scene_wnd_proc),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: hinstance,
+                    hIcon: HICON::default(),
+                    hCursor: HCURSOR::default(),
+                    hbrBackground: HBRUSH::default(),
+                    lpszMenuName: PCWSTR::null(),
+                    lpszClassName: PCWSTR(name.as_ptr()),
+                };
+                if unsafe { RegisterClassW(&wc) } == 0 {
+                    return Err(format!("RegisterClassW: {}", unsafe { GetLastError() }));
+                }
+                Ok(name)
+            })
+            .clone()
     }
 
     /// Stores the picture for `frame` and repaints synchronously:
@@ -177,12 +171,13 @@ impl Drop for SceneWindow {
     fn drop(&mut self) {
         unsafe {
             // Detach the paint state and destroy the window, unless it was
-            // already closed externally.
+            // already closed externally. The window class itself stays
+            // registered: it lives for the whole process (see
+            // `register_class`), so later instances keep working.
             if IsWindow(Some(self.hwnd)).as_bool() {
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                 let _ = DestroyWindow(self.hwnd);
             }
-            let _ = UnregisterClassW(PCWSTR(self.class_name.as_ptr()), Some(self.hinstance));
             drop(Box::from_raw(self.state));
         }
     }
