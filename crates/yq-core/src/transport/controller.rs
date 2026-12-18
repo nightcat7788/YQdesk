@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use iroh::endpoint::{Connection, ReadError, ReadExactError, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointId};
 use tokio::sync::{broadcast, mpsc};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::clock::{ClockSync, estimate_offset, monotonic_ns};
 use crate::pin::{PinCheck, PinError, PinStore};
@@ -36,6 +36,13 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often the background clock task sends a `Ping`.
 pub const PING_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Largest frame payload the controller will handle: 64 MiB, far above any
+/// real frame (a 4K intra frame at high bitrate is a few hundred KiB to a few
+/// MiB) and far below what a forged header could otherwise force the process
+/// to allocate. `payload_len` comes from the peer, and flow control limits
+/// what it can *send*, not what we would *allocate*.
+pub const MAX_PAYLOAD_LEN: u32 = 64 * 1024 * 1024;
 
 /// Unknown control messages skipped while waiting for the handshake reply.
 const MAX_UNKNOWN_REPLIES: u32 = 3;
@@ -391,6 +398,19 @@ impl ControllerSession {
                 .map_err(|_| SessionError::Closed)?;
             let header = FrameHeader::decode(&bytes)
                 .map_err(|e| SessionError::Open(format!("frame header: {e}")))?;
+            if header.payload_len > MAX_PAYLOAD_LEN {
+                // Forged or broken header: allocating the declared size would
+                // hand the peer control over our memory. Stop this stream and
+                // keep waiting — each frame is its own stream, so skipping
+                // cannot desynchronise anything.
+                warn!(
+                    seq = header.seq,
+                    payload_len = header.payload_len,
+                    "refusing a frame whose payload_len exceeds {MAX_PAYLOAD_LEN}"
+                );
+                let _ = recv.stop(0u32.into());
+                continue;
+            }
             return Ok(Some(FrameStream { header, recv }));
         }
     }
@@ -425,6 +445,14 @@ impl FrameStream {
     /// A late frame stops its stream, so the writer learns it can skip ahead
     /// to the next frame.
     pub async fn read_payload(self, deadline: Instant) -> Result<Vec<u8>, FrameReadError> {
+        // Second line of defence behind `next_frame_stream`'s cap: refuse
+        // before allocating, never trust the header alone.
+        if self.header.payload_len > MAX_PAYLOAD_LEN {
+            return Err(FrameReadError::Read(format!(
+                "payload_len {} exceeds MAX_PAYLOAD_LEN ({MAX_PAYLOAD_LEN})",
+                self.header.payload_len
+            )));
+        }
         let mut recv = self.recv;
         let mut payload = vec![0u8; self.header.payload_len as usize];
         match tokio::time::timeout_at(deadline.into(), recv.read_exact(&mut payload)).await {
