@@ -58,12 +58,13 @@ const MAX_RTT_NS: i128 = 1_000_000_000;
 ///
 /// `t1`/`t4` are controller-clock timestamps (Ping sent, Pong received) and
 /// `t2`/`t3` are controlled-clock timestamps (Ping received, Pong sent). The
-/// exchange is rejected when the reply precedes the request or the round trip
-/// exceeds one second.
+/// exchange is rejected when the reply precedes the request, the round trip
+/// is negative or exceeds one second, or the computed offset does not fit
+/// `i64` — a fabricated sample is rejected, never wrapped.
 pub fn estimate_offset(t1: u64, t2: u64, t3: u64, t4: u64) -> Result<ClockSample, ClockError> {
     // u64 differences can exceed i64 in principle, so the whole computation
-    // runs in i128; the rejection rules below keep the accepted results well
-    // inside i64/u64 for any genuine exchange.
+    // runs in i128; the two try_from conversions below reject any sample
+    // whose offset or rtt leaves i64/u64 instead of wrapping it.
     let (t1, t2, t3, t4) = (t1 as i128, t2 as i128, t3 as i128, t4 as i128);
     if t4 < t1 || t3 < t2 {
         return Err(ClockError);
@@ -76,10 +77,10 @@ pub fn estimate_offset(t1: u64, t2: u64, t3: u64, t4: u64) -> Result<ClockSample
     // 伪造的样本（三个拒绝规则都挡不住的那种）可以把 offset 推出 i64；
     // 溢出就拒绝这个样本，而不是悄悄回绕。
     let offset_ns = i64::try_from(offset).map_err(|_| ClockError)?;
-    Ok(ClockSample {
-        offset_ns,
-        rtt_ns: rtt as u64,
-    })
+    // 同样的坑在 rtt 上：受控端耗时反而更长（伪造样本或漂移下的坏样本）
+    // 会得到负的 rtt，`as u64` 会回绕成巨大的正数——同样拒绝。
+    let rtt_ns = u64::try_from(rtt).map_err(|_| ClockError)?;
+    Ok(ClockSample { offset_ns, rtt_ns })
 }
 
 /// How many recent samples [`ClockSync`] retains.
@@ -156,6 +157,18 @@ mod tests {
         assert!(
             sample.is_err(),
             "a wrapped offset sample must be rejected, got {sample:?}"
+        );
+    }
+
+    #[test]
+    fn negative_rtt_sample_is_rejected_not_wrapped() {
+        // t4−t1 = 1000 而 t3−t2 = 5000：rtt = −4000。三条拒绝规则都挡不住
+        // （rtt 只查上界），`as u64` 会把它回绕成巨大的正数。offset 在这个
+        // 例子恰好是 0（挑明：拒绝来自 rtt 的 try_from），样本必须整体被拒。
+        let sample = estimate_offset(2_000, 0, 5_000, 3_000);
+        assert!(
+            sample.is_err(),
+            "a negative-rtt sample must be rejected, got {sample:?}"
         );
     }
 
