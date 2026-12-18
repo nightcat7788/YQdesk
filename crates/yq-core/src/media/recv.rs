@@ -16,17 +16,18 @@
 //!    drops as soon as it returns, which sends STOP(0) and frees one of the
 //!    100 unidirectional stream slots iroh allows per connection — hoarding
 //!    streams would block the sender's `open_uni`. A complete frame goes
-//!    into the slot (newest wins; the evicted one counts as `dropped_stale`),
-//!    a late frame counts as `late` and also triggers a keyframe request,
-//!    every other error is only logged.
+//!    into the slot (newest wins; the evicted one counts as `dropped_stale`
+//!    and breaks sync — when the eviction is what broke it, a keyframe is
+//!    requested), a late frame counts as `late` and also triggers a keyframe
+//!    request, every other error is only logged.
 //! 3. **decode thread** (`std::thread`): takes the newest complete frame,
 //!    skips non-keyframes while `awaiting_keyframe` is set (counted nowhere
 //!    in [`ReceiverReport`]), decodes, and presents, appending a
 //!    [`FrameTrace`] per presented frame. 30 consecutive decode failures
 //!    (or 30 consecutive present failures) stop the pipeline and
 //!    [`ReceiverHandle::join`] names the last error — a decoder that fails
-//!    forever is not a logging matter. A successfully decoded keyframe
-//!    clears `awaiting_keyframe`.
+//!    forever is not a logging matter. A decoded keyframe newer than the
+//!    recorded break point clears `awaiting_keyframe`.
 //! 4. **render reclaim** (inside the decode thread's loop): drains
 //!    `presenter.take_rendered()`, pairs each `(submitted, done)` with its
 //!    trace, computes glass-to-glass from `session.clock()`, and advances
@@ -88,6 +89,9 @@ const SNAPSHOT_TRACE_WINDOW: usize = 120;
 /// The trailing one-second window the per-second statistics are computed over.
 const WINDOW_NS: u64 = 1_000_000_000;
 
+/// No break point recorded: any decoded keyframe resyncs.
+const NO_BREAK: u64 = u64::MAX;
+
 /// Receiver configuration; see [`ReceiverConfig::default`] for the shipped values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReceiverConfig {
@@ -144,6 +148,9 @@ pub struct ReceiverSnapshot {
     pub glass_to_glass_p50_ns: Option<u64>,
     /// Frames submitted to the presenter in the trailing second.
     pub fps: f32,
+    /// True from [`run_receiver`] on: every non-keyframe is skipped (not
+    /// decoded, not counted) until a keyframe newer than the last break point
+    /// is decoded.
     pub awaiting_keyframe: bool,
     pub last_seq: u64,
 }
@@ -182,7 +189,16 @@ struct Pipeline {
     last_seq: AtomicU64,
     /// Sequence number of the newest frame handed to the presenter.
     last_decoded_seq: AtomicU64,
+    /// True from startup and after every loss of sync: non-keyframes are
+    /// skipped (not decoded, not counted) until a keyframe newer than
+    /// [`Pipeline::broken_after`] is decoded.
     awaiting_keyframe: AtomicBool,
+    /// Sequence number after which the stream is out of sync — the `after_seq`
+    /// of the newest break (a gap, a late frame, or a frame evicted from the
+    /// slot before it was decoded). [`NO_BREAK`] while none is recorded. A
+    /// decoded keyframe clears `awaiting_keyframe` only past this point; the
+    /// newest break wins, an older break never moves it back.
+    broken_after: AtomicU64,
     /// Submission timestamps of presented frames, pruned by the report task.
     submitted_times: Mutex<Vec<u64>>,
     /// Traces of rendered frames, oldest first, capped at
@@ -209,6 +225,27 @@ impl Pipeline {
         warn!(reason = %why, "receiver pipeline stopping");
         *lock_shared(&self.fatal) = Some(why);
         self.signal_stop();
+    }
+
+    /// Marks the stream out of sync from `after_seq + 1` on. Returns true when
+    /// this call is what broke it — the receiver was in sync until now, or was
+    /// still in the pristine startup state (awaiting its first keyframe, no
+    /// break recorded) — and the caller then asks the sender for a keyframe.
+    /// While a break is already being handled, further breaks send nothing.
+    fn break_sync(&self, after_seq: u64) -> bool {
+        let was_in_sync = !self.awaiting_keyframe.swap(true, Ordering::Relaxed)
+            || self.broken_after.load(Ordering::Relaxed) == NO_BREAK;
+        // 断点取最新：比已记录断点更小的序号不把断点往回挪
+        let _ = self
+            .broken_after
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some(if current == NO_BREAK {
+                    after_seq
+                } else {
+                    current.max(after_seq)
+                })
+            });
+        was_in_sync
     }
 }
 
@@ -261,7 +298,10 @@ pub fn run_receiver<D: Decoder + 'static, P: Presenter + 'static>(
         late: AtomicU64::new(0),
         last_seq: AtomicU64::new(0),
         last_decoded_seq: AtomicU64::new(0),
-        awaiting_keyframe: AtomicBool::new(false),
+        // 起步就在等关键帧：解码器要过几百毫秒才建好，起步积压里的 P 帧
+        // 没有它引用的帧，解出来也只是垃圾
+        awaiting_keyframe: AtomicBool::new(true),
+        broken_after: AtomicU64::new(NO_BREAK),
         submitted_times: Mutex::new(Vec::new()),
         traces: Mutex::new(VecDeque::new()),
         pending: Mutex::new(Vec::new()),
@@ -462,7 +502,7 @@ async fn accept_task(
                 if let Some(prev) = last_seq
                     && seq > prev + 1
                 {
-                    pipeline.awaiting_keyframe.store(true, Ordering::Relaxed);
+                    pipeline.break_sync(prev);
                     if let Err(err) = session
                         .send_control(ControlMessage::KeyframeRequest { after_seq: prev })
                         .await
@@ -514,17 +554,34 @@ async fn read_task(
     let deadline = Instant::now() + frame_deadline;
     match stream.read_payload(deadline).await {
         Ok(data) => {
-            // 槽满时挤掉旧帧：LatestSlot 的挤掉计数就是 dropped_stale
-            let _ = pipeline.complete.put(CompleteFrame {
+            // 槽满时挤掉旧帧：LatestSlot 的挤掉计数就是 dropped_stale。被挤掉
+            // 的帧没进过解码器，它之后的 P 帧链就断了：按失步处理；正是这次
+            // 调用打断同步的还要一条关键帧请求，已在等待中就不再发——更早的
+            // 那条请求仍在兑现途中。
+            if let Some(evicted) = pipeline.complete.put(CompleteFrame {
                 coded: CodedFrame { header, data },
                 header_ns,
-            });
+            }) {
+                let after_seq = evicted.coded.header.seq;
+                if pipeline.break_sync(after_seq) {
+                    debug!(
+                        after_seq,
+                        "a frame was evicted before decode; requesting a keyframe"
+                    );
+                    if let Err(err) = session
+                        .send_control(ControlMessage::KeyframeRequest { after_seq })
+                        .await
+                    {
+                        debug!(error = %err, "sending KeyframeRequest failed");
+                    }
+                }
+            }
         }
         Err(FrameReadError::Late) => {
             pipeline.late.fetch_add(1, Ordering::Relaxed);
-            pipeline.awaiting_keyframe.store(true, Ordering::Relaxed);
             let after_seq = header.seq.saturating_sub(1);
             debug!(seq = header.seq, after_seq, "a frame arrived late");
+            pipeline.break_sync(after_seq);
             if let Err(err) = session
                 .send_control(ControlMessage::KeyframeRequest { after_seq })
                 .await
@@ -588,9 +645,14 @@ fn decode_loop<D: Decoder, P: Presenter>(
                             glass_to_glass_ns: None,
                         });
                         lock_shared(&pipeline.submitted_times).push(submitted_ns);
-                        // 解码成功的关键帧让管线重新同步
+                        // 解码成功的关键帧让管线重新同步：只认比断点新的关键帧
+                        //（解码线程可能还在解更旧的关键帧 K，而更新的 K+2 已被
+                        // 挤掉——K 完成时不得清除等待标志）
                         if frame.coded.header.is_keyframe() {
-                            pipeline.awaiting_keyframe.store(false, Ordering::Relaxed);
+                            let broken = pipeline.broken_after.load(Ordering::Relaxed);
+                            if broken == NO_BREAK || frame.coded.header.seq > broken {
+                                pipeline.awaiting_keyframe.store(false, Ordering::Relaxed);
+                            }
                         }
                     }
                     Err(err) => {
