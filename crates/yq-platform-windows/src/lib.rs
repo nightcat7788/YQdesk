@@ -24,6 +24,8 @@ pub mod gpu_wait;
 #[cfg(windows)]
 pub mod imgutil;
 #[cfg(windows)]
+pub mod media;
+#[cfg(windows)]
 pub mod present;
 #[cfg(windows)]
 pub mod slint_ui;

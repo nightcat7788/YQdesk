@@ -68,6 +68,21 @@ pub trait Capture: Send {
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, PlatformError>;
 }
 
+/// A boxed capture is still a capture. Exists so a platform crate can hand
+/// [`crate::media::send::run_sender`] a capture whose concrete type is
+/// chosen at runtime (`Box<dyn Capture>`) without another wrapper type:
+/// `run_sender` is generic over `C: Capture + 'static` and takes the capture
+/// by value, and this impl lets the boxed trait object satisfy that bound.
+impl<T: Capture + ?Sized> Capture for Box<T> {
+    fn display(&self) -> DisplayInfo {
+        (**self).display()
+    }
+
+    fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, PlatformError> {
+        (**self).next_frame(timeout)
+    }
+}
+
 /// Turns captured frames into [`EncodedBytes`]. The bitrate is fixed at
 /// construction time; mid-stream adjustment is left to plan C.
 pub trait Encoder: Send {
