@@ -23,7 +23,7 @@
 
 附录 C 里标"（未验证）"的调研项（同类，顺带清点）：
 
-- wgpu 公开接口不支持导入外部纹理 → **已验证**：公开接口确无外部纹理导入（issue #2320 仍开），原型改走 wgpu-hal D3D12 共享 NT 句柄路线（spike-a 第 5.1 节路线 1）。
+- wgpu 公开接口不支持导入外部纹理 → **已验证（仅限 wgpu 30.0.2）**：本阶段在 wgpu 30.0.2（Cargo.lock 实际锁定的版本；wgpu-hal 30.0.2 路线在 `spikes/media-loop/src/present_wgpu.rs`）上证实公开接口无外部纹理导入、原型走 wgpu-hal D3D12 共享 NT 句柄（spike-a 第 5.1 节路线 1）；设计文档附录 C 的该行写的是 wgpu 31.0.1，本阶段未对 31.x 构建过，"issue #2320 仍开"是调研时的说法、phase 0 未复查该 issue 现状。
 - Slint 的 wgpu 集成（1.12 起）→ **已验证**：slint 1.19.1 的 `unstable-wgpu-30` 接受自建 wgpu 设备/队列，零拷贝上屏成立（同上）。
 - str0m 0.26.0 → **仍未验证**（未选型、未测）。
 
@@ -42,7 +42,7 @@
 
 - **上屏路径**：首选共享 NT 句柄 → wgpu-hal D3D12 `texture_from_raw` 进 wgpu/Slint（零拷贝成立、1080p 全链 13.709ms p50、界面与视频同一渲染栈、工具栏浮层自然）；备选自写 D3D11 flip-model 呈现器（专有代码少 274 行、无 UI 线程与跨 API 同步、4K 上屏环节 1.06 vs 7.52ms），Slint 层另画。两条路的显示节拍都要自己做：D3D11 路在合成桌面 vsync-paced（安静 interval ≈16.6ms）但锁屏/忙时会失去节拍，Slint 路不受显示节律约束（interval ≈7.1ms）——产品用 SyncInterval 1 或 frame-latency waitable object；spike 的跨 API 同步是 CPU 侧，产品形态是共享 D3D12 fence。出处：spike-a 第 5 节、`present-*.json`。
 - **Windows 抓屏接口**：DXGI 桌面复制为主路（安静桌面 60Hz 节拍稳定、p95 ≈18ms 贴着 60Hz、`LastPresentTime` 给出真实采集延迟 0.689/1.061ms p50/p95、静止画面行为明确）；WGC 兜底（安静时 p50 16.667ms 也是 60Hz，但 p95 ≈33.3ms 混合交付、`SystemRelativeTime` 不能当采集时间戳；忙时会话曾整体退化 30Hz——R19b 证明那是繁忙会话假象，不是 API 性质）。锁屏（安全桌面）下桌面复制直接拒绝访问（0x80070005），产品要处理会话锁屏。出处：spike-a 第 3 节、本文 R19/R19b 节、`capture-*.json`。
-- **默认编码格式与协商规则**：主控端上报解码能力、被控端选双方都支持的最优项；默认 HEVC、其次 H.264，H.264 是所有机器都能跑的保底。本机教训写进了 7.5：开发机无 HEVC Video Extension，HEVC 解码不可用而编码可用，所以本机全链对照用 H.264——能力协商必须按端点实测，不能按型号假设。量级参考：HEVC 编码环 4K ≈ 20.3ms p50（安静值）；编码器单帧在飞即可（Intel MFT 不收第二帧，4K 单帧服务 ≈9ms < 16.7ms 帧预算），H.264/HEVC 1080p ≥ 190fps、3K ≈ 150fps。出处：spike-a 第 4 节 HEVC 行、`encode-pipeline-*.json`、本文 R19 节。
+- **默认编码格式与协商规则**：主控端上报解码能力、被控端选双方都支持的最优项；默认 HEVC、其次 H.264，H.264 是所有机器都能跑的保底。本机教训写进了 7.5：开发机无 HEVC Video Extension，HEVC 解码不可用而编码可用，所以本机全链对照用 H.264——能力协商必须按端点实测，不能按型号假设。量级参考：HEVC 编码环 4K ≈ 20.3ms p50（安静值）；编码器单帧在飞即可（Intel MFT 不收第二帧，4K 单帧服务 ≈9ms < 16.7ms 帧预算），1080p 单飞（depth 1）H.264 203 / HEVC 198 fps，加深在飞可到 237（H.264）、3K ≈ 130–140fps（安静值）。出处：spike-a 第 4 节 HEVC 行、`encode-pipeline-h264-3k.json` / `encode-pipeline-hevc-3k.json` / `encode-pipeline-h264-1080p.json` / `encode-pipeline-hevc-1080p.json`（注记 `throughput_fps_d1..d8`：H.264 1080p 203.05/217.00/228.50/237.37，HEVC 1080p 197.81/222.24/216.22/176.82；H.264 3K 131.68/138.86/140.08/140.38，HEVC 3K 127.53/138.09/137.98/137.95）、本文 R19 节。
 - **QUIC 窗口/流设置**：默认 64 KiB 流窗口 vs 1/8/64 MB——环回吞吐 ≈1.0–1.4 Gbps（默认窗口 4 流最佳 p50 1410 Mbps），不是窗口瓶颈；并行流 1→4 有增益（1148→1410 Mbps），16 流无进一步增益。第 1 步不必先调窗口；吞吐的剩余上限（pacing/每路径处理/syscall）未定位，是第 1 步的吞吐工作项（发送合批、socket 缓冲、pacing 配置）。出处：`docs/spikes/reports/iroh-tp-loopback-*.json`。
 - **中继够不够 4K**：诚实结论——中继辅助拨号的运行测得 ≈1 Gbps（本地中继 1047、公共中继 1062 Mbps），但两条连接都在毫秒内升级为直连，**纯中继稳态吞吐未验证**（【待验证】已回写 7.2）。已有数据支持的结论是：中继拨号/握手路径无问题；一旦 iroh 能升级直连，带宽远超 4K 码率需求（50–150 Mbps 的 ~7 倍）。关闭方式：两台不能直连的机器，或 iroh `unstable-custom-transports` 的 `PathSelector`。出处：spike-b 第 3 节。
 - **跨 NAT 打洞**：**未验证**——本机未装 WSL2、无第二台机器、手机热点待用户执行。iroh 真实跨 NAT 的直连成功率与 `portmapper_config` 的映射支持范围都保持【待验证】。
@@ -177,8 +177,11 @@ wgpu 存在 `Dx12` 后端适配器，满足 Phase 0 验证预期。
 > 60Hz"被推翻——那是繁忙会话（四个 phase 0 任务并行抢同一台机器）的假象，不是 WGC 抓屏路径的
 > 性质。安静解锁桌面上 WGC 的 frame_interval p50 = **16.667ms（60Hz）**，与 DXGI 的 16.689ms 相同
 > （DXGI dwmflush 16.702ms）；真正稳定的差异在**交付稳定性**：DXGI p95 ≈18ms（贴着 60Hz 节拍）vs
-> WGC p95 ≈33.3ms（16.7/33.3 混合交付），以及 WGC 的 `SystemRelativeTime` 不能当采集时间戳（≈86%
-> 的帧戳晚于收到时刻）。推荐 DXGI 为主路的依据改为"交付稳定性 + 时间戳可用 + 静止画面行为"，
+> WGC p95 ≈33.3ms（16.7/33.3 混合交付），以及 WGC 的 `SystemRelativeTime` 不能当采集时间戳（可复算
+> 的计数：安静 `capture-wgc.json` 注记 "captured_at clamps: 0 stamps predated session creation
+> (clamped to the origin instant), 680 stamps postdated receipt"，即 683 帧里 680 帧戳晚于收到；
+> Task 11 loop 的 wgc 行同注记 3096 帧里 3095 帧。原先"≈86% 的帧戳晚于收到"来自已被 R19b 覆盖的
+> 忙时会话 JSON，不再可从任何提交 JSON 复算）。推荐 DXGI 为主路的依据改为"交付稳定性 + 时间戳可用 + 静止画面行为"，
 > 不再是帧率。前后值见下方 `## 安静环境复测（R19）` 的 capture 三行（p50 33.333/33.332/33.333 →
 > 16.667/16.668/16.667）与 `docs/spikes/2026-12-16-spike-a-media-loop.md` 第 3 节。原文保留不改。
 

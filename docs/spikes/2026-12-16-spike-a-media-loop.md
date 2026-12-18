@@ -74,7 +74,10 @@ capture_latency 饱和为 0 是时间戳伪影：多数帧的 `SystemRelativeTim
    （下下条）；WGC 作 API 覆盖兜底（如受保护内容场景）。
 2. **DXGI 的 `LastPresentTime` 给出真实延迟**：0.6–1.4ms p50（含每帧安全
    `CopyResource` + GPU 等待），是可用的采集时间戳；WGC 的
-   `SystemRelativeTime` 不能当采集时间戳用（≈86% 的帧戳晚于收到），采集
+   `SystemRelativeTime` 不能当采集时间戳用（可复算的计数：安静
+   `capture-wgc.json` 的 "captured_at clamps" 注记——683 帧里 680 帧戳晚于
+   收到；Task 11 loop 的 wgc 行同注记 3096 帧里 3095 帧。早前"≈86%"的
+   说法来自已被 R19b 覆盖的忙时 JSON，不再可复算），采集
    延迟只能靠 DXGI 的戳。
 3. **静止画面产不出帧**（DXGI）：桌面不变时 `AcquireNextFrame` 超时
    （`DXGI_ERROR_WAIT_TIMEOUT`，capture_dxgi.rs ~186），指针/元数据更新也
@@ -93,6 +96,16 @@ capture_latency 饱和为 0 是时间戳伪影：多数帧的 `SystemRelativeTim
 submitted（Blt 提交 + GPU 等待完成）→ encode submitted → encode ready
 （码流拷出）→ decode ready（解码纹理交付）→ present submitted（present
 调用返回）。逐环取相邻差（饱和到零），全部完成成本含 GPU 等待。
+环节代数（`loop_run.rs:113-123`）：`convert_submit` 的区间是
+captured→转换完成（含抓屏交付），`capture_latency_ms` 是"收到−合成器戳"
+的旁路量、不在链内；每帧恒等式 **total −（转换+编码+解码+上屏）=
+encode_submitted − convert_submitted**——转换完成到 `ProcessInput` 之前
+（`MfEncoder::submit` 先等 `METransformNeedInput`，200µs 轮询
+（`PIPELINE_POLL`，encoder.rs:1121）+ 包 IMFSample，encoder.rs:524-543、
+:563）的一段，未单列为环节。按中位数计算：1080p dxgi→d3d11 行
+14.122 −（1.849+8.582+1.818+1.197）≈ 0.68ms，1080p dxgi→wgpu-slint 行
+13.709 −（1.673+9.085+1.783+0.634）≈ 0.53ms——两者是**中位数之差**，
+不是实测的环节中位数。
 
 链路形态（ruling）：真实抓屏行 capture-paced（每抓一帧处理一帧，动画窗口
 每 2ms 重绘保证合成器一直有新内容）；合成源行按 R24 以 60fps Instant
