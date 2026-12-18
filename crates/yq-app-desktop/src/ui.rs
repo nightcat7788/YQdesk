@@ -2,6 +2,7 @@
 //! 更新一律走界面线程——在界面线程上直接调，在别的线程上用
 //! `slint::invoke_from_event_loop` 排队。
 
+use std::cell::RefCell;
 use std::thread::ThreadId;
 
 // build.rs 分别编译两个 .slint 文件；`slint::include_modules!()` 只包含
@@ -9,6 +10,15 @@ use std::thread::ThreadId;
 // 文件名逐个包含生成的代码。
 include!(concat!(env!("OUT_DIR"), "/main_window.rs"));
 include!(concat!(env!("OUT_DIR"), "/stream_window.rs"));
+
+// Slint 在最后一个强引用释放时销毁组件，而句柄按约定只持有 `slint::Weak`
+// （组件句柄不是 `Send`，不能放进可跨线程 move 的句柄里）。把强引用留在
+// 创建组件的界面线程的线程本地存储里：组件与界面线程同寿，工作线程里的
+// `Weak::upgrade` 才有东西可升级。
+thread_local! {
+    static MAIN_WINDOW_KEEP_ALIVE: RefCell<Vec<MainWindow>> = const { RefCell::new(Vec::new()) };
+    static STREAM_WINDOW_KEEP_ALIVE: RefCell<Vec<StreamWindow>> = const { RefCell::new(Vec::new()) };
+}
 
 /// 被控端主窗口的句柄。`Send`：只持有 `slint::Weak` 和界面线程 id，
 /// 可以 move 到工作线程；`set_*` 可以从任意线程调用。
@@ -22,8 +32,10 @@ impl MainWindowHandle {
     /// 在界面线程上创建组件并返回句柄。
     pub fn new() -> Result<Self, slint::PlatformError> {
         let component = MainWindow::new()?;
+        let weak = component.as_weak();
+        MAIN_WINDOW_KEEP_ALIVE.with(|keep_alive| keep_alive.borrow_mut().push(component));
         Ok(Self {
-            weak: component.as_weak(),
+            weak,
             ui_thread: std::thread::current().id(),
         })
     }
@@ -68,15 +80,19 @@ impl MainWindowHandle {
         if std::thread::current().id() == self.ui_thread {
             if let Some(window) = self.weak.upgrade() {
                 apply(&window);
+            } else {
+                tracing::debug!("UI update skipped: the window is already closed");
             }
         } else {
             let weak = self.weak.clone();
-            // 事件循环已退出时更新会被丢弃：窗口都没了，更新没有意义。
-            let _ = slint::invoke_from_event_loop(move || {
+            // 事件循环未运行或已退出时更新会被丢弃；必须留下日志，否则丢更新无法排查。
+            if let Err(error) = slint::invoke_from_event_loop(move || {
                 if let Some(window) = weak.upgrade() {
                     apply(&window);
                 }
-            });
+            }) {
+                tracing::warn!(error = %error, "UI update dropped: the event loop is not running");
+            }
         }
     }
 
@@ -98,8 +114,10 @@ impl StreamWindowHandle {
     /// 在界面线程上创建组件并返回句柄。
     pub fn new() -> Result<Self, slint::PlatformError> {
         let component = StreamWindow::new()?;
+        let weak = component.as_weak();
+        STREAM_WINDOW_KEEP_ALIVE.with(|keep_alive| keep_alive.borrow_mut().push(component));
         Ok(Self {
-            weak: component.as_weak(),
+            weak,
             ui_thread: std::thread::current().id(),
         })
     }
@@ -141,15 +159,19 @@ impl StreamWindowHandle {
         if std::thread::current().id() == self.ui_thread {
             if let Some(window) = self.weak.upgrade() {
                 apply(&window);
+            } else {
+                tracing::debug!("UI update skipped: the window is already closed");
             }
         } else {
             let weak = self.weak.clone();
-            // 事件循环已退出时更新会被丢弃：窗口都没了，更新没有意义。
-            let _ = slint::invoke_from_event_loop(move || {
+            // 事件循环未运行或已退出时更新会被丢弃；必须留下日志，否则丢更新无法排查。
+            if let Err(error) = slint::invoke_from_event_loop(move || {
                 if let Some(window) = weak.upgrade() {
                     apply(&window);
                 }
-            });
+            }) {
+                tracing::warn!(error = %error, "UI update dropped: the event loop is not running");
+            }
         }
     }
 }
