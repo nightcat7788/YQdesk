@@ -420,7 +420,7 @@ fn build_window(
     let show_frame = move |img: slint::Image| {
         if let Some(ui) = weak.upgrade() {
             ui.set_frame(img);
-            request_redraw_now(&ui.window());
+            request_redraw_now(ui.window());
         }
     };
     let weak = ui.as_weak();
