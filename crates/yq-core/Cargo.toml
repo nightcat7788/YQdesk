@@ -20,6 +20,7 @@ getrandom.workspace = true
 
 [dev-dependencies]
 tracing-subscriber.workspace = true
+tempfile.workspace = true
 
 # The skeleton wires up every dependency the later phase 1A tasks will
 # use; allow cargo's unused-dependency lint until then.
