@@ -213,8 +213,16 @@ impl UiThread {
 ///
 /// Taking one snatch lock *here* registers wgpu's local before Slint's
 /// context exists, so at thread exit Slint's local is destroyed first (it
-/// drops the queue) while wgpu's local is still accessible — whichever of
-/// the two orders std uses, the registration order makes the access safe.
+/// drops the queue) while wgpu's local is still accessible. That rests on
+/// one fact, not two: std runs a thread's thread-local destructors with the
+/// most recently registered one first — an implementation behaviour of this
+/// toolchain on Windows, not a documented guarantee (the pre-fix stack above
+/// shows it: wgpu's later-registered local died before Slint's). Under the
+/// opposite order the probe would not help — wgpu's local would die first
+/// and Slint's destructor would hit it again. In release builds the probe is
+/// a harmless no-op (`SNATCH_LOCK_TRACE` is compiled out). The regression
+/// net for this ordering is `bench_loopback` (every controller child must
+/// exit 0) and the `present` test (it spawns and joins the UI thread).
 fn register_wgpu_snatch_tls_early(device: &wgpu::Device) {
     let probe = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("yqdesk ui-thread snatch-tls probe"),
