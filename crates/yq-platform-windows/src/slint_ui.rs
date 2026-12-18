@@ -338,6 +338,34 @@ const PENDING_CAP: usize = 8;
 /// bounds; the lock is uncontended - only the event loop thread calls it.
 type UiCallback<A> = Arc<Mutex<Box<dyn Fn(A) + Send>>>;
 
+/// Asks the window system to redraw `window` on the event loop's next
+/// turn, without Slint's frame throttle. Call it on the event loop thread.
+///
+/// `slint::Window::request_redraw` goes through the winit backend's
+/// throttle (Slint 1.19.1, `TimerBasedFrameThrottle`): a request that
+/// arrives while its timer is running is held back until the next tick,
+/// and the timer runs for 16 ms at 60 Hz (an integer division of the
+/// refresh rate, shorter than a display interval). A stream that delivers
+/// a frame every 16.7 ms can settle into a state where every frame lands
+/// just after a tick, and then every frame waits a whole interval before
+/// it is drawn: measured 20 ms from submission to render instead of 5, in
+/// some runs and not in others, depending on how the stream started.
+/// The frame is already paced by its source, so one redraw per frame is
+/// never more work than the throttle permits; asking winit directly keeps
+/// the rendering notifier and the coalescing of requests as they are.
+/// Other redraws (the stats overlay, user input) stay on Slint's path.
+/// Windows not backed by winit, or without their winit window yet, fall
+/// back to Slint's own request.
+pub fn request_redraw_now(window: &slint::Window) {
+    use slint::winit_030::WinitWindowAccessor;
+    if window
+        .with_winit_window(|winit_window| winit_window.request_redraw())
+        .is_none()
+    {
+        window.request_redraw();
+    }
+}
+
 /// The Slint-side [`VideoBridge`]: shows submitted frames on a Slint window
 /// and confirms each rendered frame through the window's rendering
 /// notifier. The presenter may call it from any thread; everything Slint
@@ -364,9 +392,10 @@ pub struct VideoView {
 impl VideoView {
     /// Creates the view for `window`. `show_frame` and `set_stats` run on
     /// the event loop thread (they typically upgrade the component's
-    /// `slint::Weak` captured inside them). The rendering notifier is
-    /// registered here, once: a second registration on the same window
-    /// returns `SetRenderingNotifierError::AlreadySet`.
+    /// `slint::Weak` captured inside them); `show_frame` displays the frame
+    /// and asks for its redraw with [`request_redraw_now`]. The rendering
+    /// notifier is registered here, once: a second registration on the
+    /// same window returns `SetRenderingNotifierError::AlreadySet`.
     pub fn new(
         window: &slint::Window,
         show_frame: impl Fn(slint::Image) + Send + 'static,
@@ -430,10 +459,11 @@ impl VideoBridge for VideoView {
         let pending = Arc::clone(&self.pending);
         let dropped_callbacks = Arc::clone(&self.dropped_callbacks);
         let show_frame = Arc::clone(&self.show_frame);
-        // Setting the image property marks the window dirty, which
-        // schedules the redraw that renders this frame; frames submitted
-        // meanwhile coalesce into it - only the newest is displayed, and
-        // all of them settle FIFO with the same render-done timestamp.
+        // `show_frame` sets the image property and asks for the redraw that
+        // renders this frame (through [`request_redraw_now`], not Slint's
+        // throttle - see there); frames submitted meanwhile coalesce into
+        // it - only the newest is displayed, and all of them settle FIFO
+        // with the same render-done timestamp.
         let posted = slint::invoke_from_event_loop(move || {
             let img = match slint::Image::try_from(texture) {
                 Ok(img) => img,

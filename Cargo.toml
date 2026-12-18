@@ -34,6 +34,7 @@ slint = { version = "~1.19", default-features = false, features = [
     "accessibility",
     "compat-1-2",
     "unstable-wgpu-30",
+    "unstable-winit-030",
 ] }
 slint-build = "~1.19"
 windows = { version = "0.101.0", features = [

@@ -17,7 +17,7 @@ use yq_core::platform::Presenter;
 use yq_platform_windows::dpi::enable_per_monitor_v2;
 use yq_platform_windows::gpu::{Gpu, create_nv12_texture, pick_render_gpu, upload_bytes};
 use yq_platform_windows::present::{ImportRoute, SlintPresenter};
-use yq_platform_windows::slint_ui::{UiHandle, VideoView};
+use yq_platform_windows::slint_ui::{UiHandle, VideoView, request_redraw_now};
 use yq_platform_windows::synth::make_nv12_pattern;
 use yq_platform_windows::texture::WinTexture;
 
@@ -130,7 +130,7 @@ fn presenter_shows_frames_through_the_shared_handle() {
         let show_frame = move |img: slint::Image| {
             if let Some(ui) = weak.upgrade() {
                 ui.set_frame(img);
-                ui.window().request_redraw();
+                request_redraw_now(&ui.window());
             }
         };
         let weak = ui.as_weak();

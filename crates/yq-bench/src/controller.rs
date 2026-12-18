@@ -59,7 +59,9 @@ use yq_platform_windows::media::{
     can_reuse_prebuilt, controller_decoder_on, controller_decoder_prebuilt,
 };
 use yq_platform_windows::present::{ImportRoute, SlintPresenter};
-use yq_platform_windows::slint_ui::{UiGlobals, UiHandle, UiThread, VideoView, spawn_ui_thread};
+use yq_platform_windows::slint_ui::{
+    UiGlobals, UiHandle, UiThread, VideoView, request_redraw_now, spawn_ui_thread,
+};
 
 /// The decoder pre-build thread's handle (`run` starts it before the
 /// runtime; `connect_and_measure` joins it through `spawn_blocking` when
@@ -418,7 +420,7 @@ fn build_window(
     let show_frame = move |img: slint::Image| {
         if let Some(ui) = weak.upgrade() {
             ui.set_frame(img);
-            ui.window().request_redraw();
+            request_redraw_now(&ui.window());
         }
     };
     let weak = ui.as_weak();
