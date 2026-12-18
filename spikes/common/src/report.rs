@@ -1,23 +1,34 @@
 //! JSON report assembly, clock helpers, and the host environment snapshot.
+//!
+//! The Windows-specific environment probes (registry, memory status, AC
+//! line) are `#[cfg(windows)]`-gated so the measurement probes using this
+//! crate also build on Linux (e.g. the Task 14 WSL2 host); off-Windows the
+//! affected fields report "unknown"/None.
 
 use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use windows::core::{PCWSTR, w};
+
+#[cfg(windows)]
 use windows::Win32::Foundation::ERROR_SUCCESS;
+#[cfg(windows)]
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+#[cfg(windows)]
 use windows::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
 };
+#[cfg(windows)]
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+#[cfg(windows)]
+use windows::core::{PCWSTR, w};
 
 use crate::stats::StageStat;
 
 #[derive(serde::Serialize)]
 pub struct Report {
     pub title: String,
-    pub env: Value,          // collect_env() 的结果
+    pub env: Value,            // collect_env() 的结果
     pub network_label: String, // 见 Task 12 的 report_is_labelled_loopback
     pub stages: Vec<StageStat>,
     pub notes: Vec<String>,
@@ -54,6 +65,7 @@ pub fn collect_env() -> Value {
     })
 }
 
+#[cfg(windows)]
 fn cpu_model() -> String {
     reg_string(
         w!("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"),
@@ -62,6 +74,12 @@ fn cpu_model() -> String {
     .unwrap_or_else(|| "unknown".to_string())
 }
 
+#[cfg(not(windows))]
+fn cpu_model() -> String {
+    "unknown".to_string()
+}
+
+#[cfg(windows)]
 fn ram_gb() -> Option<f64> {
     unsafe {
         let mut mem = MEMORYSTATUSEX::default();
@@ -71,8 +89,15 @@ fn ram_gb() -> Option<f64> {
     }
 }
 
+#[cfg(not(windows))]
+fn ram_gb() -> Option<f64> {
+    None
+}
+
 /// True only when `GetSystemPowerStatus` reports AC line online (1);
-/// battery (0) and unknown (255) both report `false`.
+/// battery (0) and unknown (255) both report `false`. Off-Windows there is
+/// no answer, so `on_ac()` yields `None` (JSON `null`) instead.
+#[cfg(windows)]
 fn on_ac() -> bool {
     unsafe {
         let mut status = SYSTEM_POWER_STATUS::default();
@@ -80,6 +105,12 @@ fn on_ac() -> bool {
     }
 }
 
+#[cfg(not(windows))]
+fn on_ac() -> Option<bool> {
+    None
+}
+
+#[cfg(windows)]
 fn os_build() -> String {
     let key = w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
     let Some(build) = reg_string(key, w!("CurrentBuildNumber")) else {
@@ -91,6 +122,12 @@ fn os_build() -> String {
     }
 }
 
+#[cfg(not(windows))]
+fn os_build() -> String {
+    "unknown".to_string()
+}
+
+#[cfg(windows)]
 fn reg_string(subkey: PCWSTR, value: PCWSTR) -> Option<String> {
     let mut buf = [0u16; 256];
     let byte_len = reg_query_raw(
@@ -104,6 +141,7 @@ fn reg_string(subkey: PCWSTR, value: PCWSTR) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..end]))
 }
 
+#[cfg(windows)]
 fn reg_dword(subkey: PCWSTR, value: PCWSTR) -> Option<u32> {
     let mut out = 0u32;
     let byte_len = reg_query_raw(
@@ -117,6 +155,7 @@ fn reg_dword(subkey: PCWSTR, value: PCWSTR) -> Option<u32> {
 
 /// Queries one registry value into `data` (capacity `cap` bytes);
 /// returns the number of bytes written.
+#[cfg(windows)]
 fn reg_query_raw(subkey: PCWSTR, value: PCWSTR, data: *mut u8, cap: u32) -> Option<u32> {
     unsafe {
         let mut hkey = HKEY::default();

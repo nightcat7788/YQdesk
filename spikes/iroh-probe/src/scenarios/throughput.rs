@@ -21,6 +21,13 @@ pub struct ThroughputResult {
     pub mbps: f64,
     pub streams: u32,
     pub chunk_kb: u32,
+    /// Dial-time snapshot: the selected path was a relay path right after
+    /// the handshake.
+    pub via_relay: bool,
+    /// End-of-run re-sample of the selected path (`paths()` is a snapshot;
+    /// iroh can upgrade or migrate the path while the run is going). With
+    /// `--relay-only` both must be relay or the report is invalid.
+    pub via_relay_end: bool,
 }
 
 /// Runs the throughput scenario, returning the aggregate rate plus the
@@ -48,6 +55,7 @@ pub async fn run_throughput_report(
         .connect(addr.clone(), ALPN)
         .await
         .map_err(|e| format!("throughput dial: {e}"))?;
+    let via_relay = conn.paths().iter().any(|p| p.is_selected() && p.is_relay());
 
     let total = Arc::new(AtomicU64::new(0));
     let writer_errors = Arc::new(AtomicU64::new(0));
@@ -99,6 +107,9 @@ pub async fn run_throughput_report(
     while tasks.join_next().await.is_some() {}
     let elapsed = start.elapsed().as_secs_f64();
     let bytes = total.load(Ordering::Relaxed);
+    // End-of-run re-sample before closing: the selected path may have
+    // changed since the dial.
+    let via_relay_end = crate::endpoint::selected_path_is_relay(&conn).unwrap_or(false);
     conn.close(iroh::endpoint::VarInt::from(0u32), b"done");
 
     let mbps = bytes as f64 * 8.0 / elapsed / 1e6;
@@ -108,6 +119,8 @@ pub async fn run_throughput_report(
             mbps,
             streams,
             chunk_kb,
+            via_relay,
+            via_relay_end,
         },
         samples,
         writer_errors.load(Ordering::Relaxed),

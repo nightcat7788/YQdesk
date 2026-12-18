@@ -119,3 +119,338 @@ cargo run --release -p media-loop -- --mode capture --source dxgi --tick fixed  
 cargo run --release -p media-loop -- --mode capture --source dxgi --tick dwmflush --seconds 15 --out docs/spikes/reports/capture-dxgi-dwmflush.json
 ```
 
+
+## 安静环境复测（R19）
+
+日期 2026-12-17。Task 3–10、7b 的全部 media-loop 数字都是在四个实现者并行抢同一 iGPU/CPU 时测的（notes 标注 "measured under concurrent load"）；本节在验证过的安静窗口里重测并给出 before→after。release 构建（`cargo build --release -p media-loop` 一次，之后直接运行 `./target/release/media-loop.exe`，标志与各 brief 的 `cargo run` 形式一致），AC 供电，"before" 取自本轮开始前的提交值（已先复制到 `target/reports-before-r19/`，不入库）。
+
+**安静窗口协议与一次重要的工具修正**：窗口 = 60 秒内 tasklist 无 `cargo.exe`/`rustc.exe`/`media-loop*.exe`/`iroh-probe.exe`，每 15s 轮询、5 次连续干净才成立，每次运行前重新建立。轮询检查器做过阳性对照（放一个名为 `cargo.exe` 的无害进程，脚本必须报 BUSY；移除后必须报 QUIET）。首次实现用 `tasklist /FO CSV`，阳性对照证明该输出形式在 Git Bash 管道里完全看不到进程（纯表格形式正常），15:00–15:31 的一轮检查因此全部作废，全部计算类运行在修正后的检查器下重跑；本节只认修正后（v3）的时间戳。
+
+**锁屏**：本机会话自 15:00 之前起锁屏（`LockApp.exe` + `LogonUI.exe` 常驻），前台轮询等待解锁约 4.5 小时（至 19:41）未果。锁屏不影响纯计算模式，synthetic/convert/encode/encode-pipeline/decode 共 22 次运行全部在 v3 安静窗口内完成并入库；但抓屏与 present 依赖桌面合成：锁屏下 WGC 三次尝试各只收到 2–3 帧（正常应 ~570 帧），DXGI 桌面复制直接 `拒绝访问 (0x80070005)`，present 两个模式各试跑一次跑完、数字未采纳。因此 capture/present 七个 JSON 本轮**无法有效复测**，JSON 已回滚为提交值（下表 before=after，标注"复测受阻：会话锁屏"）；这七项仍保持原 "measured under concurrent load" 标签，待解锁后补测。
+
+### 实际运行命令（工作目录 `C:\YQwork\YQdesk`）
+
+```bash
+cargo build --release -p media-loop
+# synthetic（Task 3）
+./target/release/media-loop.exe --mode synthetic --width 1920 --height 1080 --frames 600 --out docs/spikes/reports/synthetic-1080p.json
+./target/release/media-loop.exe --mode synthetic --width 3072 --height 1920 --frames 600 --out docs/spikes/reports/synthetic-3k.json
+./target/release/media-loop.exe --mode synthetic --width 3840 --height 2160 --frames 600 --out docs/spikes/reports/synthetic-4k.json
+# capture（Tasks 4、5）——以下五条为锁屏尝试，输出已记录、JSON 未采纳（见上）
+./target/release/media-loop.exe --mode capture --source wgc  --tick fixed    --seconds 15 --out docs/spikes/reports/capture-wgc.json
+./target/release/media-loop.exe --mode capture --source wgc  --tick fixed    --seconds 20 --out docs/spikes/reports/capture-wgc-tickfixed.json
+./target/release/media-loop.exe --mode capture --source wgc  --tick dwmflush --seconds 20 --out docs/spikes/reports/capture-wgc-dwmflush.json
+./target/release/media-loop.exe --mode capture --source dxgi --tick fixed    --seconds 15 --out docs/spikes/reports/capture-dxgi.json        # 失败：拒绝访问 (0x80070005)
+./target/release/media-loop.exe --mode capture --source dxgi --tick dwmflush --seconds 15 --out docs/spikes/reports/capture-dxgi-dwmflush.json # 失败：拒绝访问 (0x80070005)
+# convert（Task 6）
+./target/release/media-loop.exe --mode convert --source synthetic --width 1920 --height 1080 --out docs/spikes/reports/convert-1080p.json
+./target/release/media-loop.exe --mode convert --source synthetic --width 3072 --height 1920 --out docs/spikes/reports/convert-3k.json
+./target/release/media-loop.exe --mode convert --source synthetic --width 2560 --height 1600 --out docs/spikes/reports/convert-2560x1600.json
+# encode（Task 7）
+./target/release/media-loop.exe --mode encode --codec h264 --width 1920 --height 1080 --frames 600 --bitrate-kbps 6000  --out docs/spikes/reports/encode-h264-1080p.json
+./target/release/media-loop.exe --mode encode --codec h264 --width 3072 --height 1920 --frames 600 --bitrate-kbps 15000 --out docs/spikes/reports/encode-h264-3k.json
+./target/release/media-loop.exe --mode encode --codec h264 --width 3840 --height 2160 --frames 600 --bitrate-kbps 30000 --out docs/spikes/reports/encode-h264-4k.json
+./target/release/media-loop.exe --mode encode --codec hevc --width 1920 --height 1080 --frames 600 --bitrate-kbps 6000  --out docs/spikes/reports/encode-hevc-1080p.json
+./target/release/media-loop.exe --mode encode --codec hevc --width 3072 --height 1920 --frames 600 --bitrate-kbps 15000 --out docs/spikes/reports/encode-hevc-3k.json
+./target/release/media-loop.exe --mode encode --codec hevc --width 3840 --height 2160 --frames 600 --bitrate-kbps 30000 --out docs/spikes/reports/encode-hevc-4k.json
+# encode-pipeline（Task 7b）
+./target/release/media-loop.exe --mode encode-pipeline --codec h264 --width 1920 --height 1080 --frames 600 --bitrate-kbps 6000  --out docs/spikes/reports/encode-pipeline-h264-1080p.json
+./target/release/media-loop.exe --mode encode-pipeline --codec h264 --width 3072 --height 1920 --frames 600 --bitrate-kbps 15000 --out docs/spikes/reports/encode-pipeline-h264-3k.json
+./target/release/media-loop.exe --mode encode-pipeline --codec h264 --width 3840 --height 2160 --frames 600 --bitrate-kbps 30000 --out docs/spikes/reports/encode-pipeline-h264-4k.json
+./target/release/media-loop.exe --mode encode-pipeline --codec hevc --width 1920 --height 1080 --frames 600 --bitrate-kbps 6000  --out docs/spikes/reports/encode-pipeline-hevc-1080p.json
+./target/release/media-loop.exe --mode encode-pipeline --codec hevc --width 3072 --height 1920 --frames 600 --bitrate-kbps 15000 --out docs/spikes/reports/encode-pipeline-hevc-3k.json
+./target/release/media-loop.exe --mode encode-pipeline --codec hevc --width 3840 --height 2160 --frames 600 --bitrate-kbps 30000 --out docs/spikes/reports/encode-pipeline-hevc-4k.json
+# decode（Task 8）——先重建 dump（先删旧文件）
+./target/release/media-loop.exe --mode encode --codec h264 --width 1920  --height 1080 --frames 600 --bitrate-kbps 6000  --dump target/h264-1080p.bin     --out target/encode-for-dump-1080p.json
+./target/release/media-loop.exe --mode encode --codec h264 --width 3072 --height 1920 --frames 600 --bitrate-kbps 15000 --dump target/h264-3072x1920.bin --out target/encode-for-dump-3k.json
+./target/release/media-loop.exe --mode decode --codec h264 --width 1920  --height 1080 --input target/h264-1080p.bin     --out docs/spikes/reports/decode-h264-1080p.json
+./target/release/media-loop.exe --mode decode --codec h264 --width 3072 --height 1920 --input target/h264-3072x1920.bin --out docs/spikes/reports/decode-h264-3072x1920.json
+# present（Tasks 9、10）——以下两条为锁屏尝试，跑完但数字未采纳
+./target/release/media-loop.exe --mode present --present wgpu-slint --width 1920 --height 1080 --seconds 10 --out docs/spikes/reports/present-wgpu-slint.json
+./target/release/media-loop.exe --mode present --present d3d11      --width 1920 --height 1080 --seconds 10 --out docs/spikes/reports/present-d3d11.json
+```
+
+### before → after（每行一个 JSON+stage；粗体百分比 = p50 移动超过 20%）
+
+| 文件 | stage | count | p50 | p95 | 备注 |
+|---|---|---|---|---|---|
+| `capture-dxgi-dwmflush.json` | `capture_latency_ms` | 899 → 899 | 1.352 → 1.352 | 2.359 → 2.359 | 复测受阻：会话锁屏 |
+| `capture-dxgi-dwmflush.json` | `capture_poll_hit_ms` | 899 → 899 | 0.661 → 0.661 | 1.029 → 1.029 | 复测受阻：会话锁屏 |
+| `capture-dxgi-dwmflush.json` | `capture_poll_ms` | 899 → 899 | 0.661 → 0.661 | 1.029 → 1.029 | 复测受阻：会话锁屏 |
+| `capture-dxgi-dwmflush.json` | `frame_interval_ms` | 898 → 898 | 16.705 → 16.705 | 18.71 → 18.71 | 复测受阻：会话锁屏 |
+| `capture-dxgi.json` | `capture_latency_ms` | 902 → 902 | 0.585 → 0.585 | 1.018 → 1.018 | 复测受阻：会话锁屏 |
+| `capture-dxgi.json` | `capture_poll_hit_ms` | 902 → 902 | 7.872 → 7.872 | 16.045 → 16.045 | 复测受阻：会话锁屏 |
+| `capture-dxgi.json` | `capture_poll_ms` | 1703 → 1703 | 8.165 → 8.165 | 15.58 → 15.58 | 复测受阻：会话锁屏 |
+| `capture-dxgi.json` | `frame_interval_ms` | 901 → 901 | 16.683 → 16.683 | 18.051 → 18.051 | 复测受阻：会话锁屏 |
+| `capture-wgc-dwmflush.json` | `capture_latency_ms` | 585 → 585 | 0 → 0 | 0 → 0 | 复测受阻：会话锁屏 |
+| `capture-wgc-dwmflush.json` | `capture_poll_hit_ms` | 585 → 585 | 0.926 → 0.926 | 1.492 → 1.492 | 复测受阻：会话锁屏 |
+| `capture-wgc-dwmflush.json` | `capture_poll_ms` | 7636 → 7636 | 1.116 → 1.116 | 1.578 → 1.578 | 复测受阻：会话锁屏 |
+| `capture-wgc-dwmflush.json` | `frame_interval_ms` | 584 → 584 | 33.332 → 33.332 | 33.334 → 33.334 | 复测受阻：会话锁屏 |
+| `capture-wgc-tickfixed.json` | `capture_latency_ms` | 543 → 543 | 0 → 0 | 0 → 0 | 复测受阻：会话锁屏 |
+| `capture-wgc-tickfixed.json` | `capture_poll_hit_ms` | 543 → 543 | 1.344 → 1.344 | 2.51 → 2.51 | 复测受阻：会话锁屏 |
+| `capture-wgc-tickfixed.json` | `capture_poll_ms` | 5911 → 5911 | 2.397 → 2.397 | 2.653 → 2.653 | 复测受阻：会话锁屏 |
+| `capture-wgc-tickfixed.json` | `frame_interval_ms` | 542 → 542 | 33.333 → 33.333 | 33.334 → 33.334 | 复测受阻：会话锁屏 |
+| `capture-wgc.json` | `capture_latency_ms` | 573 → 573 | 0 → 0 | 13.255 → 13.255 | 复测受阻：会话锁屏 |
+| `capture-wgc.json` | `capture_poll_hit_ms` | 573 → 573 | 1.396 → 1.396 | 2.53 → 2.53 | 复测受阻：会话锁屏 |
+| `capture-wgc.json` | `capture_poll_ms` | 5906 → 5906 | 2.371 → 2.371 | 2.612 → 2.612 | 复测受阻：会话锁屏 |
+| `capture-wgc.json` | `frame_interval_ms` | 572 → 572 | 33.333 → 33.333 | 33.334 → 33.334 | 复测受阻：会话锁屏 |
+| `convert-1080p.json` | `convert_gpu_ms` | 600 → 600 | 0.036 → 0.03 | 0.116 → 0.175 |  |
+| `convert-1080p.json` | `convert_submit_ms` | 600 → 600 | 0.617 → 0.594 | 0.996 → 0.974 |  |
+| `convert-2560x1600.json` | `convert_gpu_ms` | 600 → 600 | 0.041 → 0.03 **-25%** | 0.111 → 0.175 |  |
+| `convert-2560x1600.json` | `convert_submit_ms` | 600 → 600 | 0.529 → 0.627 | 0.91 → 0.983 |  |
+| `convert-3k.json` | `convert_gpu_ms` | 600 → 600 | 0.047 → 0.033 **-31%** | 0.108 → 0.13 |  |
+| `convert-3k.json` | `convert_submit_ms` | 600 → 600 | 0.564 → 0.467 | 0.905 → 0.891 |  |
+| `decode-h264-1080p.json` | `decode_latency_ms` | 600 → 600 | 2.006 → 1.707 | 3.727 → 3.081 |  |
+| `decode-h264-3072x1920.json` | `decode_latency_ms` | 600 → 600 | 3.011 → 2.243 **-26%** | 13.901 → 6.215 |  |
+| `encode-h264-1080p.json` | `encode_latency_ms` | 600 → 600 | 6.552 → 7.716 | 12.686 → 10.627 |  |
+| `encode-h264-1080p.json` | `encode_submit_ms` | 600 → 600 | 1.084 → 0.705 **-35%** | 2.191 → 1.732 |  |
+| `encode-h264-1080p.json` | `frame_bytes` | 600 → 600 | 12500 → 12500 | 12500 → 12500 |  |
+| `encode-h264-3k.json` | `encode_latency_ms` | 600 → 600 | 18.338 → 16.835 | 27.453 → 26.574 |  |
+| `encode-h264-3k.json` | `encode_submit_ms` | 600 → 600 | 1.251 → 1.237 | 2.32 → 2.281 |  |
+| `encode-h264-3k.json` | `frame_bytes` | 600 → 600 | 31248 → 31248 | 31250 → 31250 |  |
+| `encode-h264-4k.json` | `encode_latency_ms` | 600 → 600 | 22.474 → 21.381 | 32.829 → 31.24 |  |
+| `encode-h264-4k.json` | `encode_submit_ms` | 600 → 600 | 1.225 → 1.264 | 2.167 → 2.243 |  |
+| `encode-h264-4k.json` | `frame_bytes` | 600 → 600 | 62498 → 62498 | 62500 → 62500 |  |
+| `encode-hevc-1080p.json` | `encode_latency_ms` | 600 → 600 | 7.908 → 8.314 | 14.989 → 11.342 |  |
+| `encode-hevc-1080p.json` | `encode_submit_ms` | 600 → 600 | 1.658 → 1.097 **-34%** | 3.217 → 2.294 |  |
+| `encode-hevc-1080p.json` | `frame_bytes` | 600 → 600 | 12500 → 12500 | 12500 → 12500 |  |
+| `encode-hevc-3k.json` | `encode_latency_ms` | 600 → 600 | 23.1 → 15.43 **-33%** | 34.708 → 23.496 |  |
+| `encode-hevc-3k.json` | `encode_submit_ms` | 600 → 600 | 1.787 → 1.398 **-22%** | 3.653 → 2.62 |  |
+| `encode-hevc-3k.json` | `frame_bytes` | 600 → 600 | 31248 → 31248 | 31252 → 31252 |  |
+| `encode-hevc-4k.json` | `encode_latency_ms` | 600 → 600 | 26.096 → 20.318 **-22%** | 41.37 → 31.322 |  |
+| `encode-hevc-4k.json` | `encode_submit_ms` | 600 → 600 | 1.695 → 1.587 | 3.008 → 2.882 |  |
+| `encode-hevc-4k.json` | `frame_bytes` | 600 → 600 | 62500 → 62500 | 62500 → 62500 |  |
+| `encode-pipeline-h264-1080p.json` | `encode_latency_ms_d1` | 600 → 600 | 3.058 → 4.381 **+43%** | 7.149 → 6.989 |  |
+| `encode-pipeline-h264-1080p.json` | `encode_latency_ms_d2` | 600 → 600 | 3.411 → 4.459 **+31%** | 4.523 → 5.825 |  |
+| `encode-pipeline-h264-1080p.json` | `encode_latency_ms_d4` | 600 → 600 | 3.1 → 4.028 **+30%** | 3.731 → 6.334 |  |
+| `encode-pipeline-h264-1080p.json` | `encode_latency_ms_d8` | 600 → 600 | 3.066 → 4.02 **+31%** | 3.681 → 5.037 |  |
+| `encode-pipeline-h264-1080p.json` | `encode_submit_ms_d1` | 600 → 600 | 0.664 → 0.696 | 1.217 → 1.184 |  |
+| `encode-pipeline-h264-1080p.json` | `encode_submit_ms_d2` | 600 → 600 | 0.846 → 0.705 | 1.602 → 1.29 |  |
+| `encode-pipeline-h264-1080p.json` | `encode_submit_ms_d4` | 600 → 600 | 0.705 → 0.682 | 1.19 → 1.311 |  |
+| `encode-pipeline-h264-1080p.json` | `encode_submit_ms_d8` | 600 → 600 | 0.693 → 0.683 | 1.194 → 1.139 |  |
+| `encode-pipeline-h264-1080p.json` | `frame_bytes_d1` | 600 → 600 | 12500 → 12500 | 12500 → 12500 |  |
+| `encode-pipeline-h264-1080p.json` | `frame_bytes_d2` | 600 → 600 | 12500 → 12500 | 12500 → 12500 |  |
+| `encode-pipeline-h264-1080p.json` | `frame_bytes_d4` | 600 → 600 | 12500 → 12500 | 12500 → 12500 |  |
+| `encode-pipeline-h264-1080p.json` | `frame_bytes_d8` | 600 → 600 | 12500 → 12500 | 12500 → 12500 |  |
+| `encode-pipeline-h264-3k.json` | `encode_latency_ms_d1` | 600 → 600 | 6.663 → 6.816 | 7.957 → 15.508 |  |
+| `encode-pipeline-h264-3k.json` | `encode_latency_ms_d2` | 600 → 600 | 6.669 → 6.841 | 7.925 → 8.892 |  |
+| `encode-pipeline-h264-3k.json` | `encode_latency_ms_d4` | 600 → 600 | 6.585 → 6.814 | 7.903 → 8.517 |  |
+| `encode-pipeline-h264-3k.json` | `encode_latency_ms_d8` | 600 → 600 | 6.568 → 6.788 | 7.456 → 9.149 |  |
+| `encode-pipeline-h264-3k.json` | `encode_submit_ms_d1` | 600 → 600 | 0.936 → 0.749 | 1.63 → 1.492 |  |
+| `encode-pipeline-h264-3k.json` | `encode_submit_ms_d2` | 600 → 600 | 0.935 → 0.739 **-21%** | 1.674 → 1.471 |  |
+| `encode-pipeline-h264-3k.json` | `encode_submit_ms_d4` | 600 → 600 | 0.941 → 0.773 | 1.763 → 1.676 |  |
+| `encode-pipeline-h264-3k.json` | `encode_submit_ms_d8` | 600 → 600 | 0.908 → 0.752 | 1.528 → 1.463 |  |
+| `encode-pipeline-h264-3k.json` | `frame_bytes_d1` | 600 → 600 | 31248 → 31248 | 31250 → 31250 |  |
+| `encode-pipeline-h264-3k.json` | `frame_bytes_d2` | 600 → 600 | 31248 → 31248 | 31250 → 31250 |  |
+| `encode-pipeline-h264-3k.json` | `frame_bytes_d4` | 600 → 600 | 31248 → 31248 | 31250 → 31250 |  |
+| `encode-pipeline-h264-3k.json` | `frame_bytes_d8` | 600 → 600 | 31248 → 31248 | 31250 → 31250 |  |
+| `encode-pipeline-h264-4k.json` | `encode_latency_ms_d1` | 600 → 600 | 8.876 → 9.2 | 9.949 → 12.25 |  |
+| `encode-pipeline-h264-4k.json` | `encode_latency_ms_d2` | 600 → 600 | 8.878 → 9.207 | 9.74 → 11.419 |  |
+| `encode-pipeline-h264-4k.json` | `encode_latency_ms_d4` | 600 → 600 | 8.905 → 9.245 | 9.791 → 10.869 |  |
+| `encode-pipeline-h264-4k.json` | `encode_latency_ms_d8` | 600 → 600 | 8.936 → 9.233 | 9.83 → 11.341 |  |
+| `encode-pipeline-h264-4k.json` | `encode_submit_ms_d1` | 600 → 600 | 1.047 → 0.812 **-22%** | 1.714 → 1.575 |  |
+| `encode-pipeline-h264-4k.json` | `encode_submit_ms_d2` | 600 → 600 | 1.044 → 0.786 **-25%** | 1.592 → 1.582 |  |
+| `encode-pipeline-h264-4k.json` | `encode_submit_ms_d4` | 600 → 600 | 1.046 → 0.78 **-25%** | 1.768 → 1.43 |  |
+| `encode-pipeline-h264-4k.json` | `encode_submit_ms_d8` | 600 → 600 | 1.094 → 0.835 **-24%** | 1.742 → 1.536 |  |
+| `encode-pipeline-h264-4k.json` | `frame_bytes_d1` | 600 → 600 | 62498 → 62498 | 62500 → 62500 |  |
+| `encode-pipeline-h264-4k.json` | `frame_bytes_d2` | 600 → 600 | 62498 → 62498 | 62500 → 62500 |  |
+| `encode-pipeline-h264-4k.json` | `frame_bytes_d4` | 600 → 600 | 62498 → 62498 | 62500 → 62500 |  |
+| `encode-pipeline-h264-4k.json` | `frame_bytes_d8` | 600 → 600 | 62498 → 62498 | 62500 → 62500 |  |
+| `encode-pipeline-hevc-1080p.json` | `encode_latency_ms_d1` | 600 → 600 | 4.28 → 4.451 | 8.387 → 7.324 |  |
+| `encode-pipeline-hevc-1080p.json` | `encode_latency_ms_d2` | 600 → 600 | 4.203 → 4.279 | 5.68 → 5.615 |  |
+| `encode-pipeline-hevc-1080p.json` | `encode_latency_ms_d4` | 600 → 600 | 4.181 → 4.302 | 5.681 → 5.957 |  |
+| `encode-pipeline-hevc-1080p.json` | `encode_latency_ms_d8` | 600 → 600 | 4.232 → 5.354 **+26%** | 6.495 → 7.233 |  |
+| `encode-pipeline-hevc-1080p.json` | `encode_submit_ms_d1` | 600 → 600 | 0.938 → 0.837 | 2.018 → 1.559 |  |
+| `encode-pipeline-hevc-1080p.json` | `encode_submit_ms_d2` | 600 → 600 | 0.909 → 0.886 | 1.739 → 1.772 |  |
+| `encode-pipeline-hevc-1080p.json` | `encode_submit_ms_d4` | 600 → 600 | 0.876 → 0.903 | 1.678 → 1.768 |  |
+| `encode-pipeline-hevc-1080p.json` | `encode_submit_ms_d8` | 600 → 600 | 0.918 → 0.958 | 1.847 → 1.75 |  |
+| `encode-pipeline-hevc-1080p.json` | `frame_bytes_d1` | 600 → 600 | 12500 → 12500 | 12500 → 12500 |  |
+| `encode-pipeline-hevc-1080p.json` | `frame_bytes_d2` | 600 → 600 | 12500 → 12500 | 12500 → 12500 |  |
+| `encode-pipeline-hevc-1080p.json` | `frame_bytes_d4` | 600 → 600 | 12500 → 12500 | 12500 → 12500 |  |
+| `encode-pipeline-hevc-1080p.json` | `frame_bytes_d8` | 600 → 600 | 12500 → 12500 | 12500 → 12500 |  |
+| `encode-pipeline-hevc-3k.json` | `encode_latency_ms_d1` | 600 → 600 | 6.481 → 6.909 | 13.411 → 15.404 |  |
+| `encode-pipeline-hevc-3k.json` | `encode_latency_ms_d2` | 600 → 600 | 6.833 → 6.88 | 9.996 → 8.933 |  |
+| `encode-pipeline-hevc-3k.json` | `encode_latency_ms_d4` | 600 → 600 | 6.881 → 6.898 | 8.285 → 9.068 |  |
+| `encode-pipeline-hevc-3k.json` | `encode_latency_ms_d8` | 600 → 600 | 6.724 → 6.883 | 8.206 → 9.141 |  |
+| `encode-pipeline-hevc-3k.json` | `encode_submit_ms_d1` | 600 → 600 | 0.625 → 1.047 **+68%** | 1.413 → 2.119 |  |
+| `encode-pipeline-hevc-3k.json` | `encode_submit_ms_d2` | 600 → 600 | 0.803 → 1.009 **+26%** | 3.993 → 1.978 |  |
+| `encode-pipeline-hevc-3k.json` | `encode_submit_ms_d4` | 600 → 600 | 1.036 → 1.033 | 1.739 → 2.132 |  |
+| `encode-pipeline-hevc-3k.json` | `encode_submit_ms_d8` | 600 → 600 | 0.876 → 1.034 | 1.533 → 2.169 |  |
+| `encode-pipeline-hevc-3k.json` | `frame_bytes_d1` | 600 → 600 | 31248 → 31248 | 31252 → 31252 |  |
+| `encode-pipeline-hevc-3k.json` | `frame_bytes_d2` | 600 → 600 | 31248 → 31248 | 31252 → 31252 |  |
+| `encode-pipeline-hevc-3k.json` | `frame_bytes_d4` | 600 → 600 | 31248 → 31248 | 31252 → 31252 |  |
+| `encode-pipeline-hevc-3k.json` | `frame_bytes_d8` | 600 → 600 | 31248 → 31248 | 31252 → 31252 |  |
+| `encode-pipeline-hevc-4k.json` | `encode_latency_ms_d1` | 600 → 600 | 9.272 → 9.334 | 12.362 → 12.885 |  |
+| `encode-pipeline-hevc-4k.json` | `encode_latency_ms_d2` | 600 → 600 | 9.024 → 9.305 | 11.524 → 11.597 |  |
+| `encode-pipeline-hevc-4k.json` | `encode_latency_ms_d4` | 600 → 600 | 9.404 → 9.449 | 11.236 → 11.79 |  |
+| `encode-pipeline-hevc-4k.json` | `encode_latency_ms_d8` | 600 → 600 | 9.336 → 9.408 | 11.627 → 11.879 |  |
+| `encode-pipeline-hevc-4k.json` | `encode_submit_ms_d1` | 600 → 600 | 0.948 → 1.026 | 1.63 → 2.137 |  |
+| `encode-pipeline-hevc-4k.json` | `encode_submit_ms_d2` | 600 → 600 | 0.913 → 1.046 | 1.507 → 2.141 |  |
+| `encode-pipeline-hevc-4k.json` | `encode_submit_ms_d4` | 600 → 600 | 0.998 → 1.126 | 1.606 → 2.271 |  |
+| `encode-pipeline-hevc-4k.json` | `encode_submit_ms_d8` | 600 → 600 | 0.999 → 1.123 | 1.638 → 2.349 |  |
+| `encode-pipeline-hevc-4k.json` | `frame_bytes_d1` | 600 → 600 | 62500 → 62500 | 62500 → 62500 |  |
+| `encode-pipeline-hevc-4k.json` | `frame_bytes_d2` | 600 → 600 | 62500 → 62500 | 62500 → 62500 |  |
+| `encode-pipeline-hevc-4k.json` | `frame_bytes_d4` | 600 → 600 | 62500 → 62500 | 62500 → 62500 |  |
+| `encode-pipeline-hevc-4k.json` | `frame_bytes_d8` | 600 → 600 | 62500 → 62500 | 62500 → 62500 |  |
+| `present-d3d11.json` | `present_call_ms` | 600 → 600 | 0.908 → 0.908 | 1.33 → 1.33 | 复测受阻：会话锁屏 |
+| `present-d3d11.json` | `present_import_ms` | 600 → 600 | 0.705 → 0.705 | 1.077 → 1.077 | 复测受阻：会话锁屏 |
+| `present-d3d11.json` | `present_interval_ms` | 599 → 599 | 5.312 → 5.312 | 9.793 → 9.793 | 复测受阻：会话锁屏 |
+| `present-d3d11.json` | `present_submit_ms` | 600 → 600 | 0.189 → 0.189 | 0.34 → 0.34 | 复测受阻：会话锁屏 |
+| `present-wgpu-slint.json` | `present_call_ms` | 600 → 600 | 0.623 → 0.623 | 1.992 → 1.992 | 复测受阻：会话锁屏 |
+| `present-wgpu-slint.json` | `present_import_ms` | 600 → 600 | 0.619 → 0.619 | 1.989 → 1.989 | 复测受阻：会话锁屏 |
+| `present-wgpu-slint.json` | `present_interval_ms` | 599 → 599 | 4.962 → 4.962 | 7.678 → 7.678 | 复测受阻：会话锁屏 |
+| `present-wgpu-slint.json` | `present_submit_ms` | 600 → 600 | 0.001 → 0.001 | 0.002 → 0.002 | 复测受阻：会话锁屏 |
+| `synthetic-1080p.json` | `readback_bgra_ms` | 600 → 600 | 6.098 → 9.188 **+51%** | 8.927 → 12.538 |  |
+| `synthetic-1080p.json` | `readback_nv12_ms` | 600 → 600 | 2.672 → 4.064 **+52%** | 4.362 → 5.526 |  |
+| `synthetic-1080p.json` | `upload_bgra_ms` | 600 → 600 | 0.816 → 1.378 **+69%** | 1.356 → 1.876 |  |
+| `synthetic-3k.json` | `readback_bgra_ms` | 600 → 600 | 13.339 → 19.552 **+47%** | 18.712 → 24.809 |  |
+| `synthetic-3k.json` | `readback_nv12_ms` | 600 → 600 | 6.319 → 8.886 **+41%** | 8.878 → 11.823 |  |
+| `synthetic-3k.json` | `upload_bgra_ms` | 600 → 600 | 4.705 → 6.861 **+46%** | 6.802 → 8.246 |  |
+| `synthetic-4k.json` | `readback_bgra_ms` | 600 → 600 | 17.941 → 26.534 **+48%** | 26.098 → 32.051 |  |
+| `synthetic-4k.json` | `readback_nv12_ms` | 600 → 600 | 8.465 → 12.536 **+48%** | 12.298 → 15.547 |  |
+| `synthetic-4k.json` | `upload_bgra_ms` | 600 → 600 | 6.334 → 9.609 **+52%** | 9.374 → 11.43 |  |
+
+### 安静窗口证据（修正后检查器 v3 的时间戳；每次运行前重新验证）
+
+| 运行 | QUIET 时刻 | 结果 |
+|---|---|---|
+| R2-synthetic-1080p | 16:37:22 | 入库 |
+| R2-synthetic-3k | 16:38:53 | 入库 |
+| R2-synthetic-4k | 16:40:42 | 入库 |
+| R2-convert-1080p | 16:42:47 | 入库 |
+| R2-convert-3k | 16:44:13 | 入库 |
+| R2-convert-2560x1600 | 16:45:36 | 入库 |
+| R2-encode-h264-1080p | 16:47:03 | 入库 |
+| R2-encode-h264-3k | 16:48:25 | 入库 |
+| R2-encode-h264-4k | 16:49:52 | 入库 |
+| R2-encode-hevc-1080p | 16:52:12 | 入库；16:50:47 轮询曾报 BUSY（外部 `media-loop.exe` PID 32428），脚本等其消失后才放行 |
+| R2-encode-hevc-3k | 16:53:51 | 入库 |
+| R2-encode-hevc-4k | 16:55:19 | 入库 |
+| R2-encode-pipeline-h264-1080p | 16:56:49 | 入库 |
+| R2-encode-pipeline-h264-3k | 16:58:17 | 入库 |
+| R2-encode-pipeline-h264-4k | 16:59:53 | 入库 |
+| R2-encode-pipeline-hevc-1080p | 17:01:39 | 入库 |
+| R2-encode-pipeline-hevc-3k | 17:03:11 | 入库 |
+| R2-encode-pipeline-hevc-4k | 17:04:48 | 入库 |
+| R2-encode-dump-1080p | 17:06:36 | 入库（dump 写 target/） |
+| R2-encode-dump-3k | 17:07:57 | 入库（dump 写 target/） |
+| R2-decode-h264-1080p | 17:09:25 | 入库 |
+| R2-decode-h264-3072x1920 | 17:10:42 | 入库 |
+| FB-capture-wgc | 19:42:46 | 锁屏尝试：15s 只收 3 帧，无效，JSON 回滚 |
+| FB-capture-wgc-tickfixed | 19:44:18 | 锁屏尝试：20s 只收 3 帧，无效，JSON 回滚 |
+| FB-capture-wgc-dwmflush | 19:45:53 | 锁屏尝试：20s 只收 3 帧，无效，JSON 回滚 |
+| FB-capture-dxgi | 19:47:33 | 锁屏尝试：`拒绝访问 (0x80070005)` |
+| FB-capture-dxgi-dwmflush | 19:48:51 | 锁屏尝试：`拒绝访问 (0x80070005)` |
+| FB-present-wgpu-slint | 19:50:06 | 锁屏尝试：跑完但锁屏桌面非验证窗口，数字未采纳，JSON 回滚 |
+| FB-present-d3d11 | 19:51:45 | 锁屏尝试：跑完但锁屏桌面非验证窗口，数字未采纳，JSON 回滚 |
+
+另记录：15:00–15:31 有一轮计算类运行，其前置检查被阳性对照证明是盲检（`tasklist /FO CSV` 在管道里看不到进程），该轮数字被 16:36–17:10 的 v3 复跑覆盖（两次复跑数值一致性也印证了机器上并无并发构建负载）。捕获窗口证据时还发现等待解锁的脚本曾误报 UNLOCKED（tasklist 偶发空输出），修正为"必须看到 explorer.exe 且 >100 行才算有效轮询"。
+
+### 测试结果（每条命令实际输出摘要）
+
+1. `cargo test -p media-loop -- --ignored dxgi_returns_none_on_static_screen`——共 3 次尝试（19:51 / 19:53 / 19:54，间隔约 1 分钟），**全部 FAILED**，同一原因：`DxgiCapture::new` 返回 `HRESULT(0x80070005) 拒绝访问`（锁屏的安全桌面禁止桌面复制）。这是环境限制（会话锁屏），不是代码缺陷；未通过的原因与 Task 5 结论 5 所述"待静默复测轮"一致，但静默复测轮同样被锁屏挡住。
+2. `cargo test -p media-loop -- --ignored frame_latency_is_sane`——FAILED：`只抓到 9 帧`（断言需 ≥60；锁屏下动画窗口不被合成，约 86 秒只收到 9 帧）。同一环境限制。
+3. `cargo test --workspace`——**通过**：全部 target 0 failed（非忽略测试共 7 个：3+1+2+1，全过）。
+4. `cargo test -p media-loop -- --ignored`（另用 `--no-fail-fast` 跑完整套）——13 个忽略测试中 **11 通过、2 失败**：color 1、encode 4、gpu 3、present 2（`d3d11_presenter_shows_frame`、`wgpu_slint_shows_frame_and_overlay`）、roundtrip 1 全过；失败的正是上面 capture.rs 的两个，原因均为锁屏环境。注意 present 相关测试在锁屏下通过，说明 present 路径不依赖被合成的桌面，但其测量数字仍按协议不计入本轮结论。
+
+### 读数（详见 task-r19-report）
+
+- 编解码与转换类在安静机器上普遍**变好**：`encode_submit_ms` -21%～-35%（h264/hevc 1080p、pipeline 3k/4k）、hevc `encode_latency_ms` -22%～-33%、`decode_latency_ms` -15%～-26%、`convert_gpu_ms` -25%～-31%。方向与"并发负载污染"假设一致。
+- synthetic 的 upload/readback **全体变慢 +41%～+69%**，且两轮复跑（盲检轮与 v3 轮）数值几乎一致——这是 12-16 与 12-17 之间真实的机器状态差异，不是负载抖动；最可能是 GPU 功率/时钟状态不同（前一轮四任务并行持续把 iGPU 顶在高频，本轮安静/锁屏下帧间降频，单帧带宽型操作付出升频代价），也不排除驱动或散热状态差异，需受控实验才能定论。encode-pipeline-h264-1080p 的 latency +30%～+43% 同方向。
+- frame_bytes 与 count 在所有模式上逐字节/逐帧一致，说明测量本身是稳定的。
+## iroh 探针：优先级、停止发送、数据报（Task 13）
+
+三个场景全部 `--release` 双进程跑在同一台机器的环回上（`network_label=loopback`，
+数字不能当成网络性能）。两进程共享同一系统时钟：单程延迟用消息体里的
+`spike_common::system_time_ms`（被控端写前打戳、控制端读后打戳），数据报 RTT 用
+控制端进程内 `Instant`。三个报告都记录了 `timer_resolution_1ms=true`
+（`timeBeginPeriod(1)`：tokio 定时器在 Windows 默认 ~15.6ms 粒度下会把 10ms/5ms/2ms
+的节奏拉长到 ~64Hz，探针全程把系统计时分辨率提到 1ms）。注：Task 12 的已提交数字
+是在未提高计时分辨率时测的（该守卫是进程级的，2026-12-17 才加入）；那三个场景
+没有 <16ms 的定时器节奏，影响可忽略。每轮测量前用 tasklist 确认
+60 秒无 cargo.exe/rustc.exe/iroh-probe.exe/media-loop*.exe（15s 轮询），运行期间复查
+均为 0。
+
+### 1) 流优先级（priority）
+
+命令（host 先启动）：
+
+```text
+target\release\iroh-probe.exe host --addr-out target/host.addr --relay disabled --scenario priority
+target\release\iroh-probe.exe ctrl --addr-file target/host.addr --relay disabled priority --bulk-streams 8 --seconds 10 --out docs/spikes/reports/iroh-priority-loopback.json
+```
+
+被控端开 8 条 bulk 流灌满链路，另一条流每 10ms 发一条 64 字节消息
+（序号 + 发送时间戳），控制端算单程延迟；两轮各 ~990 个样本（count 996/986）：
+
+| 轮次 | p50 (ms) | p95 (ms) | mean (ms) | max (ms) |
+|---|---|---|---|---|
+| 全部默认优先级 | 1.983 | 7.693 | 2.700 | 23.529 |
+| 延迟流 `set_priority(10)` | 2.220 | 9.400 | 3.187 | 28.593 |
+
+**结论（按要求写明）：优先轮没有变好，反而一致地略差**（p95 比值 1.22；单独重复跑
+一轮复现同样方向：default p50 1.374/p95 5.531，prioritized p50 2.372/p95 10.595，
+排除了轮次顺序/温漂的解释——第一轮在热身后反而更快）。noq 1.7 的调度器语义是
+"高优先级流的排队数据总是先发"，但在这个 8 流饱和 + 环回 ~1.4Gbps 的条件下，
+`set_priority(10)` 没有降低 64B 消息的单程延迟。对 7.3 的影响：QUIC 流优先级
+不能指望零成本生效，媒体层必须准备在应用层自己做优先级排队（例如独立连接、
+或验证 `set_incremental`/`send_fairness` 等调度参数后再定）。**这个负结果只
+适用于本机环回；在 7.3 定稿前必须在限速（throttled）或真实网络上复查**——
+复查实验需要：一条有瓶颈的路径；两轮都施加高于链路速率的 bulk 负载，使发送端
+持续积压（permanently backlogged）；与本次相同的 ≥600 样本轮次；并把
+`network_label` 更新为真实网络标签。
+
+### 2) 停止发送（stop）
+
+命令：
+
+```text
+target\release\iroh-probe.exe host --addr-out target/host.addr --relay disabled --scenario stop
+target\release\iroh-probe.exe ctrl --addr-file target/host.addr --relay disabled stop --frame-bytes 262144 --seconds 10 --out docs/spikes/reports/iroh-stop-loopback.json
+```
+
+被控端每 5ms 开一条新流发一帧（8 字节帧号头 + 262136 字节填充，共 262144），
+控制端只读 8 字节头，对序号小于最新的流调 `stop(0)`。stop 轮共开 1998 帧，
+1997 帧被停（只有最后一帧没被停），0 帧"写完才被停"。
+
+- stop→`stopped()` 观察延迟（控制端调 stop 的时间戳 → 被控端 `stopped()`
+  完成的时间戳，共享时钟）：count 1997，**p50 0.354ms，p95 1.486ms**，
+  mean 0.514ms，max 6.132ms。
+- 字节节省：stop 轮被控端实际写出 21.9%（按 8KiB 分块计数；快照在最后一帧
+  排空之前，是下界），**bytes_saved_percent = 78.1**。对照轮（不停止，控制端
+  必须整读每一帧）：1998/1998 帧全部写满，written_percent = 100.0——不停止的
+  代价就是每一帧都要推完。
+- 未被停止的流完整到达：**true**（stop 轮最后一帧 262144 字节全部到达且逐字节
+  校验通过；对照轮 1998/1998 帧完整）。
+
+**结论**：停止发送在环回上"迟到作废"成立——过时帧的 `stopped()` 亚毫秒级到达
+发送端，78% 的字节根本没上线路，且不影响的帧完好无损。7.3 的停止发送设计
+可以按计划推进。
+
+### 3) 数据报（datagram）
+
+命令：
+
+```text
+target\release\iroh-probe.exe host --addr-out target/host.addr --relay disabled --scenario datagram
+target\release\iroh-probe.exe ctrl --addr-file target/host.addr --relay disabled datagram --msgs-per-sec 500 --seconds 10 --out docs/spikes/reports/iroh-datagram-loopback.json
+```
+
+**API 确认：iroh 1.7 的 `Connection` 直接暴露 `send_datagram(Bytes)` /
+`read_datagram()`（还有 `send_datagram_wait`/`read_many_datagrams`/
+`max_datagram_size`），默认开启**——传输配置里 noq 默认
+`datagram_receive_buffer_size = Some(…)`；探测到的 `max_datagram_size()` 是
+**由路径 MTU 推导、随路径和运行变化的值**：两次环回运行分别测得 1414 和 1162；
+真实路径上通常更小（≈1200），鼠标轨迹数据报的载荷预算要按 ~1200 留。
+无需额外传输配置即可使用。因此走数据报 ping-pong（500 msg/s，64 字节，
+被控端原样回显），RTT 用控制端进程内 `Instant` 计时：
+
+- RTT：count 4992（10 秒窗口内实际发出的全部 4992 条都收到回显并被计时），
+  **p50 0.324ms，p95 1.277ms**，mean 0.441ms，max 4.522ms。（该报告 JSON 在
+  fix round 1 中随 note 文案更新重新生成过；重测数字与首轮同量级。）
+- 丢包：0/4992（环回），本地 `send_datagram` 无失败。
+
+**结论**：iroh 1.7 数据报可用且环回 RTT 亚毫秒级，鼠标轨迹可以直接走
+`send_datagram`；不需要回退到"每条消息一条流"的方案
+（该回退路径已实现：`StreamPerMessage`，仅在 `max_datagram_size()=None` 时启用；
+**本机未执行，未验证**）。
