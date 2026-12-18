@@ -215,3 +215,25 @@ async fn render_done_feeds_glass_to_glass() {
     );
     receiver.stop();
 }
+
+#[tokio::test]
+async fn stop_and_join_return_on_an_open_idle_connection() {
+    let (remote, session) = connected_pair().await;
+    let receiver = run_receiver(
+        session.clone(),
+        decoder(),
+        FakePresenter::default(),
+        ReceiverConfig::default(),
+    )
+    .unwrap();
+    // 两帧之后静音：连接一直开着，accept 任务会停在等下一条流上
+    send(&remote, 0, true).await;
+    send(&remote, 1, false).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    receiver.stop();
+    // 不 .unwrap() 外层 timeout：到点是 Err(Elapsed)，unwrap 会 panic
+    match tokio::time::timeout(Duration::from_secs(3), receiver.join()).await {
+        Ok(result) => assert_eq!(result, Ok(()), "join reported: {result:?}"),
+        Err(_) => panic!("receiver.join() did not return within 3s on an idle open connection"),
+    }
+}
