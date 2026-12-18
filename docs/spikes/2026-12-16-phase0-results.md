@@ -468,3 +468,51 @@ target\release\iroh-probe.exe ctrl --addr-file target/host.addr --relay disabled
 `send_datagram`；不需要回退到"每条消息一条流"的方案
 （该回退路径已实现：`StreamPerMessage`，仅在 `max_datagram_size()=None` 时启用；
 **本机未执行，未验证**）。
+
+## Task 11：媒体回路总测（--mode loop，2026-12-17）
+
+新增 `--mode loop`：每帧抓屏（或合成源）→ VideoProcessor 转 NV12 → MF 硬编
+（单帧在飞）→ MF 硬解（环内等出）→ 上屏，每帧六个时间戳、逐环取差。真实
+抓屏行 capture-paced；合成源行按 R24 以 60fps Instant deadline 自 pacing，
+并按 R28 用 11 张预生成、预上传的图案纹理轮转（逐帧生成+上传的替代方案实测
+~41ms/4K 帧 ≈ 24fps，是测试源的成本而非链路的成本）。实现说明：异步 inbox
+解码器 `ProcessInput` 后 ~2ms 才发 HaveOutput，paced 循环必须环内等待
+（给 `MfDecoder` 加了对称的 `wait_output`，不改既有路径），否则解码环节整体
+偏大一个帧间隔（修前 19.3ms → 修后 2.1ms p50）。
+
+矩阵（每行 60s，release，验证过的安静窗口 + 解锁桌面，直跑 exe；
+1080p 6000 kbit/s、3K 15000、4K 30000，gop 30；格式 p50/p95，ms）：
+
+| 行 | 帧/60s | total_ms | capture | convert | encode | decode | present |
+|---|---|---|---|---|---|---|---|
+| dxgi→d3d11 h264 1080p | 3596 (59.9fps) | **14.122 / 25.984** | 0.688 | 1.849 | 8.582 | 1.818 | 1.197 |
+| dxgi→wgpu-slint h264 1080p | 3600 (59.8fps) | **13.709 / 16.737** | 0.587 | 1.673 | 9.085 | 1.783 | 0.634 |
+| wgc→d3d11 h264 1080p（对照） | 3096 (51.6fps) | 时间戳伪影* | 0* | 0* | 5.093 | 2.034 | 1.325 |
+| dxgi→wgpu-slint h264 3k | 1612 (26.9fps) | 34.152 / 66.771 | 10.739 | 11.537 | 19.522 | 2.123 | 0.769 |
+| dxgi→d3d11 h264 3k | 2842 (47.3fps) | 24.444 / 35.737 | 10.805 | 11.512 | 10.358 | 1.918 | 1.089 |
+| syn→wgpu-slint h264 4k | 2932 (48.9fps) | 19.995 / 26.691 | — | — | 9.963 | 2.092 | 7.517 |
+| syn→d3d11 h264 4k | 3600 (60.0fps) | **12.146 / 13.475** | — | — | 8.700 | 2.206 | 1.058 |
+| syn→d3d11 hevc 4k | 未验证 | `no Hevc decoder MFT found for the render GPU (adapter hardware list and inbox/Store decoder list are both empty)` | | | | | |
+
+\* wgc 行 captured_at 来自 SystemRelativeTime，3096 帧里 3095 帧晚于收到，
+capture_latency/convert_submit/total_ms 从收到之后才起算（时间戳伪影），
+只作节奏对照。3K 两行与 4K wgpu 行未到 60fps：串行 depth-1 链处理时间
+（3K ≈ 20.5ms、Slint 4K present 7.5ms + 渲染争用）超 16.7ms 帧预算。
+
+通过标准判定（0.2 原型 A）：1080p60 ≤ 15ms **达标**（14.122 / 13.709ms p50，
+均 ~60fps，zero_copy=true）；4K60 合成源 ≤ 25ms **达标**（12.146ms p50
+@60fps，zero_copy=true；Slint 上屏 19.995ms p50 但 48.9fps）；两条路径的
+延迟与代码量**有记录**（wgpu/Slint 704 行 vs d3d11 430 行专有代码）。结论
+详见 `docs/spikes/2026-12-16-spike-a-media-loop.md`。
+
+```bash
+./target/release/media-loop.exe --mode loop --source dxgi --present wgpu-slint --codec h264 --width 1920 --height 1080 --seconds 60 --gop 30 --bitrate-kbps 6000  --out docs/spikes/reports/loop-dxgi-wgpu-slint-h264-1080p.json
+./target/release/media-loop.exe --mode loop --source dxgi --present d3d11      --codec h264 --width 1920 --height 1080 --seconds 60 --gop 30 --bitrate-kbps 6000  --out docs/spikes/reports/loop-dxgi-d3d11-h264-1080p.json
+./target/release/media-loop.exe --mode loop --source dxgi --present wgpu-slint --codec h264 --width 3072 --height 1920 --seconds 60 --gop 30 --bitrate-kbps 15000 --out docs/spikes/reports/loop-dxgi-wgpu-slint-h264-3k.json
+./target/release/media-loop.exe --mode loop --source dxgi --present d3d11      --codec h264 --width 3072 --height 1920 --seconds 60 --gop 30 --bitrate-kbps 15000 --out docs/spikes/reports/loop-dxgi-d3d11-h264-3k.json
+./target/release/media-loop.exe --mode loop --source synthetic --present wgpu-slint --codec h264 --width 3840 --height 2160 --seconds 60 --gop 30 --bitrate-kbps 30000 --out docs/spikes/reports/loop-syn-wgpu-slint-h264-4k.json
+./target/release/media-loop.exe --mode loop --source synthetic --present d3d11      --codec h264 --width 3840 --height 2160 --seconds 60 --gop 30 --bitrate-kbps 30000 --out docs/spikes/reports/loop-syn-d3d11-h264-4k.json
+./target/release/media-loop.exe --mode loop --source wgc       --present d3d11      --codec h264 --width 1920 --height 1080 --seconds 60 --gop 30 --bitrate-kbps 6000  --out docs/spikes/reports/loop-wgc-d3d11-h264-1080p.json
+./target/release/media-loop.exe --mode loop --source synthetic --present d3d11      --codec hevc --width 3840 --height 2160 --seconds 60 --gop 30 --bitrate-kbps 30000  # 失败：无 HEVC 解码器（未验证）
+```
+
