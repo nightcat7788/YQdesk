@@ -14,6 +14,8 @@ pub mod color;
 #[cfg(windows)]
 pub mod decoder;
 #[cfg(windows)]
+pub mod dpi;
+#[cfg(windows)]
 pub mod encoder;
 #[cfg(windows)]
 pub mod gpu;
@@ -21,6 +23,10 @@ pub mod gpu;
 pub mod gpu_wait;
 #[cfg(windows)]
 pub mod imgutil;
+#[cfg(windows)]
+pub mod present;
+#[cfg(windows)]
+pub mod slint_ui;
 #[cfg(windows)]
 pub mod synth;
 #[cfg(windows)]

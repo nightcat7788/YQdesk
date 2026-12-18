@@ -1,0 +1,182 @@
+//! The Slint present path end to end on a real desktop: a window fed by
+//! [`SlintPresenter`] through the [`VideoBridge`] ([`VideoView`]) shows 60
+//! synthetic NV12 frames and reports a (submit, render-done) pair for each
+//! frame that actually made it through a render pass. Ignored by default;
+//! run with `cargo test -p yq-platform-windows --test present -- --ignored`
+//! on an unlocked desktop with a GPU.
+
+use std::sync::mpsc::channel;
+use std::time::Duration;
+
+use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_FLAG, D3D11_RESOURCE_MISC_FLAG};
+use yq_core::platform::Presenter;
+use yq_platform_windows::dpi::enable_per_monitor_v2;
+use yq_platform_windows::gpu::{create_nv12_texture, pick_render_gpu, upload_bytes};
+use yq_platform_windows::present::{ImportRoute, SlintPresenter};
+use yq_platform_windows::slint_ui::{UiHandle, VideoView};
+use yq_platform_windows::synth::make_nv12_pattern;
+use yq_platform_windows::texture::WinTexture;
+
+slint::slint! {
+    #[edition = "1.19"]
+    export component PresentTestWindow inherits Window {
+        title: "YQdesk task-14 present test";
+        background: black;
+        in property <image> frame;
+        in property <string> stats;
+
+        Image {
+            source: root.frame;
+            width: 100%;
+            height: 100%;
+        }
+    }
+}
+
+/// The UI thread's handle: a `slint::Weak` because Slint components are not
+/// `Send` and [`UiHandle`] is. While the window is visible Slint holds the
+/// strong reference that keeps the component alive; `shutdown` runs on the
+/// event loop thread, where the upgrade works, and hides the window.
+struct TestWindow {
+    weak: slint::Weak<PresentTestWindow>,
+}
+
+impl UiHandle for TestWindow {
+    fn shutdown(&self) {
+        if let Some(ui) = self.weak.upgrade() {
+            let _ = ui.hide();
+        }
+    }
+}
+
+#[test]
+#[ignore = "需要桌面会话和显卡"]
+fn presenter_shows_frames_through_the_shared_handle() {
+    // DPI 感知必须发生在任何窗口创建之前；物理像素的窗口尺寸才等于
+    // .slint 窗口的真实尺寸。
+    enable_per_monitor_v2().unwrap();
+    let (w, h) = (1280u32, 720u32);
+    let frames = 60u32;
+    let gpu = pick_render_gpu().unwrap();
+    let (none, misc) = (D3D11_BIND_FLAG(0), D3D11_RESOURCE_MISC_FLAG(0));
+    let nv12 = create_nv12_texture(&gpu.device, w, h, none, misc).unwrap();
+
+    // The frame feed runs on the event loop thread (a `slint::Timer` fires
+    // there), but `SlintPresenter` must end up back on the test thread for
+    // the assertions, so the timer hands it back through this channel once
+    // all 60 frames are submitted.
+    let (done_tx, done_rx) = channel::<Result<SlintPresenter, String>>();
+    let gpu_for_ui = gpu.clone();
+    let ui_thread = yq_platform_windows::slint_ui::spawn_ui_thread(&gpu, move |globals| {
+        let ui = PresentTestWindow::new().map_err(|e| format!("component: {e}"))?;
+        // 窗口尺寸用物理像素：开了每显示器 DPI 感知后，.slint 的
+        // width/height 逻辑像素和物理像素不相等。
+        ui.window()
+            .set_size(slint::WindowSize::Physical(slint::PhysicalSize {
+                width: w,
+                height: h,
+            }));
+        let weak = ui.as_weak();
+        let show_frame = move |img: slint::Image| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_frame(img);
+                ui.window().request_redraw();
+            }
+        };
+        let weak = ui.as_weak();
+        let set_stats = move |text: String| {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_stats(text.into());
+            }
+        };
+        ui.show().map_err(|e| format!("show: {e}"))?;
+
+        let video_view = VideoView::new(ui.window(), show_frame, set_stats);
+        let mut presenter = Some(
+            SlintPresenter::new(
+                &gpu_for_ui,
+                globals.device.clone(),
+                globals.queue.clone(),
+                w,
+                h,
+                Box::new(video_view),
+            )
+            .map_err(|e| format!("SlintPresenter: {e}"))?,
+        );
+
+        let timer = slint::Timer::default();
+        let mut frame_no = 0u32;
+        timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(16),
+            move || {
+                // The presenter was handed back after the last frame: nothing
+                // left to do until the test thread shuts the window down.
+                if frame_no >= frames {
+                    return;
+                }
+                frame_no += 1;
+                {
+                    let Some(presenter) = presenter.as_mut() else {
+                        return;
+                    };
+                    let pattern = make_nv12_pattern(w, h, frame_no);
+                    if let Err(e) = upload_bytes(&gpu_for_ui.context, &nv12, &pattern, w as usize) {
+                        let _ = done_tx.send(Err(format!("frame {frame_no} upload: {e}")));
+                        return;
+                    }
+                    let tex = WinTexture::new(nv12.clone()).as_video_texture();
+                    if let Err(e) = Presenter::present(presenter, &tex) {
+                        let _ = done_tx.send(Err(format!("frame {frame_no} present: {e}")));
+                        return;
+                    }
+                }
+                if frame_no == frames
+                    && let Some(presenter) = presenter.take()
+                {
+                    let _ = done_tx.send(Ok(presenter));
+                }
+            },
+        );
+
+        // The strong `ui` handle is dropped when `build` returns; the shown
+        // window keeps the component alive until `shutdown` hides it.
+        Ok(Box::new(TestWindow { weak: ui.as_weak() }) as Box<dyn UiHandle>)
+    })
+    .unwrap();
+    ui_thread.wait_started(Duration::from_secs(15)).unwrap();
+
+    let mut presenter = match done_rx.recv_timeout(Duration::from_secs(60)) {
+        Ok(Ok(presenter)) => presenter,
+        Ok(Err(e)) => panic!("frame feed failed: {e}"),
+        Err(e) => panic!("frame feed channel: {e}"),
+    };
+
+    // The last frame's render pass may still be in flight when the timer
+    // hands the presenter back; give it a moment before draining.
+    std::thread::sleep(Duration::from_millis(300));
+
+    assert_eq!(
+        presenter.route(),
+        ImportRoute::HalDx12Shared,
+        "本机走共享 NT 句柄路线（第 0 步已证实）；换机器这条断言可能要改"
+    );
+    let mut rendered = Vec::new();
+    while let Some(pair) = presenter.take_rendered() {
+        rendered.push(pair);
+    }
+    assert!(
+        rendered.len() >= 5,
+        "only {} frames were rendered",
+        rendered.len()
+    );
+    for (submitted, done) in &rendered {
+        assert!(
+            done.saturating_sub(*submitted) < 100_000_000,
+            "render confirmed {done} - submitted {submitted} ns later"
+        );
+    }
+
+    ui_thread.shutdown();
+    ui_thread.join().unwrap();
+}
