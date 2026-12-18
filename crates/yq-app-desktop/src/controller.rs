@@ -32,7 +32,7 @@ use yq_platform_windows::media::controller_decoder_on;
 use yq_platform_windows::present::{SlintPresenter, VideoBridge};
 use yq_platform_windows::slint_ui::{UiGlobals, UiHandle, VideoView};
 
-use crate::controlled::{NoCleanup, UiHost, with_ui_teardown};
+use crate::controlled::{UiHost, with_ui_teardown};
 use crate::ui::StreamWindowHandle;
 use crate::{AppError, ControllerOpts};
 
@@ -45,6 +45,22 @@ const TEARDOWN_BOUND: Duration = Duration::from_secs(3);
 const ERROR_WINDOW_STAY: Duration = Duration::from_secs(3);
 /// 浮层刷新间隔。
 const STATS_INTERVAL: Duration = Duration::from_millis(200);
+
+/// 界面收尾句柄：退出事件循环前先把窗口藏起来（与基准的
+/// `BenchWindowHandle` 同一收尾）。窗口带着在制的交换链内容被销毁会让
+/// Slint 上下文（含 wgpu 设备/队列）在线程本地析构里的销毁在显卡被对端
+/// 占用时拖到秒级（测得 ≥3 s，窗口先藏则 ~0.1 s）；先藏窗口就是让销毁
+/// 发生在合成器不再引用它之后。闭包在事件循环线程上跑（`shutdown` 由
+/// [`UiThread`] 的定时器在那条线程上调），持有 `slint::Weak`（`Send`）。
+struct HideStreamWindowOnShutdown {
+    hide: std::sync::Arc<dyn Fn() + Send + Sync>,
+}
+
+impl UiHandle for HideStreamWindowOnShutdown {
+    fn shutdown(&self) {
+        (self.hide)();
+    }
+}
 
 /// 界面线程交回所有者的东西：窗口句柄、Slint 渲染所用的 wgpu 设备/队列
 /// （presenter 必须建在同一个设备上）、以及必须在界面线程上创建的 [`VideoView`]。
@@ -273,6 +289,16 @@ async fn drive_receiver(
             }
         }
     };
+    // 离开条件的时刻是收尾计时的起点（日志落标准错误，信息级）。
+    tracing::info!(
+        reason = match &leaving {
+            Leaving::FirstFrame(_) => "first frame",
+            Leaving::UiGone => "window closed",
+            Leaving::ConnectionClosed => "connection ended",
+            Leaving::ReceiverStopped => "receiver stopped",
+        },
+        "leave condition reached; tearing down"
+    );
 
     // 收尾顺序（brief）：`stop()` → 有界 `join()`。Err（含超时）一律按管线
     // 失败处理；干净收场按离开原因结束。
@@ -366,11 +392,17 @@ fn build_ui(
         .ok_or_else(|| "串流窗口组件已被丢弃".to_string())?;
     let view = VideoView::new(component.window(), show_frame, set_stats);
 
+    let weak = window.component();
+    let hide = std::sync::Arc::new(move || {
+        if let Some(ui) = weak.upgrade() {
+            let _ = ui.hide();
+        }
+    });
     let _ = ui_tx.send(UiHandoff {
         window,
         device: globals.device.clone(),
         queue: globals.queue.clone(),
         view: Box::new(view),
     });
-    Ok(Box::new(NoCleanup))
+    Ok(Box::new(HideStreamWindowOnShutdown { hide }))
 }

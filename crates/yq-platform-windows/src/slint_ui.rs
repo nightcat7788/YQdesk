@@ -187,6 +187,45 @@ impl UiThread {
     }
 }
 
+/// Registers wgpu's snatch-lock trace thread-local on the calling thread
+/// *before* the first Slint call, by destroying one throwaway buffer (a
+/// `SnatchLock` operation).
+///
+/// Why: Slint keeps the `WGPUConfiguration::Manual` handed to
+/// `BackendSelector` (with our device and queue clones) inside its backend,
+/// and the backend lives in Slint's own thread-local on this thread —
+/// Slint 1.19.1 offers no API to tear that down inside the thread body
+/// (`i_slint_core::context::GLOBAL_CONTEXT` is a `thread_local!` OnceCell
+/// with no reset). So when this thread exits, the last reference to the
+/// wgpu queue is dropped *inside Slint's thread-local destructor*, and the
+/// queue's drop path enters wgpu's own thread-local
+/// (`wgpu_core::snatch::SNATCH_LOCK_TRACE`, compiled in for debug builds).
+/// std destroys thread-locals so that the most recently registered one goes
+/// first: without help, wgpu's local (registered at the first render) is
+/// already destroyed when Slint's context drops the queue, the access
+/// panics ("cannot access a Thread Local Storage value during or after
+/// destruction") and — because it happens inside a destructor — aborts the
+/// process (exit code 0xc0000409). Evidence: the `bench_loopback`
+/// controller child's `RUST_BACKTRACE=1` stack, ending
+/// `OnceCell<SlintContext>` dtor → `Rc<SlintContextInner>` → winit
+/// `Backend` → `SharedBackendData` → `RequestedGraphicsAPI` → wgpu
+/// `Queue` drop → `SnatchLock::read` → `LockTrace::enter` → AccessError.
+///
+/// Taking one snatch lock *here* registers wgpu's local before Slint's
+/// context exists, so at thread exit Slint's local is destroyed first (it
+/// drops the queue) while wgpu's local is still accessible — whichever of
+/// the two orders std uses, the registration order makes the access safe.
+fn register_wgpu_snatch_tls_early(device: &wgpu::Device) {
+    let probe = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("yqdesk ui-thread snatch-tls probe"),
+        size: 16,
+        usage: wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    probe.destroy();
+    drop(probe);
+}
+
 /// Spawns the Slint UI thread: it selects the Slint backend with the manual
 /// wgpu configuration from [`create_wgpu_manual`], calls `build` on that
 /// thread (the component must be created there, where `slint::Image` and
@@ -213,6 +252,9 @@ where
                 };
                 let setup = (|| -> Result<(), String> {
                     let globals = create_wgpu_manual(&gpu).map_err(|e| e.to_string())?;
+                    // Must run before `BackendSelector::select` creates
+                    // Slint's thread-local (see the function's doc).
+                    register_wgpu_snatch_tls_early(&globals.device);
                     slint::BackendSelector::new()
                         .require_wgpu_30(WGPUConfiguration::Manual {
                             instance: globals.instance.clone(),
