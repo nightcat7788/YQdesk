@@ -45,6 +45,7 @@ use crate::clock::monotonic_ns;
 use crate::media::slot::LatestSlot;
 use crate::platform::{Capture, CapturedFrame, CodedFrame, Encoder, PlatformError};
 use crate::protocol::{Codec, ControlMessage, FLAG_KEYFRAME, FrameHeader, SenderStats};
+use crate::stats::Samples;
 use crate::transport::controlled::ControlledSession;
 
 /// Every unit polls its slot or stop flag with this period: idle work stays at
@@ -171,15 +172,6 @@ fn lock_shared<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Median of a window's samples, in microseconds; `0` when the window is empty.
-fn p50_us(values: &mut [u64]) -> u32 {
-    if values.is_empty() {
-        return 0;
-    }
-    values.sort_unstable();
-    values[values.len() / 2] as u32
 }
 
 /// Starts the sender pipeline: five units that turn captured frames into
@@ -426,6 +418,17 @@ fn encode_loop<E: Encoder>(
         match encoder.encode(frame, keyframe) {
             Ok(bytes) => {
                 consecutive = 0;
+                // 强制关键帧只作用于它覆盖的第一帧：这一帧编码完就清除标记，
+                // 让周期节奏恢复（`keyframes` 也不再膨胀）。CAS 对着读到的值
+                // 比较——期间新到的 KeyframeRequest 不会被覆盖掉。
+                if seq >= forced_from {
+                    let _ = pipeline.force_key_from.compare_exchange(
+                        forced_from,
+                        u64::MAX,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    );
+                }
                 if keyframe {
                     pipeline.keyframes.fetch_add(1, Ordering::Relaxed);
                 }
@@ -562,12 +565,21 @@ async fn stats_task(
         }
 
         let now_ns = monotonic_ns();
+        // p50 用 crate 里现成的 Samples（线性插值百分位）计算；窗口里没有
+        // 样本就是 0。字段单位保持微秒。
         let (encode_us_p50, queue_us_p50) = {
             let mut stage = lock_shared(&pipeline.stage);
             stage.retain(|sample| now_ns.saturating_sub(sample.at_ns) <= WINDOW_NS);
-            let mut encodes: Vec<u64> = stage.iter().map(|sample| sample.encode_us).collect();
-            let mut queues: Vec<u64> = stage.iter().map(|sample| sample.queue_us).collect();
-            (p50_us(&mut encodes), p50_us(&mut queues))
+            let mut encodes = Samples::new();
+            let mut queues = Samples::new();
+            for sample in stage.iter() {
+                encodes.push(sample.encode_us as f64);
+                queues.push(sample.queue_us as f64);
+            }
+            (
+                encodes.percentile(50.0).unwrap_or(0.0) as u32,
+                queues.percentile(50.0).unwrap_or(0.0) as u32,
+            )
         };
         let sent_fps = {
             let mut times = lock_shared(&pipeline.write_times);

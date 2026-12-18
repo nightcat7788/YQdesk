@@ -170,7 +170,17 @@ async fn slow_reader_drops_the_oldest_unsent() {
 async fn keyframe_request_forces_the_next_frame_key() {
     let (remote, session) = connected_pair().await;
     let (capture, control) = FakeCapture::new(1920, 1080);
-    let sender = run_sender(remote, capture, encoder(), SenderConfig::default()).unwrap();
+    let sender = run_sender(
+        remote,
+        capture,
+        encoder(),
+        // 间隔 10：强制窗口清除后，能观察到周期关键帧在序号 10 恢复
+        SenderConfig {
+            keyframe_interval: 10,
+            ..SenderConfig::default()
+        },
+    )
+    .unwrap();
     for _ in 0..6 {
         control.push_frame();
         tokio::time::sleep(Duration::from_millis(16)).await;
@@ -183,20 +193,32 @@ async fn keyframe_request_forces_the_next_frame_key() {
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
-    for _ in 0..2 {
+    // 一路推到序号 10：6 是强制关键帧，7 不带（窗口只覆盖一帧），
+    // 下一个关键帧是周期性的 10——证明 force_key_from 已被清除
+    for _ in 0..5 {
         control.push_frame();
         tokio::time::sleep(Duration::from_millis(16)).await;
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    let rest = read_up_to(&session, 2, deadline).await;
-    assert_eq!(rest.len(), 2, "only {} frames arrived", rest.len());
-    let six = rest
-        .iter()
-        .find(|(seq, _)| *seq == 6)
-        .expect("frame 6 arrived");
+    let rest = read_up_to(&session, 5, deadline).await;
+    assert_eq!(rest.len(), 5, "only {} frames arrived", rest.len());
+    let flags = |seq: u64| {
+        rest.iter()
+            .find(|(s, _)| *s == seq)
+            .unwrap_or_else(|| panic!("frame {seq} arrived"))
+            .1
+    };
     assert!(
-        six.1 & FLAG_KEYFRAME != 0,
+        flags(6) & FLAG_KEYFRAME != 0,
         "frame 6 must carry FLAG_KEYFRAME"
+    );
+    assert!(
+        flags(7) & FLAG_KEYFRAME == 0,
+        "frame 7 must not be a keyframe"
+    );
+    assert!(
+        flags(10) & FLAG_KEYFRAME != 0,
+        "frame 10 must be the periodic keyframe"
     );
     sender.stop();
     sender.join().await.unwrap();
