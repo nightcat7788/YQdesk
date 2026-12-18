@@ -8182,9 +8182,12 @@ name = "yq-bench"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows 0.101.0",
  "yq-core",
  "yq-platform-windows",
 ]
