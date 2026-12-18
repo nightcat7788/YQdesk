@@ -5,21 +5,29 @@
 //! The parent picks the scenario's stages from that file. Logs go to
 //! stderr only.
 //!
-//! Timing facts (rulings): `t0` is taken immediately before
-//! `connect_controller`; `first_frame_ms` is `first render_done_ns − t0`
-//! from the receiver's `first_frame` watch; glass-to-glass uses the
-//! trace's own `glass_to_glass_ns` (`render_done − capture + clock
-//! offset`, same convention as `yq_core::media::recv`). The presenter gets
-//! the same wgpu device/queue clones Slint renders with, handed out of the
-//! UI `build` closure through a shared cell; the overlay text is updated
-//! through `slint::invoke_from_event_loop` every 100 ms because the
-//! `VideoView` is consumed by value.
+//! Timing facts (rulings): the window, the GPU and the endpoint are all
+//! up before `t0` — `t0` is taken immediately before `connect_controller`,
+//! the moment the app's user would click connect — so `first_frame_ms`
+//! (`first render_done_ns − t0` from the receiver's `first_frame` watch)
+//! covers connect, decoder, presenter/receiver start, stream start and
+//! the first render, exactly what the app's FIRST_FRAME covers. The
+//! window-ready time before t0 is reported separately as
+//! `ff_before_t0_ms` and stays outside `first_frame_ms`. Glass-to-glass
+//! uses the trace's own `glass_to_glass_ns` (`render_done − capture +
+//! clock offset`, same convention as `yq_core::media::recv`). The
+//! presenter is built on the session thread with the same wgpu
+//! device/queue clones Slint renders with, handed out of the UI `build`
+//! closure through a shared cell (a window may be presented to from any
+//! thread, see `crates/yq-platform-windows/tests/present.rs`); the overlay
+//! text is updated through `slint::invoke_from_event_loop` every 100 ms
+//! because the `VideoView` is consumed by value.
 
 use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use slint::wgpu_30::wgpu;
 use tokio::sync::watch;
 use yq_core::clock::monotonic_ns;
 use yq_core::media::recv::{FrameTrace, ReceiverConfig, run_receiver};
@@ -29,8 +37,8 @@ use yq_core::ticket::Ticket;
 use yq_core::transport::controller::{ControllerSession, connect_controller};
 use yq_core::transport::{EndpointConfig, NodeEndpoint, RelayOpt, build_endpoint};
 use yq_platform_windows::dpi::enable_per_monitor_v2;
-use yq_platform_windows::gpu::Gpu;
-use yq_platform_windows::media::controller_decoder;
+use yq_platform_windows::gpu::{Gpu, pick_render_gpu};
+use yq_platform_windows::media::controller_decoder_on;
 use yq_platform_windows::present::{ImportRoute, SlintPresenter};
 use yq_platform_windows::slint_ui::{UiGlobals, UiHandle, UiThread, VideoView, spawn_ui_thread};
 
@@ -76,16 +84,20 @@ impl UiHandle for BenchWindowHandle {
 }
 
 /// What the UI `build` closure hands back to the session loop: the weak
-/// handle for the overlay, and the presenter together with its selected
-/// import route.
+/// handle (overlay updates and the later resize), the `globals.device` /
+/// `globals.queue` clones the presenter must be built on, and the
+/// `VideoView`. No presenter yet — it is built on the session thread once
+/// the negotiated size is known.
 struct UiProducts {
     weak: slint::Weak<BenchControllerWindow>,
-    presenter: SlintPresenter,
-    route: ImportRoute,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    view: VideoView,
 }
 
 /// Entry point of the `_controller` child role.
 pub(crate) fn run(args: ControllerArgs) -> Result<(), String> {
+    let entered_ns = monotonic_ns(); // ff_before_t0_ms 的起点：run 的入口
     crate::install_child_tracing();
     // DPI 感知必须发生在任何窗口创建之前。
     enable_per_monitor_v2().map_err(|e| format!("enabling per-monitor-v2 DPI: {e}"))?;
@@ -94,11 +106,15 @@ pub(crate) fn run(args: ControllerArgs) -> Result<(), String> {
     let ticket = Ticket::decode_from_string(&ticket_text)
         .map_err(|e| format!("decoding the ticket: {e}"))?;
 
+    // 渲染 GPU 先选好（阻塞调用，放在运行时之前）：窗口和解码器都建在它上
+    // 面，且这一切都发生在 t0 之前——应用的使用者此刻已经看到了窗口。
+    let gpu = pick_render_gpu().map_err(|e| format!("picking the render GPU: {e}"))?;
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("tokio runtime: {e}"))?;
-    rt.block_on(session_run(ticket, args))
+    rt.block_on(session_run(ticket, args, gpu, entered_ns))
 }
 
 /// Waits for the ticket file to appear (the parent may spawn this role
@@ -122,7 +138,12 @@ fn wait_for_ticket(path: &Path, cap: Duration) -> Result<String, String> {
     }
 }
 
-async fn session_run(ticket: Ticket, args: ControllerArgs) -> Result<(), String> {
+async fn session_run(
+    ticket: Ticket,
+    args: ControllerArgs,
+    gpu: Gpu,
+    entered_ns: u64,
+) -> Result<(), String> {
     let node = build_endpoint(&EndpointConfig {
         relay: RelayOpt::Disabled,
         bind: None,
@@ -133,89 +154,136 @@ async fn session_run(ticket: Ticket, args: ControllerArgs) -> Result<(), String>
     // 评审 A-M3：无论哪条路径退出，收尾都有界关闭端点——先算出结果，再关
     // 端点，最后交回（作用域级 finally）。
     #[allow(clippy::let_and_return)] // 有意的“先收尾、后交回”结构
-    let outcome = connect_and_measure(&node, ticket, args).await;
+    let outcome = connect_and_measure(&node, ticket, args, gpu, entered_ns).await;
     crate::close_endpoint(&node).await;
     outcome
 }
 
-/// The session itself: dial, measure, shut the UI down. The endpoint is
-/// closed bounded by `session_run` after this returns.
+/// The session itself: window and exclusion first (both before t0, see the
+/// module header), then dial, measure, and shut the UI down. The endpoint
+/// is closed bounded by `session_run` after this returns. Every exit path
+/// shuts the UI thread down — including a failed connect with the window
+/// already shown.
 async fn connect_and_measure(
     node: &NodeEndpoint,
     ticket: Ticket,
     args: ControllerArgs,
+    gpu: Gpu,
+    entered_ns: u64,
 ) -> Result<(), String> {
     let caps = Capabilities {
         codecs: vec![Codec::H264.as_u8()],
         max_width: 3840,
         max_height: 2160,
     };
-    let t0 = monotonic_ns();
-    let session = Arc::new(
-        connect_controller(node, &ticket, caps, 0, None)
-            .await
-            .map_err(|e| format!("connecting: {e}"))?,
-    );
-
-    let welcome = session.welcome();
-    tracing::info!(
-        codec = ?welcome.codec,
-        width = welcome.width,
-        height = welcome.height,
-        "connected; the controlled side offered its stream"
-    );
-    let (width, height) = (u32::from(welcome.width), u32::from(welcome.height));
-
-    let (gpu, decoder) = {
-        let (codec, w, h) = (welcome.codec, welcome.width, welcome.height);
-        tokio::task::spawn_blocking(move || controller_decoder(codec, w, h))
-            .await
-            .map_err(|e| format!("the decoder build task failed: {e}"))?
-            .map_err(|e| format!("building the decoder: {e}"))?
-    };
 
     // UI products travel from the event-loop thread through this cell.
     let products: Arc<Mutex<Option<UiProducts>>> = Arc::new(Mutex::new(None));
     let products_for_build = Arc::clone(&products);
-    let gpu_for_build = gpu.clone();
     let ui = spawn_ui_thread(&gpu, move |globals: &UiGlobals| {
-        build_window(&gpu_for_build, globals, width, height, products_for_build)
+        build_window(globals, products_for_build)
     })?;
-    ui.wait_started(Duration::from_secs(30))?;
-    let products = products
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-        .ok_or("the UI build did not hand back the presenter")?;
-    let UiProducts {
-        weak,
-        presenter,
-        route,
-    } = products;
 
-    // 窗口已出来：把自己从抓屏里排除（除非明确要求不排除）；失败写进备注，
-    // 不中止测量。
-    let exclusion_note = if args.no_window_exclusion {
-        "controller window excluded from capture: skipped (--no-window-exclusion)".to_string()
-    } else {
-        match crate::capture_exclude::exclude_window_from_capture("YQbench controller") {
-            Ok(()) => "controller window excluded from capture".to_string(),
-            Err(e) => format!("controller window excluded from capture: failed: {e}"),
-        }
-    };
+    let result = async {
+        ui.wait_started(Duration::from_secs(30))?;
+        let UiProducts {
+            weak,
+            device,
+            queue,
+            view,
+        } = products
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or("the UI build did not hand back the window products")?;
 
-    let result = run_measurement(
-        &session,
-        decoder,
-        presenter,
-        Measurement {
-            args: &args,
-            route,
-            weak: &weak,
-            t0,
-            exclusion_note: &exclusion_note,
-        },
-    )
+        // 窗口已出来：把自己从抓屏里排除（除非明确要求不排除）；失败写进备
+        // 注，不中止测量。查找有 2 s 的等待余量：HWND 是事件循环起来之后的
+        // 一轮才真正创建的（见 capture_exclude 的模块注释）。
+        let exclusion_note = if args.no_window_exclusion {
+            "controller window excluded from capture: skipped (--no-window-exclusion)".to_string()
+        } else {
+            match crate::capture_exclude::exclude_window_from_capture(
+                "YQbench controller",
+                Duration::from_secs(2),
+            ) {
+                Ok(()) => "controller window excluded from capture".to_string(),
+                Err(e) => format!("controller window excluded from capture: failed: {e}"),
+            }
+        };
+        let before_t0_ns = monotonic_ns();
+
+        // t0 紧贴 connect_controller：此刻窗口、GPU、端点都已就绪——与应用
+        // 使用者点下“连接”的那一刻同一时刻。
+        let t0 = monotonic_ns();
+        let session = Arc::new(
+            connect_controller(node, &ticket, caps, 0, None)
+                .await
+                .map_err(|e| format!("connecting: {e}"))?,
+        );
+        let connect_done_ns = monotonic_ns();
+
+        let welcome = session.welcome();
+        tracing::info!(
+            codec = ?welcome.codec,
+            width = welcome.width,
+            height = welcome.height,
+            "connected; the controlled side offered its stream"
+        );
+        let (width, height) = (u32::from(welcome.width), u32::from(welcome.height));
+
+        // 解码器建在窗口所用的那块渲染 GPU 上（一个控制器只有一块 D3D11
+        // 设备）；构建是阻塞调用，丢给 blocking 线程。
+        let decoder_started_ns = monotonic_ns();
+        let decoder = {
+            let (codec, w, h) = (welcome.codec, welcome.width, welcome.height);
+            let gpu_for_decoder = gpu.clone();
+            tokio::task::spawn_blocking(move || controller_decoder_on(&gpu_for_decoder, codec, w, h))
+                .await
+                .map_err(|e| format!("the decoder build task failed: {e}"))?
+                .map_err(|e| format!("building the decoder: {e}"))?
+        };
+        let decoder_ready_ns = monotonic_ns();
+
+        // 按协商出的编码尺寸调整窗口（窗口先按 1280x720 出来，见
+        // build_window）；从会话线程经事件循环调过去。
+        let weak_for_resize = weak.clone();
+        slint::invoke_from_event_loop(move || {
+            if let Some(ui) = weak_for_resize.upgrade() {
+                ui.window()
+                    .set_size(slint::WindowSize::Physical(slint::PhysicalSize {
+                        width,
+                        height,
+                    }));
+            }
+        })
+        .map_err(|e| format!("resizing the window: {e}"))?;
+
+        // presenter 建在会话线程上（这条路上不碰 UI 对象，present.rs 的
+        // 测试走的就是它），设备/队列是界面线程 Slint 渲染用的同一对克隆。
+        let presenter = SlintPresenter::new(&gpu, device, queue, width, height, Box::new(view))
+            .map_err(|e| format!("building the presenter: {e}"))?;
+        let route = presenter.route();
+
+        run_measurement(
+            &session,
+            decoder,
+            presenter,
+            Measurement {
+                args: &args,
+                route,
+                weak: &weak,
+                t0,
+                connect_done_ns,
+                decoder_started_ns,
+                decoder_ready_ns,
+                before_t0_ns,
+                entered_ns,
+                exclusion_note: &exclusion_note,
+            },
+        )
+        .await
+    }
     .await;
     let ui_result = shutdown_ui(ui);
     match result {
@@ -224,25 +292,22 @@ async fn connect_and_measure(
     }
 }
 
-/// Creates the bench window on the event-loop thread: physical-pixel size
-/// equal to the encoded size, exactly one `VideoView` (the rendering
-/// notifier is a single slot per window), and the presenter built with the
-/// same `UiGlobals.device`/`queue` clones Slint renders with. The products
-/// leave through `products` because `SlintPresenter` must move to the
-/// decode thread and the weak handle to the session loop.
+/// Creates the bench window on the event-loop thread at a fixed 1280x720
+/// (the negotiated size is unknown until the welcome; `connect_and_measure`
+/// resizes through the event loop then), creates exactly one `VideoView`
+/// (the rendering notifier is a single slot per window), and hands the
+/// weak handle plus the `UiGlobals.device`/`queue` clones and the view
+/// through `products`. The presenter is built later on the session thread.
 fn build_window(
-    gpu: &Gpu,
     globals: &UiGlobals,
-    width: u32,
-    height: u32,
     products: Arc<Mutex<Option<UiProducts>>>,
 ) -> Result<Box<dyn UiHandle>, String> {
     let ui = BenchControllerWindow::new().map_err(|e| format!("creating the component: {e}"))?;
     // 物理像素：开了每显示器 DPI 感知后逻辑像素和物理像素不相等。
     ui.window()
         .set_size(slint::WindowSize::Physical(slint::PhysicalSize {
-            width,
-            height,
+            width: 1280,
+            height: 720,
         }));
 
     let weak = ui.as_weak();
@@ -261,31 +326,29 @@ fn build_window(
     ui.show().map_err(|e| format!("showing the window: {e}"))?;
 
     let video_view = VideoView::new(ui.window(), show_frame, set_stats);
-    let presenter = SlintPresenter::new(
-        gpu,
-        globals.device.clone(),
-        globals.queue.clone(),
-        width,
-        height,
-        Box::new(video_view),
-    )
-    .map_err(|e| format!("building the presenter: {e}"))?;
-    let route = presenter.route();
     *products.lock().unwrap_or_else(|e| e.into_inner()) = Some(UiProducts {
         weak: ui.as_weak(),
-        presenter,
-        route,
+        device: globals.device.clone(),
+        queue: globals.queue.clone(),
+        view: video_view,
     });
     Ok(Box::new(BenchWindowHandle { weak: ui.as_weak() }))
 }
 
 /// Everything `run_measurement` needs beyond the pipeline pieces; one
-/// struct keeps the call readable (and under the argument limit).
+/// struct keeps the call readable (and under the argument limit). The
+/// `*_ns` fields are the first-frame stage boundaries measured with
+/// `monotonic_ns()` (see the module header and `build_report`).
 struct Measurement<'a> {
     args: &'a ControllerArgs,
     route: ImportRoute,
     weak: &'a slint::Weak<BenchControllerWindow>,
     t0: u64,
+    connect_done_ns: u64,
+    decoder_started_ns: u64,
+    decoder_ready_ns: u64,
+    before_t0_ns: u64,
+    entered_ns: u64,
     exclusion_note: &'a str,
 }
 
@@ -298,6 +361,7 @@ async fn run_measurement(
     presenter: SlintPresenter,
     m: Measurement<'_>,
 ) -> Result<(), String> {
+    let receiver_started_ns = monotonic_ns();
     let receiver = run_receiver(
         Arc::clone(session),
         decoder,
@@ -305,6 +369,7 @@ async fn run_measurement(
         ReceiverConfig::default(),
     )
     .map_err(|_| "run_receiver must be called inside a runtime".to_string())?;
+    let receiver_ready_ns = monotonic_ns();
 
     let started = Instant::now();
     let duration = Duration::from_secs(m.args.seconds);
@@ -375,6 +440,13 @@ async fn run_measurement(
         height: session.welcome().height,
         seconds: m.args.seconds,
         t0: m.t0,
+        connect_done_ns: m.connect_done_ns,
+        decoder_started_ns: m.decoder_started_ns,
+        decoder_ready_ns: m.decoder_ready_ns,
+        receiver_started_ns,
+        receiver_ready_ns,
+        before_t0_ns: m.before_t0_ns,
+        entered_ns: m.entered_ns,
         traces: &traces,
         first_render_ns,
         offset_ns: offset_ns.or(clock.offset_ns),
@@ -417,6 +489,13 @@ struct ReportInput<'a> {
     height: u16,
     seconds: u64,
     t0: u64,
+    connect_done_ns: u64,
+    decoder_started_ns: u64,
+    decoder_ready_ns: u64,
+    receiver_started_ns: u64,
+    receiver_ready_ns: u64,
+    before_t0_ns: u64,
+    entered_ns: u64,
     traces: &'a [FrameTrace],
     first_render_ns: Option<u64>,
     /// The last clock offset seen during the run, if any.
@@ -433,11 +512,28 @@ struct ReportInput<'a> {
     receiver_report: &'a yq_core::protocol::ReceiverReport,
 }
 
+/// A stage that carries exactly one sample (the first-frame breakdown
+/// stages: one run, one measurement each).
+fn single_sample_stage(name: &str, value_ms: f64) -> StageStat {
+    let mut samples = Samples::new();
+    samples.push(value_ms);
+    StageStat::new(name, "ms", &samples)
+}
+
 /// Assembles the child's report: the stream stages plus `first_frame_ms`
-/// (the parent picks the scenario's subset) and the fixed note set.
-/// Traces whose `glass_to_glass_ns` is `None` (no clock estimate yet, or
-/// not rendered within 200 ms) stay out of the clock-dependent stages
-/// (`glass_to_glass_ms`, `capture_to_recv_ms`) and are counted in a note.
+/// and its first-frame breakdown stages (the parent picks the scenario's
+/// subset; the stream scenario ignores the `ff_*` names) and the fixed
+/// note set. Traces whose `glass_to_glass_ns` is `None` (no clock estimate
+/// yet, or not rendered within 200 ms) stay out of the clock-dependent
+/// stages (`glass_to_glass_ms`, `capture_to_recv_ms`) and are counted in a
+/// note.
+///
+/// The breakdown tiles the interval t0 → first render: `ff_connect_ms`
+/// (t0 → connect returned), `ff_decoder_ms` (decoder build started →
+/// ready), `ff_start_ms` (decoder ready → `run_receiver` returned),
+/// `ff_stream_ms` (receiver started → first frame rendered); the four add
+/// up to `first_frame_ms`. `ff_before_t0_ms` (entry of `run` → window
+/// shown and excluded) lies before t0 and must stay outside.
 fn build_report(input: ReportInput<'_>) -> Report {
     let mut glass_to_glass = Samples::new();
     let mut capture_to_recv = Samples::new();
@@ -474,12 +570,35 @@ fn build_report(input: ReportInput<'_>) -> Report {
         StageStat::new("render_ms", "ms", &render),
         StageStat::new("frame_interval_ms", "ms", &frame_interval),
     ];
+    let ms_between = |from_ns: u64, to_ns: u64| -> f64 { to_ns.saturating_sub(from_ns) as f64 / 1e6 };
+    let ff_stream_ms = input
+        .first_render_ns
+        .map(|render| ms_between(input.receiver_started_ns, render));
     if let Some(first_render_ns) = input.first_render_ns {
-        let ms = ((first_render_ns as i128) - (input.t0 as i128)).max(0) as f64 / 1e6;
+        let ms = ms_between(input.t0, first_render_ns);
         let mut first_frame = Samples::new();
         first_frame.push(ms);
         stages.push(StageStat::new("first_frame_ms", "ms", &first_frame));
     }
+    stages.push(single_sample_stage(
+        "ff_connect_ms",
+        ms_between(input.t0, input.connect_done_ns),
+    ));
+    stages.push(single_sample_stage(
+        "ff_decoder_ms",
+        ms_between(input.decoder_started_ns, input.decoder_ready_ns),
+    ));
+    stages.push(single_sample_stage(
+        "ff_start_ms",
+        ms_between(input.decoder_ready_ns, input.receiver_ready_ns),
+    ));
+    if let Some(ms) = ff_stream_ms {
+        stages.push(single_sample_stage("ff_stream_ms", ms));
+    }
+    stages.push(single_sample_stage(
+        "ff_before_t0_ms",
+        ms_between(input.entered_ns, input.before_t0_ns),
+    ));
 
     let notes = vec![
         format!(
