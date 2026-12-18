@@ -1,0 +1,707 @@
+//! The controller-side receiver pipeline: accept → read → decode → present.
+//!
+//! Five execution units cooperate through one [`LatestSlot`] of capacity 1,
+//! a trace ring buffer and three watch channels, under one rule: latency
+//! never accumulates. A late frame is abandoned and answered with a keyframe
+//! request; a slow decoder only ever holds one frame.
+//!
+//! 1. **accept task** (`tokio::spawn`): waits for
+//!    [`ControllerSession::next_frame_stream`], stamps the header time,
+//!    counts the stream as received, detects sequence gaps (a gap sets
+//!    `awaiting_keyframe` and asks the sender for a keyframe), and hands
+//!    each stream to its own read task.
+//! 2. **read task** (`tokio::spawn`, one per frame): `read_payload` under
+//!    `frame_deadline`. `read_payload` consumes the stream: the `RecvStream`
+//!    drops as soon as it returns, which sends STOP(0) and frees one of the
+//!    100 unidirectional stream slots iroh allows per connection — hoarding
+//!    streams would block the sender's `open_uni`. A complete frame goes
+//!    into the slot (newest wins; the evicted one counts as `dropped_stale`),
+//!    a late frame counts as `late` and also triggers a keyframe request,
+//!    every other error is only logged.
+//! 3. **decode thread** (`std::thread`): takes the newest complete frame,
+//!    skips non-keyframes while `awaiting_keyframe` is set (counted nowhere
+//!    in [`ReceiverReport`]), decodes, and presents, appending a
+//!    [`FrameTrace`] per presented frame. 30 consecutive decode failures
+//!    (or 30 consecutive present failures) stop the pipeline and
+//!    [`ReceiverHandle::join`] names the last error — a decoder that fails
+//!    forever is not a logging matter. A successfully decoded keyframe
+//!    clears `awaiting_keyframe`.
+//! 4. **render reclaim** (inside the decode thread's loop): drains
+//!    `presenter.take_rendered()`, pairs each `(submitted, done)` with its
+//!    trace, computes glass-to-glass from `session.clock()`, and advances
+//!    the ring buffer; the first confirmation also arms `first_frame`. A
+//!    trace unconfirmed 200 ms after submission enters the ring with
+//!    `render_done_ns: None` and is never updated again (the window ended
+//!    up covered or minimized).
+//! 5. **report task** (`tokio::spawn`): every `report_interval` sends
+//!    [`ControlMessage::ReceiverReport`] and refreshes the snapshot (p50 of
+//!    the most recent traces, fps of the trailing second). It also watches
+//!    `session.wait_closed()`: when the connection closes every unit stops.
+//!
+//! The pipeline holds the `Arc<ControllerSession>` for as long as its tasks
+//! run: dropping the last endpoint handle would close the connection
+//! ungracefully, possibly mid-frame.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
+use tracing::{debug, warn};
+
+use crate::clock::monotonic_ns;
+use crate::media::slot::LatestSlot;
+use crate::platform::{CodedFrame, Decoder, Presenter};
+use crate::protocol::{ControlMessage, ReceiverReport};
+use crate::transport::controller::{ControllerSession, FrameReadError, FrameStream};
+
+/// Every unit polls its slot or stop flag with this period: idle work stays at
+/// a handful of wakeups per second.
+const POLL: Duration = Duration::from_millis(100);
+
+/// Consecutive decode/present failures after which the pipeline gives up.
+const MAX_CONSECUTIVE_FAILURES: u32 = 30;
+
+/// How long a submitted frame may wait for its render confirmation before it
+/// is recorded without one (`render_done_ns: None`) and never updated again.
+const RENDER_CONFIRM_TIMEOUT_NS: u64 = 200_000_000;
+
+/// Capacity of the trace ring buffer [`ReceiverHandle::drain_traces`] takes;
+/// the oldest trace is overwritten once full.
+const TRACE_RING_CAPACITY: usize = 4096;
+
+/// How many of the most recent traces the snapshot's p50 is computed over.
+const SNAPSHOT_TRACE_WINDOW: usize = 120;
+
+/// The trailing one-second window the per-second statistics are computed over.
+const WINDOW_NS: u64 = 1_000_000_000;
+
+/// Receiver configuration; see [`ReceiverConfig::default`] for the shipped values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReceiverConfig {
+    /// How long one frame's payload may take to arrive; past it the frame is
+    /// abandoned (`late`) and a keyframe is requested.
+    pub frame_deadline: Duration,
+    /// How often the report task sends [`ReceiverReport`] and refreshes the
+    /// snapshot.
+    pub report_interval: Duration,
+}
+
+impl Default for ReceiverConfig {
+    fn default() -> Self {
+        Self {
+            frame_deadline: Duration::from_millis(60),
+            report_interval: Duration::from_millis(100),
+        }
+    }
+}
+
+/// One presented frame's timings, in nanoseconds.
+///
+/// `capture_ns` is taken on the controlled clock, the rest on the controller
+/// clock; [`FrameTrace::glass_to_glass_ns`] is the cross-clock end-to-end
+/// latency and stays `None` until a clock offset exists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameTrace {
+    pub seq: u64,
+    pub capture_ns: u64,
+    /// When the accept task read the frame's header.
+    pub header_ns: u64,
+    /// When the decode thread took the complete frame out of the slot.
+    pub recv_done_ns: u64,
+    pub decode_done_ns: u64,
+    /// What `presenter.present` returned.
+    pub submitted_ns: u64,
+    /// What the matching `presenter.take_rendered` pair carried; `None` when
+    /// no confirmation arrived within 200 ms of submission.
+    pub render_done_ns: Option<u64>,
+    /// `render_done_ns − capture_ns + clock offset`; `None` without an offset
+    /// or an unconfirmed render.
+    pub glass_to_glass_ns: Option<i64>,
+}
+
+/// A point-in-time view of the receiver, refreshed every `report_interval`.
+///
+/// `Clone` but not `Copy`: [`ReceiverReport`] (Task 2's protocol type) does
+/// not implement `Copy`, matching what Task 9 did for `SenderSnapshot`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReceiverSnapshot {
+    pub report: ReceiverReport,
+    /// Median glass-to-glass over the most recent [`SNAPSHOT_TRACE_WINDOW`]
+    /// traces; `None` until confirmed frames exist.
+    pub glass_to_glass_p50_ns: Option<u64>,
+    /// Frames submitted to the presenter in the trailing second.
+    pub fps: f32,
+    pub awaiting_keyframe: bool,
+    pub last_seq: u64,
+}
+
+/// [`run_receiver`] was called outside any Tokio runtime.
+#[derive(Debug, thiserror::Error)]
+#[error("the pipeline must be started inside a Tokio runtime")]
+pub struct NoRuntime;
+
+/// A complete frame in the decode slot, carrying the accept stamp along.
+struct CompleteFrame {
+    coded: CodedFrame,
+    /// When the accept task read the frame's header.
+    header_ns: u64,
+}
+
+/// State shared by the five execution units.
+struct Pipeline {
+    stop_tx: watch::Sender<bool>,
+    snapshot_tx: watch::Sender<ReceiverSnapshot>,
+    /// Becomes `Some(render_done_ns)` at the first render confirmation and
+    /// never changes afterwards.
+    first_frame_tx: watch::Sender<Option<u64>>,
+    /// Complete frames waiting for the decoder; capacity 1, newest wins. Its
+    /// eviction counter IS the `dropped_stale` statistic.
+    complete: Arc<LatestSlot<CompleteFrame>>,
+    received: AtomicU64,
+    decoded: AtomicU64,
+    late: AtomicU64,
+    /// Sequence number of the newest accepted frame header.
+    last_seq: AtomicU64,
+    /// Sequence number of the newest frame handed to the presenter.
+    last_decoded_seq: AtomicU64,
+    awaiting_keyframe: AtomicBool,
+    /// Submission timestamps of presented frames, pruned by the report task.
+    submitted_times: Mutex<Vec<u64>>,
+    /// Traces of rendered frames, oldest first, capped at
+    /// [`TRACE_RING_CAPACITY`]; drained by `ReceiverHandle::drain_traces`.
+    traces: Mutex<VecDeque<FrameTrace>>,
+    /// Presented frames still waiting for their render confirmation.
+    pending: Mutex<Vec<FrameTrace>>,
+    /// Read tasks of the in-flight streams; joined by `ReceiverHandle::join`.
+    reads: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Why a unit gave up, surfaced by [`ReceiverHandle::join`].
+    fatal: Mutex<Option<String>>,
+}
+
+impl Pipeline {
+    /// Sets the stop flag; every unit observes it within one [`POLL`].
+    fn signal_stop(&self) {
+        let _ = self.stop_tx.send(true);
+    }
+
+    /// A unit gave up (30 straight failures): remember why, then stop
+    /// everything. `join` reports the reason.
+    fn give_up(&self, why: String) {
+        warn!(reason = %why, "receiver pipeline stopping");
+        *lock_shared(&self.fatal) = Some(why);
+        self.signal_stop();
+    }
+}
+
+/// Locks a mutex, recovering from poisoning the way [`LatestSlot`] does.
+fn lock_shared<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Median of a window of glass-to-glass values; `None` when the window is
+/// empty. A negative estimate (clock jitter) counts as zero.
+fn p50_glass(values: &mut [i64]) -> Option<u64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable();
+    Some(values[values.len() / 2].max(0) as u64)
+}
+
+/// Glass-to-glass latency on the controller clock: `render_done_ns` is local,
+/// `capture_ns` was stamped on the controlled clock and needs the offset.
+fn glass_to_glass(
+    session: &ControllerSession,
+    capture_ns: u64,
+    render_done_ns: u64,
+) -> Option<i64> {
+    let offset = session.clock().offset_ns?;
+    i64::try_from(render_done_ns as i128 - capture_ns as i128 + offset as i128).ok()
+}
+
+/// Starts the receiver pipeline: five units that turn one unidirectional
+/// stream per frame into presented textures, oldest dropped first when anyone
+/// falls behind.
+///
+/// Must be called inside a Tokio runtime. Stop with [`ReceiverHandle::stop`],
+/// then wait for [`ReceiverHandle::join`]; when the controlled machine
+/// disconnects, the pipeline stops on its own.
+pub fn run_receiver<D: Decoder + 'static, P: Presenter + 'static>(
+    session: Arc<ControllerSession>,
+    decoder: D,
+    presenter: P,
+    cfg: ReceiverConfig,
+) -> Result<ReceiverHandle, NoRuntime> {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return Err(NoRuntime);
+    }
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (snapshot_tx, snapshot_rx) = watch::channel(ReceiverSnapshot::default());
+    let (first_frame_tx, first_frame_rx) = watch::channel(None);
+    let pipeline = Arc::new(Pipeline {
+        stop_tx,
+        snapshot_tx,
+        first_frame_tx,
+        complete: Arc::new(LatestSlot::new(1)),
+        received: AtomicU64::new(0),
+        decoded: AtomicU64::new(0),
+        late: AtomicU64::new(0),
+        last_seq: AtomicU64::new(0),
+        last_decoded_seq: AtomicU64::new(0),
+        awaiting_keyframe: AtomicBool::new(false),
+        submitted_times: Mutex::new(Vec::new()),
+        traces: Mutex::new(VecDeque::new()),
+        pending: Mutex::new(Vec::new()),
+        reads: Mutex::new(Vec::new()),
+        fatal: Mutex::new(None),
+    });
+
+    // Unit 1: accept task; it spawns the per-frame read tasks (unit 2).
+    let accept = tokio::spawn(accept_task(
+        Arc::clone(&session),
+        Arc::clone(&pipeline),
+        stop_rx.clone(),
+        cfg,
+    ));
+
+    // Unit 3 (with unit 4 inside its loop): decode thread.
+    let decode_thread = {
+        let pipeline = Arc::clone(&pipeline);
+        let stop_rx = stop_rx.clone();
+        let session = Arc::clone(&session);
+        std::thread::Builder::new()
+            .name("yq-recv-decode".into())
+            .spawn(move || decode_loop(decoder, presenter, session, pipeline, stop_rx))
+    };
+    let decode_thread = match decode_thread {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            pipeline.give_up(format!("spawning the decode thread failed: {err}"));
+            None
+        }
+    };
+
+    // Unit 5: report task.
+    let report = tokio::spawn(report_task(
+        Arc::clone(&session),
+        Arc::clone(&pipeline),
+        stop_rx.clone(),
+        cfg,
+    ));
+
+    Ok(ReceiverHandle {
+        snapshot: snapshot_rx,
+        first_frame: first_frame_rx,
+        pipeline,
+        units: Units {
+            accept,
+            report,
+            decode: decode_thread,
+        },
+    })
+}
+
+/// The join handles of every unit (read tasks live in [`Pipeline::reads`]).
+struct Units {
+    accept: tokio::task::JoinHandle<()>,
+    report: tokio::task::JoinHandle<()>,
+    decode: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Controls one running receiver pipeline.
+pub struct ReceiverHandle {
+    /// The latest [`ReceiverSnapshot`]; `borrow()` for the current numbers.
+    pub snapshot: watch::Receiver<ReceiverSnapshot>,
+    /// `Some(render_done_ns)` once the first frame was confirmed rendered;
+    /// never changes afterwards.
+    pub first_frame: watch::Receiver<Option<u64>>,
+    pipeline: Arc<Pipeline>,
+    units: Units,
+}
+
+impl ReceiverHandle {
+    /// Takes and clears the trace ring buffer (at most
+    /// [`TRACE_RING_CAPACITY`] entries, oldest overwritten when full).
+    pub fn drain_traces(&self) -> Vec<FrameTrace> {
+        std::mem::take(&mut *lock_shared(&self.pipeline.traces))
+            .into_iter()
+            .collect()
+    }
+
+    /// Asks every unit to stop. Returns at once; [`ReceiverHandle::join`]
+    /// waits for them to finish.
+    pub fn stop(&self) {
+        self.pipeline.signal_stop();
+    }
+
+    /// Waits for all units to end.
+    ///
+    /// `Err` names the reason a unit gave up (30 consecutive decode or
+    /// present failures), a task that panicked, or why joining the decode
+    /// thread failed. Call [`ReceiverHandle::stop`] first — or let the
+    /// connection close — otherwise this waits until one of those happens;
+    /// an accept task parked on the next incoming stream cannot be released
+    /// by `stop` alone.
+    pub async fn join(self) -> Result<(), String> {
+        let ReceiverHandle {
+            pipeline, units, ..
+        } = self;
+        if let Err(err) = units.accept.await {
+            return Err(format!("accept task: {err}"));
+        }
+        if let Err(err) = units.report.await {
+            return Err(format!("report task: {err}"));
+        }
+        // The accept task is done, so no new read tasks can appear.
+        let reads = std::mem::take(&mut *lock_shared(&pipeline.reads));
+        for handle in reads {
+            if let Err(err) = handle.await {
+                return Err(format!("frame read task: {err}"));
+            }
+        }
+        // Joining the OS thread blocks; keep that off the async workers.
+        let thread_failures = tokio::task::spawn_blocking(move || {
+            let mut errs = Vec::new();
+            if let Some(handle) = units.decode
+                && handle.join().is_err()
+            {
+                errs.push("decode thread panicked".to_string());
+            }
+            errs
+        })
+        .await;
+        if let Some(why) = lock_shared(&pipeline.fatal).take() {
+            return Err(why);
+        }
+        match thread_failures {
+            Ok(errs) if errs.is_empty() => Ok(()),
+            Ok(mut errs) => Err(errs.remove(0)),
+            Err(err) => Err(format!("joining threads: {err}")),
+        }
+    }
+}
+
+/// Unit 1: accepts one stream per frame, tracks the sequence numbers, and
+/// hands each stream to a fresh read task.
+async fn accept_task(
+    session: Arc<ControllerSession>,
+    pipeline: Arc<Pipeline>,
+    stop_rx: watch::Receiver<bool>,
+    cfg: ReceiverConfig,
+) {
+    let mut last_seq: Option<u64> = None;
+    loop {
+        if *stop_rx.borrow() {
+            return;
+        }
+        match session.next_frame_stream().await {
+            Ok(Some(stream)) => {
+                let header_ns = monotonic_ns();
+                pipeline.received.fetch_add(1, Ordering::Relaxed);
+                let seq = stream.header.seq;
+                // 序号缺口：中间的帧丢了，要一条关键帧才能重新同步
+                if let Some(prev) = last_seq
+                    && seq > prev + 1
+                {
+                    pipeline.awaiting_keyframe.store(true, Ordering::Relaxed);
+                    if let Err(err) = session
+                        .send_control(ControlMessage::KeyframeRequest { after_seq: prev })
+                        .await
+                    {
+                        debug!(error = %err, "sending KeyframeRequest failed");
+                    }
+                }
+                last_seq = Some(seq);
+                pipeline.last_seq.store(seq, Ordering::Relaxed);
+                let read = tokio::spawn(read_task(
+                    Arc::clone(&session),
+                    Arc::clone(&pipeline),
+                    stream,
+                    header_ns,
+                    cfg.frame_deadline,
+                ));
+                let mut reads = lock_shared(&pipeline.reads);
+                reads.retain(|handle| !handle.is_finished());
+                reads.push(read);
+            }
+            // 连接结束了：不会再有帧到来；这里直接止损，报告任务也会看到
+            // 同一个事实。
+            Ok(None) => {
+                debug!("the video connection is finished; stopping the receiver");
+                pipeline.signal_stop();
+                return;
+            }
+            // 头部读不出或解不开：连接已断，或对端违反了协议——不值得继续
+            Err(err) => {
+                warn!(error = %err, "reading a frame header failed; stopping the receiver");
+                pipeline.signal_stop();
+                return;
+            }
+        }
+    }
+}
+
+/// Unit 2: reads one frame's payload under its deadline, then drops the
+/// stream right away to free its concurrency slot.
+async fn read_task(
+    session: Arc<ControllerSession>,
+    pipeline: Arc<Pipeline>,
+    stream: FrameStream,
+    header_ns: u64,
+    frame_deadline: Duration,
+) {
+    // FrameHeader 不带 Copy：read_payload 按值拿走整条流，头部先克隆出来
+    let header = stream.header.clone();
+    let deadline = Instant::now() + frame_deadline;
+    match stream.read_payload(deadline).await {
+        Ok(data) => {
+            // 槽满时挤掉旧帧：LatestSlot 的挤掉计数就是 dropped_stale
+            let _ = pipeline.complete.put(CompleteFrame {
+                coded: CodedFrame { header, data },
+                header_ns,
+            });
+        }
+        Err(FrameReadError::Late) => {
+            pipeline.late.fetch_add(1, Ordering::Relaxed);
+            pipeline.awaiting_keyframe.store(true, Ordering::Relaxed);
+            let after_seq = header.seq.saturating_sub(1);
+            debug!(seq = header.seq, after_seq, "a frame arrived late");
+            if let Err(err) = session
+                .send_control(ControlMessage::KeyframeRequest { after_seq })
+                .await
+            {
+                debug!(error = %err, "sending KeyframeRequest failed");
+            }
+        }
+        Err(err) => {
+            warn!(error = %err, seq = header.seq, "reading a frame payload failed");
+        }
+    }
+}
+
+/// Unit 3: decodes the newest complete frame and presents it; unit 4's render
+/// reclaim runs at the top of every loop iteration, idle ones included.
+fn decode_loop<D: Decoder, P: Presenter>(
+    mut decoder: D,
+    mut presenter: P,
+    session: Arc<ControllerSession>,
+    pipeline: Arc<Pipeline>,
+    stop_rx: watch::Receiver<bool>,
+) {
+    let mut consecutive_decode: u32 = 0;
+    let mut consecutive_present: u32 = 0;
+    loop {
+        if *stop_rx.borrow() {
+            return;
+        }
+        reclaim_rendered(&session, &mut presenter, &pipeline);
+        let Some(frame) = pipeline.complete.take(POLL) else {
+            continue;
+        };
+        let recv_done_ns = monotonic_ns();
+        // 等关键帧期间跳过一切非关键帧：既不解码，也不计入任何统计
+        if pipeline.awaiting_keyframe.load(Ordering::Relaxed) && !frame.coded.header.is_keyframe() {
+            continue;
+        }
+        match decoder.decode(&frame.coded) {
+            Ok(texture) => {
+                consecutive_decode = 0;
+                let decode_done_ns = monotonic_ns();
+                // 解码器还在缓冲（例如关键帧前的 P 帧），没有纹理可呈现
+                let Some(texture) = texture else {
+                    continue;
+                };
+                match presenter.present(&texture) {
+                    Ok(submitted_ns) => {
+                        consecutive_present = 0;
+                        pipeline.decoded.fetch_add(1, Ordering::Relaxed);
+                        pipeline
+                            .last_decoded_seq
+                            .store(frame.coded.header.seq, Ordering::Relaxed);
+                        lock_shared(&pipeline.pending).push(FrameTrace {
+                            seq: frame.coded.header.seq,
+                            capture_ns: frame.coded.header.capture_ns,
+                            header_ns: frame.header_ns,
+                            recv_done_ns,
+                            decode_done_ns,
+                            submitted_ns,
+                            render_done_ns: None,
+                            glass_to_glass_ns: None,
+                        });
+                        lock_shared(&pipeline.submitted_times).push(submitted_ns);
+                        // 解码成功的关键帧让管线重新同步
+                        if frame.coded.header.is_keyframe() {
+                            pipeline.awaiting_keyframe.store(false, Ordering::Relaxed);
+                        }
+                    }
+                    Err(err) => {
+                        consecutive_present += 1;
+                        warn!(
+                            error = %err,
+                            consecutive = consecutive_present,
+                            seq = frame.coded.header.seq,
+                            "present failed"
+                        );
+                        // 第 30 连败的那次错误就是最后一条错误，直接进 give_up
+                        if consecutive_present >= MAX_CONSECUTIVE_FAILURES {
+                            pipeline.give_up(format!(
+                                "presenter gave up after {MAX_CONSECUTIVE_FAILURES} consecutive failures; last error: {err}"
+                            ));
+                            return;
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                consecutive_decode += 1;
+                warn!(
+                    error = %err,
+                    consecutive = consecutive_decode,
+                    seq = frame.coded.header.seq,
+                    "decode failed"
+                );
+                if consecutive_decode >= MAX_CONSECUTIVE_FAILURES {
+                    pipeline.give_up(format!(
+                        "decoder gave up after {MAX_CONSECUTIVE_FAILURES} consecutive failures; last error: {err}"
+                    ));
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Unit 4: pairs render confirmations with their traces, records them in the
+/// ring buffer, and expires the ones no confirmation reached in time.
+fn reclaim_rendered<P: Presenter>(
+    session: &ControllerSession,
+    presenter: &mut P,
+    pipeline: &Pipeline,
+) {
+    while let Some((submitted_ns, render_done_ns)) = presenter.take_rendered() {
+        let trace = {
+            let mut pending = lock_shared(&pipeline.pending);
+            pending
+                .iter()
+                .position(|trace| trace.submitted_ns == submitted_ns)
+                .map(|pos| pending.remove(pos))
+        };
+        // 没有记录与之配对：那条记录早已按超时入缓冲、按约定不再更新
+        if let Some(mut trace) = trace {
+            trace.render_done_ns = Some(render_done_ns);
+            trace.glass_to_glass_ns = glass_to_glass(session, trace.capture_ns, render_done_ns);
+            record_rendered(pipeline, trace);
+        }
+    }
+    let now_ns = monotonic_ns();
+    let mut expired = Vec::new();
+    {
+        let mut pending = lock_shared(&pipeline.pending);
+        pending.retain(|trace| {
+            if now_ns.saturating_sub(trace.submitted_ns) > RENDER_CONFIRM_TIMEOUT_NS {
+                expired.push(*trace);
+                return false;
+            }
+            true
+        });
+    }
+    for trace in expired {
+        debug!(
+            seq = trace.seq,
+            "no render confirmation; recording the trace without one"
+        );
+        record_rendered(pipeline, trace);
+    }
+}
+
+/// Appends a trace to the ring buffer (oldest overwritten when full) and
+/// arms `first_frame` on the very first render confirmation.
+fn record_rendered(pipeline: &Pipeline, trace: FrameTrace) {
+    {
+        let mut traces = lock_shared(&pipeline.traces);
+        if traces.len() >= TRACE_RING_CAPACITY {
+            traces.pop_front();
+        }
+        traces.push_back(trace);
+    }
+    if let Some(render_done_ns) = trace.render_done_ns {
+        pipeline.first_frame_tx.send_if_modified(|current| {
+            if current.is_none() {
+                *current = Some(render_done_ns);
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+/// Unit 5: reports, refreshes the snapshot, and stops everything when the
+/// connection closes.
+async fn report_task(
+    session: Arc<ControllerSession>,
+    pipeline: Arc<Pipeline>,
+    mut stop_rx: watch::Receiver<bool>,
+    cfg: ReceiverConfig,
+) {
+    let mut ticker = tokio::time::interval(cfg.report_interval);
+    let mut closed = false;
+    let mut stopping = false;
+    while !closed && !stopping {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            _ = session.wait_closed(), if !closed => {
+                closed = true;
+                // 连接一关，所有单元都要停下来
+                pipeline.signal_stop();
+            }
+            changed = stop_rx.changed() => {
+                stopping = changed.is_err() || *stop_rx.borrow();
+            }
+        }
+
+        let report = ReceiverReport {
+            received: pipeline.received.load(Ordering::Relaxed),
+            decoded: pipeline.decoded.load(Ordering::Relaxed),
+            dropped_stale: pipeline.complete.evicted(),
+            late: pipeline.late.load(Ordering::Relaxed),
+            last_decoded_seq: pipeline.last_decoded_seq.load(Ordering::Relaxed),
+        };
+        let (glass_to_glass_p50_ns, fps) = {
+            let p50 = {
+                let traces = lock_shared(&pipeline.traces);
+                let mut recent: Vec<i64> = traces
+                    .iter()
+                    .rev()
+                    .take(SNAPSHOT_TRACE_WINDOW)
+                    .filter_map(|trace| trace.glass_to_glass_ns)
+                    .collect();
+                p50_glass(&mut recent)
+            };
+            let now_ns = monotonic_ns();
+            let fps = {
+                let mut times = lock_shared(&pipeline.submitted_times);
+                times.retain(|t| now_ns.saturating_sub(*t) <= WINDOW_NS);
+                times.len() as f32
+            };
+            (p50, fps)
+        };
+        if let Err(err) = session
+            .send_control(ControlMessage::ReceiverReport(report.clone()))
+            .await
+        {
+            debug!(error = %err, "sending ReceiverReport failed");
+        }
+        pipeline.snapshot_tx.send_replace(ReceiverSnapshot {
+            report,
+            glass_to_glass_p50_ns,
+            fps,
+            awaiting_keyframe: pipeline.awaiting_keyframe.load(Ordering::Relaxed),
+            last_seq: pipeline.last_seq.load(Ordering::Relaxed),
+        });
+    }
+}
