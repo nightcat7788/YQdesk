@@ -19,11 +19,12 @@
 //! (`CODECAPI_AVEncCommonMeanBitRate`); there is deliberately no runtime
 //! bitrate change in this plan.
 
+use std::cell::Cell;
 use std::collections::{HashSet, VecDeque};
 use std::sync::Once;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{LUID, VARIANT_BOOL};
+use windows::Win32::Foundation::{LUID, RPC_E_CHANGED_MODE, VARIANT_BOOL};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_RESOURCE_MISC_FLAG, ID3D11DeviceContext, ID3D11Texture2D,
 };
@@ -72,14 +73,42 @@ use yq_core::protocol::Codec;
 /// verify the adapter.)
 static MF_STARTUP: Once = Once::new();
 
-/// COM (multithreaded apartment) on the calling thread plus Media Foundation
-/// for the process. `CoInitializeEx` returning S_FALSE or RPC_E_CHANGED_MODE
-/// means COM is already up, which is fine here. Shared with
-/// [`crate::decoder`], which must not run its own `MFStartup`.
-pub(crate) fn init_mf() {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+thread_local! {
+    /// Set once this thread has an apartment (joined the MTA, or was found
+    /// already in one): [`ensure_mta`] then returns without touching COM.
+    static MTA_JOINED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Joins the calling thread to the multithreaded apartment (MTA), so it may
+/// use the COM interface pointers stored in [`MfEncoder`] and
+/// [`crate::decoder::MfDecoder`] directly. Idempotent and cheap: a
+/// thread-local flag keeps every call after the first from touching COM at
+/// all. Best effort: S_OK and S_FALSE mean the thread just joined, and
+/// `RPC_E_CHANGED_MODE` means the thread already has an apartment - all
+/// three proceed; anything else is logged and reported as `false`.
+/// Never balances with `CoUninitialize`: the thread stays in the MTA for
+/// its whole lifetime, which is what the SAFETY contracts on
+/// [`MfEncoder`]/[`crate::decoder::MfDecoder`] rely on.
+pub(crate) fn ensure_mta() -> bool {
+    if MTA_JOINED.with(Cell::get) {
+        return true;
     }
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let joined = hr.is_ok() || hr == RPC_E_CHANGED_MODE;
+    if joined {
+        MTA_JOINED.with(|flag| flag.set(true));
+    } else {
+        tracing::warn!("CoInitializeEx(COINIT_MULTITHREADED) failed: {hr}");
+    }
+    joined
+}
+
+/// Media Foundation for the process (exactly once), with the calling thread
+/// joined to the MTA first. Construction-time helper, shared with
+/// [`crate::decoder`]; the per-call entry points additionally run
+/// [`ensure_mta`] so they are safe on any thread.
+pub(crate) fn init_mf() {
+    ensure_mta();
     MF_STARTUP.call_once(|| unsafe {
         if let Err(err) = MFStartup(MF_VERSION, MFSTARTUP_LITE) {
             tracing::warn!("MFStartup failed: {err}");
@@ -452,6 +481,9 @@ impl MfEncoder {
         nv12: &ID3D11Texture2D,
         force_keyframe: bool,
     ) -> Result<Option<EncodedFrame>, PlatformError> {
+        // This is a public entry point too: it must work on a pipeline thread
+        // that never ran init_mf, so join the MTA before touching COM.
+        ensure_mta();
         if force_keyframe && let Some(api) = &self.codec_api {
             codec_set_ui4(api, &CODECAPI_AVEncVideoForceKeyFrame, 1, "force keyframe");
         }
@@ -527,6 +559,7 @@ impl MfEncoder {
         nv12: &ID3D11Texture2D,
         force_keyframe: bool,
     ) -> Result<Vec<EncodedFrame>, PlatformError> {
+        ensure_mta();
         if force_keyframe && let Some(api) = &self.codec_api {
             codec_set_ui4(api, &CODECAPI_AVEncVideoForceKeyFrame, 1, "force keyframe");
         }
@@ -598,6 +631,7 @@ impl MfEncoder {
         &mut self,
         timeout: Duration,
     ) -> Result<Option<EncodedFrame>, PlatformError> {
+        ensure_mta();
         if let Some(frame) = self.pending.pop_front() {
             return Ok(Some(frame));
         }
@@ -627,6 +661,7 @@ impl MfEncoder {
     /// Returns `None` once the encoder reports `METransformDrainComplete`
     /// with no more output pending, or on timeout.
     pub fn drain(&mut self, timeout: Duration) -> Result<Option<EncodedFrame>, PlatformError> {
+        ensure_mta();
         let deadline = Instant::now() + timeout;
         if !self.drain_started {
             self.drain_started = true;
@@ -809,14 +844,17 @@ impl MfEncoder {
     }
 }
 
-// SAFETY: `MfEncoder` holds only COM interface pointers that were obtained
-// after the calling thread joined the multithreaded apartment (`init_mf`
-// runs before any MFT is activated), where interface pointers may be used
-// directly from any thread of the process - no marshaling or apartment
-// affinity applies. Every MFT call is serialized through `&mut self`, so
-// `Send` introduces no shared access. The `windows` crate grants exactly
-// this `Send` (even `Sync`) to the D3D11 interface types stored alongside;
-// the Media Foundation interfaces merely ship without the generated impls.
+// SAFETY: `MfEncoder` holds only COM interface pointers obtained while the
+// constructing thread was in the multithreaded apartment (`init_mf` runs
+// before any MFT is activated). In the MTA such pointers may be used
+// directly from any thread that has joined that apartment - and every
+// public entry point (`encode`/`encode_nv12`/`submit`/`wait_output`/`drain`)
+// runs [`ensure_mta`] first, so whichever thread the `Send` moves the
+// encoder to is in the MTA before any COM call happens. All MFT calls are
+// additionally serialized through `&mut self`, so `Send` introduces no
+// shared access. The `windows` crate grants exactly this `Send` (even
+// `Sync`) to the D3D11 interface types stored alongside; the Media
+// Foundation interfaces merely ship without the generated impls.
 unsafe impl Send for MfEncoder {}
 
 impl Encoder for MfEncoder {
@@ -825,6 +863,7 @@ impl Encoder for MfEncoder {
         frame: CapturedFrame,
         force_keyframe: bool,
     ) -> Result<EncodedBytes, PlatformError> {
+        ensure_mta();
         let bgra = WinTexture::from_video(&frame.texture)?;
         let (w, h) = (u32::from(self.width), u32::from(self.height));
         // Rotating input textures: frame n+1's conversion must not overwrite
@@ -970,5 +1009,26 @@ fn friendly_name(activation: &IMFActivate) -> String {
         let name = String::from_utf16_lossy(std::slice::from_raw_parts(pwstr.0, chars));
         CoTaskMemFree(Some(pwstr.0.cast()));
         name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ensure_mta;
+
+    #[test]
+    fn fresh_thread_joins_mta_and_helper_reports_success() {
+        // The pipeline threads are plain std::threads that never ran
+        // init_mf: the helper must be able to join them to the MTA on its
+        // own, and the second call must succeed without touching COM again.
+        std::thread::spawn(|| {
+            assert!(ensure_mta(), "a fresh thread must be able to join the MTA");
+            assert!(
+                ensure_mta(),
+                "the idempotent second call must stay cheap and succeed"
+            );
+        })
+        .join()
+        .expect("test thread must not panic");
     }
 }
