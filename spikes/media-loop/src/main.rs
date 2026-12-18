@@ -37,6 +37,7 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
         "encode-pipeline" => media_loop::encoder::run_encode_pipeline(args),
         "decode" => media_loop::decoder::run_decode(args),
         "present" => media_loop::present::run_present(args),
+        "loop" => media_loop::loop_run::run_loop(args),
         other => return Err(format!("unknown mode {other:?}").into()),
     }
 }

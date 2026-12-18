@@ -1,0 +1,100 @@
+{
+  "title": "media-loop loop dxgi wgpu-slint H264 3072x1920",
+  "env": {
+    "cpu": "Intel(R) Core(TM) Ultra 5 225H",
+    "on_ac": true,
+    "os_build": "26300.10075",
+    "ram_gb": 31.49742889404297
+  },
+  "network_label": "none",
+  "stages": [
+    {
+      "name": "frame_interval_ms",
+      "unit": "ms",
+      "count": 1612,
+      "p50": 33.8219,
+      "p95": 77.60572499999998,
+      "p99": 98.728317,
+      "mean": 37.22206600496275,
+      "max": 500.3656
+    },
+    {
+      "name": "capture_latency_ms",
+      "unit": "ms",
+      "count": 1613,
+      "p50": 10.7389,
+      "p95": 33.23043999999997,
+      "p99": 46.04859599999999,
+      "mean": 12.081446497210175,
+      "max": 72.45360000000001
+    },
+    {
+      "name": "convert_submit_ms",
+      "unit": "ms",
+      "count": 1613,
+      "p50": 11.537,
+      "p95": 34.18105999999996,
+      "p99": 47.09379199999997,
+      "mean": 12.918714135151903,
+      "max": 73.5103
+    },
+    {
+      "name": "encode_latency_ms",
+      "unit": "ms",
+      "count": 1613,
+      "p50": 19.522000000000002,
+      "p95": 39.255419999999994,
+      "p99": 50.44526799999996,
+      "mean": 21.32041692498454,
+      "max": 86.52590000000001
+    },
+    {
+      "name": "decode_latency_ms",
+      "unit": "ms",
+      "count": 1613,
+      "p50": 2.1229999999999998,
+      "p95": 3.0309599999999994,
+      "p99": 3.58146,
+      "mean": 2.556377743335399,
+      "max": 483.014
+    },
+    {
+      "name": "present_submit_ms",
+      "unit": "ms",
+      "count": 1613,
+      "p50": 0.7693,
+      "p95": 1.2488599999999994,
+      "p99": 1.9447639999999997,
+      "mean": 0.8264916924984493,
+      "max": 10.4391
+    },
+    {
+      "name": "total_ms",
+      "unit": "ms",
+      "count": 1613,
+      "p50": 34.151599999999995,
+      "p95": 66.77125999999996,
+      "p99": 83.4404559999999,
+      "mean": 37.65194463732174,
+      "max": 511.72150000000005
+    }
+  ],
+  "notes": [
+    "command: C:\\YQwork\\YQdesk\\.worktrees\\media-loop-total\\target\\release\\media-loop.exe --mode loop --source dxgi --present wgpu-slint --codec h264 --width 3072 --height 1920 --seconds 60 --gop 30 --bitrate-kbps 15000 --out docs/spikes/reports/loop-dxgi-wgpu-slint-h264-3k.json",
+    "chain: 3072x1920 H264 at 60 fps timestamps, target bitrate 15000 kbit/s CBR, gop 30; frame source: dxgi (3072x1920, scaled to 3072x1920 by the conversion)",
+    "R28: synthetic source: 11 pre-generated, pre-uploaded patterns cycled; no per-frame CPU work; the per-frame alternative (make_nv12_pattern + upload every frame) was measured in a smoke run at ~41 ms per 4K frame end to end (~24 fps) - a cost of the test source, not of the media chain, which is why the pool replaced it (ruling R28)",
+    "pacing: capture-paced: one processed frame per captured frame; the anim window (320x240, topmost) repaints every 2 ms so the compositor always has fresh content; observed chain cadence 26.8 fps over 60.2 s",
+    "six timestamps per frame: captured (t1: compositor stamp on real rows, the 60 fps pacer's frame-start instant on synthetic rows), convert submitted (t2, after the BGRA->NV12 GPU wait; = t1 on synthetic rows), encode submitted (t3, before the MFT ProcessInput), encode ready (t4, coded bytes copied out), decode ready (t5, decoded texture handed out after its GPU wait), present submitted (t6, after Presenter::present returned); stage deltas saturate at zero so an out-of-order stamp is never negative",
+    "stage definitions: capture_latency_ms = received-t1, convert_submit_ms = t2-t1, encode_latency_ms = t4-t3, decode_latency_ms = t5-t4, present_submit_ms = t6-t5, total_ms = t6-t1",
+    "frames: processed 1613 (fed to the encoder), presented 1613 (completed the chain), decode warm-up skips 0 (decoded texture not yet surfaced, presented one iteration later), next_frame no-frame polls 25",
+    "quiet window: no cargo/rustc/media-loop/iroh processes were seen in tasklist before the run",
+    "import route: HalDx12Shared",
+    "zero_copy=true: no full-frame CPU readback or upload anywhere in the chain (capture copies GPU->GPU, conversion, encode, decode and present are all GPU-side); the only CPU copies are the coded bitstream out of the encoder MFT and the compressed bytes into the decoder MFT, which design 7.5 allows",
+    "encode_latency_ms spans the MFT's own submitted_at -> ready_at (one coded frame per submitted frame, one frame in flight); decode_latency_ms spans encode ready -> the decoded texture being handed out; both include their stage's GPU wait",
+    "dxgi capture: every returned frame carries the compositor's LastPresentTime (pointer-only updates skipped: 0); capture_latency_ms includes the per-frame safety CopyResource into an owned texture plus a full GPU wait",
+    "captured_at clamps: 0 stamps predated session creation (clamped to the origin instant), 0 stamps postdated receipt (their latency saturates to 0)",
+    "render adapter: Intel(R) Arc(TM) 130T GPU (16GB) (vendor 0x8086)",
+    "power: AC",
+    "build profile: release"
+  ]
+}

@@ -1,0 +1,79 @@
+{
+  "title": "media-loop loop synthetic wgpu-slint H264 3840x2160",
+  "env": {
+    "cpu": "Intel(R) Core(TM) Ultra 5 225H",
+    "on_ac": true,
+    "os_build": "26300.10075",
+    "ram_gb": 31.49742889404297
+  },
+  "network_label": "none",
+  "stages": [
+    {
+      "name": "frame_interval_ms",
+      "unit": "ms",
+      "count": 2931,
+      "p50": 20.017400000000002,
+      "p95": 26.68495,
+      "p99": 33.26762,
+      "mean": 20.46667639031045,
+      "max": 122.8325
+    },
+    {
+      "name": "encode_latency_ms",
+      "unit": "ms",
+      "count": 2932,
+      "p50": 9.9627,
+      "p95": 13.478354999999997,
+      "p99": 29.757217000000004,
+      "mean": 10.948354058663016,
+      "max": 85.0896
+    },
+    {
+      "name": "decode_latency_ms",
+      "unit": "ms",
+      "count": 2932,
+      "p50": 2.0919499999999998,
+      "p95": 2.6724349999999997,
+      "p99": 3.3615230000000023,
+      "mean": 2.2061985334242906,
+      "max": 88.3271
+    },
+    {
+      "name": "present_submit_ms",
+      "unit": "ms",
+      "count": 2932,
+      "p50": 7.51655,
+      "p95": 12.192855,
+      "p99": 14.160794000000001,
+      "mean": 7.233184140518411,
+      "max": 20.2545
+    },
+    {
+      "name": "total_ms",
+      "unit": "ms",
+      "count": 2932,
+      "p50": 19.995449999999998,
+      "p95": 26.690504999999995,
+      "p99": 33.249562999999995,
+      "mean": 20.416565688949508,
+      "max": 122.7948
+    }
+  ],
+  "notes": [
+    "command: C:\\YQwork\\YQdesk\\.worktrees\\media-loop-total\\target\\release\\media-loop.exe --mode loop --source synthetic --present wgpu-slint --codec h264 --width 3840 --height 2160 --seconds 60 --gop 30 --bitrate-kbps 30000 --out docs/spikes/reports/loop-syn-wgpu-slint-h264-4k.json",
+    "chain: 3840x2160 H264 at 60 fps timestamps, target bitrate 30000 kbit/s CBR, gop 30; frame source: synthetic (synthetic: 11 pre-generated, pre-uploaded patterns cycled, no capture, no conversion)",
+    "R28: synthetic source: 11 pre-generated, pre-uploaded patterns cycled; no per-frame CPU work; the per-frame alternative (make_nv12_pattern + upload every frame) was measured in a smoke run at ~41 ms per 4K frame end to end (~24 fps) - a cost of the test source, not of the media chain, which is why the pool replaced it (ruling R28)",
+    "pacing: 60 fps deadline per R24 (16.667 ms per frame; thread::sleep except the last ~2 ms, then spin); frames started more than 1 ms past their deadline: 2914 (max 11136.851 ms); deadlines advance one period per frame, a persistent shortfall shows as enlarged frame_interval_ms; observed chain cadence 48.7 fps over 60.2 s",
+    "six timestamps per frame: captured (t1: compositor stamp on real rows, the 60 fps pacer's frame-start instant on synthetic rows), convert submitted (t2, after the BGRA->NV12 GPU wait; = t1 on synthetic rows), encode submitted (t3, before the MFT ProcessInput), encode ready (t4, coded bytes copied out), decode ready (t5, decoded texture handed out after its GPU wait), present submitted (t6, after Presenter::present returned); stage deltas saturate at zero so an out-of-order stamp is never negative",
+    "stage definitions: encode_latency_ms = t4-t3, decode_latency_ms = t5-t4, present_submit_ms = t6-t5, total_ms = t6-t1; capture_latency_ms and convert_submit_ms are omitted on synthetic rows (no capture, no conversion)",
+    "frames: processed 2932 (fed to the encoder), presented 2932 (completed the chain), decode warm-up skips 0 (decoded texture not yet surfaced, presented one iteration later), next_frame no-frame polls 0",
+    "quiet window: no cargo/rustc/media-loop/iroh processes were seen in tasklist before the run",
+    "import route: HalDx12Shared",
+    "zero_copy=true for the measured chain (encode -> decode -> present): no full-frame CPU readback or upload anywhere in it; the only CPU copies are the coded bitstream out of the encoder MFT and the compressed bytes into the decoder MFT, which design 7.5 allows. The synthetic source lives in GPU memory before the timed loop starts (R28 pool), so no CPU pixel copy runs inside a frame",
+    "encode_latency_ms spans the MFT's own submitted_at -> ready_at (one coded frame per submitted frame, one frame in flight); decode_latency_ms spans encode ready -> the decoded texture being handed out; both include their stage's GPU wait",
+    "captured_at clamps: 0 stamps predated session creation (clamped to the origin instant), 0 stamps postdated receipt (their latency saturates to 0)",
+    "render adapter: Intel(R) Arc(TM) 130T GPU (16GB) (vendor 0x8086)",
+    "power: AC",
+    "build profile: release"
+  ]
+}

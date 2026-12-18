@@ -90,6 +90,11 @@ use crate::gpu_wait::gpu_flush_and_wait;
 
 static MF_STARTUP: Once = Once::new();
 
+/// Poll interval for [`MfDecoder::wait_output`]'s event-driven wait. Short
+/// enough to add at most a fraction of a millisecond to a frame's measured
+/// latency, long enough to keep the CPU mostly idle while the MFT works.
+const DECODER_WAIT_POLL: Duration = Duration::from_micros(200);
+
 /// COM (multithreaded apartment) on the calling thread plus Media Foundation
 /// for the process. Same recipe as `encoder.rs`'s `init_thread` (local copy:
 /// that file belongs to another task).
@@ -468,6 +473,50 @@ impl MfDecoder {
             self.pending.push_back(tex);
         }
         Ok(self.pending.pop_front())
+    }
+
+    /// Blocks until one decoded frame is ready (or the timeout expires):
+    /// pumps events and pulls the output as soon as `METransformHaveOutput`
+    /// arrives. Serves frames already pulled into the pending queue first.
+    /// Unlike [`MfDecoder::decode`], this never submits input - it only
+    /// waits for the output of an already-submitted frame, the same additive
+    /// shape the encoder's `wait_output` has. Needed by paced loops: after
+    /// `decode` submits frame n, the async MFT posts `HaveOutput` ~2 ms
+    /// later, so the paced loop's single `decode` call returns `None` and
+    /// the texture would otherwise only surface at the next call, one full
+    /// frame interval later. Returns `None` on timeout or once the MFT
+    /// reports `METransformDrainComplete` with nothing left to pull.
+    pub fn wait_output(&mut self, timeout: Duration) -> Result<Option<ID3D11Texture2D>, String> {
+        if let Some(tex) = self.pending.pop_front() {
+            return Ok(Some(tex));
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.pump_events();
+            if self.have_output {
+                self.have_output = false;
+                match self.take_output()? {
+                    Some(tex) => return Ok(Some(tex)),
+                    // The type-change renegotiation path can eat the event;
+                    // keep waiting, the MFT will post the output again.
+                    None => continue,
+                }
+            }
+            // Sync MFTs have no event generator: poll ProcessOutput directly
+            // (`MF_E_TRANSFORM_NEED_MORE_INPUT` just means "not ready yet").
+            if !self.async_mft {
+                if let Some(tex) = self.take_output()? {
+                    return Ok(Some(tex));
+                }
+            }
+            if self.drain_complete && self.pending.is_empty() {
+                return Ok(None);
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(DECODER_WAIT_POLL);
+        }
     }
 
     /// Waits up to `timeout` for pending output after a drain command.
