@@ -47,8 +47,10 @@
 //! same stop flag (idempotent with [`ReceiverHandle::stop`]) and only
 //! signals — it never blocks or joins. The units' threads are detached;
 //! every one of them observes the flag within one poll interval (100 ms) and
-//! exits on its own, releasing the decoder and presenter objects it owns.
-//! This is what makes a panic unwinding through a dropped handle safe.
+//! exits on its own, except while parked inside an in-flight transport call
+//! or a blocking encode/decode call — see `join`. Between polls it releases
+//! the decoder and presenter objects it owns. This is what makes a panic
+//! unwinding through a dropped handle safe.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

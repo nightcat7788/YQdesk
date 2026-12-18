@@ -11,7 +11,7 @@
 //! the same behavior).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -275,6 +275,13 @@ type OnRendered = Box<dyn FnOnce(u64) + Send>;
 /// rendering notifier.
 type PendingRendered = Arc<Mutex<VecDeque<OnRendered>>>;
 
+/// How many `on_rendered` callbacks may wait for their render confirmation
+/// at once. While the window is covered or minimized the event loop stops
+/// rendering, nothing drains the queue, and the decode path keeps
+/// submitting (each frame leaving one boxed callback plus an `Arc` clone,
+/// about 6 KB/s); the cap turns that growth into bounded latency.
+const PENDING_CAP: usize = 8;
+
 /// A UI-thread callback handed to [`VideoView::new`], shared with the
 /// event-loop closures. In a `Mutex` because `dyn Fn + Send` is not `Sync`,
 /// so a plain `Arc` would not be shareable without tightening `new`'s
@@ -288,8 +295,14 @@ type UiCallback<A> = Arc<Mutex<Box<dyn Fn(A) + Send>>>;
 /// loop thread, where `slint::Image` must be built and used.
 pub struct VideoView {
     /// `on_rendered` callbacks waiting for their render confirmation,
-    /// drained on `RenderingState::AfterRendering`.
+    /// drained on `RenderingState::AfterRendering`. Capped at
+    /// [`PENDING_CAP`]: while the event loop is not rendering, submissions
+    /// evict the oldest callback instead of growing the queue without
+    /// bound; how many were evicted is in `dropped_callbacks`.
     pending: PendingRendered,
+    /// How many queued callbacks were dropped uninvoked (queue full), for
+    /// the first-drop and every-100th-drop warning.
+    dropped_callbacks: Arc<AtomicU64>,
     /// Called on the event loop thread with each displayed frame.
     show_frame: UiCallback<slint::Image>,
     set_stats: UiCallback<String>,
@@ -326,6 +339,7 @@ impl VideoView {
         }
         Self {
             pending,
+            dropped_callbacks: Arc::new(AtomicU64::new(0)),
             show_frame: Arc::new(Mutex::new(Box::new(show_frame))),
             set_stats: Arc::new(Mutex::new(Box::new(set_stats))),
         }
@@ -339,6 +353,7 @@ impl VideoBridge for VideoView {
         on_rendered: Box<dyn FnOnce(u64) + Send>,
     ) {
         let pending = Arc::clone(&self.pending);
+        let dropped_callbacks = Arc::clone(&self.dropped_callbacks);
         let show_frame = Arc::clone(&self.show_frame);
         // Setting the image property marks the window dirty, which
         // schedules the redraw that renders this frame; frames submitted
@@ -356,10 +371,24 @@ impl VideoBridge for VideoView {
             };
             let show = show_frame.lock().unwrap_or_else(|e| e.into_inner());
             show(img);
-            pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push_back(on_rendered);
+            let mut queue = pending.lock().unwrap_or_else(|e| e.into_inner());
+            // The queue is capped: when the event loop stops rendering
+            // (window covered or minimized), submissions would otherwise
+            // pile up here without bound. The oldest callback is dropped
+            // without being called - the receiver already expires its
+            // trace after 200 ms, so an unconfirmed pair is expected -
+            // with a warning on the first drop and every 100th after.
+            if queue.len() >= PENDING_CAP {
+                let dropped = dropped_callbacks.fetch_add(1, Ordering::Relaxed) + 1;
+                queue.pop_front();
+                if dropped == 1 || dropped.is_multiple_of(100) {
+                    tracing::warn!(
+                        dropped,
+                        "render-confirmation queue full; dropping the oldest callback"
+                    );
+                }
+            }
+            queue.push_back(on_rendered);
         });
         if let Err(e) = posted {
             tracing::warn!("event loop is gone, frame dropped: {e}");

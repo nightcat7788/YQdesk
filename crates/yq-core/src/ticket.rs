@@ -24,7 +24,7 @@ pub const TICKET_TTL: Duration = Duration::from_secs(600);
 const TICKET_VERSION: u16 = 1;
 
 /// One-time connection secret handed from the controlled side to the controller.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Ticket {
     /// Body format version; only `1` is defined.
     pub version: u16,
@@ -34,6 +34,20 @@ pub struct Ticket {
     pub token: [u8; 32],
     /// Unix milliseconds after which the ticket is expired.
     pub expires_unix_ms: u64,
+}
+
+/// Hand-written `Debug`: the derived one prints the 32-byte token — a live
+/// secret — and `Debug` output ends up in persistent logs. The token is
+/// shown as `<redacted>`; every other field formats exactly as the derive did.
+impl std::fmt::Debug for Ticket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ticket")
+            .field("version", &self.version)
+            .field("addr", &self.addr)
+            .field("token", &"<redacted>")
+            .field("expires_unix_ms", &self.expires_unix_ms)
+            .finish()
+    }
 }
 
 /// Everything that can go wrong while creating or reading a ticket.

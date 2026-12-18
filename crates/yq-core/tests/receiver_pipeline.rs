@@ -342,21 +342,20 @@ async fn decoder_give_up_stops_the_pipeline_and_join_names_the_reason() {
         ReceiverConfig::default(),
     )
     .unwrap();
-    // 30 连败止损：逐帧喂进去（全是关键帧，没有缺口、没有关键帧等待），
-    // 第 30 次解码失败时管线自己停：running 翻 false、join 报出原因。
-    for seq in 0..30u64 {
+    // 30 连败止损：全是关键帧（没有缺口、没有关键帧等待），10ms 一帧地喂，
+    // 直到 running() 翻 false 或 10 秒到点为止。机器负载高时个别帧会变
+    // 迟到/过期、到不了解码器，30 次失败要攒一会儿——所以不能发固定帧数
+    // 就断言（集成分支上吃过这个亏）。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut seq = 0u64;
+    while receiver.running() && tokio::time::Instant::now() < deadline {
         send(&remote, seq, true).await;
+        seq += 1;
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let flipped = tokio::time::timeout(Duration::from_secs(3), async {
-        while receiver.running() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
     assert!(
-        flipped.is_ok(),
-        "running() stayed true although the decoder failed 30 times in a row"
+        !receiver.running(),
+        "running() stayed true although the decoder failed on every frame for 10s"
     );
     match tokio::time::timeout(Duration::from_secs(3), receiver.join()).await {
         Ok(Err(reason)) => {

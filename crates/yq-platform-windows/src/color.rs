@@ -122,8 +122,8 @@ impl ColorConverter {
 
     /// Converts one BGRA frame to NV12, scaling the full source onto
     /// `dst_w x dst_h`. One-shot convenience: the views and colour-space
-    /// setup are paid per call, so pipelines that convert a fixed texture
-    /// pair every frame should prefer [`ColorConverter::bgra_to_nv12_pass`].
+    /// setup are paid per call, so it suits the encoder's single-frame
+    /// path, which converts a rotating texture pair anyway.
     pub fn bgra_to_nv12(
         &self,
         context: &ID3D11DeviceContext,
@@ -155,17 +155,6 @@ impl ColorConverter {
     /// are created and the colour spaces pinned once, so
     /// [`ConvertPass::submit`] is a single `VideoProcessorBlt` per frame -
     /// the shape an encoder pipeline runs at.
-    pub fn bgra_to_nv12_pass(
-        &self,
-        context: &ID3D11DeviceContext,
-        src: &ID3D11Texture2D,
-        dst: &ID3D11Texture2D,
-        dst_w: u32,
-        dst_h: u32,
-    ) -> Result<ConvertPass, PlatformError> {
-        self.make_pass(context, src, dst, dst_w, dst_h, Direction::BgraToNv12)
-    }
-
     fn make_pass(
         &self,
         context: &ID3D11DeviceContext,
@@ -274,7 +263,9 @@ impl ColorConverter {
 /// expensive about a conversion (views, colour-space and rect state) done
 /// once. [`ConvertPass::submit`] is then exactly one `VideoProcessorBlt`
 /// call per frame, which is what the encoder pipeline runs per frame.
-pub struct ConvertPass {
+/// Crate-private: nothing outside this crate drives a pass directly; the
+/// one-shot `bgra_to_nv12`/`nv12_to_bgra` are the public surface.
+pub(crate) struct ConvertPass {
     video_context: ID3D11VideoContext1,
     processor: ID3D11VideoProcessor,
     input_view: ID3D11VideoProcessorInputView,
@@ -285,7 +276,7 @@ impl ConvertPass {
     /// Issues one `VideoProcessorBlt` for the prepared pass. The GPU runs it
     /// asynchronously; wait through `gpu_flush_and_wait` before reading the
     /// output texture.
-    pub fn submit(&self) -> Result<(), PlatformError> {
+    pub(crate) fn submit(&self) -> Result<(), PlatformError> {
         // `pInputSurface` carries a bitwise (non-owning) copy of the view
         // pointer for the duration of the call: the current SDK header types
         // it as a single `ID3D11VideoProcessorInputView *pInputSurface` (the

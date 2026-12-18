@@ -49,3 +49,20 @@ fn expiry_is_detected() {
 fn token_is_32_random_bytes() {
     assert_ne!(generate_token().unwrap(), generate_token().unwrap());
 }
+
+/// Debug 输出会进日志：令牌绝不能以任何形式出现在里面。
+#[test]
+fn debug_output_redacts_the_token() {
+    let ticket = new_ticket(sample_addr(), [9u8; 32], TICKET_TTL).unwrap();
+    let text = format!("{ticket:?}");
+    assert!(
+        text.contains("<redacted>"),
+        "the redacted token must be visible, got: {text}"
+    );
+    // 派生 Debug 会把 token 打成 [9, 9, 9, ...]；逗号分隔的数组形式
+    // 不应再出现（其余字段的格式化里不存在这种字节序列）。
+    assert!(
+        !text.contains("9, 9, 9"),
+        "the raw token bytes must not leak: {text}"
+    );
+}

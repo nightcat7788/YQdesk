@@ -37,8 +37,10 @@
 //! same stop flag (idempotent with [`SenderHandle::stop`]) and only signals —
 //! it never blocks or joins. The units' threads are detached; every one of
 //! them observes the flag within one poll interval (100 ms) and exits on its
-//! own, releasing the capture and encoder objects it owns. This is what makes
-//! a panic unwinding through a dropped handle safe.
+//! own, except while parked inside an in-flight transport call or a blocking
+//! encode/decode call — see `join`. Between polls it releases the capture and
+//! encoder objects it owns. This is what makes a panic unwinding through a
+//! dropped handle safe.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -54,6 +56,7 @@ use crate::platform::{Capture, CapturedFrame, CodedFrame, Encoder, PlatformError
 use crate::protocol::{Codec, ControlMessage, FLAG_KEYFRAME, FrameHeader, SenderStats};
 use crate::stats::Samples;
 use crate::transport::controlled::ControlledSession;
+use crate::transport::controller::MAX_PAYLOAD_LEN;
 
 /// Every unit polls its slot or stop flag with this period: idle work stays at
 /// a handful of wakeups per second.
@@ -449,6 +452,17 @@ fn encode_loop<E: Encoder>(
         let started_ns = monotonic_ns();
         match encoder.encode(frame, keyframe) {
             Ok(bytes) => {
+                // 超过 MAX_PAYLOAD_LEN 的帧接收端在读头部时就会拒收整条流，
+                // 发出去也是浪费：直接丢弃并告警，绝不截断、绝不发送
+                //（`payload_len` 的 u32 转换在这道检查之后才不会悄悄溢出）。
+                if bytes.data.len() > MAX_PAYLOAD_LEN as usize {
+                    warn!(
+                        seq,
+                        len = bytes.data.len(),
+                        "encoded frame exceeds MAX_PAYLOAD_LEN; dropping it"
+                    );
+                    continue;
+                }
                 consecutive = 0;
                 // 强制关键帧只作用于它覆盖的第一帧：这一帧编码完就清除标记，
                 // 让周期节奏恢复（`keyframes` 也不再膨胀）。CAS 对着读到的值
@@ -530,8 +544,17 @@ async fn writer_task(
             .await
         };
         // None: stopping (or the take task was cancelled); stop with it.
-        let Some(frame) = taken.ok().flatten() else {
-            return;
+        // Join 失败说明 take 任务 panic 了：这是写单元的异常终止，按
+        // give_up 处理（所有单元停下、join 报出 panic），不能当作
+        // "没有帧，收工"——否则其余单元会继续往没人排空的槽里产帧，
+        // 而 join 还返回 Ok。
+        let frame = match taken {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return,
+            Err(join_err) => {
+                pipeline.give_up(format!("writer take task failed: {join_err}"));
+                return;
+            }
         };
 
         let wait_started = Instant::now();

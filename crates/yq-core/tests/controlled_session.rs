@@ -1,5 +1,7 @@
 mod common;
 use common::*;
+use std::sync::Arc;
+use std::time::Duration;
 use yq_core::protocol::*;
 use yq_core::transport::controlled::*;
 
@@ -150,4 +152,63 @@ async fn video_stream_carries_header_and_payload() {
     let mut payload = [0u8; 3];
     recv.read_exact(&mut payload).await.unwrap();
     assert_eq!(&payload, b"abc");
+}
+
+/// 知道节点 id 的任何人都能 QUIC 连上来然后一个字节不发：握手上限必须让
+/// `accept_controller_within` 以 `Transport` 报错收场（错误信息点名上限），
+/// 而且循环不能被卡死——真正的控制器随后仍能被接受。
+#[tokio::test]
+async fn silent_client_hits_the_handshake_bound_and_the_loop_stays_live() {
+    let (controlled, controller) = build_pair().await;
+    let addr = controlled.addr.clone();
+    let bound = Duration::from_millis(300);
+    let controlled = Arc::new(controlled);
+    // 先把 accept 端挂上去（真实场景里 accept 循环本来就在等），
+    // 裸客户端再连上来：连上 ALPN 后一个字节也不发。
+    let accepting = tokio::spawn({
+        let controlled = Arc::clone(&controlled);
+        async move { accept_controller_within(&controlled, TOKEN, offer(), false, bound).await }
+    });
+    let started = std::time::Instant::now();
+    let _silent = controller
+        .endpoint
+        .connect(addr.clone(), ALPN)
+        .await
+        .unwrap();
+    let result = accepting.await.unwrap();
+    let elapsed = started.elapsed();
+    match result {
+        Err(AcceptError::Transport(msg)) => {
+            assert!(
+                msg.contains("handshake"),
+                "the expiry message must name the handshake, got: {msg}"
+            );
+        }
+        other => panic!("expected AcceptError::Transport, got {other:?}"),
+    }
+    // 上限到点才报错（不会提前），也不会拖到秒级（证明确实是这个上限在工作）。
+    assert!(
+        elapsed >= bound,
+        "the handshake error fired at {elapsed:?}, before the {bound:?} bound"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the handshake bound fired at {elapsed:?}, far past the {bound:?} bound"
+    );
+    // 循环没被卡死：真控制器随后照常完成握手并拿到 Welcome。
+    let session = tokio::spawn({
+        let controlled = Arc::clone(&controlled);
+        async move {
+            accept_controller(&controlled, TOKEN, offer(), false)
+                .await
+                .unwrap()
+        }
+    });
+    let conn = controller.endpoint.connect(addr, ALPN).await.unwrap();
+    let (_, _, reply) = raw_hello(&conn, TOKEN).await;
+    assert!(
+        matches!(reply, ControlMessage::Welcome { .. }),
+        "the real controller was not accepted afterwards: {reply:?}"
+    );
+    session.await.unwrap();
 }
