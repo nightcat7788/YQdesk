@@ -97,7 +97,10 @@ const SNAPSHOT_TRACE_WINDOW: usize = 120;
 /// The trailing one-second window the per-second statistics are computed over.
 const WINDOW_NS: u64 = 1_000_000_000;
 
-/// No break point recorded: any decoded keyframe resyncs.
+/// 已同步：任何帧都可进解码器（[`Pipeline::awaiting`] 为 false）。
+const SYNCED: u64 = u64::MAX - 1;
+
+/// 起步态：还没解码过任何关键帧，任何解码成功的关键帧都能重新同步。
 const NO_BREAK: u64 = u64::MAX;
 
 /// 下限：任意两条关键帧请求之间至少隔这么久。解码线程卡死时（2 秒
@@ -205,18 +208,21 @@ struct Pipeline {
     last_seq: AtomicU64,
     /// Sequence number of the newest frame handed to the presenter.
     last_decoded_seq: AtomicU64,
-    /// True from startup and after every loss of sync: non-keyframes are
-    /// skipped (not decoded, not counted) until a keyframe newer than
-    /// [`Pipeline::broken_after`] is decoded.
-    awaiting_keyframe: AtomicBool,
-    /// Sequence number after which the stream is out of sync — the `after_seq`
-    /// of the newest break (a gap, a late frame, or a frame evicted from the
-    /// slot before it was decoded). [`NO_BREAK`] while none is recorded. A
-    /// decoded keyframe clears `awaiting_keyframe` only past this point; the
-    /// newest break wins, an older break never moves it back. While
-    /// `awaiting_keyframe` is set, the report task asks the sender for a
-    /// keyframe past this point.
-    broken_after: AtomicU64,
+    /// 同步状态，一个原子装下全部三态。只用一个原子是刻意的：轮 2 里
+    /// “等待标志”与“断点”是两个原子、两条线程各自读写而没有共同顺序，
+    /// 断点会被解码线程在途的清除覆盖掉，请求随之被吞。
+    /// - [`SYNCED`]：已同步，任何帧都可进解码器；
+    /// - [`NO_BREAK`]：起步态——还没解码过关键帧，任何解码成功的关键帧都能
+    ///   重新同步（初值）；
+    /// - 其它值：断点——从 point+1 起失步，只有 seq 更大的关键帧能重新同步，
+    ///   最新断点胜出。记录的断点一律钳到两个哨兵之下，对端送来的 after_seq
+    ///   不会伪装成起步态。
+    ///
+    /// 写入方只有两个转换，各自在同一次 compare-exchange 里完成：tokio 任务
+    /// （accept/read）经 [`Pipeline::break_sync`] 落断点或前移断点，解码线程
+    /// 经 [`Pipeline::resync`] 清回 [`SYNCED`]；“在等关键帧”是派生读
+    /// [`Pipeline::awaiting`]。
+    sync_state: AtomicU64,
     /// 断点推进的唤醒通道：[`Pipeline::break_sync`] 在断点前进时 +1，report
     /// 任务在它的 select 臂上等变化——它是唯一发 `KeyframeRequest` 的地方。
     /// `send_modify` 同步执行，不依赖异步上下文。
@@ -254,30 +260,74 @@ impl Pipeline {
     /// — when it did, the request path is woken so the report task asks for a
     /// keyframe; it never sends anything itself.
     fn break_sync(&self, after_seq: u64) -> bool {
-        self.awaiting_keyframe.store(true, Ordering::Relaxed);
-        // 断点取最新：更小（或相同）的序号不动断点；NO_BREAK 是哨兵，第一次
-        // 记录断点必须直接替换它（max 会把 u64::MAX 留在原地）
-        let previous =
-            match self
-                .broken_after
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                    Some(if current == NO_BREAK {
-                        after_seq
-                    } else {
-                        current.max(after_seq)
-                    })
-                }) {
-                Ok(previous) => previous,
-                // 闭包永不返回 None，到不了这里；按“断点未动”处理
-                Err(current) => current,
+        // 断点钳到两个哨兵之下：对端送来的 after_seq 不得伪装成“无断点”，
+        // 也不能与已同步态相撞
+        let point = after_seq.min(SYNCED - 1);
+        let mut current = self.sync_state.load(Ordering::Relaxed);
+        loop {
+            // 断点取最新：SYNCED/NO_BREAK 都算“没有已记录断点”，直接替换；
+            // 已有断点只在更大时前移
+            let (next, advanced) = match current {
+                SYNCED | NO_BREAK => (point, true),
+                old_point if old_point >= point => (old_point, false),
+                _ => (point, true),
             };
-        let advanced = previous == NO_BREAK || after_seq > previous;
-        if advanced {
-            // 唤醒请求路径（report 任务的 select 臂）；接收者全部退场也安全
-            self.request_epoch_tx
-                .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+            match self.sync_state.compare_exchange(
+                current,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    if advanced {
+                        // 唤醒请求路径（report 任务的 select 臂）；接收者全部
+                        // 退场也安全
+                        self.request_epoch_tx
+                            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+                    }
+                    return advanced;
+                }
+                // 有并发写入（断点或清除刚落下）：以新值为准重新判断
+                Err(actual) => current = actual,
+            }
         }
-        advanced
+    }
+
+    /// 解码并呈现了一条 seq = keyframe_seq 的关键帧：若它比当前断点新（或尚
+    /// 无断点、或已同步），把状态 CAS 回 [`SYNCED`]。与 [`Pipeline::break_sync`]
+    /// 在同一个原子上做 compare-exchange，读与清不再分两步：要么清除先落、
+    /// 之后记下的断点重新武装请求，要么断点先落、这次清除被拒（断点所在
+    /// 位置在关键帧处或其后 ⇒ 不清除）。没有第三种顺序。
+    fn resync(&self, keyframe_seq: u64) {
+        let mut current = self.sync_state.load(Ordering::Relaxed);
+        loop {
+            match current {
+                // 已同步，无事可做
+                SYNCED => return,
+                // 起步态：任何关键帧都重新同步
+                NO_BREAK => {}
+                // 关键帧比断点新：重新同步
+                point if keyframe_seq > point => {}
+                // 断点在关键帧处或其后：不得清除（可能在解更旧的关键帧 K 时，
+                // 更新的 K+2 已被挤掉——K 完成时不清除）
+                _ => return,
+            }
+            match self.sync_state.compare_exchange(
+                current,
+                SYNCED,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                // 有断点刚落下：以新值为准重新判断
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// “在等关键帧”：状态不是已同步即为真（起步态与失步态都跳过非关键帧）。
+    fn awaiting(&self) -> bool {
+        self.sync_state.load(Ordering::Relaxed) != SYNCED
     }
 }
 
@@ -331,10 +381,9 @@ pub fn run_receiver<D: Decoder + 'static, P: Presenter + 'static>(
         late: AtomicU64::new(0),
         last_seq: AtomicU64::new(0),
         last_decoded_seq: AtomicU64::new(0),
-        // 起步就在等关键帧：解码器要过几百毫秒才建好，起步积压里的 P 帧
-        // 没有它引用的帧，解出来也只是垃圾
-        awaiting_keyframe: AtomicBool::new(true),
-        broken_after: AtomicU64::new(NO_BREAK),
+        // 起步就在等关键帧（NO_BREAK 态）：解码器要过几百毫秒才建好，起步
+        // 积压里的 P 帧没有它引用的帧，解出来也只是垃圾
+        sync_state: AtomicU64::new(NO_BREAK),
         request_epoch_tx,
         submitted_times: Mutex::new(Vec::new()),
         traces: Mutex::new(VecDeque::new()),
@@ -631,7 +680,7 @@ fn decode_loop<D: Decoder, P: Presenter>(
         };
         let recv_done_ns = monotonic_ns();
         // 等关键帧期间跳过一切非关键帧：既不解码，也不计入任何统计
-        if pipeline.awaiting_keyframe.load(Ordering::Relaxed) && !frame.coded.header.is_keyframe() {
+        if pipeline.awaiting() && !frame.coded.header.is_keyframe() {
             continue;
         }
         match decoder.decode(&frame.coded) {
@@ -660,14 +709,12 @@ fn decode_loop<D: Decoder, P: Presenter>(
                             glass_to_glass_ns: None,
                         });
                         lock_shared(&pipeline.submitted_times).push(submitted_ns);
-                        // 解码成功的关键帧让管线重新同步：只认比断点新的关键帧
-                        //（解码线程可能还在解更旧的关键帧 K，而更新的 K+2 已被
-                        // 挤掉——K 完成时不得清除等待标志）
+                        // 解码成功的关键帧让管线重新同步：resync 与 break_sync
+                        // 在同一个原子上做 compare-exchange——比断点旧的关键帧
+                        //（K 对 K+2 的断点）清不掉，刚落下的断点也不会被在途
+                        // 的清除吞掉
                         if frame.coded.header.is_keyframe() {
-                            let broken = pipeline.broken_after.load(Ordering::Relaxed);
-                            if broken == NO_BREAK || frame.coded.header.seq > broken {
-                                pipeline.awaiting_keyframe.store(false, Ordering::Relaxed);
-                            }
+                            pipeline.resync(frame.coded.header.seq);
                         }
                     }
                     Err(err) => {
@@ -858,7 +905,7 @@ async fn report_task(
             report,
             glass_to_glass_p50_ns,
             fps,
-            awaiting_keyframe: pipeline.awaiting_keyframe.load(Ordering::Relaxed),
+            awaiting_keyframe: pipeline.awaiting(),
             last_seq: pipeline.last_seq.load(Ordering::Relaxed),
         });
     }
@@ -874,14 +921,13 @@ async fn request_keyframes(
     last_requested_after: &mut Option<u64>,
     last_request_ns: &mut Option<Instant>,
 ) {
-    if !pipeline.awaiting_keyframe.load(Ordering::Relaxed) {
+    // 一次读取同时回答“在等吗”和“等的是哪一点”：SYNCED 无事可做，NO_BREAK
+    // 还没有具体断点可指（发送端本就以关键帧开流），其余值就是最新断点
+    let state = pipeline.sync_state.load(Ordering::Relaxed);
+    if state == SYNCED || state == NO_BREAK {
         return;
     }
-    let wanted = pipeline.broken_after.load(Ordering::Relaxed);
-    if wanted == NO_BREAK {
-        // 还没有具体断点，没有“哪一帧之后”可指：发送端本就以关键帧开流
-        return;
-    }
+    let wanted = state;
     // 从没请求过算“很久以前”：两个下限都拦不住第一次
     let since = last_request_ns.map(|at| at.elapsed());
     if *last_requested_after == Some(wanted) && since.is_some_and(|since| since < KEYFRAME_RETRY) {
