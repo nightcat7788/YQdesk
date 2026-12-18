@@ -16,8 +16,11 @@ use std::time::{Duration, Instant};
 const TICKET_DEADLINE: Duration = Duration::from_secs(30);
 /// 等主控端（首帧后自动退出）的期限。
 const CONTROLLER_DEADLINE: Duration = Duration::from_secs(20);
-/// 被控端被杀之后等主控端退出的期限。
-const AFTER_KILL_DEADLINE: Duration = Duration::from_secs(10);
+/// 被控端被杀之后等主控端退出的期限。被杀的对端不会发出关闭帧，主控端
+/// 只能靠传输层的空闲超时察觉（设计文档 7.2：保活 5 s，空闲超时不低于
+/// 30 s，这样 10 s 内恢复的断网不会断开会话；实测约 37 s）。期限是空闲
+/// 超时加余量（裁决 R40）。
+const AFTER_KILL_DEADLINE: Duration = Duration::from_secs(50);
 /// 等主控端打印 `CONNECTED`（连接建立）的期限。
 const CONNECTED_DEADLINE: Duration = Duration::from_secs(30);
 
@@ -108,9 +111,11 @@ fn controller_shows_a_frame_from_a_controlled_process() {
     let _ = controlled.0.wait();
 }
 
-/// 连接正常结束的回归：主控端不带 `--exit-after-first-frame`，等它打印
+/// 连接结束的回归：主控端不带 `--exit-after-first-frame`，等它打印
 /// `CONNECTED`（30 s 期限，不依赖首帧）确认连接真的建立之后杀掉被控端；
-/// 主控端必须把“连接结束”当作正常收尾，在被杀后 10 s 内以 0 退出。
+/// 主控端必须把“连接结束”当作正常收尾，在传输层的空闲超时到期后以 0
+/// 退出（期限 50 s）。它不能更早退出：对它来说被杀的对端和一次断网没有
+/// 区别，静默就退出会把换网期间的会话断掉（设计文档 7.2，裁决 R40）。
 #[test]
 #[ignore = "需要桌面会话和显卡"]
 fn controller_exits_zero_when_the_connection_ends() {
