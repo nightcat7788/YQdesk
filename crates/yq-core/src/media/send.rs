@@ -32,6 +32,13 @@
 //! The pipeline holds the `Arc<ControlledSession>` for as long as its tasks
 //! run: dropping the last endpoint handle would close the connection
 //! ungracefully, possibly mid-write.
+//!
+//! Dropping the [`SenderHandle`] stops the pipeline too: `Drop` signals the
+//! same stop flag (idempotent with [`SenderHandle::stop`]) and only signals —
+//! it never blocks or joins. The units' threads are detached; every one of
+//! them observes the flag within one poll interval (100 ms) and exits on its
+//! own, releasing the capture and encoder objects it owns. This is what makes
+//! a panic unwinding through a dropped handle safe.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -283,13 +290,13 @@ pub fn run_sender<C: Capture + 'static, E: Encoder + 'static>(
     Ok(SenderHandle {
         snapshot: snapshot_rx,
         pipeline,
-        units: Units {
+        units: Some(Units {
             capture: capture_thread,
             encode: encode_thread,
             writer,
             stats,
             keyframes,
-        },
+        }),
     })
 }
 
@@ -307,7 +314,19 @@ pub struct SenderHandle {
     /// The latest [`SenderSnapshot`]; `borrow()` for the current numbers.
     pub snapshot: watch::Receiver<SenderSnapshot>,
     pipeline: Arc<Pipeline>,
-    units: Units,
+    /// `None` once [`SenderHandle::join`] has taken the handles; `Drop` then
+    /// only re-signals the stop flag, which is idempotent. Wrapped in an
+    /// `Option` because a `Drop` impl forbids moving fields out of `self`
+    /// (E0509), and `join` must await every unit.
+    units: Option<Units>,
+}
+
+impl Drop for SenderHandle {
+    fn drop(&mut self) {
+        // 只发信号：丢弃句柄（包括 panic 展开、被取消的 future）必须让全部
+        // 单元停工，但 drop 绝不能阻塞——线程是分离的，各自看到标志后退出。
+        self.pipeline.signal_stop();
+    }
 }
 
 impl SenderHandle {
@@ -324,10 +343,23 @@ impl SenderHandle {
     /// first — or let the connection close — otherwise this waits until one
     /// of those happens; a writer parked on flow control cannot be released
     /// by `stop` alone.
+    ///
+    /// A stop signal arriving while `join` is already waiting — the
+    /// connection closing, or a unit giving up — is harmless: every unit
+    /// observes it and the wait ends once they are done. Nothing is joined
+    /// twice: the unit handles are taken out of `self` exactly once. Returning
+    /// early (a unit already failed) drops the rest of the handle, whose
+    /// `Drop` signals stop for the remaining units.
     pub async fn join(self) -> Result<(), String> {
-        let SenderHandle {
-            pipeline, units, ..
-        } = self;
+        // `Drop` 禁止把字段从 self 里 move 出来（E0509）：单元句柄装在
+        // Option 里用 take 拿走，Pipeline 改用 Arc 克隆借用，其余字段留在
+        // self 里随函数结束正常析构（Drop 再发一次停止信号，幂等无害）。
+        let mut this = self;
+        let Some(units) = this.units.take() else {
+            // join 按签名只会被调用一次，实际到不了这里；真到了也按停好处理
+            return Ok(());
+        };
+        let pipeline = Arc::clone(&this.pipeline);
         if let Err(err) = units.writer.await {
             return Err(format!("writer task: {err}"));
         }
