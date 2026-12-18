@@ -145,8 +145,8 @@ pub fn report_file_stem(source: &str, present: &str, codec: &str, w: u32, h: u32
 /// get a quiet window (`measured under concurrent load`).
 pub fn load_note() -> String {
     std::env::var("MEDIA_LOOP_LOAD_NOTE").unwrap_or_else(|_| {
-        "quiet window: no cargo/rustc/media-loop/iroh processes were seen \
-         in tasklist before the run"
+        "quiet window checked by the operator via tasklist before the run \
+         (this program does not verify it)"
             .to_string()
     })
 }
