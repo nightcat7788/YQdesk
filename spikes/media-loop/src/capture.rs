@@ -317,10 +317,9 @@ fn run_capture_loop(
             "frames whose size differs from the capture size: {}",
             stats.size_mismatches
         ),
-        format!(
-            "measured under concurrent load: other phase 0 agents were \
-             building and measuring on this machine in parallel"
-        ),
+        // Load provenance, shared with `--mode loop` (overridable per run
+        // via MEDIA_LOOP_LOAD_NOTE).
+        crate::loop_run::load_note(),
     ];
     if source == "dxgi" {
         notes.push(format!(

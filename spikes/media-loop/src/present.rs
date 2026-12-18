@@ -154,9 +154,9 @@ pub fn run_present(args: &Args) -> Result<(), Box<dyn Error>> {
                         format!(" (hal route blocked by: {detail})")
                     }
                 ),
-                "measured under concurrent load: other build/test agents were \
-                 running on this machine during the run"
-                    .to_string(),
+                // Load provenance, shared with `--mode loop` (overridable
+                // per run via MEDIA_LOOP_LOAD_NOTE).
+                crate::loop_run::load_note(),
                 "present_import_ms covers the NV12->RGBA video-processor Blt plus \
                  the import or upload step; on the zero-copy route it includes the \
                  D3D11 flush-wait and the wgpu poll that serializes against the \
@@ -202,9 +202,9 @@ pub fn run_present(args: &Args) -> Result<(), Box<dyn Error>> {
                 ));
             }
             notes.extend([
-                "measured under concurrent load: other build/test agents were \
-                 running on this machine during the run"
-                    .to_string(),
+                // Load provenance, shared with `--mode loop` (overridable
+                // per run via MEDIA_LOOP_LOAD_NOTE).
+                crate::loop_run::load_note(),
                 "present_import_ms covers the NV12->BGRA video-processor blt \
                  into the swap chain back buffer (GetBuffer(0) each frame) \
                  plus a D3D11 flush-and-wait, so like the Slint route it is \

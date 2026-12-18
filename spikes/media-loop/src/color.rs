@@ -313,10 +313,9 @@ impl ConvertPass {
 
 /// `--mode convert`: measures the BGRA -> NV12 conversion stage (including
 /// the scale-down to the encode resolution) through the D3D11 video
-/// processor. In this track the only source is synthetic (track ruling R10):
-/// WGC capture is built in a parallel worktree and is not in this base, so
-/// each frame uploads a 3072x1920 synthetic BGRA pattern instead. The `Blt`
-/// cost is content-independent, which keeps the numbers valid for the stage.
+/// processor. The source is a synthetic 3072x1920 BGRA pattern by design
+/// (track ruling R10 in the ledger): the `Blt` cost is content-independent,
+/// which keeps the numbers valid for the stage.
 pub fn run_convert(args: &Args) -> Result<(), Box<dyn Error>> {
     if args.source != "synthetic" {
         return Err(format!(
@@ -378,10 +377,10 @@ pub fn run_convert(args: &Args) -> Result<(), Box<dyn Error>> {
     let on_ac = env.get("on_ac").and_then(|v| v.as_bool()).unwrap_or(false);
     let notes = vec![
         format!(
-            "source: synthetic (track ruling R10) - WGC capture is not in \
-             this base, so each frame uploads a {src_w}x{src_h} synthetic \
-             BGRA pattern; VideoProcessorBlt cost is content-independent, \
-             which keeps the stage numbers valid"
+            "source: synthetic by design (track ruling R10 in the ledger) - \
+             each frame uploads a {src_w}x{src_h} synthetic BGRA pattern; \
+             VideoProcessorBlt cost is content-independent, which keeps the \
+             stage numbers valid"
         ),
         format!(
             "resolution: {src_w}x{src_h} BGRA -> {w}x{h} NV12, frames: {frames} (seconds x 60 fps)"

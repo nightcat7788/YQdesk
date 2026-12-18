@@ -14,6 +14,13 @@
 #   - The adapter is ALWAYS re-enabled afterwards — on success, and in the
 #     catch path if anything fails. If even the re-enable fails, the script
 #     prints the manual restore command and exits non-zero.
+#   - EXCEPTION — a hard kill during the outage window (the elevated terminal
+#     is closed outright, `taskkill /F`, power loss): PowerShell cannot run
+#     the `finally` block then, so the adapter STAYS DISABLED. The script
+#     prints the exact recovery command right before it disables anything;
+#     run it in any elevated terminal, then check `Get-NetAdapter` until the
+#     adapter shows Status "Up":
+#       Enable-NetAdapter -Name '<adapter name>'
 #   - NEVER run this over the adapter being disabled (e.g. RDP/SSH on the
 #     wired NIC): you will cut your own session. This machine's probe runs
 #     are same-machine (both endpoints local), so both endpoints switch
@@ -84,6 +91,11 @@ function Restore-Adapter {
 $enabled = $false
 
 try {
+    # A hard kill during the outage below cannot run the finally block, so
+    # name the manual recovery command before the adapter goes down. Plain
+    # ASCII on purpose: this file has no BOM, and PowerShell 5.1 would
+    # mis-decode non-ASCII string literals under this system's GBK codepage.
+    Write-Host "Recovery command (if this script is force-closed during the outage): Enable-NetAdapter -Name '$name'"
     Disable-NetAdapter -Name $name -Confirm:$false
     Write-Host "Adapter '$name' disabled; waiting $OffSeconds s..."
     Start-Sleep -Seconds $OffSeconds
