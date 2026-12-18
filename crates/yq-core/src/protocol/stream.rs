@@ -1,0 +1,43 @@
+//! Application-level protocol identity and stream/codec kinds.
+
+use serde::{Deserialize, Serialize};
+
+pub const ALPN: &[u8] = b"yqdesk/1";
+
+pub const PROTOCOL_VERSION: u16 = 1;
+
+/// Append-only: never renumber, only add at the end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamKind {
+    Video = 1,
+    Input = 2,
+    Clipboard = 3,
+}
+
+/// Append-only: never renumber, only add at the end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Codec {
+    H264 = 0,
+    Hevc = 1,
+    Av1 = 2,
+}
+
+impl Codec {
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_u8(v: u8) -> Option<Codec> {
+        match v {
+            0 => Some(Codec::H264),
+            1 => Some(Codec::Hevc),
+            2 => Some(Codec::Av1),
+            _ => None,
+        }
+    }
+}
+
+pub mod permission {
+    pub const VIEW: u8 = 0;
+    pub const CONTROL: u8 = 1;
+}

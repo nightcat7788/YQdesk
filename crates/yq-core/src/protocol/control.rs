@@ -1,0 +1,166 @@
+//! Control messages: `[u32 little-endian length][bincode body]` frames.
+
+use iroh::endpoint::{ReadError, ReadExactError, RecvStream, SendStream};
+use serde::{Deserialize, Serialize};
+
+use super::wire::{WireError, decode, encode};
+
+/// Upper bound for one control frame's body. Checked before any allocation.
+pub const CONTROL_MAX_LEN: usize = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    pub codecs: Vec<u8>,
+    pub max_width: u16,
+    pub max_height: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayInfo {
+    pub display_id: u8,
+    pub width: u16,
+    pub height: u16,
+}
+
+/// Append-only: never renumber, only add at the end.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RejectReason {
+    BadToken,
+    Version,
+    Unauthorized,
+    Internal,
+    NoCommonCodec,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ReceiverReport {
+    pub received: u64,
+    pub decoded: u64,
+    pub dropped_stale: u64,
+    pub late: u64,
+    pub last_decoded_seq: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SenderStats {
+    pub target_bitrate_kbps: u32,
+    pub encode_us_p50: u32,
+    pub queue_us_p50: u32,
+    pub sent_fps: f32,
+    pub dropped_unsent: u64,
+    pub uni_open_waits: u64,
+}
+
+/// Append-only: never renumber, only add at the end. Peers that only know a
+/// prefix of these variants stay compatible: unknown bodies decode to
+/// [`ControlReadError::Unknown`] and are skipped.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ControlMessage {
+    Hello {
+        version: u16,
+        token: [u8; 32],
+        capabilities: Capabilities,
+        permission: u8,
+    },
+    Welcome {
+        version: u16,
+        display: DisplayInfo,
+        codec: u8,
+        width: u16,
+        height: u16,
+    },
+    Busy,
+    Reject {
+        reason: RejectReason,
+    },
+    Ping {
+        t1: u64,
+    },
+    Pong {
+        t1: u64,
+        t2: u64,
+        t3: u64,
+    },
+    KeyframeRequest {
+        after_seq: u64,
+    },
+    ReceiverReport(ReceiverReport),
+    SenderStats(SenderStats),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ControlReadError {
+    /// The body inside the length prefix is not a known message (newer peer,
+    /// unknown variant number); callers skip it and keep reading.
+    #[error("unknown control message")]
+    Unknown,
+    #[error("control frame too large")]
+    TooLarge,
+    #[error("the control stream is closed")]
+    Closed,
+    #[error("read failed: {0}")]
+    Read(#[source] iroh::endpoint::ReadError),
+}
+
+pub fn encode_control(msg: &ControlMessage) -> Result<Vec<u8>, WireError> {
+    let body = encode(msg)?;
+    let mut frame = Vec::with_capacity(4 + body.len());
+    frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&body);
+    Ok(frame)
+}
+
+pub fn decode_control(frame: &[u8]) -> Result<ControlMessage, ControlReadError> {
+    let Some((len_bytes, body)) = frame.split_first_chunk::<4>() else {
+        return Err(ControlReadError::Closed);
+    };
+    let len = u32::from_le_bytes(*len_bytes) as usize;
+    if len > CONTROL_MAX_LEN {
+        return Err(ControlReadError::TooLarge);
+    }
+    if body.len() != len {
+        return Err(ControlReadError::Closed);
+    }
+    // The full body is in hand; a decode failure means an unknown message.
+    decode(body).map_err(|_| ControlReadError::Unknown)
+}
+
+/// Reads one control frame from a receive stream.
+///
+/// Length prefix and body are read with `read_exact`; a stream or connection
+/// that ends or is reset maps to [`ControlReadError::Closed`], anything else
+/// to [`ControlReadError::Read`].
+pub async fn read_control(recv: &mut RecvStream) -> Result<ControlMessage, ControlReadError> {
+    let mut len_bytes = [0u8; 4];
+    read_exact_or_closed(recv, &mut len_bytes).await?;
+    let len = u32::from_le_bytes(len_bytes) as usize;
+    if len > CONTROL_MAX_LEN {
+        return Err(ControlReadError::TooLarge);
+    }
+    let mut body = vec![0u8; len];
+    read_exact_or_closed(recv, &mut body).await?;
+    decode(&body).map_err(|_| ControlReadError::Unknown)
+}
+
+pub async fn write_control(
+    send: &mut SendStream,
+    msg: &ControlMessage,
+) -> Result<(), iroh::endpoint::WriteError> {
+    // ControlMessage is small POD plus short Vecs; encoding cannot fail.
+    let frame = encode_control(msg).expect("encoding a ControlMessage cannot fail");
+    send.write_all(&frame).await
+}
+
+async fn read_exact_or_closed(
+    recv: &mut RecvStream,
+    buf: &mut [u8],
+) -> Result<(), ControlReadError> {
+    match recv.read_exact(buf).await {
+        Ok(()) => Ok(()),
+        Err(ReadExactError::FinishedEarly(_)) => Err(ControlReadError::Closed),
+        Err(ReadExactError::ReadError(ReadError::Reset(_) | ReadError::ConnectionLost(_))) => {
+            Err(ControlReadError::Closed)
+        }
+        Err(ReadExactError::ReadError(e)) => Err(ControlReadError::Read(e)),
+    }
+}
