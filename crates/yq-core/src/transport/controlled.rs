@@ -139,7 +139,6 @@ pub async fn accept_controller(
         AcceptError::Transport(e.to_string())
     })?;
 
-    let remote_id = node.endpoint.id();
     let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE);
     let (broadcast_tx, _) = broadcast::channel(CONTROL_QUEUE);
     tokio::spawn(read_task(recv, control_tx.clone(), broadcast_tx.clone()));
@@ -150,7 +149,6 @@ pub async fn accept_controller(
         // the last one closes the endpoint and every connection on it.
         endpoint: node.endpoint.clone(),
         conn,
-        remote_id,
         capabilities,
         permission,
         control_tx,
@@ -314,7 +312,6 @@ pub struct ControlledSession {
     #[allow(dead_code)]
     endpoint: Endpoint,
     conn: Connection,
-    remote_id: EndpointId,
     capabilities: Capabilities,
     permission: u8,
     /// Outgoing control messages, drained by the writer task.
@@ -324,12 +321,10 @@ pub struct ControlledSession {
 }
 
 impl ControlledSession {
-    /// The endpoint id anchoring this session: the controlled endpoint's own
-    /// id, i.e. the value the controller observes from its side
-    /// (`conn.remote_id()`) and pins for pairing. Both this task's and
-    /// task 7's tests assert exactly that equality.
+    /// The controller's node id, as presented in the TLS handshake
+    /// (`conn.remote_id()`): who is connected on the far end of this session.
     pub fn remote_id(&self) -> EndpointId {
-        self.remote_id
+        self.conn.remote_id()
     }
 
     /// The capability table the controller advertised in its `Hello`.

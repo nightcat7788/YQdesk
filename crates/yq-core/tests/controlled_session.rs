@@ -46,7 +46,7 @@ async fn valid_hello_gets_welcome() {
     let AcceptOutcome::Session(session) = session.await.unwrap() else {
         panic!("expected a session")
     };
-    assert_eq!(session.remote_id(), conn.remote_id());
+    assert_eq!(session.remote_id(), controller.addr.id);
     assert_eq!(session.capabilities(), &test_caps());
     assert_eq!(session.permission(), permission::VIEW);
 }
