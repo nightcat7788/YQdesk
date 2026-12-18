@@ -180,6 +180,20 @@ const TICK_EVERY: Duration = Duration::from_millis(2);
 /// Rotating NV12 textures so conversion for frame n+1 cannot overwrite a
 /// texture the encoder MFT may still be reading (3, like `--mode encode`).
 const NV12_POOL: usize = 3;
+/// Synthetic rows (R28): 11 pre-generated, pre-uploaded patterns cycled
+/// (`make_nv12_pattern(w, h, i)` uploaded once before the timed loop), the
+/// same pool shape Task 7b's pipelined encoder used. A texture is reused
+/// every 11 frames (~183 ms at 60 fps), so the MFT never holds one while it
+/// is rewritten.
+const SYN_PATTERN_POOL: usize = 11;
+
+/// The pool texture frame `frame_no` uses: `frame_no % pool_len`. Extracted
+/// for the unit test; consecutive frames always take different textures
+/// (pool_len > 1), so a texture is never rewritten while the MFT may still
+/// hold the previous one.
+fn pool_index(frame_no: u64, pool_len: usize) -> usize {
+    (frame_no % pool_len.max(1) as u64) as usize
+}
 
 /// The stamps of an encoded frame whose decoded texture has not surfaced
 /// yet. The decoder hands out outputs in input order, so when a texture
@@ -342,9 +356,28 @@ pub fn run_loop(args: &Args) -> Result<(), Box<dyn Error>> {
     };
 
     let misc = D3D11_RESOURCE_MISC_FLAG(0);
-    let pool: Vec<_> = (0..NV12_POOL)
+    // Real-capture rows convert each frame into a 3-texture pool (rotation,
+    // like `--mode encode`). Synthetic rows run R28: a pool of
+    // SYN_PATTERN_POOL textures, each pre-loaded once before the timed loop
+    // with `make_nv12_pattern(w, h, i)`; frame i uses texture i % pool, so
+    // the timed loop contains no per-frame CPU synthesis or upload (that
+    // alternative costs ~41 ms per 4K frame on this CPU - measured, see the
+    // conclusions document).
+    let pool_size = if synthetic {
+        SYN_PATTERN_POOL
+    } else {
+        NV12_POOL
+    };
+    let pool: Vec<_> = (0..pool_size)
         .map(|_| d3d11::create_nv12_texture(&gpu.device, w, h, D3D11_BIND_RENDER_TARGET, misc))
         .collect::<windows::core::Result<_>>()?;
+    if synthetic {
+        for (i, tex) in pool.iter().enumerate() {
+            let pattern = synth::make_nv12_pattern(w, h, i as u32);
+            d3d11::upload_bytes(&gpu.context, tex, &pattern, w)?;
+        }
+        gpu_flush_and_wait(&gpu.context)?;
+    }
 
     let capture_size = cap.as_ref().map(|c| c.size());
     let (cap_w, cap_h) = capture_size.unwrap_or((w, h));
@@ -390,17 +423,19 @@ pub fn run_loop(args: &Args) -> Result<(), Box<dyn Error>> {
 
     'run: while started.elapsed() < total {
         // ---- frame source ----
-        let src = if synthetic {
+        // t1 ("captured") is the moment the frame enters the chain: the
+        // compositor's stamp on real-capture rows, the pacer's frame-start
+        // instant on synthetic rows (R28).
+        let (src, t1, received) = if synthetic {
             let (_target, late) = pacer.wait();
             if late > Duration::from_millis(1) {
                 late_frames += 1;
                 max_late_ms = max_late_ms.max(late.as_secs_f64() * 1000.0);
             }
-            let pattern = synth::make_nv12_pattern(w, h, processed as u32);
-            let tex = &pool[(processed % NV12_POOL as u64) as usize];
-            d3d11::upload_bytes(&gpu.context, tex, &pattern, w)?;
-            gpu_flush_and_wait(&gpu.context)?;
-            SourceFrame::Synthetic
+            // R28: the frame handed to the chain is pool texture
+            // `processed % pool` (pre-uploaded, see the pool setup).
+            let start = Instant::now();
+            (SourceFrame::Synthetic, start, start)
         } else {
             let cap = cap.as_mut().ok_or("capture source vanished")?;
             let anim = anim.as_mut().ok_or("anim window vanished")?;
@@ -421,14 +456,8 @@ pub fn run_loop(args: &Args) -> Result<(), Box<dyn Error>> {
                     }
                 }
             };
-            SourceFrame::Captured(frame)
-        };
-        let (t1, received) = match &src {
-            SourceFrame::Captured(f) => (f.captured_at, f.received_at),
-            SourceFrame::Synthetic => {
-                let now = Instant::now();
-                (now, now)
-            }
+            let (t1, received) = (frame.captured_at, frame.received_at);
+            (SourceFrame::Captured(frame), t1, received)
         };
         // frame_interval_ms: delta of consecutive source stamps, recorded
         // for every delivered frame (independent of later present skips).
@@ -448,7 +477,7 @@ pub fn run_loop(args: &Args) -> Result<(), Box<dyn Error>> {
                 conv.bgra_to_nv12(
                     &gpu.context,
                     &f.texture,
-                    &pool[(processed % NV12_POOL as u64) as usize],
+                    &pool[pool_index(processed, pool.len())],
                     w,
                     h,
                 )
@@ -462,7 +491,7 @@ pub fn run_loop(args: &Args) -> Result<(), Box<dyn Error>> {
         // ---- encode: submit this frame, then wait for its coded frame
         // (one frame in flight; outputs arrive in submission order, so
         // anything already queued plus the next wait_output pairs up).
-        let nv12 = &pool[(processed % NV12_POOL as u64) as usize];
+        let nv12 = &pool[pool_index(processed, pool.len())];
         let force_key = processed % u64::from(gop) == 0;
         for out in encoder.submit(nv12, force_key)? {
             enc_q.push_back(out);
@@ -609,13 +638,26 @@ pub fn run_loop(args: &Args) -> Result<(), Box<dyn Error>> {
         ),
         format!(
             "chain: {w}x{h} {codec:?} at {fps} fps timestamps, target bitrate \
-             {} kbit/s CBR, gop {gop}; capture source: {source}{}",
+             {} kbit/s CBR, gop {gop}; frame source: {source}{}",
             args.bitrate_kbps,
             match capture_size {
                 Some((cw, ch)) => format!(" ({cw}x{ch}, scaled to {w}x{h} by the conversion)"),
-                None => " (synthetic NV12 pattern, no capture, no conversion)".to_string(),
+                None => format!(
+                    " (synthetic: {SYN_PATTERN_POOL} pre-generated, \
+                     pre-uploaded patterns cycled, no capture, no conversion)"
+                ),
             }
         ),
+        {
+            let r28 = "synthetic source: 11 pre-generated, pre-uploaded \
+                 patterns cycled; no per-frame CPU work";
+            let per_frame_alt = "the per-frame alternative (make_nv12_pattern \
+                 + upload every frame) was measured in a smoke run at \
+                 ~41 ms per 4K frame end to end (~24 fps) - a cost of the \
+                 test source, not of the media chain, which is why the pool \
+                 replaced it (ruling R28)";
+            format!("R28: {r28}; {per_frame_alt}")
+        },
         format!(
             "pacing: {}{}",
             if synthetic {
@@ -640,13 +682,14 @@ pub fn run_loop(args: &Args) -> Result<(), Box<dyn Error>> {
         ),
         format!(
             "six timestamps per frame: captured (t1: compositor stamp on real \
-             rows, after the pattern upload wait on synthetic rows), convert \
-             submitted (t2, after the BGRA->NV12 GPU wait; = t1 on synthetic \
-             rows), encode submitted (t3, before the MFT ProcessInput), \
-             encode ready (t4, coded bytes copied out), decode ready (t5, \
-             decoded texture handed out after its GPU wait), present \
-             submitted (t6, after Presenter::present returned); stage deltas \
-             saturate at zero so an out-of-order stamp is never negative"
+             rows, the 60 fps pacer's frame-start instant on synthetic rows), \
+             convert submitted (t2, after the BGRA->NV12 GPU wait; = t1 on \
+             synthetic rows), encode submitted (t3, before the MFT \
+             ProcessInput), encode ready (t4, coded bytes copied out), \
+             decode ready (t5, decoded texture handed out after its GPU \
+             wait), present submitted (t6, after Presenter::present \
+             returned); stage deltas saturate at zero so an out-of-order \
+             stamp is never negative"
         ),
         {
             let stage_names = if synthetic {
@@ -679,9 +722,9 @@ pub fn run_loop(args: &Args) -> Result<(), Box<dyn Error>> {
              present): no full-frame CPU readback or upload anywhere in it; \
              the only CPU copies are the coded bitstream out of the encoder \
              MFT and the compressed bytes into the decoder MFT, which design \
-             7.5 allows. The synthetic pattern's CPU->GPU upload is the frame \
-             source itself (t1 is stamped after its GPU wait), not a \
-             mid-chain copy"
+             7.5 allows. The synthetic source lives in GPU memory before the \
+             timed loop starts (R28 pool), so no CPU pixel copy runs inside \
+             a frame"
                 .to_string()
         } else {
             "zero_copy=true: no full-frame CPU readback or upload anywhere in \
@@ -867,6 +910,34 @@ mod tests {
     #[test]
     fn pacing_period_is_sixty_fps() {
         assert_eq!(PACE_PERIOD_60FPS, Duration::from_micros(16_667));
+    }
+
+    #[test]
+    fn pool_index_cycles_and_never_repeats_consecutively() {
+        // R28 synthetic pool: frame i takes texture i % 11.
+        for i in 0u64..40 {
+            assert_eq!(
+                pool_index(i, SYN_PATTERN_POOL),
+                (i as usize) % SYN_PATTERN_POOL
+            );
+            assert!(
+                pool_index(i, SYN_PATTERN_POOL) != pool_index(i + 1, SYN_PATTERN_POOL),
+                "consecutive frames must take different textures"
+            );
+        }
+        // Wraps exactly at the pool length.
+        assert_eq!(pool_index(10, SYN_PATTERN_POOL), 10);
+        assert_eq!(pool_index(11, SYN_PATTERN_POOL), 0);
+        // Real-capture rotation pool.
+        assert_eq!(pool_index(7, NV12_POOL), 1);
+        // Degenerate pool still yields a valid index.
+        assert_eq!(pool_index(5, 0), 0);
+        // A texture is reused only after pool_len frames (11 frames at 60 fps
+        // = ~183 ms, far beyond any MFT hold).
+        assert_eq!(
+            pool_index(2, SYN_PATTERN_POOL),
+            pool_index(2 + SYN_PATTERN_POOL as u64, SYN_PATTERN_POOL)
+        );
     }
 
     #[test]
