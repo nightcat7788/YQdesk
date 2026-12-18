@@ -1,0 +1,628 @@
+//! The controlled-side sender pipeline: capture → encode → write.
+//!
+//! Five execution units cooperate through two [`LatestSlot`]s of capacity 1
+//! and a pair of watch channels, under one rule: latency never accumulates.
+//! When a stage falls behind, the older frame is dropped, never queued.
+//!
+//! 1. **capture thread** (`std::thread`): polls `capture.next_frame(100ms)`
+//!    into the captured slot. Capture errors are logged and the loop
+//!    continues; `DeviceLost` stops the pipeline.
+//! 2. **encode thread** (`std::thread`): takes a frame, decides the keyframe
+//!    (sequence 0, forced by the controller, or at the configured interval),
+//!    encodes, and puts the [`CodedFrame`] into the encoded slot; the frame
+//!    evicted there is counted in `dropped_unsent`. 30 consecutive encode
+//!    failures stop the pipeline and [`SenderHandle::join`] names the last
+//!    error — after a timeout a hardware encoder stays one frame misaligned,
+//!    so logging forever is not an option.
+//! 3. **writer task** (`tokio::spawn`): takes one frame per `spawn_blocking`
+//!    call, opens one unidirectional stream per frame (the receiver frees the
+//!    stream's concurrency slot when it drops its `RecvStream`; iroh allows
+//!    100 concurrent uni streams per connection), writes the payload and
+//!    finishes. `finish` treats an error as success by design: the receiver
+//!    drops the stream right after reading the payload, beating our FIN. The
+//!    same 30-in-a-row stop rule applies to `open_video`/`write_payload`.
+//! 4. **stats task** (`tokio::spawn`): every 100 ms summarizes the trailing
+//!    second (encode p50, queue p50, sent fps, drops), sends
+//!    [`ControlMessage::SenderStats`] and refreshes the snapshot. It also
+//!    watches `session.wait_closed()`: when the connection closes every unit
+//!    is stopped and `running` becomes false in the snapshot.
+//! 5. **keyframe task** (`tokio::spawn`): applies the controller's
+//!    `KeyframeRequest { after_seq }` as `force_key_from = after_seq + 1`.
+//!
+//! The pipeline holds the `Arc<ControlledSession>` for as long as its tasks
+//! run: dropping the last endpoint handle would close the connection
+//! ungracefully, possibly mid-write.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, watch};
+use tracing::{debug, warn};
+
+use crate::clock::monotonic_ns;
+use crate::media::slot::LatestSlot;
+use crate::platform::{Capture, CapturedFrame, CodedFrame, Encoder, PlatformError};
+use crate::protocol::{Codec, ControlMessage, FLAG_KEYFRAME, FrameHeader, SenderStats};
+use crate::transport::controlled::ControlledSession;
+
+/// Every unit polls its slot or stop flag with this period: idle work stays at
+/// a handful of wakeups per second.
+const POLL: Duration = Duration::from_millis(100);
+
+/// The statistics cadence (summarize, send, refresh the snapshot).
+const STATS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// An `open_video` call that took longer than this counts into `uni_open_waits`.
+const OPEN_WAIT_THRESHOLD: Duration = Duration::from_millis(5);
+
+/// Consecutive failures after which a unit gives up and stops the pipeline.
+const MAX_CONSECUTIVE_FAILURES: u32 = 30;
+
+/// The trailing one-second window the per-second statistics are computed over.
+const WINDOW_NS: u64 = 1_000_000_000;
+
+/// Sender configuration; see [`SenderConfig::default`] for the shipped values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SenderConfig {
+    pub codec: Codec,
+    pub bitrate_kbps: u32,
+    pub keyframe_interval: u64,
+}
+
+impl Default for SenderConfig {
+    fn default() -> Self {
+        Self {
+            codec: Codec::H264,
+            bitrate_kbps: 8000,
+            keyframe_interval: 120,
+        }
+    }
+}
+
+/// One encoded frame's timings, in microseconds.
+#[derive(Clone, Copy)]
+struct StageSample {
+    /// When the frame finished encoding (`monotonic_ns`), for window pruning.
+    at_ns: u64,
+    /// `encode_done_ns − encode_start_ns`.
+    encode_us: u64,
+    /// `encode_start_ns − capture_ns`.
+    queue_us: u64,
+}
+
+/// A point-in-time view of the sender, refreshed every 100 ms.
+///
+/// The brief lists `Copy` among the derives, but [`SenderStats`] (Task 2's
+/// protocol type) does not implement `Copy`, so `Clone` is the strongest
+/// derive this struct can carry without touching the frozen protocol file
+/// (same situation as Task 6's `VideoOffer`); `Default` is a manual impl for
+/// the same reason.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SenderSnapshot {
+    pub stats: SenderStats,
+    pub last_seq_sent: u64,
+    pub keyframes: u64,
+    pub running: bool,
+}
+
+impl Default for SenderSnapshot {
+    fn default() -> Self {
+        Self {
+            stats: SenderStats {
+                target_bitrate_kbps: 0,
+                encode_us_p50: 0,
+                queue_us_p50: 0,
+                sent_fps: 0.0,
+                dropped_unsent: 0,
+                uni_open_waits: 0,
+            },
+            last_seq_sent: 0,
+            keyframes: 0,
+            running: false,
+        }
+    }
+}
+
+/// [`run_sender`] was called outside any Tokio runtime.
+#[derive(Debug, thiserror::Error)]
+#[error("the pipeline must be started inside a Tokio runtime")]
+pub struct NoRuntime;
+
+/// State shared by the five execution units.
+struct Pipeline {
+    stop_tx: watch::Sender<bool>,
+    snapshot_tx: watch::Sender<SenderSnapshot>,
+    /// Encoded frames waiting for the writer; capacity 1, newest wins. Its
+    /// eviction counter IS the `dropped_unsent` statistic.
+    encoded: Arc<LatestSlot<CodedFrame>>,
+    /// First sequence number that must be encoded as a keyframe because the
+    /// controller asked for it; `u64::MAX` while no request is pending.
+    force_key_from: AtomicU64,
+    keyframes: AtomicU64,
+    last_seq_sent: AtomicU64,
+    uni_open_waits: AtomicU64,
+    /// `monotonic_ns` of frames written, pruned by the stats task.
+    write_times: Mutex<Vec<u64>>,
+    /// One sample per encoded frame, pruned by the stats task.
+    stage: Mutex<Vec<StageSample>>,
+    /// Why a unit gave up, surfaced by [`SenderHandle::join`].
+    fatal: Mutex<Option<String>>,
+}
+
+impl Pipeline {
+    /// Sets the stop flag; every unit observes it within one [`POLL`].
+    fn signal_stop(&self) {
+        let _ = self.stop_tx.send(true);
+    }
+
+    /// A unit gave up (30 straight failures, device lost): remember why, then
+    /// stop everything. `join` reports the reason.
+    fn give_up(&self, why: String) {
+        warn!(reason = %why, "sender pipeline stopping");
+        *lock_shared(&self.fatal) = Some(why);
+        self.signal_stop();
+    }
+}
+
+/// Locks a mutex, recovering from poisoning the way [`LatestSlot`] does.
+fn lock_shared<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Median of a window's samples, in microseconds; `0` when the window is empty.
+fn p50_us(values: &mut [u64]) -> u32 {
+    if values.is_empty() {
+        return 0;
+    }
+    values.sort_unstable();
+    values[values.len() / 2] as u32
+}
+
+/// Starts the sender pipeline: five units that turn captured frames into
+/// unidirectional video streams, one stream per frame, oldest dropped first
+/// when anyone falls behind.
+///
+/// Must be called inside a Tokio runtime. Stop with [`SenderHandle::stop`],
+/// then wait for [`SenderHandle::join`]; when the controller disconnects, the
+/// pipeline stops on its own.
+pub fn run_sender<C: Capture + 'static, E: Encoder + 'static>(
+    session: Arc<ControlledSession>,
+    capture: C,
+    encoder: E,
+    cfg: SenderConfig,
+) -> Result<SenderHandle, NoRuntime> {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return Err(NoRuntime);
+    }
+    let captured = Arc::new(LatestSlot::new(1));
+    let encoded = Arc::new(LatestSlot::new(1));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let initial = SenderSnapshot {
+        stats: SenderStats {
+            target_bitrate_kbps: cfg.bitrate_kbps,
+            encode_us_p50: 0,
+            queue_us_p50: 0,
+            sent_fps: 0.0,
+            dropped_unsent: 0,
+            uni_open_waits: 0,
+        },
+        last_seq_sent: 0,
+        keyframes: 0,
+        running: true,
+    };
+    let (snapshot_tx, snapshot_rx) = watch::channel(initial);
+    let pipeline = Arc::new(Pipeline {
+        stop_tx,
+        snapshot_tx,
+        encoded: Arc::clone(&encoded),
+        force_key_from: AtomicU64::new(u64::MAX),
+        keyframes: AtomicU64::new(0),
+        last_seq_sent: AtomicU64::new(0),
+        uni_open_waits: AtomicU64::new(0),
+        write_times: Mutex::new(Vec::new()),
+        stage: Mutex::new(Vec::new()),
+        fatal: Mutex::new(None),
+    });
+
+    // Unit 1: capture thread.
+    let captured_for_encode = Arc::clone(&captured);
+    let capture_thread = {
+        let pipeline = Arc::clone(&pipeline);
+        let stop_rx = stop_rx.clone();
+        std::thread::Builder::new()
+            .name("yq-send-capture".into())
+            .spawn(move || capture_loop(capture, captured, pipeline, stop_rx))
+    };
+    let capture_thread = match capture_thread {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            pipeline.give_up(format!("spawning the capture thread failed: {err}"));
+            None
+        }
+    };
+
+    // Unit 2: encode thread.
+    let encode_thread = {
+        let pipeline = Arc::clone(&pipeline);
+        let stop_rx = stop_rx.clone();
+        std::thread::Builder::new()
+            .name("yq-send-encode".into())
+            .spawn(move || {
+                encode_loop(
+                    encoder,
+                    captured_for_encode,
+                    encoded,
+                    pipeline,
+                    cfg,
+                    stop_rx,
+                )
+            })
+    };
+    let encode_thread = match encode_thread {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            pipeline.give_up(format!("spawning the encode thread failed: {err}"));
+            None
+        }
+    };
+
+    // Units 3–5: writer, stats, keyframe request.
+    let writer = tokio::spawn(writer_task(
+        Arc::clone(&session),
+        Arc::clone(&pipeline),
+        stop_rx.clone(),
+    ));
+    let keyframes = tokio::spawn(keyframe_task(
+        session.subscribe_control(),
+        Arc::clone(&pipeline),
+        stop_rx.clone(),
+    ));
+    let stats = tokio::spawn(stats_task(
+        session,
+        Arc::clone(&pipeline),
+        stop_rx,
+        cfg.bitrate_kbps,
+    ));
+
+    Ok(SenderHandle {
+        snapshot: snapshot_rx,
+        pipeline,
+        units: Units {
+            capture: capture_thread,
+            encode: encode_thread,
+            writer,
+            stats,
+            keyframes,
+        },
+    })
+}
+
+/// The join handles of all five units.
+struct Units {
+    capture: Option<std::thread::JoinHandle<()>>,
+    encode: Option<std::thread::JoinHandle<()>>,
+    writer: tokio::task::JoinHandle<()>,
+    stats: tokio::task::JoinHandle<()>,
+    keyframes: tokio::task::JoinHandle<()>,
+}
+
+/// Controls one running sender pipeline.
+pub struct SenderHandle {
+    /// The latest [`SenderSnapshot`]; `borrow()` for the current numbers.
+    pub snapshot: watch::Receiver<SenderSnapshot>,
+    pipeline: Arc<Pipeline>,
+    units: Units,
+}
+
+impl SenderHandle {
+    /// Asks every unit to stop. Returns at once; [`SenderHandle::join`] waits
+    /// for them to finish.
+    pub fn stop(&self) {
+        self.pipeline.signal_stop();
+    }
+
+    /// Waits for all five units to end.
+    ///
+    /// `Err` names the reason a unit gave up (30 consecutive failures, lost
+    /// capture device) or which unit panicked. Call [`SenderHandle::stop`]
+    /// first — or let the connection close — otherwise this waits until one
+    /// of those happens; a writer parked on flow control cannot be released
+    /// by `stop` alone.
+    pub async fn join(self) -> Result<(), String> {
+        let SenderHandle {
+            pipeline, units, ..
+        } = self;
+        if let Err(err) = units.writer.await {
+            return Err(format!("writer task: {err}"));
+        }
+        if let Err(err) = units.stats.await {
+            return Err(format!("stats task: {err}"));
+        }
+        if let Err(err) = units.keyframes.await {
+            return Err(format!("keyframe task: {err}"));
+        }
+        // Joining the two OS threads blocks; keep that off the async workers.
+        let thread_failures = tokio::task::spawn_blocking(move || {
+            let mut errs = Vec::new();
+            for (name, handle) in [("capture", units.capture), ("encode", units.encode)] {
+                if let Some(handle) = handle
+                    && handle.join().is_err()
+                {
+                    errs.push(format!("{name} thread panicked"));
+                }
+            }
+            errs
+        })
+        .await;
+        if let Some(why) = lock_shared(&pipeline.fatal).take() {
+            return Err(why);
+        }
+        match thread_failures {
+            Ok(errs) if errs.is_empty() => Ok(()),
+            Ok(mut errs) => Err(errs.remove(0)),
+            Err(err) => Err(format!("joining threads: {err}")),
+        }
+    }
+}
+
+/// Unit 1: polls the capture into the captured slot, newest wins.
+fn capture_loop<C: Capture>(
+    mut capture: C,
+    captured: Arc<LatestSlot<CapturedFrame>>,
+    pipeline: Arc<Pipeline>,
+    stop_rx: watch::Receiver<bool>,
+) {
+    loop {
+        if *stop_rx.borrow() {
+            return;
+        }
+        match capture.next_frame(POLL) {
+            Ok(Some(frame)) => {
+                let _ = captured.put(frame);
+            }
+            Ok(None) => {}
+            // 采集错误只记日志，下一轮继续；设备丢了才有止损的意义
+            Err(err @ PlatformError::DeviceLost(_)) => {
+                pipeline.give_up(format!("capture device lost: {err}"));
+                return;
+            }
+            Err(err) => warn!(error = %err, "capture failed; skipping this cycle"),
+        }
+    }
+}
+
+/// Unit 2: encodes frames into the encoded slot, newest wins. Sequence
+/// numbers are assigned here, in encoding order, counting from 0.
+fn encode_loop<E: Encoder>(
+    mut encoder: E,
+    captured: Arc<LatestSlot<CapturedFrame>>,
+    encoded: Arc<LatestSlot<CodedFrame>>,
+    pipeline: Arc<Pipeline>,
+    cfg: SenderConfig,
+    stop_rx: watch::Receiver<bool>,
+) {
+    let mut next_seq: u64 = 0;
+    let mut consecutive: u32 = 0;
+    loop {
+        if *stop_rx.borrow() {
+            return;
+        }
+        let Some(frame) = captured.take(POLL) else {
+            continue;
+        };
+        let seq = next_seq;
+        next_seq += 1;
+        let capture_ns = frame.capture_ns;
+        let display_id = frame.display.display_id;
+        // 关键帧判定：序号 0、控制器强制（after_seq + 1）、或到达配置间隔；
+        // is_multiple_of(0) 恒为 false，所以间隔配 0 就是没有周期关键帧
+        let forced_from = pipeline.force_key_from.load(Ordering::Relaxed);
+        let keyframe = seq == 0 || seq >= forced_from || seq.is_multiple_of(cfg.keyframe_interval);
+        let started_ns = monotonic_ns();
+        match encoder.encode(frame, keyframe) {
+            Ok(bytes) => {
+                consecutive = 0;
+                if keyframe {
+                    pipeline.keyframes.fetch_add(1, Ordering::Relaxed);
+                }
+                let done_ns = bytes.encode_done_ns;
+                lock_shared(&pipeline.stage).push(StageSample {
+                    at_ns: done_ns,
+                    encode_us: done_ns.saturating_sub(started_ns) / 1_000,
+                    queue_us: started_ns.saturating_sub(capture_ns) / 1_000,
+                });
+                let header = FrameHeader {
+                    seq,
+                    capture_ns,
+                    codec: bytes.codec.as_u8(),
+                    flags: if bytes.keyframe { FLAG_KEYFRAME } else { 0 },
+                    display_id,
+                    width: bytes.width,
+                    height: bytes.height,
+                    payload_len: bytes.data.len() as u32,
+                };
+                // 槽满时挤掉旧帧：LatestSlot 的挤掉计数就是 dropped_unsent
+                let _ = encoded.put(CodedFrame {
+                    header,
+                    data: bytes.data,
+                });
+            }
+            Err(err) => {
+                consecutive += 1;
+                warn!(error = %err, consecutive, "encode failed");
+                // 第 30 连败的那次错误就是最后一条错误，直接进 give_up
+                if consecutive >= MAX_CONSECUTIVE_FAILURES {
+                    pipeline.give_up(format!(
+                        "encode gave up after {MAX_CONSECUTIVE_FAILURES} consecutive failures; last error: {err}"
+                    ));
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Unit 3: writes one frame per unidirectional stream.
+async fn writer_task(
+    session: Arc<ControlledSession>,
+    pipeline: Arc<Pipeline>,
+    stop_rx: watch::Receiver<bool>,
+) {
+    let mut consecutive: u32 = 0;
+    let mut last_error: Option<String> = None;
+    loop {
+        if *stop_rx.borrow() {
+            return;
+        }
+        // `LatestSlot::take` waits on a condvar: keep it off the async worker.
+        let taken = {
+            let slot = Arc::clone(&pipeline.encoded);
+            let stop = stop_rx.clone();
+            tokio::task::spawn_blocking(move || {
+                loop {
+                    if *stop.borrow() {
+                        return None;
+                    }
+                    if let Some(frame) = slot.take(POLL) {
+                        return Some(frame);
+                    }
+                }
+            })
+            .await
+        };
+        // None: stopping (or the take task was cancelled); stop with it.
+        let Some(frame) = taken.ok().flatten() else {
+            return;
+        };
+
+        let wait_started = Instant::now();
+        let opened = session.open_video(&frame.header).await;
+        if wait_started.elapsed() > OPEN_WAIT_THRESHOLD {
+            pipeline.uni_open_waits.fetch_add(1, Ordering::Relaxed);
+        }
+        match opened {
+            Ok(mut video) => match video.write_payload(&frame.data).await {
+                Ok(()) => {
+                    // finish 的错误一律当成功（见模块注释）
+                    let _ = video.finish();
+                    pipeline
+                        .last_seq_sent
+                        .store(frame.header.seq, Ordering::Relaxed);
+                    lock_shared(&pipeline.write_times).push(monotonic_ns());
+                    consecutive = 0;
+                }
+                Err(err) => {
+                    consecutive += 1;
+                    last_error = Some(err.to_string());
+                    warn!(error = %err, seq = frame.header.seq, "writing a frame failed");
+                }
+            },
+            Err(err) => {
+                consecutive += 1;
+                last_error = Some(err.to_string());
+                warn!(error = %err, seq = frame.header.seq, "opening a video stream failed");
+            }
+        }
+        if consecutive >= MAX_CONSECUTIVE_FAILURES {
+            let last = last_error.as_deref().unwrap_or("no error recorded");
+            pipeline.give_up(format!(
+                "writer gave up after {MAX_CONSECUTIVE_FAILURES} consecutive failures; last error: {last}"
+            ));
+            return;
+        }
+    }
+}
+
+/// Unit 4: summarizes the trailing second, reports it, refreshes the
+/// snapshot, and stops everything when the connection closes.
+async fn stats_task(
+    session: Arc<ControlledSession>,
+    pipeline: Arc<Pipeline>,
+    mut stop_rx: watch::Receiver<bool>,
+    bitrate_kbps: u32,
+) {
+    let mut ticker = tokio::time::interval(STATS_INTERVAL);
+    let mut closed = false;
+    let mut stopping = false;
+    while !closed && !stopping {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            _ = session.wait_closed(), if !closed => {
+                closed = true;
+                // 连接一关，所有单元都要停下来
+                pipeline.signal_stop();
+            }
+            changed = stop_rx.changed() => {
+                stopping = changed.is_err() || *stop_rx.borrow();
+            }
+        }
+
+        let now_ns = monotonic_ns();
+        let (encode_us_p50, queue_us_p50) = {
+            let mut stage = lock_shared(&pipeline.stage);
+            stage.retain(|sample| now_ns.saturating_sub(sample.at_ns) <= WINDOW_NS);
+            let mut encodes: Vec<u64> = stage.iter().map(|sample| sample.encode_us).collect();
+            let mut queues: Vec<u64> = stage.iter().map(|sample| sample.queue_us).collect();
+            (p50_us(&mut encodes), p50_us(&mut queues))
+        };
+        let sent_fps = {
+            let mut times = lock_shared(&pipeline.write_times);
+            times.retain(|t| now_ns.saturating_sub(*t) <= WINDOW_NS);
+            times.len() as f32
+        };
+        let stats = SenderStats {
+            target_bitrate_kbps: bitrate_kbps,
+            encode_us_p50,
+            queue_us_p50,
+            sent_fps,
+            dropped_unsent: pipeline.encoded.evicted(),
+            uni_open_waits: pipeline.uni_open_waits.load(Ordering::Relaxed),
+        };
+        if let Err(err) = session
+            .send_control(ControlMessage::SenderStats(stats.clone()))
+            .await
+        {
+            debug!(error = %err, "sending SenderStats failed");
+        }
+        pipeline.snapshot_tx.send_replace(SenderSnapshot {
+            stats,
+            last_seq_sent: pipeline.last_seq_sent.load(Ordering::Relaxed),
+            keyframes: pipeline.keyframes.load(Ordering::Relaxed),
+            running: !closed && !stopping,
+        });
+    }
+}
+
+/// Unit 5: applies `KeyframeRequest { after_seq }` as `force_key_from`.
+async fn keyframe_task(
+    mut control: broadcast::Receiver<ControlMessage>,
+    pipeline: Arc<Pipeline>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    loop {
+        let message = tokio::select! {
+            received = control.recv() => received,
+            // Any change is stop (the flag only goes false → true); a dropped
+            // sender means the handle is gone — stop either way.
+            _ = stop_rx.changed() => return,
+        };
+        match message {
+            Ok(ControlMessage::KeyframeRequest { after_seq }) => {
+                debug!(after_seq, "the controller asked for a keyframe");
+                pipeline
+                    .force_key_from
+                    .store(after_seq.saturating_add(1), Ordering::Relaxed);
+            }
+            Ok(_) => {}
+            Err(RecvError::Lagged(missed)) => {
+                warn!(missed, "the keyframe task fell behind the control stream");
+            }
+            // Closed: the session is gone; the stats task stops the rest.
+            Err(_) => return,
+        }
+    }
+}

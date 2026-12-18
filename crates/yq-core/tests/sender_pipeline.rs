@@ -1,0 +1,227 @@
+mod common;
+use std::time::Duration;
+use yq_core::media::send::*;
+use yq_core::protocol::*;
+use yq_core::testutil::*;
+use yq_core::transport::controller::FrameStream;
+
+async fn read_frame(stream: FrameStream) -> (FrameHeader, Vec<u8>) {
+    // FrameHeader 不带 Copy，直接 move 字段会把 stream 一起部分移走
+    let header = stream.header.clone();
+    let data = stream
+        .read_payload(std::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+    (header, data)
+}
+
+fn marker_of(data: &[u8]) -> u64 {
+    u64::from_le_bytes(data[..8].try_into().unwrap())
+}
+
+/// 读取至多 `want` 帧：deadline 到点就读到多少算多少，连接结束也提前收手。
+async fn read_up_to(
+    session: &yq_core::transport::controller::ControllerSession,
+    want: usize,
+    deadline: tokio::time::Instant,
+) -> Vec<(u64, u8)> {
+    let mut seqs = Vec::new();
+    while seqs.len() < want {
+        match tokio::time::timeout_at(deadline, session.next_frame_stream()).await {
+            Ok(Ok(Some(stream))) => {
+                let (header, data) = read_frame(stream).await;
+                assert_eq!(marker_of(&data), header.seq + 1);
+                seqs.push((header.seq, header.flags));
+            }
+            // Ok(None)/Err(SessionError)：连接结束；Err(Elapsed)：deadline 到点
+            _ => break,
+        }
+    }
+    seqs
+}
+
+fn encoder() -> FakeEncoder {
+    FakeEncoder {
+        delay: Duration::ZERO,
+        frame_bytes: 64,
+    }
+}
+
+#[tokio::test]
+async fn frames_flow_in_order_and_the_first_is_a_keyframe() {
+    let (remote, session) = connected_pair().await;
+    let (capture, control) = FakeCapture::new(1920, 1080);
+    let sender = run_sender(
+        remote.clone(),
+        capture,
+        FakeEncoder {
+            delay: Duration::ZERO,
+            frame_bytes: 64,
+        },
+        SenderConfig::default(),
+    )
+    .unwrap();
+    for _ in 0..30 {
+        control.push_frame();
+        tokio::time::sleep(Duration::from_millis(16)).await;
+    }
+    // 之后的 3 秒内能读到多少读多少：并行跑测试时机器偶尔卡一下会挤掉一两帧，不算失败
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut seqs = Vec::new();
+    // 印刷稿上的 .unwrap() 会在 deadline 到点时 panic（外层 Err(Elapsed)）：
+    // 连接还开着，next_frame_stream 永远等不到下一帧。到点就退出循环去做断言。
+    while let Ok(Some(stream)) = tokio::time::timeout_at(deadline, session.next_frame_stream())
+        .await
+        .unwrap_or(Ok(None))
+    {
+        let (header, data) = read_frame(stream).await;
+        assert_eq!(marker_of(&data), header.seq + 1);
+        seqs.push((header.seq, header.flags));
+    }
+    assert!(seqs.len() >= 28, "only {} frames arrived", seqs.len());
+    assert!(
+        seqs.windows(2).all(|p| p[1].0 > p[0].0),
+        "out of order: {seqs:?}"
+    );
+    assert_eq!(seqs[0], (0, FLAG_KEYFRAME));
+    sender.stop();
+    sender.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn keyframes_repeat_at_the_configured_interval() {
+    let (remote, session) = connected_pair().await;
+    let (capture, control) = FakeCapture::new(1920, 1080);
+    let sender = run_sender(
+        remote,
+        capture,
+        encoder(),
+        SenderConfig {
+            keyframe_interval: 10,
+            ..SenderConfig::default()
+        },
+    )
+    .unwrap();
+    for _ in 0..25 {
+        control.push_frame();
+        tokio::time::sleep(Duration::from_millis(16)).await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let seqs = read_up_to(&session, 25, deadline).await;
+    assert_eq!(seqs.len(), 25, "only {} frames arrived", seqs.len());
+    let keys: Vec<u64> = seqs
+        .iter()
+        .filter(|(_, flags)| flags & FLAG_KEYFRAME != 0)
+        .map(|(seq, _)| *seq)
+        .collect();
+    assert_eq!(keys, [0, 10, 20], "keyframes at {keys:?}");
+    sender.stop();
+    sender.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn static_screen_does_not_spin_or_stall() {
+    let (remote, session) = connected_pair().await;
+    let (capture, control) = FakeCapture::new(1920, 1080);
+    let sender = run_sender(remote, capture, encoder(), SenderConfig::default()).unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    for _ in 0..3 {
+        control.push_frame();
+        tokio::time::sleep(Duration::from_millis(16)).await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let seqs = read_up_to(&session, 3, deadline).await;
+    assert_eq!(seqs.len(), 3, "only {} frames arrived", seqs.len());
+    // 收到第 3 帧时的轮询次数：600ms 空转约 6 次（100ms 一轮）+ 3 帧，
+    // 机器偶尔卡顿会多出一两轮，4..12 之间说明既没空转卡死也没烧 CPU
+    let polls = control.polls();
+    assert!((4..=12).contains(&polls), "capture polled {polls} times");
+    sender.stop();
+    sender.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn slow_reader_drops_the_oldest_unsent() {
+    let (remote, _session) = connected_pair().await;
+    let (capture, control) = FakeCapture::new(1920, 1080);
+    let sender = run_sender(
+        remote,
+        capture,
+        FakeEncoder {
+            delay: Duration::ZERO,
+            // 大于 iroh 默认每流接收窗口 1,250,000 字节，写端才会停在流控上
+            frame_bytes: 2 * 1024 * 1024,
+        },
+        SenderConfig::default(),
+    )
+    .unwrap();
+    for _ in 0..3 {
+        control.push_frame();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    let dropped = sender.snapshot.borrow().stats.dropped_unsent;
+    assert!(dropped >= 1, "dropped_unsent = {dropped}");
+    // 只 stop、不 join：写任务卡在流控上，等测试运行时结束随连接一起消失
+    sender.stop();
+}
+
+#[tokio::test]
+async fn keyframe_request_forces_the_next_frame_key() {
+    let (remote, session) = connected_pair().await;
+    let (capture, control) = FakeCapture::new(1920, 1080);
+    let sender = run_sender(remote, capture, encoder(), SenderConfig::default()).unwrap();
+    for _ in 0..6 {
+        control.push_frame();
+        tokio::time::sleep(Duration::from_millis(16)).await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let first = read_up_to(&session, 6, deadline).await;
+    assert_eq!(first.len(), 6, "only {} frames arrived", first.len());
+    session
+        .send_control(ControlMessage::KeyframeRequest { after_seq: 5 })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for _ in 0..2 {
+        control.push_frame();
+        tokio::time::sleep(Duration::from_millis(16)).await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let rest = read_up_to(&session, 2, deadline).await;
+    assert_eq!(rest.len(), 2, "only {} frames arrived", rest.len());
+    let six = rest
+        .iter()
+        .find(|(seq, _)| *seq == 6)
+        .expect("frame 6 arrived");
+    assert!(
+        six.1 & FLAG_KEYFRAME != 0,
+        "frame 6 must carry FLAG_KEYFRAME"
+    );
+    sender.stop();
+    sender.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn sender_stats_reach_the_controller() {
+    let (remote, session) = connected_pair().await;
+    // 顺带走一遍 settle_clock 辅助（Task 10/11 起会大量用到）
+    settle_clock(&session).await;
+    let (capture, _control) = FakeCapture::new(1920, 1080);
+    let sender = run_sender(remote, capture, encoder(), SenderConfig::default()).unwrap();
+    let mut rx = session.subscribe_control();
+    let stats = tokio::time::timeout(Duration::from_millis(300), async {
+        loop {
+            match rx.recv().await {
+                Ok(ControlMessage::SenderStats(stats)) => break stats,
+                Ok(_) => continue,
+                Err(e) => panic!("control broadcast failed: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("no SenderStats within 300ms");
+    assert_eq!(stats.target_bitrate_kbps, 8000);
+    sender.stop();
+    sender.join().await.unwrap();
+}

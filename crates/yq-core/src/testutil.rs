@@ -13,7 +13,13 @@ use crate::platform::{
     Capture, CapturedFrame, CodedFrame, Decoder, EncodedBytes, Encoder, PlatformError, Presenter,
     VideoTexture,
 };
-use crate::protocol::{Codec, DisplayInfo};
+use crate::protocol::{Capabilities, Codec, ControlMessage, DisplayInfo, permission};
+use crate::ticket::{TICKET_TTL, new_ticket};
+use crate::transport::controlled::{
+    AcceptOutcome, ControlledSession, VideoOffer, accept_controller,
+};
+use crate::transport::controller::{ControllerSession, connect_controller};
+use crate::transport::{EndpointConfig, build_endpoint};
 
 /// The payload carried through the whole fake pipeline; its `marker` makes it
 /// possible to follow one frame from capture to presentation.
@@ -212,4 +218,78 @@ impl Presenter for FakePresenter {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .pop_front()
     }
+}
+
+/// The token `connected_pair` uses on both ends of its loopback session.
+const PAIR_TOKEN: [u8; 32] = [42; 32];
+
+fn pair_offer() -> VideoOffer {
+    VideoOffer {
+        display: DisplayInfo {
+            display_id: 0,
+            width: 1920,
+            height: 1080,
+        },
+        codec: Codec::H264,
+        width: 1920,
+        height: 1080,
+    }
+}
+
+fn pair_caps() -> Capabilities {
+    Capabilities {
+        codecs: vec![Codec::H264.as_u8()],
+        max_width: 3840,
+        max_height: 2160,
+    }
+}
+
+/// 一条跑在回环上的完整会话：两个端点都绑 `127.0.0.1:0`、禁用中继（不触网）。
+///
+/// iroh 只在有任务轮询 `endpoint.accept()` 时推进入站握手，所以 accept 任务
+/// 必须活到连接建立为止：这里先把它 spawn 出去，票据连上后再 await 会话。
+/// 返回（被控端, 主控端）两条会话，供发送/接收管线的测试共用。
+pub async fn connected_pair() -> (Arc<ControlledSession>, Arc<ControllerSession>) {
+    let controlled = build_endpoint(&EndpointConfig {
+        bind: Some("127.0.0.1:0".parse().unwrap()),
+        accept: true,
+        ..Default::default()
+    })
+    .await
+    .expect("testutil: binding the controlled endpoint");
+    let controller = build_endpoint(&EndpointConfig {
+        bind: Some("127.0.0.1:0".parse().unwrap()),
+        ..Default::default()
+    })
+    .await
+    .expect("testutil: binding the controller endpoint");
+
+    let addr = controlled.addr.clone();
+    let accept = tokio::spawn(async move {
+        match accept_controller(&controlled, PAIR_TOKEN, pair_offer(), false).await {
+            Ok(AcceptOutcome::Session(session)) => Arc::new(session),
+            Ok(_) => panic!("testutil: the loopback controller was refused"),
+            Err(err) => panic!("testutil: the loopback accept failed: {err}"),
+        }
+    });
+    let ticket = new_ticket(addr, PAIR_TOKEN, TICKET_TTL).expect("testutil: creating the ticket");
+    let session = connect_controller(&controller, &ticket, pair_caps(), permission::VIEW, None)
+        .await
+        .expect("testutil: the loopback connect failed");
+    let remote = accept
+        .await
+        .expect("testutil: the loopback accept task panicked");
+    (remote, Arc::new(session))
+}
+
+/// 连发 20 个 Ping（间隔 20ms）再等 50ms，让时钟同步（最近 8 个样本的中位数）
+/// 在半秒内建立起来，而不是靠睡等后台每秒一次的 Ping。
+pub async fn settle_clock(session: &ControllerSession) {
+    for _ in 0..20 {
+        let _ = session
+            .send_control(ControlMessage::Ping { t1: monotonic_ns() })
+            .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
 }
