@@ -368,6 +368,23 @@ impl ControlledSession {
         Ok(VideoWriter { send })
     }
 
+    /// Closes the connection with the controller gracefully.
+    pub async fn close(&self) {
+        self.conn.close(0u32.into(), b"bye");
+    }
+
+    /// Opens a raw unidirectional stream whose first byte is `kind` — the
+    /// controller stops and skips every stream it does not know.
+    pub async fn open_raw_uni(&self, kind: u8) -> Result<SendStream, SessionError> {
+        let mut send = self
+            .conn
+            .open_uni()
+            .await
+            .map_err(|e| SessionError::Open(e.to_string()))?;
+        send.write_all(&[kind]).await.map_err(write_error)?;
+        Ok(send)
+    }
+
     /// Completes when the controller closes the connection (or the connection
     /// is lost).
     pub async fn wait_closed(&self) {

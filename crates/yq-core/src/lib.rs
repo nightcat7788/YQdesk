@@ -2,6 +2,7 @@
 
 pub mod clock;
 pub mod media;
+pub mod pin;
 pub mod platform;
 pub mod protocol;
 pub mod stats;
