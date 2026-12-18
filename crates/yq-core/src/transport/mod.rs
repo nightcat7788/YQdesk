@@ -1,5 +1,6 @@
 //! Endpoint construction shared by the controlled and controller sides.
 
+pub mod controlled;
 pub mod endpoint;
 
 pub use endpoint::{

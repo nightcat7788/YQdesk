@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 
-use yq_core::protocol::{Capabilities, Codec};
+use yq_core::protocol::{
+    Capabilities, Codec, ControlMessage, PROTOCOL_VERSION, permission, read_control, write_control,
+};
 use yq_core::transport::{EndpointConfig, NodeEndpoint, build_endpoint};
 
 /// A controlled-side and a controller-side endpoint on loopback.
@@ -31,4 +33,29 @@ pub fn test_caps() -> Capabilities {
         max_width: 3840,
         max_height: 2160,
     }
+}
+
+/// 以"裸客户端"的身份打开控制流、发 Hello、读回第一条控制消息。
+pub async fn raw_hello(
+    conn: &iroh::endpoint::Connection,
+    token: [u8; 32],
+) -> (
+    iroh::endpoint::SendStream,
+    iroh::endpoint::RecvStream,
+    ControlMessage,
+) {
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    write_control(
+        &mut send,
+        &ControlMessage::Hello {
+            version: PROTOCOL_VERSION,
+            token,
+            capabilities: test_caps(),
+            permission: permission::VIEW,
+        },
+    )
+    .await
+    .unwrap();
+    let reply = read_control(&mut recv).await.unwrap();
+    (send, recv, reply)
 }

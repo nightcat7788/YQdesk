@@ -1,0 +1,417 @@
+//! The controlled side of a session: accept one controller and own the
+//! connection afterwards.
+//!
+//! [`accept_controller`] waits for a controller, reads its `Hello`, checks
+//! version, token, codec support and the busy flag, and answers `Welcome`,
+//! `Busy` or `Reject`. On success it returns a [`ControlledSession`] that owns
+//! the control streams: a background task answers `Ping` with `Pong` for clock
+//! sync and fans every other incoming message out to subscribers, another
+//! drains outgoing messages onto the wire. Video frames go out as one
+//! unidirectional stream per frame, handed out via
+//! [`ControlledSession::open_video`].
+
+use std::time::Duration;
+
+use iroh::endpoint::{Connection, RecvStream, SendStream, StoppedError, VarInt, WriteError};
+use iroh::{Endpoint, EndpointId};
+use tokio::sync::{broadcast, mpsc};
+use tracing::{debug, warn};
+
+use crate::clock::monotonic_ns;
+use crate::protocol::{
+    Capabilities, Codec, ControlMessage, ControlReadError, DisplayInfo, FrameHeader,
+    PROTOCOL_VERSION, RejectReason, StreamKind, read_control, write_control,
+};
+use crate::transport::NodeEndpoint;
+
+/// How long [`accept_controller`] waits for a controller to connect at all.
+pub const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the handshake waits for the controller's first bidirectional
+/// stream after the QUIC connection is up.
+const HELLO_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// After answering `Reject`/`Busy`, how long to wait for the peer to close
+/// first. Dropping the last connection handle closes ungracefully and
+/// discards accepted-but-unpacketised data, so the reply needs this chance to
+/// reach the wire before we force the close.
+const REPLY_DRAIN: Duration = Duration::from_secs(2);
+
+/// Unknown control frames skipped while waiting for the `Hello`.
+const MAX_UNKNOWN_HELLOS: u32 = 3;
+
+/// Queue capacity for both control directions (see [`ControlledSession`]).
+const CONTROL_QUEUE: usize = 64;
+
+/// What the controlled side is offering to stream.
+///
+/// The brief lists `Copy` among the derives, but `DisplayInfo` (Task 2's
+/// protocol type) does not implement `Copy`, so `Clone` is the strongest
+/// derive `VideoOffer` can carry without touching the frozen protocol file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoOffer {
+    pub display: DisplayInfo,
+    pub codec: Codec,
+    pub width: u16,
+    pub height: u16,
+}
+
+/// How the accept attempt ended.
+#[derive(Debug)]
+pub enum AcceptOutcome {
+    /// A controller passed the handshake and is connected.
+    Session(ControlledSession),
+    /// The controller was refused because a session is already running.
+    Busy,
+    /// The controller was refused for the given reason.
+    Rejected(RejectReason),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AcceptError {
+    #[error("no controller connected within {ACCEPT_TIMEOUT:?}")]
+    Timeout,
+    #[error("the controller's hello was invalid: {0}")]
+    Handshake(String),
+    #[error("transport: {0}")]
+    Transport(String),
+}
+
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum SessionError {
+    #[error("the connection is closed")]
+    Closed,
+    #[error("write failed: {0}")]
+    Write(String),
+    #[error("opening a stream failed: {0}")]
+    Open(String),
+}
+
+/// Waits for one controller, performs the handshake and takes over the
+/// connection. See the module docs for the flow.
+pub async fn accept_controller(
+    node: &NodeEndpoint,
+    token: [u8; 32],
+    offer: VideoOffer,
+    busy: bool,
+) -> Result<AcceptOutcome, AcceptError> {
+    let incoming = match tokio::time::timeout(ACCEPT_TIMEOUT, node.endpoint.accept()).await {
+        Ok(Some(incoming)) => incoming,
+        Ok(None) => return Err(AcceptError::Transport("the endpoint is closed".into())),
+        Err(_) => return Err(AcceptError::Timeout),
+    };
+    let accepting = incoming
+        .accept()
+        .map_err(|e| AcceptError::Transport(e.to_string()))?;
+    let conn = accepting
+        .await
+        .map_err(|e| AcceptError::Transport(e.to_string()))?;
+
+    let (mut send, mut recv) =
+        match tokio::time::timeout(HELLO_STREAM_TIMEOUT, conn.accept_bi()).await {
+            Ok(Ok(streams)) => streams,
+            Ok(Err(e)) => return Err(AcceptError::Transport(e.to_string())),
+            Err(_) => {
+                conn.close(0u32.into(), b"bye");
+                return Err(AcceptError::Transport(format!(
+                    "no control stream within {HELLO_STREAM_TIMEOUT:?}"
+                )));
+            }
+        };
+
+    let (capabilities, permission) =
+        match hello_verdict(&conn, &mut send, &mut recv, token, &offer, busy).await {
+            Verdict::Accept(capabilities, permission) => (capabilities, permission),
+            Verdict::Reject(reason) => return Ok(AcceptOutcome::Rejected(reason)),
+            Verdict::Busy => return Ok(AcceptOutcome::Busy),
+            Verdict::Broken(e) => return Err(e),
+        };
+
+    let welcome = ControlMessage::Welcome {
+        version: PROTOCOL_VERSION,
+        display: offer.display,
+        codec: offer.codec.as_u8(),
+        width: offer.width,
+        height: offer.height,
+    };
+    write_control(&mut send, &welcome).await.map_err(|e| {
+        conn.close(0u32.into(), b"bye");
+        AcceptError::Transport(e.to_string())
+    })?;
+
+    let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE);
+    let (broadcast_tx, _) = broadcast::channel(CONTROL_QUEUE);
+    tokio::spawn(read_task(recv, control_tx.clone(), broadcast_tx.clone()));
+    tokio::spawn(write_task(control_rx, send));
+
+    Ok(AcceptOutcome::Session(ControlledSession {
+        // Keep an endpoint handle for as long as the session lives: dropping
+        // the last one closes the endpoint and every connection on it.
+        endpoint: node.endpoint.clone(),
+        conn,
+        capabilities,
+        permission,
+        control_tx,
+        broadcast_tx,
+    }))
+}
+
+/// What the `Hello` exchange decided. `Reject` and `Busy` have already been
+/// answered and the connection closed by the time they are returned.
+enum Verdict {
+    Accept(Capabilities, u8),
+    Reject(RejectReason),
+    Busy,
+    Broken(AcceptError),
+}
+
+/// The Hello exchange: version, token, busy flag and codec support, each
+/// checked in order and each failure answered and closed.
+async fn hello_verdict(
+    conn: &Connection,
+    send: &mut SendStream,
+    recv: &mut RecvStream,
+    token: [u8; 32],
+    offer: &VideoOffer,
+    busy: bool,
+) -> Verdict {
+    let mut unknown = 0u32;
+    let (capabilities, permission) = loop {
+        match read_control(recv).await {
+            Ok(ControlMessage::Hello {
+                version,
+                token: got,
+                capabilities,
+                permission,
+            }) => {
+                if version != PROTOCOL_VERSION {
+                    reply_and_close(conn, send, &rejected(RejectReason::Version)).await;
+                    return Verdict::Reject(RejectReason::Version);
+                }
+                if !tokens_equal(&got, &token) {
+                    reply_and_close(conn, send, &rejected(RejectReason::BadToken)).await;
+                    return Verdict::Reject(RejectReason::BadToken);
+                }
+                break (capabilities, permission);
+            }
+            // Decodable but not a Hello: the opener speaks another protocol.
+            Ok(_) => {
+                reply_and_close(conn, send, &rejected(RejectReason::Version)).await;
+                return Verdict::Reject(RejectReason::Version);
+            }
+            Err(ControlReadError::Unknown) => {
+                unknown += 1;
+                if unknown > MAX_UNKNOWN_HELLOS {
+                    conn.close(0u32.into(), b"bye");
+                    return Verdict::Broken(AcceptError::Handshake(format!(
+                        "no hello after skipping {MAX_UNKNOWN_HELLOS} unknown messages"
+                    )));
+                }
+            }
+            Err(e) => return Verdict::Broken(AcceptError::Transport(e.to_string())),
+        }
+    };
+
+    if busy {
+        reply_and_close(conn, send, &ControlMessage::Busy).await;
+        return Verdict::Busy;
+    }
+    if !capabilities.codecs.contains(&offer.codec.as_u8()) {
+        reply_and_close(conn, send, &rejected(RejectReason::NoCommonCodec)).await;
+        return Verdict::Reject(RejectReason::NoCommonCodec);
+    }
+    Verdict::Accept(capabilities, permission)
+}
+
+/// Sends `msg` as the final word on the control stream, then closes the
+/// connection only after the peer closed first (or after [`REPLY_DRAIN`]):
+/// an immediate close could discard the reply before it is packetised.
+async fn reply_and_close(conn: &Connection, send: &mut SendStream, msg: &ControlMessage) {
+    if let Err(e) = write_control(send, msg).await {
+        warn!(error = %e, "sending the handshake reply failed");
+    }
+    if let Err(e) = send.finish() {
+        debug!(error = %e, "finishing the handshake reply stream failed");
+    }
+    if tokio::time::timeout(REPLY_DRAIN, conn.closed())
+        .await
+        .is_err()
+    {
+        conn.close(0u32.into(), b"bye");
+    }
+}
+
+fn rejected(reason: RejectReason) -> ControlMessage {
+    ControlMessage::Reject { reason }
+}
+
+/// Constant-time token comparison: XOR-accumulates all 32 bytes before
+/// deciding, so the timing does not depend on how many bytes matched.
+fn tokens_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Control receive loop: answers `Ping` immediately and fans everything else
+/// out to subscribers. Ends with a log line on any stream error.
+async fn read_task(
+    mut recv: RecvStream,
+    control_tx: mpsc::Sender<ControlMessage>,
+    broadcast_tx: broadcast::Sender<ControlMessage>,
+) {
+    loop {
+        match read_control(&mut recv).await {
+            Ok(ControlMessage::Ping { t1 }) => {
+                let t2 = monotonic_ns();
+                let pong = ControlMessage::Pong {
+                    t1,
+                    t2,
+                    t3: monotonic_ns(),
+                };
+                if control_tx.send(pong).await.is_err() {
+                    debug!("control writer is gone; ending the read task");
+                    break;
+                }
+            }
+            // Send errors only mean nobody subscribed; keep reading.
+            Ok(msg) => {
+                let _ = broadcast_tx.send(msg);
+            }
+            // Undecodable bodies are newer/unknown messages; skip them.
+            Err(ControlReadError::Unknown) => {}
+            Err(e) => {
+                debug!(error = %e, "control read task ending");
+                break;
+            }
+        }
+    }
+}
+
+/// Control send loop: drains queued messages onto the stream. Ends with a log
+/// line on a write error; finishes the stream once every sender is gone.
+async fn write_task(mut rx: mpsc::Receiver<ControlMessage>, mut send: SendStream) {
+    while let Some(msg) = rx.recv().await {
+        if let Err(e) = write_control(&mut send, &msg).await {
+            debug!(error = %e, "control write task ending");
+            return;
+        }
+    }
+    if let Err(e) = send.finish() {
+        debug!(error = %e, "finishing the control stream failed");
+    }
+}
+
+/// An accepted controller connection.
+#[derive(Debug)]
+pub struct ControlledSession {
+    /// Keeps the endpoint (and with it the connection) alive; never read,
+    /// dropped together with the session.
+    #[allow(dead_code)]
+    endpoint: Endpoint,
+    conn: Connection,
+    capabilities: Capabilities,
+    permission: u8,
+    /// Outgoing control messages, drained by the writer task.
+    control_tx: mpsc::Sender<ControlMessage>,
+    /// Fan-out of incoming control messages, filled by the reader task.
+    broadcast_tx: broadcast::Sender<ControlMessage>,
+}
+
+impl ControlledSession {
+    /// The controller's node id, as presented in the TLS handshake
+    /// (`conn.remote_id()`): who is connected on the far end of this session.
+    pub fn remote_id(&self) -> EndpointId {
+        self.conn.remote_id()
+    }
+
+    /// The capability table the controller advertised in its `Hello`.
+    pub fn capabilities(&self) -> &Capabilities {
+        &self.capabilities
+    }
+
+    /// The permission bits the controller requested in its `Hello`.
+    pub fn permission(&self) -> u8 {
+        self.permission
+    }
+
+    /// Queues a control message for the controller.
+    pub async fn send_control(&self, msg: ControlMessage) -> Result<(), SessionError> {
+        self.control_tx
+            .send(msg)
+            .await
+            .map_err(|_| SessionError::Closed)
+    }
+
+    /// Subscribes to the control messages the controller sends (everything
+    /// except `Ping`, which is answered internally).
+    pub fn subscribe_control(&self) -> broadcast::Receiver<ControlMessage> {
+        self.broadcast_tx.subscribe()
+    }
+
+    /// Opens a fresh unidirectional stream for one video frame and writes the
+    /// kind tag plus the frame header; payload follows via the [`VideoWriter`].
+    pub async fn open_video(&self, header: &FrameHeader) -> Result<VideoWriter, SessionError> {
+        let mut send = self
+            .conn
+            .open_uni()
+            .await
+            .map_err(|e| SessionError::Open(e.to_string()))?;
+        send.write_all(&[StreamKind::Video as u8])
+            .await
+            .map_err(write_error)?;
+        send.write_all(&header.encode())
+            .await
+            .map_err(write_error)?;
+        Ok(VideoWriter { send })
+    }
+
+    /// Completes when the controller closes the connection (or the connection
+    /// is lost).
+    pub async fn wait_closed(&self) {
+        self.conn.closed().await;
+    }
+}
+
+/// A per-frame video stream: the kind tag and frame header are already on the
+/// wire (see [`ControlledSession::open_video`]); payload follows here.
+#[derive(Debug)]
+pub struct VideoWriter {
+    send: SendStream,
+}
+
+impl VideoWriter {
+    /// Writes one chunk of frame payload.
+    pub async fn write_payload(&mut self, data: &[u8]) -> Result<(), SessionError> {
+        self.send.write_all(data).await.map_err(write_error)
+    }
+
+    /// Ends the frame: no more payload follows. `finish`'s only error type is
+    /// `ClosedStream` (its field is private, so it cannot be matched by
+    /// name), and it fires when the receiver has read the payload and dropped
+    /// its `RecvStream` — `STOP(0)` beat our FIN. The frame was either
+    /// delivered or deliberately dropped, so every error here is success.
+    pub fn finish(mut self) -> Result<(), SessionError> {
+        let _ = self.send.finish();
+        Ok(())
+    }
+
+    /// Completes when the peer stops this stream (`Some(code)`), or after it
+    /// acknowledged a finished stream (`None`).
+    pub async fn stopped(&mut self) -> Result<Option<VarInt>, SessionError> {
+        self.send.stopped().await.map_err(stopped_error)
+    }
+}
+
+fn write_error(e: WriteError) -> SessionError {
+    SessionError::Write(e.to_string())
+}
+
+fn stopped_error(e: StoppedError) -> SessionError {
+    match e {
+        StoppedError::ConnectionLost(_) => SessionError::Closed,
+        e => SessionError::Write(e.to_string()),
+    }
+}
