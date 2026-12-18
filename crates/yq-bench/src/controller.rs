@@ -10,14 +10,21 @@
 //! and by then the window is on screen **and has already rendered once**
 //! (the controller waits for the window's first `AfterRendering` before
 //! the exclusion and t0: a user cannot click before the window rendered),
-//! with the GPU and the endpoint up and the decoder pre-build already
-//! running since before the window came up. So `first_frame_ms` (first
-//! `render_done_ns − t0` from the receiver's `first_frame` watch) covers
-//! connect, the decoder wait (the build itself began before t0), the
-//! presenter/receiver start, stream start and the first render — exactly
-//! what the app's FIRST_FRAME covers. The pre-t0 time (entry of `run` →
-//! window rendered once and excluded from capture) is reported separately
-//! as `ff_before_t0_ms` and stays outside `first_frame_ms`. Glass-to-glass
+//! and that first render already drew the overlay text: the first render
+//! that draws text takes 1.3-1.7 s on the reference machine (Slint's first
+//! text layout) while every later one takes 1-2 ms, so `build_window` sets
+//! the overlay before showing the window — left empty, the cost lands on
+//! the first video frames (measured: `first_frame_ms` 1.7 s instead of
+//! 0.1 s). With the GPU and the endpoint up and the decoder pre-build
+//! already running since before the window came up, `first_frame_ms`
+//! (first `render_done_ns − t0` from the receiver's `first_frame` watch)
+//! covers connect, the decoder wait (the build itself began before t0),
+//! the presenter/receiver start, stream start and the first render — the
+//! click-to-first-frame of an app whose UI is already up. The pre-t0 time
+//! (entry of `run` → window rendered once with its overlay and excluded
+//! from capture) is reported separately as `ff_before_t0_ms` and stays
+//! outside `first_frame_ms`: it is what a cold process pays to reach the
+//! state a running app is in at the click. Glass-to-glass
 //! uses the trace's own `glass_to_glass_ns` (`render_done − capture +
 //! clock offset`, same convention as `yq_core::media::recv`). The
 //! presenter is built on the session thread with the same wgpu
@@ -64,6 +71,12 @@ type PrebuiltDecoderHandle = std::thread::JoinHandle<Result<MfDecoder, PlatformE
 /// done; the bound only turns a wedged Media Foundation build into a reported
 /// failure instead of a child that never writes a report.
 const PREBUILT_JOIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The overlay text from the window's first render until the measurement
+/// loop replaces it with real numbers. Non-empty on purpose — see
+/// `build_window`: the first render that draws text is the slow one, and
+/// t0 waits for that render.
+const WAITING_OVERLAY: &str = "waiting for the first frame";
 
 use crate::report::{NETWORK_LABEL, Report, collect_env, write_json};
 use crate::{ControllerArgs, unix_ms_now};
@@ -412,6 +425,11 @@ fn build_window(
             ui.set_stats(text.into());
         }
     };
+    // The overlay has text before the window is shown: t0 waits for the
+    // first render, and the first render that draws text is the slow one
+    // (see the module header). Left empty, that cost lands on the first
+    // video frames instead. The measurement loop replaces it at once.
+    ui.set_stats(WAITING_OVERLAY.into());
     ui.show().map_err(|e| format!("showing the window: {e}"))?;
 
     let video_view = VideoView::new(ui.window(), show_frame, set_stats);
