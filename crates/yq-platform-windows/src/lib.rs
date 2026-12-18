@@ -19,3 +19,5 @@ pub mod gpu_wait;
 pub mod synth;
 #[cfg(windows)]
 pub mod texture;
+#[cfg(windows)]
+mod texture_pool;

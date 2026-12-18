@@ -4,12 +4,17 @@
 //! (`capture_dxgi.rs`), adapted to the product's `Capture` trait and
 //! `PlatformError`.
 //!
-//! Ownership choice: the duplicated desktop image is only guaranteed valid
-//! until `ReleaseFrame`, so every frame is `CopyResource`d into one owned
-//! BGRA texture (created once in `new`, monitor size) and a full
-//! `gpu_flush_and_wait` completes the copy before `ReleaseFrame` hands the
-//! frame back to DXGI. The returned frame's texture is that owned copy, so
-//! no pooled buffer travels with it and no keepalive is needed.
+//! Ownership: the duplicated desktop image is only guaranteed valid until
+//! `ReleaseFrame`, so every frame is `CopyResource`d into a texture from a
+//! small pool ([`texture_pool::TexturePool`], up to four copies of the
+//! duplication's size) and a full `gpu_flush_and_wait` completes the copy
+//! before `ReleaseFrame` hands the frame back to DXGI. The pool texture
+//! travels with the frame as the `WinTexture`'s keepalive guard, so a frame
+//! stays valid exactly as long as the pipeline holds it - even while the
+//! capture thread is already copying the next frame into another pool
+//! texture. When all pool textures are still in flight the frame is
+//! skipped (`Ok(None)`, latest-wins) and counted in
+//! [`DxgiCapture::pool_exhausted_skips`].
 //!
 //! Timestamps: `DXGI_OUTDUPL_FRAME_INFO::LastPresentTime` counts in QPC
 //! 100ns units. The session's QPC/`Instant` calibration pair maps it onto an
@@ -30,8 +35,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::E_ACCESSDENIED;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_FLAG, D3D11_RESOURCE_MISC_FLAG, D3D11_TEXTURE2D_DESC, ID3D11DeviceContext,
-    ID3D11Texture2D,
+    D3D11_TEXTURE2D_DESC, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
@@ -43,9 +47,10 @@ use yq_core::clock::monotonic_ns_at;
 use yq_core::platform::{Capture, CapturedFrame, PlatformError};
 use yq_core::protocol::DisplayInfo;
 
-use crate::gpu::{Gpu, create_bgra_texture};
+use crate::gpu::Gpu;
 use crate::gpu_wait::gpu_flush_and_wait;
 use crate::texture::WinTexture;
+use crate::texture_pool::{PooledTexture, TexturePool};
 
 /// Calibration pair recorded once per capture session: the session's
 /// position on this process's `Instant` timeline, and the same moment as a
@@ -80,15 +85,15 @@ fn instant_from_qpc_100ns(origin: QpcOrigin, stamp_100ns: i128) -> Instant {
 }
 
 /// Desktop duplication of one output: the duplication interface, the device
-/// context that performs the per-frame safety copy, the owned copy target,
-/// and the QPC/`Instant` calibration pair that turns `LastPresentTime`
-/// stamps into `capture_ns` on the `monotonic_ns()` timeline.
+/// context that performs the per-frame copy, the pool of copy targets, and
+/// the QPC/`Instant` calibration pair that turns `LastPresentTime` stamps
+/// into `capture_ns` on the `monotonic_ns()` timeline.
 pub struct DxgiCapture {
     dup: IDXGIOutputDuplication,
     context: ID3D11DeviceContext,
-    /// The owned copy target every frame is blitted into before
-    /// `ReleaseFrame` (see the module header for why).
-    owned: ID3D11Texture2D,
+    /// Copy targets the frames are blitted into before `ReleaseFrame` (see
+    /// the module header for why there is more than one).
+    pool: TexturePool,
     display_id: u8,
     size: (u32, u32),
     origin: QpcOrigin,
@@ -116,10 +121,10 @@ impl DxgiCapture {
                 .cast()
                 .map_err(|e| other("cast to IDXGIOutput1", e))?;
             let dup = output1.DuplicateOutput(&gpu.device).map_err(|e| {
-                if e.code() == E_ACCESSDENIED {
+                if is_session_unavailable(&e) {
                     session_unavailable(
-                        "DuplicateOutput: the desktop is locked or on the \
-                                             secure desktop",
+                        "DuplicateOutput: the display is not available (locked or \
+                                                 secure desktop)",
                         e,
                     )
                 } else {
@@ -137,18 +142,12 @@ impl DxgiCapture {
                 )));
             }
             let (width, height) = (dup_desc.ModeDesc.Width, dup_desc.ModeDesc.Height);
-            let owned = create_bgra_texture(
-                &gpu.device,
-                width,
-                height,
-                D3D11_BIND_FLAG(0),
-                D3D11_RESOURCE_MISC_FLAG(0),
-            )?;
+            let pool = TexturePool::new(gpu.device.clone(), (width, height));
             let origin = qpc_origin_pair()?;
             Ok(Self {
                 dup,
                 context: gpu.context.clone(),
-                owned,
+                pool,
                 display_id,
                 size: (width, height),
                 origin,
@@ -162,6 +161,13 @@ impl DxgiCapture {
     /// every returned frame carries the compositor's stamp.
     pub fn pointer_only_skips(&self) -> u64 {
         self.pointer_only_skips
+    }
+
+    /// Frames skipped because every pool texture was still in flight (a
+    /// slow consumer holds them); latest-wins, so the pipeline simply moves
+    /// on to the next frame.
+    pub fn pool_exhausted_skips(&self) -> u64 {
+        self.pool.exhausted_skips()
     }
 
     /// `LastPresentTime` as nanoseconds on the [`monotonic_ns()`] timeline,
@@ -211,77 +217,97 @@ impl Capture for DxgiCapture {
             }
         }
 
-        let built = self.build_frame(resource.as_ref(), info.LastPresentTime);
-        let (texture, capture_ns, size) = match built {
-            Ok(triple) => {
-                // The safety copy is complete and owned by us, so the
-                // duplicated image can go: hand the frame back to DXGI as
-                // soon as the texture has been handed out safely.
+        // Take the copy target BEFORE copying: if every pool texture is
+        // still in flight, skipping the frame (latest-wins) is the only
+        // alternative to overwriting a texture a consumer still reads.
+        let pooled = match self.pool.take() {
+            Ok(Some(pooled)) => pooled,
+            Ok(None) => {
                 unsafe {
                     self.dup
                         .ReleaseFrame()
-                        .map_err(|e| other("ReleaseFrame", e))?
-                };
-                triple
+                        .map_err(|e| other("ReleaseFrame", e))?;
+                }
+                return Ok(None);
             }
+            // Never leave a frame acquired: the next call would fail with
+            // DXGI_ERROR_INVALID_CALL instead of a fresh timeout.
             Err(e) => {
-                // Never leave a frame acquired: the next call would fail
-                // with DXGI_ERROR_INVALID_CALL instead of a fresh timeout.
                 unsafe {
                     let _ = self.dup.ReleaseFrame();
                 }
                 return Err(e);
             }
         };
-        let captured = CapturedFrame {
-            texture: WinTexture::new(texture).as_video_texture(),
-            capture_ns,
-            display: display_info(self.display_id, size),
-        };
-        Ok(Some(captured))
+
+        let built = self.build_frame(pooled, resource.as_ref(), info.LastPresentTime);
+        match built {
+            Ok(frame) => {
+                // The copy is complete and owned by the pool texture, so
+                // the duplicated image can go: hand the frame back to DXGI
+                // as soon as the texture has been handed out safely.
+                unsafe {
+                    self.dup
+                        .ReleaseFrame()
+                        .map_err(|e| other("ReleaseFrame", e))?
+                };
+                Ok(Some(frame))
+            }
+            Err(e) => {
+                unsafe {
+                    let _ = self.dup.ReleaseFrame();
+                }
+                Err(e)
+            }
+        }
     }
 }
 
 impl DxgiCapture {
-    /// Blits the acquired desktop image into the owned texture and stamps
-    /// it. Called with the frame still acquired; the caller releases the
-    /// frame on error so the next `AcquireNextFrame` cannot fail with
-    /// `DXGI_ERROR_INVALID_CALL`.
+    /// Blits the acquired desktop image into a pool texture and stamps it.
+    /// Called with the frame still acquired; the caller releases the frame
+    /// on error so the next `AcquireNextFrame` cannot fail with
+    /// `DXGI_ERROR_INVALID_CALL`. The returned frame carries the pool
+    /// texture with the [`PooledTexture`] guard as its keepalive, so the
+    /// texture is back in rotation exactly when the last handle to the
+    /// frame drops.
     fn build_frame(
         &self,
+        pooled: PooledTexture,
         resource: Option<&IDXGIResource>,
         last_present_100ns: i64,
-    ) -> Result<(ID3D11Texture2D, u64, (u32, u32)), PlatformError> {
+    ) -> Result<CapturedFrame, PlatformError> {
         let tex: ID3D11Texture2D = resource
             .ok_or_else(|| null("AcquireNextFrame returned no resource"))?
             .cast()
             .map_err(|e| other("cast to ID3D11Texture2D", e))?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { tex.GetDesc(&mut desc) };
-        let mut owned_desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { self.owned.GetDesc(&mut owned_desc) };
+        let mut dst_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { pooled.texture().GetDesc(&mut dst_desc) };
         // CopyResource needs identical extents and format; a mismatch means
         // the desktop rotated or changed mode mid-run.
         if (desc.Width, desc.Height, desc.Format)
-            != (owned_desc.Width, owned_desc.Height, owned_desc.Format)
+            != (dst_desc.Width, dst_desc.Height, dst_desc.Format)
         {
             return Err(PlatformError::Other(format!(
-                "desktop image {}x{} does not fit the owned copy {}x{}; display mode or \
+                "desktop image {}x{} does not fit the pooled copy {}x{}; display mode or \
                  rotation changed mid-run",
-                desc.Width, desc.Height, owned_desc.Width, owned_desc.Height
+                desc.Width, desc.Height, dst_desc.Width, dst_desc.Height
             )));
         }
         unsafe {
-            self.context.CopyResource(&self.owned, &tex);
+            self.context.CopyResource(pooled.texture(), &tex);
             gpu_flush_and_wait(&self.context)?;
         }
 
         let capture_ns = self.capture_ns_from_stamp(last_present_100ns);
-        Ok((
-            self.owned.clone(),
+        Ok(CapturedFrame {
+            texture: WinTexture::with_keepalive(pooled.texture().clone(), pooled)
+                .as_video_texture(),
             capture_ns,
-            (owned_desc.Width, owned_desc.Height),
-        ))
+            display: display_info(self.display_id, (dst_desc.Width, dst_desc.Height)),
+        })
     }
 }
 
