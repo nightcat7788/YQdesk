@@ -346,16 +346,19 @@ type UiCallback<A> = Arc<Mutex<Box<dyn Fn(A) + Send>>>;
 /// arrives while its timer is running is held back until the next tick,
 /// and the timer runs for 16 ms at 60 Hz (an integer division of the
 /// refresh rate, shorter than a display interval). A stream that delivers
-/// a frame every 16.7 ms can settle into a state where every frame lands
-/// just after a tick, and then every frame waits a whole interval before
-/// it is drawn: measured 20 ms from submission to render instead of 5, in
-/// some runs and not in others, depending on how the stream started.
-/// The frame is already paced by its source, so one redraw per frame is
-/// never more work than the throttle permits; asking winit directly keeps
-/// the rendering notifier and the coalescing of requests as they are.
-/// Other redraws (the stats overlay, user input) stay on Slint's path.
-/// Windows not backed by winit, or without their winit window yet, fall
-/// back to Slint's own request.
+/// a frame every 16.7 ms can stay in a state where every frame lands
+/// while the timer runs, and then every frame waits most of an interval
+/// before it is drawn: measured 20 ms from submission to render instead
+/// of 5, in some runs and not in others - a stream keeps the state it
+/// starts in for its whole run. The stream's frame is already paced by
+/// its source, so up to the display's refresh rate one redraw per frame
+/// is the same work the throttle permits; a faster source would draw
+/// more often than the throttle would (each draw is one render pass;
+/// presenting still paces at the compositor). Asking winit directly
+/// keeps the rendering notifier and the coalescing of requests as they
+/// are. Other redraws (the stats overlay, user input) stay on Slint's
+/// path. Windows not backed by winit, or without their winit window yet,
+/// fall back to Slint's own request.
 pub fn request_redraw_now(window: &slint::Window) {
     use slint::winit_030::WinitWindowAccessor;
     if window
