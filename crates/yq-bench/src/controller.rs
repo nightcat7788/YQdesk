@@ -11,8 +11,10 @@
 //! (the controller waits for the window's first `AfterRendering` before
 //! the exclusion and t0: a user cannot click before the window rendered),
 //! and that first render already drew the overlay text: the first render
-//! that draws text takes 1.3-1.7 s on the reference machine (Slint's first
-//! text layout) while every later one takes 1-2 ms, so `build_window` sets
+//! that draws text takes 1.3-2.5 s on the reference machine (1.3-1.7 s in
+//! this window, 2.5 s in the app's stream window with its Chinese status
+//! text; Slint's first text layout) while every later one takes a few
+//! milliseconds, so `build_window` sets
 //! the overlay before showing the window — left empty, the cost lands on
 //! the first video frames (measured: `first_frame_ms` 1.7 s instead of
 //! 0.1 s). With the GPU and the endpoint up and the decoder pre-build
