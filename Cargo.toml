@@ -1,6 +1,68 @@
 [workspace]
-members = ["spikes/*"]
+members = ["crates/*", "spikes/*"]
+default-members = [
+    "crates/yq-core",
+    "crates/yq-platform-windows",
+    "crates/yq-bench",
+    "crates/yq-app-desktop",
+]
 resolver = "3"
 
 [workspace.package]
 edition = "2024"
+
+[workspace.dependencies]
+iroh = "1.7"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bincode = { version = "2", features = ["serde"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+base64 = "0.22"
+getrandom = "0.2"
+pollster = "0.4"
+tempfile = "3"
+yq-core = { path = "crates/yq-core" }
+yq-platform-windows = { path = "crates/yq-platform-windows" }
+slint = { version = "~1.19", default-features = false, features = [
+    "std",
+    "backend-default",
+    "renderer-femtovg-wgpu",
+    "accessibility",
+    "compat-1-2",
+    "unstable-wgpu-30",
+] }
+slint-build = "~1.19"
+windows = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Foundation",
+    "Graphics_Capture",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Performance",
+    "Win32_System_Variant",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Direct3D12",
+    "Win32_System_Threading",
+    "Win32_Security",
+] }
+windows-d3d12 = { package = "windows", version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }

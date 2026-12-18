@@ -1,0 +1,27 @@
+[package]
+name = "yq-core"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[features]
+testutil = []
+
+[dependencies]
+iroh.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bincode.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
+
+# The skeleton wires up every dependency the later phase 1A tasks will
+# use; allow cargo's unused-dependency lint until then.
+[lints.cargo]
+unused_dependencies = "allow"

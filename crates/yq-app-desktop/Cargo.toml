@@ -1,0 +1,18 @@
+[package]
+name = "yq-app-desktop"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+yq-core.workspace = true
+yq-platform-windows.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+# The skeleton wires up every dependency the later phase 1A tasks will
+# use; allow cargo's unused-dependency lint until then.
+[lints.cargo]
+unused_dependencies = "allow"

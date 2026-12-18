@@ -1,0 +1,21 @@
+[package]
+name = "yq-platform-windows"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+yq-core.workspace = true
+windows.workspace = true
+windows-d3d12.workspace = true
+slint.workspace = true
+pollster.workspace = true
+tracing.workspace = true
+
+[build-dependencies]
+slint-build.workspace = true
+
+# The skeleton wires up every dependency the later phase 1A tasks will
+# use; allow cargo's unused-dependency lint until then.
+[lints.cargo]
+unused_dependencies = "allow"
