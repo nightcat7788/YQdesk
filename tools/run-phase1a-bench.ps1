@@ -47,17 +47,18 @@ $env:PATH = "$cargoBin;$env:PATH"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $repoRoot
 
-# The plan builds every worktree into its own target\ directory; a stray
-# CARGO_TARGET_DIR from the calling shell would put the binary where
-# this script cannot find it.
-Remove-Item Env:\CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+# The target directory follows CARGO_TARGET_DIR when the caller sets it and
+# the repository's target\ otherwise: a caller that sets the variable must
+# get the binaries it built. (The plan builds every worktree into its own
+# target\ directory; the lane running this script points the variable there.)
+$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot "target" }
 
 $reportsDir = Join-Path $repoRoot "docs\bench\reports"
 $logsDir = Join-Path $reportsDir "logs"
 New-Item -ItemType Directory -Force -Path $reportsDir | Out-Null
 New-Item -ItemType Directory -Force -Path $logsDir | Out-Null
 
-$exe = Join-Path $repoRoot "target\release\yq-bench.exe"
+$exe = Join-Path $targetDir "release\yq-bench.exe"
 
 # Runs one command through cmd so its stderr is merged into the piped
 # stdout (one reader, no deadlock, and under $ErrorActionPreference = "Stop"
