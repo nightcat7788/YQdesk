@@ -327,3 +327,53 @@ async fn ping_pong_fills_the_clock_view() {
         "offset moved {off1} -> {off2} within 200 ms"
     );
 }
+
+#[tokio::test]
+async fn oversized_payload_len_is_refused_without_allocating() {
+    let (controlled, controller) = build_pair().await;
+    let (accepted, text) = accept_and_ticket(&controlled).await;
+    let ticket = Ticket::decode_from_string(&text).unwrap();
+    let session = connect_controller(&controller, &ticket, test_caps(), permission::VIEW, None)
+        .await
+        .unwrap();
+    let AcceptOutcome::Session(remote) = accepted.await.unwrap() else {
+        panic!("expected a session")
+    };
+
+    // 一条 payload_len 声明到顶（u32::MAX）的视频流，不写负载
+    let oversized = FrameHeader {
+        seq: 1,
+        capture_ns: 1,
+        codec: 0,
+        flags: 0,
+        display_id: 0,
+        width: 1920,
+        height: 1080,
+        payload_len: u32::MAX,
+    };
+    let mut bad = remote.open_video(&oversized).await.unwrap();
+
+    // 后面跟着一条正常的视频流
+    push_frame(&remote, 2, FLAG_KEYFRAME, 2).await;
+
+    // 主控端跳过超限流，拿到的是正常帧，负载照常读回
+    let frame = session
+        .next_frame_stream()
+        .await
+        .unwrap()
+        .expect("video stream");
+    assert_eq!(frame.header.seq, 2);
+    assert_eq!(
+        frame
+            .read_payload(Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap(),
+        vec![2]
+    );
+    // 超限流在 2 秒内被停止
+    let stopped = tokio::time::timeout(Duration::from_secs(2), bad.stopped())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stopped.is_some());
+}
