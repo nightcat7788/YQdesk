@@ -1272,10 +1272,10 @@ pub fn run_decode(args: &Args) -> Result<(), Box<dyn Error>> {
              taken immediately before IMFTransform::ProcessInput, the ready \
              stamp after CopySubresourceRegion and gpu_flush_and_wait"
         ),
-        format!(
-            "decoded frames: {count}; measured under concurrent load \
-             (parallel phase 0 tasks building on the same host)"
-        ),
+        format!("decoded frames: {count}"),
+        // Load provenance, shared with `--mode loop` (overridable per run
+        // via MEDIA_LOOP_LOAD_NOTE).
+        crate::loop_run::load_note(),
         format!(
             "input: {} (YQMF1 dump, see spikes/media-loop/src/encoder.rs header)",
             input_path.display()

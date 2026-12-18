@@ -126,10 +126,10 @@ HaveOutput 事件晚 ~2ms，不等就会把一整个帧间隔泄进 decode 环�
 程序本身不校验；本次已把 `load_note()` 的默认句改为如实标注出处
 （"quiet window checked by the operator via tasklist before the run (this
 program does not verify it)"），已提交的 JSON 不改。已提交的
-`capture-*.json` / `present-*.json` 同样带着代码早先无条件写死的固定句
+`capture-*.json` / `present-*.json` / `decode-*.json` 同样带着代码早先无条件写死的固定句
 （"measured under concurrent load …"）；R19/R19b 的复测在每次运行前由实现者
 核查了安静窗口（时间戳见本文 R19 节、结果文档 R19 节），固定句与实情不符。
-自本次修改起，capture/present 两个模式与 loop 一样改用同一句如实标注出处的
+自本次修改起，capture/present/decode 三个模式与 loop 一样改用同一句如实标注出处的
 `load_note()`（`MEDIA_LOOP_LOAD_NOTE` 可按次覆盖）。
 
 ### 1080p（从 3K 抓屏缩到 1920x1080；合成行无抓屏）
