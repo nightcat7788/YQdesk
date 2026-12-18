@@ -12,18 +12,18 @@
       "name": "decode_latency_ms",
       "unit": "ms",
       "count": 600,
-      "p50": 2.00605,
-      "p95": 3.7265249999999996,
-      "p99": 5.8984089999999965,
-      "mean": 2.2546133333333347,
-      "max": 8.6865
+      "p50": 1.7069999999999999,
+      "p95": 3.0809949999999997,
+      "p99": 6.756602999999998,
+      "mean": 1.8422110000000003,
+      "max": 10.7455
     }
   ],
   "notes": [
     "resolution: 1920x1080, frames: 600, codec: H264, dump fps: 60",
     "decoder: Microsoft H264 Video Decoder MF (H264)",
     "decoders usable on render GPU: Microsoft H264 Video Decoder MF (H264); AV1VideoExtensio (Av1)",
-    "decode_wall_fps: 408.5 (frames decoded divided by wall time of the decode loop; the loop submits one frame at a time, which serialises the hardware pipeline)",
+    "decode_wall_fps: 512.9 (frames decoded divided by wall time of the decode loop; the loop submits one frame at a time, which serialises the hardware pipeline)",
     "decode_latency_ms pairs each output with its producing input FIFO (decoder output order == input order); the submit stamp is taken immediately before IMFTransform::ProcessInput, the ready stamp after CopySubresourceRegion and gpu_flush_and_wait",
     "decoded frames: 600; measured under concurrent load (parallel phase 0 tasks building on the same host)",
     "input: target/h264-1080p.bin (YQMF1 dump, see spikes/media-loop/src/encoder.rs header)",

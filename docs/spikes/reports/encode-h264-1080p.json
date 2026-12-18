@@ -12,21 +12,21 @@
       "name": "encode_submit_ms",
       "unit": "ms",
       "count": 600,
-      "p50": 1.0836,
-      "p95": 2.191409999999999,
-      "p99": 3.8192039999999987,
-      "mean": 1.3001986666666667,
-      "max": 24.653399999999998
+      "p50": 0.7049000000000001,
+      "p95": 1.7322749999999998,
+      "p99": 2.847853999999997,
+      "mean": 0.8484075000000001,
+      "max": 9.035
     },
     {
       "name": "encode_latency_ms",
       "unit": "ms",
       "count": 600,
-      "p50": 6.5516,
-      "p95": 12.68648,
-      "p99": 17.610121999999997,
-      "mean": 7.4608513333333315,
-      "max": 39.2613
+      "p50": 7.71565,
+      "p95": 10.627344999999998,
+      "p99": 13.353748999999999,
+      "mean": 8.050173666666659,
+      "max": 17.884
     },
     {
       "name": "frame_bytes",
@@ -48,7 +48,6 @@
     "frames output: 600, first frame keyframe: true",
     "power: AC",
     "build profile: release",
-    "synthetic NV12 content changes every frame (media_loop::synth::make_nv12_pattern)",
-    "dump: target/h264-1080p.bin records in YQMF1 format (see spikes/media-loop/src/encoder.rs header)"
+    "synthetic NV12 content changes every frame (media_loop::synth::make_nv12_pattern)"
   ]
 }
