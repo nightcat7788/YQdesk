@@ -208,8 +208,9 @@ fn first_frame_breakdown_notes(
             median(stream),
         ),
         format!(
-            "before t0, not in first_frame_ms: window rendered once and excluded \
-             from capture after {:.1} ms (medians over {runs} runs)",
+            "before t0, not in first_frame_ms: window rendered once (overlay \
+             text included) and excluded from capture after {:.1} ms \
+             (medians over {runs} runs)",
             median(before_t0),
         ),
     ]
@@ -292,8 +293,9 @@ mod tests {
         );
         assert_eq!(
             notes[1],
-            "before t0, not in first_frame_ms: window rendered once and excluded \
-             from capture after 620.0 ms (medians over 3 runs)"
+            "before t0, not in first_frame_ms: window rendered once (overlay \
+             text included) and excluded from capture after 620.0 ms \
+             (medians over 3 runs)"
         );
     }
 }
