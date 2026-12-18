@@ -154,6 +154,11 @@ struct CompleteFrame {
 /// State shared by the five execution units.
 struct Pipeline {
     stop_tx: watch::Sender<bool>,
+    /// False once the stop flag fired — via [`Pipeline::signal_stop`], i.e.
+    /// `stop()`, a unit giving up, or the accept task stopping the pipeline
+    /// after the connection ended. Lets the owner notice "the receiver
+    /// stopped itself" without touching the handle.
+    running: AtomicBool,
     snapshot_tx: watch::Sender<ReceiverSnapshot>,
     /// Becomes `Some(render_done_ns)` at the first render confirmation and
     /// never changes afterwards.
@@ -185,6 +190,7 @@ struct Pipeline {
 impl Pipeline {
     /// Sets the stop flag; every unit observes it within one [`POLL`].
     fn signal_stop(&self) {
+        self.running.store(false, Ordering::Relaxed);
         let _ = self.stop_tx.send(true);
     }
 
@@ -232,10 +238,12 @@ pub fn run_receiver<D: Decoder + 'static, P: Presenter + 'static>(
         return Err(NoRuntime);
     }
     let (stop_tx, stop_rx) = watch::channel(false);
+    let running = AtomicBool::new(true);
     let (snapshot_tx, snapshot_rx) = watch::channel(ReceiverSnapshot::default());
     let (first_frame_tx, first_frame_rx) = watch::channel(None);
     let pipeline = Arc::new(Pipeline {
         stop_tx,
+        running,
         snapshot_tx,
         first_frame_tx,
         complete: Arc::new(LatestSlot::new(1)),
@@ -328,6 +336,15 @@ impl ReceiverHandle {
     /// waits for them to finish.
     pub fn stop(&self) {
         self.pipeline.signal_stop();
+    }
+
+    /// Whether the pipeline is still running: false once the stop flag fired
+    /// — via [`ReceiverHandle::stop`], a unit giving up (30 consecutive
+    /// decode/present failures), or the accept task stopping the pipeline
+    /// after the connection ended. Lets the owner notice "the receiver
+    /// stopped itself" and run its teardown without consuming the handle.
+    pub fn running(&self) -> bool {
+        self.pipeline.running.load(Ordering::Relaxed)
     }
 
     /// Waits for all units to end.

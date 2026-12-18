@@ -230,10 +230,90 @@ async fn stop_and_join_return_on_an_open_idle_connection() {
     send(&remote, 0, true).await;
     send(&remote, 1, false).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(receiver.running(), "running() must be true before stop()");
     receiver.stop();
     // 不 .unwrap() 外层 timeout：到点是 Err(Elapsed)，unwrap 会 panic
     match tokio::time::timeout(Duration::from_secs(3), receiver.join()).await {
         Ok(result) => assert_eq!(result, Ok(()), "join reported: {result:?}"),
         Err(_) => panic!("receiver.join() did not return within 3s on an idle open connection"),
+    }
+}
+
+#[tokio::test]
+async fn stop_flips_running_to_false() {
+    let (_remote, session) = connected_pair().await;
+    let receiver = run_receiver(
+        session.clone(),
+        decoder(),
+        FakePresenter::default(),
+        ReceiverConfig::default(),
+    )
+    .unwrap();
+    assert!(receiver.running(), "a fresh pipeline must report running()");
+    receiver.stop();
+    // running 翻 false 与单元停下来是同一件事（signal_stop 里置位）；
+    // join 在限时内返回 Ok 才算干净收场。
+    let flipped = tokio::time::timeout(Duration::from_secs(1), async {
+        while receiver.running() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(flipped.is_ok(), "running() stayed true after stop()");
+    match tokio::time::timeout(Duration::from_secs(3), receiver.join()).await {
+        Ok(result) => assert_eq!(result, Ok(()), "join reported: {result:?}"),
+        Err(_) => panic!("receiver.join() did not return within 3s after stop()"),
+    }
+}
+
+/// 永远失败的解码器（测试文件本地定义，不动 testutil 的公共假件）。
+struct FailingDecoder;
+
+impl yq_core::platform::Decoder for FailingDecoder {
+    fn decode(
+        &mut self,
+        _frame: &yq_core::platform::CodedFrame,
+    ) -> Result<Option<yq_core::platform::VideoTexture>, yq_core::platform::PlatformError> {
+        Err(yq_core::platform::PlatformError::Other(
+            "decoder failed on purpose".into(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn decoder_give_up_stops_the_pipeline_and_join_names_the_reason() {
+    let (remote, session) = connected_pair().await;
+    let receiver = run_receiver(
+        session.clone(),
+        FailingDecoder,
+        FakePresenter::default(),
+        ReceiverConfig::default(),
+    )
+    .unwrap();
+    // 30 连败止损：逐帧喂进去（全是关键帧，没有缺口、没有关键帧等待），
+    // 第 30 次解码失败时管线自己停：running 翻 false、join 报出原因。
+    for seq in 0..30u64 {
+        send(&remote, seq, true).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let flipped = tokio::time::timeout(Duration::from_secs(3), async {
+        while receiver.running() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        flipped.is_ok(),
+        "running() stayed true although the decoder failed 30 times in a row"
+    );
+    match tokio::time::timeout(Duration::from_secs(3), receiver.join()).await {
+        Ok(Err(reason)) => {
+            assert!(
+                reason.contains("decoder gave up"),
+                "join must name the give-up reason, got: {reason}"
+            );
+        }
+        Ok(Ok(())) => panic!("join returned Ok although the decoder gave up"),
+        Err(_) => panic!("receiver.join() did not return within 3s after the give-up"),
     }
 }

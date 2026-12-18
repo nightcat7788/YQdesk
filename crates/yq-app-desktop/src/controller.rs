@@ -4,17 +4,16 @@
 //! 在第一帧确认渲染后打印 `FIRST_FRAME <毫秒>` 并以 0 退出。
 //!
 //! 线程与等待纪律与被控端一致（见 [`crate::controlled`]）：界面线程托管共用
-//! [`crate::controlled::UiHost`]；接收管线由一个专属任务持有——`join(self)`
-//! 按值拿走句柄，`stop()` 无法与竞争中的 join 并发，见 [`drive_receiver`]。
+//! [`crate::controlled::UiHost`]。接收管线的句柄由所有者直接持有（收尾的
+//! `stop()` → 有界 `join()` 就在这里做），统计与首帧用 watch 克隆，见
+//! [`drive_receiver`]。
 
 use std::io::Write as _;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use slint::ComponentHandle as _;
 use slint::wgpu_30::wgpu;
-use tokio::sync::oneshot;
 use tokio::sync::watch;
 use yq_core::clock::monotonic_ns;
 use yq_core::media::recv::{ReceiverConfig, ReceiverHandle, ReceiverSnapshot, run_receiver};
@@ -31,7 +30,7 @@ use yq_platform_windows::media::controller_decoder;
 use yq_platform_windows::present::{SlintPresenter, VideoBridge};
 use yq_platform_windows::slint_ui::{UiGlobals, UiHandle, VideoView};
 
-use crate::controlled::{NoCleanup, UiHost, lock_shared, with_ui_teardown};
+use crate::controlled::{NoCleanup, UiHost, with_ui_teardown};
 use crate::ui::StreamWindowHandle;
 use crate::{AppError, ControllerOpts};
 
@@ -185,8 +184,14 @@ async fn flow(
     .await;
 
     // 收尾：`ControllerSession` 没有 close()——关掉本端端点（连带关掉与被控
-    // 端的连接），被控端会看到连接结束并走它自己的收尾。
-    node.endpoint.close().await;
+    // 端的连接），被控端会看到连接结束并走它自己的收尾。限时内没关上只记
+    // 日志：端点随即随 `node` 一起被丢弃。
+    if tokio::time::timeout(TEARDOWN_BOUND, node.endpoint.close())
+        .await
+        .is_err()
+    {
+        tracing::warn!("端点没有在 {} s 内关闭", TEARDOWN_BOUND.as_secs());
+    }
     match end {
         ReceiverEnd::FirstFrame(past_ms) => {
             // 协议行只走标准输出，立刻刷新（冒烟测试在读它）。
@@ -195,10 +200,8 @@ async fn flow(
             Ok(())
         }
         ReceiverEnd::UiGone => Ok(()),
-        ReceiverEnd::ConnectionEnded => {
-            window.set_status("连接已断开".into());
-            Ok(())
-        }
+        // 窗口马上随进程关闭，状态行写了也没人能读到。
+        ReceiverEnd::ConnectionEnded => Ok(()),
         ReceiverEnd::Failed(reason) => Err(AppError::Stream(reason)),
     }
 }
@@ -215,13 +218,14 @@ enum ReceiverEnd {
     Failed(String),
 }
 
-/// 驱动接收管线：统计浮层每 200 ms 刷新；等“界面关闭 / 会话断开 / 首帧 /
-/// 管线结束”里最早的一件。收尾时请求管线停下并限时等待 join 完成。
+/// 驱动接收管线（所有者持有句柄）：统计浮层每 200 ms 刷新；等“界面关闭 /
+/// 会话断开 / 管线自己停了 / 首帧”里最早的一件。离开后由所有者按收尾顺序
+/// 自己执行 `stop()` → 有界 `join()`；join 报 Err（或限时内没停）按管线失败
+/// 以非 0 退出（`AppError::Stream`），干净收场按离开原因结束。
 ///
-/// 所有权说明：[`ReceiverHandle::join`] 按值拿走句柄，`stop(&self)` 无法与
-/// 一次正在竞争中的 join 并发存在——所以句柄放进共享单元格，由一个专属任务
-/// 独占取用：它竞争“管线自然结束”（对端断开、管线自己放弃）与“外部停机
-/// 请求”；前者直接 join，后者先 `stop()` 再有界 join（与收尾顺序一致）。
+/// 统计与首帧用句柄的 watch 克隆，等待期间句柄不参与任何调用；“管线自己
+/// 停了”在统计 tick 里用 [`ReceiverHandle::running`] 察觉（对端断开后的止损、
+/// 或 30 连败放弃）。
 async fn drive_receiver(
     session: &Arc<ControllerSession>,
     receiver: ReceiverHandle,
@@ -230,59 +234,31 @@ async fn drive_receiver(
     t0: u64,
     exit_after_first_frame: bool,
 ) -> ReceiverEnd {
-    // 快照和 first_frame 是 watch，先克隆出来给本函数用；句柄本体交给管线任务。
     let mut snapshot = receiver.snapshot.clone();
     let mut first = receiver.first_frame.clone();
-    let receiver = Arc::new(Mutex::new(Some(receiver)));
-    let (stop_tx, mut stop_rx) = watch::channel(false);
-    let (ended_tx, mut ended_rx) = oneshot::channel::<Result<(), String>>();
-    tokio::spawn(async move {
-        let result = tokio::select! {
-            // 变更或发送端消失（本函数已放弃）都按停机处理。
-            _ = stop_rx.changed() => {
-                // 锁卫先落回局部变量：不能横跨 await（MutexGuard 不是 Send）。
-                let taken = lock_shared(&receiver).take();
-                if let Some(receiver) = taken {
-                    receiver.stop();
-                    match tokio::time::timeout(TEARDOWN_BOUND, receiver.join()).await {
-                        Ok(result) => result,
-                        Err(_) => Err("接收管线没有在 3 s 内停下".into()),
-                    }
-                } else {
-                    // 另一个分支已经取走句柄去 join 了；等它交回结果。
-                    Err("接收管线句柄已被 join 分支取走".into())
-                }
-            }
-            result = join_when_present(&receiver) => result,
-        };
-        let _ = ended_tx.send(result);
-    });
-
     let mut stats_ticker = tokio::time::interval(STATS_INTERVAL);
-    // 首帧可能在循环开始前就已确认过：watch 的 changed() 只报之后的变化，先查一次。
-    if exit_after_first_frame && let Some(past_ms) = first_frame_ms(&mut first, t0) {
-        request_stop(&stop_tx);
-        let _ = wait_ended(&mut ended_rx).await;
-        return ReceiverEnd::FirstFrame(past_ms);
-    }
 
     enum Leaving {
         FirstFrame(f64),
         UiGone,
         ConnectionClosed,
-        Ended(Result<(), String>),
+        ReceiverStopped,
     }
     let leaving = loop {
+        // 首帧可能在循环开始前就已确认过：watch 的 changed() 只报之后的
+        // 变化，所以每轮先查一次现值。
+        if exit_after_first_frame && let Some(past_ms) = first_frame_ms(&mut first, t0) {
+            break Leaving::FirstFrame(past_ms);
+        }
         tokio::select! {
             _ = gone.changed() => break Leaving::UiGone,
             _ = session.wait_closed() => break Leaving::ConnectionClosed,
-            // oneshot 对 &mut 实现 Future：select 打断后仍可再次等待。
-            result = &mut ended_rx => break Leaving::Ended(
-                result.unwrap_or_else(|_| Err("接收管线任务消失".into())),
-            ),
             _ = stats_ticker.tick() => {
                 let snap = snapshot.borrow_and_update().clone();
                 window.set_stats(format_stats(&snap));
+                if !receiver.running() {
+                    break Leaving::ReceiverStopped;
+                }
             }
             // watch API 等首帧，不轮询；只在冒烟模式下参与竞争。
             _ = first.changed(), if exit_after_first_frame => {
@@ -293,63 +269,34 @@ async fn drive_receiver(
         }
     };
 
-    // 收尾：除“管线自己已结束”外，都请求停机（幂等）并限时等 join 的结果。
-    let join_result = match &leaving {
-        Leaving::Ended(result) => result.clone(),
-        _ => {
-            request_stop(&stop_tx);
-            wait_ended(&mut ended_rx).await
-        }
-    };
+    // 收尾顺序（brief）：`stop()` → 有界 `join()`。Err（含超时）一律按管线
+    // 失败处理；干净收场按离开原因结束。
+    let join_result = teardown(receiver).await;
+    if let Err(reason) = join_result {
+        return ReceiverEnd::Failed(reason);
+    }
     match leaving {
-        Leaving::Ended(Err(reason)) => ReceiverEnd::Failed(reason),
-        Leaving::UiGone => ReceiverEnd::UiGone,
         Leaving::FirstFrame(past_ms) => ReceiverEnd::FirstFrame(past_ms),
-        Leaving::ConnectionClosed | Leaving::Ended(Ok(())) => match join_result {
-            Ok(()) => ReceiverEnd::ConnectionEnded,
-            Err(reason) => ReceiverEnd::Failed(reason),
-        },
+        Leaving::UiGone => ReceiverEnd::UiGone,
+        Leaving::ConnectionClosed | Leaving::ReceiverStopped => ReceiverEnd::ConnectionEnded,
     }
 }
 
-/// 请求接收管线停机（幂等；看护任务消失时静默）。
-fn request_stop(stop_tx: &watch::Sender<bool>) {
-    let _ = stop_tx.send(true);
-}
-
-/// 限时等待管线任务的 join 结果；超时只记日志，返回一个说明性 Err。
-async fn wait_ended(ended_rx: &mut oneshot::Receiver<Result<(), String>>) -> Result<(), String> {
-    match tokio::time::timeout(TEARDOWN_BOUND, ended_rx).await {
-        Ok(Ok(result)) => {
+/// 收尾顺序：`stop()` → 有界 `join()`。join 的 Err（或限时内没停）带原因返回。
+async fn teardown(receiver: ReceiverHandle) -> Result<(), String> {
+    receiver.stop();
+    match tokio::time::timeout(TEARDOWN_BOUND, receiver.join()).await {
+        Ok(result) => {
             if let Err(reason) = &result {
                 tracing::warn!(reason = %reason, "接收管线以错误结束");
             }
             result
         }
-        Ok(Err(_)) => {
-            tracing::warn!("接收管线任务消失，无法确认 join 结果");
-            Err("接收管线任务消失".into())
-        }
         Err(_) => {
-            tracing::warn!("接收管线没有在 {} s 内停下", TEARDOWN_BOUND.as_secs());
-            Err(format!(
-                "接收管线没有在 {} s 内停下",
-                TEARDOWN_BOUND.as_secs()
-            ))
+            let reason = format!("接收管线没有在 {} s 内停下", TEARDOWN_BOUND.as_secs());
+            tracing::warn!("{reason}");
+            Err(reason)
         }
-    }
-}
-
-/// 竞争“管线自然结束”：单元格里有句柄就取走并 join（对端断开或管线放弃后
-/// join 很快返回）；没有就稍后再看。这里轮询的是句柄的有无（10 Hz），不是
-/// 任何业务状态；首帧走的是 watch。
-async fn join_when_present(receiver: &Mutex<Option<ReceiverHandle>>) -> Result<(), String> {
-    loop {
-        let taken = lock_shared(receiver).take();
-        if let Some(receiver) = taken {
-            return receiver.join().await;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 

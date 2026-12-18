@@ -7,10 +7,8 @@
 //! 回调只把请求投给所有者（不在这里做异步工作）；`UiThread::join` 这类阻塞
 //! 等待放在专用的看护线程上，从不占用运行时的异步线程；所有收尾等待都有界。
 
-use std::cell::RefCell;
 use std::io::Write as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -23,7 +21,6 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 
-use yq_core::clock::monotonic_ns;
 use yq_core::media::send::{SenderConfig, SenderSnapshot, run_sender};
 use yq_core::protocol::{Codec, DisplayInfo};
 use yq_core::ticket::{TICKET_TTL, Ticket, generate_token, new_ticket};
@@ -51,10 +48,10 @@ const UI_START_TIMEOUT: Duration = Duration::from_secs(15);
 /// 等界面线程把窗口句柄交回所有者的上界。
 const UI_HANDOFF_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// 界面线程心跳的间隔和失速判定：事件循环在跑，定时器才会响；窗口一关，
-/// 心跳停跳，看护线程就此宣布界面退出。
-const HEARTBEAT_PERIOD: Duration = Duration::from_millis(500);
-const HEARTBEAT_STALL: Duration = Duration::from_millis(2000);
+/// 界面存活探测的轮询周期：探测本身是 `invoke_from_event_loop`——winit 的
+/// 代理在事件循环还活着时只把事件排队（拖模态窗口、系统挂起都不会报错），
+/// 循环终止后 `send_event` 才失败。所以它报错等价于“事件循环确实结束了”，
+/// 不是忙闲启发式。
 const WATCH_POLL: Duration = Duration::from_millis(200);
 
 /// 等待连接时的明细提示。
@@ -260,7 +257,7 @@ async fn stream(
         _ = wait_running_false(&mut snapshot) => StreamEnd::Continue,
     };
 
-    // 收尾顺序：停发送端 → 有界 join（记下 Err）→ 关会话；媒体（捕获、
+    // 收尾顺序：停发送端 → 有界 join（记下 Err）→ 有界关会话；媒体（捕获、
     // 编码器已随 run_sender 移走，这里只剩 GPU 句柄）在函数返回时一起销毁。
     sender.stop();
     match tokio::time::timeout(PIPELINE_JOIN_BOUND, sender.join()).await {
@@ -268,7 +265,13 @@ async fn stream(
         Ok(Err(reason)) => tracing::warn!(reason = %reason, "发送管线以错误结束"),
         Err(_) => tracing::warn!("发送管线没有在 {} s 内停下", PIPELINE_JOIN_BOUND.as_secs()),
     }
-    session.close().await;
+    // 会话关闭限时：超时只记日志，session 随函数返回被丢弃（连接随之关闭）。
+    if tokio::time::timeout(PIPELINE_JOIN_BOUND, session.close())
+        .await
+        .is_err()
+    {
+        tracing::warn!("会话没有在 {} s 内关闭", PIPELINE_JOIN_BOUND.as_secs());
+    }
     Ok(end)
 }
 
@@ -417,14 +420,17 @@ unsafe fn place_on_clipboard(utf16: &[u16], bytes: usize) -> Result<(), String> 
     }
 }
 
-/// 界面线程托管：所有权槽 + 心跳 + 看护线程。controlled 和 controller 共用。
+/// 界面线程托管：所有权槽 + 存活探测 + 看护线程。controlled 和 controller 共用。
 ///
-/// - 心跳：界面线程上的 Slint 定时器每 500 ms 更新一次时间戳；事件循环结束
-///   （窗口被关）心跳随即失速，看护线程在 2 s 内发现。
-/// - 看护线程：失速后发 `gone` 信号、取走 [`UiThread`] 并 `join`（阻塞调用
-///   只活在这条专用线程上），把结果交给 `joined`。
+/// - 离开只由“界面线程真的结束”发起：看护线程每 [`WATCH_POLL`] 做一次
+///   `invoke_from_event_loop` 探测——winit 的代理在事件循环还活着时只把事件
+///   排队（拖模态窗口、系统挂起都不会报错），循环终止后 `send_event` 才失败，
+///   所以探测报错等价于“事件循环确实结束了”。应用慢、界面卡都不算离开。
+/// - 看护线程：循环终止后发 `gone` 信号、取走 [`UiThread`] 并 `join`（阻塞
+///   调用只活在这条专用线程上；此时 join 附带的 shutdown 是无害的空操作），
+///   把结果交给 `joined`。
 /// - 所有者要主动关界面（致命错误路径）时调 [`UiHost::shutdown_ui`]：界面
-///   线程退出事件循环 → 心跳失速 → 看护线程完成 join。
+///   线程退出事件循环 → 下一次探测报错 → 看护线程完成 join。
 pub(crate) struct UiHost {
     slot: Arc<Mutex<Option<UiThread>>>,
     gone_rx: watch::Receiver<bool>,
@@ -434,29 +440,13 @@ pub(crate) struct UiHost {
 }
 
 impl UiHost {
-    /// 起界面线程（外面包一层心跳定时器）、等它起好、再起看护线程。
+    /// 起界面线程、等它起好、再起看护线程。
     pub(crate) fn spawn(
         gpu: &Gpu,
         build: impl FnOnce(&UiGlobals) -> Result<Box<dyn UiHandle>, String> + Send + 'static,
         start_timeout: Duration,
     ) -> Result<Self, String> {
-        let heartbeat = Arc::new(AtomicU64::new(monotonic_ns()));
-        let ui = spawn_ui_thread(gpu, {
-            let heartbeat = Arc::clone(&heartbeat);
-            move |globals| {
-                let user = build(globals)?;
-                // slint::Timer 不是 Send，放不进 `UiHandle`（UiHandle: Send）；
-                // 留在界面线程的 TLS 里与事件循环同寿（与 ui.rs 驻留组件同一
-                // 套思路，这里驻留的是定时器，不是组件）。
-                let timer = slint::Timer::default();
-                let heartbeat = Arc::clone(&heartbeat);
-                timer.start(slint::TimerMode::Repeated, HEARTBEAT_PERIOD, move || {
-                    heartbeat.store(monotonic_ns(), Ordering::Relaxed)
-                });
-                HEARTBEAT_TIMERS.with(|timers| timers.borrow_mut().push(timer));
-                Ok(user)
-            }
-        })?;
+        let ui = spawn_ui_thread(gpu, build)?;
         let started = ui.wait_started(start_timeout);
         let slot = Arc::new(Mutex::new(Some(ui)));
         started?;
@@ -465,7 +455,6 @@ impl UiHost {
         let joined = Arc::new(Mutex::new(None));
         let joined_ready = Arc::new(Notify::new());
         let watch_slot = Arc::clone(&slot);
-        let watch_heartbeat = Arc::clone(&heartbeat);
         let watch_joined = Arc::clone(&joined);
         let watch_ready = Arc::clone(&joined_ready);
         std::thread::Builder::new()
@@ -473,8 +462,7 @@ impl UiHost {
             .spawn(move || {
                 loop {
                     std::thread::sleep(WATCH_POLL);
-                    let last = watch_heartbeat.load(Ordering::Relaxed);
-                    if monotonic_ns().saturating_sub(last) > HEARTBEAT_STALL.as_nanos() as u64 {
+                    if slint::invoke_from_event_loop(|| {}).is_err() {
                         break;
                     }
                 }
@@ -541,12 +529,6 @@ pub(crate) async fn with_ui_teardown<T>(
     host.shutdown_ui();
     host.wait_joined(bound).await;
     result
-}
-
-// 心跳定时器的驻留处（界面线程的 TLS）：slint::Timer 不是 Send，不能放进
-// 必须实现 `Send` 的 [`UiHandle`]；定时器在这里活到界面线程结束。
-thread_local! {
-    static HEARTBEAT_TIMERS: RefCell<Vec<slint::Timer>> = const { RefCell::new(Vec::new()) };
 }
 
 /// 无需额外清理的 UiHandle（组件强引用都在 keep-alive 里，与界面线程同寿）。
