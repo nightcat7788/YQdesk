@@ -51,6 +51,7 @@ use windows::Win32::Foundation::E_ACCESSDENIED;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEXTURE2D_DESC, ID3D11DeviceContext, ID3D11Texture2D,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
     IDXGIAdapter, IDXGIDevice, IDXGIOutput, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
@@ -491,8 +492,10 @@ impl DxgiSession {
         // CopyResource needs identical extents and format; a mismatch means
         // the desktop rotated or changed mode mid-run - the duplication is
         // stale and a fresh one will pick up the new mode.
-        if (desc.Width, desc.Height, desc.Format) != (dst_desc.Width, desc.Height, dst_desc.Format)
-        {
+        if !image_fits_pool(
+            (desc.Width, desc.Height, desc.Format),
+            (dst_desc.Width, dst_desc.Height, dst_desc.Format),
+        ) {
             return Err(BuildFailure::SizeMismatch(PlatformError::Other(format!(
                 "desktop image {}x{} does not fit the pooled copy {}x{}; display mode or \
                  rotation changed mid-run",
@@ -512,6 +515,16 @@ impl DxgiSession {
             display: display_info(display_id, (dst_desc.Width, dst_desc.Height)),
         })
     }
+}
+
+/// True when the delivered desktop image (first tuple) fits the pooled copy
+/// (second tuple): identical extents and format, what `CopyResource`
+/// requires. Pure function so a unit test can pin each field's role — in
+/// particular that a height-only mode change is detected (round-2 re-review
+/// regression guard: the check once compared the image's height against
+/// itself and let height-only changes through to mismatched `CopyResource`).
+fn image_fits_pool(src: (u32, u32, DXGI_FORMAT), dst: (u32, u32, DXGI_FORMAT)) -> bool {
+    src == dst
 }
 
 /// True for the error codes that mean the display is not available right
@@ -579,7 +592,7 @@ fn display_info(display_id: u8, size: (u32, u32)) -> DisplayInfo {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{CAPTURE_RETRY_BACKOFF, retry_due};
+    use super::{CAPTURE_RETRY_BACKOFF, image_fits_pool, retry_due};
 
     /// The re-creation backoff decision (pure logic; the COM re-creation
     /// itself needs a real `ACCESS_LOST` on an unlocked desktop and that
@@ -598,5 +611,27 @@ mod tests {
             .checked_sub(Duration::from_secs(1))
             .expect("Instant supports stepping back one second on this platform");
         assert!(retry_due(Some(earlier), now));
+    }
+
+    /// 尺寸不匹配检查的回归防护：只改高度的显示模式变化必须被识别
+    /// （round-2 复审曾发现该检查把桌面图像的高度和它自己比较，高度独变
+    /// 的模式切换会被放行，直落进 extents 不符的 CopyResource）。
+    #[test]
+    fn height_only_mode_change_is_detected_as_a_mismatch() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+        let image = (1920u32, 1080u32, DXGI_FORMAT_B8G8R8A8_UNORM);
+        let pool = (1920u32, 1080u32, DXGI_FORMAT_B8G8R8A8_UNORM);
+        assert!(image_fits_pool(image, pool), "matching extents must fit");
+        // 只改高度（1920x1080 -> 1920x1200）：必须判为不匹配。
+        let taller_pool = (1920u32, 1200u32, DXGI_FORMAT_B8G8R8A8_UNORM);
+        assert!(
+            !image_fits_pool(image, taller_pool),
+            "a height-only mode change must be detected"
+        );
+        // 宽度独变与旋转同样要能识别（既有行为，一并钉住）。
+        let wider_pool = (2560u32, 1080u32, DXGI_FORMAT_B8G8R8A8_UNORM);
+        assert!(!image_fits_pool(image, wider_pool));
+        let rotated_pool = (1080u32, 1920u32, DXGI_FORMAT_B8G8R8A8_UNORM);
+        assert!(!image_fits_pool(image, rotated_pool));
     }
 }
