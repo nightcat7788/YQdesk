@@ -1,5 +1,66 @@
 # Phase 0 环境记录（2026-12-16）
 
+# 第 0 步总结（2026-12-17）
+
+（Task 16。本文其余部分是按任务留档的原始记录，本节是第 0 步的汇总判定。
+所有数字取自已提交的 JSON（`docs/spikes/reports/`）或结论文档
+（`docs/spikes/2026-12-16-spike-a-media-loop.md`、`docs/spikes/2026-12-16-spike-b-iroh-transport.md`）；
+同一指标有忙时/安静两组值时，一律以 R19/R19b 安静复测值为准。）
+
+## 一、设计文档【待验证】项清点
+
+（扫描 `docs/superpowers/specs/2026-12-16-yqdesk-design.md` 全文的【待验证】标注。）
+
+| 项 | 位置 | 判定 |
+|---|---|---|
+| 换网：切换期间画面能停多久、切换后是否从中继升级回直连 | 7.2 | **仍未验证（部分）**：机制的一半已证实——`--relay-only` 强制拨号/握手走中继后，同机会话毫秒级升级回直连（结束重采样 20/20 direct；`iroh-connect-localrelay.json`、`iroh-tp-localrelay.json` 的路径重采样）；"切换期间画面能停多久"必须等用户执行换网步骤（`tools/switch-network.ps1`，管理员权限 + 8 秒有线网卡中断）。出处：docs/spikes/2026-12-16-spike-b-iroh-transport.md 第 1/2/4 节 |
+| `portmapper_config` 支持 UPnP/NAT-PMP/PCP 里的哪几种 | 7.2 | **仍未验证**：本次未测端口映射（本机无真实 NAT 环境） |
+| iroh 在目标网络上的打洞实际成功率 | 7.2 | **仍未验证**：本机未装 WSL2、无第二台机器、手机热点待用户执行；回环/本地中继的路径数据不能当跨 NAT 数据。出处：spike-b 第 2 节 |
+| QUIC 窗口与并行流（"要调大窗口、并行开流才能跑满千兆/万兆"） | 7.2 | **已验证（环回部分）**：默认 64 KiB 流窗口 + 4 条并行流 p50 1410 Mbps（1 流 1148、16 流 1230），窗口加大到 1/8/64 MB 无增益（1190/978/1010 Mbps）——环回上吞吐不是窗口瓶颈，默认窗口已够千兆级。长延迟（高带宽时延积）/万兆链路未测，该子项保持【待验证】（已回写 7.2）。出处：`docs/spikes/reports/iroh-tp-loopback-s1/s4/s16/w1/w8/w64.json` |
+| 纯中继稳态吞吐（本次补标） | 7.2 | **仍未验证**：`--relay-only` 只约束拨号/握手，同机上 iroh 毫秒级升级直连，稳态中继吞吐测不到（两个中继运行的 1047/1062 Mbps 是升级后直连的上界）。关闭方式：两台不能直连的机器，或 iroh 1.7 `unstable-custom-transports` 的 `PathSelector` 钉住 relay 路径。出处：spike-b 第 3 节。【待验证】标注已回写 7.2 |
+| AV1 全链 | 7.5 | **仍未验证**：开发机 iGPU 无 AV1 编码器（MFTEnum2 硬件枚举为空），AV1 全链无法在本机验证 |
+| AMD HEVC 编码器适配 | 7.5 | **仍未验证**：本机只有 Intel 核显，无 AMD 硬件 |
+
+附录 C 里标"（未验证）"的调研项（同类，顺带清点）：
+
+- wgpu 公开接口不支持导入外部纹理 → **已验证**：公开接口确无外部纹理导入（issue #2320 仍开），原型改走 wgpu-hal D3D12 共享 NT 句柄路线（spike-a 第 5.1 节路线 1）。
+- Slint 的 wgpu 集成（1.12 起）→ **已验证**：slint 1.19.1 的 `unstable-wgpu-30` 接受自建 wgpu 设备/队列，零拷贝上屏成立（同上）。
+- str0m 0.26.0 → **仍未验证**（未选型、未测）。
+
+清点结果：设计文档原有【待验证】项 6 个，本步回答 1 个（QUIC 窗口与并行流的环回部分）；仍未验证 5 个 + 本次补标 1 个（纯中继稳态吞吐）。仍未验证的项全部卡在硬件/环境/用户操作上（第二台机器、4K 屏、真实 NAT、换网操作、经用户许可的软件安装），不是代码或测量欠账。
+
+## 二、第 8 节第 0 步通过标准逐条判定
+
+| 编号 | 判定 | 实测 |
+|---|---|---|
+| 0.1 环境与工具链 | **达标** | rustc 1.100.1 stable-msvc + MSVC 14.44.35207 + Windows SDK 10.0.26100.0；`windows` 0.101.0 + `wgpu` 30.0.2 的程序构建运行，wgpu 枚举到 Dx12 后端的 Intel Arc 130T（本文工具链/依赖版本/Step 5 三节） |
+| 0.2 原型 A（媒体回路） | **达标**（两个子项按标准本身标"未验证"） | 1080p60 ≤ 15ms：14.122ms p50（dxgi→d3d11）/ 13.709ms p50（dxgi→wgpu-slint），均 ~60fps、全链 `zero_copy=true`；4K60 合成源 ≤ 25ms：12.146ms p50 @60.0fps（Slint 行 19.995ms 但 48.9fps）；两条路径的延迟与代码量已记录（704 vs 430 行专有代码）。HEVC 全链未验证（本机无 HEVC 解码器）；4K 抓屏未验证（无 4K 屏）。出处：spike-a 第 4/6 节、`loop-*.json` |
+| 0.3 原型 B（iroh 传输） | **部分达标** | 首帧时间分布**有数据**（回环 dial p50 6.14/p95 9.31ms、首字节 7.73/12.46ms；本地中继 dial 2.75/7.12、首字节 3.34/9.30ms）；直连比例**有数据**（回环 100% 直连；中继拨号运行 100% 毫秒级升级回直连；跨 NAT 未验证）；中继吞吐**部分有数据**（中继辅助拨号 1047/1062 Mbps，稳态纯中继未测得）；换网恢复时间**未验证**（待用户执行换网步骤）。附加回答：流优先级环回无增益（默认 p50 1.983/p95 7.693ms vs 优先 2.220/9.400ms）、停止发送亚毫秒生效（`stopped()` p50 0.354ms、省 78.1% 字节）、数据报可用（RTT p50 0.324ms、`max_datagram_size` 由路径 MTU 推导 1162–1414）。出处：spike-b 第 1–5 节、本文 Task 13 节、`iroh-*.json` |
+| 0.4 CrossDesk 基线 | **未验证** | 未开始——安装并运行 CrossDesk 待用户同意；同机首帧/文件速度/画面延迟的手工测量与手机拍摄由用户执行 |
+
+## 三、给第 1 步计划的输入
+
+- **上屏路径**：首选共享 NT 句柄 → wgpu-hal D3D12 `texture_from_raw` 进 wgpu/Slint（零拷贝成立、1080p 全链 13.709ms p50、界面与视频同一渲染栈、工具栏浮层自然）；备选自写 D3D11 flip-model 呈现器（专有代码少 274 行、无 UI 线程与跨 API 同步、4K 上屏环节 1.06 vs 7.52ms），Slint 层另画。两条路的显示节拍都要自己做：D3D11 路在合成桌面 vsync-paced（安静 interval ≈16.6ms）但锁屏/忙时会失去节拍，Slint 路不受显示节律约束（interval ≈7.1ms）——产品用 SyncInterval 1 或 frame-latency waitable object；spike 的跨 API 同步是 CPU 侧，产品形态是共享 D3D12 fence。出处：spike-a 第 5 节、`present-*.json`。
+- **Windows 抓屏接口**：DXGI 桌面复制为主路（安静桌面 60Hz 节拍稳定、p95 ≈18ms 贴着 60Hz、`LastPresentTime` 给出真实采集延迟 0.689/1.061ms p50/p95、静止画面行为明确）；WGC 兜底（安静时 p50 16.667ms 也是 60Hz，但 p95 ≈33.3ms 混合交付、`SystemRelativeTime` 不能当采集时间戳；忙时会话曾整体退化 30Hz——R19b 证明那是繁忙会话假象，不是 API 性质）。锁屏（安全桌面）下桌面复制直接拒绝访问（0x80070005），产品要处理会话锁屏。出处：spike-a 第 3 节、本文 R19/R19b 节、`capture-*.json`。
+- **默认编码格式与协商规则**：主控端上报解码能力、被控端选双方都支持的最优项；默认 HEVC、其次 H.264，H.264 是所有机器都能跑的保底。本机教训写进了 7.5：开发机无 HEVC Video Extension，HEVC 解码不可用而编码可用，所以本机全链对照用 H.264——能力协商必须按端点实测，不能按型号假设。量级参考：HEVC 编码环 4K ≈ 20.3ms p50（安静值）；编码器单帧在飞即可（Intel MFT 不收第二帧，4K 单帧服务 ≈9ms < 16.7ms 帧预算），H.264/HEVC 1080p ≥ 190fps、3K ≈ 150fps。出处：spike-a 第 4 节 HEVC 行、`encode-pipeline-*.json`、本文 R19 节。
+- **QUIC 窗口/流设置**：默认 64 KiB 流窗口 vs 1/8/64 MB——环回吞吐 ≈1.0–1.4 Gbps（默认窗口 4 流最佳 p50 1410 Mbps），不是窗口瓶颈；并行流 1→4 有增益（1148→1410 Mbps），16 流无进一步增益。第 1 步不必先调窗口；吞吐的剩余上限（pacing/每路径处理/syscall）未定位，是第 1 步的吞吐工作项（发送合批、socket 缓冲、pacing 配置）。出处：`docs/spikes/reports/iroh-tp-loopback-*.json`。
+- **中继够不够 4K**：诚实结论——中继辅助拨号的运行测得 ≈1 Gbps（本地中继 1047、公共中继 1062 Mbps），但两条连接都在毫秒内升级为直连，**纯中继稳态吞吐未验证**（【待验证】已回写 7.2）。已有数据支持的结论是：中继拨号/握手路径无问题；一旦 iroh 能升级直连，带宽远超 4K 码率需求（50–150 Mbps 的 ~7 倍）。关闭方式：两台不能直连的机器，或 iroh `unstable-custom-transports` 的 `PathSelector`。出处：spike-b 第 3 节。
+- **跨 NAT 打洞**：**未验证**——本机未装 WSL2、无第二台机器、手机热点待用户执行。iroh 真实跨 NAT 的直连成功率与 `portmapper_config` 的映射支持范围都保持【待验证】。
+
+## 四、待用户参与的未完成项
+
+| 项 | 需要用户做什么 |
+|---|---|
+| CrossDesk 基线（Task 15） | 同意在本机安装并运行 CrossDesk（免注册，装上即分配设备 ID/密码）；同机首帧、文件速度、画面延迟、操作手感的 10 次手工测量与 240 帧手机拍摄由用户执行 |
+| 换网测试（Task 14 第 5 步） | 以管理员运行 `tools/switch-network.ps1`（禁用有线网卡 8 秒后自动恢复），按 spike-b 第 4 节的步骤直连/`--relay-only` 各 5 轮 |
+| `dxgi_returns_none_on_static_screen` | 解锁桌面、鼠标键盘静止约 2 秒时重跑（R19b 的三次尝试都因用户正在使用桌面而失败） |
+| `frame_latency_is_sane` | 解锁桌面时重跑（R19b 已通过过一次；锁屏会话下必败——动画窗口不被合成） |
+| HEVC 解码 | 从 Microsoft Store 安装"HEVC 视频扩展"（可选，不阻塞） |
+| AV1 编码 / 4K 真实抓屏 | 本机 iGPU 无 AV1 编码器、无 4K 显示器——有硬件才能验证 |
+| NAT 打洞 / 纯中继稳态吞吐 | 第二台不能直连的机器（或装 WSL2 / 手机热点），或 iroh `unstable-custom-transports` 的 PathSelector 钉住 relay |
+| 限速链路上的流优先级 | 环回无瓶颈测不出优先级收益（本轮为负结果），需限速或真实网络复测 |
+| wgpu+Slint 路的显示节拍 | Slint 路不受显示节律约束，产品形态（SyncInterval 1 / frame-latency waitable object）在第 1 步验证 |
+
 ## 工具链
 
 - rustc：`rustc 1.100.1 (20ddd0171 2026-11-25)`
@@ -111,6 +172,15 @@ wgpu 存在 `Dx12` 后端适配器，满足 Phase 0 验证预期。
    标明来源）；实现改为直接丢弃指针-only 帧（见结论 4），使两个后端的 `from_last_present` 恒为
    `true`。原因：`received_at` 充当的戳与合成器提交无关，会把"收到间隔"混进 `frame_interval_ms`，
    污染帧间隔分布。
+
+> **勘误（2026-12-17，R19b 安静解锁桌面复测）**：上面结论 1/2 的"WGC 恒为 30Hz / 只有 DXGI 是
+> 60Hz"被推翻——那是繁忙会话（四个 phase 0 任务并行抢同一台机器）的假象，不是 WGC 抓屏路径的
+> 性质。安静解锁桌面上 WGC 的 frame_interval p50 = **16.667ms（60Hz）**，与 DXGI 的 16.689ms 相同
+> （DXGI dwmflush 16.702ms）；真正稳定的差异在**交付稳定性**：DXGI p95 ≈18ms（贴着 60Hz 节拍）vs
+> WGC p95 ≈33.3ms（16.7/33.3 混合交付），以及 WGC 的 `SystemRelativeTime` 不能当采集时间戳（≈86%
+> 的帧戳晚于收到时刻）。推荐 DXGI 为主路的依据改为"交付稳定性 + 时间戳可用 + 静止画面行为"，
+> 不再是帧率。前后值见下方 `## 安静环境复测（R19）` 的 capture 三行（p50 33.333/33.332/33.333 →
+> 16.667/16.668/16.667）与 `docs/spikes/2026-12-16-spike-a-media-loop.md` 第 3 节。原文保留不改。
 
 ```bash
 cargo run --release -p media-loop -- --mode capture --source wgc  --tick fixed    --seconds 15 --out docs/spikes/reports/capture-wgc-tickfixed.json
@@ -485,7 +555,7 @@ target\release\iroh-probe.exe ctrl --addr-file target/host.addr --relay disabled
 
 | 行 | 帧/60s | total_ms | capture | convert | encode | decode | present |
 |---|---|---|---|---|---|---|---|
-| dxgi→d3d11 h264 1080p | 3596 (59.9fps) | **14.122 / 25.984** | 0.688 | 1.849 | 8.582 | 1.818 | 1.197 |
+| dxgi→d3d11 h264 1080p | 3597 (59.9fps) | **14.122 / 25.984** | 0.688 | 1.849 | 8.582 | 1.818 | 1.197 |
 | dxgi→wgpu-slint h264 1080p | 3600 (59.8fps) | **13.709 / 16.737** | 0.587 | 1.673 | 9.085 | 1.783 | 0.634 |
 | wgc→d3d11 h264 1080p（对照） | 3096 (51.6fps) | 时间戳伪影* | 0* | 0* | 5.093 | 2.034 | 1.325 |
 | dxgi→wgpu-slint h264 3k | 1612 (26.9fps) | 34.152 / 66.771 | 10.739 | 11.537 | 19.522 | 2.123 | 0.769 |
