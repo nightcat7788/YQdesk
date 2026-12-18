@@ -1,8 +1,19 @@
 //! Screen capture through DXGI desktop duplication: one
-//! `IDXGIOutputDuplication` per output, driven by blocking
-//! `AcquireNextFrame` calls. Ported from the phase 0 `media-loop` spike
-//! (`capture_dxgi.rs`), adapted to the product's `Capture` trait and
-//! `PlatformError`.
+//! `IDXGIOutputDuplication` per output, driven by non-blocking
+//! `AcquireNextFrame` calls in a polling loop. Ported from the phase 0
+//! `media-loop` spike (`capture_dxgi.rs`), adapted to the product's
+//! `Capture` trait and `PlatformError`.
+//!
+//! Why polling instead of one blocking call: `AcquireNextFrame` holds the
+//! D3D11 device while it waits. The sender runs capture and encode on two
+//! threads of the same device, so a capture thread parked in a blocking
+//! acquire stalled the encoder's conversion, its flush and the encoder MFT
+//! itself until the next desktop frame arrived - measured on the reference
+//! machine, an encode that takes 7 ms alone took 50-150 ms. Each acquire
+//! call therefore uses a zero timeout and returns at once; the waiting
+//! happens in a sleep outside the call ([`ACQUIRE_POLL_ACTIVE`] while frames
+//! keep coming, [`ACQUIRE_POLL_IDLE`] once the desktop has been still for
+//! [`ACQUIRE_IDLE_AFTER`]).
 //!
 //! Ownership: the duplicated desktop image is only guaranteed valid until
 //! `ReleaseFrame`, so every frame is `CopyResource`d into a texture from a
@@ -72,6 +83,32 @@ use crate::texture_pool::{PooledTexture, TexturePool};
 /// How long to wait between attempts to (re-)create a duplication session
 /// after the previous one died or a re-creation failed.
 pub(crate) const CAPTURE_RETRY_BACKOFF: Duration = Duration::from_millis(500);
+
+/// How long the capture thread sleeps between two `AcquireNextFrame`
+/// attempts while frames keep arriving (the desktop is moving): the most a
+/// frame can wait for this thread on top of the call itself.
+const ACQUIRE_POLL_ACTIVE: Duration = Duration::from_millis(1);
+
+/// The same once no frame has arrived for [`ACQUIRE_IDLE_AFTER`] (the
+/// desktop is still): fewer wakeups on an idle controlled machine. Only the
+/// first frame after such a stillness can be this late.
+const ACQUIRE_POLL_IDLE: Duration = Duration::from_millis(5);
+
+/// How long without any desktop update until polling slows from
+/// [`ACQUIRE_POLL_ACTIVE`] to [`ACQUIRE_POLL_IDLE`]. Longer than a frame
+/// interval at any refresh rate, so a live stream never sees the slow rate.
+const ACQUIRE_IDLE_AFTER: Duration = Duration::from_millis(100);
+
+/// Pure decision for the acquire loop's sleep between two attempts: the
+/// active interval while frames keep coming (including before the first
+/// one), the idle interval once `since_last_frame` says the desktop has
+/// been still for [`ACQUIRE_IDLE_AFTER`].
+fn acquire_poll_interval(since_last_frame: Option<Duration>) -> Duration {
+    match since_last_frame {
+        Some(idle) if idle >= ACQUIRE_IDLE_AFTER => ACQUIRE_POLL_IDLE,
+        _ => ACQUIRE_POLL_ACTIVE,
+    }
+}
 
 /// Pure decision for the re-create path: an attempt is due when no retry
 /// time is pending (nothing failed yet), or the backoff since the last
@@ -155,6 +192,10 @@ pub struct DxgiCapture {
     /// `display()` reports, current while a session exists, last known
     /// otherwise.
     size: (u32, u32),
+    /// When the duplication last delivered an update (image or pointer
+    /// only); device-level, so it survives session re-creations. Selects the
+    /// acquire loop's poll interval - see the module header.
+    last_update_at: Option<Instant>,
     /// AcquireNextFrame calls that returned no new desktop image
     /// (`LastPresentTime == 0`, cursor or metadata-only change).
     pointer_only_skips: u64,
@@ -183,6 +224,7 @@ impl DxgiCapture {
             size: session.size,
             session: Some(session),
             retry_at: None,
+            last_update_at: None,
             pointer_only_skips: 0,
             dropped_pool_skips: 0,
         })
@@ -324,6 +366,7 @@ impl Capture for DxgiCapture {
             &self.context,
             self.display_id,
             timeout,
+            &mut self.last_update_at,
             &mut self.pointer_only_skips,
         ) {
             AcquireOutcome::Frame(result) => result,
@@ -364,37 +407,46 @@ enum BuildFailure {
 impl DxgiSession {
     /// Waits up to `timeout` for the next frame of this duplication
     /// session. `context` performs the per-frame copy; `display_id` stamps
-    /// the returned frame; `pointer_only_skips` is the capture's lifetime
+    /// the returned frame; `last_update_at` is the capture's record of the
+    /// duplication's last delivery (it selects the poll interval and is
+    /// advanced here); `pointer_only_skips` is the capture's lifetime
     /// counter (it survives session re-creations).
     fn acquire(
         &mut self,
         context: &ID3D11DeviceContext,
         display_id: u8,
         timeout: Duration,
+        last_update_at: &mut Option<Instant>,
         pointer_only_skips: &mut u64,
     ) -> AcquireOutcome {
-        // AcquireNextFrame blocks inside DXGI for up to the whole timeout,
-        // so one call per poll is exact - no extra sleep loop needed.
-        let timeout_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+        // `AcquireNextFrame` holds the D3D11 device while it waits (see the
+        // module header), so every call is made with a zero timeout and the
+        // waiting is a sleep outside the call, until the caller's timeout.
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
+        let deadline = Instant::now() + timeout;
         unsafe {
-            match self
-                .dup
-                .AcquireNextFrame(timeout_ms, &mut info, &mut resource)
-            {
-                Ok(()) => {}
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                    return AcquireOutcome::Frame(Ok(None));
+            loop {
+                match self.dup.AcquireNextFrame(0, &mut info, &mut resource) {
+                    Ok(()) => break,
+                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return AcquireOutcome::Frame(Ok(None));
+                        }
+                        let since = last_update_at.map(|at| now.saturating_duration_since(at));
+                        std::thread::sleep(acquire_poll_interval(since).min(deadline - now));
+                    }
+                    Err(e) if is_session_unavailable(&e) => {
+                        return AcquireOutcome::Dead(format!(
+                            "desktop duplication access lost (lock screen, secure desktop, \
+                             display mode change, or DWM restart): {e}"
+                        ));
+                    }
+                    Err(e) => return AcquireOutcome::Frame(Err(other("AcquireNextFrame", e))),
                 }
-                Err(e) if is_session_unavailable(&e) => {
-                    return AcquireOutcome::Dead(format!(
-                        "desktop duplication access lost (lock screen, secure desktop, \
-                         display mode change, or DWM restart): {e}"
-                    ));
-                }
-                Err(e) => return AcquireOutcome::Frame(Err(other("AcquireNextFrame", e))),
             }
+            *last_update_at = Some(Instant::now());
             // Pointer-only / metadata-only update: no new desktop image.
             // Release it and report no frame, keeping every returned frame
             // compositor-stamped (see the module header).
@@ -592,7 +644,33 @@ fn display_info(display_id: u8, size: (u32, u32)) -> DisplayInfo {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{CAPTURE_RETRY_BACKOFF, image_fits_pool, retry_due};
+    use super::{ACQUIRE_IDLE_AFTER, ACQUIRE_POLL_ACTIVE, ACQUIRE_POLL_IDLE};
+    use super::{CAPTURE_RETRY_BACKOFF, acquire_poll_interval, image_fits_pool, retry_due};
+
+    /// The acquire loop polls fast while frames keep coming and only slows
+    /// down once the desktop has been still for the idle period; a frame
+    /// interval at any refresh rate stays on the fast rate.
+    #[test]
+    fn acquire_polling_slows_down_only_after_a_still_desktop() {
+        assert_eq!(acquire_poll_interval(None), ACQUIRE_POLL_ACTIVE);
+        assert_eq!(
+            acquire_poll_interval(Some(Duration::from_millis(16))),
+            ACQUIRE_POLL_ACTIVE,
+            "a 60 Hz stream must stay on the active rate"
+        );
+        assert_eq!(
+            acquire_poll_interval(Some(ACQUIRE_IDLE_AFTER - Duration::from_millis(1))),
+            ACQUIRE_POLL_ACTIVE
+        );
+        assert_eq!(
+            acquire_poll_interval(Some(ACQUIRE_IDLE_AFTER)),
+            ACQUIRE_POLL_IDLE
+        );
+        assert_eq!(
+            acquire_poll_interval(Some(Duration::from_secs(30))),
+            ACQUIRE_POLL_IDLE
+        );
+    }
 
     /// The re-creation backoff decision (pure logic; the COM re-creation
     /// itself needs a real `ACCESS_LOST` on an unlocked desktop and that
