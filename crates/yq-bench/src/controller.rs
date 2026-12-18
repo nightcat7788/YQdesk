@@ -31,16 +31,27 @@ use slint::wgpu_30::wgpu;
 use tokio::sync::watch;
 use yq_core::clock::monotonic_ns;
 use yq_core::media::recv::{FrameTrace, ReceiverConfig, run_receiver};
+use yq_core::platform::PlatformError;
 use yq_core::protocol::{Capabilities, Codec};
 use yq_core::stats::{Samples, StageStat};
 use yq_core::ticket::Ticket;
 use yq_core::transport::controller::{ControllerSession, connect_controller};
 use yq_core::transport::{EndpointConfig, NodeEndpoint, RelayOpt, build_endpoint};
+use yq_platform_windows::decoder::MfDecoder;
 use yq_platform_windows::dpi::enable_per_monitor_v2;
 use yq_platform_windows::gpu::{Gpu, pick_render_gpu};
-use yq_platform_windows::media::controller_decoder_on;
+use yq_platform_windows::media::{
+    can_reuse_prebuilt, controller_decoder_on, controller_decoder_prebuilt,
+};
 use yq_platform_windows::present::{ImportRoute, SlintPresenter};
 use yq_platform_windows::slint_ui::{UiGlobals, UiHandle, UiThread, VideoView, spawn_ui_thread};
+
+/// The decoder pre-build thread's handle (`run` starts it before the
+/// runtime; `connect_and_measure` joins it through `spawn_blocking` when
+/// the negotiated codec can reuse the pre-built decoder, and drops it on
+/// every other path — a detached thread destroys its own product, and no
+/// exit waits for it).
+type PrebuiltDecoderHandle = std::thread::JoinHandle<Result<MfDecoder, PlatformError>>;
 
 use crate::report::{NETWORK_LABEL, Report, collect_env, write_json};
 use crate::{ControllerArgs, unix_ms_now};
@@ -110,11 +121,26 @@ pub(crate) fn run(args: ControllerArgs) -> Result<(), String> {
     // 面，且这一切都发生在 t0 之前——应用的使用者此刻已经看到了窗口。
     let gpu = pick_render_gpu().map_err(|e| format!("picking the render GPU: {e}"))?;
 
+    // 解码器预建线程：MF 首用枚举是本进程最贵的启动步（230–450 ms，见
+    // diag-startup-report Q1），趁窗口还在起来、使用者还没点“连接”的时
+    // 候就把它付掉。线程按名义尺寸（NOMINAL_DECODE_*）建 H.264 解码器；
+    // 真实尺寸由首个关键帧的输出类型重协商给出（fix F7 (a)），所以尺寸可
+    // 以猜，编解码器不能错——不匹配时 connect_and_measure 按协商结果现建。
+    // 句柄在每条未消费的退出路径上就地丢弃（分离：线程自己结束时把产物一
+    // 并销毁），任何退出都不等它。
+    let decoder_build = std::thread::Builder::new()
+        .name("decoder-prebuild".to_string())
+        .spawn({
+            let gpu = gpu.clone();
+            move || controller_decoder_prebuilt(&gpu)
+        })
+        .map_err(|e| format!("spawning the decoder pre-build thread: {e}"))?;
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("tokio runtime: {e}"))?;
-    rt.block_on(session_run(ticket, args, gpu, entered_ns))
+    rt.block_on(session_run(ticket, args, gpu, entered_ns, decoder_build))
 }
 
 /// Waits for the ticket file to appear (the parent may spawn this role
@@ -143,6 +169,7 @@ async fn session_run(
     args: ControllerArgs,
     gpu: Gpu,
     entered_ns: u64,
+    decoder_build: PrebuiltDecoderHandle,
 ) -> Result<(), String> {
     let node = build_endpoint(&EndpointConfig {
         relay: RelayOpt::Disabled,
@@ -154,7 +181,7 @@ async fn session_run(
     // 评审 A-M3：无论哪条路径退出，收尾都有界关闭端点——先算出结果，再关
     // 端点，最后交回（作用域级 finally）。
     #[allow(clippy::let_and_return)] // 有意的“先收尾、后交回”结构
-    let outcome = connect_and_measure(&node, ticket, args, gpu, entered_ns).await;
+    let outcome = connect_and_measure(&node, ticket, args, gpu, entered_ns, decoder_build).await;
     crate::close_endpoint(&node).await;
     outcome
 }
@@ -170,6 +197,7 @@ async fn connect_and_measure(
     args: ControllerArgs,
     gpu: Gpu,
     entered_ns: u64,
+    decoder_build: PrebuiltDecoderHandle,
 ) -> Result<(), String> {
     let caps = Capabilities {
         codecs: vec![Codec::H264.as_u8()],
@@ -233,9 +261,19 @@ async fn connect_and_measure(
         let (width, height) = (u32::from(welcome.width), u32::from(welcome.height));
 
         // 解码器建在窗口所用的那块渲染 GPU 上（一个控制器只有一块 D3D11
-        // 设备）；构建是阻塞调用，丢给 blocking 线程。
+        // 设备）。预建可用（协商出的就是 H.264）就直接取预建线程的产物：
+        // join 是阻塞调用，丢给 blocking 线程；线程 panic 按错误处理，不是
+        // unwrap。不可用（其他编解码器）就按协商出的编解码器和尺寸现建——
+        // 与从前一样；预建句柄就地丢弃，没有路径等它。
         let decoder_started_ns = monotonic_ns();
-        let decoder = {
+        let decoder = if can_reuse_prebuilt(welcome.codec) {
+            tokio::task::spawn_blocking(move || decoder_build.join())
+                .await
+                .map_err(|e| format!("the decoder pre-build join task failed: {e}"))?
+                .map_err(|_| "the decoder pre-build thread panicked".to_string())?
+                .map_err(|e| format!("building the decoder ahead of the connect: {e}"))?
+        } else {
+            drop(decoder_build);
             let (codec, w, h) = (welcome.codec, welcome.width, welcome.height);
             let gpu_for_decoder = gpu.clone();
             tokio::task::spawn_blocking(move || {

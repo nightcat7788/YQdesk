@@ -20,6 +20,7 @@ use tokio::sync::watch;
 use yq_core::clock::monotonic_ns;
 use yq_core::media::recv::{ReceiverConfig, ReceiverHandle, ReceiverSnapshot, run_receiver};
 use yq_core::pin::PinStore;
+use yq_core::platform::PlatformError;
 use yq_core::protocol::{Capabilities, Codec};
 use yq_core::ticket::Ticket;
 use yq_core::transport::RelayOpt;
@@ -27,8 +28,11 @@ use yq_core::transport::controller::ControllerSession;
 use yq_core::transport::controller::{ConnectError, connect_controller};
 use yq_core::transport::endpoint::{EndpointConfig, build_endpoint};
 
+use yq_platform_windows::decoder::MfDecoder;
 use yq_platform_windows::gpu::{Gpu, pick_render_gpu};
-use yq_platform_windows::media::controller_decoder_on;
+use yq_platform_windows::media::{
+    can_reuse_prebuilt, controller_decoder_on, controller_decoder_prebuilt,
+};
 use yq_platform_windows::present::{SlintPresenter, VideoBridge};
 use yq_platform_windows::slint_ui::{UiGlobals, UiHandle, VideoView};
 
@@ -45,6 +49,11 @@ const TEARDOWN_BOUND: Duration = Duration::from_secs(3);
 const ERROR_WINDOW_STAY: Duration = Duration::from_secs(3);
 /// 浮层刷新间隔。
 const STATS_INTERVAL: Duration = Duration::from_millis(200);
+
+/// 解码器预建线程的句柄（`run` 在起界面线程之前启动；`flow` 在握手后按
+/// [`can_reuse_prebuilt`] 复用或现建；连接失败等未消费的路径就地丢弃——
+/// 分离线程自己销毁产物，任何退出都不等它）。
+type PrebuiltDecoderHandle = std::thread::JoinHandle<Result<MfDecoder, PlatformError>>;
 
 /// 界面线程交回所有者的东西：窗口句柄、Slint 渲染所用的 wgpu 设备/队列
 /// （presenter 必须建在同一个设备上）、以及必须在界面线程上创建的 [`VideoView`]。
@@ -84,8 +93,20 @@ pub fn run(opts: ControllerOpts) -> Result<(), AppError> {
     };
     let pins = pin_store.as_ref().map(|store| (store, label.as_str()));
 
-    // 4. 窗口先行：渲染 GPU → 界面线程（窗口、VideoView、设备/队列都在线程上建）。
+    // 4. 窗口先行：渲染 GPU → 解码器预建线程 → 界面线程（窗口、VideoView、
+    //    设备/队列都在线程上建）。预建线程趁窗口起来的时候把 MF 首用枚举付
+    //    掉（本进程最贵的启动步，230–450 ms，diag-startup-report Q1）：按名
+    //    义尺寸建 H.264 解码器，真实尺寸由首个关键帧的输出类型重协商给出
+    //    （fix F7 (a)），所以尺寸可以猜；flow 在握手后按
+    //    [`can_reuse_prebuilt`] 复用或按协商结果现建。
     let gpu = pick_render_gpu()?;
+    let decoder_build = std::thread::Builder::new()
+        .name("decoder-prebuild".to_string())
+        .spawn({
+            let gpu = gpu.clone();
+            move || controller_decoder_prebuilt(&gpu)
+        })
+        .map_err(|e| AppError::Startup(format!("解码器预建线程：{e}")))?;
     let (ui_tx, ui_rx) = std::sync::mpsc::channel::<UiHandoff>();
     let host = UiHost::spawn(
         &gpu,
@@ -105,13 +126,14 @@ pub fn run(opts: ControllerOpts) -> Result<(), AppError> {
     runtime.block_on(with_ui_teardown(
         &host,
         TEARDOWN_BOUND,
-        flow(opts, ticket, pins, &host, handoff, gpu),
+        flow(opts, ticket, pins, &host, handoff, gpu, decoder_build),
     ))
 }
 
-/// 主流程：建端点 → 连接 → 解码器和 presenter → 接收管线 → 等离开条件。
-/// `gpu` 就是窗口所用（`run` 里挑好）的那块渲染 GPU：解码器也建在它上面，
-/// 一个主控端只有一块 D3D11 设备（界面线程只从它读适配器 LUID，共享安全）。
+/// 主流程：建端点 → 连接 → 解码器（优先取预建）和 presenter → 接收管线 →
+/// 等离开条件。`gpu` 就是窗口所用（`run` 里挑好）的那块渲染 GPU：解码器
+/// 也建在它上面，一个主控端只有一块 D3D11 设备（界面线程只从它读适配器
+/// LUID，共享安全）。
 async fn flow(
     opts: ControllerOpts,
     ticket: Ticket,
@@ -119,6 +141,7 @@ async fn flow(
     host: &UiHost,
     handoff: UiHandoff,
     gpu: Gpu,
+    decoder_build: PrebuiltDecoderHandle,
 ) -> Result<(), AppError> {
     let UiHandoff {
         window,
@@ -145,8 +168,10 @@ async fn flow(
     let session = match connect_controller(&node, &ticket, capabilities, 0, pins).await {
         Ok(session) => session,
         // 连接失败：状态行给用户看（IdentityChanged 会写出两个公钥，Busy 亦然），
-        // 窗口留 3 s，然后带错误退出。
+        // 窗口留 3 s，然后带错误退出。预建的解码器没人要了：句柄就地丢弃
+        // （分离线程自己结束时把产物一并销毁），退出不等它。
         Err(error) => {
+            drop(decoder_build);
             window.set_status(error.to_string());
             tracing::warn!(error = %error, "连接被控端失败");
             tokio::time::sleep(ERROR_WINDOW_STAY).await;
@@ -164,7 +189,41 @@ async fn flow(
     let welcome = session.welcome();
     let (width, height) = (welcome.width, welcome.height);
     window.set_physical_size(width as u32, height as u32);
-    let decoder = controller_decoder_on(&gpu, welcome.codec, width, height)?;
+    // 解码器：预建可用（协商出的就是 H.264）就直接取预建线程的产物——那
+    // 是 launch 时就开建的构建，正常此刻早已完成；join 是阻塞调用，丢给
+    // blocking 线程并限时 [`UI_START_TIMEOUT`]，限时内没完成按启动失败交
+    // 回。线程 panic 也是错误，不是 unwrap。不可用（其他编解码器）就按协
+    // 商出的编解码器和尺寸现建（与从前一样），预建句柄就地丢弃。
+    let decoder = if can_reuse_prebuilt(welcome.codec) {
+        let joined = tokio::time::timeout(
+            UI_START_TIMEOUT,
+            tokio::task::spawn_blocking(move || decoder_build.join()),
+        )
+        .await;
+        match joined {
+            // 线程按时结束且构建成功。
+            Ok(Ok(Ok(Ok(decoder)))) => decoder,
+            // 线程按时结束但构建失败。
+            Ok(Ok(Ok(Err(e)))) => return Err(AppError::Startup(format!("解码器预建：{e}"))),
+            // 预建线程 panic 了。
+            Ok(Ok(Err(_))) => {
+                return Err(AppError::Startup("解码器预建线程 panic".into()));
+            }
+            // blocking 任务自己失败。
+            Ok(Err(e)) => return Err(AppError::Startup(format!("解码器预建任务：{e}"))),
+            // 限时内没建完：按启动失败交回（限时放弃后 blocking 任务继续
+            // 等，其结果随后被丢弃；进程退出时线程随之结束）。
+            Err(_) => {
+                return Err(AppError::Startup(format!(
+                    "解码器预建没有在 {} s 内完成",
+                    UI_START_TIMEOUT.as_secs()
+                )));
+            }
+        }
+    } else {
+        drop(decoder_build);
+        controller_decoder_on(&gpu, welcome.codec, width, height)?
+    };
     let presenter = SlintPresenter::new(&gpu, device, queue, width as u32, height as u32, view)
         .map_err(AppError::from)?;
     let receiver = run_receiver(
