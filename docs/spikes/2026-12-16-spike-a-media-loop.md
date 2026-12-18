@@ -97,8 +97,8 @@ submitted（Blt 提交 + GPU 等待完成）→ encode submitted → encode read
 （码流拷出）→ decode ready（解码纹理交付）→ present submitted（present
 调用返回）。逐环取相邻差（饱和到零），全部完成成本含 GPU 等待。
 环节代数（`loop_run.rs:113-123`）：`convert_submit` 的区间是
-captured→转换完成（含抓屏交付），`capture_latency_ms` 是"收到−合成器戳"
-的旁路量、不在链内；每帧恒等式 **total −（转换+编码+解码+上屏）=
+captured→转换完成（含抓屏交付），`capture_latency_ms` 是"收到−合成器戳"，
+已含在 `convert_submit` 里、不单独成环；每帧恒等式 **total −（转换+编码+解码+上屏）=
 encode_submitted − convert_submitted**——转换完成到 `ProcessInput` 之前
 （`MfEncoder::submit` 先等 `METransformNeedInput`，200µs 轮询
 （`PIPELINE_POLL`，encoder.rs:1121）+ 包 IMFSample，encoder.rs:524-543、
