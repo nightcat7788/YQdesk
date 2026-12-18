@@ -1,0 +1,122 @@
+//! NTP-style clock synchronization between the controller and the controlled side.
+//!
+//! The two processes own independent monotonic clocks, so raw timestamps cannot
+//! be subtracted across the wire. A Ping/Pong exchange (`t1..t4`) yields one
+//! offset/rtt estimate; [`ClockSync`] filters the recent estimates into the
+//! single offset every cross-process latency number is derived from.
+
+use std::sync::OnceLock;
+use std::time::Instant;
+
+/// Nanoseconds elapsed on this process' monotonic clock since its first call.
+///
+/// The origin is a [`OnceLock`]<Instant> captured once, so repeated calls
+/// observe a single `Instant` and the value never goes backwards.
+pub fn monotonic_ns() -> u64 {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    let origin = ORIGIN.get_or_init(Instant::now);
+    origin.elapsed().as_nanos() as u64
+}
+
+/// One Ping/Pong estimate: how far the controlled clock runs ahead of the
+/// controller clock, and the round-trip time the estimate was derived from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockSample {
+    /// Controlled clock minus controller clock, in nanoseconds.
+    pub offset_ns: i64,
+    /// Round-trip time of the exchange, in nanoseconds.
+    pub rtt_ns: u64,
+}
+
+/// The four timestamps do not describe a plausible Ping/Pong exchange.
+#[derive(Debug, thiserror::Error)]
+#[error("timestamps are not consistent with a clock exchange")]
+pub struct ClockError;
+
+/// Largest round-trip time still accepted as a usable estimate: one second.
+const MAX_RTT_NS: i128 = 1_000_000_000;
+
+/// Estimates the controlled clock's offset from one Ping/Pong exchange.
+///
+/// `t1`/`t4` are controller-clock timestamps (Ping sent, Pong received) and
+/// `t2`/`t3` are controlled-clock timestamps (Ping received, Pong sent). The
+/// exchange is rejected when the reply precedes the request or the round trip
+/// exceeds one second.
+pub fn estimate_offset(t1: u64, t2: u64, t3: u64, t4: u64) -> Result<ClockSample, ClockError> {
+    // u64 differences can exceed i64 in principle, so the whole computation
+    // runs in i128; the rejection rules below keep the accepted results well
+    // inside i64/u64 for any genuine exchange.
+    let (t1, t2, t3, t4) = (t1 as i128, t2 as i128, t3 as i128, t4 as i128);
+    if t4 < t1 || t3 < t2 {
+        return Err(ClockError);
+    }
+    let rtt = (t4 - t1) - (t3 - t2);
+    if rtt > MAX_RTT_NS {
+        return Err(ClockError);
+    }
+    let offset = ((t2 - t1) + (t3 - t4)) / 2; // i128 division truncates toward zero
+    Ok(ClockSample {
+        offset_ns: offset as i64,
+        rtt_ns: rtt as u64,
+    })
+}
+
+/// How many recent samples [`ClockSync`] retains.
+const CLOCK_SYNC_CAPACITY: usize = 8;
+
+/// Rolling filter over the most recent clock estimates.
+///
+/// Keeps at most [`CLOCK_SYNC_CAPACITY`] samples; the offset is their median
+/// and the rtt their minimum, so a single bad exchange cannot move either
+/// number.
+#[derive(Debug, Default)]
+pub struct ClockSync {
+    samples: Vec<ClockSample>,
+}
+
+impl ClockSync {
+    /// Records one sample, dropping the oldest once the window is full.
+    pub fn update(&mut self, sample: ClockSample) {
+        if self.samples.len() >= CLOCK_SYNC_CAPACITY {
+            self.samples.remove(0);
+        }
+        self.samples.push(sample);
+    }
+
+    /// Median offset over the retained samples; `None` before the first
+    /// [`ClockSync::update`]. With an even count, the mean of the two middle
+    /// values is used, truncated toward zero.
+    pub fn offset_ns(&self) -> Option<i64> {
+        let mut offsets: Vec<i64> = self.samples.iter().map(|sample| sample.offset_ns).collect();
+        if offsets.is_empty() {
+            return None;
+        }
+        offsets.sort_unstable();
+        let mid = offsets.len() / 2;
+        Some(if offsets.len().is_multiple_of(2) {
+            // Two i64 values can only sum beyond i64 together, so the mean is
+            // computed in i128; it always fits back into i64.
+            ((offsets[mid - 1] as i128 + offsets[mid] as i128) / 2) as i64
+        } else {
+            offsets[mid]
+        })
+    }
+
+    /// Minimum round-trip time over the retained samples.
+    pub fn rtt_ns(&self) -> Option<u64> {
+        self.samples.iter().map(|sample| sample.rtt_ns).min()
+    }
+
+    /// Converts a controlled-clock timestamp into the controller clock.
+    pub fn controlled_to_controller_ns(&self, controlled_ns: u64) -> Option<i64> {
+        let offset = self.offset_ns()?;
+        i64::try_from(controlled_ns as i128 - offset as i128).ok()
+    }
+
+    /// Glass-to-glass latency in nanoseconds: `capture_ns` is taken on the
+    /// controlled clock, `render_done_ns` on the controller clock.
+    pub fn glass_to_glass_ns(&self, capture_ns: u64, render_done_ns: u64) -> Option<i64> {
+        let offset = self.offset_ns()?;
+        i64::try_from(render_done_ns as i128 - capture_ns as i128 + offset as i128).ok()
+    }
+}
