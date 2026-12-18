@@ -1,0 +1,472 @@
+//! The `stream` scenario: one `_controlled` child and one `_controller`
+//! child (both the same executable) run the full capture-to-render
+//! pipeline over loopback; this side waits for them, reads the
+//! controller's report, picks the stream stages out of it and writes the
+//! final JSON.
+//!
+//! This module also carries the helpers both scenarios share: the bench
+//! executable resolver (ruling R32), the child guard that never leaves a
+//! process behind, bounded child waits, the quiet-window note, the
+//! child-report JSON reassembly and the stdout table.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::Value;
+use yq_core::stats::StageStat;
+
+use crate::quiet_window::{QuietOutcome, wait_for_quiet_window};
+use crate::report::{NETWORK_LABEL, Report, write_json};
+use crate::unix_ms_now;
+use crate::{ControlledArgs, ControllerArgs};
+
+/// The quiet wait never runs longer than this (the plan's 45 minutes).
+const QUIET_CAP: Duration = Duration::from_secs(45 * 60);
+
+/// The `_controlled` child gets this much head start before the
+/// `_controller` child is spawned (the plan's "多给 2 秒").
+pub(crate) const CHILD_GRACE: Duration = Duration::from_secs(2);
+
+/// The stages a final stream report carries, in the fixed order. The
+/// controller child also writes `first_frame_ms` into its intermediate
+/// report (the first-frame scenario reads it from there); the parent drops
+/// it here so a stream report carries exactly these five.
+const STREAM_STAGES: [&str; 5] = [
+    "glass_to_glass_ms",
+    "capture_to_recv_ms",
+    "decode_ms",
+    "render_ms",
+    "frame_interval_ms",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Source {
+    Scene,
+    Desktop,
+}
+
+impl Source {
+    /// The lowercase label used in CLI values, report notes and file names.
+    pub fn as_label(self) -> &'static str {
+        match self {
+            Source::Scene => "scene",
+            Source::Desktop => "desktop",
+        }
+    }
+}
+
+/// Everything one `stream` run needs; `skip_quiet_window` exists only for
+/// tests (the CLI never sets it — a report from a skipped quiet wait cannot
+/// count as evidence).
+#[derive(Debug, Clone)]
+pub struct StreamOpts {
+    pub seconds: u64,
+    pub width: u16,
+    pub height: u16,
+    pub bitrate_kbps: u32,
+    pub source: Source,
+    pub out: PathBuf,
+    pub check: bool,
+    pub skip_quiet_window: bool,
+}
+
+/// Runs one `stream` measurement: waits for the quiet window unless
+/// skipped, spawns the two child roles, waits for both under a hard cap,
+/// reassembles the controller's report into the final stream report and
+/// writes it to `opts.out`. No printing (the caller owns the table).
+pub fn run_stream(opts: StreamOpts) -> Result<Report, String> {
+    let load = load_note(opts.skip_quiet_window);
+    let bench_exe = resolve_bench_exe()?;
+    let work = make_work_dir()?;
+    let ticket = work.join("ticket.txt");
+    let child_report = work.join("controller-report.json");
+    create_parent_dirs(&opts.out)?;
+
+    let wait_cap = Duration::from_secs(opts.seconds + 60);
+    let mut children = ChildGuard::default();
+
+    children.spawn(
+        controlled_command(
+            &bench_exe,
+            &ControlledArgs {
+                ticket_file: ticket.clone(),
+                seconds: opts.seconds,
+                width: opts.width,
+                height: opts.height,
+                bitrate_kbps: opts.bitrate_kbps,
+                source: opts.source,
+                runs: 1,
+            },
+        )?
+        .env("YQ_BENCH_LOAD_NOTE", &load)
+        .env("YQ_BENCH_SOURCE", opts.source.as_label()),
+    )?;
+    std::thread::sleep(CHILD_GRACE);
+    children.spawn(
+        controller_command(
+            &bench_exe,
+            &ControllerArgs {
+                ticket_file: ticket.clone(),
+                seconds: opts.seconds,
+                report: child_report.clone(),
+                no_window_exclusion: false,
+            },
+        )?
+        .env("YQ_BENCH_LOAD_NOTE", &load)
+        .env("YQ_BENCH_SOURCE", opts.source.as_label()),
+    )?;
+
+    // 上限 秒数 + 60 秒；超时或失败时 guard 的 Drop 会杀掉并收割两个孩子。
+    let status = children.wait_last(wait_cap, "the controller child")?;
+    ensure_success(status, "the controller child")?;
+    let status = children.wait_last(wait_cap, "the controlled child")?;
+    ensure_success(status, "the controlled child")?;
+
+    let text = std::fs::read_to_string(&child_report)
+        .map_err(|e| format!("reading {}: {e}", child_report.display()))?;
+    let child = parse_report_json(&text)?;
+    let report = final_stream_report(&child, &opts)?;
+
+    write_json(&opts.out, &report).map_err(|e| format!("writing {}: {e}", opts.out.display()))?;
+    let _ = std::fs::remove_dir_all(&work);
+    Ok(report)
+}
+
+/// Builds the final stream report from the controller child's
+/// intermediate one: exactly the five stream stages, the child's notes and
+/// environment, our title and the loopback network label.
+fn final_stream_report(child: &Value, opts: &StreamOpts) -> Result<Report, String> {
+    Ok(Report {
+        title: format!(
+            "stream {}x{} {} loopback {} s",
+            opts.width,
+            opts.height,
+            opts.source.as_label(),
+            opts.seconds,
+        ),
+        env: child.get("env").cloned().unwrap_or(Value::Null),
+        network_label: NETWORK_LABEL.to_string(),
+        stages: keep_stages(child, &STREAM_STAGES)?,
+        notes: child_notes(child)?,
+    })
+}
+
+/// The `load` note: `YQ_BENCH_LOAD_NOTE` wins (it is also how the parent
+/// hands the note to the children); otherwise the plan's three cases.
+pub(crate) fn load_note(skip_quiet_window: bool) -> String {
+    if let Ok(override_note) = std::env::var("YQ_BENCH_LOAD_NOTE") {
+        return format!("load: {override_note}");
+    }
+    let inner = if skip_quiet_window {
+        "quiet window skipped".to_string()
+    } else {
+        match wait_for_quiet_window(QUIET_CAP) {
+            QuietOutcome::Quiet { since } => {
+                format!("quiet window since unix_ms {}", unix_ms_of(since))
+            }
+            QuietOutcome::TimedOut => "measured under concurrent load".to_string(),
+        }
+    };
+    format!("load: {inner}")
+}
+
+fn unix_ms_of(t: SystemTime) -> u128 {
+    t.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+/// Locates the bench executable to spawn the child roles from (ruling
+/// R32): under `cargo test` `current_exe` is the test harness, not
+/// `yq-bench.exe`, so when the current executable is not the bench itself
+/// its ancestor directories (at most six levels) are searched for it.
+pub(crate) fn resolve_bench_exe() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    if is_bench_exe(&exe) {
+        return Ok(exe);
+    }
+    let mut dir = exe.parent().map(Path::to_path_buf);
+    for _ in 0..6 {
+        let Some(current) = dir else { break };
+        let candidate = current.join("yq-bench.exe");
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        dir = current.parent().map(Path::to_path_buf);
+    }
+    Err(format!(
+        "cannot locate yq-bench.exe: {} is not the bench binary and no ancestor \
+         directory within six levels carries it (build the bin target first, \
+         e.g. `cargo build -p yq-bench`)",
+        exe.display(),
+    ))
+}
+
+fn is_bench_exe(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("yq-bench.exe"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_bench_exe;
+
+    /// Under `cargo test` the current executable is the test harness
+    /// (`<target>/debug/build/yq-bench/<hash>/out/<name>-<hash>.exe`),
+    /// exactly ruling R32's case: the resolver must walk up its ancestors
+    /// to the bin target next to it. `cargo test` builds the bin target,
+    /// so the resolved file exists.
+    #[test]
+    fn the_resolver_finds_the_bench_binary_from_the_test_harness() {
+        let resolved = resolve_bench_exe().expect("the resolver should find yq-bench.exe");
+        assert!(
+            resolved
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("yq-bench.exe")),
+            "resolved {} is not yq-bench.exe",
+            resolved.display()
+        );
+        assert!(
+            resolved.is_file(),
+            "resolved {} is not a file",
+            resolved.display()
+        );
+    }
+}
+
+/// A unique scratch directory under the system temp dir for tickets and
+/// child reports; removed again (best effort) at the end of a run.
+pub(crate) fn make_work_dir() -> Result<PathBuf, String> {
+    let dir =
+        std::env::temp_dir().join(format!("yq-bench-{}-{}", std::process::id(), unix_ms_now(),));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+pub(crate) fn create_parent_dirs(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+    }
+    Ok(())
+}
+
+/// Builds the `_controlled` child command line (stdout/stderr inherited:
+/// the child logs go to stderr, this process's stdout keeps the table).
+pub(crate) fn controlled_command(
+    bench_exe: &Path,
+    args: &ControlledArgs,
+) -> Result<Command, String> {
+    let mut cmd = Command::new(bench_exe);
+    cmd.args(["_controlled", "--ticket-file"])
+        .arg(&args.ticket_file)
+        .args(["--seconds", &args.seconds.to_string()])
+        .args(["--width", &args.width.to_string()])
+        .args(["--height", &args.height.to_string()])
+        .args(["--bitrate-kbps", &args.bitrate_kbps.to_string()])
+        .args(["--source", args.source.as_label()])
+        .args(["--runs", &args.runs.to_string()])
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    Ok(cmd)
+}
+
+pub(crate) fn controller_command(
+    bench_exe: &Path,
+    args: &ControllerArgs,
+) -> Result<Command, String> {
+    let mut cmd = Command::new(bench_exe);
+    cmd.args(["_controller", "--ticket-file"])
+        .arg(&args.ticket_file)
+        .args(["--seconds", &args.seconds.to_string()])
+        .args(["--report"])
+        .arg(&args.report)
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    if args.no_window_exclusion {
+        cmd.arg("--no-window-exclusion");
+    }
+    Ok(cmd)
+}
+
+/// Owns the spawned children and kills + reaps every one of them on Drop,
+/// so no parent error path can leave a bench process (or its windows)
+/// behind.
+#[derive(Default)]
+pub(crate) struct ChildGuard {
+    children: Vec<Child>,
+}
+
+impl ChildGuard {
+    /// Spawns `cmd` and adds the child to the guard.
+    pub(crate) fn spawn(&mut self, cmd: &mut Command) -> Result<(), String> {
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("spawning {}: {e}", cmd.get_program().to_string_lossy()))?;
+        self.children.push(child);
+        Ok(())
+    }
+
+    /// Bounded wait for the most recently spawned child: polls
+    /// `try_wait` every 50 ms, errors once `cap` elapsed (the caller's
+    /// guard still kills the siblings on the error path).
+    pub(crate) fn wait_last(&mut self, cap: Duration, what: &str) -> Result<ExitStatus, String> {
+        let index = self
+            .children
+            .len()
+            .checked_sub(1)
+            .ok_or_else(|| format!("{what}: no child was spawned"))?;
+        let child = &mut self.children[index];
+        let deadline = Instant::now() + cap;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) => {}
+                Err(e) => return Err(format!("{what}: try_wait: {e}")),
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("{what} did not exit within {cap:?}"));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        for child in &mut self.children {
+            let _ = child.kill();
+        }
+        for child in &mut self.children {
+            let _ = child.wait();
+        }
+    }
+}
+
+pub(crate) fn ensure_success(status: ExitStatus, what: &str) -> Result<(), String> {
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{what} exited with {status}; its stderr carries the reason"
+        ))
+    }
+}
+
+/// Parses the controller child's intermediate report (a serialized
+/// `Report`, which is `Serialize`-only, so the parent reads it as JSON and
+/// rebuilds the types field by field).
+pub(crate) fn parse_report_json(text: &str) -> Result<Value, String> {
+    serde_json::from_str(text).map_err(|e| format!("parsing the child report: {e}"))
+}
+
+pub(crate) fn child_notes(child: &Value) -> Result<Vec<String>, String> {
+    let notes = child
+        .get("notes")
+        .and_then(Value::as_array)
+        .ok_or("the child report has no notes array")?;
+    notes
+        .iter()
+        .map(|note| {
+            note.as_str()
+                .map(str::to_owned)
+                .ok_or("a note is not a string".to_string())
+        })
+        .collect()
+}
+
+/// The stages of the final report, in the order `keep` lists them; stages
+/// the child did not produce are left out (an empty stage set is a
+/// `--check` miss, not a crash).
+pub(crate) fn keep_stages(child: &Value, keep: &[&str]) -> Result<Vec<StageStat>, String> {
+    let stages = child
+        .get("stages")
+        .and_then(Value::as_array)
+        .ok_or("the child report has no stages array")?;
+    let mut out = Vec::new();
+    for name in keep {
+        if let Some(stage) = stages
+            .iter()
+            .find(|stage| stage.get("name").and_then(Value::as_str) == Some(*name))
+        {
+            out.push(stage_from_value(stage)?);
+        }
+    }
+    Ok(out)
+}
+
+/// One stage's p50 value (first-frame aggregation reads the per-run
+/// `first_frame_ms` this way).
+pub(crate) fn stage_p50(child: &Value, name: &str) -> Result<f64, String> {
+    let stages = child
+        .get("stages")
+        .and_then(Value::as_array)
+        .ok_or("the child report has no stages array")?;
+    let stage = stages
+        .iter()
+        .find(|stage| stage.get("name").and_then(Value::as_str) == Some(name))
+        .ok_or_else(|| format!("the child report has no {name} stage"))?;
+    stage
+        .get("p50")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| format!("the {name} stage carries no p50"))
+}
+
+fn stage_from_value(value: &Value) -> Result<StageStat, String> {
+    let name = value
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or("a stage has no name")?
+        .to_string();
+    let unit = value
+        .get("unit")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("the {name} stage has no unit"))?
+        .to_string();
+    let count = value
+        .get("count")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("the {name} stage has no count"))?;
+    let field = |key: &str| value.get(key).and_then(Value::as_f64);
+    Ok(StageStat {
+        name,
+        unit,
+        count: usize::try_from(count)
+            .map_err(|e| format!("the stage count {count} does not fit usize: {e}"))?,
+        p50: field("p50"),
+        p95: field("p95"),
+        p99: field("p99"),
+        mean: field("mean"),
+        max: field("max"),
+    })
+}
+
+/// The measurement table the parent prints on stdout (stages in ms, then
+/// the notes).
+pub(crate) fn print_table(report: &Report) {
+    println!("{}", report.title);
+    println!(
+        "{:<22}{:>8}{:>10}{:>10}{:>10}{:>10}{:>10}",
+        "stage", "count", "p50", "p95", "p99", "mean", "max"
+    );
+    for stage in &report.stages {
+        let cell = |v: Option<f64>| v.map_or_else(|| "-".to_string(), |v| format!("{v:.2}"));
+        println!(
+            "{:<22}{:>8}{:>10}{:>10}{:>10}{:>10}{:>10}",
+            stage.name,
+            stage.count,
+            cell(stage.p50),
+            cell(stage.p95),
+            cell(stage.p99),
+            cell(stage.mean),
+            cell(stage.max),
+        );
+    }
+    for note in &report.notes {
+        println!("note: {note}");
+    }
+}

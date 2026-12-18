@@ -1,0 +1,149 @@
+//! Command line parsing (Task 16b): the two user scenarios with their
+//! documented defaults, and the two hidden child subcommands the parent
+//! spawns.
+
+use std::path::PathBuf;
+
+use clap::{CommandFactory, Parser};
+use yq_bench::{Cli, Command, Source, StreamOpts};
+
+#[test]
+fn stream_defaults_match_the_plan() {
+    let cli = Cli::parse_from(["yq-bench", "stream"]);
+    let Command::Stream(args) = cli.command else {
+        panic!("the stream subcommand should parse into Command::Stream");
+    };
+    let opts = StreamOpts::from(args);
+    assert_eq!(opts.seconds, 20);
+    assert_eq!(opts.width, 1920);
+    assert_eq!(opts.height, 1080);
+    assert_eq!(opts.bitrate_kbps, 8000);
+    assert_eq!(opts.source, Source::Scene);
+    assert!(!opts.check, "--check defaults to off");
+    assert!(
+        !opts.skip_quiet_window,
+        "skip_quiet_window is never set from the CLI"
+    );
+    assert_eq!(
+        opts.out,
+        PathBuf::from("docs/bench/reports/stream-1920x1080-scene.json"),
+    );
+}
+
+#[test]
+fn stream_flags_override_the_defaults() {
+    let cli = Cli::parse_from([
+        "yq-bench",
+        "stream",
+        "--seconds",
+        "5",
+        "--width",
+        "1280",
+        "--height",
+        "720",
+        "--bitrate-kbps",
+        "4000",
+        "--source",
+        "desktop",
+        "--out",
+        "somewhere/report.json",
+        "--check",
+    ]);
+    let Command::Stream(args) = cli.command else {
+        panic!("the stream subcommand should parse into Command::Stream");
+    };
+    let opts = StreamOpts::from(args);
+    assert_eq!(opts.seconds, 5);
+    assert_eq!(opts.width, 1280);
+    assert_eq!(opts.height, 720);
+    assert_eq!(opts.bitrate_kbps, 4000);
+    assert_eq!(opts.source, Source::Desktop);
+    assert!(opts.check);
+    assert_eq!(opts.out, PathBuf::from("somewhere/report.json"));
+}
+
+#[test]
+fn first_frame_defaults_match_the_plan() {
+    let cli = Cli::parse_from(["yq-bench", "first-frame"]);
+    let Command::FirstFrame(args) = cli.command else {
+        panic!("the first-frame subcommand should parse into Command::FirstFrame");
+    };
+    let opts = yq_bench::FirstFrameOpts::from(args);
+    assert_eq!(opts.runs, 10);
+    assert!(!opts.check, "--check defaults to off");
+    assert!(
+        !opts.skip_quiet_window,
+        "skip_quiet_window is never set from the CLI"
+    );
+    assert_eq!(
+        opts.out,
+        PathBuf::from("docs/bench/reports/first-frame.json")
+    );
+}
+
+#[test]
+fn hidden_child_roles_parse_but_are_not_listed() {
+    let cli = Cli::parse_from([
+        "yq-bench",
+        "_controlled",
+        "--ticket-file",
+        "ticket.txt",
+        "--seconds",
+        "4",
+        "--width",
+        "1280",
+        "--height",
+        "720",
+        "--bitrate-kbps",
+        "4000",
+        "--source",
+        "scene",
+    ]);
+    let Command::Controlled(args) = cli.command else {
+        panic!("the _controlled subcommand should parse into Command::Controlled");
+    };
+    assert_eq!(args.ticket_file, PathBuf::from("ticket.txt"));
+    assert_eq!(args.seconds, 4);
+    assert_eq!(args.width, 1280);
+    assert_eq!(args.height, 720);
+    assert_eq!(args.bitrate_kbps, 4000);
+    assert_eq!(args.source, Source::Scene);
+    assert_eq!(args.runs, 1, "runs defaults to a single connection");
+
+    let cli = Cli::parse_from([
+        "yq-bench",
+        "_controller",
+        "--ticket-file",
+        "ticket.txt",
+        "--seconds",
+        "2",
+        "--report",
+        "report.json",
+        "--no-window-exclusion",
+    ]);
+    let Command::Controller(args) = cli.command else {
+        panic!("the _controller subcommand should parse into Command::Controller");
+    };
+    assert_eq!(args.ticket_file, PathBuf::from("ticket.txt"));
+    assert_eq!(args.seconds, 2);
+    assert_eq!(args.report, PathBuf::from("report.json"));
+    assert!(args.no_window_exclusion);
+}
+
+#[test]
+fn the_child_roles_are_hidden_from_the_help() {
+    let mut cmd = Cli::command();
+    let hidden: Vec<String> = cmd
+        .get_subcommands_mut()
+        .filter(|sub| sub.is_hide_set())
+        .map(|sub| sub.get_name().to_string())
+        .collect();
+    assert!(
+        hidden.contains(&"_controlled".to_string()),
+        "_controlled must be hidden"
+    );
+    assert!(
+        hidden.contains(&"_controller".to_string()),
+        "_controller must be hidden"
+    );
+}

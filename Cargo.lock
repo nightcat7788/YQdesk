@@ -8188,6 +8188,8 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "slint",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
