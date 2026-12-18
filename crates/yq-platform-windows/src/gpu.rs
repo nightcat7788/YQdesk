@@ -149,12 +149,16 @@ unsafe fn create_device(
     let context = context.ok_or_else(|| null("D3D11CreateDevice produced no context"))?;
     // By D3D11's contract only one thread at a time may use an immediate
     // context, and it may not be used concurrently with the DXGI calls made
-    // on the same device. This crate breaks both rules on purpose: the
-    // sender copies each captured frame on its capture thread while the
-    // encode thread converts and encodes the previous one, and the Media
-    // Foundation transforms reach the device from their own threads.
-    // Multithread protection makes the runtime serialise every context call
-    // instead of leaving that to the driver.
+    // on the same device. The sender copies each captured frame on its
+    // capture thread while the encode thread converts and encodes the
+    // previous one, and the Media Foundation transforms reach the device
+    // from their own threads. Multithread protection makes the runtime
+    // serialise every context call. It does not cover the second rule: the
+    // capture thread's duplication calls (`AcquireNextFrame` with a zero
+    // timeout, `ReleaseFrame`) still overlap the encode thread's context
+    // calls by design. Those windows are microseconds per frame, and an
+    // application-level lock around both was rejected because capture would
+    // queue behind the encoder's flush on every frame.
     let multithread: ID3D11Multithread = device
         .cast()
         .map_err(|e| other("cast to ID3D11Multithread", e))?;
