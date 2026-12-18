@@ -1,7 +1,10 @@
 mod common;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use yq_core::clock::monotonic_ns;
 use yq_core::media::recv::*;
+use yq_core::platform::{CodedFrame, Decoder, PlatformError, VideoTexture};
 use yq_core::protocol::*;
 use yq_core::testutil::*;
 
@@ -32,6 +35,55 @@ fn decoder() -> FakeDecoder {
     FakeDecoder {
         delay: Duration::ZERO,
     }
+}
+
+/// 测试用包装：被包装的解码器被丢弃（解码线程退出并释放它）时置位共享标志。
+struct Tracked<D> {
+    inner: D,
+    dropped: Arc<AtomicBool>,
+}
+
+impl<D> Drop for Tracked<D> {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+impl<D: Decoder> Decoder for Tracked<D> {
+    fn decode(&mut self, frame: &CodedFrame) -> Result<Option<VideoTexture>, PlatformError> {
+        self.inner.decode(frame)
+    }
+}
+
+#[tokio::test]
+async fn dropping_the_handle_stops_the_units() {
+    let (remote, session) = connected_pair().await;
+    let dropped = Arc::new(AtomicBool::new(false));
+    let receiver = run_receiver(
+        session.clone(),
+        Tracked {
+            inner: decoder(),
+            dropped: Arc::clone(&dropped),
+        },
+        FakePresenter::default(),
+        ReceiverConfig::default(),
+    )
+    .unwrap();
+    // 发两帧：让解码线程真正拿到过帧、跑起来
+    send(&remote, 0, true).await;
+    send(&remote, 1, false).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // 不调用 stop()：句柄被丢弃本身就该发出停止信号（panic 展开走的也是
+    // 这条路），解码线程至多一个 POLL 周期内退出并释放解码器
+    drop(receiver);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !dropped.load(Ordering::SeqCst) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "the decoder object was never released after the handle was dropped"
+    );
 }
 
 /// 在限时内从被控端的控制广播里找出第一条 KeyframeRequest 的 after_seq。

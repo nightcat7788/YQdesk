@@ -42,6 +42,13 @@
 //! The pipeline holds the `Arc<ControllerSession>` for as long as its tasks
 //! run: dropping the last endpoint handle would close the connection
 //! ungracefully, possibly mid-frame.
+//!
+//! Dropping the [`ReceiverHandle`] stops the pipeline too: `Drop` signals the
+//! same stop flag (idempotent with [`ReceiverHandle::stop`]) and only
+//! signals — it never blocks or joins. The units' threads are detached;
+//! every one of them observes the flag within one poll interval (100 ms) and
+//! exits on its own, releasing the decoder and presenter objects it owns.
+//! This is what makes a panic unwinding through a dropped handle safe.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -289,11 +296,11 @@ pub fn run_receiver<D: Decoder + 'static, P: Presenter + 'static>(
         snapshot: snapshot_rx,
         first_frame: first_frame_rx,
         pipeline,
-        units: Units {
+        units: Some(Units {
             accept,
             report,
             decode: decode_thread,
-        },
+        }),
     })
 }
 
@@ -312,7 +319,19 @@ pub struct ReceiverHandle {
     /// never changes afterwards.
     pub first_frame: watch::Receiver<Option<u64>>,
     pipeline: Arc<Pipeline>,
-    units: Units,
+    /// `None` once [`ReceiverHandle::join`] has taken the handles; `Drop`
+    /// then only re-signals the stop flag, which is idempotent. Wrapped in an
+    /// `Option` because a `Drop` impl forbids moving fields out of `self`
+    /// (E0509), and `join` must await every unit.
+    units: Option<Units>,
+}
+
+impl Drop for ReceiverHandle {
+    fn drop(&mut self) {
+        // 只发信号：丢弃句柄（包括 panic 展开、被取消的 future）必须让全部
+        // 单元停工，但 drop 绝不能阻塞——线程是分离的，各自看到标志后退出。
+        self.pipeline.signal_stop();
+    }
 }
 
 impl ReceiverHandle {
@@ -339,10 +358,22 @@ impl ReceiverHandle {
     /// `stop` works on an open idle connection too: the accept task races
     /// its stream wait against the stop flag and returns as soon as the
     /// flag is set.
+    ///
+    /// A stop signal arriving while `join` is already waiting — the
+    /// connection closing, or a unit giving up — is harmless: every unit
+    /// observes it and the wait ends once they are done. Nothing is joined
+    /// twice: the unit handles are taken out of `self` exactly once.
+    /// Returning early (a unit already failed) drops the rest of the handle,
+    /// whose `Drop` signals stop for the remaining units.
     pub async fn join(self) -> Result<(), String> {
-        let ReceiverHandle {
-            pipeline, units, ..
-        } = self;
+        // `Drop` 禁止把字段从 self 里 move 出来（E0509）：单元句柄装在
+        // Option 里用 take 拿走，Pipeline 一律通过 self 里的字段借用，其余
+        // 字段随函数结束正常析构（Drop 再发一次停止信号，幂等无害）。
+        let mut this = self;
+        let Some(units) = this.units.take() else {
+            // join 按签名只会被调用一次，实际到不了这里；真到了也按停好处理
+            return Ok(());
+        };
         if let Err(err) = units.accept.await {
             return Err(format!("accept task: {err}"));
         }
@@ -350,7 +381,7 @@ impl ReceiverHandle {
             return Err(format!("report task: {err}"));
         }
         // The accept task is done, so no new read tasks can appear.
-        let reads = std::mem::take(&mut *lock_shared(&pipeline.reads));
+        let reads = std::mem::take(&mut *lock_shared(&this.pipeline.reads));
         for handle in reads {
             if let Err(err) = handle.await {
                 return Err(format!("frame read task: {err}"));
@@ -367,7 +398,7 @@ impl ReceiverHandle {
             errs
         })
         .await;
-        if let Some(why) = lock_shared(&pipeline.fatal).take() {
+        if let Some(why) = lock_shared(&this.pipeline.fatal).take() {
             return Err(why);
         }
         match thread_failures {

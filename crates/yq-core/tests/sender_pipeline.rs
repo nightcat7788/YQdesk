@@ -1,6 +1,9 @@
 mod common;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use yq_core::media::send::*;
+use yq_core::platform::{Capture, CapturedFrame, EncodedBytes, Encoder, PlatformError};
 use yq_core::protocol::*;
 use yq_core::testutil::*;
 use yq_core::transport::controller::FrameStream;
@@ -45,6 +48,75 @@ fn encoder() -> FakeEncoder {
         delay: Duration::ZERO,
         frame_bytes: 64,
     }
+}
+
+/// 测试用包装：被包装的对象被丢弃（单元线程退出并释放它）时置位共享标志。
+struct Tracked<T> {
+    inner: T,
+    dropped: Arc<AtomicBool>,
+}
+
+impl<T> Drop for Tracked<T> {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+impl<C: Capture> Capture for Tracked<C> {
+    fn display(&self) -> DisplayInfo {
+        self.inner.display()
+    }
+
+    fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, PlatformError> {
+        self.inner.next_frame(timeout)
+    }
+}
+
+impl<E: Encoder> Encoder for Tracked<E> {
+    fn encode(
+        &mut self,
+        frame: CapturedFrame,
+        force_keyframe: bool,
+    ) -> Result<EncodedBytes, PlatformError> {
+        self.inner.encode(frame, force_keyframe)
+    }
+}
+
+#[tokio::test]
+async fn dropping_the_handle_stops_the_units() {
+    let (remote, _session) = connected_pair().await;
+    let (capture, control) = FakeCapture::new(1920, 1080);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let sender = run_sender(
+        remote,
+        Tracked {
+            inner: capture,
+            dropped: Arc::clone(&dropped),
+        },
+        Tracked {
+            inner: encoder(),
+            dropped: Arc::clone(&dropped),
+        },
+        SenderConfig::default(),
+    )
+    .unwrap();
+    // 推两帧：让五个单元真正跑起来（采集、编码、写出都过手）
+    for _ in 0..2 {
+        control.push_frame();
+        tokio::time::sleep(Duration::from_millis(16)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // 不调用 stop()：句柄被丢弃本身就该发出停止信号（panic 展开走的也是
+    // 这条路），采集/编码线程至多一个 POLL 周期内退出并释放各自的对象
+    drop(sender);
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !dropped.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "the capture/encoder objects were never released after the handle was dropped"
+    );
 }
 
 #[tokio::test]
