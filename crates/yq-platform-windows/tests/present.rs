@@ -1,8 +1,8 @@
 //! The Slint present path end to end on a real desktop: a window fed by
 //! [`SlintPresenter`] through the [`VideoBridge`] ([`VideoView`]) shows 60
 //! synthetic NV12 frames and reports a (submit, render-done) pair for each,
-//! then 60 more paced at one display interval, each submitted just after
-//! the status text changed. Ignored by default; run with
+//! then 40 more, one every 50 ms, each submitted 2 ms after the status text
+//! changed. Ignored by default; run with
 //! `cargo test -p yq-platform-windows --test present -- --ignored`
 //! on an unlocked, uncovered desktop with a GPU (a covered window is not
 //! composited, so nothing confirms frames). The second part's latency
@@ -30,7 +30,9 @@ slint::slint! {
         title: "YQdesk task-14 present test";
         background: black;
         in property <image> frame;
-        in property <string> stats;
+        // 状态文字一开始就有内容：第一次画文字要 1–2 s，必须落在预热那一帧里
+        // （预热的确认最长等 20 s），不能落在后面计时的帧上。
+        in property <string> stats: "present test";
 
         Image {
             source: root.frame;
@@ -47,12 +49,20 @@ slint::slint! {
 
 /// The paced part's bound on the median submit-to-rendered time (a
 /// release number on the reference machine: about 5 ms when the frame is
-/// drawn at once, about 17 ms when its redraw waits for Slint's throttle).
+/// drawn at once, about 18 ms when its redraw waits for Slint's throttle).
 const PACED_MEDIAN_LIMIT_NS: u64 = 10_000_000;
 
-/// One display interval at 60 Hz: the paced part submits one frame per
-/// interval.
-const PACED_PERIOD: Duration = Duration::from_nanos(16_666_667);
+/// How many frames the paced part feeds.
+const PACED_FRAMES: u32 = 40;
+
+/// The paced part's slot period. Longer than the throttle's 16 ms timer on
+/// purpose: by the next slot the timer has stopped at a tick that found
+/// nothing pending, so the text's request is granted at once and the timer
+/// provably runs when the frame arrives - on the throttled path the frame
+/// then waits about 14 ms every time. At one display interval the 16.7 ms
+/// slots and the 16 ms ticks drift through each other and the wait averages
+/// out to about half an interval, too close to the bound to be a net.
+const PACED_PERIOD: Duration = Duration::from_millis(50);
 
 /// How long after the status text changed the paced part submits its
 /// frame. The text's redraw goes through Slint's throttle and starts its
@@ -241,14 +251,15 @@ fn presenter_shows_frames_through_the_shared_handle() {
         );
     }
 
-    // 第二段：视频帧的重绘不等 Slint 的节流。每个显示间隔一帧；每帧递交之前
-    // 2 ms 先改一次状态文字——它的重绘走 Slint 自己的节流路径，把那个 16 ms
-    // 的定时器启动起来，而定时器运行期间到达的重绘请求会被扣到下一个刻度。
-    // 帧必须照常立即上屏（`request_redraw_now`）：被节流时节拍会自己同步到
-    // 刻度上，递交→渲染完成约 17 ms，远在中位数上限 10 ms 之外。递交之间不等
-    // 确认（一等节拍就被拖垮），确认事后按序收取。
+    // 第二段：视频帧的重绘不等 Slint 的节流。每 50 ms 一帧（为什么不是一个显示
+    // 间隔，见 `PACED_PERIOD`）；每帧递交之前 2 ms 先改一次状态文字——它的重绘
+    // 走 Slint 自己的节流路径，把那个 16 ms 的定时器启动起来，而定时器运行期间
+    // 到达的重绘请求会被扣到下一个刻度。帧必须照常立即上屏
+    // （`request_redraw_now`）：被节流时每帧都等到 S+16 ms 的刻度，递交→渲染
+    // 完成约 18 ms，远在中位数上限 10 ms 之外。递交之间不等确认，确认事后按序
+    // 收取。
     let start = Instant::now();
-    for frame_no in frames + 1..=2 * frames {
+    for frame_no in frames + 1..=frames + PACED_FRAMES {
         let slot = start + PACED_PERIOD * (frame_no - frames - 1);
         let now = Instant::now();
         if slot > now {
@@ -261,11 +272,16 @@ fn presenter_shows_frames_through_the_shared_handle() {
             }
         })
         .unwrap_or_else(|e| panic!("posting the status text for frame {frame_no}: {e}"));
-        std::thread::sleep(PACED_TEXT_LEAD);
+        // 提前量用自旋等：`thread::sleep` 在系统定时器精度是默认值时会把 2 ms
+        // 睡成十几毫秒，帧就不再紧跟着文字到达。
+        let submit_at = Instant::now() + PACED_TEXT_LEAD;
+        while Instant::now() < submit_at {
+            std::hint::spin_loop();
+        }
         feed_frame(&mut presenter, &gpu, &nv12, (w, h), frame_no);
     }
-    let mut paced = Vec::with_capacity(frames as usize);
-    for frame_no in frames + 1..=2 * frames {
+    let mut paced = Vec::with_capacity(PACED_FRAMES as usize);
+    for frame_no in frames + 1..=frames + PACED_FRAMES {
         paced.push(wait_confirmation(
             &mut presenter,
             frame_no,
