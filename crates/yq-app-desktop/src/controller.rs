@@ -1,7 +1,9 @@
 //! 主控端运行逻辑：解析票据 → 连接 → 解码显示，浮层每 200 ms 刷新。
 //!
-//! `--no-pin` 时完全不碰公钥记录（冒烟测试依赖这一点）；`--exit-after-first-frame`
-//! 在第一帧确认渲染后打印 `FIRST_FRAME <毫秒>` 并以 0 退出。
+//! `--no-pin` 时完全不碰公钥记录（冒烟测试依赖这一点）；连接建立后立刻在
+//! 标准输出打印 `CONNECTED`（裁决 R34，冒烟测试靠它确认建链）；
+//! `--exit-after-first-frame` 在第一帧确认渲染后打印 `FIRST_FRAME <毫秒>`
+//! 并以 0 退出。
 //!
 //! 线程与等待纪律与被控端一致（见 [`crate::controlled`]）：界面线程托管共用
 //! [`crate::controlled::UiHost`]。接收管线的句柄由所有者直接持有（收尾的
@@ -65,8 +67,10 @@ pub fn relay_mode_for(ticket: &Ticket) -> RelayOpt {
 
 /// 主控端入口：解票据、备好 pin、起界面、建运行时、跑主流程。
 pub fn run(opts: ControllerOpts) -> Result<(), AppError> {
-    // 1. 票据解析错误走 AppError::Connect(Ticket(..))。
-    let ticket = Ticket::decode_from_string(&opts.ticket)
+    // 1. 票据解析错误走 AppError::Connect(Ticket(..))。票据文本常从聊天窗口
+    //    粘贴而来，引号里带首尾空白或换行：先 trim 再解码（评审 A-M5），
+    //    错误文本与退出码不变。
+    let ticket = Ticket::decode_from_string(opts.ticket.trim())
         .map_err(|e| AppError::Connect(ConnectError::Ticket(e)))?;
     // 2. pin 标签 = 节点公钥的 JSON 字符串形式（pin 文件里的形式）。
     let label = serde_json::to_string(&ticket.addr.id)
@@ -147,6 +151,11 @@ async fn flow(
         }
     };
     let session = Arc::new(session);
+    // 裁决 R34：连接一建立就打印 `CONNECTED` 并立刻刷新（冒烟测试等这一行
+    // 确认建链，不猜固定宽限）；标准输出只承载协议行
+    // （TICKET / CONNECTED / FIRST_FRAME）。
+    println!("CONNECTED");
+    let _ = std::io::stdout().flush();
 
     // 6. 按协商出的编码尺寸调整窗口，建解码器和 presenter，启动接收管线。
     let welcome = session.welcome();

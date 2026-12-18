@@ -42,6 +42,10 @@ const RENEW_AHEAD: Duration = Duration::from_secs(120);
 /// 发送管线收尾等待的上界。
 const PIPELINE_JOIN_BOUND: Duration = Duration::from_secs(3);
 
+/// 界面收尾等待的上界（评审 A-M10：与 [`PIPELINE_JOIN_BOUND`] 同值，但各管
+/// 各的用途——这里是“界面线程退出事件循环”的确认窗口）。
+const UI_TEARDOWN_BOUND: Duration = Duration::from_secs(3);
+
 /// 等界面线程起好的上界。
 const UI_START_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -97,7 +101,7 @@ pub fn run(opts: ControlledOpts) -> Result<(), AppError> {
     // 每条退出路径都以“请求界面退出并限时确认”收尾（with_ui_teardown）。
     runtime.block_on(with_ui_teardown(
         &host,
-        PIPELINE_JOIN_BOUND,
+        UI_TEARDOWN_BOUND,
         flow(opts, &host, window, requests_rx, current_ticket),
     ))
     // 运行时在这里（调用方线程上）销毁；界面看护线程随进程结束。
@@ -187,8 +191,10 @@ async fn flow(
                 tracing::warn!(reason = ?reason, "拒绝了主控端");
                 continue;
             }
-            // 所有者只在无会话时接受，Busy 不可能发生。
+            // 所有者只在无会话时接受，Busy 不应发生；仍按计划把原因写进状态
+            // 行（与 Rejected 一致），再继续等待。
             Ok(AcceptOutcome::Busy) => {
+                window.set_status("主控端被拒绝：控制器已在会话中（Busy）".into());
                 tracing::warn!("接受到 Busy 结果（不应发生），继续等待");
                 continue;
             }

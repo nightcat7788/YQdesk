@@ -27,7 +27,7 @@ use yq_core::protocol::{Capabilities, Codec};
 use yq_core::stats::{Samples, StageStat};
 use yq_core::ticket::Ticket;
 use yq_core::transport::controller::{ControllerSession, connect_controller};
-use yq_core::transport::{EndpointConfig, RelayOpt, build_endpoint};
+use yq_core::transport::{EndpointConfig, NodeEndpoint, RelayOpt, build_endpoint};
 use yq_platform_windows::dpi::enable_per_monitor_v2;
 use yq_platform_windows::gpu::Gpu;
 use yq_platform_windows::media::controller_decoder;
@@ -130,7 +130,21 @@ async fn session_run(ticket: Ticket, args: ControllerArgs) -> Result<(), String>
     })
     .await
     .map_err(|e| format!("building the endpoint: {e}"))?;
+    // 评审 A-M3：无论哪条路径退出，收尾都有界关闭端点——先算出结果，再关
+    // 端点，最后交回（作用域级 finally）。
+    #[allow(clippy::let_and_return)] // 有意的“先收尾、后交回”结构
+    let outcome = connect_and_measure(&node, ticket, args).await;
+    crate::close_endpoint(&node).await;
+    outcome
+}
 
+/// The session itself: dial, measure, shut the UI down. The endpoint is
+/// closed bounded by `session_run` after this returns.
+async fn connect_and_measure(
+    node: &NodeEndpoint,
+    ticket: Ticket,
+    args: ControllerArgs,
+) -> Result<(), String> {
     let caps = Capabilities {
         codecs: vec![Codec::H264.as_u8()],
         max_width: 3840,
@@ -138,13 +152,10 @@ async fn session_run(ticket: Ticket, args: ControllerArgs) -> Result<(), String>
     };
     let t0 = monotonic_ns();
     let session = Arc::new(
-        connect_controller(&node, &ticket, caps, 0, None)
+        connect_controller(node, &ticket, caps, 0, None)
             .await
             .map_err(|e| format!("connecting: {e}"))?,
     );
-    // The endpoint must outlive everything (dropping the last handle
-    // closes it); `node` stays in scope for the whole run.
-    let _endpoint_alive = &node;
 
     let welcome = session.welcome();
     tracing::info!(
@@ -299,6 +310,8 @@ async fn run_measurement(
     let duration = Duration::from_secs(m.args.seconds);
     let mut rtt_ms = Samples::new();
     let mut clock_established: Option<Instant> = None;
+    // 同一时刻的本进程单调钟读数（ns）：与迹的捕获时刻（换算到本钟）比较用。
+    let mut clock_established_ns: Option<u64> = None;
     let mut offset_ns: Option<i64> = None;
     loop {
         let clock = session.clock();
@@ -309,6 +322,7 @@ async fn run_measurement(
             offset_ns = clock.offset_ns;
             if clock_established.is_none() {
                 clock_established = Some(Instant::now());
+                clock_established_ns = Some(monotonic_ns());
             }
         }
         if started.elapsed() >= duration {
@@ -366,6 +380,7 @@ async fn run_measurement(
         offset_ns: offset_ns.or(clock.offset_ns),
         rtt_ms: &rtt_ms,
         clock_established,
+        clock_established_ns,
         stopped_at,
         route: m.route,
         exclusion_note: m.exclusion_note,
@@ -408,6 +423,10 @@ struct ReportInput<'a> {
     offset_ns: Option<i64>,
     rtt_ms: &'a Samples,
     clock_established: Option<Instant>,
+    /// The process-monotonic readout taken at `clock_established` (the two
+    /// are recorded at the same moment); capture times are compared against
+    /// it after conversion to this clock.
+    clock_established_ns: Option<u64>,
     stopped_at: Instant,
     route: ImportRoute,
     exclusion_note: &'a str,
@@ -503,22 +522,53 @@ fn build_report(input: ReportInput<'_>) -> Report {
     ];
     let mut notes = notes;
     if clock_included != input.traces.len() {
+        // 评审 A-M1：被剔除的原因有两个，备注要都说出来。
         notes.push(format!(
-            "clock estimate missing on {} of {} traces; excluded from \
-             glass_to_glass_ms and capture_to_recv_ms",
+            "{} of {} traces excluded from glass_to_glass_ms and capture_to_recv_ms: \
+             the clock estimate was missing or the frame was not confirmed rendered \
+             within 200 ms",
             input.traces.len() - clock_included,
             input.traces.len(),
         ));
     }
-    notes.push(match input.clock_established {
-        Some(established) if input.stopped_at.duration_since(established).as_secs_f64() >= 0.5 => {
-            let secs = input.stopped_at.duration_since(established).as_secs_f64();
-            format!(
-                "fps: {:.1} (traces / seconds since the clock estimate existed)",
-                input.traces.len() as f64 / secs,
-            )
-        }
-        _ => "fps: n/a (no usable clock estimate window)".to_string(),
+    // 评审 A4：按迹数统计的 fps 只数“捕获时刻不早于时钟估计时刻”的迹
+    // （捕获换算到本钟要减 offset；估计时刻之前的迹本就没有可用的时钟
+    // 偏移），分母用同一窗口；门槛（--check）引用的是 frame_interval_ms
+    // 中位数推出的 fps，两个数都印、各自标明用途。
+    notes.push(
+        match (
+            input.clock_established,
+            input.clock_established_ns,
+            input.offset_ns,
+        ) {
+            (Some(established), Some(established_ns), Some(offset))
+                if input.stopped_at.duration_since(established).as_secs_f64() >= 0.5 =>
+            {
+                let secs = input.stopped_at.duration_since(established).as_secs_f64();
+                let counted = input
+                    .traces
+                    .iter()
+                    .filter(|trace| {
+                        (trace.capture_ns as i128) - (offset as i128) >= established_ns as i128
+                    })
+                    .count();
+                format!(
+                    "fps (trace count, captures at/after the clock-estimate instant): \
+                     {:.1} ({} traces / {secs:.1} s)",
+                    counted as f64 / secs,
+                    counted,
+                )
+            }
+            _ => "fps (trace count): n/a (no usable clock estimate window)".to_string(),
+        },
+    );
+    notes.push(match frame_interval.percentile(50.0) {
+        Some(ms) if ms > 0.0 => format!(
+            "fps (1000 / frame_interval_ms median): {:.1} — the --check gate uses \
+             the frame-interval one",
+            1000.0 / ms,
+        ),
+        _ => "fps (frame_interval_ms median): n/a (no frame-interval samples)".to_string(),
     });
 
     Report {
@@ -561,7 +611,13 @@ fn primary_display_note() -> String {
 }
 
 /// Shuts the UI thread down under a bound: `UiThread::join` itself cannot
-/// time out, so it runs on a waiter thread this function polls.
+/// time out, so it runs on a waiter thread this function polls. The poll
+/// blocks this `block_on` thread for up to 10 s — acceptable here and only
+/// here (review A-M4) because this is the very end of the run: the
+/// receiver is already joined, the report already written, and no async
+/// work is pending on this thread, so nothing can be starved by the
+/// sleeps; the blocking-wait discipline is not being bent for the steady
+/// state.
 fn shutdown_ui(ui: UiThread) -> Result<(), String> {
     ui.shutdown();
     let waiter = std::thread::spawn(move || ui.join());

@@ -1,8 +1,8 @@
 //! `yq-app-desktop` 进程入口：先开 DPI 感知（必须在任何窗口之前），再起日志
 //! （标准错误 + `data_dir()/yqdesk.log`），解析命令行后分发到被控端/主控端。
 //!
-//! 标准输出只承载协议行（`TICKET …`、`FIRST_FRAME …`）；日志与人为消息一律
-//! 走标准错误。`run` 返回 `Err` 时打印错误并以非 0 退出码结束。
+//! 标准输出只承载协议行（`TICKET …`、`CONNECTED`、`FIRST_FRAME …`）；日志与
+//! 人为消息一律走标准错误。`run` 返回 `Err` 时打印错误并以非 0 退出码结束。
 
 use clap::Parser as _;
 use tracing_subscriber::EnvFilter;
