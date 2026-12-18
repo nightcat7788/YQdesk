@@ -15,12 +15,31 @@
 #   1 - the build failed, a command failed for a non-threshold reason,
 #       or a --check command missed its threshold
 #
+# -BuildOnly stops after the release build (exit 0 when it succeeded): it
+# exercises the script's plumbing - cargo lookup, build, logging - without
+# running a single measurement.
+#
 # Example (repo root):
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\run-phase1a-bench.ps1
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\run-phase1a-bench.ps1 -BuildOnly
 #
 # ASCII only, no BOM (PowerShell 5.1 reads it under the system code page).
 
+param([switch]$BuildOnly)
+
 $ErrorActionPreference = "Stop"
+
+# A shell started by a tool can carry the user PATH entry unexpanded
+# (%USERPROFILE%\.cargo\bin, literally); PowerShell does not expand it, so
+# cargo would not be found. Put the cargo bin directory in front explicitly.
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+$cargoBin = Join-Path $cargoHome "bin"
+$cargoExe = Join-Path $cargoBin "cargo.exe"
+if (-not (Test-Path $cargoExe)) {
+    Write-Host "FAILED: cargo.exe not found at $cargoExe (set CARGO_HOME, or add cargo to PATH)."
+    exit 1
+}
+$env:PATH = "$cargoBin;$env:PATH"
 
 # Resolve everything from the script's own location, not the caller's
 # current directory, and run from the repo root so the relative --out
@@ -40,13 +59,16 @@ New-Item -ItemType Directory -Force -Path $logsDir | Out-Null
 
 $exe = Join-Path $repoRoot "target\release\yq-bench.exe"
 
-# Runs one yq-bench command through cmd so its stderr is merged into the
-# piped stdout (one reader, no deadlock), streams every line to the
+# Runs one command through cmd so its stderr is merged into the piped
+# stdout (one reader, no deadlock, and under $ErrorActionPreference = "Stop"
+# no stderr line of a native command can become a terminating error when
+# this script's own stderr is redirected), streams every line to the
 # console as it arrives, and keeps the same lines in a log file. Returns
 # the command's exit code (cmd /c passes it through).
-function Invoke-BenchCommand {
+function Invoke-Logged {
     param(
         [string]$Name,
+        [string]$FileName,
         [string[]]$CommandArguments,
         [string]$LogPath
     )
@@ -58,7 +80,7 @@ function Invoke-BenchCommand {
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $env:ComSpec
-    $psi.Arguments = '/d /s /c ""' + $exe + '" ' + ($CommandArguments -join ' ') + ' 2>&1"'
+    $psi.Arguments = '/d /s /c ""' + $FileName + '" ' + ($CommandArguments -join ' ') + ' 2>&1"'
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.WorkingDirectory = $repoRoot
@@ -81,7 +103,7 @@ function Invoke-BenchCommand {
     $elapsed = [math]::Round($stopwatch.Elapsed.TotalSeconds, 1)
 
     $logContent = New-Object System.Collections.Generic.List[string]
-    $logContent.Add("# command: $exe $($CommandArguments -join ' ')")
+    $logContent.Add("# command: $FileName $($CommandArguments -join ' ')")
     $logContent.Add("# started: $startedAt")
     $logContent.Add("# exit code: $exitCode")
     $logContent.Add("# elapsed: $elapsed s")
@@ -96,21 +118,23 @@ function Invoke-BenchCommand {
 
 # --- build ----------------------------------------------------------------
 
-Write-Host ""
-Write-Host "==> cargo build --release -p yq-bench -p yq-app-desktop"
-$buildStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-& cargo build --release -p yq-bench -p yq-app-desktop
-$buildExit = $LASTEXITCODE
-$buildStopwatch.Stop()
+$buildExit = Invoke-Logged -Name "cargo build --release -p yq-bench -p yq-app-desktop" `
+    -FileName $cargoExe -CommandArguments @("build", "--release", "-p", "yq-bench", "-p", "yq-app-desktop") `
+    -LogPath (Join-Path $logsDir "0-build.log")
 if ($buildExit -ne 0) {
-    Write-Host ("FAILED: cargo build --release -p yq-bench -p yq-app-desktop (exit code {0}, {1} s)" -f $buildExit, [math]::Round($buildStopwatch.Elapsed.TotalSeconds, 1))
+    Write-Host "FAILED: cargo build --release -p yq-bench -p yq-app-desktop (exit code $buildExit)"
     exit 1
 }
-Write-Host ("-- build ok ({0} s)" -f [math]::Round($buildStopwatch.Elapsed.TotalSeconds, 1))
 
 if (-not (Test-Path $exe)) {
     Write-Host "FAILED: $exe is missing after a successful build."
     exit 1
+}
+
+if ($BuildOnly) {
+    Write-Host ""
+    Write-Host "Phase 1A bench: build only (-BuildOnly); no measurement was run."
+    exit 0
 }
 
 # --- the four measurement commands, in the plan's order -------------------
@@ -146,7 +170,7 @@ $anyCommandFailed = $false
 
 foreach ($cmd in $commands) {
     $logPath = Join-Path $logsDir $cmd.Log
-    $exitCode = Invoke-BenchCommand -Name $cmd.Name -CommandArguments $cmd.Args -LogPath $logPath
+    $exitCode = Invoke-Logged -Name $cmd.Name -FileName $exe -CommandArguments $cmd.Args -LogPath $logPath
     if ($exitCode -eq 0) {
         $status = "OK"
     } elseif ($cmd.Check -and $exitCode -eq 1) {
