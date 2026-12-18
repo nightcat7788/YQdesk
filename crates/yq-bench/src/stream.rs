@@ -78,9 +78,9 @@ pub struct StreamOpts {
 pub fn run_stream(opts: StreamOpts) -> Result<Report, String> {
     let load = load_note(opts.skip_quiet_window);
     let bench_exe = resolve_bench_exe()?;
-    let work = make_work_dir()?;
-    let ticket = work.join("ticket.txt");
-    let child_report = work.join("controller-report.json");
+    let work = WorkDirGuard::create()?;
+    let ticket = work.path().join("ticket.txt");
+    let child_report = work.path().join("controller-report.json");
     create_parent_dirs(&opts.out)?;
 
     let wait_cap = Duration::from_secs(opts.seconds + 60);
@@ -126,10 +126,13 @@ pub fn run_stream(opts: StreamOpts) -> Result<Report, String> {
     let text = std::fs::read_to_string(&child_report)
         .map_err(|e| format!("reading {}: {e}", child_report.display()))?;
     let child = parse_report_json(&text)?;
+    // Nothing rendered means no measurement happened (review A1): a
+    // frameless report must fail the run instead of landing where the
+    // results document looks. `--check` semantics stay as they are.
+    ensure_stage_measured(&child, "glass_to_glass_ms")?;
     let report = final_stream_report(&child, &opts)?;
 
     write_json(&opts.out, &report).map_err(|e| format!("writing {}: {e}", opts.out.display()))?;
-    let _ = std::fs::remove_dir_all(&work);
     Ok(report)
 }
 
@@ -152,23 +155,24 @@ fn final_stream_report(child: &Value, opts: &StreamOpts) -> Result<Report, Strin
     })
 }
 
-/// The `load` note: `YQ_BENCH_LOAD_NOTE` wins (it is also how the parent
-/// hands the note to the children); otherwise the plan's three cases.
+/// The `load` note text, *without* the `load: ` prefix: the controller
+/// child adds that single prefix when it writes the report (prefixing here
+/// too is what produced `load: load: …`, review A2). `YQ_BENCH_LOAD_NOTE`
+/// wins (it is also how the parent hands this text to the children);
+/// otherwise the plan's three cases.
 pub(crate) fn load_note(skip_quiet_window: bool) -> String {
     if let Ok(override_note) = std::env::var("YQ_BENCH_LOAD_NOTE") {
-        return format!("load: {override_note}");
+        return override_note;
     }
-    let inner = if skip_quiet_window {
-        "quiet window skipped".to_string()
-    } else {
-        match wait_for_quiet_window(QUIET_CAP) {
-            QuietOutcome::Quiet { since } => {
-                format!("quiet window since unix_ms {}", unix_ms_of(since))
-            }
-            QuietOutcome::TimedOut => "measured under concurrent load".to_string(),
+    if skip_quiet_window {
+        return "quiet window skipped".to_string();
+    }
+    match wait_for_quiet_window(QUIET_CAP) {
+        QuietOutcome::Quiet { since } => {
+            format!("quiet window since unix_ms {}", unix_ms_of(since))
         }
-    };
-    format!("load: {inner}")
+        QuietOutcome::TimedOut => "measured under concurrent load".to_string(),
+    }
 }
 
 fn unix_ms_of(t: SystemTime) -> u128 {
@@ -210,7 +214,26 @@ fn is_bench_exe(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_bench_exe;
+    use super::{ensure_stage_measured, resolve_bench_exe};
+    use serde_json::json;
+
+    /// A frameless child report must fail the scenario (review A1): the
+    /// measurement stage missing, or present with `count == 0`, both mean
+    /// nothing rendered and no measurement happened.
+    #[test]
+    fn a_frameless_child_report_fails_the_run() {
+        // No stages array at all.
+        assert!(ensure_stage_measured(&json!({}), "glass_to_glass_ms").is_err());
+        // The stage is absent (only an unrelated one exists).
+        let child = json!({"stages": [{"name": "decode_ms", "unit": "ms", "count": 3}]});
+        assert!(ensure_stage_measured(&child, "glass_to_glass_ms").is_err());
+        // The stage exists with count == 0.
+        let child = json!({"stages": [{"name": "glass_to_glass_ms", "unit": "ms", "count": 0}]});
+        assert!(ensure_stage_measured(&child, "glass_to_glass_ms").is_err());
+        // Measured: passes.
+        let child = json!({"stages": [{"name": "glass_to_glass_ms", "unit": "ms", "count": 42}]});
+        assert!(ensure_stage_measured(&child, "glass_to_glass_ms").is_ok());
+    }
 
     /// Under `cargo test` the current executable is the test harness
     /// (`<target>/debug/build/yq-bench/<hash>/out/<name>-<hash>.exe`),
@@ -237,12 +260,35 @@ mod tests {
 }
 
 /// A unique scratch directory under the system temp dir for tickets and
-/// child reports; removed again (best effort) at the end of a run.
-pub(crate) fn make_work_dir() -> Result<PathBuf, String> {
-    let dir =
-        std::env::temp_dir().join(format!("yq-bench-{}-{}", std::process::id(), unix_ms_now(),));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-    Ok(dir)
+/// child reports. Its `Drop` removes it best-effort on every path — a run
+/// that fails mid-way must not leave the ticket file behind (review
+/// A-M7); success keeps its explicit error handling, failure simply
+/// propagates and the guard cleans up on the way out.
+pub(crate) struct WorkDirGuard {
+    path: PathBuf,
+}
+
+impl WorkDirGuard {
+    /// Creates the directory (it must exist before the children are
+    /// spawned into it).
+    pub(crate) fn create() -> Result<Self, String> {
+        let path =
+            std::env::temp_dir()
+                .join(format!("yq-bench-{}-{}", std::process::id(), unix_ms_now(),));
+        std::fs::create_dir_all(&path).map_err(|e| format!("creating {}: {e}", path.display()))?;
+        Ok(Self { path })
+    }
+
+    /// The directory to put the ticket file and the child reports into.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for WorkDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }
 
 pub(crate) fn create_parent_dirs(path: &Path) -> Result<(), String> {
@@ -397,6 +443,32 @@ pub(crate) fn keep_stages(child: &Value, keep: &[&str]) -> Result<Vec<StageStat>
         }
     }
     Ok(out)
+}
+
+/// Fails the scenario when the child report does not carry `name`, or
+/// carries it with `count == 0` (review A1): nothing rendered means no
+/// measurement happened, and such a report must never be written out.
+pub(crate) fn ensure_stage_measured(child: &Value, name: &str) -> Result<(), String> {
+    let stages = child
+        .get("stages")
+        .and_then(Value::as_array)
+        .ok_or("the child report has no stages array")?;
+    let stage = stages
+        .iter()
+        .find(|stage| stage.get("name").and_then(Value::as_str) == Some(name))
+        .ok_or_else(|| {
+            format!("the child report has no {name} stage: nothing was rendered, no measurement happened")
+        })?;
+    let count = stage
+        .get("count")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("the {name} stage has no count"))?;
+    if count == 0 {
+        return Err(format!(
+            "the {name} stage has count 0: nothing was rendered, no measurement happened"
+        ));
+    }
+    Ok(())
 }
 
 /// One stage's p50 value (first-frame aggregation reads the per-run

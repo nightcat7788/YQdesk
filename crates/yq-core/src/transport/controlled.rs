@@ -3,13 +3,18 @@
 //!
 //! [`accept_controller`] waits for a controller, reads its `Hello`, checks
 //! version, token, codec support and the busy flag, and answers `Welcome`,
-//! `Busy` or `Reject`. On success it returns a [`ControlledSession`] that owns
-//! the control streams: a background task answers `Ping` with `Pong` for clock
-//! sync and fans every other incoming message out to subscribers, another
-//! drains outgoing messages onto the wire. Video frames go out as one
-//! unidirectional stream per frame, handed out via
-//! [`ControlledSession::open_video`].
+//! `Busy` or `Reject`. The whole handshake — the peer's QUIC connect
+//! (`Incoming::accept`) through the `hello_verdict` result — runs under one
+//! [`HANDSHAKE_TIMEOUT`] bound, so a peer that connects and then sends
+//! nothing (or a partial frame) cannot park the accept loop forever; the
+//! bound is injectable through [`accept_controller_within`]. On success it
+//! returns a [`ControlledSession`] that owns the control streams: a
+//! background task answers `Ping` with `Pong` for clock sync and fans every
+//! other incoming message out to subscribers, another drains outgoing
+//! messages onto the wire. Video frames go out as one unidirectional stream
+//! per frame, handed out via [`ControlledSession::open_video`].
 
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use iroh::endpoint::{Connection, RecvStream, SendStream, StoppedError, VarInt, WriteError};
@@ -26,6 +31,14 @@ use crate::transport::NodeEndpoint;
 
 /// How long [`accept_controller`] waits for a controller to connect at all.
 pub const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the whole handshake may take, from the peer's QUIC connect
+/// (`Incoming::accept`) through the `hello_verdict` result: the inner
+/// `ACCEPT_TIMEOUT` and `HELLO_STREAM_TIMEOUT` bounds do not cover a peer
+/// that connects, then sends nothing or a partial control frame — without
+/// this bound anyone who knows the controlled node id (it is in every
+/// ticket) could hold the accept loop until the app restarts.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How long the handshake waits for the controller's first bidirectional
 /// stream after the QUIC connection is up.
@@ -95,6 +108,23 @@ pub async fn accept_controller(
     offer: VideoOffer,
     busy: bool,
 ) -> Result<AcceptOutcome, AcceptError> {
+    accept_controller_within(node, token, offer, busy, HANDSHAKE_TIMEOUT).await
+}
+
+/// [`accept_controller`] with an injectable handshake bound (tests use a
+/// short one). One timeout covers everything from the peer's QUIC connect
+/// (`Incoming::accept`) through the `hello_verdict` result; the existing
+/// inner bounds and their more specific messages stay as they are. On
+/// expiry the connection — once it exists — is closed the same way the
+/// other handshake paths close it, and [`AcceptError::Transport`] names the
+/// bound.
+pub async fn accept_controller_within(
+    node: &NodeEndpoint,
+    token: [u8; 32],
+    offer: VideoOffer,
+    busy: bool,
+    handshake_timeout: Duration,
+) -> Result<AcceptOutcome, AcceptError> {
     let incoming = match tokio::time::timeout(ACCEPT_TIMEOUT, node.endpoint.accept()).await {
         Ok(Some(incoming)) => incoming,
         Ok(None) => return Err(AcceptError::Transport("the endpoint is closed".into())),
@@ -103,29 +133,53 @@ pub async fn accept_controller(
     let accepting = incoming
         .accept()
         .map_err(|e| AcceptError::Transport(e.to_string()))?;
-    let conn = accepting
-        .await
-        .map_err(|e| AcceptError::Transport(e.to_string()))?;
 
-    let (mut send, mut recv) =
-        match tokio::time::timeout(HELLO_STREAM_TIMEOUT, conn.accept_bi()).await {
-            Ok(Ok(streams)) => streams,
-            Ok(Err(e)) => return Err(AcceptError::Transport(e.to_string())),
+    // The connection handle lands here as soon as the QUIC handshake
+    // completes, so the expiry path below can still close it explicitly
+    // (dropping the last handle would close ungracefully instead).
+    let conn_slot = Arc::new(OnceLock::new());
+    let handshake = async {
+        let conn = accepting
+            .await
+            .map_err(|e| AcceptError::Transport(e.to_string()))?;
+        let _ = conn_slot.set(conn.clone());
+
+        let (mut send, mut recv) =
+            match tokio::time::timeout(HELLO_STREAM_TIMEOUT, conn.accept_bi()).await {
+                Ok(Ok(streams)) => streams,
+                Ok(Err(e)) => return Err(AcceptError::Transport(e.to_string())),
+                Err(_) => {
+                    conn.close(0u32.into(), b"bye");
+                    return Err(AcceptError::Transport(format!(
+                        "no control stream within {HELLO_STREAM_TIMEOUT:?}"
+                    )));
+                }
+            };
+
+        let verdict = hello_verdict(&conn, &mut send, &mut recv, token, &offer, busy).await;
+        Ok((verdict, conn, send, recv))
+    };
+    let (verdict, conn, mut send, recv) =
+        match tokio::time::timeout(handshake_timeout, handshake).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(e)) => return Err(e),
             Err(_) => {
-                conn.close(0u32.into(), b"bye");
+                if let Some(conn) = conn_slot.get() {
+                    conn.close(0u32.into(), b"bye");
+                }
                 return Err(AcceptError::Transport(format!(
-                    "no control stream within {HELLO_STREAM_TIMEOUT:?}"
+                    "the handshake (QUIC connect through the Hello exchange) did not \
+                     complete within {handshake_timeout:?}"
                 )));
             }
         };
 
-    let (capabilities, permission) =
-        match hello_verdict(&conn, &mut send, &mut recv, token, &offer, busy).await {
-            Verdict::Accept(capabilities, permission) => (capabilities, permission),
-            Verdict::Reject(reason) => return Ok(AcceptOutcome::Rejected(reason)),
-            Verdict::Busy => return Ok(AcceptOutcome::Busy),
-            Verdict::Broken(e) => return Err(e),
-        };
+    let (capabilities, permission) = match verdict {
+        Verdict::Accept(capabilities, permission) => (capabilities, permission),
+        Verdict::Reject(reason) => return Ok(AcceptOutcome::Rejected(reason)),
+        Verdict::Busy => return Ok(AcceptOutcome::Busy),
+        Verdict::Broken(e) => return Err(e),
+    };
 
     let welcome = ControlMessage::Welcome {
         version: PROTOCOL_VERSION,

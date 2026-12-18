@@ -1,10 +1,15 @@
 //! The whole media path in one process over loopback: real desktop capture,
 //! hardware encode, the `yq-core` sender/receiver pipelines, hardware decode
 //! and a fake presenter, measured end to end. Needs an unlocked desktop with
-//! a real display adapter, so it is ignored by default; run with
-//! `cargo test -p yq-platform-windows --test in_process_loop -- --ignored --nocapture`.
+//! a real display adapter, so it is ignored by default.
+//!
+//! A release test: its two numbers (at least 200 frames in 5 s, glass-to-glass
+//! p50 under 30 ms) are release numbers. In a debug build the real encoder
+//! takes 35-80 ms per 1080p frame on the reference machine and no pipeline can
+//! reach them. Run with
+//! `cargo test --release -p yq-platform-windows --test in_process_loop -- --ignored --nocapture`.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use yq_core::media::recv::{ReceiverConfig, run_receiver};
 use yq_core::media::send::{SenderConfig, run_sender};
@@ -47,14 +52,18 @@ async fn real_media_loop_over_loopback() {
     .unwrap();
 
     // 跑 5 秒：tick 同步重绘让桌面内容一直在变，采集端才有帧可抓。
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // 每次 sleep(16ms) 会在 Windows 上落到下一个系统时钟节拍（实测约 29 ms，
+    // 只能驱动 34 Hz）；对着第 n 个 16 ms 时刻等待，长期平均才是 60 Hz。
+    let start = tokio::time::Instant::now();
     let mut frame_no = 0u32;
-    while Instant::now() < deadline {
+    while start.elapsed() < Duration::from_secs(5) {
         anim.tick(frame_no);
         anim.pump_events();
         frame_no += 1;
-        tokio::time::sleep(Duration::from_millis(16)).await;
+        let next = start + Duration::from_millis(16) * frame_no;
+        tokio::time::sleep_until(next).await;
     }
+    eprintln!("in-process loop: {frame_no} animation ticks in 5 s");
 
     let traces = receiver.drain_traces();
     assert!(traces.len() >= 200, "only {} frames in 5 s", traces.len());

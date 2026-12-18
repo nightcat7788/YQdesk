@@ -58,12 +58,13 @@ const MAX_RTT_NS: i128 = 1_000_000_000;
 ///
 /// `t1`/`t4` are controller-clock timestamps (Ping sent, Pong received) and
 /// `t2`/`t3` are controlled-clock timestamps (Ping received, Pong sent). The
-/// exchange is rejected when the reply precedes the request or the round trip
-/// exceeds one second.
+/// exchange is rejected when the reply precedes the request, the round trip
+/// is negative or exceeds one second, or the computed offset does not fit
+/// `i64` — a fabricated sample is rejected, never wrapped.
 pub fn estimate_offset(t1: u64, t2: u64, t3: u64, t4: u64) -> Result<ClockSample, ClockError> {
     // u64 differences can exceed i64 in principle, so the whole computation
-    // runs in i128; the rejection rules below keep the accepted results well
-    // inside i64/u64 for any genuine exchange.
+    // runs in i128; the two try_from conversions below reject any sample
+    // whose offset or rtt leaves i64/u64 instead of wrapping it.
     let (t1, t2, t3, t4) = (t1 as i128, t2 as i128, t3 as i128, t4 as i128);
     if t4 < t1 || t3 < t2 {
         return Err(ClockError);
@@ -73,10 +74,13 @@ pub fn estimate_offset(t1: u64, t2: u64, t3: u64, t4: u64) -> Result<ClockSample
         return Err(ClockError);
     }
     let offset = ((t2 - t1) + (t3 - t4)) / 2; // i128 division truncates toward zero
-    Ok(ClockSample {
-        offset_ns: offset as i64,
-        rtt_ns: rtt as u64,
-    })
+    // 伪造的样本（三个拒绝规则都挡不住的那种）可以把 offset 推出 i64；
+    // 溢出就拒绝这个样本，而不是悄悄回绕。
+    let offset_ns = i64::try_from(offset).map_err(|_| ClockError)?;
+    // 同样的坑在 rtt 上：受控端耗时反而更长（伪造样本或漂移下的坏样本）
+    // 会得到负的 rtt，`as u64` 会回绕成巨大的正数——同样拒绝。
+    let rtt_ns = u64::try_from(rtt).map_err(|_| ClockError)?;
+    Ok(ClockSample { offset_ns, rtt_ns })
 }
 
 /// How many recent samples [`ClockSync`] retains.
@@ -142,6 +146,31 @@ impl ClockSync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fabricated_pong_with_huge_controlled_stamps_is_rejected_not_wrapped() {
+        // t1=0、t2=t3=u64::MAX、t4 很小：三条拒绝规则（t4>=t1、t3>=t2、rtt
+        // 不超 1s）全部通过，但 offset ≈ 2^64 远超 i64。样本必须被拒绝，
+        // 而不是 `as i64` 回绕成一个看似正常的值。
+        let t4 = 1_000u64; // rtt = t4 - (t3 - t2) = t4，不超 1s
+        let sample = estimate_offset(0, u64::MAX, u64::MAX, t4);
+        assert!(
+            sample.is_err(),
+            "a wrapped offset sample must be rejected, got {sample:?}"
+        );
+    }
+
+    #[test]
+    fn negative_rtt_sample_is_rejected_not_wrapped() {
+        // t4−t1 = 1000 而 t3−t2 = 5000：rtt = −4000。三条拒绝规则都挡不住
+        // （rtt 只查上界），`as u64` 会把它回绕成巨大的正数。offset 在这个
+        // 例子恰好是 0（挑明：拒绝来自 rtt 的 try_from），样本必须整体被拒。
+        let sample = estimate_offset(2_000, 0, 5_000, 3_000);
+        assert!(
+            sample.is_err(),
+            "a negative-rtt sample must be rejected, got {sample:?}"
+        );
+    }
 
     #[test]
     fn monotonic_ns_at_maps_onto_the_same_timeline_and_saturates() {

@@ -32,6 +32,13 @@ pub enum RejectReason {
     NoCommonCodec,
 }
 
+/// The controller-side counters reported back to the sender.
+///
+/// Field semantics: `decoded` counts only frames that produced a presented
+/// texture. Decoder `Ok(None)` results, keyframe-wait skips and payload
+/// errors other than `Late` are counted nowhere, so the identity
+/// `received == decoded + dropped_stale + late` holds only for stretches in
+/// which nothing was skipped. Plan C's loss accounting depends on this.
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ReceiverReport {
     pub received: u64,
@@ -54,7 +61,10 @@ pub struct SenderStats {
 /// Append-only: never renumber, only add at the end. Peers that only know a
 /// prefix of these variants stay compatible: unknown bodies decode to
 /// [`ControlReadError::Unknown`] and are skipped.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+///
+/// `Debug` is hand-written (see the impl below): the derived one prints
+/// `Hello`'s token.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlMessage {
     Hello {
         version: u16,
@@ -88,6 +98,58 @@ pub enum ControlMessage {
     SenderStats(SenderStats),
 }
 
+/// Hand-written `Debug`: the derived one prints `Hello`'s 32-byte token — a
+/// live secret — and `Debug` output ends up in persistent logs (also through
+/// error messages that echo an unexpected reply). Every arm formats exactly
+/// as the derive did; only `Hello` shows its token as `<redacted>`.
+impl std::fmt::Debug for ControlMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Hello {
+                version,
+                capabilities,
+                permission,
+                ..
+            } => f
+                .debug_struct("Hello")
+                .field("version", version)
+                .field("token", &"<redacted>")
+                .field("capabilities", capabilities)
+                .field("permission", permission)
+                .finish(),
+            Self::Welcome {
+                version,
+                display,
+                codec,
+                width,
+                height,
+            } => f
+                .debug_struct("Welcome")
+                .field("version", version)
+                .field("display", display)
+                .field("codec", codec)
+                .field("width", width)
+                .field("height", height)
+                .finish(),
+            Self::Busy => f.write_str("Busy"),
+            Self::Reject { reason } => f.debug_struct("Reject").field("reason", reason).finish(),
+            Self::Ping { t1 } => f.debug_struct("Ping").field("t1", t1).finish(),
+            Self::Pong { t1, t2, t3 } => f
+                .debug_struct("Pong")
+                .field("t1", t1)
+                .field("t2", t2)
+                .field("t3", t3)
+                .finish(),
+            Self::KeyframeRequest { after_seq } => f
+                .debug_struct("KeyframeRequest")
+                .field("after_seq", after_seq)
+                .finish(),
+            Self::ReceiverReport(report) => f.debug_tuple("ReceiverReport").field(report).finish(),
+            Self::SenderStats(stats) => f.debug_tuple("SenderStats").field(stats).finish(),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ControlReadError {
     /// The body inside the length prefix is not a known message (newer peer,
@@ -110,6 +172,16 @@ pub fn encode_control(msg: &ControlMessage) -> Result<Vec<u8>, WireError> {
     Ok(frame)
 }
 
+/// Decodes one in-hand `[u32 little-endian length][bincode body]` control
+/// frame.
+///
+/// Errors: a frame shorter than the length prefix, *or* a body whose size
+/// differs from the prefix in either direction — truncated **or** surplus
+/// bytes — maps to [`ControlReadError::Closed`]; at this layer a partial
+/// frame and a frame with extra bytes are indistinguishable, and neither is
+/// a decodable message. A prefix above [`CONTROL_MAX_LEN`] is
+/// [`ControlReadError::TooLarge`]; a right-sized body that does not decode
+/// is [`ControlReadError::Unknown`] (an unknown or newer message type).
 pub fn decode_control(frame: &[u8]) -> Result<ControlMessage, ControlReadError> {
     let Some((len_bytes, body)) = frame.split_first_chunk::<4>() else {
         return Err(ControlReadError::Closed);

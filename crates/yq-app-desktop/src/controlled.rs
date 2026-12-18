@@ -1,0 +1,550 @@
+//! 被控端运行逻辑：显示票据、等待主控端、有会话就采集编码发送；会话结束
+//! 后换新票据继续等。离开只有两条路：主窗口被关（Slint 事件循环结束），
+//! 或 UI 起来之后的致命错误（`AppError`）。
+//!
+//! 线程与等待纪律：tokio 运行时在调用方线程上建、`block_on` 跑异步主流程；
+//! 界面线程由 [`yq_platform_windows::slint_ui::spawn_ui_thread`] 提供，按钮
+//! 回调只把请求投给所有者（不在这里做异步工作）；`UiThread::join` 这类阻塞
+//! 等待放在专用的看护线程上，从不占用运行时的异步线程；所有收尾等待都有界。
+
+use std::io::Write as _;
+use std::sync::Arc;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{Notify, mpsc, watch};
+use windows::Win32::Foundation::{GetLastError, GlobalFree, HANDLE, HGLOBAL};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Ole::CF_UNICODETEXT;
+
+use yq_core::media::send::{SenderConfig, SenderSnapshot, run_sender};
+use yq_core::protocol::{Codec, DisplayInfo};
+use yq_core::ticket::{TICKET_TTL, Ticket, generate_token, new_ticket};
+use yq_core::transport::controlled::ControlledSession;
+use yq_core::transport::controlled::{AcceptError, AcceptOutcome, VideoOffer, accept_controller};
+use yq_core::transport::endpoint::{EndpointConfig, NodeEndpoint, build_endpoint};
+
+use yq_platform_windows::gpu::{Gpu, pick_render_gpu};
+use yq_platform_windows::media::controlled_media;
+use yq_platform_windows::slint_ui::{UiGlobals, UiHandle, UiThread, spawn_ui_thread};
+
+use crate::ui::MainWindowHandle;
+use crate::{AppError, ControlledOpts};
+
+/// 剩余寿齿低于这个值就换新票据（`accept_controller` 的接受窗口是 30 s，
+/// 一张临近过期的票不该被继续挂出去）。
+const RENEW_AHEAD: Duration = Duration::from_secs(120);
+
+/// 发送管线收尾等待的上界。
+const PIPELINE_JOIN_BOUND: Duration = Duration::from_secs(3);
+
+/// 界面收尾等待的上界（评审 A-M10：与 [`PIPELINE_JOIN_BOUND`] 同值，但各管
+/// 各的用途——这里是“界面线程退出事件循环”的确认窗口）。
+const UI_TEARDOWN_BOUND: Duration = Duration::from_secs(3);
+
+/// 等界面线程起好的上界。
+const UI_START_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 等界面线程把窗口句柄交回所有者的上界。
+const UI_HANDOFF_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 界面存活探测的轮询周期：探测本身是 `invoke_from_event_loop`——winit 的
+/// 代理在事件循环还活着时只把事件排队（拖模态窗口、系统挂起都不会报错），
+/// 循环终止后 `send_event` 才失败。所以它报错等价于“事件循环确实结束了”，
+/// 不是忙闲启发式。
+const WATCH_POLL: Duration = Duration::from_millis(200);
+
+/// 等待连接时的明细提示。
+const WAITING_DETAIL: &str = "把票据发给主控端；连接结束后票据会自动更换";
+
+/// 界面线程发给所有者的按钮请求。
+#[derive(Debug)]
+enum Request {
+    /// “重新生成”：作废当前票据，换新的。
+    NewTicket,
+    /// “断开”：结束当前会话（没有会话时无事可做）。
+    Disconnect,
+}
+
+/// 被控端入口：建运行时、起界面、跑主循环。阻塞等待都不在异步线程上。
+pub fn run(opts: ControlledOpts) -> Result<(), AppError> {
+    let gpu = pick_render_gpu()?;
+    let (requests_tx, requests_rx) = mpsc::unbounded_channel::<Request>();
+    // “复制”按钮在界面线程上就地取票据文本；所有者每次换票都更新这个单元格。
+    let current_ticket = Arc::new(Mutex::new(String::new()));
+    let (window_tx, window_rx) = std::sync::mpsc::channel::<MainWindowHandle>();
+
+    let host = UiHost::spawn(
+        &gpu,
+        {
+            let requests_tx = requests_tx.clone();
+            let current_ticket = Arc::clone(&current_ticket);
+            move |_globals| {
+                build_ui(requests_tx, current_ticket, window_tx).map_err(|e| e.to_string())
+            }
+        },
+        UI_START_TIMEOUT,
+    )
+    .map_err(|e| AppError::Startup(format!("界面线程：{e}")))?;
+    let window = window_rx
+        .recv_timeout(UI_HANDOFF_TIMEOUT)
+        .map_err(|_| AppError::Startup("界面线程没有交回主窗口句柄".into()))?;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| AppError::Startup(format!("tokio 运行时：{e}")))?;
+    // 每条退出路径都以“请求界面退出并限时确认”收尾（with_ui_teardown）。
+    runtime.block_on(with_ui_teardown(
+        &host,
+        UI_TEARDOWN_BOUND,
+        flow(opts, &host, window, requests_rx, current_ticket),
+    ))
+    // 运行时在这里（调用方线程上）销毁；界面看护线程随进程结束。
+}
+
+/// 主循环：建端点 →（换）票据 → 接受连接 → 串流 → 收尾换票，直到窗口关闭。
+async fn flow(
+    opts: ControlledOpts,
+    host: &UiHost,
+    window: MainWindowHandle,
+    mut requests_rx: mpsc::UnboundedReceiver<Request>,
+    current_ticket: Arc<Mutex<String>>,
+) -> Result<(), AppError> {
+    let node = build_endpoint(&EndpointConfig {
+        relay: opts.relay.clone(),
+        bind: None,
+        accept: true,
+    })
+    .await
+    .map_err(|e| AppError::Startup(format!("建立端点：{e}")))?;
+
+    window.set_status("等待主控端连接".into());
+    window.set_detail(WAITING_DETAIL.into());
+
+    let mut gone = host.gone();
+    // None 表示“下一轮必须换新票”（启动、重新生成、断开之后）。
+    let mut ticket: Option<Ticket> = None;
+    loop {
+        let must_renew = match ticket.as_ref() {
+            None => true,
+            Some(current) => ticket_remaining(current) < RENEW_AHEAD,
+        };
+        if must_renew {
+            ticket = Some(fresh_ticket(&node, &window, &current_ticket)?);
+        }
+        // must_renew 分支保证了 Some；这个分支仅为满足类型检查。
+        let Some(current) = ticket.as_ref() else {
+            return Err(AppError::Startup("内部错误：没有可用的票据".into()));
+        };
+
+        // 接受一轮回合：永远停在 accept_controller 里或会话等待里，绝不空转。
+        let offer = VideoOffer {
+            display: DisplayInfo {
+                display_id: opts.display,
+                width: opts.width,
+                height: opts.height,
+            },
+            codec: Codec::H264,
+            width: opts.width,
+            height: opts.height,
+        };
+        let outcome = tokio::select! {
+            _ = gone.changed() => return Ok(()),
+            request = requests_rx.recv() => match request {
+                // 重新生成：作废当前票据（下一轮换新并打印）。
+                Some(Request::NewTicket) => {
+                    ticket = None;
+                    continue;
+                }
+                // 没有会话可断开：按钮无事可做，继续等。
+                Some(Request::Disconnect) => continue,
+                // 请求通道关了 = 界面线程没了；gone 分支随后也会触发。
+                None => return Ok(()),
+            },
+            result = accept_controller(&node, current.token, offer, false) => result,
+        };
+
+        match outcome {
+            Err(AcceptError::Timeout) => {
+                // 没人来：快过期的票换新，否则原票继续等。
+                if ticket_remaining(current) < RENEW_AHEAD {
+                    ticket = None;
+                }
+                continue;
+            }
+            Err(AcceptError::Handshake(reason)) => {
+                tracing::warn!(reason = %reason, "一次握手失败，继续等待");
+                continue;
+            }
+            Err(AcceptError::Transport(reason)) => {
+                tracing::warn!(reason = %reason, "传输层错误，1 s 后继续等待");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+            Ok(AcceptOutcome::Rejected(reason)) => {
+                window.set_status(format!("主控端被拒绝：{reason:?}"));
+                tracing::warn!(reason = ?reason, "拒绝了主控端");
+                continue;
+            }
+            // 所有者只在无会话时接受，Busy 不应发生；仍按计划把原因写进状态
+            // 行（与 Rejected 一致），再继续等待。
+            Ok(AcceptOutcome::Busy) => {
+                window.set_status("主控端被拒绝：控制器已在会话中（Busy）".into());
+                tracing::warn!("接受到 Busy 结果（不应发生），继续等待");
+                continue;
+            }
+            Ok(AcceptOutcome::Session(session)) => {
+                window.set_status("已连接".into());
+                window.set_detail(format!(
+                    "{}x{}  H.264  {} kbit/s  display {}",
+                    opts.width, opts.height, opts.bitrate_kbps, opts.display
+                ));
+                let session = Arc::new(session);
+                match stream(session, opts.clone(), &mut gone, &mut requests_rx).await {
+                    Ok(StreamEnd::UiGone) => return Ok(()),
+                    Ok(StreamEnd::Continue) => {
+                        window.set_status("等待主控端连接".into());
+                        window.set_detail(WAITING_DETAIL.into());
+                        // 断开后换新票据（重新打印 TICKET）。
+                        ticket = None;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+}
+
+/// 串流一路会话：建媒体和发送管线，等“会话关闭 / 发送端自弃 / 两个按钮 /
+/// 界面关闭”里最早的一件，然后按序收尾。
+async fn stream(
+    session: Arc<ControlledSession>,
+    opts: ControlledOpts,
+    gone: &mut watch::Receiver<bool>,
+    requests_rx: &mut mpsc::UnboundedReceiver<Request>,
+) -> Result<StreamEnd, AppError> {
+    let media = controlled_media(
+        Codec::H264,
+        opts.width,
+        opts.height,
+        opts.bitrate_kbps,
+        120,
+        opts.display,
+        false,
+    )?;
+    let sender = run_sender(
+        Arc::clone(&session),
+        media.capture,
+        media.encoder,
+        SenderConfig {
+            codec: Codec::H264,
+            bitrate_kbps: opts.bitrate_kbps,
+            keyframe_interval: 120,
+        },
+    )
+    .map_err(|e| AppError::Startup(format!("发送管线：{e}")))?;
+
+    let mut snapshot = sender.snapshot.clone();
+    let end = tokio::select! {
+        _ = gone.changed() => StreamEnd::UiGone,
+        _ = session.wait_closed() => StreamEnd::Continue,
+        request = requests_rx.recv() => match request {
+            // 断开和重新生成在这里是同一件事：结束会话，外层换票。
+            Some(Request::NewTicket) | Some(Request::Disconnect) => StreamEnd::Continue,
+            None => StreamEnd::UiGone,
+        },
+        // 发送端自己放弃（连续失败 30 次）时 running 翻成 false。
+        _ = wait_running_false(&mut snapshot) => StreamEnd::Continue,
+    };
+
+    // 收尾顺序：停发送端 → 有界 join（记下 Err）→ 有界关会话；媒体（捕获、
+    // 编码器已随 run_sender 移走，这里只剩 GPU 句柄）在函数返回时一起销毁。
+    sender.stop();
+    match tokio::time::timeout(PIPELINE_JOIN_BOUND, sender.join()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(reason)) => tracing::warn!(reason = %reason, "发送管线以错误结束"),
+        Err(_) => tracing::warn!("发送管线没有在 {} s 内停下", PIPELINE_JOIN_BOUND.as_secs()),
+    }
+    // 会话关闭限时：超时只记日志，session 随函数返回被丢弃（连接随之关闭）。
+    if tokio::time::timeout(PIPELINE_JOIN_BOUND, session.close())
+        .await
+        .is_err()
+    {
+        tracing::warn!("会话没有在 {} s 内关闭", PIPELINE_JOIN_BOUND.as_secs());
+    }
+    Ok(end)
+}
+
+/// 挂起直到发送管线的 `running` 翻成 false（管线放弃或已停止）。
+async fn wait_running_false(snapshot: &mut tokio::sync::watch::Receiver<SenderSnapshot>) {
+    loop {
+        if !snapshot.borrow_and_update().running {
+            return;
+        }
+        if snapshot.changed().await.is_err() {
+            // 快照的发送端没了：管线已经不存在。
+            return;
+        }
+    }
+}
+
+enum StreamEnd {
+    /// 窗口已关：整个应用该退出了。
+    UiGone,
+    /// 会话结束但窗口还在：换票继续等。
+    Continue,
+}
+
+/// 生成新的令牌和票据，更新窗口与“复制”单元格，打印 `TICKET`（立即刷新）。
+fn fresh_ticket(
+    node: &NodeEndpoint,
+    window: &MainWindowHandle,
+    current_ticket: &Mutex<String>,
+) -> Result<Ticket, AppError> {
+    let token = generate_token().map_err(|e| AppError::Startup(format!("生成令牌：{e}")))?;
+    let ticket = new_ticket(node.addr.clone(), token, TICKET_TTL)
+        .map_err(|e| AppError::Startup(format!("生成票据：{e}")))?;
+    let text = ticket.encode_to_string();
+    *lock_shared(current_ticket) = text.clone();
+    window.set_ticket(text.clone());
+    // 协议行只走标准输出，且必须立刻可见（冒烟测试在读它）。
+    println!("TICKET {text}");
+    let _ = std::io::stdout().flush();
+    Ok(ticket)
+}
+
+/// 票据剩余寿齿。
+fn ticket_remaining(ticket: &Ticket) -> Duration {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    Duration::from_millis(ticket.expires_unix_ms.saturating_sub(now_ms))
+}
+
+/// 在界面线程上建主窗口：注册三个按钮回调并显示。按钮只发请求；复制就地做。
+fn build_ui(
+    requests_tx: UnboundedSender<Request>,
+    current_ticket: Arc<Mutex<String>>,
+    window_tx: std::sync::mpsc::Sender<MainWindowHandle>,
+) -> Result<Box<dyn UiHandle>, std::string::String> {
+    let window = MainWindowHandle::new().map_err(|e| format!("创建主窗口失败：{e}"))?;
+    window.set_status("启动中".into());
+    let tx = requests_tx.clone();
+    window.on_new_ticket(move || {
+        let _ = tx.send(Request::NewTicket);
+    });
+    let tx = requests_tx.clone();
+    window.on_disconnect(move || {
+        let _ = tx.send(Request::Disconnect);
+    });
+    let ticket_cell = Arc::clone(&current_ticket);
+    let ticket_window = window.clone();
+    window.on_copy_ticket(move || copy_ticket(&ticket_cell, &ticket_window));
+    window.show().map_err(|e| format!("显示主窗口失败：{e}"))?;
+    // 组件的强引用留在 ui.rs 的线程本地 keep-alive 里；句柄交回所有者线程。
+    let _ = window_tx.send(window);
+    Ok(Box::new(NoCleanup))
+}
+
+/// “复制”：在界面线程上把当前票据文本放进剪贴板；失败写进明细行。
+fn copy_ticket(current_ticket: &Mutex<String>, window: &MainWindowHandle) {
+    let text = lock_shared(current_ticket).clone();
+    if text.is_empty() {
+        window.set_detail("还没有可复制的票据".into());
+        return;
+    }
+    match copy_text_to_clipboard(&text) {
+        Ok(()) => window.set_detail("已复制到剪贴板".into()),
+        Err(error) => {
+            tracing::warn!(error = %error, "复制到剪贴板失败");
+            window.set_detail(format!("复制失败：{error}"));
+        }
+    }
+}
+
+/// 把 UTF-16 文本放进剪贴板（`CF_UNICODETEXT`）。剪贴板在每条路径上都关闭；
+/// `SetClipboardData` 成功后内存归系统，失败路径上自己 `GlobalFree`。
+fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    let mut utf16: Vec<u16> = text.encode_utf16().collect();
+    utf16.push(0); // 终止 NUL
+    let bytes = utf16.len() * std::mem::size_of::<u16>();
+    unsafe {
+        if let Err(error) = OpenClipboard(None) {
+            return Err(format!("OpenClipboard：{error}"));
+        }
+        let outcome = place_on_clipboard(&utf16, bytes);
+        let closed = CloseClipboard();
+        match (outcome, closed) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(reason), _) => Err(reason),
+            (Ok(()), Err(error)) => Err(format!("CloseClipboard：{error}")),
+        }
+    }
+}
+
+/// 剪贴板已打开时的放置动作。
+unsafe fn place_on_clipboard(utf16: &[u16], bytes: usize) -> Result<(), String> {
+    // edition 2024：unsafe fn 体内的 unsafe 操作仍需显式块。
+    unsafe {
+        if let Err(error) = EmptyClipboard() {
+            return Err(format!("EmptyClipboard：{error}"));
+        }
+        let handle: HGLOBAL = match GlobalAlloc(GMEM_MOVEABLE, bytes) {
+            Ok(handle) => handle,
+            Err(error) => return Err(format!("GlobalAlloc：{error}")),
+        };
+        let pointer = GlobalLock(handle);
+        if pointer.is_null() {
+            let _ = GlobalFree(Some(handle));
+            return Err(format!(
+                "GlobalLock 失败（GetLastError={}）",
+                GetLastError().0
+            ));
+        }
+        pointer
+            .cast::<u16>()
+            .copy_from_nonoverlapping(utf16.as_ptr(), utf16.len());
+        if let Err(error) = GlobalUnlock(handle) {
+            let _ = GlobalFree(Some(handle));
+            return Err(format!("GlobalUnlock：{error}"));
+        }
+        match SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(handle.0))) {
+            // 系统接管内存；释放责任转移出去。
+            Ok(_) => Ok(()),
+            Err(error) => {
+                let _ = GlobalFree(Some(handle));
+                Err(format!("SetClipboardData：{error}"))
+            }
+        }
+    }
+}
+
+/// 界面线程托管：所有权槽 + 存活探测 + 看护线程。controlled 和 controller 共用。
+///
+/// - 离开只由“界面线程真的结束”发起：看护线程每 [`WATCH_POLL`] 做一次
+///   `invoke_from_event_loop` 探测——winit 的代理在事件循环还活着时只把事件
+///   排队（拖模态窗口、系统挂起都不会报错），循环终止后 `send_event` 才失败，
+///   所以探测报错等价于“事件循环确实结束了”。应用慢、界面卡都不算离开。
+/// - 看护线程：循环终止后发 `gone` 信号、取走 [`UiThread`] 并 `join`（阻塞
+///   调用只活在这条专用线程上；此时 join 附带的 shutdown 是无害的空操作），
+///   把结果交给 `joined`。
+/// - 所有者要主动关界面（致命错误路径）时调 [`UiHost::shutdown_ui`]：界面
+///   线程退出事件循环 → 下一次探测报错 → 看护线程完成 join。
+pub(crate) struct UiHost {
+    slot: Arc<Mutex<Option<UiThread>>>,
+    gone_rx: watch::Receiver<bool>,
+    /// 看护线程 join 的结果（填一次），配 [`Notify`] 唤醒等待方。
+    joined: Arc<Mutex<Option<Result<(), String>>>>,
+    joined_ready: Arc<Notify>,
+}
+
+impl UiHost {
+    /// 起界面线程、等它起好、再起看护线程。
+    pub(crate) fn spawn(
+        gpu: &Gpu,
+        build: impl FnOnce(&UiGlobals) -> Result<Box<dyn UiHandle>, String> + Send + 'static,
+        start_timeout: Duration,
+    ) -> Result<Self, String> {
+        let ui = spawn_ui_thread(gpu, build)?;
+        let started = ui.wait_started(start_timeout);
+        let slot = Arc::new(Mutex::new(Some(ui)));
+        started?;
+
+        let (gone_tx, gone_rx) = watch::channel(false);
+        let joined = Arc::new(Mutex::new(None));
+        let joined_ready = Arc::new(Notify::new());
+        let watch_slot = Arc::clone(&slot);
+        let watch_joined = Arc::clone(&joined);
+        let watch_ready = Arc::clone(&joined_ready);
+        std::thread::Builder::new()
+            .name("ui-watch".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(WATCH_POLL);
+                    if slint::invoke_from_event_loop(|| {}).is_err() {
+                        break;
+                    }
+                }
+                let _ = gone_tx.send(true);
+                let joined = lock_shared(&watch_slot)
+                    .take()
+                    .map(|ui| ui.join())
+                    .unwrap_or(Ok(()));
+                *lock_shared(&watch_joined) = Some(joined);
+                watch_ready.notify_one();
+            })
+            .map_err(|e| format!("spawn ui-watch: {e}"))?;
+
+        Ok(Self {
+            slot,
+            gone_rx,
+            joined,
+            joined_ready,
+        })
+    }
+
+    /// 界面已退出信号（每条流程的 select 都挂着它）。
+    pub(crate) fn gone(&self) -> watch::Receiver<bool> {
+        self.gone_rx.clone()
+    }
+
+    /// 请求界面线程退出事件循环（幂等；界面已退出时无效果）。
+    pub(crate) fn shutdown_ui(&self) {
+        if let Some(ui) = lock_shared(&self.slot).as_ref() {
+            ui.shutdown();
+        }
+    }
+
+    /// 有界等待看护线程完成 `UiThread::join`；超时或失败只记日志。
+    async fn wait_joined(&self, bound: Duration) {
+        let deadline = Instant::now() + bound;
+        loop {
+            if let Some(result) = lock_shared(&self.joined).take() {
+                if let Err(reason) = result {
+                    tracing::warn!(reason = %reason, "界面线程以错误结束");
+                }
+                return;
+            }
+            if Instant::now() >= deadline {
+                tracing::warn!("界面线程没有在 {} s 内结束", bound.as_secs());
+                return;
+            }
+            // Notify 保留一次许可：通知先于等待发生也不丢。
+            let _ = tokio::time::timeout_at(deadline.into(), self.joined_ready.notified()).await;
+        }
+    }
+}
+
+/// 跑完 `body` 后无条件做界面收尾（请求退出 + 限时确认 join），再交回 `body`
+/// 的结果——每个退出路径的统一出口。有意的“先收尾、后交回”结构（作用域级
+/// finally），clippy 的 let_and_return 建议在这里不适用，故显式放行。
+#[allow(clippy::let_and_return)]
+pub(crate) async fn with_ui_teardown<T>(
+    host: &UiHost,
+    bound: Duration,
+    body: impl std::future::Future<Output = T>,
+) -> T {
+    let result = body.await;
+    host.shutdown_ui();
+    host.wait_joined(bound).await;
+    result
+}
+
+/// 无需额外清理的 UiHandle（组件强引用都在 keep-alive 里，与界面线程同寿）。
+pub(crate) struct NoCleanup;
+
+impl UiHandle for NoCleanup {
+    fn shutdown(&self) {}
+}
+
+/// 锁互斥量，毒化时取回内部值（与仓库其他地方一致的处理）。
+pub(crate) fn lock_shared<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}

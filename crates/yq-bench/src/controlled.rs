@@ -10,7 +10,8 @@
 //! iroh handshakes only progress while `accept()` is being polled, so the
 //! loop stays inside `accept_controller` until the run's deadline. The
 //! endpoint handle stays alive for the whole run (dropping the last one
-//! would close everything).
+//! would close everything); at teardown it is closed under a bounded
+//! timeout (review A-M3, the app's discipline).
 
 use std::io::ErrorKind;
 use std::path::Path;
@@ -131,7 +132,16 @@ async fn accept_and_send(args: &ControlledArgs) -> Result<(), String> {
     })
     .await
     .map_err(|e| format!("building the endpoint: {e}"))?;
+    // 评审 A-M3：无论哪条路径退出，收尾都有界关闭端点——先算出结果，再关
+    // 端点，最后交回（作用域级 finally）。
+    #[allow(clippy::let_and_return)] // 有意的“先收尾、后交回”结构
+    let outcome = run_rounds(&node, args).await;
+    crate::close_endpoint(&node).await;
+    outcome
+}
 
+/// 每一轮：发布票据 → 接受连接 → 发送 `--seconds` → 停发并 join。
+async fn run_rounds(node: &NodeEndpoint, args: &ControlledArgs) -> Result<(), String> {
     let offer = VideoOffer {
         display: DisplayInfo {
             display_id: 0,
@@ -146,7 +156,7 @@ async fn accept_and_send(args: &ControlledArgs) -> Result<(), String> {
 
     for run in 1..=args.runs {
         // 清掉旧票据再发布新的：下一个控制器不会拿着上一轮的令牌去连。
-        let token = publish_ticket(&node, &args.ticket_file)?;
+        let token = publish_ticket(node, &args.ticket_file)?;
         tracing::info!(
             run,
             total = args.runs,
@@ -158,7 +168,7 @@ async fn accept_and_send(args: &ControlledArgs) -> Result<(), String> {
                     "no controller connected for run {run} before the deadline"
                 ));
             }
-            match accept_controller(&node, token, offer.clone(), false).await {
+            match accept_controller(node, token, offer.clone(), false).await {
                 Ok(AcceptOutcome::Session(session)) => break session,
                 Ok(AcceptOutcome::Busy) => {
                     return Err("the controller was told the bench is busy".to_string());

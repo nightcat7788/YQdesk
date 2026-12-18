@@ -29,6 +29,58 @@ fn truncated_control_frame_is_rejected() {
     assert!(decode_control(&frame).is_err());
 }
 
+/// `wire::decode` 拒绝尾部多余字节（`FrameHeader::decode` 依赖这一点），
+/// `decode_control` 对同一情形（长度前缀之外有剩余字节）按文档返回
+/// `Closed`。
+#[test]
+fn trailing_bytes_are_rejected() {
+    let mut bytes = encode(&ControlMessage::Busy).unwrap();
+    assert!(decode::<ControlMessage>(&bytes).is_ok());
+    bytes.extend_from_slice(&[0u8; 4]);
+    assert!(
+        decode::<ControlMessage>(&bytes).is_err(),
+        "wire::decode must not ignore trailing bytes"
+    );
+    // decode_control 的文档承诺：body 与长度前缀不符（含多出来的字节）
+    // 一律是 Closed。
+    let mut frame = encode_control(&ControlMessage::Busy).unwrap();
+    frame.extend_from_slice(&[0u8; 4]);
+    assert!(matches!(
+        decode_control(&frame),
+        Err(ControlReadError::Closed)
+    ));
+}
+
+/// `Hello` 的 Debug 会经由错误消息（如 controller 的 "unexpected handshake
+/// reply: {other:?}"）进持久日志：令牌必须以 `<redacted>` 呈现，其余变体
+/// 保持派生 Debug 的原样格式。
+#[test]
+fn hello_debug_redacts_the_token() {
+    let hello = ControlMessage::Hello {
+        version: PROTOCOL_VERSION,
+        token: [3u8; 32],
+        capabilities: Capabilities {
+            codecs: vec![0],
+            max_width: 1920,
+            max_height: 1080,
+        },
+        permission: permission::VIEW,
+    };
+    let text = format!("{hello:?}");
+    assert!(
+        text.contains("<redacted>"),
+        "the token must be redacted, got: {text}"
+    );
+    assert!(
+        !text.contains("3, 3, 3"),
+        "the raw token bytes must not leak: {text}"
+    );
+    assert!(
+        text.contains("Hello {"),
+        "the variant name and shape must stay as the derive printed it: {text}"
+    );
+}
+
 #[test]
 fn enum_values_are_stable() {
     assert_eq!(StreamKind::Video as u8, 1);

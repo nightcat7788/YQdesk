@@ -13,14 +13,16 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 slint.workspace = true
 thiserror.workspace = true
+windows = { workspace = true, features = [
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+] }
+serde_json.workspace = true
 
 [build-dependencies]
 slint-build.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-
-# The skeleton wires up every dependency the later phase 1A tasks will
-# use; allow cargo's unused-dependency lint until then.
-[lints.cargo]
-unused_dependencies = "allow"
+iroh.workspace = true
