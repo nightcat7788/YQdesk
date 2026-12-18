@@ -9,7 +9,8 @@
 //!    [`ControllerSession::next_frame_stream`], stamps the header time,
 //!    counts the stream as received, detects sequence gaps (a gap sets
 //!    `awaiting_keyframe` and asks the sender for a keyframe), and hands
-//!    each stream to its own read task.
+//!    each stream to its own read task. The stream wait races the stop
+//!    flag, so `stop()` lands even while parked on an idle connection.
 //! 2. **read task** (`tokio::spawn`, one per frame): `read_payload` under
 //!    `frame_deadline`. `read_payload` consumes the stream: the `RecvStream`
 //!    drops as soon as it returns, which sends STOP(0) and frees one of the
@@ -54,6 +55,7 @@ use crate::clock::monotonic_ns;
 use crate::media::slot::LatestSlot;
 use crate::platform::{CodedFrame, Decoder, Presenter};
 use crate::protocol::{ControlMessage, ReceiverReport};
+use crate::stats::Samples;
 use crate::transport::controller::{ControllerSession, FrameReadError, FrameStream};
 
 /// Every unit polls its slot or stop flag with this period: idle work stays at
@@ -202,16 +204,6 @@ fn lock_shared<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Median of a window of glass-to-glass values; `None` when the window is
-/// empty. A negative estimate (clock jitter) counts as zero.
-fn p50_glass(values: &mut [i64]) -> Option<u64> {
-    if values.is_empty() {
-        return None;
-    }
-    values.sort_unstable();
-    Some(values[values.len() / 2].max(0) as u64)
-}
-
 /// Glass-to-glass latency on the controller clock: `render_done_ns` is local,
 /// `capture_ns` was stamped on the controlled clock and needs the offset.
 fn glass_to_glass(
@@ -343,9 +335,10 @@ impl ReceiverHandle {
     /// `Err` names the reason a unit gave up (30 consecutive decode or
     /// present failures), a task that panicked, or why joining the decode
     /// thread failed. Call [`ReceiverHandle::stop`] first — or let the
-    /// connection close — otherwise this waits until one of those happens;
-    /// an accept task parked on the next incoming stream cannot be released
-    /// by `stop` alone.
+    /// connection close — otherwise this waits until one of those happens.
+    /// `stop` works on an open idle connection too: the accept task races
+    /// its stream wait against the stop flag and returns as soon as the
+    /// flag is set.
     pub async fn join(self) -> Result<(), String> {
         let ReceiverHandle {
             pipeline, units, ..
@@ -386,19 +379,31 @@ impl ReceiverHandle {
 }
 
 /// Unit 1: accepts one stream per frame, tracks the sequence numbers, and
-/// hands each stream to a fresh read task.
+/// hands each stream to a fresh read task. The stream wait races the stop
+/// flag: `stop()` ends the task even while it is parked on an idle
+/// connection.
 async fn accept_task(
     session: Arc<ControllerSession>,
     pipeline: Arc<Pipeline>,
-    stop_rx: watch::Receiver<bool>,
+    mut stop_rx: watch::Receiver<bool>,
     cfg: ReceiverConfig,
 ) {
     let mut last_seq: Option<u64> = None;
     loop {
+        // 先读当前值再等变更：watch 的 changed() 只对之后的变化苏醒，
+        // 首次停靠之前就已发出的 stop 不能漏掉
         if *stop_rx.borrow() {
             return;
         }
-        match session.next_frame_stream().await {
+        let stream = tokio::select! {
+            stream = session.next_frame_stream() => stream,
+            // Any change is stop (the flag only goes false → true); a dropped
+            // sender means the handle is gone — stop either way. Dropping the
+            // parked `next_frame_stream()` drops the `RecvStream` it may hold,
+            // which sends STOP(0) and frees the peer's uni-stream slot.
+            _ = stop_rx.changed() => return,
+        };
+        match stream {
             Ok(Some(stream)) => {
                 let header_ns = monotonic_ns();
                 pipeline.received.fetch_add(1, Ordering::Relaxed);
@@ -672,15 +677,17 @@ async fn report_task(
             last_decoded_seq: pipeline.last_decoded_seq.load(Ordering::Relaxed),
         };
         let (glass_to_glass_p50_ns, fps) = {
+            // p50 用 crate 里现成的 Samples（线性插值百分位）；负数估计
+            // （时钟抖动）照旧按 0 计。窗口里没有样本就是 None，单位纳秒。
             let p50 = {
                 let traces = lock_shared(&pipeline.traces);
-                let mut recent: Vec<i64> = traces
-                    .iter()
-                    .rev()
-                    .take(SNAPSHOT_TRACE_WINDOW)
-                    .filter_map(|trace| trace.glass_to_glass_ns)
-                    .collect();
-                p50_glass(&mut recent)
+                let mut recent = Samples::new();
+                for trace in traces.iter().rev().take(SNAPSHOT_TRACE_WINDOW) {
+                    if let Some(glass) = trace.glass_to_glass_ns {
+                        recent.push(glass.max(0) as f64);
+                    }
+                }
+                recent.percentile(50.0).map(|p| p as u64)
             };
             let now_ns = monotonic_ns();
             let fps = {
