@@ -1,0 +1,92 @@
+//! Hardware abstraction traits: capture, encode, decode and present.
+//!
+//! `yq-core` must stay free of Windows, GPU and UI dependencies; the real
+//! platform crate implements these traits on top of the actual media hardware.
+
+use std::any::Any;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::protocol::{Codec, DisplayInfo, FrameHeader};
+
+/// Everything that can go wrong on the media hardware path.
+#[derive(Debug, thiserror::Error)]
+pub enum PlatformError {
+    #[error("unsupported on this machine: {0}")]
+    Unsupported(String),
+    #[error("the GPU device was lost: {0}")]
+    DeviceLost(String),
+    #[error("the display is not available (locked or secure desktop): {0}")]
+    SessionUnavailable(String),
+    #[error("{0}")]
+    Other(String),
+}
+
+/// Type-erased handle to a video frame owned by the platform.
+///
+/// The platform crate stores its own texture type inside and gets it back
+/// with [`VideoTexture::downcast_ref`] right before presenting.
+pub struct VideoTexture(pub Arc<dyn Any + Send + Sync>);
+
+impl VideoTexture {
+    pub fn new<T: Any + Send + Sync>(value: T) -> Self {
+        Self(Arc::new(value))
+    }
+
+    pub fn downcast_ref<T: Any>(&self) -> Option<&T> {
+        self.0.downcast_ref::<T>()
+    }
+}
+
+/// A frame fresh off the capture path, still living as a GPU texture.
+pub struct CapturedFrame {
+    pub texture: VideoTexture,
+    pub capture_ns: u64,
+    pub display: DisplayInfo,
+}
+
+/// Compressed bytes ready to go on the wire.
+pub struct EncodedBytes {
+    pub width: u16,
+    pub height: u16,
+    pub keyframe: bool,
+    pub codec: Codec,
+    pub data: Vec<u8>,
+    pub encode_done_ns: u64,
+}
+
+/// Compressed bytes paired with the wire header they belong in.
+pub struct CodedFrame {
+    pub header: FrameHeader,
+    pub data: Vec<u8>,
+}
+
+/// Source of [`CapturedFrame`]s from the machine's displays.
+pub trait Capture: Send {
+    fn display(&self) -> DisplayInfo;
+    /// Wait up to `timeout` for the next captured frame; `Ok(None)` on timeout.
+    fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, PlatformError>;
+}
+
+/// Turns captured frames into [`EncodedBytes`]. The bitrate is fixed at
+/// construction time; mid-stream adjustment is left to plan C.
+pub trait Encoder: Send {
+    fn encode(
+        &mut self,
+        frame: CapturedFrame,
+        force_keyframe: bool,
+    ) -> Result<EncodedBytes, PlatformError>;
+}
+
+/// Turns [`CodedFrame`]s back into textures; `Ok(None)` while buffering.
+pub trait Decoder: Send {
+    fn decode(&mut self, frame: &CodedFrame) -> Result<Option<VideoTexture>, PlatformError>;
+}
+
+/// Puts decoded textures on screen. `present` returns the submit timestamp;
+/// `take_rendered` yields `(submit_ns, render_done_ns)` pairs for completed
+/// frames, oldest first.
+pub trait Presenter: Send {
+    fn present(&mut self, texture: &VideoTexture) -> Result<u64, PlatformError>;
+    fn take_rendered(&mut self) -> Option<(u64, u64)>;
+}
