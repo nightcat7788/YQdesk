@@ -238,10 +238,12 @@ async fn connect_and_measure(
         let decoder = {
             let (codec, w, h) = (welcome.codec, welcome.width, welcome.height);
             let gpu_for_decoder = gpu.clone();
-            tokio::task::spawn_blocking(move || controller_decoder_on(&gpu_for_decoder, codec, w, h))
-                .await
-                .map_err(|e| format!("the decoder build task failed: {e}"))?
-                .map_err(|e| format!("building the decoder: {e}"))?
+            tokio::task::spawn_blocking(move || {
+                controller_decoder_on(&gpu_for_decoder, codec, w, h)
+            })
+            .await
+            .map_err(|e| format!("the decoder build task failed: {e}"))?
+            .map_err(|e| format!("building the decoder: {e}"))?
         };
         let decoder_ready_ns = monotonic_ns();
 
@@ -570,7 +572,8 @@ fn build_report(input: ReportInput<'_>) -> Report {
         StageStat::new("render_ms", "ms", &render),
         StageStat::new("frame_interval_ms", "ms", &frame_interval),
     ];
-    let ms_between = |from_ns: u64, to_ns: u64| -> f64 { to_ns.saturating_sub(from_ns) as f64 / 1e6 };
+    let ms_between =
+        |from_ns: u64, to_ns: u64| -> f64 { to_ns.saturating_sub(from_ns) as f64 / 1e6 };
     let ff_stream_ms = input
         .first_render_ns
         .map(|render| ms_between(input.receiver_started_ns, render));

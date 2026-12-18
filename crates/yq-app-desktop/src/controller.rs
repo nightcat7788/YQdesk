@@ -165,15 +165,8 @@ async fn flow(
     let (width, height) = (welcome.width, welcome.height);
     window.set_physical_size(width as u32, height as u32);
     let decoder = controller_decoder_on(&gpu, welcome.codec, width, height)?;
-    let presenter = SlintPresenter::new(
-        &gpu,
-        device,
-        queue,
-        width as u32,
-        height as u32,
-        view,
-    )
-    .map_err(AppError::from)?;
+    let presenter = SlintPresenter::new(&gpu, device, queue, width as u32, height as u32, view)
+        .map_err(AppError::from)?;
     let receiver = run_receiver(
         Arc::clone(&session),
         decoder,

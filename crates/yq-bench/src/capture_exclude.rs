@@ -254,6 +254,9 @@ mod tests {
             window_thread.is_finished(),
             "the window thread did not stop in time"
         );
-        window_thread.join().expect("window thread panicked").expect("window thread failed");
+        window_thread
+            .join()
+            .expect("window thread panicked")
+            .expect("window thread failed");
     }
 }
