@@ -1,0 +1,169 @@
+# run-phase1a-bench.ps1 - the phase 1A measurement suite (Task 18).
+#
+# Builds the release binaries, then runs the four yq-bench commands from
+# the plan, in the plan's order. yq-bench itself waits for a quiet window
+# before each measurement (capped at 45 minutes); this script does not
+# wait again and adds nothing to that wait.
+#
+# Every command's output goes to the console and to a log file under
+# docs\bench\reports\logs\. All four commands run even when a --check
+# misses its threshold: a miss is a result to record, not a reason to
+# skip the rest. A failed build aborts immediately.
+#
+# Exit code:
+#   0 - every command ran, no --check missed
+#   1 - the build failed, a command failed for a non-threshold reason,
+#       or a --check command missed its threshold
+#
+# Example (repo root):
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\run-phase1a-bench.ps1
+#
+# ASCII only, no BOM (PowerShell 5.1 reads it under the system code page).
+
+$ErrorActionPreference = "Stop"
+
+# Resolve everything from the script's own location, not the caller's
+# current directory, and run from the repo root so the relative --out
+# paths land in this repository's docs\bench\reports\.
+$repoRoot = Split-Path -Parent $PSScriptRoot
+Set-Location $repoRoot
+
+# The plan builds every worktree into its own target\ directory; a stray
+# CARGO_TARGET_DIR from the calling shell would put the binary where
+# this script cannot find it.
+Remove-Item Env:\CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+
+$reportsDir = Join-Path $repoRoot "docs\bench\reports"
+$logsDir = Join-Path $reportsDir "logs"
+New-Item -ItemType Directory -Force -Path $reportsDir | Out-Null
+New-Item -ItemType Directory -Force -Path $logsDir | Out-Null
+
+$exe = Join-Path $repoRoot "target\release\yq-bench.exe"
+
+# Runs one yq-bench command through cmd so its stderr is merged into the
+# piped stdout (one reader, no deadlock), streams every line to the
+# console as it arrives, and keeps the same lines in a log file. Returns
+# the command's exit code (cmd /c passes it through).
+function Invoke-BenchCommand {
+    param(
+        [string]$Name,
+        [string[]]$CommandArguments,
+        [string]$LogPath
+    )
+
+    Write-Host ""
+    Write-Host "==> $Name"
+    $startedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss 'UTC'")
+    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $env:ComSpec
+    $psi.Arguments = '/d /s /c ""' + $exe + '" ' + ($CommandArguments -join ' ') + ' 2>&1"'
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.WorkingDirectory = $repoRoot
+    # yq-bench writes UTF-8; decode the pipe as UTF-8 so the log keeps
+    # the command's text as it was written.
+    $psi.StandardOutputEncoding = New-Object System.Text.UTF8Encoding($false)
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    [void]$proc.Start()
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    while ($null -ne ($line = $proc.StandardOutput.ReadLine())) {
+        Write-Host $line
+        $lines.Add($line)
+    }
+    $proc.WaitForExit()
+    $exitCode = $proc.ExitCode
+    $stopwatch.Stop()
+    $elapsed = [math]::Round($stopwatch.Elapsed.TotalSeconds, 1)
+
+    $logContent = New-Object System.Collections.Generic.List[string]
+    $logContent.Add("# command: $exe $($CommandArguments -join ' ')")
+    $logContent.Add("# started: $startedAt")
+    $logContent.Add("# exit code: $exitCode")
+    $logContent.Add("# elapsed: $elapsed s")
+    $logContent.Add("# (the lines below are the command's merged stdout and stderr)")
+    $logContent.AddRange($lines)
+    [System.IO.File]::WriteAllLines($LogPath, $logContent, (New-Object System.Text.UTF8Encoding($false)))
+
+    Write-Host ("-- exit code {0}, {1} s, log: {2}" -f $exitCode, $elapsed, $LogPath)
+    $proc.Dispose()
+    return $exitCode
+}
+
+# --- build ----------------------------------------------------------------
+
+Write-Host ""
+Write-Host "==> cargo build --release -p yq-bench -p yq-app-desktop"
+$buildStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+& cargo build --release -p yq-bench -p yq-app-desktop
+$buildExit = $LASTEXITCODE
+$buildStopwatch.Stop()
+if ($buildExit -ne 0) {
+    Write-Host ("FAILED: cargo build --release -p yq-bench -p yq-app-desktop (exit code {0}, {1} s)" -f $buildExit, [math]::Round($buildStopwatch.Elapsed.TotalSeconds, 1))
+    exit 1
+}
+Write-Host ("-- build ok ({0} s)" -f [math]::Round($buildStopwatch.Elapsed.TotalSeconds, 1))
+
+if (-not (Test-Path $exe)) {
+    Write-Host "FAILED: $exe is missing after a successful build."
+    exit 1
+}
+
+# --- the four measurement commands, in the plan's order -------------------
+#
+# Check marks whether the command carries --check: its exit code 1 then
+# means a missed threshold (a result to record), not a run failure.
+
+$commands = @(
+    [pscustomobject]@{ Name = "[1/4] first-frame --runs 10 --check"
+        Args = @("first-frame", "--runs", "10", "--check", "--out", "docs/bench/reports/phase1a-first-frame.json")
+        Log = "1-first-frame.log"
+        Report = "docs/bench/reports/phase1a-first-frame.json"
+        Check = $true }
+    [pscustomobject]@{ Name = "[2/4] stream 1920x1080 scene --check"
+        Args = @("stream", "--seconds", "30", "--width", "1920", "--height", "1080", "--source", "scene", "--check", "--out", "docs/bench/reports/phase1a-stream-1080p-scene.json")
+        Log = "2-stream-1080p-scene.log"
+        Report = "docs/bench/reports/phase1a-stream-1080p-scene.json"
+        Check = $true }
+    [pscustomobject]@{ Name = "[3/4] stream 1920x1080 desktop"
+        Args = @("stream", "--seconds", "30", "--width", "1920", "--height", "1080", "--source", "desktop", "--out", "docs/bench/reports/phase1a-stream-1080p-desktop.json")
+        Log = "3-stream-1080p-desktop.log"
+        Report = "docs/bench/reports/phase1a-stream-1080p-desktop.json"
+        Check = $false }
+    [pscustomobject]@{ Name = "[4/4] stream 2560x1600 scene"
+        Args = @("stream", "--seconds", "30", "--width", "2560", "--height", "1600", "--source", "scene", "--out", "docs/bench/reports/phase1a-stream-2560x1600-scene.json")
+        Log = "4-stream-2560x1600-scene.log"
+        Report = "docs/bench/reports/phase1a-stream-2560x1600-scene.json"
+        Check = $false }
+)
+
+$anyCheckMissed = $false
+$anyCommandFailed = $false
+
+foreach ($cmd in $commands) {
+    $logPath = Join-Path $logsDir $cmd.Log
+    $exitCode = Invoke-BenchCommand -Name $cmd.Name -CommandArguments $cmd.Args -LogPath $logPath
+    if ($exitCode -eq 0) {
+        $status = "OK"
+    } elseif ($cmd.Check -and $exitCode -eq 1) {
+        # yq-bench's contract: exit 1 is only a --check threshold miss.
+        $status = "CHECK-MISSED"
+        $anyCheckMissed = $true
+    } else {
+        $status = "FAILED"
+        $anyCommandFailed = $true
+    }
+    Write-Host ("SUMMARY {0}: exit={1} report={2}" -f $status, $exitCode, $cmd.Report)
+}
+
+Write-Host ""
+if ($anyCommandFailed -or $anyCheckMissed) {
+    Write-Host "Phase 1A bench: FAILED (see the summaries and logs above)."
+    exit 1
+}
+Write-Host "Phase 1A bench: all four reports written, every --check passed."
+exit 0
