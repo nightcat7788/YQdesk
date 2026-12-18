@@ -99,6 +99,11 @@ const ACQUIRE_POLL_IDLE: Duration = Duration::from_millis(5);
 /// interval at any refresh rate, so a live stream never sees the slow rate.
 const ACQUIRE_IDLE_AFTER: Duration = Duration::from_millis(100);
 
+/// The longest `next_frame` timeout honoured. `Capture` is a public trait,
+/// and a caller's huge timeout must not overflow the `Instant` addition; no
+/// frame is worth waiting an hour for.
+const ACQUIRE_MAX_TIMEOUT: Duration = Duration::from_secs(3600);
+
 /// Pure decision for the acquire loop's sleep between two attempts: the
 /// active interval while frames keep coming (including before the first
 /// one), the idle interval once `since_last_frame` says the desktop has
@@ -424,7 +429,7 @@ impl DxgiSession {
         // waiting is a sleep outside the call, until the caller's timeout.
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now() + timeout.min(ACQUIRE_MAX_TIMEOUT);
         unsafe {
             loop {
                 match self.dup.AcquireNextFrame(0, &mut info, &mut resource) {
@@ -652,6 +657,11 @@ mod tests {
     /// interval at any refresh rate stays on the fast rate.
     #[test]
     fn acquire_polling_slows_down_only_after_a_still_desktop() {
+        // The ruling's numbers, pinned: at most 1 ms of capture latency on a
+        // moving desktop, 5 ms once it has been still for 100 ms.
+        assert_eq!(ACQUIRE_POLL_ACTIVE, Duration::from_millis(1));
+        assert_eq!(ACQUIRE_POLL_IDLE, Duration::from_millis(5));
+        assert_eq!(ACQUIRE_IDLE_AFTER, Duration::from_millis(100));
         assert_eq!(acquire_poll_interval(None), ACQUIRE_POLL_ACTIVE);
         assert_eq!(
             acquire_poll_interval(Some(Duration::from_millis(16))),

@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_FLAG, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_FLAG, D3D11_MAP_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_FLAG, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
-    ID3D11Texture2D,
+    ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
@@ -22,6 +22,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ERROR_NOT_FOUND, IDXGIFactory1,
 };
+use windows::core::Interface;
 
 use yq_core::platform::PlatformError;
 
@@ -146,6 +147,21 @@ unsafe fn create_device(
     }
     let device = device.ok_or_else(|| null("D3D11CreateDevice produced no device"))?;
     let context = context.ok_or_else(|| null("D3D11CreateDevice produced no context"))?;
+    // By D3D11's contract only one thread at a time may use an immediate
+    // context, and it may not be used concurrently with the DXGI calls made
+    // on the same device. This crate breaks both rules on purpose: the
+    // sender copies each captured frame on its capture thread while the
+    // encode thread converts and encodes the previous one, and the Media
+    // Foundation transforms reach the device from their own threads.
+    // Multithread protection makes the runtime serialise every context call
+    // instead of leaving that to the driver.
+    let multithread: ID3D11Multithread = device
+        .cast()
+        .map_err(|e| other("cast to ID3D11Multithread", e))?;
+    unsafe {
+        // Returns the previous protection state; nothing depends on it.
+        let _ = multithread.SetMultithreadProtected(true);
+    }
     Ok((device, context))
 }
 
