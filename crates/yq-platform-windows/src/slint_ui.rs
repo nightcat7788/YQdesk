@@ -353,6 +353,9 @@ pub struct VideoView {
     /// How many queued callbacks were dropped uninvoked (queue full), for
     /// the first-drop and every-100th-drop warning.
     dropped_callbacks: Arc<AtomicU64>,
+    /// The window's first-render observer, stamped inside the rendering
+    /// notifier (see [`VideoView::first_render`]).
+    first_render: Arc<AtomicU64>,
     /// Called on the event loop thread with each displayed frame.
     show_frame: UiCallback<slint::Image>,
     set_stats: UiCallback<String>,
@@ -371,8 +374,19 @@ impl VideoView {
     ) -> VideoView {
         let pending: PendingRendered = Arc::new(Mutex::new(VecDeque::<OnRendered>::new()));
         let pending_for_notifier = Arc::clone(&pending);
+        let first_render = Arc::new(AtomicU64::new(0));
+        let first_render_for_notifier = Arc::clone(&first_render);
         let notifier = window.set_rendering_notifier(move |state, _graphics_api| {
             if matches!(state, slint::RenderingState::AfterRendering) {
+                // Stamp the FIRST render once (compare_exchange keeps the
+                // first winner); the owner waits for this before it treats
+                // the window as usable (t0 in the bench).
+                let _ = first_render_for_notifier.compare_exchange(
+                    0,
+                    monotonic_ns(),
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
                 let mut queue = pending_for_notifier
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
@@ -390,9 +404,20 @@ impl VideoView {
         Self {
             pending,
             dropped_callbacks: Arc::new(AtomicU64::new(0)),
+            first_render,
             show_frame: Arc::new(Mutex::new(Box::new(show_frame))),
             set_stats: Arc::new(Mutex::new(Box::new(set_stats))),
         }
+    }
+
+    /// A cloneable observer for the window's first render: `0` until the
+    /// rendering notifier fired `AfterRendering` for the first time, then
+    /// the `monotonic_ns()` of that moment. The notifier is registered
+    /// inside [`VideoView::new`], which runs in the UI `build` closure —
+    /// before the event loop starts — so no first render can be missed;
+    /// hand this out (one slot per window, never a second notifier).
+    pub fn first_render(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.first_render)
     }
 }
 

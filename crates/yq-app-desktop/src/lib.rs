@@ -8,8 +8,15 @@ pub mod controller;
 pub mod paths;
 pub mod ui;
 
+use std::time::Duration;
+
 use clap::{Parser, Subcommand};
 use yq_core::transport::RelayOpt;
+
+/// 进程退出前等 tokio 后台阻塞任务收尾的上限。被控端等待期间在后台建媒
+/// 体、主控端在后台预建解码器，会话结束时它们可能还在跑；运行时不再无限
+/// 期等它们（默认的 `Drop` 会等），最多等这么久。
+pub(crate) const RUNTIME_SHUTDOWN_BOUND: Duration = Duration::from_secs(2);
 
 /// `yq-app-desktop` 的命令行。
 #[derive(Parser, Debug)]

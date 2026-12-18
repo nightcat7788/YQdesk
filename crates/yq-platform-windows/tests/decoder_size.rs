@@ -3,10 +3,12 @@
 //!
 //! A decoder built at one size must decode a stream of another size at the
 //! stream's own size: every decoded texture carries the stream's dimensions
-//! and the picture is the source (PSNR against the FULL source of the same
-//! size, so a top-left crop of a larger stream cannot pass). Real hardware
-//! `MfEncoder` at the stream size encodes synthetic frames, keyframe first;
-//! a real `MfDecoder` built at the scenario's built size decodes them.
+//! and the picture is the frame's own source (PSNR against the source
+//! pattern that was encoded into THAT frame, so a top-left crop of a larger
+//! stream cannot pass, and neither can a decoder that plays the wrong
+//! frame's content). Real hardware `MfEncoder` at the stream size encodes
+//! synthetic frames, keyframe first; a real `MfDecoder` built at the
+//! scenario's built size decodes them.
 //!
 //! Covers the start-up diagnostic's defects D1/D2
 //! (`.superpowers/sdd/2026-12-17-phase1a-stream/diag-startup-report.md`):
@@ -19,7 +21,7 @@
 //!  decoder_size -- --ignored --nocapture`
 
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_FLAG, D3D11_BIND_RENDER_TARGET, D3D11_RESOURCE_MISC_FLAG, D3D11_TEXTURE2D_DESC,
+    D3D11_BIND_RENDER_TARGET, D3D11_RESOURCE_MISC_FLAG, D3D11_TEXTURE2D_DESC,
 };
 use yq_core::clock::monotonic_ns;
 use yq_core::platform::{CapturedFrame, CodedFrame, Decoder, EncodedBytes, Encoder};
@@ -37,12 +39,15 @@ use yq_platform_windows::texture::WinTexture;
 
 const FRAMES: u32 = 10;
 
-/// Floor for "the picture is the source", picked from measured values with
-/// margin: on this machine the correct decodes measure 22.5 dB (720p),
-/// 23.1 dB (1366x768), 25.9 dB (1080p) and 28.7 dB (2560x1600) minima at
-/// 8000 kbps, while the unfixed crop comparisons measured 15.3-16.4 dB -
-/// so anything below 20 dB means a wrong or broken picture, not codec
-/// loss.
+/// Floor for "the picture is the frame's own source", picked from measured
+/// values with margin: on this machine the correct decodes measured
+/// 22.5 dB (720p), 23.1 dB (1366x768), 25.9 dB (1080p) and 28.7 dB
+/// (2560x1600) minima at 8000 kbps - measured in fix F7 (a) against the
+/// stream's full source (pattern 0), while this test compares each frame
+/// against its own source pattern; the two differ only in the moved 64x64
+/// white square, so the per-frame values sit in the same range - while the
+/// unfixed crop comparisons measured 15.3-16.4 dB. Anything below 20 dB
+/// means a wrong or broken picture, not codec loss.
 const PSNR_FLOOR_DB: f64 = 20.0;
 
 struct Scenario {
@@ -77,24 +82,7 @@ fn run_scenario(gpu: &Gpu, conv: &ColorConverter, sc: &Scenario) -> Result<(), S
     let (sw, sh) = (u32::from(sc.stream.0), u32::from(sc.stream.1));
     let tag = sc.tag;
 
-    // The source pattern, kept on the CPU for the PSNR comparison.
-    let (none, render, misc) = (
-        D3D11_BIND_FLAG(0),
-        D3D11_BIND_RENDER_TARGET,
-        D3D11_RESOURCE_MISC_FLAG(0),
-    );
-    let src = create_bgra_texture(&gpu.device, sw, sh, none, misc)
-        .map_err(|e| format!("{tag}: create source texture: {e}"))?;
-    upload_bytes(
-        &gpu.context,
-        &src,
-        &make_bgra_pattern(sw, sh, 0),
-        (sw * 4) as usize,
-    )
-    .map_err(|e| format!("{tag}: upload source: {e}"))?;
-    let original = readback_bytes(&gpu.context, &src, (sw * 4) as usize, sh as usize)
-        .map_err(|e| format!("{tag}: read back source: {e}"))?;
-    drop(src);
+    let (render, misc) = (D3D11_BIND_RENDER_TARGET, D3D11_RESOURCE_MISC_FLAG(0));
 
     // Encode FRAMES frames at the stream size with the real hardware
     // encoder, keyframe first.
@@ -150,15 +138,20 @@ fn run_scenario(gpu: &Gpu, conv: &ColorConverter, sc: &Scenario) -> Result<(), S
                 let mut d = D3D11_TEXTURE2D_DESC::default();
                 unsafe { nv12.GetDesc(&mut d) };
                 dims.push((d.Width, d.Height));
-                // Picture check in the BGRA domain, against the FULL source
-                // of the stream's size.
+                // Picture check in the BGRA domain, against the frame's OWN
+                // source: frame i was encoded from pattern i+1, so the
+                // expected picture is that pattern regenerated (the patterns
+                // are deterministic). Comparing every frame against one
+                // fixed pattern would miss a decoder that plays the wrong
+                // frame's content.
+                let expected = make_bgra_pattern(sw, sh, i as u32 + 1);
                 conv.nv12_to_bgra(&gpu.context, nv12, &bgra_out, sw, sh)
                     .map_err(|e| format!("{tag}: frame {i}: nv12_to_bgra: {e}"))?;
                 gpu_flush_and_wait(&gpu.context)
                     .map_err(|e| format!("{tag}: frame {i}: flush: {e}"))?;
                 let got = readback_bytes(&gpu.context, &bgra_out, (sw * 4) as usize, sh as usize)
                     .map_err(|e| format!("{tag}: frame {i}: read back: {e}"))?;
-                psnrs.push(psnr_db(&original, &got));
+                psnrs.push(psnr_db(&expected, &got));
             }
             Ok(None) => errors.push(format!("frame {i}: no output within the bounded wait")),
             Err(e) => errors.push(format!("frame {i}: {e}")),

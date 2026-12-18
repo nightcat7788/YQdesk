@@ -85,3 +85,59 @@ pub fn controller_decoder(
     let decoder = controller_decoder_on(&gpu, codec, width, height)?;
     Ok((gpu, decoder))
 }
+
+/// The size a pre-built controller decoder is built for ([`NOMINAL_DECODE_WIDTH`]
+/// x [`NOMINAL_DECODE_HEIGHT`]) when the stream's real size is not known yet
+/// (before the connect, no welcome message). The size is deliberately
+/// **nominal**: since fix F7 (a) the decoder follows the stream — the output
+/// type renegotiation on the first keyframe sets the real dimensions — so
+/// only the *codec* has to match; the size never has to.
+pub const NOMINAL_DECODE_WIDTH: u16 = 1920;
+/// See [`NOMINAL_DECODE_WIDTH`].
+pub const NOMINAL_DECODE_HEIGHT: u16 = 1080;
+
+/// Builds the controller side's decode hardware ahead of the connect, at
+/// the nominal size, on the *given* [`Gpu`] (see [`controller_decoder_on`]
+/// for why sharing the render GPU is safe). This is [`controller_decoder_on`]
+/// for H.264 at [`NOMINAL_DECODE_WIDTH`] x [`NOMINAL_DECODE_HEIGHT`]; the
+/// renegotiation on the first keyframe sets the real dimensions.
+///
+/// What the pre-build buys: the first decoder of a process pays the
+/// first-use MFT enumeration (146 + 40 ms on the start-up diagnostic's
+/// machine) plus the D3D-manager attachment — several hundred milliseconds
+/// that would otherwise land between the connect and the first frame.
+/// Starting this build before the connect (while the window comes up)
+/// takes it off that path. Whether the pre-built decoder can actually be
+/// used for a session is [`can_reuse_prebuilt`]'s call.
+pub fn controller_decoder_prebuilt(gpu: &Gpu) -> Result<MfDecoder, PlatformError> {
+    controller_decoder_on(
+        gpu,
+        Codec::H264,
+        NOMINAL_DECODE_WIDTH,
+        NOMINAL_DECODE_HEIGHT,
+    )
+}
+
+/// Whether the decoder built by [`controller_decoder_prebuilt`] can be used
+/// for a session that negotiated `codec`: true for H.264 (the codec the
+/// pre-built decoder is made for), false for every other codec — the caller
+/// then builds at the negotiated codec and size as before, and drops the
+/// pre-build.
+pub fn can_reuse_prebuilt(codec: Codec) -> bool {
+    codec == Codec::H264
+}
+
+#[cfg(test)]
+mod tests {
+    use super::can_reuse_prebuilt;
+    use yq_core::protocol::Codec;
+
+    #[test]
+    fn can_reuse_prebuilt_is_true_only_for_h264() {
+        // 预建解码器是按 H.264 建的：只有 H.264 能复用；其余编解码器必须
+        // 按协商结果现建。
+        assert!(can_reuse_prebuilt(Codec::H264));
+        assert!(!can_reuse_prebuilt(Codec::Hevc));
+        assert!(!can_reuse_prebuilt(Codec::Av1));
+    }
+}

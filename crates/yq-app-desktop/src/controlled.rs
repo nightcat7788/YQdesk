@@ -101,12 +101,15 @@ pub fn run(opts: ControlledOpts) -> Result<(), AppError> {
         .build()
         .map_err(|e| AppError::Startup(format!("tokio 运行时：{e}")))?;
     // 每条退出路径都以“请求界面退出并限时确认”收尾（with_ui_teardown）。
-    runtime.block_on(with_ui_teardown(
+    let outcome = runtime.block_on(with_ui_teardown(
         &host,
         UI_TEARDOWN_BOUND,
         flow(opts, &host, window, requests_rx, current_ticket),
-    ))
-    // 运行时在这里（调用方线程上）销毁；界面看护线程随进程结束。
+    ));
+    // 运行时收尾不无限期等后台阻塞任务：等待期间开建的媒体构建可能还在
+    // 跑（上限 crate::RUNTIME_SHUTDOWN_BOUND）。界面看护线程随进程结束。
+    runtime.shutdown_timeout(crate::RUNTIME_SHUTDOWN_BOUND);
+    outcome
 }
 
 /// 主循环：建端点 →（换）票据 → 接受连接 → 串流 → 收尾换票，直到窗口关闭。
