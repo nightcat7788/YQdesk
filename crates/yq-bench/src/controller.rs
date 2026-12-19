@@ -917,17 +917,18 @@ fn busiest_second_of(traces: &[FrameTrace]) -> Option<usize> {
 
 /// The report's `compositor:` line (pure). More compositions in one second
 /// than the display refreshes — plus [`PACE_SLACK`] for the stamps' wobble
-/// — proves that nothing paced the compositor: either the display was not
+/// — means nothing paced the compositor: either the display was not
 /// scanning out, or a window on the captured desktop presents without
 /// waiting for the vertical blank (on this bench the controller's own
 /// window under `Immediate`, whose presents then feed the capture). Either
 /// way the numbers are not a two-machine session's. A count inside the
-/// refresh proves nothing about the display (a dark one with a `Fifo`
-/// controller stays below it too), so the line only states the count. The
-/// check is one-way by nature: a loop that runs no faster than the display
-/// refreshes — on a display of 120 Hz or more — stays inside the refresh
-/// and is not caught. Without a refresh rate the count is reported and not
-/// judged.
+/// refresh proves nothing about the display (a slow controller stays below
+/// it too), so the line only states the count. The check errs both ways
+/// only where the reported rate is not the real one: a loop that runs no
+/// faster than the display refreshes — on a display of 120 Hz or more —
+/// stays inside the refresh and is not caught, and on a variable-refresh
+/// display that runs above its reported rate a valid run can be flagged.
+/// Without a refresh rate the count is reported and not judged.
 fn compositor_note(busiest_second: Option<usize>, refresh_hz: Option<u32>) -> String {
     let Some(busiest) = busiest_second else {
         return format!("{COMPOSITOR_NOTE_PREFIX}n/a (no compositor stamps)");

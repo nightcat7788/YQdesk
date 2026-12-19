@@ -143,10 +143,15 @@ pub fn run_first_frame(opts: FirstFrameOpts) -> Result<Report, String> {
             base_notes = Some(notes.clone());
             env = child.get("env").cloned().unwrap_or(Value::Null);
         }
-        if notes.iter().any(|note| note.starts_with(UNPACED_NOTE)) {
+        // 超出刷新率的那一轮把自己子报告里的合成器备注带在它那一行里：汇总行只有轮次。
+        let unpaced = unpaced_compositor_line(&notes).map(str::to_string);
+        if unpaced.is_some() {
             unpaced_runs.push(run);
         }
-        run_notes.push(format!("first_frame run {run}: {first_frame_ms:.1} ms"));
+        run_notes.push(match &unpaced {
+            Some(line) => format!("first_frame run {run}: {first_frame_ms:.1} ms; {line}"),
+            None => format!("first_frame run {run}: {first_frame_ms:.1} ms"),
+        });
     }
 
     // 最后一个控制器退出后，被控端还在收尾最后一轮发送：等它退出。
@@ -200,14 +205,24 @@ fn parse_first_frame_breakdown(child: &Value) -> Result<FirstFrameBreakdown, Str
     })
 }
 
+/// The `compositor:` line of a controller child that says the compositor
+/// outpaced the display, when it says so.
+fn unpaced_compositor_line(notes: &[String]) -> Option<&str> {
+    notes
+        .iter()
+        .find(|note| note.starts_with(UNPACED_NOTE))
+        .map(String::as_str)
+}
+
 /// The final report's `compositor:` line for `runs` first-frame runs whose
 /// children reported `unpaced_runs` (pure). Only the first run's child
 /// notes reach the final report, so the parent speaks for every run: while
-/// every run stayed inside the refresh the first run's line stands, and as
+/// every run stayed inside the refresh the first run's line stands; as
 /// soon as one did not, a line naming those runs replaces it — one run
-/// with nothing pacing the compositor voids the scenario.
+/// with nothing pacing the compositor voids the scenario. A single run
+/// keeps its own child's line, which says the count and the refresh rate.
 fn settle_compositor_line(notes: &mut Vec<String>, unpaced_runs: &[u32], runs: u32) {
-    if unpaced_runs.is_empty() {
+    if unpaced_runs.is_empty() || (runs == 1 && unpaced_runs[..] == [1]) {
         return;
     }
     notes.retain(|note| !note.starts_with(COMPOSITOR_NOTE_PREFIX));
@@ -216,14 +231,15 @@ fn settle_compositor_line(notes: &mut Vec<String>, unpaced_runs: &[u32], runs: u
         .map(u32::to_string)
         .collect::<Vec<_>>()
         .join(", ");
-    let runs_word = if unpaced_runs.len() == 1 {
-        "run"
+    let (runs_word, them) = if unpaced_runs.len() == 1 {
+        ("run", "it")
     } else {
-        "runs"
+        ("runs", "those runs")
     };
     notes.push(format!(
-        "{UNPACED_NOTE}: {runs_word} {listed} of the {runs} runs outpaced the display's \
-         refresh — nothing paced the compositor in them; the numbers do not count"
+        "{UNPACED_NOTE}: {runs_word} {listed} of {runs} showed more compositions in one second \
+         than the display's refresh allows — nothing paced the compositor in {them}; the \
+         numbers do not count"
     ));
 }
 
@@ -263,37 +279,90 @@ mod tests {
 
     use super::{
         FirstFrameBreakdown, UNPACED_NOTE, first_frame_breakdown_notes,
-        parse_first_frame_breakdown, settle_compositor_line,
+        parse_first_frame_breakdown, settle_compositor_line, unpaced_compositor_line,
     };
+
+    const INSIDE: &str = "compositor: 58 compositions in the busiest second on a display reported \
+                          as 60 Hz (not more than it refreshes)";
+    const OUTSIDE: &str = "compositor: UNPACED: 108 compositions in one second on a display \
+                           reported as 60 Hz — nothing paced the compositor";
+
+    /// A child's notes name their unpaced line only when they carry one.
+    #[test]
+    fn a_childs_unpaced_line_is_found_by_its_prefix() {
+        let notes = vec![
+            "present mode: Immediate".to_string(),
+            INSIDE.to_string(),
+            "display: held on by the bench for this run (…)".to_string(),
+        ];
+        assert_eq!(unpaced_compositor_line(&notes), None);
+        let notes = vec![
+            "present mode: Immediate".to_string(),
+            OUTSIDE.to_string(),
+            "display: held on by the bench for this run (…)".to_string(),
+        ];
+        assert_eq!(unpaced_compositor_line(&notes), Some(OUTSIDE));
+    }
 
     /// The controller children's own `compositor:` lines of runs two and
     /// on never reach the final report, so the parent speaks for every
     /// run: with every run inside the refresh the first run's line stands
-    /// unchanged, otherwise one line replaces it and names the runs that
-    /// outpaced the display.
+    /// unchanged; otherwise one line replaces every compositor line and
+    /// names the runs that outpaced the refresh. A single run keeps its
+    /// own child's line, which says the count and the refresh rate.
     #[test]
     fn the_compositor_line_covers_every_run() {
         let first_run = vec![
             "present mode: Immediate".to_string(),
-            "compositor: 58 compositions in the busiest second on a display reported as \
-             60 Hz (not more than it refreshes)"
-                .to_string(),
+            INSIDE.to_string(),
             "display: held on by the bench for this run (…)".to_string(),
         ];
         let mut notes = first_run.clone();
         settle_compositor_line(&mut notes, &[], 5);
         assert_eq!(notes, first_run);
 
+        // One later run outpaced the refresh.
         settle_compositor_line(&mut notes, &[3], 5);
         assert_eq!(notes.len(), 3, "{notes:?}");
         assert_eq!(notes[0], first_run[0]);
         assert_eq!(notes[1], first_run[2]);
         assert!(notes[2].starts_with(UNPACED_NOTE), "{}", notes[2]);
-        assert!(notes[2].contains("run 3 of the 5 runs"), "{}", notes[2]);
+        assert!(
+            notes[2].contains("run 3 of 5 showed more compositions in one second")
+                && notes[2].contains("in it; the numbers do not count"),
+            "{}",
+            notes[2]
+        );
 
+        // Several runs, the first one among them: its own line is replaced,
+        // not kept beside the summary.
+        let mut notes = vec![
+            "present mode: Immediate".to_string(),
+            OUTSIDE.to_string(),
+            "display: held on by the bench for this run (…)".to_string(),
+        ];
+        settle_compositor_line(&mut notes, &[1, 3], 5);
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert_eq!(notes[1], "display: held on by the bench for this run (…)");
+        assert!(
+            notes[2].starts_with(UNPACED_NOTE)
+                && notes[2].contains("runs 1, 3 of 5 showed more compositions")
+                && notes[2].contains("in those runs; the numbers do not count"),
+            "{}",
+            notes[2]
+        );
+
+        // Two later runs.
         let mut notes = first_run;
         settle_compositor_line(&mut notes, &[2, 4], 5);
-        assert!(notes[2].contains("runs 2, 4 of the 5 runs"), "{}", notes[2]);
+        assert!(notes[2].contains("runs 2, 4 of 5"), "{}", notes[2]);
+
+        // One run only, and it outpaced the refresh: its child's line says
+        // more than a summary could and stays.
+        let single = vec!["present mode: Immediate".to_string(), OUTSIDE.to_string()];
+        let mut notes = single.clone();
+        settle_compositor_line(&mut notes, &[1], 1);
+        assert_eq!(notes, single);
     }
 
     /// A controller child report with the five breakdown stages: every

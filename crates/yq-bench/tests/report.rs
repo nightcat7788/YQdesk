@@ -114,8 +114,8 @@ fn a_run_with_an_unpaced_compositor_is_a_miss() {
 
     let mut looped_first_frame = report_with(&[("first_frame_ms", 60.0)]);
     looped_first_frame.notes.push(
-        "compositor: UNPACED: run 2 of the 5 runs outpaced the display's refresh — nothing \
-         paced the compositor in them; the numbers do not count"
+        "compositor: UNPACED: run 2 of 5 showed more compositions in one second than the \
+         display's refresh allows — nothing paced the compositor in it; the numbers do not count"
             .to_string(),
     );
     let misses = check_first_frame(&looped_first_frame, &BenchThresholds::default()).unwrap_err();

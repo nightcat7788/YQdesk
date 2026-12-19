@@ -17,15 +17,16 @@
 //!
 //! The guard's word is not the last one. The power setting can keep
 //! reporting the display on while nothing scans it out, and a window that
-//! presents without the vertical blank makes the compositor compose more
-//! often than the display refreshes even when it is lit: measured on this
-//! machine as 89 to 121 compositions a second on a 60 Hz display, with the
-//! guard's calls delivered and, at 07:34 on 2026-12-19, every display
-//! sample reading "on". The controller's report therefore also counts the
-//! compositor's output (`crate::controller::compositor_note`): more
-//! compositions in one second than the display refreshes means nothing
-//! paced the compositor, and `--check` fails that run too. A count inside
-//! the refresh proves nothing about the display — the guard stays.
+//! presents without the vertical blank can make the compositor compose
+//! more often than the display refreshes: measured on this machine as 89
+//! to 121 compositions a second on a 60 Hz display, with the guard's calls
+//! delivered and, at 07:34 on 2026-12-19, every display sample reading
+//! "on" — which does not say the panel was lit. The controller's report
+//! therefore also counts the compositor's output
+//! (`crate::controller::compositor_note`): more compositions in one second
+//! than the display refreshes means nothing paced the compositor, and
+//! `--check` fails that run too. A count inside the refresh proves nothing
+//! about the display — the guard stays.
 
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Power::{
@@ -47,7 +48,8 @@ const MONITOR_ON: isize = -1;
 /// `crate::report`). A run whose turn-on call was lost but whose hold was
 /// granted does not begin with it — the hold keeps the display from going
 /// to sleep mid-run, so such a run is judged on its stages, and on whether
-/// its compositor kept the display's pace (`crate::controller::UNPACED_NOTE`).
+/// its compositor outpaced the display's refresh
+/// (`crate::controller::UNPACED_NOTE`).
 pub(crate) const NOT_HELD_NOTE: &str = "display: NOT held";
 
 /// Keeps the display on for as long as it lives.
