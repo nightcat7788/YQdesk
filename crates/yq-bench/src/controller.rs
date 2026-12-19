@@ -726,6 +726,10 @@ fn build_report(input: ReportInput<'_>) -> Report {
             std::env::var("YQ_BENCH_SOURCE").unwrap_or_else(|_| "unknown".to_string())
         ),
         format!("present route: {:?}", input.route),
+        format!(
+            "present mode: {:?}",
+            yq_platform_windows::slint_ui::stream_present_mode()
+        ),
         input.exclusion_note.to_string(),
         match input.rtt_ms.percentile(50.0) {
             Some(ms) => format!("clock rtt p50: {ms:.2} ms"),

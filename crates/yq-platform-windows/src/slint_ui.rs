@@ -37,13 +37,55 @@ pub struct UiGlobals {
     pub queue: wgpu::Queue,
 }
 
+/// The present mode the process's windows present with.
+///
+/// `Immediate`. With Slint's own `AutoVsync` the wgpu backend takes Fifo on
+/// the reference machine, and there a 1920x1080 window presenting 60 frames
+/// a second blocks in `present()` for a whole refresh on every frame (15.1
+/// ms p50 with a bare wgpu window; 0.4 ms with `Immediate`). A stream's
+/// frames arrive already paced by their source, so that wait only costs a
+/// frame of latency (`render_ms` 15-20 instead of 2-3). `Immediate` does
+/// not wait for the vertical blank: a window the display scans out
+/// directly can tear, one the desktop compositor composes cannot.
+///
+/// It is what [`requested_present_mode`] asked for, except on a surface
+/// that does not support `Immediate`: wgpu rejects a present mode the
+/// adapter does not list (a driver without the tearing feature lists
+/// none), so the renderer stays with `AutoVsync` there. That is settled
+/// when the first surface is configured; until then this reports the
+/// request.
+pub fn stream_present_mode() -> wgpu::PresentMode {
+    i_slint_renderer_femtovg::wgpu::present_mode()
+}
+
+/// The mode the process asks the renderer for: `YQ_STREAM_PRESENT_MODE=vsync`
+/// keeps Slint's mode - a measurement aid, to compare the two with one
+/// binary; anything else asks for `Immediate`.
+fn requested_present_mode() -> wgpu::PresentMode {
+    present_mode_from_setting(std::env::var("YQ_STREAM_PRESENT_MODE").ok().as_deref())
+}
+
+/// Pure decision for [`requested_present_mode`] from the setting's value.
+fn present_mode_from_setting(value: Option<&str>) -> wgpu::PresentMode {
+    match value {
+        Some("vsync") => wgpu::PresentMode::AutoVsync,
+        _ => wgpu::PresentMode::Immediate,
+    }
+}
+
 /// Creates the wgpu (instance, adapter, device, queue) Slint will render
 /// with: DX12 backend, on the adapter whose DXGI LUID matches the render
 /// GPU `gpu` was created on. Slint must render with the same device the
 /// presenter feeds textures into, on the same physical GPU, on the DX12
 /// backend (the hal import route is DX12-only); the manual configuration
 /// pins all three.
+///
+/// Also asks for the present mode every surface of the process is
+/// configured with ([`requested_present_mode`]): this is the one place that
+/// runs before the first window exists, and Slint reads the mode when it
+/// configures a surface.
 pub fn create_wgpu_manual(gpu: &Gpu) -> Result<UiGlobals, PlatformError> {
+    i_slint_renderer_femtovg::wgpu::set_present_mode(requested_present_mode());
     let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
     instance_desc.backends = wgpu::Backends::DX12;
     let instance = wgpu::Instance::new(instance_desc);
@@ -509,5 +551,33 @@ impl VideoBridge for VideoView {
             let apply = set_stats.lock().unwrap_or_else(|e| e.into_inner());
             apply(text);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::present_mode_from_setting;
+    use wgpu::PresentMode;
+
+    /// Only the `vsync` setting asks for Slint's own mode: no setting, an
+    /// empty one and any other word ask for `Immediate`.
+    #[test]
+    fn only_the_vsync_setting_keeps_slints_present_mode() {
+        assert!(matches!(
+            present_mode_from_setting(None),
+            PresentMode::Immediate
+        ));
+        assert!(matches!(
+            present_mode_from_setting(Some("vsync")),
+            PresentMode::AutoVsync
+        ));
+        assert!(matches!(
+            present_mode_from_setting(Some("")),
+            PresentMode::Immediate
+        ));
+        assert!(matches!(
+            present_mode_from_setting(Some("fifo")),
+            PresentMode::Immediate
+        ));
     }
 }

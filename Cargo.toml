@@ -37,6 +37,9 @@ slint = { version = "~1.19", default-features = false, features = [
     "unstable-winit-030",
 ] }
 slint-build = "~1.19"
+# Slint's femtovg renderer, with our present-mode patch (see the
+# `[patch.crates-io]` table below and vendor/i-slint-renderer-femtovg/YQDESK-PATCH.md).
+i-slint-renderer-femtovg = { path = "vendor/i-slint-renderer-femtovg", default-features = false }
 windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
@@ -67,3 +70,10 @@ windows-d3d12 = { package = "windows", version = "0.62", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
 ] }
+
+# Slint configures every wgpu surface with `AutoVsync` and exposes no setting
+# for it; with Fifo the stream window's `present()` blocks for a whole refresh
+# per frame on the reference machine. The vendored copy adds a process-wide
+# choice; everything else is the crates.io package 1.19.1 unchanged.
+[patch.crates-io]
+i-slint-renderer-femtovg = { path = "vendor/i-slint-renderer-femtovg" }
