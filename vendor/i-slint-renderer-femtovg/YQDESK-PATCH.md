@@ -45,7 +45,10 @@ stream window by a frame.
 `i_slint_renderer_femtovg::wgpu::set_present_mode(PresentMode::Immediate)`;
 the default stays Slint's `AutoVsync`, and `wgpu::present_mode()` reports
 what is in effect. It is applied where Slint sets the mode:
-`configure_surface_from_init_result` and `resize`. `Immediate` is only kept
+`configure_surface_from_init_result` and `resize`. Upstream's comment above
+the patched line in `resize` — preferring the FIFO modes for frame pacing
+and energy efficiency — is left as published and no longer describes the
+behaviour: the line under it now sets the mode chosen above. `Immediate` is only kept
 where the surface lists it: wgpu rejects a present mode the surface does not
 support, and its DX12 backend lists `Immediate` only when the surface has
 the tearing feature. So `configure_surface_from_init_result`, the one place

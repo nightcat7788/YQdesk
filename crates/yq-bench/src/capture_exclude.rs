@@ -21,8 +21,10 @@
 //! Two sets of observations, not to be mixed:
 //!
 //! - Earlier the same day, the user idle for minutes and the display's
-//!   state not known: runs at 89–121 compositions in one second on a
-//!   60 Hz display (see `display`), with the window visible.
+//!   state not known, the window visible: 89 and 108 traced frames a second
+//!   in two runs — before the report counted compositions — and 121
+//!   compositions in one second in a third, all on a 60 Hz display (see
+//!   `display`).
 //! - The experiment of 2026-12-19 (scene source, `Immediate`, 1080p, ten
 //!   seconds, the machine about a third busy), the window visible against
 //!   cloaked, five runs each. Compositions in the busiest second: visible

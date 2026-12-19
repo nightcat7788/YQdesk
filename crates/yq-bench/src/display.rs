@@ -18,11 +18,13 @@
 //! The guard's word is not the last one. The power setting can keep
 //! reporting the display on while nothing scans it out, and the bench's
 //! own controller window, visible and presenting without the vertical
-//! blank, can drive the compositor over the display's refresh: measured
-//! on this machine as 89 to 121 compositions a second on a 60 Hz display
-//! with that window visible, the guard's calls delivered and, at 07:34 on
-//! 2026-12-19, every display sample reading "on" — which says neither that
-//! the panel was lit nor which of the two did it. The controller's report
+//! blank, can drive the compositor over the display's refresh. Measured on
+//! this machine on a 60 Hz display with that window visible, the guard's
+//! calls delivered and every display sample reading "on": at 07:34 on
+//! 2026-12-19, 121 compositions in one second; earlier that morning, before
+//! the report counted compositions, 89 and 108 traced frames a second —
+//! which says neither that the panel was lit nor which of the two did it.
+//! The controller's report
 //! therefore also counts the compositor's output
 //! (`crate::controller::compositor_note`): more compositions in one second
 //! than the display refreshes means nothing paced the compositor, and
