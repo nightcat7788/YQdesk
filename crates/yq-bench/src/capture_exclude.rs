@@ -1,7 +1,8 @@
 //! Keeps the controller's own window out of the measurement, twice over:
 //! excluded from the capture, so the measured frames only contain the scene
-//! window, and cloaked, so that the window's own presents do not reach the
-//! compositor.
+//! window, and cloaked (`DWMWA_CLOAK`), so that DWM does not compose it —
+//! which, on this machine, kept the window's presents from feeding the
+//! capture.
 //!
 //! Why the lookup must wait (probe evidence, two runs): `spawn_ui_thread`
 //! sets its `started` flag as soon as the `build` closure returns — 3 ms
@@ -10,28 +11,43 @@
 //! 90 ms and 283 ms after `show()`. `FindWindowW` right after
 //! `wait_started` therefore runs before the window exists, every time.
 //!
-//! Why the cloak (experiment of 2026-12-19, scene source, `Immediate`):
-//! the exclusion takes the window's pixels out of the capture but leaves
-//! its presents in the compositor's work. Every frame the controller
-//! presents makes the compositor compose, every composition is a new
-//! desktop frame for the duplication, and that frame is captured, encoded
-//! and sent back — on a same-machine run the window films the result of
-//! its own output. With the window visible a run ended in one of two
-//! states, both useless as a number: self-fed at 89–121 compositions a
-//! second on a 60 Hz display, or stalling in bursts at about 20 frames a
-//! second. With the window cloaked the compositor stayed inside the
-//! refresh, the stream ran at the scene's tick rate, and every frame was
-//! still rendered and confirmed: Slint and winit never read the cloak
-//! state, and the render confirmation is a callback after the submit,
-//! before the present. `DWMWA_CLOAK` is set after the first render, so the
-//! first render — whose cost the first-frame breakdown reports — is the
-//! window's own.
+//! Why the cloak. The exclusion takes the window's pixels out of the
+//! capture but leaves its presents: the controller still presents every
+//! rendered frame, and a present of a visible window is work for the
+//! compositor. Every composition is a new desktop frame for the
+//! duplication, and that frame is captured, encoded and sent back — on a
+//! same-machine run the window can film the result of its own output.
+//!
+//! Two sets of observations, not to be mixed:
+//!
+//! - Earlier the same day, the user idle for minutes and the display's
+//!   state not known: runs at 89–121 compositions in one second on a
+//!   60 Hz display (see `display`), with the window visible.
+//! - The experiment of 2026-12-19 (scene source, `Immediate`, 1080p, ten
+//!   seconds, the machine about a third busy), the window visible against
+//!   cloaked, five runs each. Compositions in the busiest second: visible
+//!   63, 74, 92 (over the refresh) and 55, 56; cloaked 60, 61, 61, 61, 61.
+//!   By the median frame interval the visible runs made 30.3–66.5 frames a
+//!   second (21.5–26.5 by the trace count), the cloaked ones 56.3–57.6. In
+//!   the cloaked runs every traced frame was confirmed rendered within
+//!   200 ms (three to seven frames a run were dropped as stale before
+//!   rendering).
+//!
+//! So on this machine the cloak stopped the loop without costing a frame.
+//! That is an observation about this Windows build and GPU, not a promise
+//! of the API — Win32 describes a cloaked window as "still composed by
+//! DWM" — and the report keeps the compositor's count as the second net.
+//! Slint and winit never read the cloak state, and the render
+//! confirmation is a callback after the submit, before the present, so
+//! neither depends on the window being composed. `DWMWA_CLOAK` is set
+//! after the first render, whose cost the first-frame breakdown reports;
+//! that render is the window's own.
 
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, TRUE};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAK, DWMWA_CLOAKED, DwmGetWindowAttribute, DwmSetWindowAttribute,
+    DWM_CLOAKED_APP, DWMWA_CLOAK, DWMWA_CLOAKED, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
@@ -45,10 +61,12 @@ use windows::core::{BOOL, PCWSTR};
 /// the display refreshes.
 pub const NOT_CLOAKED_NOTE: &str = "controller window: NOT cloaked";
 
-/// The report note when both steps took.
-pub const ISOLATED_NOTE: &str = "controller window excluded from capture and cloaked (hidden \
-     from the compositor, so its own presents cannot feed the capture; its \
-     frames are still rendered and confirmed)";
+/// The report note when both steps took: what the two calls and the
+/// readback established, no more (the note is written before the first
+/// video frame exists).
+pub const ISOLATED_NOTE: &str = "controller window excluded from capture and cloaked \
+     (DWMWA_CLOAK set and read back; the cloak is meant to keep the window's own \
+     presents out of the filmed desktop's composition)";
 
 /// How [`NOT_CLOAKED_NOTE`] ends, whatever went wrong.
 const NOT_CLOAKED_TAIL: &str = "; the window's own frames can reach the compositor and feed the \
@@ -58,11 +76,12 @@ const NOT_CLOAKED_TAIL: &str = "; the window's own frames can reach the composit
 /// waiting up to `wait` for the window to appear (it is looked up every
 /// 10 ms — see the module comment for why the wait is needed). The note
 /// says what was achieved: [`ISOLATED_NOTE`] when both calls took and the
-/// window reports itself cloaked; otherwise a line beginning with
-/// [`NOT_CLOAKED_NOTE`] and the reason.
+/// window reports itself cloaked by this app; otherwise a line beginning
+/// with [`NOT_CLOAKED_NOTE`] and the reason.
 pub fn isolate_window(title: &str, wait: Duration) -> Result<String, String> {
     let exclusion = exclude_window_from_capture(title, wait);
-    // 没排除成（窗口都没找到）就不谈隐匿；空串不会被读到，见 isolation_note。
+    // 没排除成就不谈隐匿（窗口没找到，或亲和性调用失败）；空串不会被读到，
+    // 见 isolation_note。
     let cloak = if exclusion.is_ok() {
         cloak_window(title)
     } else {
@@ -112,10 +131,14 @@ fn cloak_window(title: &str) -> Result<(), String> {
         )
     };
     set.map_err(|e| format!("DwmSetWindowAttribute(DWMWA_CLOAK) on {title:?} failed: {e}"))?;
-    if cloaked_state(hwnd)? == 0 {
-        return Err(
-            "the cloak call succeeded, but the window still reports itself not cloaked".to_string(),
-        );
+    // 读回要看应用隐匿那一位：其余位（外壳、所属窗口）非零也说明窗口此刻
+    // 没被合成，但那不是这里设下的、会随窗口活到结束的隐匿。
+    let state = cloaked_state(hwnd)?;
+    if state & DWM_CLOAKED_APP == 0 {
+        return Err(format!(
+            "DWMWA_CLOAKED reported {state:#x} after DwmSetWindowAttribute succeeded, without \
+             DWM_CLOAKED_APP"
+        ));
     }
     Ok(())
 }
@@ -365,7 +388,7 @@ mod tests {
         use std::sync::mpsc;
 
         use windows::Win32::Foundation::FALSE;
-        use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+        use windows::Win32::Graphics::Dwm::{DWM_CLOAKED_APP, DWMWA_CLOAK, DwmSetWindowAttribute};
         use windows::core::BOOL;
 
         // 标题带进程号：别的进程（其他工位上的其他 lane）可能有同名的
@@ -418,17 +441,22 @@ mod tests {
             "the error must say the window was not found: {error}"
         );
 
+        assert_eq!(
+            super::cloaked_state(hwnd).expect("DWMWA_CLOAKED is readable"),
+            0,
+            "a fresh window is not cloaked — otherwise the readback below proves nothing"
+        );
         let isolated = super::isolate_window(&title, Duration::from_secs(1));
         assert_eq!(
             isolated.as_deref(),
             Ok(ISOLATED_NOTE),
             "both steps on a real window"
         );
-        let cloaked = super::cloaked_state(hwnd);
+        let cloaked = super::cloaked_state(hwnd).expect("DWMWA_CLOAKED is readable");
         assert_ne!(
-            cloaked.expect("DWMWA_CLOAKED is readable"),
+            cloaked & DWM_CLOAKED_APP,
             0,
-            "DWM must report the window cloaked"
+            "DWM must report the window cloaked by this app (state {cloaked:#x})"
         );
 
         // 隐匿可以撤销，撤销后读回必须说“未隐匿”——否则上面的读回证明不了什么。

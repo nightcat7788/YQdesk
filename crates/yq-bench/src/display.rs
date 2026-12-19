@@ -16,20 +16,21 @@
 //! scenario's length; the children only find the display lit.
 //!
 //! The guard's word is not the last one. The power setting can keep
-//! reporting the display on while nothing scans it out, and a window that
-//! presents without the vertical blank can make the compositor compose
-//! more often than the display refreshes: measured on this machine as 89
-//! to 121 compositions a second on a 60 Hz display, with the guard's calls
-//! delivered and, at 07:34 on 2026-12-19, every display sample reading
-//! "on" — which does not say the panel was lit. The controller's report
+//! reporting the display on while nothing scans it out, and the bench's
+//! own controller window, visible and presenting without the vertical
+//! blank, can drive the compositor over the display's refresh: measured
+//! on this machine as 89 to 121 compositions a second on a 60 Hz display
+//! with that window visible, the guard's calls delivered and, at 07:34 on
+//! 2026-12-19, every display sample reading "on" — which says neither that
+//! the panel was lit nor which of the two did it. The controller's report
 //! therefore also counts the compositor's output
 //! (`crate::controller::compositor_note`): more compositions in one second
 //! than the display refreshes means nothing paced the compositor, and
 //! `--check` fails that run too. A count inside the refresh proves nothing
-//! about the display — the guard stays. The window that made the
-//! compositor run over its refresh was the bench's own controller window;
-//! it is cloaked since fix F13 (`crate::capture_exclude`), and a run whose
-//! window could not be cloaked fails the check on that note.
+//! about the display — the guard stays. The bench's own window is taken
+//! out of the question since fix F13 (`crate::capture_exclude`): it is
+//! cloaked, and a run whose window could not be cloaked fails the check
+//! on that note.
 
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Power::{

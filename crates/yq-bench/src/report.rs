@@ -203,11 +203,11 @@ fn display_not_held(report: &Report) -> Option<String> {
 /// [`crate::controller::UNPACED_NOTE`]). More compositions in one second
 /// than the display refreshes means a dark display — the power setting can
 /// still report it on — or a window on the captured desktop that presents
-/// without the vertical blank and feeds the capture (on this bench the
-/// controller's own window under `Immediate`, when it is not cloaked).
-/// Either way the stages are not a two-machine session's number, and never
-/// pass, however good they look. A count inside the refresh is no proof of
-/// a lit display and is not judged here.
+/// without the vertical blank and feeds the capture (on this bench, for
+/// example, the controller's own window under `Immediate` when it is not
+/// cloaked). Either way the stages are not a two-machine session's number,
+/// and never pass, however good they look. A count inside the refresh is no
+/// proof of a lit display and is not judged here.
 fn compositor_unpaced(report: &Report) -> Option<String> {
     let note = report
         .notes
@@ -217,13 +217,17 @@ fn compositor_unpaced(report: &Report) -> Option<String> {
 }
 
 /// The miss for a run whose controller window the bench could not cloak,
-/// when the report says so (the note begins with
-/// [`crate::capture_exclude::NOT_CLOAKED_NOTE`]). That window's presents
-/// reach the compositor, so on a same-machine run it can feed the capture
-/// with its own output — [`compositor_unpaced`] sees that only when the
-/// loop outruns the display. A run started with
-/// `--no-window-exclusion` says so in another note and is judged on its
-/// stages.
+/// when the report says so. Like the two misses above it is a denylist: it
+/// looks for a note beginning with
+/// [`crate::capture_exclude::NOT_CLOAKED_NOTE`] and passes a report that
+/// carries none — including a run started with `--no-window-exclusion`,
+/// which says so in another note, and a report written before the cloak
+/// existed. Such runs stay subject to [`display_not_held`],
+/// [`compositor_unpaced`] and the stage thresholds. Why the note is a
+/// miss: that window's presents reach the compositor, so on a same-machine
+/// run it can feed the capture with its own output, and
+/// [`compositor_unpaced`] sees that only when the loop outruns the
+/// display.
 fn window_not_cloaked(report: &Report) -> Option<String> {
     let note = report
         .notes

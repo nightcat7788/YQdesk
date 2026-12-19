@@ -23,7 +23,7 @@ use std::time::Duration;
 use serde_json::Value;
 use yq_core::stats::{Samples, StageStat};
 
-use crate::capture_exclude::NOT_CLOAKED_NOTE;
+use crate::capture_exclude::{ISOLATED_NOTE, NOT_CLOAKED_NOTE};
 use crate::controller::{COMPOSITOR_NOTE_PREFIX, UNPACED_NOTE};
 use crate::report::{NETWORK_LABEL, Report, write_json};
 use crate::stream::{
@@ -250,7 +250,7 @@ fn voiding_lines(notes: &[String]) -> Vec<&str> {
 fn settle_compositor_line(notes: &mut Vec<String>, unpaced_runs: &[u32], runs: u32) {
     settle_voiding_line(
         notes,
-        COMPOSITOR_NOTE_PREFIX,
+        |note| note.starts_with(COMPOSITOR_NOTE_PREFIX),
         unpaced_runs,
         runs,
         |listed, runs_word, them| {
@@ -263,12 +263,17 @@ fn settle_compositor_line(notes: &mut Vec<String>, unpaced_runs: &[u32], runs: u
     );
 }
 
-/// The final report's cloak line for `runs` first-frame runs whose
-/// children reported `uncloaked_runs` (pure), on the same terms.
+/// The final report's cloak verdict for `runs` first-frame runs whose
+/// children reported `uncloaked_runs` (pure), on the compositor line's
+/// terms. The success and the failure note do not share a prefix, so both
+/// are replaced: while every run cloaked its window the first run's
+/// success note stands — any later failure would have replaced it — and as
+/// soon as one run did not, one line naming those runs is the report's
+/// only word on the windows.
 fn settle_cloak_line(notes: &mut Vec<String>, uncloaked_runs: &[u32], runs: u32) {
     settle_voiding_line(
         notes,
-        NOT_CLOAKED_NOTE,
+        |note| note == ISOLATED_NOTE || note.starts_with(NOT_CLOAKED_NOTE),
         uncloaked_runs,
         runs,
         |listed, runs_word, them| {
@@ -281,17 +286,17 @@ fn settle_cloak_line(notes: &mut Vec<String>, uncloaked_runs: &[u32], runs: u32)
     );
 }
 
-/// Replaces the first run's `prefix` line when the runs carrying one are
-/// more than the first report shows (pure). Only the first run's child
-/// notes reach the final report, so the parent speaks for every run: while
-/// no run carries the line nothing changes; as soon as one does, `speak`
-/// builds one line naming those runs — one run with the fault voids the
-/// scenario. `speak` gets the listed run numbers, "run" or "runs", and
-/// "it" or "those runs". A single run keeps its own child's line, which
-/// says more than a summary could.
+/// Replaces the first run's lines that `is_line` accepts when the runs
+/// carrying one are more than the first report shows (pure). Only the
+/// first run's child notes reach the final report, so the parent speaks
+/// for every run: while no run carries the line nothing changes; as soon
+/// as one does, `speak` builds one line naming those runs — one run with
+/// the fault voids the scenario. `speak` gets the listed run numbers,
+/// "run" or "runs", and "it" or "those runs". A single run keeps its own
+/// child's line, which says more than a summary could.
 fn settle_voiding_line(
     notes: &mut Vec<String>,
-    prefix: &str,
+    is_line: impl Fn(&str) -> bool,
     failing_runs: &[u32],
     runs: u32,
     speak: impl FnOnce(&str, &str, &str) -> String,
@@ -299,7 +304,7 @@ fn settle_voiding_line(
     if failing_runs.is_empty() || (runs == 1 && failing_runs[..] == [1]) {
         return;
     }
-    notes.retain(|note| !note.starts_with(prefix));
+    notes.retain(|note| !is_line(note));
     let listed = failing_runs
         .iter()
         .map(u32::to_string)
@@ -348,18 +353,17 @@ mod tests {
     use yq_core::stats::Samples;
 
     use super::{
-        FirstFrameBreakdown, NOT_CLOAKED_NOTE, UNPACED_NOTE, first_frame_breakdown_notes,
-        not_cloaked_line, parse_first_frame_breakdown, settle_cloak_line, settle_compositor_line,
-        unpaced_compositor_line, voiding_lines,
+        FirstFrameBreakdown, ISOLATED_NOTE, NOT_CLOAKED_NOTE, UNPACED_NOTE,
+        first_frame_breakdown_notes, not_cloaked_line, parse_first_frame_breakdown,
+        settle_cloak_line, settle_compositor_line, unpaced_compositor_line, voiding_lines,
     };
 
     const INSIDE: &str = "compositor: 58 compositions in the busiest second on a display reported \
                           as 60 Hz (not more than it refreshes)";
     const OUTSIDE: &str = "compositor: UNPACED: 108 compositions in one second on a display \
                            reported as 60 Hz — nothing paced the compositor";
-    const CLOAKED: &str = "controller window excluded from capture and cloaked (hidden from the \
-                           compositor, so its own presents cannot feed the capture; its frames \
-                           are still rendered and confirmed)";
+    // The real success note, as the controller writes it.
+    const CLOAKED: &str = ISOLATED_NOTE;
     const BARE: &str = "controller window: NOT cloaked: excluded from capture, but \
                         DwmSetWindowAttribute(DWMWA_CLOAK) failed; the numbers do not count";
 
@@ -378,8 +382,10 @@ mod tests {
         assert_eq!(voiding_lines(&both), vec![OUTSIDE, BARE]);
     }
 
-    /// The cloak line follows the compositor line's rule: the parent speaks
-    /// for every run, a single run keeps its own child's line.
+    /// The cloak verdict follows the compositor line's rule — the parent
+    /// speaks for every run, a single run keeps its own child's line — with
+    /// one difference: a run's success note goes when another run's failure
+    /// is summarised, so the report never says both.
     #[test]
     fn the_cloak_line_covers_every_run() {
         let first_run = vec![
@@ -391,20 +397,19 @@ mod tests {
         settle_cloak_line(&mut notes, &[], 5);
         assert_eq!(notes, first_run);
 
-        // One later run without the cloak: its summary replaces nothing of
-        // the first run's, whose own cloak line was a success note.
-        let mut notes = first_run;
+        // One later run without the cloak: the summary is the report's
+        // only word on the windows — the first run's success note goes.
+        let mut notes = first_run.clone();
         settle_cloak_line(&mut notes, &[3], 5);
-        assert_eq!(notes.len(), 4, "{notes:?}");
+        assert_eq!(notes.len(), 3, "{notes:?}");
         assert_eq!(notes[0], "present mode: Immediate");
-        assert_eq!(notes[1], CLOAKED);
-        assert_eq!(notes[2], INSIDE);
+        assert_eq!(notes[1], INSIDE);
         assert!(
-            notes[3].starts_with(NOT_CLOAKED_NOTE)
-                && notes[3].contains("run 3 of 5 ran with the controller's window not cloaked")
-                && notes[3].contains("in it; the numbers do not count"),
+            notes[2].starts_with(NOT_CLOAKED_NOTE)
+                && notes[2].contains("run 3 of 5 ran with the controller's window not cloaked")
+                && notes[2].contains("in it; the numbers do not count"),
             "{}",
-            notes[3]
+            notes[2]
         );
 
         // Several runs, the first one among them: its own line is replaced.
@@ -418,6 +423,28 @@ mod tests {
             "{}",
             notes[1]
         );
+
+        // The first run alone among several: its line is replaced by the
+        // summary once, not kept beside it.
+        let mut notes = first_run.clone();
+        settle_cloak_line(&mut notes, &[1], 5);
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert_eq!(notes[1], INSIDE);
+        assert!(
+            notes[2].starts_with(NOT_CLOAKED_NOTE)
+                && notes[2].contains("run 1 of 5 ran with the controller's window not cloaked"),
+            "{}",
+            notes[2]
+        );
+        assert!(
+            !notes.iter().any(|note| note == CLOAKED),
+            "the first run's success note must not stand beside its failure: {notes:?}"
+        );
+
+        // Two later runs.
+        let mut notes = first_run;
+        settle_cloak_line(&mut notes, &[2, 4], 5);
+        assert!(notes[2].contains("runs 2, 4 of 5"), "{}", notes[2]);
 
         // One run only: its child's line says more and stays.
         let single = vec![BARE.to_string()];

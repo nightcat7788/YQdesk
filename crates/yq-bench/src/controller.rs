@@ -9,7 +9,8 @@
 //! `connect_controller` — the moment the app's user could click connect —
 //! and by then the window is on screen **and has already rendered once**
 //! (the controller waits for the window's first `AfterRendering` before
-//! the exclusion and t0: a user cannot click before the window rendered),
+//! the exclusion, the cloak and t0: a user cannot click before the window
+//! rendered),
 //! and that first render already drew the overlay text: the first render
 //! that draws text takes 1.3-2.5 s on the reference machine (1.3-1.7 s in
 //! this window, 2.5 s in the app's stream window with its Chinese status
@@ -23,8 +24,8 @@
 //! covers connect, the decoder wait (the build itself began before t0),
 //! the presenter/receiver start, stream start and the first render — the
 //! click-to-first-frame of an app whose UI is already up. The pre-t0 time
-//! (entry of `run` → window rendered once with its overlay and excluded
-//! from capture) is reported separately as `ff_before_t0_ms` and stays
+//! (entry of `run` → window rendered once with its overlay, excluded from
+//! capture and cloaked) is reported separately as `ff_before_t0_ms` and stays
 //! outside `first_frame_ms`: it is what a cold process pays to reach the
 //! state a running app is in at the click. Glass-to-glass
 //! uses the trace's own `glass_to_glass_ns` (`render_done − capture +
@@ -219,8 +220,9 @@ async fn session_run(
     outcome
 }
 
-/// The session itself: window, first render and exclusion first (all before
-/// t0, see the module header), then dial, measure, and shut the UI down.
+/// The session itself: window, first render, exclusion and cloak first
+/// (all before t0, see the module header), then dial, measure, and shut the
+/// UI down.
 /// The endpoint is closed bounded by `session_run` after this returns. Every
 /// exit path shuts the UI thread down — including a failed connect with the
 /// window already shown — and drops the decoder pre-build handle.
@@ -654,7 +656,8 @@ fn single_sample_stage(name: &str, value_ms: f64) -> StageStat {
 /// to `first_frame_ms` within a 1 ms tolerance — checked by
 /// [`breakdown_tiling_gap`], and a violation becomes a note instead of
 /// staying silent. `ff_before_t0_ms` (entry of `run` → window rendered
-/// once and excluded from capture) lies before t0 and must stay outside.
+/// once, excluded from capture and cloaked) lies before t0 and must stay
+/// outside.
 fn build_report(input: ReportInput<'_>) -> Report {
     let mut glass_to_glass = Samples::new();
     let mut capture_to_recv = Samples::new();
@@ -919,8 +922,8 @@ fn busiest_second_of(traces: &[FrameTrace]) -> Option<usize> {
 /// than the display refreshes — plus [`PACE_SLACK`] for the stamps' wobble
 /// — means nothing paced the compositor: either the display was not
 /// scanning out, or a window on the captured desktop presents without
-/// waiting for the vertical blank (on this bench the controller's own
-/// window under `Immediate` when it is not cloaked — with
+/// waiting for the vertical blank (on this bench, for example, the
+/// controller's own window under `Immediate` when it is not cloaked — with
 /// `--no-window-exclusion`, or after a failed cloak, whose own note fails
 /// the run first). Either way the numbers are not a two-machine session's.
 /// A count inside the refresh proves nothing about the display (a slow
@@ -940,7 +943,8 @@ fn compositor_note(busiest_second: Option<usize>, refresh_hz: Option<u32>) -> St
             "{UNPACED_NOTE}: {busiest} compositions in one second on a display reported as \
              {hz} Hz — nothing paced the compositor: the display was not scanning out, or a \
              window on the captured desktop presents without waiting for the vertical blank \
-             (on this bench the controller's own window when it is not cloaked); the numbers \
+             (on this bench, for example, the controller's own window when it is not \
+             cloaked); the numbers \
              do not count"
         ),
         Some(hz) => format!(

@@ -96,8 +96,8 @@ fn a_run_with_an_unpaced_compositor_is_a_miss() {
     looped.notes.push(
         "compositor: UNPACED: 90 compositions in one second on a display reported as 60 Hz — \
          nothing paced the compositor: the display was not scanning out, or a window on the \
-         captured desktop presents without waiting for the vertical blank (on this bench the \
-         controller's own window when it is not cloaked); the numbers do not count"
+         captured desktop presents without waiting for the vertical blank (on this bench, for \
+         example, the controller's own window when it is not cloaked); the numbers do not count"
             .to_string(),
     );
     let misses = check_stream(&looped, &BenchThresholds::default()).unwrap_err();
@@ -128,15 +128,16 @@ fn a_run_with_an_unpaced_compositor_is_a_miss() {
 /// can feed the loopback, and the compositor's count catches that only when
 /// the loop runs faster than the display refreshes. A report whose window
 /// was cloaked — or whose isolation the `--no-window-exclusion` flag
-/// skipped, which is said in a note that claims no failure — is judged on
-/// its stages.
+/// skipped, which is said in a note that claims no failure — passes this
+/// check and stays subject to the display and compositor checks and the
+/// thresholds.
 #[test]
 fn a_run_whose_controller_window_is_not_cloaked_is_a_miss() {
     let mut bare = report_with(&[("glass_to_glass_ms", 12.0), ("frame_interval_ms", 16.7)]);
     bare.notes.push(
-        "controller window: NOT cloaked: excluded from capture, but the cloak call succeeded, \
-         but the window still reports itself not cloaked; the window's own frames can reach the \
-         compositor and feed the capture, so the numbers do not count"
+        "controller window: NOT cloaked: excluded from capture, but DWMWA_CLOAKED reported 0x0 \
+         after DwmSetWindowAttribute succeeded, without DWM_CLOAKED_APP; the window's own frames \
+         can reach the compositor and feed the capture, so the numbers do not count"
             .to_string(),
     );
     let misses = check_stream(&bare, &BenchThresholds::default()).unwrap_err();
