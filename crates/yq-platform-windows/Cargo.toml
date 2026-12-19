@@ -11,6 +11,8 @@ yq-core.workspace = true
 windows = { workspace = true, features = ["Win32_UI_HiDpi"] }
 windows-d3d12.workspace = true
 slint.workspace = true
+# Only for `wgpu::set_present_mode` (the vendored copy Slint renders with).
+i-slint-renderer-femtovg.workspace = true
 pollster.workspace = true
 tracing.workspace = true
 

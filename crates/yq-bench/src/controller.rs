@@ -9,7 +9,8 @@
 //! `connect_controller` — the moment the app's user could click connect —
 //! and by then the window is on screen **and has already rendered once**
 //! (the controller waits for the window's first `AfterRendering` before
-//! the exclusion and t0: a user cannot click before the window rendered),
+//! the exclusion, the cloak and t0: a user cannot click before the window
+//! rendered),
 //! and that first render already drew the overlay text: the first render
 //! that draws text takes 1.3-2.5 s on the reference machine (1.3-1.7 s in
 //! this window, 2.5 s in the app's stream window with its Chinese status
@@ -23,8 +24,8 @@
 //! covers connect, the decoder wait (the build itself began before t0),
 //! the presenter/receiver start, stream start and the first render — the
 //! click-to-first-frame of an app whose UI is already up. The pre-t0 time
-//! (entry of `run` → window rendered once with its overlay and excluded
-//! from capture) is reported separately as `ff_before_t0_ms` and stays
+//! (entry of `run` → window rendered once with its overlay, excluded from
+//! capture and cloaked) is reported separately as `ff_before_t0_ms` and stays
 //! outside `first_frame_ms`: it is what a cold process pays to reach the
 //! state a running app is in at the click. Glass-to-glass
 //! uses the trace's own `glass_to_glass_ns` (`render_done − capture +
@@ -59,7 +60,9 @@ use yq_platform_windows::media::{
     can_reuse_prebuilt, controller_decoder_on, controller_decoder_prebuilt,
 };
 use yq_platform_windows::present::{ImportRoute, SlintPresenter};
-use yq_platform_windows::slint_ui::{UiGlobals, UiHandle, UiThread, VideoView, spawn_ui_thread};
+use yq_platform_windows::slint_ui::{
+    UiGlobals, UiHandle, UiThread, VideoView, request_redraw_now, spawn_ui_thread,
+};
 
 /// The decoder pre-build thread's handle (`run` starts it before the
 /// runtime; `connect_and_measure` joins it through `spawn_blocking` when
@@ -217,8 +220,9 @@ async fn session_run(
     outcome
 }
 
-/// The session itself: window, first render and exclusion first (all before
-/// t0, see the module header), then dial, measure, and shut the UI down.
+/// The session itself: window, first render, exclusion and cloak first
+/// (all before t0, see the module header), then dial, measure, and shut the
+/// UI down.
 /// The endpoint is closed bounded by `session_run` after this returns. Every
 /// exit path shuts the UI thread down — including a failed connect with the
 /// window already shown — and drops the decoder pre-build handle.
@@ -273,21 +277,21 @@ async fn connect_and_measure(
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
 
-        // 窗口已出来：把自己从抓屏里排除（除非明确要求不排除）；失败写进备
-        // 注，不中止测量。查找有 2 s 的等待余量：HWND 是事件循环起来之后的
+        // 窗口已出来：把自己从抓屏里排除并隐匿（除非明确要求都不做）；失败写
+        // 进备注，不中止测量——但那条备注以 NOT_CLOAKED 开头，报告的 --check
+        // 会判它不过（见 capture_exclude 的模块注释：不隐匿的窗口会用自己
+        // 的帧喂给抓屏）。查找有 2 s 的等待余量：HWND 是事件循环起来之后的
         // 一轮才真正创建的（见 capture_exclude 的模块注释）。
         let exclusion_note = if args.no_window_exclusion {
-            "controller window excluded from capture: skipped (--no-window-exclusion)".to_string()
+            "controller window excluded from capture: skipped (--no-window-exclusion); not \
+             cloaked either — the window's own frames reach the compositor and can feed the \
+             capture"
+                .to_string()
         } else {
-            match crate::capture_exclude::exclude_window_from_capture(
-                "YQbench controller",
-                Duration::from_secs(2),
-            ) {
-                Ok(()) => "controller window excluded from capture".to_string(),
-                Err(e) => format!("controller window excluded from capture: failed: {e}"),
-            }
+            crate::capture_exclude::isolate_window("YQbench controller", Duration::from_secs(2))
+                .unwrap_or_else(|failure| failure)
         };
-        // ff_before_t0_ms 的终点：窗口渲染过一次、抓屏排除也做完了。
+        // ff_before_t0_ms 的终点：窗口渲染过一次、抓屏排除和隐匿也做完了。
         let before_t0_ns = monotonic_ns();
 
         // t0 紧贴 connect_controller：此刻窗口已渲染、GPU、端点都已就绪——
@@ -418,7 +422,7 @@ fn build_window(
     let show_frame = move |img: slint::Image| {
         if let Some(ui) = weak.upgrade() {
             ui.set_frame(img);
-            ui.window().request_redraw();
+            request_redraw_now(ui.window());
         }
     };
     let weak = ui.as_weak();
@@ -636,6 +640,13 @@ fn single_sample_stage(name: &str, value_ms: f64) -> StageStat {
 /// stages (`glass_to_glass_ms`, `capture_to_recv_ms`) and are counted in a
 /// note.
 ///
+/// The stream stages are the plan's definitions, all from `FrameTrace`:
+/// `glass_to_glass_ms` = render done − capture; `capture_to_recv_ms` =
+/// payload complete − capture (sender and wire only); `decode_ms` = decode
+/// done − payload complete, which includes the time the decode thread
+/// still spends on the previous frame; `render_ms` = render done −
+/// submitted; `frame_interval_ms` = consecutive submissions.
+///
 /// The breakdown tiles the interval t0 → first render: `ff_connect_ms`
 /// (t0 → connect returned), `ff_decoder_ms` (connect done → decoder ready;
 /// with the pre-built decoder this is the remaining wait for a build that
@@ -645,7 +656,8 @@ fn single_sample_stage(name: &str, value_ms: f64) -> StageStat {
 /// to `first_frame_ms` within a 1 ms tolerance — checked by
 /// [`breakdown_tiling_gap`], and a violation becomes a note instead of
 /// staying silent. `ff_before_t0_ms` (entry of `run` → window rendered
-/// once and excluded from capture) lies before t0 and must stay outside.
+/// once, excluded from capture and cloaked) lies before t0 and must stay
+/// outside.
 fn build_report(input: ReportInput<'_>) -> Report {
     let mut glass_to_glass = Samples::new();
     let mut capture_to_recv = Samples::new();
@@ -717,6 +729,10 @@ fn build_report(input: ReportInput<'_>) -> Report {
             std::env::var("YQ_BENCH_SOURCE").unwrap_or_else(|_| "unknown".to_string())
         ),
         format!("present route: {:?}", input.route),
+        format!(
+            "present mode: {:?}",
+            yq_platform_windows::slint_ui::stream_present_mode()
+        ),
         input.exclusion_note.to_string(),
         match input.rtt_ms.percentile(50.0) {
             Some(ms) => format!("clock rtt p50: {ms:.2} ms"),
@@ -745,6 +761,10 @@ fn build_report(input: ReportInput<'_>) -> Report {
             std::env::var("YQ_BENCH_LOAD_NOTE")
                 .unwrap_or_else(|_| "quiet window skipped".to_string())
         ),
+        // 显示器是父进程保持亮着的（`display` 模块），父进程把整行备注交过来；
+        // 单独运行这个角色时没有人保持。
+        std::env::var("YQ_BENCH_DISPLAY_NOTE")
+            .unwrap_or_else(|_| "display: not held (this role ran on its own)".to_string()),
         primary_display_note(),
         "loopback: same-machine run, internal timestamps only \
          (glass-to-glass ends at render completion, no display scan-out)"
@@ -818,6 +838,15 @@ fn build_report(input: ReportInput<'_>) -> Report {
         ),
         _ => "fps (frame_interval_ms median): n/a (no frame-interval samples)".to_string(),
     });
+    // 一秒内的合成数超过刷新率，说明没有东西给合成器定节拍：显示器没有扫描输出，
+    // 或者桌面上有窗口不等垂直空白就呈现（本基准里是 Immediate 下没有隐匿的主控
+    // 窗口，它的呈现又被采集拍进去——实测 60 Hz 上出现过 89–121 次/秒；窗口自
+    // 修复 F13 起隐匿）。这样的运行不代表两台机器的会话，门槛（--check）据此判
+    // 失败；不超过刷新率本身说明不了什么。
+    notes.push(compositor_note(
+        busiest_second_of(input.traces),
+        primary_display_refresh_hz(),
+    ));
 
     Report {
         title: format!(
@@ -850,25 +879,113 @@ fn breakdown_tiling_gap(
     if gap.abs() <= 1.0 { None } else { Some(gap) }
 }
 
-/// The primary display's resolution and refresh rate for the notes.
+/// The start of every `compositor:` line of the report.
+pub(crate) const COMPOSITOR_NOTE_PREFIX: &str = "compositor: ";
+
+/// The `compositor:` line for a run in which nothing paced the compositor.
+pub(crate) const UNPACED_NOTE: &str = "compositor: UNPACED";
+
+/// How many compositions over the display's refresh rate one second may
+/// hold before the compositor counts as unpaced: the compositor's stamps
+/// wobble a few milliseconds around the refresh grid, so a paced second
+/// can show one composition more than the display refreshes.
+const PACE_SLACK: usize = 2;
+
+/// How many of `stamps_ns` fall into the busiest half-open one-second
+/// window `[t, t + 1 s)`, wherever that window starts. The stamps need not
+/// be sorted.
+fn busiest_second(stamps_ns: &[u64]) -> usize {
+    let mut stamps = stamps_ns.to_vec();
+    stamps.sort_unstable();
+    let mut busiest = 0;
+    let mut first = 0;
+    for (last, &stamp) in stamps.iter().enumerate() {
+        while stamp - stamps[first] >= 1_000_000_000 {
+            first += 1;
+        }
+        busiest = busiest.max(last + 1 - first);
+    }
+    busiest
+}
+
+/// [`busiest_second`] over the compositor stamps of the traced frames;
+/// `None` when no trace carries a stamp.
+fn busiest_second_of(traces: &[FrameTrace]) -> Option<usize> {
+    let stamps: Vec<u64> = traces
+        .iter()
+        .map(|trace| trace.capture_ns)
+        .filter(|&stamp| stamp > 0)
+        .collect();
+    (!stamps.is_empty()).then(|| busiest_second(&stamps))
+}
+
+/// The report's `compositor:` line (pure). More compositions in one second
+/// than the display refreshes — plus [`PACE_SLACK`] for the stamps' wobble
+/// — means nothing paced the compositor: either the display was not
+/// scanning out, or a window on the captured desktop presents without
+/// waiting for the vertical blank (on this bench, for example, the
+/// controller's own window under `Immediate` when it is not cloaked — with
+/// `--no-window-exclusion`, or after a failed cloak, whose own note fails
+/// the run first). Either way the numbers are not a two-machine session's.
+/// A count inside the refresh proves nothing about the display (a slow
+/// controller stays below it too), so the line only states the count. The
+/// check errs both ways only where the reported rate is not the real one:
+/// a loop that runs no faster than the display refreshes — on a display of
+/// 120 Hz or more — stays inside the refresh and is not caught, and on a
+/// variable-refresh display that runs above its reported rate a valid run
+/// can be flagged. Without a refresh rate the count is reported and not
+/// judged.
+fn compositor_note(busiest_second: Option<usize>, refresh_hz: Option<u32>) -> String {
+    let Some(busiest) = busiest_second else {
+        return format!("{COMPOSITOR_NOTE_PREFIX}n/a (no compositor stamps)");
+    };
+    match refresh_hz {
+        Some(hz) if busiest > hz as usize + PACE_SLACK => format!(
+            "{UNPACED_NOTE}: {busiest} compositions in one second on a display reported as \
+             {hz} Hz — nothing paced the compositor: the display was not scanning out, or a \
+             window on the captured desktop presents without waiting for the vertical blank \
+             (on this bench, for example, the controller's own window when it is not \
+             cloaked); the numbers \
+             do not count"
+        ),
+        Some(hz) => format!(
+            "{COMPOSITOR_NOTE_PREFIX}{busiest} compositions in the busiest second on a display \
+             reported as {hz} Hz (not more than it refreshes)"
+        ),
+        None => format!(
+            "{COMPOSITOR_NOTE_PREFIX}{busiest} compositions in the busiest second; the \
+             display's refresh rate is unknown, so pacing is not judged"
+        ),
+    }
+}
+
+/// The primary display's refresh rate, when the system reports one.
 #[cfg(windows)]
-fn primary_display_note() -> String {
+fn primary_display_refresh_hz() -> Option<u32> {
     use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
-    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
     use windows::core::PCWSTR;
 
-    let (cx, cy) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
     let mut devmode = DEVMODEW {
         dmSize: std::mem::size_of::<DEVMODEW>() as u16,
         ..Default::default()
     };
     let queried =
         unsafe { EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut devmode) };
-    let hz = if queried.as_bool() && devmode.dmDisplayFrequency > 1 {
-        devmode.dmDisplayFrequency.to_string()
-    } else {
-        "?".to_string()
-    };
+    (queried.as_bool() && devmode.dmDisplayFrequency > 1).then_some(devmode.dmDisplayFrequency)
+}
+
+#[cfg(not(windows))]
+fn primary_display_refresh_hz() -> Option<u32> {
+    None
+}
+
+/// The primary display's resolution and refresh rate for the notes.
+#[cfg(windows)]
+fn primary_display_note() -> String {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+
+    let (cx, cy) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let hz = primary_display_refresh_hz().map_or_else(|| "?".to_string(), |hz| hz.to_string());
     format!("primary display: {cx}x{cy} @ {hz} Hz")
 }
 
@@ -902,7 +1019,10 @@ fn shutdown_ui(ui: UiThread) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::breakdown_tiling_gap;
+    use super::{
+        FrameTrace, UNPACED_NOTE, breakdown_tiling_gap, busiest_second, busiest_second_of,
+        compositor_note,
+    };
 
     #[test]
     fn a_tiling_breakdown_passes_the_check() {
@@ -921,5 +1041,80 @@ mod tests {
         // 阶段之外——四段之和 36.0，first_frame 41.0，缺口 +5.0。
         let gap = breakdown_tiling_gap(41.0, 5.0, 6.0, 7.0, 18.0).unwrap_or(f64::NAN);
         assert!((gap - 5.0).abs() < 1e-9, "gap is +5.0 ms, got {gap}");
+    }
+
+    /// A 60 Hz stream shows sixty compositions in any second. The window is
+    /// counted wherever it starts, not per whole second — two bursts
+    /// straddling a whole second are both held by the window that spans
+    /// them — and the stamps need not arrive sorted.
+    #[test]
+    fn the_busiest_second_counts_every_one_second_window() {
+        assert_eq!(busiest_second(&[]), 0);
+        let refreshed = (0..600u64).map(|i| i * 16_666_667).collect::<Vec<_>>();
+        assert_eq!(busiest_second(&refreshed), 60);
+        let mut straddling: Vec<u64> = (0..120u64).map(|i| 4_600_000_000 + i * 6_700_000).collect();
+        straddling.reverse();
+        assert_eq!(busiest_second(&straddling), 120);
+    }
+
+    /// Only a trace with a compositor stamp counts: one without (zero) is
+    /// left out, and no stamped trace at all is no count.
+    #[test]
+    fn only_traces_with_a_compositor_stamp_are_counted() {
+        let trace = |capture_ns: u64| FrameTrace {
+            seq: 0,
+            capture_ns,
+            header_ns: 0,
+            recv_done_ns: 0,
+            decode_done_ns: 0,
+            submitted_ns: 0,
+            render_done_ns: None,
+            glass_to_glass_ns: None,
+        };
+        assert_eq!(busiest_second_of(&[]), None);
+        assert_eq!(busiest_second_of(&[trace(0), trace(0)]), None);
+        let stamped: Vec<FrameTrace> = (1..=70u64).map(|i| trace(i * 10_000_000)).collect();
+        assert_eq!(busiest_second_of(&stamped), Some(70));
+        let mut mixed = vec![trace(0)];
+        mixed.extend(stamped);
+        assert_eq!(busiest_second_of(&mixed), Some(70));
+    }
+
+    /// The compositor's line states what was counted and judges only one
+    /// way: more compositions in a second than the display refreshes (plus
+    /// the stamps' wobble) proves that nothing paced the compositor; fewer
+    /// proves nothing about the display, so the line does not claim it.
+    /// Without a refresh rate the count is reported and not judged.
+    #[test]
+    fn the_compositor_line_judges_only_an_excess() {
+        assert_eq!(
+            compositor_note(Some(62), Some(60)),
+            "compositor: 62 compositions in the busiest second on a display reported as \
+             60 Hz (not more than it refreshes)"
+        );
+        assert_eq!(
+            compositor_note(Some(146), Some(144)),
+            "compositor: 146 compositions in the busiest second on a display reported as \
+             144 Hz (not more than it refreshes)"
+        );
+        let unpaced = compositor_note(Some(63), Some(60));
+        assert!(unpaced.starts_with(UNPACED_NOTE), "{unpaced}");
+        assert!(
+            unpaced.contains("63 compositions in one second"),
+            "{unpaced}"
+        );
+        assert!(
+            unpaced.contains("not scanning out") && unpaced.contains("controller's own window"),
+            "{unpaced}"
+        );
+        assert_eq!(
+            compositor_note(Some(90), None),
+            "compositor: 90 compositions in the busiest second; the display's refresh rate \
+             is unknown, so pacing is not judged"
+        );
+        assert_eq!(
+            compositor_note(None, Some(60)),
+            "compositor: n/a (no compositor stamps)"
+        );
     }
 }

@@ -910,3 +910,84 @@ async fn a_stream_that_does_not_open_with_a_keyframe_gets_one_requested() {
     assert_eq!(traces, [2, 3], "decoded {traces:?}");
     receiver.stop();
 }
+
+/// 报告的阶段从"负载收齐"起算（计划第 16 个任务）：`capture_to_recv_ms` 是
+/// 负载收齐减采集，`decode_ms` 是解码完成减负载收齐。解码线程停在关键帧 0 的
+/// decode 里时，关键帧 2 的负载已经收齐并挤掉了 P 帧 1（请求 {1} 为证）——
+/// 2 的 `recv_done_ns` 必须是收齐那一刻，早于测试放行 decode(0) 的时刻。记成
+/// 解码线程取走它的时刻，会把上一帧的解码和上屏算进"采集到收到"（实测多出
+/// 约 10 ms），看起来像发送端变慢了。
+#[tokio::test]
+async fn recv_done_is_stamped_when_the_payload_arrives_not_when_decode_takes_it() {
+    let (remote, session) = connected_pair().await;
+    // 广播只送达订阅之后发出的消息：先订阅再做任何事
+    let mut requests = remote.subscribe_control();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let receiver = run_receiver(
+        session.clone(),
+        BlockingDecoder {
+            inner: decoder(),
+            entered_tx,
+            release_rx,
+        },
+        FakePresenter::default(),
+        ReceiverConfig::default(),
+    )
+    .unwrap();
+    // 1. 关键帧 0 停在 decode(0) 里：解码线程被占住
+    send(&remote, 0, true).await;
+    assert!(
+        wait_entered(&entered_rx, 0, Duration::from_secs(5)).await,
+        "the decoder never entered decode(seq 0) within 5s"
+    );
+    // 2. 1 进槽，被关键帧 2 挤掉：请求 {1} 到达时，2 的负载已经收齐，
+    //    而解码线程还卡在 decode(0)
+    send(&remote, 1, false).await;
+    send(&remote, 2, true).await;
+    let after = first_keyframe_request(&mut requests, Duration::from_secs(1)).await;
+    assert_eq!(after, 1, "expected KeyframeRequest {{ after_seq: 1 }}");
+    let release_at = monotonic_ns();
+    // 3. 放行 decode(0)：0 比断点 1 旧，不清除等待；解码线程这才取走 2
+    release_tx
+        .send(())
+        .expect("the decoder's release channel was closed unexpectedly");
+    assert!(
+        wait_entered(&entered_rx, 2, Duration::from_secs(5)).await,
+        "the decoder never entered decode(seq 2) within 5s"
+    );
+    release_tx
+        .send(())
+        .expect("the decoder's release channel was closed unexpectedly");
+    // 4. 取出 2 的轨迹：限时内轮询，到点绝不 panic
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut trace_2 = None;
+    while trace_2.is_none() && Instant::now() < deadline {
+        trace_2 = receiver
+            .drain_traces()
+            .into_iter()
+            .find(|trace| trace.seq == 2);
+        if trace_2.is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let trace = trace_2.expect("no trace for the keyframe 2 within 2s");
+    assert!(
+        trace.recv_done_ns <= release_at,
+        "recv_done_ns must be the payload's arrival (before the release at {release_at}), \
+         got {} - {} ns later: the decode thread's take was stamped instead",
+        trace.recv_done_ns,
+        trace.recv_done_ns.saturating_sub(release_at)
+    );
+    assert!(
+        trace.header_ns <= trace.recv_done_ns
+            && trace.recv_done_ns <= trace.decode_done_ns
+            && trace.decode_done_ns <= trace.submitted_ns,
+        "the stamps must be ordered: header {} <= recv {} <= decode {} <= submit {}",
+        trace.header_ns,
+        trace.recv_done_ns,
+        trace.decode_done_ns,
+        trace.submitted_ns
+    );
+    receiver.stop();
+}

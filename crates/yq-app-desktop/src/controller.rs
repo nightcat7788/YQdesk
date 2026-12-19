@@ -34,7 +34,7 @@ use yq_platform_windows::media::{
     can_reuse_prebuilt, controller_decoder_on, controller_decoder_prebuilt,
 };
 use yq_platform_windows::present::{SlintPresenter, VideoBridge};
-use yq_platform_windows::slint_ui::{UiGlobals, UiHandle, VideoView};
+use yq_platform_windows::slint_ui::{UiGlobals, UiHandle, VideoView, request_redraw_now};
 
 use crate::controlled::{UiHost, with_ui_teardown};
 use crate::ui::StreamWindowHandle;
@@ -442,7 +442,7 @@ fn build_ui(
     let show_frame = move |img: slint::Image| {
         if let Some(ui) = weak.upgrade() {
             ui.set_frame(img);
-            ui.window().request_redraw();
+            request_redraw_now(ui.window());
         }
     };
     let weak = window.component();

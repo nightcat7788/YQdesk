@@ -1,7 +1,7 @@
 //! The `yq-bench` measurement tool: the JSON report with its pass/fail
-//! thresholds, the quiet-machine wait, the animated scene window, the
-//! capture-exclusion helper, and the `stream` / `first-frame` scenarios
-//! that run the real two-process loop (Task 16b).
+//! thresholds, the quiet-machine wait, the display guard, the animated
+//! scene window, the capture-exclusion helper, and the `stream` /
+//! `first-frame` scenarios that run the real two-process loop (Task 16b).
 //!
 //! The command line only parses arguments; all logic lives here so
 //! integration tests can call into it directly. The two hidden
@@ -17,6 +17,7 @@ pub mod stream;
 
 mod controlled;
 mod controller;
+mod display;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -162,7 +163,9 @@ pub struct ControllerArgs {
     /// parent picks the scenario's stages from it and writes the final one).
     #[arg(long)]
     pub report: PathBuf,
-    /// Leave the controller window captureable (default: exclude it).
+    /// Leave the controller window as it is — captureable and not cloaked
+    /// (default: exclude it from the capture and cloak it, so that its own
+    /// presents cannot feed the capture on a same-machine run).
     #[arg(long)]
     pub no_window_exclusion: bool,
 }
