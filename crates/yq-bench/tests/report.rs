@@ -84,3 +84,37 @@ fn a_run_without_the_display_held_is_a_miss() {
     assert_eq!(misses.len(), 1, "{misses:?}");
     assert!(misses[0].contains("display"), "{misses:?}");
 }
+
+/// A run in which the compositor produced more compositions than the
+/// display refreshes was measured with nothing pacing the desktop — a dark
+/// display, on which the loopback feeds itself. It is not a pass, whatever
+/// its stages say; a report that says the compositor was paced is judged on
+/// its stages.
+#[test]
+fn a_run_with_an_unpaced_compositor_is_a_miss() {
+    let mut looped = report_with(&[("glass_to_glass_ms", 12.0), ("frame_interval_ms", 10.0)]);
+    looped.notes.push(
+        "compositor: UNPACED: 90 compositions in one second on a 60 Hz display — the display \
+         was not scanning out; the numbers do not count"
+            .to_string(),
+    );
+    let misses = check_stream(&looped, &BenchThresholds::default()).unwrap_err();
+    assert_eq!(misses.len(), 1, "{misses:?}");
+    assert!(misses[0].contains("compositor"), "{misses:?}");
+
+    let mut paced = report_with(&[("glass_to_glass_ms", 12.0), ("frame_interval_ms", 16.7)]);
+    paced.notes.push(
+        "compositor: paced: 58 compositions in the busiest second on a 60 Hz display".to_string(),
+    );
+    assert_eq!(check_stream(&paced, &BenchThresholds::default()), Ok(()));
+
+    let mut looped_first_frame = report_with(&[("first_frame_ms", 60.0)]);
+    looped_first_frame.notes.push(
+        "compositor: UNPACED: 108 compositions in one second on a 60 Hz display — the display \
+         was not scanning out; the numbers do not count"
+            .to_string(),
+    );
+    let misses = check_first_frame(&looped_first_frame, &BenchThresholds::default()).unwrap_err();
+    assert_eq!(misses.len(), 1, "{misses:?}");
+    assert!(misses[0].contains("compositor"), "{misses:?}");
+}

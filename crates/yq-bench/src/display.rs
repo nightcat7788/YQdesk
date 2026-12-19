@@ -14,6 +14,14 @@
 //! holds it on for the run. Holding is per thread (`SetThreadExecutionState`),
 //! hence the guard lives on the parent's main thread for exactly the
 //! scenario's length; the children only find the display lit.
+//!
+//! The guard's word is not the last one. The power setting can keep
+//! reporting the display on while nothing scans it out — measured on this
+//! machine as 89 to 119 compositions a second on a 60 Hz display, both
+//! calls of the guard delivered. The controller's report therefore also
+//! counts the compositor's output (`crate::controller::compositor_note`):
+//! more compositions in one second than the display refreshes means
+//! nothing paced the compositor, and `--check` fails that run too.
 
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Power::{
@@ -34,8 +42,8 @@ const MONITOR_ON: isize = -1;
 /// the display on; the report's `--check` fails a run on it (see
 /// `crate::report`). A run whose turn-on call was lost but whose hold was
 /// granted does not begin with it — the hold keeps the display from going
-/// to sleep mid-run, so such a run is judged on its stages. A passed check
-/// therefore never says that the display was lit from the first frame on.
+/// to sleep mid-run, so such a run is judged on its stages, and on whether
+/// its compositor kept the display's pace (`crate::controller::UNPACED_NOTE`).
 pub(crate) const NOT_HELD_NOTE: &str = "display: NOT held";
 
 /// Keeps the display on for as long as it lives.

@@ -198,12 +198,28 @@ fn display_not_held(report: &Report) -> Option<String> {
     Some(format!("the display was not held on for this run ({note})"))
 }
 
+/// The miss for a run in which nothing paced the compositor, when the
+/// report says so (the note begins with
+/// [`crate::controller::UNPACED_NOTE`]). A lit display lets the compositor
+/// produce at most one composition per refresh; more than that in one
+/// second means the display was not scanning out — the power setting can
+/// still report it on — and on a same-machine loop the controller's own
+/// presents then feed the capture. Such a run's stages never pass,
+/// however good they look.
+fn compositor_unpaced(report: &Report) -> Option<String> {
+    let note = report
+        .notes
+        .iter()
+        .find(|note| note.starts_with(crate::controller::UNPACED_NOTE))?;
+    Some(format!("the compositor ran unpaced in this run ({note})"))
+}
+
 /// Checks a stream report against `t`: the glass-to-glass median must not
 /// exceed `glass_to_glass_p50_ms`, and the frame rate implied by the
 /// `frame_interval_ms` median (1000 / median) must reach `min_fps`.
 /// Every missed threshold yields one explanatory line; a missing stage
 /// counts as a miss too, and so does a run the report says was measured
-/// without the display held on.
+/// without the display held on or with nothing pacing the compositor.
 pub fn check_stream(report: &Report, t: &BenchThresholds) -> Result<(), Vec<String>> {
     let mut misses = Vec::new();
 
@@ -231,6 +247,7 @@ pub fn check_stream(report: &Report, t: &BenchThresholds) -> Result<(), Vec<Stri
         )),
     }
     misses.extend(display_not_held(report));
+    misses.extend(compositor_unpaced(report));
 
     if misses.is_empty() {
         Ok(())
@@ -242,7 +259,7 @@ pub fn check_stream(report: &Report, t: &BenchThresholds) -> Result<(), Vec<Stri
 /// Checks a first-frame report against `t`: the `first_frame_ms` median
 /// must not exceed `first_frame_p50_ms`; a missing stage counts as a miss,
 /// and so does a run the report says was measured without the display held
-/// on.
+/// on or with nothing pacing the compositor.
 pub fn check_first_frame(report: &Report, t: &BenchThresholds) -> Result<(), Vec<String>> {
     let mut misses = Vec::new();
     match stage_p50(report, "first_frame_ms") {
@@ -257,6 +274,7 @@ pub fn check_first_frame(report: &Report, t: &BenchThresholds) -> Result<(), Vec
         )),
     }
     misses.extend(display_not_held(report));
+    misses.extend(compositor_unpaced(report));
 
     if misses.is_empty() {
         Ok(())

@@ -835,6 +835,14 @@ fn build_report(input: ReportInput<'_>) -> Report {
         ),
         _ => "fps (frame_interval_ms median): n/a (no frame-interval samples)".to_string(),
     });
+    // 显示器亮着时合成器每刷新最多合成一次。一秒内的合成数超过刷新率，
+    // 说明没有东西给它定节拍——显示器没有扫描输出，而电源设置仍报 on
+    // （实测过：60 Hz 上 89–119 帧/秒，同机回环自己喂自己）。这样的运行不算数，
+    // 门槛（--check）据此判失败。
+    notes.push(compositor_note(
+        busiest_second_of(input.traces),
+        primary_display_refresh_hz(),
+    ));
 
     Report {
         title: format!(
@@ -867,25 +875,96 @@ fn breakdown_tiling_gap(
     if gap.abs() <= 1.0 { None } else { Some(gap) }
 }
 
-/// The primary display's resolution and refresh rate for the notes.
+/// The start of the report's `compositor:` line for a run in which nothing
+/// paced the compositor.
+pub(crate) const UNPACED_NOTE: &str = "compositor: UNPACED";
+
+/// How many compositions over the display's refresh rate one second may
+/// hold before the compositor counts as unpaced: the compositor's stamps
+/// wobble a few milliseconds around the refresh grid, so a paced second
+/// can show one composition more than the display refreshes.
+const PACE_SLACK: usize = 2;
+
+/// How many of `stamps_ns` fall into the busiest half-open one-second
+/// window `[t, t + 1 s)`, wherever that window starts. The stamps need not
+/// be sorted.
+fn busiest_second(stamps_ns: &[u64]) -> usize {
+    let mut stamps = stamps_ns.to_vec();
+    stamps.sort_unstable();
+    let mut busiest = 0;
+    let mut first = 0;
+    for (last, &stamp) in stamps.iter().enumerate() {
+        while stamp - stamps[first] >= 1_000_000_000 {
+            first += 1;
+        }
+        busiest = busiest.max(last + 1 - first);
+    }
+    busiest
+}
+
+/// [`busiest_second`] over the compositor stamps of the traced frames;
+/// `None` when no trace carries a stamp.
+fn busiest_second_of(traces: &[FrameTrace]) -> Option<usize> {
+    let stamps: Vec<u64> = traces
+        .iter()
+        .map(|trace| trace.capture_ns)
+        .filter(|&stamp| stamp > 0)
+        .collect();
+    (!stamps.is_empty()).then(|| busiest_second(&stamps))
+}
+
+/// The report's `compositor:` line (pure). A lit display lets the
+/// compositor produce at most one composition per refresh, so more than
+/// `refresh_hz` compositions (plus [`PACE_SLACK`]) in one second means
+/// nothing paced the compositor: the display was not scanning out, and on
+/// a same-machine loop the controller's own presents then feed the
+/// capture. Without a refresh rate the count is reported and not judged.
+fn compositor_note(busiest_second: Option<usize>, refresh_hz: Option<u32>) -> String {
+    let Some(busiest) = busiest_second else {
+        return "compositor: n/a (no compositor stamps)".to_string();
+    };
+    match refresh_hz {
+        Some(hz) if busiest > hz as usize + PACE_SLACK => format!(
+            "{UNPACED_NOTE}: {busiest} compositions in one second on a {hz} Hz display — \
+             the display was not scanning out; the numbers do not count"
+        ),
+        Some(hz) => format!(
+            "compositor: paced: {busiest} compositions in the busiest second on a {hz} Hz display"
+        ),
+        None => format!(
+            "compositor: {busiest} compositions in the busiest second; the display's refresh \
+             rate is unknown, so pacing is not judged"
+        ),
+    }
+}
+
+/// The primary display's refresh rate, when the system reports one.
 #[cfg(windows)]
-fn primary_display_note() -> String {
+fn primary_display_refresh_hz() -> Option<u32> {
     use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
-    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
     use windows::core::PCWSTR;
 
-    let (cx, cy) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
     let mut devmode = DEVMODEW {
         dmSize: std::mem::size_of::<DEVMODEW>() as u16,
         ..Default::default()
     };
     let queried =
         unsafe { EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut devmode) };
-    let hz = if queried.as_bool() && devmode.dmDisplayFrequency > 1 {
-        devmode.dmDisplayFrequency.to_string()
-    } else {
-        "?".to_string()
-    };
+    (queried.as_bool() && devmode.dmDisplayFrequency > 1).then_some(devmode.dmDisplayFrequency)
+}
+
+#[cfg(not(windows))]
+fn primary_display_refresh_hz() -> Option<u32> {
+    None
+}
+
+/// The primary display's resolution and refresh rate for the notes.
+#[cfg(windows)]
+fn primary_display_note() -> String {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+
+    let (cx, cy) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let hz = primary_display_refresh_hz().map_or_else(|| "?".to_string(), |hz| hz.to_string());
     format!("primary display: {cx}x{cy} @ {hz} Hz")
 }
 
@@ -919,7 +998,7 @@ fn shutdown_ui(ui: UiThread) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::breakdown_tiling_gap;
+    use super::{UNPACED_NOTE, breakdown_tiling_gap, busiest_second, compositor_note};
 
     #[test]
     fn a_tiling_breakdown_passes_the_check() {
@@ -938,5 +1017,49 @@ mod tests {
         // 阶段之外——四段之和 36.0，first_frame 41.0，缺口 +5.0。
         let gap = breakdown_tiling_gap(41.0, 5.0, 6.0, 7.0, 18.0).unwrap_or(f64::NAN);
         assert!((gap - 5.0).abs() < 1e-9, "gap is +5.0 ms, got {gap}");
+    }
+
+    /// A 60 Hz stream shows sixty compositions in any second. The window is
+    /// counted wherever it starts, not per whole second — two bursts
+    /// straddling a whole second are both held by the window that spans
+    /// them — and the stamps need not arrive sorted.
+    #[test]
+    fn the_busiest_second_counts_every_one_second_window() {
+        assert_eq!(busiest_second(&[]), 0);
+        let refreshed = (0..600u64).map(|i| i * 16_666_667).collect::<Vec<_>>();
+        assert_eq!(busiest_second(&refreshed), 60);
+        let mut straddling: Vec<u64> = (0..120u64).map(|i| 4_600_000_000 + i * 6_700_000).collect();
+        straddling.reverse();
+        assert_eq!(busiest_second(&straddling), 120);
+    }
+
+    /// Sixty-two compositions in a second are a 60 Hz display's sixty plus
+    /// the stamps' wobble; sixty-three mean nothing paced the compositor.
+    /// Without a refresh rate the count is reported and not judged.
+    #[test]
+    fn the_compositor_line_names_an_unpaced_run() {
+        assert_eq!(
+            compositor_note(Some(62), Some(60)),
+            "compositor: paced: 62 compositions in the busiest second on a 60 Hz display"
+        );
+        let unpaced = compositor_note(Some(63), Some(60));
+        assert!(unpaced.starts_with(UNPACED_NOTE), "{unpaced}");
+        assert!(
+            unpaced.contains("63 compositions in one second"),
+            "{unpaced}"
+        );
+        assert_eq!(
+            compositor_note(Some(146), Some(144)),
+            "compositor: paced: 146 compositions in the busiest second on a 144 Hz display"
+        );
+        assert_eq!(
+            compositor_note(Some(90), None),
+            "compositor: 90 compositions in the busiest second; the display's refresh rate \
+             is unknown, so pacing is not judged"
+        );
+        assert_eq!(
+            compositor_note(None, Some(60)),
+            "compositor: n/a (no compositor stamps)"
+        );
     }
 }
