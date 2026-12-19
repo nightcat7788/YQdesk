@@ -556,8 +556,7 @@ impl VideoBridge for VideoView {
 
 #[cfg(test)]
 mod tests {
-    use super::present_mode_from_setting;
-    use wgpu::PresentMode;
+    use super::{present_mode_from_setting, wgpu::PresentMode};
 
     /// Only the `vsync` setting asks for Slint's own mode: no setting, an
     /// empty one and any other word ask for `Immediate`.
