@@ -1,7 +1,7 @@
 //! The `yq-bench` measurement tool: the JSON report with its pass/fail
-//! thresholds, the quiet-machine wait, the animated scene window, the
-//! capture-exclusion helper, and the `stream` / `first-frame` scenarios
-//! that run the real two-process loop (Task 16b).
+//! thresholds, the quiet-machine wait, the display guard, the animated
+//! scene window, the capture-exclusion helper, and the `stream` /
+//! `first-frame` scenarios that run the real two-process loop (Task 16b).
 //!
 //! The command line only parses arguments; all logic lives here so
 //! integration tests can call into it directly. The two hidden
@@ -17,6 +17,7 @@ pub mod stream;
 
 mod controlled;
 mod controller;
+mod display;
 
 use std::path::PathBuf;
 use std::time::Duration;

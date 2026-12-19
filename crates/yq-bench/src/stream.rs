@@ -77,6 +77,9 @@ pub struct StreamOpts {
 /// writes it to `opts.out`. No printing (the caller owns the table).
 pub fn run_stream(opts: StreamOpts) -> Result<Report, String> {
     let load = load_note(opts.skip_quiet_window);
+    // 显示器亮着的整个场景才算数（见 `display` 模块）：安静窗口等完再唤醒并
+    // 保持，场景结束时放开。
+    let (_display, display_note) = crate::display::DisplayOn::keep_on();
     let bench_exe = resolve_bench_exe()?;
     let work = WorkDirGuard::create()?;
     let ticket = work.path().join("ticket.txt");
@@ -100,6 +103,7 @@ pub fn run_stream(opts: StreamOpts) -> Result<Report, String> {
             },
         )?
         .env("YQ_BENCH_LOAD_NOTE", &load)
+        .env("YQ_BENCH_DISPLAY_NOTE", &display_note)
         .env("YQ_BENCH_SOURCE", opts.source.as_label()),
     )?;
     std::thread::sleep(CHILD_GRACE);
@@ -114,6 +118,7 @@ pub fn run_stream(opts: StreamOpts) -> Result<Report, String> {
             },
         )?
         .env("YQ_BENCH_LOAD_NOTE", &load)
+        .env("YQ_BENCH_DISPLAY_NOTE", &display_note)
         .env("YQ_BENCH_SOURCE", opts.source.as_label()),
     )?;
 

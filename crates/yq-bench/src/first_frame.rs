@@ -56,6 +56,8 @@ pub fn run_first_frame(opts: FirstFrameOpts) -> Result<Report, String> {
         return Err("first-frame needs at least one run".to_string());
     }
     let load = load_note(opts.skip_quiet_window);
+    // 同 `run_stream`：显示器亮着的整个场景才算数（见 `display` 模块）。
+    let (_display, display_note) = crate::display::DisplayOn::keep_on();
     let bench_exe = resolve_bench_exe()?;
     let work = WorkDirGuard::create()?;
     let ticket = work.path().join("ticket.txt");
@@ -76,6 +78,7 @@ pub fn run_first_frame(opts: FirstFrameOpts) -> Result<Report, String> {
             },
         )?
         .env("YQ_BENCH_LOAD_NOTE", &load)
+        .env("YQ_BENCH_DISPLAY_NOTE", &display_note)
         .env("YQ_BENCH_SOURCE", Source::Scene.as_label()),
     )?;
     std::thread::sleep(crate::stream::CHILD_GRACE);
@@ -104,6 +107,7 @@ pub fn run_first_frame(opts: FirstFrameOpts) -> Result<Report, String> {
                 },
             )?
             .env("YQ_BENCH_LOAD_NOTE", &load)
+            .env("YQ_BENCH_DISPLAY_NOTE", &display_note)
             .env("YQ_BENCH_SOURCE", Source::Scene.as_label()),
         )?;
 
