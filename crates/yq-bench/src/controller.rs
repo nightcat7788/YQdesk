@@ -923,8 +923,11 @@ fn busiest_second_of(traces: &[FrameTrace]) -> Option<usize> {
 /// window under `Immediate`, whose presents then feed the capture). Either
 /// way the numbers are not a two-machine session's. A count inside the
 /// refresh proves nothing about the display (a dark one with a `Fifo`
-/// controller stays below it too), so the line only states the count.
-/// Without a refresh rate the count is reported and not judged.
+/// controller stays below it too), so the line only states the count. The
+/// check is one-way by nature: a loop that runs no faster than the display
+/// refreshes — on a display of 120 Hz or more — stays inside the refresh
+/// and is not caught. Without a refresh rate the count is reported and not
+/// judged.
 fn compositor_note(busiest_second: Option<usize>, refresh_hz: Option<u32>) -> String {
     let Some(busiest) = busiest_second else {
         return format!("{COMPOSITOR_NOTE_PREFIX}n/a (no compositor stamps)");
