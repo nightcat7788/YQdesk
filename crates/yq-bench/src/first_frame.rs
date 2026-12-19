@@ -55,9 +55,10 @@ pub fn run_first_frame(opts: FirstFrameOpts) -> Result<Report, String> {
     if opts.runs == 0 {
         return Err("first-frame needs at least one run".to_string());
     }
-    let load = load_note(opts.skip_quiet_window);
-    // 同 `run_stream`：显示器亮着的整个场景才算数（见 `display` 模块）。
+    // 同 `run_stream`：显示器亮着的整个场景才算数（见 `display` 模块），等安静
+    // 窗口之前就唤醒并保持。
     let (_display, display_note) = crate::display::DisplayOn::keep_on();
+    let load = load_note(opts.skip_quiet_window);
     let bench_exe = resolve_bench_exe()?;
     let work = WorkDirGuard::create()?;
     let ticket = work.path().join("ticket.txt");

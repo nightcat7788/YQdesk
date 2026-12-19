@@ -76,10 +76,10 @@ pub struct StreamOpts {
 /// reassembles the controller's report into the final stream report and
 /// writes it to `opts.out`. No printing (the caller owns the table).
 pub fn run_stream(opts: StreamOpts) -> Result<Report, String> {
-    let load = load_note(opts.skip_quiet_window);
-    // 显示器亮着的整个场景才算数（见 `display` 模块）：安静窗口等完再唤醒并
-    // 保持，场景结束时放开。
+    // 显示器亮着的整个场景才算数（见 `display` 模块）：等安静窗口之前就唤醒
+    // 并保持，场景结束时放开——等窗口期间场景已经开始计时。
     let (_display, display_note) = crate::display::DisplayOn::keep_on();
+    let load = load_note(opts.skip_quiet_window);
     let bench_exe = resolve_bench_exe()?;
     let work = WorkDirGuard::create()?;
     let ticket = work.path().join("ticket.txt");
