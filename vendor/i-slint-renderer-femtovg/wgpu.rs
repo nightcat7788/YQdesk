@@ -15,19 +15,26 @@ use crate::{BeginRendering, FemtoVGRenderer, FemtoVGRendererExt, GraphicsBackend
 use wgpu_30 as wgpu;
 
 // YQdesk patch: the present mode every surface is configured with. Slint
-// itself always takes `AutoVsync` (`resize` below) and the default of
-// `get_default_config` (Fifo); on the reference machine Fifo's `present`
-// blocks for a whole refresh at 60 fps, so the stream window needs
-// `Immediate`. See YQDESK-PATCH.md next to this file.
+// itself always takes `AutoVsync` (`resize` below), and until the first
+// resize whatever `get_default_config` picked; on the reference machine
+// Fifo's `present` blocks for a whole refresh at 60 fps, so the stream
+// window needs `Immediate`. See YQDESK-PATCH.md next to this file.
 const PRESENT_MODE_AUTO_VSYNC: u8 = 0;
 const PRESENT_MODE_IMMEDIATE: u8 = 1;
 static PRESENT_MODE: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(PRESENT_MODE_AUTO_VSYNC);
+// YQdesk patch: set once a surface did not list `Immediate`. From then on
+// the process stays on `AutoVsync` whatever a later `set_present_mode` asks
+// for: `resize` has no capabilities to check against.
+static IMMEDIATE_UNSUPPORTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// YQdesk patch: the present mode the wgpu backend configures its surfaces
 /// with, for the whole process. `AutoVsync` - Slint's own choice - until
 /// this is called; any other mode than `Immediate` selects `AutoVsync`
-/// again. Call it before the first window is created.
+/// again. Call it before the first window is created. A surface that turns
+/// out not to support `Immediate` puts the process back on `AutoVsync` for
+/// good.
 pub fn set_present_mode(mode: wgpu::PresentMode) {
     let encoded = if matches!(mode, wgpu::PresentMode::Immediate) {
         PRESENT_MODE_IMMEDIATE
@@ -38,11 +45,15 @@ pub fn set_present_mode(mode: wgpu::PresentMode) {
 }
 
 /// YQdesk patch: the mode every surface is configured with: what
-/// [`set_present_mode`] selected, or `AutoVsync` again on a surface that
-/// does not support `Immediate` (see `configure_surface_from_init_result`).
+/// [`set_present_mode`] selected, or `AutoVsync` again once a surface did
+/// not support `Immediate` (see `configure_surface_from_init_result`).
 pub fn present_mode() -> wgpu::PresentMode {
     match PRESENT_MODE.load(std::sync::atomic::Ordering::Relaxed) {
-        PRESENT_MODE_IMMEDIATE => wgpu::PresentMode::Immediate,
+        PRESENT_MODE_IMMEDIATE
+            if !IMMEDIATE_UNSUPPORTED.load(std::sync::atomic::Ordering::Relaxed) =>
+        {
+            wgpu::PresentMode::Immediate
+        }
         _ => wgpu::PresentMode::AutoVsync,
     }
 }
@@ -496,18 +507,18 @@ impl FemtoVGRenderer<WGPUBackend> {
             .unwrap();
 
         let swapchain_capabilities = surface.get_capabilities(&adapter);
-        // YQdesk patch: the default is Fifo; `set_present_mode` decides here
-        // too, so the first frames and the ones after a resize behave the
-        // same. `Immediate` only where the surface lists it: wgpu rejects a
-        // present mode the adapter does not support, and a driver without
-        // the tearing feature offers none.
+        // YQdesk patch: `set_present_mode` decides here too, so the first
+        // frames and the ones after a resize behave the same. `Immediate`
+        // only where the surface lists it: wgpu rejects a present mode the
+        // adapter does not support, and a driver without the tearing
+        // feature lists none.
         surface_config.present_mode = present_mode();
         if surface_config.present_mode == wgpu::PresentMode::Immediate
             && !swapchain_capabilities
                 .present_modes
                 .contains(&wgpu::PresentMode::Immediate)
         {
-            set_present_mode(wgpu::PresentMode::AutoVsync);
+            IMMEDIATE_UNSUPPORTED.store(true, std::sync::atomic::Ordering::Relaxed);
             surface_config.present_mode = wgpu::PresentMode::AutoVsync;
         }
         let swapchain_format = swapchain_capabilities
