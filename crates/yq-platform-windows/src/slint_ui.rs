@@ -37,13 +37,55 @@ pub struct UiGlobals {
     pub queue: wgpu::Queue,
 }
 
+/// The present mode the process's windows present with.
+///
+/// `Immediate`. With Slint's own `AutoVsync` the wgpu backend takes Fifo on
+/// the reference machine, and there a 1920x1080 window presenting 60 frames
+/// a second blocks in `present()` for a whole refresh on every frame (15.1
+/// ms p50 with a bare wgpu window; 0.4 ms with `Immediate`). A stream's
+/// frames arrive already paced by their source, so that wait only costs a
+/// frame of latency (`render_ms` 15-20 instead of 2-3). `Immediate` does
+/// not wait for the vertical blank: a window the display scans out
+/// directly can tear, one the desktop compositor composes cannot.
+///
+/// It is what [`requested_present_mode`] asked for, except on a surface
+/// that does not support `Immediate`: wgpu rejects a present mode the
+/// adapter does not list (a driver without the tearing feature lists
+/// none), so the renderer stays with `AutoVsync` there. That is settled
+/// when the first surface is configured; until then this reports the
+/// request.
+pub fn stream_present_mode() -> wgpu::PresentMode {
+    i_slint_renderer_femtovg::wgpu::present_mode()
+}
+
+/// The mode the process asks the renderer for: `YQ_STREAM_PRESENT_MODE=vsync`
+/// keeps Slint's mode - a measurement aid, to compare the two with one
+/// binary; anything else asks for `Immediate`.
+fn requested_present_mode() -> wgpu::PresentMode {
+    present_mode_from_setting(std::env::var("YQ_STREAM_PRESENT_MODE").ok().as_deref())
+}
+
+/// Pure decision for [`requested_present_mode`] from the setting's value.
+fn present_mode_from_setting(value: Option<&str>) -> wgpu::PresentMode {
+    match value {
+        Some("vsync") => wgpu::PresentMode::AutoVsync,
+        _ => wgpu::PresentMode::Immediate,
+    }
+}
+
 /// Creates the wgpu (instance, adapter, device, queue) Slint will render
 /// with: DX12 backend, on the adapter whose DXGI LUID matches the render
 /// GPU `gpu` was created on. Slint must render with the same device the
 /// presenter feeds textures into, on the same physical GPU, on the DX12
 /// backend (the hal import route is DX12-only); the manual configuration
 /// pins all three.
+///
+/// Also asks for the present mode every surface of the process is
+/// configured with ([`requested_present_mode`]): this is the one place that
+/// runs before the first window exists, and Slint reads the mode when it
+/// configures a surface.
 pub fn create_wgpu_manual(gpu: &Gpu) -> Result<UiGlobals, PlatformError> {
+    i_slint_renderer_femtovg::wgpu::set_present_mode(requested_present_mode());
     let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
     instance_desc.backends = wgpu::Backends::DX12;
     let instance = wgpu::Instance::new(instance_desc);
@@ -338,6 +380,37 @@ const PENDING_CAP: usize = 8;
 /// bounds; the lock is uncontended - only the event loop thread calls it.
 type UiCallback<A> = Arc<Mutex<Box<dyn Fn(A) + Send>>>;
 
+/// Asks the window system to redraw `window` on the event loop's next
+/// turn, without Slint's frame throttle. Call it on the event loop thread.
+///
+/// `slint::Window::request_redraw` goes through the winit backend's
+/// throttle (Slint 1.19.1, `TimerBasedFrameThrottle`): a request that
+/// arrives while its timer is running is held back until the next tick,
+/// and the timer runs for 16 ms at 60 Hz (an integer division of the
+/// refresh rate, shorter than a display interval). A stream that delivers
+/// a frame every 16.7 ms can stay in a state where every frame lands
+/// while the timer runs, and then every frame waits most of an interval
+/// before it is drawn: measured 20 ms from submission to render instead
+/// of 5, in some runs and not in others - a stream keeps the state it
+/// starts in for its whole run. The stream's frame is already paced by
+/// its source, so up to the display's refresh rate one redraw per frame
+/// is the same work the throttle permits; a faster source would draw
+/// more often than the throttle would (each draw is one render pass;
+/// presenting still paces at the compositor). Asking winit directly
+/// keeps the rendering notifier and the coalescing of requests as they
+/// are. Other redraws (the stats overlay, user input) stay on Slint's
+/// path. Windows not backed by winit, or without their winit window yet,
+/// fall back to Slint's own request.
+pub fn request_redraw_now(window: &slint::Window) {
+    use slint::winit_030::WinitWindowAccessor;
+    if window
+        .with_winit_window(|winit_window| winit_window.request_redraw())
+        .is_none()
+    {
+        window.request_redraw();
+    }
+}
+
 /// The Slint-side [`VideoBridge`]: shows submitted frames on a Slint window
 /// and confirms each rendered frame through the window's rendering
 /// notifier. The presenter may call it from any thread; everything Slint
@@ -364,9 +437,10 @@ pub struct VideoView {
 impl VideoView {
     /// Creates the view for `window`. `show_frame` and `set_stats` run on
     /// the event loop thread (they typically upgrade the component's
-    /// `slint::Weak` captured inside them). The rendering notifier is
-    /// registered here, once: a second registration on the same window
-    /// returns `SetRenderingNotifierError::AlreadySet`.
+    /// `slint::Weak` captured inside them); `show_frame` displays the frame
+    /// and asks for its redraw with [`request_redraw_now`]. The rendering
+    /// notifier is registered here, once: a second registration on the
+    /// same window returns `SetRenderingNotifierError::AlreadySet`.
     pub fn new(
         window: &slint::Window,
         show_frame: impl Fn(slint::Image) + Send + 'static,
@@ -430,10 +504,11 @@ impl VideoBridge for VideoView {
         let pending = Arc::clone(&self.pending);
         let dropped_callbacks = Arc::clone(&self.dropped_callbacks);
         let show_frame = Arc::clone(&self.show_frame);
-        // Setting the image property marks the window dirty, which
-        // schedules the redraw that renders this frame; frames submitted
-        // meanwhile coalesce into it - only the newest is displayed, and
-        // all of them settle FIFO with the same render-done timestamp.
+        // `show_frame` sets the image property and asks for the redraw that
+        // renders this frame (through [`request_redraw_now`], not Slint's
+        // throttle - see there); frames submitted meanwhile coalesce into
+        // it - only the newest is displayed, and all of them settle FIFO
+        // with the same render-done timestamp.
         let posted = slint::invoke_from_event_loop(move || {
             let img = match slint::Image::try_from(texture) {
                 Ok(img) => img,
@@ -476,5 +551,32 @@ impl VideoBridge for VideoView {
             let apply = set_stats.lock().unwrap_or_else(|e| e.into_inner());
             apply(text);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{present_mode_from_setting, wgpu::PresentMode};
+
+    /// Only the `vsync` setting asks for Slint's own mode: no setting, an
+    /// empty one and any other word ask for `Immediate`.
+    #[test]
+    fn only_the_vsync_setting_keeps_slints_present_mode() {
+        assert!(matches!(
+            present_mode_from_setting(None),
+            PresentMode::Immediate
+        ));
+        assert!(matches!(
+            present_mode_from_setting(Some("vsync")),
+            PresentMode::AutoVsync
+        ));
+        assert!(matches!(
+            present_mode_from_setting(Some("")),
+            PresentMode::Immediate
+        ));
+        assert!(matches!(
+            present_mode_from_setting(Some("fifo")),
+            PresentMode::Immediate
+        ));
     }
 }

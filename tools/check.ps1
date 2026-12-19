@@ -6,6 +6,13 @@
 #   2. cargo clippy -p yq-core -p yq-platform-windows -p yq-bench
 #      -p yq-app-desktop --all-targets -- -D warnings
 #   3. cargo test --workspace
+#   4. cargo test --release -p yq-core --test end_to_end_loopback
+#
+# Step 4 exists because that suite asserts its bounds (290 frames, 40 ms a
+# frame, 5 ms RTT) in release builds only: a debug build is an order of
+# magnitude slower, and on a loaded machine its failures were the
+# scheduler's. The default suites still check the facts those bounds rest
+# on; this step is where the bounds themselves are enforced.
 #
 # Example (repo root):
 #   powershell -ExecutionPolicy Bypass -File tools\check.ps1
@@ -39,6 +46,7 @@ function Invoke-Step {
 Invoke-Step "cargo fmt --all -- --check" { cargo fmt --all -- --check }
 Invoke-Step "cargo clippy -p yq-core -p yq-platform-windows -p yq-bench -p yq-app-desktop --all-targets -- -D warnings" { cargo clippy -p yq-core -p yq-platform-windows -p yq-bench -p yq-app-desktop --all-targets -- -D warnings }
 Invoke-Step "cargo test --workspace" { cargo test --workspace }
+Invoke-Step "cargo test --release -p yq-core --test end_to_end_loopback" { cargo test --release -p yq-core --test end_to_end_loopback }
 
 Write-Host ""
 Write-Host "All checks passed."
