@@ -18,7 +18,10 @@ FemtoVG renderer). What differs from the published package:
 
   which should leave exactly: the `Cargo.toml` entries below, this file,
   the missing `tests/`, a `Cargo.lock` that formatting a package on its own
-  creates, and the marked lines of `wgpu.rs`;
+  creates, the registry's bookkeeping files that came with the copy
+  (`.cargo-ok`, `.cargo_vcs_info.json`, `Cargo.toml.orig`), and the marked
+  lines of `wgpu.rs` (last run on 2026-12-19: three hunks in `wgpu.rs`,
+  two in `Cargo.toml`, nothing else);
 - in `Cargo.toml`: no `[[test]]` for `image_source` (the published manifest
   lists that test but carries no `slint` dev-dependency, so it cannot build
   from the published package, and a test target that cannot build fails
