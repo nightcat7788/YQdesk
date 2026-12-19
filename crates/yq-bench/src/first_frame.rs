@@ -23,6 +23,7 @@ use std::time::Duration;
 use serde_json::Value;
 use yq_core::stats::{Samples, StageStat};
 
+use crate::controller::{COMPOSITOR_NOTE_PREFIX, UNPACED_NOTE};
 use crate::report::{NETWORK_LABEL, Report, write_json};
 use crate::stream::{
     ChildGuard, Source, WorkDirGuard, child_notes, controlled_command, controller_command,
@@ -92,6 +93,8 @@ pub fn run_first_frame(opts: FirstFrameOpts) -> Result<Report, String> {
     let mut before_t0 = Samples::new();
     let mut base_notes: Option<Vec<String>> = None;
     let mut run_notes = Vec::new();
+    // 每一轮各自的合成器备注：最终报告只带第一轮的子备注，其余轮次靠这里记住。
+    let mut unpaced_runs = Vec::new();
     // 第一轮子报告的环境快照进最终报告（评审 A3，与 stream 报告一致）。
     let mut env = Value::Null;
 
@@ -135,9 +138,13 @@ pub fn run_first_frame(opts: FirstFrameOpts) -> Result<Report, String> {
         start.push(breakdown.start_ms);
         stream.push(breakdown.stream_ms);
         before_t0.push(breakdown.before_t0_ms);
+        let notes = child_notes(&child)?;
         if base_notes.is_none() {
-            base_notes = Some(child_notes(&child)?);
+            base_notes = Some(notes.clone());
             env = child.get("env").cloned().unwrap_or(Value::Null);
+        }
+        if notes.iter().any(|note| note.starts_with(UNPACED_NOTE)) {
+            unpaced_runs.push(run);
         }
         run_notes.push(format!("first_frame run {run}: {first_frame_ms:.1} ms"));
     }
@@ -150,6 +157,7 @@ pub fn run_first_frame(opts: FirstFrameOpts) -> Result<Report, String> {
     ensure_success(status, "the controlled child")?;
 
     let mut notes = base_notes.ok_or("no child report was produced")?;
+    settle_compositor_line(&mut notes, &unpaced_runs, opts.runs);
     notes.extend(run_notes);
     notes.extend(first_frame_breakdown_notes(
         &connect, &decoder, &start, &stream, &before_t0, opts.runs,
@@ -192,6 +200,33 @@ fn parse_first_frame_breakdown(child: &Value) -> Result<FirstFrameBreakdown, Str
     })
 }
 
+/// The final report's `compositor:` line for `runs` first-frame runs whose
+/// children reported `unpaced_runs` (pure). Only the first run's child
+/// notes reach the final report, so the parent speaks for every run: while
+/// every run stayed inside the refresh the first run's line stands, and as
+/// soon as one did not, a line naming those runs replaces it — one run
+/// with nothing pacing the compositor voids the scenario.
+fn settle_compositor_line(notes: &mut Vec<String>, unpaced_runs: &[u32], runs: u32) {
+    if unpaced_runs.is_empty() {
+        return;
+    }
+    notes.retain(|note| !note.starts_with(COMPOSITOR_NOTE_PREFIX));
+    let listed = unpaced_runs
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let runs_word = if unpaced_runs.len() == 1 {
+        "run"
+    } else {
+        "runs"
+    };
+    notes.push(format!(
+        "{UNPACED_NOTE}: {runs_word} {listed} of the {runs} runs outpaced the display's \
+         refresh — nothing paced the compositor in them; the numbers do not count"
+    ));
+}
+
 /// The two breakdown notes for the final report, next to the per-run
 /// notes: medians over the runs, computed with `Samples`.
 fn first_frame_breakdown_notes(
@@ -226,7 +261,40 @@ mod tests {
     use serde_json::json;
     use yq_core::stats::Samples;
 
-    use super::{FirstFrameBreakdown, first_frame_breakdown_notes, parse_first_frame_breakdown};
+    use super::{
+        FirstFrameBreakdown, UNPACED_NOTE, first_frame_breakdown_notes,
+        parse_first_frame_breakdown, settle_compositor_line,
+    };
+
+    /// The controller children's own `compositor:` lines of runs two and
+    /// on never reach the final report, so the parent speaks for every
+    /// run: with every run inside the refresh the first run's line stands
+    /// unchanged, otherwise one line replaces it and names the runs that
+    /// outpaced the display.
+    #[test]
+    fn the_compositor_line_covers_every_run() {
+        let first_run = vec![
+            "present mode: Immediate".to_string(),
+            "compositor: 58 compositions in the busiest second on a display reported as \
+             60 Hz (not more than it refreshes)"
+                .to_string(),
+            "display: held on by the bench for this run (…)".to_string(),
+        ];
+        let mut notes = first_run.clone();
+        settle_compositor_line(&mut notes, &[], 5);
+        assert_eq!(notes, first_run);
+
+        settle_compositor_line(&mut notes, &[3], 5);
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert_eq!(notes[0], first_run[0]);
+        assert_eq!(notes[1], first_run[2]);
+        assert!(notes[2].starts_with(UNPACED_NOTE), "{}", notes[2]);
+        assert!(notes[2].contains("run 3 of the 5 runs"), "{}", notes[2]);
+
+        let mut notes = first_run;
+        settle_compositor_line(&mut notes, &[2, 4], 5);
+        assert!(notes[2].contains("runs 2, 4 of the 5 runs"), "{}", notes[2]);
+    }
 
     /// A controller child report with the five breakdown stages: every
     /// value is read from the stage's p50.

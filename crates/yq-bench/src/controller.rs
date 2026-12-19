@@ -835,10 +835,10 @@ fn build_report(input: ReportInput<'_>) -> Report {
         ),
         _ => "fps (frame_interval_ms median): n/a (no frame-interval samples)".to_string(),
     });
-    // 显示器亮着时合成器每刷新最多合成一次。一秒内的合成数超过刷新率，
-    // 说明没有东西给它定节拍——显示器没有扫描输出，而电源设置仍报 on
-    // （实测过：60 Hz 上 89–119 帧/秒，同机回环自己喂自己）。这样的运行不算数，
-    // 门槛（--check）据此判失败。
+    // 一秒内的合成数超过刷新率，说明没有东西给合成器定节拍：显示器没有扫描输出，
+    // 或者桌面上有窗口不等垂直空白就呈现（本基准里就是 Immediate 下的主控窗口，
+    // 它的呈现又被采集拍进去——实测 60 Hz 上 89–121 次/秒）。这样的运行不代表两台
+    // 机器的会话，门槛（--check）据此判失败；不超过刷新率本身说明不了什么。
     notes.push(compositor_note(
         busiest_second_of(input.traces),
         primary_display_refresh_hz(),
@@ -875,8 +875,10 @@ fn breakdown_tiling_gap(
     if gap.abs() <= 1.0 { None } else { Some(gap) }
 }
 
-/// The start of the report's `compositor:` line for a run in which nothing
-/// paced the compositor.
+/// The start of every `compositor:` line of the report.
+pub(crate) const COMPOSITOR_NOTE_PREFIX: &str = "compositor: ";
+
+/// The `compositor:` line for a run in which nothing paced the compositor.
 pub(crate) const UNPACED_NOTE: &str = "compositor: UNPACED";
 
 /// How many compositions over the display's refresh rate one second may
@@ -913,27 +915,35 @@ fn busiest_second_of(traces: &[FrameTrace]) -> Option<usize> {
     (!stamps.is_empty()).then(|| busiest_second(&stamps))
 }
 
-/// The report's `compositor:` line (pure). A lit display lets the
-/// compositor produce at most one composition per refresh, so more than
-/// `refresh_hz` compositions (plus [`PACE_SLACK`]) in one second means
-/// nothing paced the compositor: the display was not scanning out, and on
-/// a same-machine loop the controller's own presents then feed the
-/// capture. Without a refresh rate the count is reported and not judged.
+/// The report's `compositor:` line (pure). More compositions in one second
+/// than the display refreshes — plus [`PACE_SLACK`] for the stamps' wobble
+/// — proves that nothing paced the compositor: either the display was not
+/// scanning out, or a window on the captured desktop presents without
+/// waiting for the vertical blank (on this bench the controller's own
+/// window under `Immediate`, whose presents then feed the capture). Either
+/// way the numbers are not a two-machine session's. A count inside the
+/// refresh proves nothing about the display (a dark one with a `Fifo`
+/// controller stays below it too), so the line only states the count.
+/// Without a refresh rate the count is reported and not judged.
 fn compositor_note(busiest_second: Option<usize>, refresh_hz: Option<u32>) -> String {
     let Some(busiest) = busiest_second else {
-        return "compositor: n/a (no compositor stamps)".to_string();
+        return format!("{COMPOSITOR_NOTE_PREFIX}n/a (no compositor stamps)");
     };
     match refresh_hz {
         Some(hz) if busiest > hz as usize + PACE_SLACK => format!(
-            "{UNPACED_NOTE}: {busiest} compositions in one second on a {hz} Hz display — \
-             the display was not scanning out; the numbers do not count"
+            "{UNPACED_NOTE}: {busiest} compositions in one second on a display reported as \
+             {hz} Hz — nothing paced the compositor: the display was not scanning out, or a \
+             window on the captured desktop presents without waiting for the vertical blank \
+             (on this bench the controller's own window, feeding the capture); the numbers \
+             do not count"
         ),
         Some(hz) => format!(
-            "compositor: paced: {busiest} compositions in the busiest second on a {hz} Hz display"
+            "{COMPOSITOR_NOTE_PREFIX}{busiest} compositions in the busiest second on a display \
+             reported as {hz} Hz (not more than it refreshes)"
         ),
         None => format!(
-            "compositor: {busiest} compositions in the busiest second; the display's refresh \
-             rate is unknown, so pacing is not judged"
+            "{COMPOSITOR_NOTE_PREFIX}{busiest} compositions in the busiest second; the \
+             display's refresh rate is unknown, so pacing is not judged"
         ),
     }
 }
@@ -998,7 +1008,10 @@ fn shutdown_ui(ui: UiThread) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{UNPACED_NOTE, breakdown_tiling_gap, busiest_second, compositor_note};
+    use super::{
+        FrameTrace, UNPACED_NOTE, breakdown_tiling_gap, busiest_second, busiest_second_of,
+        compositor_note,
+    };
 
     #[test]
     fn a_tiling_breakdown_passes_the_check() {
@@ -1033,14 +1046,45 @@ mod tests {
         assert_eq!(busiest_second(&straddling), 120);
     }
 
-    /// Sixty-two compositions in a second are a 60 Hz display's sixty plus
-    /// the stamps' wobble; sixty-three mean nothing paced the compositor.
+    /// Only a trace with a compositor stamp counts: one without (zero) is
+    /// left out, and no stamped trace at all is no count.
+    #[test]
+    fn only_traces_with_a_compositor_stamp_are_counted() {
+        let trace = |capture_ns: u64| FrameTrace {
+            seq: 0,
+            capture_ns,
+            header_ns: 0,
+            recv_done_ns: 0,
+            decode_done_ns: 0,
+            submitted_ns: 0,
+            render_done_ns: None,
+            glass_to_glass_ns: None,
+        };
+        assert_eq!(busiest_second_of(&[]), None);
+        assert_eq!(busiest_second_of(&[trace(0), trace(0)]), None);
+        let stamped: Vec<FrameTrace> = (1..=70u64).map(|i| trace(i * 10_000_000)).collect();
+        assert_eq!(busiest_second_of(&stamped), Some(70));
+        let mut mixed = vec![trace(0)];
+        mixed.extend(stamped);
+        assert_eq!(busiest_second_of(&mixed), Some(70));
+    }
+
+    /// The compositor's line states what was counted and judges only one
+    /// way: more compositions in a second than the display refreshes (plus
+    /// the stamps' wobble) proves that nothing paced the compositor; fewer
+    /// proves nothing about the display, so the line does not claim it.
     /// Without a refresh rate the count is reported and not judged.
     #[test]
-    fn the_compositor_line_names_an_unpaced_run() {
+    fn the_compositor_line_judges_only_an_excess() {
         assert_eq!(
             compositor_note(Some(62), Some(60)),
-            "compositor: paced: 62 compositions in the busiest second on a 60 Hz display"
+            "compositor: 62 compositions in the busiest second on a display reported as \
+             60 Hz (not more than it refreshes)"
+        );
+        assert_eq!(
+            compositor_note(Some(146), Some(144)),
+            "compositor: 146 compositions in the busiest second on a display reported as \
+             144 Hz (not more than it refreshes)"
         );
         let unpaced = compositor_note(Some(63), Some(60));
         assert!(unpaced.starts_with(UNPACED_NOTE), "{unpaced}");
@@ -1048,9 +1092,9 @@ mod tests {
             unpaced.contains("63 compositions in one second"),
             "{unpaced}"
         );
-        assert_eq!(
-            compositor_note(Some(146), Some(144)),
-            "compositor: paced: 146 compositions in the busiest second on a 144 Hz display"
+        assert!(
+            unpaced.contains("not scanning out") && unpaced.contains("controller's own window"),
+            "{unpaced}"
         );
         assert_eq!(
             compositor_note(Some(90), None),

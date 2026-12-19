@@ -200,12 +200,14 @@ fn display_not_held(report: &Report) -> Option<String> {
 
 /// The miss for a run in which nothing paced the compositor, when the
 /// report says so (the note begins with
-/// [`crate::controller::UNPACED_NOTE`]). A lit display lets the compositor
-/// produce at most one composition per refresh; more than that in one
-/// second means the display was not scanning out — the power setting can
-/// still report it on — and on a same-machine loop the controller's own
-/// presents then feed the capture. Such a run's stages never pass,
-/// however good they look.
+/// [`crate::controller::UNPACED_NOTE`]). More compositions in one second
+/// than the display refreshes means a dark display — the power setting can
+/// still report it on — or a window on the captured desktop that presents
+/// without the vertical blank and feeds the capture (on this bench the
+/// controller's own window under `Immediate`). Either way the stages are
+/// not a two-machine session's number, and never pass, however good they
+/// look. A count inside the refresh is no proof of a lit display and is
+/// not judged here.
 fn compositor_unpaced(report: &Report) -> Option<String> {
     let note = report
         .notes

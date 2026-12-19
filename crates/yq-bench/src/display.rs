@@ -16,12 +16,16 @@
 //! scenario's length; the children only find the display lit.
 //!
 //! The guard's word is not the last one. The power setting can keep
-//! reporting the display on while nothing scans it out — measured on this
-//! machine as 89 to 119 compositions a second on a 60 Hz display, both
-//! calls of the guard delivered. The controller's report therefore also
-//! counts the compositor's output (`crate::controller::compositor_note`):
-//! more compositions in one second than the display refreshes means
-//! nothing paced the compositor, and `--check` fails that run too.
+//! reporting the display on while nothing scans it out, and a window that
+//! presents without the vertical blank makes the compositor compose more
+//! often than the display refreshes even when it is lit: measured on this
+//! machine as 89 to 121 compositions a second on a 60 Hz display, with the
+//! guard's calls delivered and, at 07:34 on 2026-12-19, every display
+//! sample reading "on". The controller's report therefore also counts the
+//! compositor's output (`crate::controller::compositor_note`): more
+//! compositions in one second than the display refreshes means nothing
+//! paced the compositor, and `--check` fails that run too. A count inside
+//! the refresh proves nothing about the display — the guard stays.
 
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Power::{
