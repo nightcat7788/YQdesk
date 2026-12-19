@@ -30,6 +30,14 @@ const WAKE_CALL_TIMEOUT_MS: u32 = 500;
 /// `SC_MONITORPOWER`'s request to switch the display on.
 const MONITOR_ON: isize = -1;
 
+/// How the controller's report note begins when the bench could not keep
+/// the display on; the report's `--check` fails a run on it (see
+/// `crate::report`). A run whose turn-on call was lost but whose hold was
+/// granted does not begin with it — the hold keeps the display from going
+/// to sleep mid-run, so such a run is judged on its stages. A passed check
+/// therefore never says that the display was lit from the first frame on.
+pub(crate) const NOT_HELD_NOTE: &str = "display: NOT held";
+
 /// Keeps the display on for as long as it lives.
 #[derive(Debug)]
 pub(crate) struct DisplayOn {
@@ -68,57 +76,59 @@ impl Drop for DisplayOn {
     }
 }
 
-/// The report note for the two calls' outcomes. A failure starts with
-/// `NOT held`: the report's `--check` fails a run on that prefix (see
-/// `crate::report`).
+/// The note the controller puts into its report, one `display:` line that
+/// says what the two calls achieved. The two failures begin with
+/// [`NOT_HELD_NOTE`].
 fn outcome_note(reached: bool, held: bool) -> String {
     match (reached, held) {
-        (true, true) => "held on by the bench for this run (the turn-on \
+        (true, true) => "display: held on by the bench for this run (the turn-on \
                          call was delivered at the start; the display's \
                          idle timeout does not apply)"
             .to_string(),
-        (false, true) => "held on by the bench for this run, but the \
+        (false, true) => "display: held on by the bench for this run, but the \
                           turn-on call did not reach every window: it may \
                           have started with the display dark"
             .to_string(),
-        (true, false) => "NOT held: the display-on request was refused, \
-                          so the display may have slept during this run"
-            .to_string(),
-        (false, false) => "NOT held and the turn-on call failed: the \
-                           numbers may come from a dark display"
-            .to_string(),
+        (true, false) => format!(
+            "{NOT_HELD_NOTE}: the display-on request was refused, so the \
+             display may have slept during this run"
+        ),
+        (false, false) => format!(
+            "{NOT_HELD_NOTE} and the turn-on call failed: the numbers may \
+             come from a dark display"
+        ),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::outcome_note;
+    use super::{NOT_HELD_NOTE, outcome_note};
 
-    /// A report says in one line what the two calls achieved. The success
-    /// note reports the turn-on call as delivered, never as "the display
-    /// was turned on": whether a display that had gone to sleep lights up
-    /// again is not something the calls' return values say.
+    /// The note is the report's whole `display:` line and says in it what
+    /// the two calls achieved. The success note reports the turn-on call as
+    /// delivered, never as "the display was turned on": whether a display
+    /// that had gone to sleep lights up again is not something the calls'
+    /// return values say. A lost turn-on call with a granted hold is not a
+    /// failure note; a refused hold always is one the report's check can
+    /// recognise.
     #[test]
     fn the_note_names_what_the_two_calls_achieved() {
         let both = outcome_note(true, true);
-        assert!(both.starts_with("held on by the bench"), "{both}");
+        assert!(both.starts_with("display: held on by the bench"), "{both}");
         assert!(both.contains("turn-on call was delivered"), "{both}");
         assert!(!both.contains("turned on"), "{both}");
+        let wake_lost = outcome_note(false, true);
         assert!(
-            outcome_note(false, true).contains("may have started"),
-            "wake call lost"
+            wake_lost.starts_with("display: held on by the bench"),
+            "{wake_lost}"
         );
+        assert!(wake_lost.contains("may have started"), "{wake_lost}");
         assert!(
-            outcome_note(true, false).starts_with("NOT held"),
+            outcome_note(true, false).starts_with(NOT_HELD_NOTE),
             "hold refused"
         );
-        assert!(
-            outcome_note(false, false).starts_with("NOT held"),
-            "both failed"
-        );
-        assert!(
-            outcome_note(false, false).contains("turn-on call failed"),
-            "both failed"
-        );
+        let neither = outcome_note(false, false);
+        assert!(neither.starts_with(NOT_HELD_NOTE), "both failed: {neither}");
+        assert!(neither.contains("turn-on call failed"), "{neither}");
     }
 }

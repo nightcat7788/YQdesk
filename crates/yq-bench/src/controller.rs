@@ -758,12 +758,10 @@ fn build_report(input: ReportInput<'_>) -> Report {
             std::env::var("YQ_BENCH_LOAD_NOTE")
                 .unwrap_or_else(|_| "quiet window skipped".to_string())
         ),
-        // 显示器是父进程保持亮着的（`display` 模块）；单独运行这个角色时没有人保持。
-        format!(
-            "display: {}",
-            std::env::var("YQ_BENCH_DISPLAY_NOTE")
-                .unwrap_or_else(|_| "not held (this role ran on its own)".to_string())
-        ),
+        // 显示器是父进程保持亮着的（`display` 模块），父进程把整行备注交过来；
+        // 单独运行这个角色时没有人保持。
+        std::env::var("YQ_BENCH_DISPLAY_NOTE")
+            .unwrap_or_else(|_| "display: not held (this role ran on its own)".to_string()),
         primary_display_note(),
         "loopback: same-machine run, internal timestamps only \
          (glass-to-glass ends at render completion, no display scan-out)"

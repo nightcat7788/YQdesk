@@ -183,19 +183,18 @@ impl Default for BenchThresholds {
     }
 }
 
-/// How the controller's note begins when the bench could not keep the
-/// display on for the run (see `crate::display`).
-const DISPLAY_NOT_HELD: &str = "display: NOT held";
-
 /// The miss for a run whose display the bench could not keep on, when the
 /// report says so. With the display off the desktop does not follow its
 /// refresh, so such a run's stages describe a screen that may have been
-/// dark: they never pass, however good they look.
+/// dark: they never pass, however good they look. Only a refused hold
+/// counts (the note begins with [`crate::display::NOT_HELD_NOTE`]); a run
+/// whose turn-on call was lost but whose hold was granted is judged on its
+/// stages, so a pass here does not say the display was lit throughout.
 fn display_not_held(report: &Report) -> Option<String> {
     let note = report
         .notes
         .iter()
-        .find(|note| note.starts_with(DISPLAY_NOT_HELD))?;
+        .find(|note| note.starts_with(crate::display::NOT_HELD_NOTE))?;
     Some(format!("the display was not held on for this run ({note})"))
 }
 
