@@ -26,7 +26,10 @@
 //! (`crate::controller::compositor_note`): more compositions in one second
 //! than the display refreshes means nothing paced the compositor, and
 //! `--check` fails that run too. A count inside the refresh proves nothing
-//! about the display — the guard stays.
+//! about the display — the guard stays. The window that made the
+//! compositor run over its refresh was the bench's own controller window;
+//! it is cloaked since fix F13 (`crate::capture_exclude`), and a run whose
+//! window could not be cloaked fails the check on that note.
 
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Power::{

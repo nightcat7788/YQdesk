@@ -163,7 +163,9 @@ pub struct ControllerArgs {
     /// parent picks the scenario's stages from it and writes the final one).
     #[arg(long)]
     pub report: PathBuf,
-    /// Leave the controller window captureable (default: exclude it).
+    /// Leave the controller window as it is — captureable and not cloaked
+    /// (default: exclude it from the capture and cloak it, so that its own
+    /// presents cannot feed the capture on a same-machine run).
     #[arg(long)]
     pub no_window_exclusion: bool,
 }

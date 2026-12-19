@@ -25,6 +25,9 @@ windows = { workspace = true, features = [
     # 主显示器分辨率/刷新率备注：EnumDisplaySettingsW / DEVMODEW（controller.rs）。
     # 这一项工作区表里已有，这里只是随备注出处显式声明。
     "Win32_Graphics_Gdi",
+    # 控制器窗口的隐匿：DwmSetWindowAttribute / DwmGetWindowAttribute
+    # （capture_exclude.rs）。此前只靠别的依赖把这一项带进来，这里显式声明。
+    "Win32_Graphics_Dwm",
 ] }
 
 [dev-dependencies]

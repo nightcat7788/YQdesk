@@ -275,19 +275,19 @@ async fn connect_and_measure(
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
 
-        // 窗口已出来：把自己从抓屏里排除（除非明确要求不排除）；失败写进备
-        // 注，不中止测量。查找有 2 s 的等待余量：HWND 是事件循环起来之后的
+        // 窗口已出来：把自己从抓屏里排除并隐匿（除非明确要求都不做）；失败写
+        // 进备注，不中止测量——但那条备注以 NOT_CLOAKED 开头，报告的 --check
+        // 会判它不过（见 capture_exclude 的模块注释：不隐匿的窗口会用自己
+        // 的帧喂给抓屏）。查找有 2 s 的等待余量：HWND 是事件循环起来之后的
         // 一轮才真正创建的（见 capture_exclude 的模块注释）。
         let exclusion_note = if args.no_window_exclusion {
-            "controller window excluded from capture: skipped (--no-window-exclusion)".to_string()
+            "controller window excluded from capture: skipped (--no-window-exclusion); not \
+             cloaked either — the window's own frames reach the compositor and can feed the \
+             capture"
+                .to_string()
         } else {
-            match crate::capture_exclude::exclude_window_from_capture(
-                "YQbench controller",
-                Duration::from_secs(2),
-            ) {
-                Ok(()) => "controller window excluded from capture".to_string(),
-                Err(e) => format!("controller window excluded from capture: failed: {e}"),
-            }
+            crate::capture_exclude::isolate_window("YQbench controller", Duration::from_secs(2))
+                .unwrap_or_else(|failure| failure)
         };
         // ff_before_t0_ms 的终点：窗口渲染过一次、抓屏排除也做完了。
         let before_t0_ns = monotonic_ns();
@@ -920,15 +920,17 @@ fn busiest_second_of(traces: &[FrameTrace]) -> Option<usize> {
 /// — means nothing paced the compositor: either the display was not
 /// scanning out, or a window on the captured desktop presents without
 /// waiting for the vertical blank (on this bench the controller's own
-/// window under `Immediate`, whose presents then feed the capture). Either
-/// way the numbers are not a two-machine session's. A count inside the
-/// refresh proves nothing about the display (a slow controller stays below
-/// it too), so the line only states the count. The check errs both ways
-/// only where the reported rate is not the real one: a loop that runs no
-/// faster than the display refreshes — on a display of 120 Hz or more —
-/// stays inside the refresh and is not caught, and on a variable-refresh
-/// display that runs above its reported rate a valid run can be flagged.
-/// Without a refresh rate the count is reported and not judged.
+/// window under `Immediate` when it is not cloaked — with
+/// `--no-window-exclusion`, or after a failed cloak, whose own note fails
+/// the run first). Either way the numbers are not a two-machine session's.
+/// A count inside the refresh proves nothing about the display (a slow
+/// controller stays below it too), so the line only states the count. The
+/// check errs both ways only where the reported rate is not the real one:
+/// a loop that runs no faster than the display refreshes — on a display of
+/// 120 Hz or more — stays inside the refresh and is not caught, and on a
+/// variable-refresh display that runs above its reported rate a valid run
+/// can be flagged. Without a refresh rate the count is reported and not
+/// judged.
 fn compositor_note(busiest_second: Option<usize>, refresh_hz: Option<u32>) -> String {
     let Some(busiest) = busiest_second else {
         return format!("{COMPOSITOR_NOTE_PREFIX}n/a (no compositor stamps)");
@@ -938,7 +940,7 @@ fn compositor_note(busiest_second: Option<usize>, refresh_hz: Option<u32>) -> St
             "{UNPACED_NOTE}: {busiest} compositions in one second on a display reported as \
              {hz} Hz — nothing paced the compositor: the display was not scanning out, or a \
              window on the captured desktop presents without waiting for the vertical blank \
-             (on this bench the controller's own window, feeding the capture); the numbers \
+             (on this bench the controller's own window when it is not cloaked); the numbers \
              do not count"
         ),
         Some(hz) => format!(

@@ -23,6 +23,7 @@ use std::time::Duration;
 use serde_json::Value;
 use yq_core::stats::{Samples, StageStat};
 
+use crate::capture_exclude::NOT_CLOAKED_NOTE;
 use crate::controller::{COMPOSITOR_NOTE_PREFIX, UNPACED_NOTE};
 use crate::report::{NETWORK_LABEL, Report, write_json};
 use crate::stream::{
@@ -93,8 +94,9 @@ pub fn run_first_frame(opts: FirstFrameOpts) -> Result<Report, String> {
     let mut before_t0 = Samples::new();
     let mut base_notes: Option<Vec<String>> = None;
     let mut run_notes = Vec::new();
-    // 每一轮各自的合成器备注：最终报告只带第一轮的子备注，其余轮次靠这里记住。
+    // 每一轮各自的合成器与隐匿备注：最终报告只带第一轮的子备注，其余轮次靠这里记住。
     let mut unpaced_runs = Vec::new();
+    let mut uncloaked_runs = Vec::new();
     // 第一轮子报告的环境快照进最终报告（评审 A3，与 stream 报告一致）。
     let mut env = Value::Null;
 
@@ -143,14 +145,22 @@ pub fn run_first_frame(opts: FirstFrameOpts) -> Result<Report, String> {
             base_notes = Some(notes.clone());
             env = child.get("env").cloned().unwrap_or(Value::Null);
         }
-        // 超出刷新率的那一轮把自己子报告里的合成器备注带在它那一行里：汇总行只有轮次。
-        let unpaced = unpaced_compositor_line(&notes).map(str::to_string);
-        if unpaced.is_some() {
+        // 合成器超出刷新率、或控制器窗口没隐匿成的那一轮，把自己子报告里作数不得的
+        // 那几行带在它那一行里：汇总行只有轮次。
+        let voiding = voiding_lines(&notes);
+        if unpaced_compositor_line(&notes).is_some() {
             unpaced_runs.push(run);
         }
-        run_notes.push(match &unpaced {
-            Some(line) => format!("first_frame run {run}: {first_frame_ms:.1} ms; {line}"),
-            None => format!("first_frame run {run}: {first_frame_ms:.1} ms"),
+        if not_cloaked_line(&notes).is_some() {
+            uncloaked_runs.push(run);
+        }
+        run_notes.push(if voiding.is_empty() {
+            format!("first_frame run {run}: {first_frame_ms:.1} ms")
+        } else {
+            format!(
+                "first_frame run {run}: {first_frame_ms:.1} ms; {}",
+                voiding.join("; ")
+            )
         });
     }
 
@@ -163,6 +173,7 @@ pub fn run_first_frame(opts: FirstFrameOpts) -> Result<Report, String> {
 
     let mut notes = base_notes.ok_or("no child report was produced")?;
     settle_compositor_line(&mut notes, &unpaced_runs, opts.runs);
+    settle_cloak_line(&mut notes, &uncloaked_runs, opts.runs);
     notes.extend(run_notes);
     notes.extend(first_frame_breakdown_notes(
         &connect, &decoder, &start, &stream, &before_t0, opts.runs,
@@ -214,33 +225,92 @@ fn unpaced_compositor_line(notes: &[String]) -> Option<&str> {
         .map(String::as_str)
 }
 
+/// The line of a controller child that says its window was not cloaked,
+/// when it says so.
+fn not_cloaked_line(notes: &[String]) -> Option<&str> {
+    notes
+        .iter()
+        .find(|note| note.starts_with(NOT_CLOAKED_NOTE))
+        .map(String::as_str)
+}
+
+/// The lines of a controller child's notes that void its run, in the order
+/// they are quoted on its per-run note: the compositor's, then the
+/// cloak's.
+fn voiding_lines(notes: &[String]) -> Vec<&str> {
+    [unpaced_compositor_line(notes), not_cloaked_line(notes)]
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
 /// The final report's `compositor:` line for `runs` first-frame runs whose
-/// children reported `unpaced_runs` (pure). Only the first run's child
-/// notes reach the final report, so the parent speaks for every run: while
-/// every run stayed inside the refresh the first run's line stands; as
-/// soon as one did not, a line naming those runs replaces it — one run
-/// with nothing pacing the compositor voids the scenario. A single run
-/// keeps its own child's line, which says the count and the refresh rate.
+/// children reported `unpaced_runs` (pure): one naming the runs that
+/// outpaced the refresh replaces every compositor line.
 fn settle_compositor_line(notes: &mut Vec<String>, unpaced_runs: &[u32], runs: u32) {
-    if unpaced_runs.is_empty() || (runs == 1 && unpaced_runs[..] == [1]) {
+    settle_voiding_line(
+        notes,
+        COMPOSITOR_NOTE_PREFIX,
+        unpaced_runs,
+        runs,
+        |listed, runs_word, them| {
+            format!(
+                "{UNPACED_NOTE}: {runs_word} {listed} of {runs} showed more compositions in one \
+                 second than the display's refresh allows — nothing paced the compositor in \
+                 {them}; the numbers do not count"
+            )
+        },
+    );
+}
+
+/// The final report's cloak line for `runs` first-frame runs whose
+/// children reported `uncloaked_runs` (pure), on the same terms.
+fn settle_cloak_line(notes: &mut Vec<String>, uncloaked_runs: &[u32], runs: u32) {
+    settle_voiding_line(
+        notes,
+        NOT_CLOAKED_NOTE,
+        uncloaked_runs,
+        runs,
+        |listed, runs_word, them| {
+            format!(
+                "{NOT_CLOAKED_NOTE}: {runs_word} {listed} of {runs} ran with the controller's \
+                 window not cloaked — its own frames could feed the capture in {them}; the \
+                 numbers do not count"
+            )
+        },
+    );
+}
+
+/// Replaces the first run's `prefix` line when the runs carrying one are
+/// more than the first report shows (pure). Only the first run's child
+/// notes reach the final report, so the parent speaks for every run: while
+/// no run carries the line nothing changes; as soon as one does, `speak`
+/// builds one line naming those runs — one run with the fault voids the
+/// scenario. `speak` gets the listed run numbers, "run" or "runs", and
+/// "it" or "those runs". A single run keeps its own child's line, which
+/// says more than a summary could.
+fn settle_voiding_line(
+    notes: &mut Vec<String>,
+    prefix: &str,
+    failing_runs: &[u32],
+    runs: u32,
+    speak: impl FnOnce(&str, &str, &str) -> String,
+) {
+    if failing_runs.is_empty() || (runs == 1 && failing_runs[..] == [1]) {
         return;
     }
-    notes.retain(|note| !note.starts_with(COMPOSITOR_NOTE_PREFIX));
-    let listed = unpaced_runs
+    notes.retain(|note| !note.starts_with(prefix));
+    let listed = failing_runs
         .iter()
         .map(u32::to_string)
         .collect::<Vec<_>>()
         .join(", ");
-    let (runs_word, them) = if unpaced_runs.len() == 1 {
+    let (runs_word, them) = if failing_runs.len() == 1 {
         ("run", "it")
     } else {
         ("runs", "those runs")
     };
-    notes.push(format!(
-        "{UNPACED_NOTE}: {runs_word} {listed} of {runs} showed more compositions in one second \
-         than the display's refresh allows — nothing paced the compositor in {them}; the \
-         numbers do not count"
-    ));
+    notes.push(speak(&listed, runs_word, them));
 }
 
 /// The two breakdown notes for the final report, next to the per-run
@@ -265,7 +335,7 @@ fn first_frame_breakdown_notes(
         ),
         format!(
             "before t0, not in first_frame_ms: window rendered once (overlay \
-             text included) and excluded from capture after {:.1} ms \
+             text included) and excluded from capture and cloaked after {:.1} ms \
              (medians over {runs} runs)",
             median(before_t0),
         ),
@@ -278,14 +348,83 @@ mod tests {
     use yq_core::stats::Samples;
 
     use super::{
-        FirstFrameBreakdown, UNPACED_NOTE, first_frame_breakdown_notes,
-        parse_first_frame_breakdown, settle_compositor_line, unpaced_compositor_line,
+        FirstFrameBreakdown, NOT_CLOAKED_NOTE, UNPACED_NOTE, first_frame_breakdown_notes,
+        not_cloaked_line, parse_first_frame_breakdown, settle_cloak_line, settle_compositor_line,
+        unpaced_compositor_line, voiding_lines,
     };
 
     const INSIDE: &str = "compositor: 58 compositions in the busiest second on a display reported \
                           as 60 Hz (not more than it refreshes)";
     const OUTSIDE: &str = "compositor: UNPACED: 108 compositions in one second on a display \
                            reported as 60 Hz — nothing paced the compositor";
+    const CLOAKED: &str = "controller window excluded from capture and cloaked (hidden from the \
+                           compositor, so its own presents cannot feed the capture; its frames \
+                           are still rendered and confirmed)";
+    const BARE: &str = "controller window: NOT cloaked: excluded from capture, but \
+                        DwmSetWindowAttribute(DWMWA_CLOAK) failed; the numbers do not count";
+
+    /// A child's notes name their voiding lines only when they carry them,
+    /// the compositor's before the cloak's.
+    #[test]
+    fn a_childs_voiding_lines_are_found_by_their_prefixes() {
+        let clean = vec!["present mode: Immediate".to_string(), CLOAKED.to_string()];
+        assert!(voiding_lines(&clean).is_empty(), "{clean:?}");
+        assert_eq!(not_cloaked_line(&clean), None);
+
+        let cloaked_unpaced = vec![OUTSIDE.to_string(), CLOAKED.to_string()];
+        assert_eq!(voiding_lines(&cloaked_unpaced), vec![OUTSIDE]);
+        let both = vec![BARE.to_string(), OUTSIDE.to_string()];
+        assert_eq!(not_cloaked_line(&both), Some(BARE));
+        assert_eq!(voiding_lines(&both), vec![OUTSIDE, BARE]);
+    }
+
+    /// The cloak line follows the compositor line's rule: the parent speaks
+    /// for every run, a single run keeps its own child's line.
+    #[test]
+    fn the_cloak_line_covers_every_run() {
+        let first_run = vec![
+            "present mode: Immediate".to_string(),
+            CLOAKED.to_string(),
+            INSIDE.to_string(),
+        ];
+        let mut notes = first_run.clone();
+        settle_cloak_line(&mut notes, &[], 5);
+        assert_eq!(notes, first_run);
+
+        // One later run without the cloak: its summary replaces nothing of
+        // the first run's, whose own cloak line was a success note.
+        let mut notes = first_run;
+        settle_cloak_line(&mut notes, &[3], 5);
+        assert_eq!(notes.len(), 4, "{notes:?}");
+        assert_eq!(notes[0], "present mode: Immediate");
+        assert_eq!(notes[1], CLOAKED);
+        assert_eq!(notes[2], INSIDE);
+        assert!(
+            notes[3].starts_with(NOT_CLOAKED_NOTE)
+                && notes[3].contains("run 3 of 5 ran with the controller's window not cloaked")
+                && notes[3].contains("in it; the numbers do not count"),
+            "{}",
+            notes[3]
+        );
+
+        // Several runs, the first one among them: its own line is replaced.
+        let mut notes = vec!["present mode: Immediate".to_string(), BARE.to_string()];
+        settle_cloak_line(&mut notes, &[1, 3], 5);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(
+            notes[1].starts_with(NOT_CLOAKED_NOTE)
+                && notes[1].contains("runs 1, 3 of 5 ran")
+                && notes[1].contains("in those runs; the numbers do not count"),
+            "{}",
+            notes[1]
+        );
+
+        // One run only: its child's line says more and stays.
+        let single = vec![BARE.to_string()];
+        let mut notes = single.clone();
+        settle_cloak_line(&mut notes, &[1], 1);
+        assert_eq!(notes, single);
+    }
 
     /// A child's notes name their unpaced line only when they carry one.
     #[test]
@@ -436,7 +575,7 @@ mod tests {
         assert_eq!(
             notes[1],
             "before t0, not in first_frame_ms: window rendered once (overlay \
-             text included) and excluded from capture after 620.0 ms \
+             text included) and excluded from capture and cloaked after 620.0 ms \
              (medians over 3 runs)"
         );
     }

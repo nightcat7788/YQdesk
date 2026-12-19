@@ -97,7 +97,7 @@ fn a_run_with_an_unpaced_compositor_is_a_miss() {
         "compositor: UNPACED: 90 compositions in one second on a display reported as 60 Hz — \
          nothing paced the compositor: the display was not scanning out, or a window on the \
          captured desktop presents without waiting for the vertical blank (on this bench the \
-         controller's own window, feeding the capture); the numbers do not count"
+         controller's own window when it is not cloaked); the numbers do not count"
             .to_string(),
     );
     let misses = check_stream(&looped, &BenchThresholds::default()).unwrap_err();
@@ -121,4 +121,49 @@ fn a_run_with_an_unpaced_compositor_is_a_miss() {
     let misses = check_first_frame(&looped_first_frame, &BenchThresholds::default()).unwrap_err();
     assert_eq!(misses.len(), 1, "{misses:?}");
     assert!(misses[0].contains("compositor"), "{misses:?}");
+}
+
+/// A run whose controller window the bench could not cloak is not a pass,
+/// whatever its stages say: that window's presents reach the compositor and
+/// can feed the loopback, and the compositor's count catches that only when
+/// the loop runs faster than the display refreshes. A report whose window
+/// was cloaked — or whose isolation the `--no-window-exclusion` flag
+/// skipped, which is said in a note that claims no failure — is judged on
+/// its stages.
+#[test]
+fn a_run_whose_controller_window_is_not_cloaked_is_a_miss() {
+    let mut bare = report_with(&[("glass_to_glass_ms", 12.0), ("frame_interval_ms", 16.7)]);
+    bare.notes.push(
+        "controller window: NOT cloaked: excluded from capture, but the cloak call succeeded, \
+         but the window still reports itself not cloaked; the window's own frames can reach the \
+         compositor and feed the capture, so the numbers do not count"
+            .to_string(),
+    );
+    let misses = check_stream(&bare, &BenchThresholds::default()).unwrap_err();
+    assert_eq!(misses.len(), 1, "{misses:?}");
+    assert!(misses[0].contains("not cloaked"), "{misses:?}");
+
+    let mut cloaked = report_with(&[("glass_to_glass_ms", 12.0), ("frame_interval_ms", 16.7)]);
+    cloaked
+        .notes
+        .push(yq_bench::capture_exclude::ISOLATED_NOTE.to_string());
+    assert_eq!(check_stream(&cloaked, &BenchThresholds::default()), Ok(()));
+
+    let mut skipped = report_with(&[("glass_to_glass_ms", 12.0), ("frame_interval_ms", 16.7)]);
+    skipped.notes.push(
+        "controller window excluded from capture: skipped (--no-window-exclusion); not cloaked \
+         either — the window's own frames reach the compositor and can feed the capture"
+            .to_string(),
+    );
+    assert_eq!(check_stream(&skipped, &BenchThresholds::default()), Ok(()));
+
+    let mut bare_first_frame = report_with(&[("first_frame_ms", 60.0)]);
+    bare_first_frame.notes.push(
+        "controller window: NOT cloaked: runs 3, 4 of 5 ran with the controller's window not \
+         cloaked — its own frames could feed the capture in those runs; the numbers do not count"
+            .to_string(),
+    );
+    let misses = check_first_frame(&bare_first_frame, &BenchThresholds::default()).unwrap_err();
+    assert_eq!(misses.len(), 1, "{misses:?}");
+    assert!(misses[0].contains("not cloaked"), "{misses:?}");
 }

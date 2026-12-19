@@ -1,5 +1,7 @@
-//! Keeps the controller's own window out of the capture so the measured
-//! frames only contain the scene window.
+//! Keeps the controller's own window out of the measurement, twice over:
+//! excluded from the capture, so the measured frames only contain the scene
+//! window, and cloaked, so that the window's own presents do not reach the
+//! compositor.
 //!
 //! Why the lookup must wait (probe evidence, two runs): `spawn_ui_thread`
 //! sets its `started` flag as soon as the `build` closure returns — 3 ms
@@ -7,14 +9,133 @@
 //! `slint::run_event_loop()` starts pumping, and the title became findable
 //! 90 ms and 283 ms after `show()`. `FindWindowW` right after
 //! `wait_started` therefore runs before the window exists, every time.
+//!
+//! Why the cloak (experiment of 2026-12-19, scene source, `Immediate`):
+//! the exclusion takes the window's pixels out of the capture but leaves
+//! its presents in the compositor's work. Every frame the controller
+//! presents makes the compositor compose, every composition is a new
+//! desktop frame for the duplication, and that frame is captured, encoded
+//! and sent back — on a same-machine run the window films the result of
+//! its own output. With the window visible a run ended in one of two
+//! states, both useless as a number: self-fed at 89–121 compositions a
+//! second on a 60 Hz display, or stalling in bursts at about 20 frames a
+//! second. With the window cloaked the compositor stayed inside the
+//! refresh, the stream ran at the scene's tick rate, and every frame was
+//! still rendered and confirmed: Slint and winit never read the cloak
+//! state, and the render confirmation is a callback after the submit,
+//! before the present. `DWMWA_CLOAK` is set after the first render, so the
+//! first render — whose cost the first-frame breakdown reports — is the
+//! window's own.
 
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, TRUE};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAK, DWMWA_CLOAKED, DwmGetWindowAttribute, DwmSetWindowAttribute,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
 };
-use windows::core::PCWSTR;
+use windows::core::{BOOL, PCWSTR};
+
+/// The report note when the controller's window could not be cloaked. The
+/// report's `--check` fails a run on it (see `crate::report`): a window
+/// that is not cloaked can feed the capture with its own frames, and the
+/// compositor's count catches that only when the loop runs faster than
+/// the display refreshes.
+pub const NOT_CLOAKED_NOTE: &str = "controller window: NOT cloaked";
+
+/// The report note when both steps took.
+pub const ISOLATED_NOTE: &str = "controller window excluded from capture and cloaked (hidden \
+     from the compositor, so its own presents cannot feed the capture; its \
+     frames are still rendered and confirmed)";
+
+/// How [`NOT_CLOAKED_NOTE`] ends, whatever went wrong.
+const NOT_CLOAKED_TAIL: &str = "; the window's own frames can reach the compositor and feed the \
+     capture, so the numbers do not count";
+
+/// Excludes the controller's window from the capture and cloaks it,
+/// waiting up to `wait` for the window to appear (it is looked up every
+/// 10 ms — see the module comment for why the wait is needed). The note
+/// says what was achieved: [`ISOLATED_NOTE`] when both calls took and the
+/// window reports itself cloaked; otherwise a line beginning with
+/// [`NOT_CLOAKED_NOTE`] and the reason.
+pub fn isolate_window(title: &str, wait: Duration) -> Result<String, String> {
+    let exclusion = exclude_window_from_capture(title, wait);
+    // 没排除成（窗口都没找到）就不谈隐匿；空串不会被读到，见 isolation_note。
+    let cloak = if exclusion.is_ok() {
+        cloak_window(title)
+    } else {
+        Err(String::new())
+    };
+    isolation_note(&exclusion, &cloak)
+}
+
+/// The note for the two steps' outcomes (pure). A failed exclusion is only
+/// reported through its own error; the cloak's error is read when the
+/// exclusion took.
+fn isolation_note(
+    exclusion: &Result<(), String>,
+    cloak: &Result<(), String>,
+) -> Result<String, String> {
+    match (exclusion, cloak) {
+        (Ok(()), Ok(())) => Ok(ISOLATED_NOTE.to_string()),
+        (Err(e), _) => Err(format!(
+            "{NOT_CLOAKED_NOTE}: the capture exclusion failed, so the window was not \
+             cloaked either — {e}{NOT_CLOAKED_TAIL}"
+        )),
+        (Ok(()), Err(e)) => Err(format!(
+            "{NOT_CLOAKED_NOTE}: excluded from capture, but {e}{NOT_CLOAKED_TAIL}"
+        )),
+    }
+}
+
+/// Cloaks the top-level window titled `title` (`DWMWA_CLOAK`) and reads the
+/// state back; errors when the window is not found, the call fails, or the
+/// window does not report itself cloaked afterwards.
+fn cloak_window(title: &str) -> Result<(), String> {
+    let mut wide: Vec<u16> = title.encode_utf16().collect();
+    wide.push(0);
+    let find = || unsafe { FindWindowW(PCWSTR::null(), PCWSTR(wide.as_ptr())).ok() };
+    // 刚被排除过的窗口：查一次就该在，不再等。
+    let Some(hwnd) = wait_for_window(find, Duration::from_millis(10), Duration::ZERO) else {
+        return Err(format!(
+            "the window titled {title:?} was not found for the cloak (FindWindowW)"
+        ));
+    };
+    let set = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            &TRUE as *const BOOL as *const _,
+            std::mem::size_of::<BOOL>() as u32,
+        )
+    };
+    set.map_err(|e| format!("DwmSetWindowAttribute(DWMWA_CLOAK) on {title:?} failed: {e}"))?;
+    if cloaked_state(hwnd)? == 0 {
+        return Err(
+            "the cloak call succeeded, but the window still reports itself not cloaked".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// The window's cloak state as DWM reports it (`DWMWA_CLOAKED`): zero is
+/// not cloaked; the bits say who cloaked it (the app, the shell, or an
+/// owner).
+fn cloaked_state(hwnd: HWND) -> Result<u32, String> {
+    let mut cloaked: u32 = 0;
+    let read = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    read.map_err(|e| format!("DwmGetWindowAttribute(DWMWA_CLOAKED) failed: {e}"))?;
+    Ok(cloaked)
+}
 
 /// Marks the top-level window titled `title` as excluded from screen
 /// capture (`WDA_EXCLUDEFROMCAPTURE`), waiting up to `wait` for the window
@@ -140,8 +261,52 @@ mod tests {
         DestroyWindow, DispatchMessageW, IsWindow, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
     };
 
-    use super::exclude_window_from_capture;
     use super::wait_for_window;
+    use super::{ISOLATED_NOTE, NOT_CLOAKED_NOTE, exclude_window_from_capture, isolation_note};
+
+    /// The note names what the two steps achieved. Both took: the isolated
+    /// note. A failed exclusion means no cloak was tried, and the note says
+    /// so; a failed cloak after a good exclusion says that instead. Every
+    /// failure begins with `NOT_CLOAKED_NOTE` — what the report's check
+    /// matches — and ends with the reason the numbers do not count.
+    #[test]
+    fn the_note_names_what_the_two_steps_achieved() {
+        let both = isolation_note(&Ok(()), &Ok(()));
+        assert_eq!(both.as_deref(), Ok(ISOLATED_NOTE));
+        assert!(
+            both.unwrap()
+                .starts_with("controller window excluded from capture"),
+            "{ISOLATED_NOTE}"
+        );
+
+        let no_exclusion = isolation_note(
+            &Err("no top-level window".to_string()),
+            &Err("unused".to_string()),
+        );
+        let no_exclusion = no_exclusion.expect_err("a failed exclusion is a failure note");
+        assert!(no_exclusion.starts_with(NOT_CLOAKED_NOTE), "{no_exclusion}");
+        assert!(
+            no_exclusion.contains("was not cloaked either"),
+            "{no_exclusion}"
+        );
+        assert!(
+            no_exclusion.contains("no top-level window"),
+            "{no_exclusion}"
+        );
+        assert!(
+            no_exclusion.ends_with("the numbers do not count"),
+            "{no_exclusion}"
+        );
+
+        let no_cloak = isolation_note(&Ok(()), &Err("DwmSetWindowAttribute failed".to_string()));
+        let no_cloak = no_cloak.expect_err("a failed cloak is a failure note");
+        assert!(no_cloak.starts_with(NOT_CLOAKED_NOTE), "{no_cloak}");
+        assert!(
+            no_cloak.contains("excluded from capture, but DwmSetWindowAttribute failed"),
+            "{no_cloak}"
+        );
+        assert!(no_cloak.ends_with("the numbers do not count"), "{no_cloak}");
+    }
 
     /// A finder that starts returning the window on its third poll: the
     /// wait must return exactly that window.
@@ -190,12 +355,18 @@ mod tests {
 
     /// The real lookup against a real top-level window: `wait` finds the
     /// window once it exists and the affinity call succeeds; a wrong title
-    /// with a short wait fails with the "no top-level window" error.
-    /// Needs a desktop session and a window station, hence ignored.
+    /// with a short wait fails with the "no top-level window" error; the
+    /// isolation cloaks the window (read back from DWM), and a window whose
+    /// cloak is taken off again reports that too. Needs a desktop session
+    /// and a window station, hence ignored.
     #[test]
     #[ignore = "需要桌面会话和显卡"]
-    fn a_real_top_level_window_is_excluded_and_a_wrong_title_fails() {
+    fn a_real_top_level_window_is_excluded_cloaked_and_a_wrong_title_fails() {
         use std::sync::mpsc;
+
+        use windows::Win32::Foundation::FALSE;
+        use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+        use windows::core::BOOL;
 
         // 标题带进程号：别的进程（其他工位上的其他 lane）可能有同名的
         // 基准窗口，绝不碰它们。
@@ -204,14 +375,15 @@ mod tests {
 
         // 窗口在它自己的线程上创建和销毁（窗口消息有线程亲和性，见
         // `controlled.rs` 如何持有 `SceneWindow`）；就绪和退场都有界。
-        let (ready_tx, ready_rx) = mpsc::channel::<()>();
+        let (ready_tx, ready_rx) = mpsc::channel::<usize>();
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let title_for_thread = title.clone();
         let window_thread = std::thread::Builder::new()
             .name("capture-exclude-test-window".to_string())
             .spawn(move || -> Result<(), String> {
                 let hwnd = super::create_test_window(&title_for_thread)?;
-                let _ = ready_tx.send(());
+                // HWND 里是裸指针，不能跨线程交回：按整数传。
+                let _ = ready_tx.send(hwnd.0 as usize);
                 // 泵消息直到收到停止信号（有界）：FindWindowW 不需要泵，
                 // 但窗口活着期间做个有礼貌的邻居。
                 let _ = stop_rx.recv_timeout(Duration::from_secs(30));
@@ -228,9 +400,11 @@ mod tests {
                 Ok(())
             })
             .expect("spawning the window thread");
-        ready_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the test window never appeared");
+        let hwnd = HWND(
+            ready_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the test window never appeared") as *mut _,
+        );
 
         let excluded = exclude_window_from_capture(&title, Duration::from_secs(1));
         assert!(
@@ -243,6 +417,40 @@ mod tests {
             error.contains("no top-level window"),
             "the error must say the window was not found: {error}"
         );
+
+        let isolated = super::isolate_window(&title, Duration::from_secs(1));
+        assert_eq!(
+            isolated.as_deref(),
+            Ok(ISOLATED_NOTE),
+            "both steps on a real window"
+        );
+        let cloaked = super::cloaked_state(hwnd);
+        assert_ne!(
+            cloaked.expect("DWMWA_CLOAKED is readable"),
+            0,
+            "DWM must report the window cloaked"
+        );
+
+        // 隐匿可以撤销，撤销后读回必须说“未隐匿”——否则上面的读回证明不了什么。
+        let cleared = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK,
+                &FALSE as *const BOOL as *const _,
+                std::mem::size_of::<BOOL>() as u32,
+            )
+        };
+        cleared.expect("taking the cloak off");
+        assert_eq!(
+            super::cloaked_state(hwnd).expect("DWMWA_CLOAKED is readable"),
+            0,
+            "DWM must report the window uncloaked again"
+        );
+
+        let not_found = super::isolate_window(&wrong, Duration::from_millis(50));
+        let not_found = not_found.expect_err("a wrong title is a failure note");
+        assert!(not_found.starts_with(NOT_CLOAKED_NOTE), "{not_found}");
+        assert!(not_found.contains("no top-level window"), "{not_found}");
 
         let _ = stop_tx.send(());
         // 有界 join：窗口线程卡住也不能拖死测试进程。

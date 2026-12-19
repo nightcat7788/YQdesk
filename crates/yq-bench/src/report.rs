@@ -204,10 +204,10 @@ fn display_not_held(report: &Report) -> Option<String> {
 /// than the display refreshes means a dark display — the power setting can
 /// still report it on — or a window on the captured desktop that presents
 /// without the vertical blank and feeds the capture (on this bench the
-/// controller's own window under `Immediate`). Either way the stages are
-/// not a two-machine session's number, and never pass, however good they
-/// look. A count inside the refresh is no proof of a lit display and is
-/// not judged here.
+/// controller's own window under `Immediate`, when it is not cloaked).
+/// Either way the stages are not a two-machine session's number, and never
+/// pass, however good they look. A count inside the refresh is no proof of
+/// a lit display and is not judged here.
 fn compositor_unpaced(report: &Report) -> Option<String> {
     let note = report
         .notes
@@ -216,12 +216,31 @@ fn compositor_unpaced(report: &Report) -> Option<String> {
     Some(format!("the compositor ran unpaced in this run ({note})"))
 }
 
+/// The miss for a run whose controller window the bench could not cloak,
+/// when the report says so (the note begins with
+/// [`crate::capture_exclude::NOT_CLOAKED_NOTE`]). That window's presents
+/// reach the compositor, so on a same-machine run it can feed the capture
+/// with its own output — [`compositor_unpaced`] sees that only when the
+/// loop outruns the display. A run started with
+/// `--no-window-exclusion` says so in another note and is judged on its
+/// stages.
+fn window_not_cloaked(report: &Report) -> Option<String> {
+    let note = report
+        .notes
+        .iter()
+        .find(|note| note.starts_with(crate::capture_exclude::NOT_CLOAKED_NOTE))?;
+    Some(format!(
+        "the controller's window was not cloaked in this run ({note})"
+    ))
+}
+
 /// Checks a stream report against `t`: the glass-to-glass median must not
 /// exceed `glass_to_glass_p50_ms`, and the frame rate implied by the
 /// `frame_interval_ms` median (1000 / median) must reach `min_fps`.
 /// Every missed threshold yields one explanatory line; a missing stage
 /// counts as a miss too, and so does a run the report says was measured
-/// without the display held on or with nothing pacing the compositor.
+/// without the display held on, with nothing pacing the compositor, or
+/// without the controller's window cloaked.
 pub fn check_stream(report: &Report, t: &BenchThresholds) -> Result<(), Vec<String>> {
     let mut misses = Vec::new();
 
@@ -250,6 +269,7 @@ pub fn check_stream(report: &Report, t: &BenchThresholds) -> Result<(), Vec<Stri
     }
     misses.extend(display_not_held(report));
     misses.extend(compositor_unpaced(report));
+    misses.extend(window_not_cloaked(report));
 
     if misses.is_empty() {
         Ok(())
@@ -261,7 +281,8 @@ pub fn check_stream(report: &Report, t: &BenchThresholds) -> Result<(), Vec<Stri
 /// Checks a first-frame report against `t`: the `first_frame_ms` median
 /// must not exceed `first_frame_p50_ms`; a missing stage counts as a miss,
 /// and so does a run the report says was measured without the display held
-/// on or with nothing pacing the compositor.
+/// on, with nothing pacing the compositor, or without the controller's
+/// window cloaked.
 pub fn check_first_frame(report: &Report, t: &BenchThresholds) -> Result<(), Vec<String>> {
     let mut misses = Vec::new();
     match stage_p50(report, "first_frame_ms") {
@@ -277,6 +298,7 @@ pub fn check_first_frame(report: &Report, t: &BenchThresholds) -> Result<(), Vec
     }
     misses.extend(display_not_held(report));
     misses.extend(compositor_unpaced(report));
+    misses.extend(window_not_cloaked(report));
 
     if misses.is_empty() {
         Ok(())
