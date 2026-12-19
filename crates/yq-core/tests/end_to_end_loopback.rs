@@ -67,6 +67,9 @@ async fn fake_platform_streams_300_frames_with_bounded_latency() {
             t.seq
         );
     }
+    // 时钟同步建立了 RTT：任何构建都查；它的界限只在 release 构建里查。
+    let rtt_ns = session.clock().rtt_ns;
+    assert!(rtt_ns.is_some(), "clock sync must establish an RTT");
     // 时限与帧数：只在 release 构建里查（见模块注释）。
     #[cfg(not(debug_assertions))]
     {
@@ -79,7 +82,8 @@ async fn fake_platform_streams_300_frames_with_bounded_latency() {
             let g2g = t.glass_to_glass_ns.expect("clock sync must be established");
             assert!(g2g < 40_000_000, "frame {} took {g2g} ns", t.seq);
         }
-        assert!(session.clock().rtt_ns.unwrap() < 5_000_000);
+        let rtt_ns = rtt_ns.expect("checked above");
+        assert!(rtt_ns < 5_000_000, "RTT {rtt_ns} ns");
     }
     sender.stop();
     receiver.stop();
