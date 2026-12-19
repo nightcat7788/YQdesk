@@ -68,11 +68,14 @@ impl Drop for DisplayOn {
     }
 }
 
-/// The report note for the two calls' outcomes.
+/// The report note for the two calls' outcomes. A failure starts with
+/// `NOT held`: the report's `--check` fails a run on that prefix (see
+/// `crate::report`).
 fn outcome_note(reached: bool, held: bool) -> String {
     match (reached, held) {
-        (true, true) => "held on by the bench for this run (turned on at \
-                         the start; the display's idle timeout does not apply)"
+        (true, true) => "held on by the bench for this run (the turn-on \
+                         call was delivered at the start; the display's \
+                         idle timeout does not apply)"
             .to_string(),
         (false, true) => "held on by the bench for this run, but the \
                           turn-on call did not reach every window: it may \
@@ -91,23 +94,26 @@ fn outcome_note(reached: bool, held: bool) -> String {
 mod tests {
     use super::outcome_note;
 
-    /// A report says in one line whether the display was lit: a full
-    /// success, and each of the three partial outcomes in its own words.
+    /// A report says in one line what the two calls achieved. The success
+    /// note reports the turn-on call as delivered, never as "the display
+    /// was turned on": whether a display that had gone to sleep lights up
+    /// again is not something the calls' return values say.
     #[test]
     fn the_note_names_what_the_two_calls_achieved() {
         let both = outcome_note(true, true);
         assert!(both.starts_with("held on by the bench"), "{both}");
-        assert!(!both.contains("NOT"), "{both}");
+        assert!(both.contains("turn-on call was delivered"), "{both}");
+        assert!(!both.contains("turned on"), "{both}");
         assert!(
             outcome_note(false, true).contains("may have started"),
             "wake call lost"
         );
         assert!(
-            outcome_note(true, false).contains("NOT held"),
+            outcome_note(true, false).starts_with("NOT held"),
             "hold refused"
         );
         assert!(
-            outcome_note(false, false).contains("NOT held"),
+            outcome_note(false, false).starts_with("NOT held"),
             "both failed"
         );
         assert!(

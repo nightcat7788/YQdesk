@@ -53,3 +53,34 @@ fn missing_stage_counts_as_a_miss() {
     assert_eq!(misses.len(), 1);
     assert!(misses[0].contains("fps"));
 }
+
+/// A run whose display the bench could not keep on is not a pass, whatever
+/// its stages say: with the display off the desktop does not follow its
+/// refresh, so the numbers describe a screen that may have been dark. A run
+/// that says the display was held passes on its stages alone.
+#[test]
+fn a_run_without_the_display_held_is_a_miss() {
+    let mut dark = report_with(&[("glass_to_glass_ms", 12.0), ("frame_interval_ms", 16.7)]);
+    dark.notes.push(
+        "display: NOT held: the display-on request was refused, so the display may have slept \
+         during this run"
+            .to_string(),
+    );
+    let misses = check_stream(&dark, &BenchThresholds::default()).unwrap_err();
+    assert_eq!(misses.len(), 1, "{misses:?}");
+    assert!(misses[0].contains("display"), "{misses:?}");
+
+    let mut held = report_with(&[("glass_to_glass_ms", 12.0), ("frame_interval_ms", 16.7)]);
+    held.notes
+        .push("display: held on by the bench for this run (…)".to_string());
+    assert_eq!(check_stream(&held, &BenchThresholds::default()), Ok(()));
+
+    let mut dark_first_frame = report_with(&[("first_frame_ms", 60.0)]);
+    dark_first_frame.notes.push(
+        "display: NOT held and the turn-on call failed: the numbers may come from a dark display"
+            .to_string(),
+    );
+    let misses = check_first_frame(&dark_first_frame, &BenchThresholds::default()).unwrap_err();
+    assert_eq!(misses.len(), 1, "{misses:?}");
+    assert!(misses[0].contains("display"), "{misses:?}");
+}

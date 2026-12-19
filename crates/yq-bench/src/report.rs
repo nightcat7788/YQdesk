@@ -183,11 +183,28 @@ impl Default for BenchThresholds {
     }
 }
 
+/// How the controller's note begins when the bench could not keep the
+/// display on for the run (see `crate::display`).
+const DISPLAY_NOT_HELD: &str = "display: NOT held";
+
+/// The miss for a run whose display the bench could not keep on, when the
+/// report says so. With the display off the desktop does not follow its
+/// refresh, so such a run's stages describe a screen that may have been
+/// dark: they never pass, however good they look.
+fn display_not_held(report: &Report) -> Option<String> {
+    let note = report
+        .notes
+        .iter()
+        .find(|note| note.starts_with(DISPLAY_NOT_HELD))?;
+    Some(format!("the display was not held on for this run ({note})"))
+}
+
 /// Checks a stream report against `t`: the glass-to-glass median must not
 /// exceed `glass_to_glass_p50_ms`, and the frame rate implied by the
 /// `frame_interval_ms` median (1000 / median) must reach `min_fps`.
 /// Every missed threshold yields one explanatory line; a missing stage
-/// counts as a miss too.
+/// counts as a miss too, and so does a run the report says was measured
+/// without the display held on.
 pub fn check_stream(report: &Report, t: &BenchThresholds) -> Result<(), Vec<String>> {
     let mut misses = Vec::new();
 
@@ -214,6 +231,7 @@ pub fn check_stream(report: &Report, t: &BenchThresholds) -> Result<(), Vec<Stri
             t.min_fps
         )),
     }
+    misses.extend(display_not_held(report));
 
     if misses.is_empty() {
         Ok(())
@@ -223,18 +241,28 @@ pub fn check_stream(report: &Report, t: &BenchThresholds) -> Result<(), Vec<Stri
 }
 
 /// Checks a first-frame report against `t`: the `first_frame_ms` median
-/// must not exceed `first_frame_p50_ms`; a missing stage counts as a miss.
+/// must not exceed `first_frame_p50_ms`; a missing stage counts as a miss,
+/// and so does a run the report says was measured without the display held
+/// on.
 pub fn check_first_frame(report: &Report, t: &BenchThresholds) -> Result<(), Vec<String>> {
+    let mut misses = Vec::new();
     match stage_p50(report, "first_frame_ms") {
-        Some(p50) if p50 <= t.first_frame_p50_ms => Ok(()),
-        Some(p50) => Err(vec![format!(
+        Some(p50) if p50 <= t.first_frame_p50_ms => {}
+        Some(p50) => misses.push(format!(
             "first_frame_ms p50 {p50:.1} ms exceeds the {:.1} ms threshold",
             t.first_frame_p50_ms
-        )]),
-        None => Err(vec![format!(
+        )),
+        None => misses.push(format!(
             "stage first_frame_ms missing: cannot compare against the {:.1} ms threshold",
             t.first_frame_p50_ms
-        )]),
+        )),
+    }
+    misses.extend(display_not_held(report));
+
+    if misses.is_empty() {
+        Ok(())
+    } else {
+        Err(misses)
     }
 }
 
