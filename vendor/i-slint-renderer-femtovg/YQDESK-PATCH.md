@@ -6,17 +6,19 @@ FemtoVG renderer). What differs from the published package:
 - the lines marked `// YQdesk patch:` in `wgpu.rs` (described below);
 - the layout of the sources: this repository's `cargo fmt --all` formats its
   path dependencies too, so the six `.rs` files carry this toolchain's
-  rustfmt layout (line breaks, trailing commas, import order). Formatted
-  the same way, the published package differs from this directory *only* in
-  the marked lines — check it with:
+  rustfmt layout (line breaks, trailing commas, import order). Formatted the
+  same way, the published package differs from this directory in the marked
+  lines, in the manifest and directory entries listed below, and in nothing
+  else — check it with:
 
   ```sh
   t=$(mktemp -d) && cp -r "$(cygpath -u "$USERPROFILE")/.cargo/registry/src/index.crates.io-*/i-slint-renderer-femtovg-1.19.1/." "$t/" \
       && (cd "$t" && cargo fmt) && diff -r "$t" vendor/i-slint-renderer-femtovg
   ```
 
-  which leaves the `Cargo.toml` and directory entries below and the marked
-  lines;
+  which should leave exactly: the `Cargo.toml` entries below, this file,
+  the missing `tests/`, a `Cargo.lock` that formatting a package on its own
+  creates, and the marked lines of `wgpu.rs`;
 - in `Cargo.toml`: no `[[test]]` for `image_source` (the published manifest
   lists that test but carries no `slint` dev-dependency, so it cannot build
   from the published package, and a test target that cannot build fails
