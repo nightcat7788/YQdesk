@@ -291,7 +291,7 @@ async fn connect_and_measure(
             crate::capture_exclude::isolate_window("YQbench controller", Duration::from_secs(2))
                 .unwrap_or_else(|failure| failure)
         };
-        // ff_before_t0_ms 的终点：窗口渲染过一次、抓屏排除也做完了。
+        // ff_before_t0_ms 的终点：窗口渲染过一次、抓屏排除和隐匿也做完了。
         let before_t0_ns = monotonic_ns();
 
         // t0 紧贴 connect_controller：此刻窗口已渲染、GPU、端点都已就绪——
@@ -839,9 +839,10 @@ fn build_report(input: ReportInput<'_>) -> Report {
         _ => "fps (frame_interval_ms median): n/a (no frame-interval samples)".to_string(),
     });
     // 一秒内的合成数超过刷新率，说明没有东西给合成器定节拍：显示器没有扫描输出，
-    // 或者桌面上有窗口不等垂直空白就呈现（本基准里就是 Immediate 下的主控窗口，
-    // 它的呈现又被采集拍进去——实测 60 Hz 上 89–121 次/秒）。这样的运行不代表两台
-    // 机器的会话，门槛（--check）据此判失败；不超过刷新率本身说明不了什么。
+    // 或者桌面上有窗口不等垂直空白就呈现（本基准里是 Immediate 下没有隐匿的主控
+    // 窗口，它的呈现又被采集拍进去——实测 60 Hz 上出现过 89–121 次/秒；窗口自
+    // 修复 F13 起隐匿）。这样的运行不代表两台机器的会话，门槛（--check）据此判
+    // 失败；不超过刷新率本身说明不了什么。
     notes.push(compositor_note(
         busiest_second_of(input.traces),
         primary_display_refresh_hz(),

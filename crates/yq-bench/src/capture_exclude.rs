@@ -27,14 +27,15 @@
 //!   seconds, the machine about a third busy), the window visible against
 //!   cloaked, five runs each. Compositions in the busiest second: visible
 //!   63, 74, 92 (over the refresh) and 55, 56; cloaked 60, 61, 61, 61, 61.
-//!   By the median frame interval the visible runs made 30.3–66.5 frames a
-//!   second (21.5–26.5 by the trace count), the cloaked ones 56.3–57.6. In
+//!   Frames a second, by the median frame interval and by the trace count:
+//!   visible 30.3–66.5 and 21.5–48.8, cloaked 56.3–57.6 and 36.9–48.9. In
 //!   the cloaked runs every traced frame was confirmed rendered within
 //!   200 ms (three to seven frames a run were dropped as stale before
 //!   rendering).
 //!
-//! So on this machine the cloak stopped the loop without costing a frame.
-//! That is an observation about this Windows build and GPU, not a promise
+//! So on this machine the cloak stopped the loop without losing a render
+//! confirmation. That is an observation about this Windows build and GPU,
+//! not a promise
 //! of the API — Win32 describes a cloaked window as "still composed by
 //! DWM" — and the report keeps the compositor's count as the second net.
 //! Slint and winit never read the cloak state, and the render

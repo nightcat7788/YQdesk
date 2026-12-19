@@ -424,21 +424,20 @@ mod tests {
             notes[1]
         );
 
-        // The first run alone among several: its line is replaced by the
-        // summary once, not kept beside it.
-        let mut notes = first_run.clone();
+        // The first run alone among several, and it failed: its own line is
+        // replaced by the summary once, not kept beside it.
+        let mut notes = vec!["present mode: Immediate".to_string(), BARE.to_string()];
         settle_cloak_line(&mut notes, &[1], 5);
-        assert_eq!(notes.len(), 3, "{notes:?}");
-        assert_eq!(notes[1], INSIDE);
+        assert_eq!(notes.len(), 2, "{notes:?}");
         assert!(
-            notes[2].starts_with(NOT_CLOAKED_NOTE)
-                && notes[2].contains("run 1 of 5 ran with the controller's window not cloaked"),
+            notes[1].starts_with(NOT_CLOAKED_NOTE)
+                && notes[1].contains("run 1 of 5 ran with the controller's window not cloaked"),
             "{}",
-            notes[2]
+            notes[1]
         );
         assert!(
-            !notes.iter().any(|note| note == CLOAKED),
-            "the first run's success note must not stand beside its failure: {notes:?}"
+            !notes.iter().any(|note| note == BARE),
+            "the first run's own failure line must not stand beside the summary: {notes:?}"
         );
 
         // Two later runs.
