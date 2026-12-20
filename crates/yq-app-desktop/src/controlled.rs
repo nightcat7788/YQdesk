@@ -474,10 +474,11 @@ unsafe fn place_on_clipboard(utf16: &[u16], bytes: usize) -> Result<(), String> 
         pointer
             .cast::<u16>()
             .copy_from_nonoverlapping(utf16.as_ptr(), utf16.len());
-        if let Err(error) = GlobalUnlock(handle) {
-            let _ = GlobalFree(Some(handle));
-            return Err(format!("GlobalUnlock：{error}"));
-        }
+        // `GlobalUnlock` 的返回值只报告"还有没有别的锁定"：计数归零（正常
+        // 成功）时它返回 FALSE、GetLastError 是 NO_ERROR，windows-rs 把它包成
+        // code 为 0 的 Err（实测 2026-12-20：`Err(Error { code: HRESULT(0) })`）。
+        // 从前把它当失败，"复制"每次都报"复制失败：GlobalUnlock：操作成功完成"。
+        let _ = GlobalUnlock(handle);
         match SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(handle.0))) {
             // 系统接管内存；释放责任转移出去。
             Ok(_) => Ok(()),
