@@ -3418,13 +3418,13 @@ git commit -m "feat(platform): the Windows clipboard and a DPAPI-protected node 
 
 ### Task 10: 串流窗口的键鼠采集
 
-主控端把窗口里发生的事变成 `InputEvent` 交给 `InputSender`（Task 4）。指针和滚轮走 Slint 的事件（`TouchArea` 的 `pointer-event`/`scroll-event`，`facts-slint.md` Q1）；扫描码 Slint 给不了（它的 `KeyEvent` 只有文字），走 winit 的事件钩子（`on_winit_window_event`，从 `physical_key.to_scancode()` 取 16 位扫描码，Q3）；窗口失去焦点时发 `ReleaseAll`。状态机本身不依赖 Slint 和 winit：界面层只负责把它们的事件翻译成对它的调用，所以 16 个单元测试不用开窗口。界面接线也不开窗口就能测：Slint 的软件渲染器可以顶替窗口系统（Q10），界面测试因此每次都跑，只有真窗口才有的三样东西（winit 钩子、输入法、HWND 上的过滤器）留给桌面测试。
+主控端把窗口里发生的事变成 `InputEvent` 交给 `InputSender`（Task 4）。指针和滚轮走 Slint 的事件（`TouchArea` 的 `pointer-event`/`scroll-event`，`facts-slint.md` Q1）；扫描码 Slint 给不了（它的 `KeyEvent` 只有文字），走 winit 的事件钩子（`on_winit_window_event`，从 `physical_key.to_scancode()` 取 16 位扫描码，Q3）；窗口失去焦点时发 `ReleaseAll`。状态机本身不依赖 Slint 和 winit：界面层只负责把它们的事件翻译成对它的调用，所以 17 个单元测试不用开窗口。界面接线也不开窗口就能测：Slint 的软件渲染器可以顶替窗口系统（Q10），界面测试因此每次都跑，只有真窗口才有的三样东西（winit 钩子、输入法、HWND 上的过滤器）留给桌面测试。
 
 四件事值得单独说明：
 
 - **坐标。** 协议的位移是 0..65535 的归一化坐标。Slint 给的是相对采集面的逻辑像素，除以采集面的逻辑宽高再乘 65535，和显示器缩放无关。
 - **输入法。** 串流窗口的画面上没有 `TextInput`，winit 建窗口时把输入法关掉了，Slint 只在 `TextInput` 要的时候才打开（Q2c），所以这里自己对 winit 窗口调 `set_ime_allowed(true)`；输入法的提交事件（`Ime::Commit`）在 winit 钩子里截住，变成 `Text` 发出去。拼字进行中（`Ime::Preedit` 非空）按键不转发——否则拼"nihao"的每个字母都会作为按键发给被控端一次。这一条的真实行为没有桌面测不了（结果文档的未验证项），所以 Task 11 的工具栏里另有一个文字输入框，是不依赖输入法钩子的保底路径。
-- **输入框的焦点。** 按键是从 winit 钩子里拿的，不经过 Slint 的焦点：工具栏的文字输入框有了焦点，人敲的每一个键仍然会先到钩子。所以状态机有一个 `typing` 闸门——输入框有焦点时，按键、拼字、输入法提交都留给输入框，不发出去。进入输入时先发一个 `ReleaseAll`：事先按着的修饰键（比如按着 Ctrl 点进输入框）在输入期间抬起的那个事件也是输入框的，不发给被控端，远端的 Ctrl 就一直按着了。Task 11 把 `.slint` 里输入框的焦点接进来；这一步只做状态机和它的两个测试。
+- **输入框的焦点。** 按键是从 winit 钩子里拿的，不经过 Slint 的焦点：工具栏的文字输入框有了焦点，人敲的每一个键仍然会先到钩子。所以状态机有一个 `typing` 闸门——输入框有焦点时，按键、拼字、输入法提交都留给输入框，不发出去。进入输入时先发一个 `ReleaseAll`：事先按着的修饰键（比如按着 Ctrl 点进输入框）在输入期间抬起的那个事件也是输入框的，不发给被控端，远端的 Ctrl 就一直按着了。Task 11 把 `.slint` 里输入框的焦点接进来；这一步只做状态机和它的三个测试。
 - **回声。** 过滤器（Task 8）是同机运行时不出点击风暴的正解，但它依赖一条只有桌面测试才能确认的文档行为。这里再加一层不依赖任何系统接口的保险，叫回声守卫：自己刚发出去的按键转换（同一个鼠标键的按下/抬起、同一个键的抬起）25 ms 内又回来，就丢掉；重复上一个位置的位移丢掉。人手做不出 25 ms 内的两次点击，两台机器之间没有回声，所以它只在同机时起作用，而且只减少损失——窗口过滤失败时同机控制仍然是坏的（位移会自己走掉），只是不会无限点击。单元测试用显式的时钟钉住每一种情形。
 
 **Files:**
@@ -5962,7 +5962,7 @@ git commit -m "feat(app): the stream window's toolbar, panels, About and text en
   - `main_window.slint`：`in-out property <bool> prompting;`、`in-out property <string> prompt-text;`，回调 `allow-control()`、`allow-view()`、`reject()`。`prompting` 为真时窗口显示提示面板（标题"有主控端请求连接"、`prompt-text`、三个按钮），票据那一组控件藏起来；为假时恢复原样
   - `MainWindowHandle`：`set_prompting(&self, bool)`、`set_prompt_text(&self, String)`、`on_allow_control(&self, impl Fn() + 'static)`、`on_allow_view(..)`、`on_reject(..)`（前两个可从任意线程调，后三个在界面线程上调——与现有句柄的约定一致）
   - `yq_app_desktop::AutoAccept`（`#[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum AutoAccept { Off, View, Control }`）；`ControlledArgs` 加 `#[arg(long, default_value = "off")] pub auto_accept: String`，`ControlledOpts` 加 `pub auto_accept: AutoAccept`；取值 `off`、`view`、`control`，别的值报"未知的 --auto-accept 值 …：可选 off（每次询问）、view（自动允许观看）或 control（自动允许控制）"
-  - `yq_app_desktop::controlled::short_id(&EndpointId) -> String`（`pub`，主控端的告警界面也用它）：公钥十六进制形式的前 8 位加"…"加后 4 位
+  - `crates/yq-app-desktop/src/controlled.rs` 里的私有函数 `short_id(&EndpointId) -> String`（只有授权提示用它；主控端的公钥告警显示的是两个完整的公钥）：公钥十六进制形式的前 8 位加"…"加后 4 位
 - 权限在应用层的执行：会话建立后 `session.granted()` 不是 `permission::CONTROL` 时，被控端不启动输入通道（Task 14 负责把它接上），明细行写"只读会话"。
 
 - [ ] **Step 1: 写失败的测试**
@@ -6069,7 +6069,7 @@ git commit -m "feat(app): the controlled side asks its user before a session (vi
 
 两件事值得单独说明：
 
-- **公钥告警。** 连接时被控端出示的公钥和记录里的不一样（重装系统、换数据目录，或者有人在冒充），不能默默信任，也不能只报一句错就走。`connect_trusting_new_key`：第一次连接带着 `IdentityChanged` 回来时，把两个公钥显示在窗口的模态告警里等 60 秒；人点"信任并连接"就把新公钥记下来再连一次，点"取消"、超时、没开 pin 记录（`--no-pin`）都原样返回错误。令牌不会因此泄露：核心在发出任何东西之前就核对公钥，第一次连接在令牌离开本机之前就结束了。这段逻辑在 `yq-core` 里，不依赖界面，5 个测试用暂停的时钟钉住。
+- **公钥告警。** 连接时被控端出示的公钥和记录里的不一样（重装系统、换数据目录，或者有人在冒充），不能默默信任，也不能只报一句错就走。`connect_trusting_new_key`：第一次连接带着 `IdentityChanged` 回来时，把两个公钥显示在窗口的模态告警里等 60 秒；人点"信任并连接"就把新公钥记下来再连一次，点"取消"、超时、没开 pin 记录（`--no-pin`）都原样返回错误。令牌不会因此泄露：核心在发出任何东西之前就核对公钥，第一次连接在令牌离开本机之前就结束了。这段逻辑在 `yq-core` 里，不依赖界面，6 个测试钉住它（其中 3 个把时钟暂停）。
 - **只读会话。** 被控端授予的权限以 `session.permission()` 为准，不看自己申请了什么。不是 `CONTROL` 时：采集面不转发（`input-enabled` 为假）、窗口挂"只读"、不开输入通道、不起剪贴板同步；工具栏的剪贴板开关和文字输入框也不产生效果（Task 11）。只读会话不向被控端发任何输入或剪贴板流。
 
 这一步的接线代码没有在草稿工程里编译过（它依赖 Task 2–12 的接口和 `yq-app-desktop` 现有的运行流程）；公钥告警的逻辑和它的测试、`panel_numbers` 的测试不在此列。实现时以编译器为准：接口名字和本文不一致，先查对应任务的"Produces"一节，再改这里的调用，不要改接口。
