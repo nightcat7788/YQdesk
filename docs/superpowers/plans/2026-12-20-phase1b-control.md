@@ -6875,7 +6875,7 @@ git commit -m "feat(app): the controlled side injects input, syncs the clipboard
 这一步里只有 winit 钩子的改动没有在草稿工程里编译过（它要真窗口）；其余都在草稿工程里跑过：采集 3 个单元测试、注入器 1 个、界面 1 个。
 
 **Files:**
-- Modify: `crates/yq-core/src/protocol/control.rs`、`crates/yq-platform-windows/src/input.rs`、`crates/yq-app-desktop/src/stream_input.rs`、`crates/yq-app-desktop/ui/stream_window.slint`、`crates/yq-app-desktop/tests/ui_stream_headless.rs`
+- Modify: `crates/yq-core/src/protocol/input.rs`、`crates/yq-platform-windows/src/input.rs`、`crates/yq-app-desktop/src/stream_input.rs`、`crates/yq-app-desktop/ui/stream_window.slint`、`crates/yq-app-desktop/tests/ui_stream_headless.rs`
 
 **Interfaces:**
 - Consumes: Task 10 的 `Capture`、`attach`、winit 钩子；Task 11 的工具栏；winit 0.30.13 的 `Window::{inner_size, set_cursor_position, set_cursor_visible}`（`facts-slint.md` Q3、Q5）。
@@ -7064,7 +7064,7 @@ Expected: 编译失败，报 `InputKind` 没有 `MouseRel`/`PointerMode`，`Capt
 
 - [ ] **Step 3: 实现**
 
-1. `crates/yq-core/src/protocol/control.rs`，`InputKind` 的最后追加:
+1. `crates/yq-core/src/protocol/input.rs`（Task 1 建的；`InputKind` 在这里，不在 `control.rs`），`InputKind` 的最后追加:
 
 ```rust
     /// Relative pointer mode on or off ("locked pointer", for games).
