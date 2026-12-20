@@ -18,7 +18,10 @@ FemtoVG renderer). What differs from the published package:
 
   which should leave exactly: the `Cargo.toml` entries below, this file,
   the missing `tests/`, a `Cargo.lock` that formatting a package on its own
-  creates, and the marked lines of `wgpu.rs`;
+  creates, the registry's bookkeeping files that came with the copy
+  (`.cargo-ok`, `.cargo_vcs_info.json`, `Cargo.toml.orig`), and the marked
+  lines of `wgpu.rs` (last run on 2026-12-19: three hunks in `wgpu.rs`,
+  two in `Cargo.toml`, nothing else);
 - in `Cargo.toml`: no `[[test]]` for `image_source` (the published manifest
   lists that test but carries no `slint` dev-dependency, so it cannot build
   from the published package, and a test target that cannot build fails
@@ -45,7 +48,10 @@ stream window by a frame.
 `i_slint_renderer_femtovg::wgpu::set_present_mode(PresentMode::Immediate)`;
 the default stays Slint's `AutoVsync`, and `wgpu::present_mode()` reports
 what is in effect. It is applied where Slint sets the mode:
-`configure_surface_from_init_result` and `resize`. `Immediate` is only kept
+`configure_surface_from_init_result` and `resize`. Upstream's comment above
+the patched line in `resize` — preferring the FIFO modes for frame pacing
+and energy efficiency — is left as published and no longer describes the
+behaviour: the line under it now sets the mode chosen above. `Immediate` is only kept
 where the surface lists it: wgpu rejects a present mode the surface does not
 support, and its DX12 backend lists `Immediate` only when the surface has
 the tearing feature. So `configure_surface_from_init_result`, the one place
