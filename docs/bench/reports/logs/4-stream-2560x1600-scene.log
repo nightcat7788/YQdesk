@@ -1,0 +1,32 @@
+# command: C:\YQwork\YQdesk\.worktrees\task-18\target\release\yq-bench.exe stream --seconds 30 --width 2560 --height 1600 --source scene --out docs/bench/reports/phase1a-stream-2560x1600-scene.json
+# started: 2026-12-20 14:28:04 UTC
+# exit code: 0
+# elapsed: 95.1 s
+# (the lines below are the command's merged stdout and stderr)
+[2m2026-12-20T14:29:05.955777Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m waiting for a controller to connect [3mrun[0m[2m=[0m1 [3mtotal[0m[2m=[0m1
+[2m2026-12-20T14:29:08.645152Z[0m [32m INFO[0m [2myq_bench::controller[0m[2m:[0m connected; the controlled side offered its stream [3mcodec[0m[2m=[0mH264 [3mwidth[0m[2m=[0m2560 [3mheight[0m[2m=[0m1600
+[2m2026-12-20T14:29:08.645302Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m controller connected; starting the sender [3mrun[0m[2m=[0m1
+[2m2026-12-20T14:29:38.670120Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m sender finished [3mrun[0m[2m=[0m1
+[2m2026-12-20T14:29:38.776304Z[0m [32m INFO[0m [2myq_bench::controller[0m[2m:[0m receiver finished [3mframes[0m[2m=[0m1798
+stream 2560x1600 scene loopback 30 s
+stage                    count       p50       p95       p99      mean       max
+glass_to_glass_ms         1798     12.45     15.28     19.77     12.79     60.29
+capture_to_recv_ms        1798      9.98     12.47     16.05     10.24     23.84
+decode_ms                 1798      1.08      1.31      1.61      1.12     36.62
+render_ms                 1798      0.91      1.27      1.66      0.96      3.59
+frame_interval_ms         1797     16.61     18.58     20.37     16.66     37.61
+note: source: scene
+note: present route: HalDx12Shared
+note: present mode: Immediate
+note: controller window excluded from capture and cloaked (DWMWA_CLOAK set and read back; the cloak is meant to keep the window's own presents out of the filmed desktop's composition)
+note: clock rtt p50: 0.22 ms
+note: receiver report: received=1801 decoded=1799 dropped_stale=2 late=0
+note: build profile: release
+note: measured_at_system_ms: 1797776978777
+note: load: quiet window since unix_ms 1797776884402
+note: display: held on by the bench for this run (the turn-on call was delivered at the start; the display's idle timeout does not apply)
+note: primary display: 3072x1920 @ 60 Hz
+note: loopback: same-machine run, internal timestamps only (glass-to-glass ends at render completion, no display scan-out)
+note: fps (trace count, captures at/after the clock-estimate instant): 59.7 (1797 traces / 30.1 s)
+note: fps (1000 / frame_interval_ms median): 60.2 — the --check gate uses the frame-interval one
+note: compositor: 61 compositions in the busiest second on a display reported as 60 Hz (not more than it refreshes)

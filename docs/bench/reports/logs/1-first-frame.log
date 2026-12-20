@@ -1,0 +1,85 @@
+# command: C:\YQwork\YQdesk\.worktrees\task-18\target\release\yq-bench.exe first-frame --runs 10 --check --out docs/bench/reports/phase1a-first-frame.json
+# started: 2026-12-20 14:23:09 UTC
+# exit code: 0
+# elapsed: 94.9 s
+# (the lines below are the command's merged stdout and stderr)
+[2m2026-12-20T14:24:11.827084Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m waiting for a controller to connect [3mrun[0m[2m=[0m1 [3mtotal[0m[2m=[0m10
+[2m2026-12-20T14:24:14.542133Z[0m [32m INFO[0m [2myq_bench::controller[0m[2m:[0m connected; the controlled side offered its stream [3mcodec[0m[2m=[0mH264 [3mwidth[0m[2m=[0m1280 [3mheight[0m[2m=[0m720
+[2m2026-12-20T14:24:14.542381Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m controller connected; starting the sender [3mrun[0m[2m=[0m1
+[2m2026-12-20T14:24:16.565445Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m sender finished [3mrun[0m[2m=[0m1
+[2m2026-12-20T14:24:16.566246Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m waiting for a controller to connect [3mrun[0m[2m=[0m2 [3mtotal[0m[2m=[0m10
+[2m2026-12-20T14:24:16.680983Z[0m [32m INFO[0m [2myq_bench::controller[0m[2m:[0m receiver finished [3mframes[0m[2m=[0m119
+[2m2026-12-20T14:24:17.692375Z[0m [32m INFO[0m [2myq_bench::controller[0m[2m:[0m connected; the controlled side offered its stream [3mcodec[0m[2m=[0mH264 [3mwidth[0m[2m=[0m1280 [3mheight[0m[2m=[0m720
+[2m2026-12-20T14:24:17.692557Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m controller connected; starting the sender [3mrun[0m[2m=[0m2
+[2m2026-12-20T14:24:19.712291Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m sender finished [3mrun[0m[2m=[0m2
+[2m2026-12-20T14:24:19.713138Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m waiting for a controller to connect [3mrun[0m[2m=[0m3 [3mtotal[0m[2m=[0m10
+[2m2026-12-20T14:24:19.819465Z[0m [32m INFO[0m [2myq_bench::controller[0m[2m:[0m receiver finished [3mframes[0m[2m=[0m119
+[2m2026-12-20T14:24:20.735568Z[0m [32m INFO[0m [2myq_bench::controller[0m[2m:[0m connected; the controlled side offered its stream [3mcodec[0m[2m=[0mH264 [3mwidth[0m[2m=[0m1280 [3mheight[0m[2m=[0m720
+[2m2026-12-20T14:24:20.735732Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m controller connected; starting the sender [3mrun[0m[2m=[0m3
+[2m2026-12-20T14:24:22.761233Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m sender finished [3mrun[0m[2m=[0m3
+[2m2026-12-20T14:24:22.762376Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m waiting for a controller to connect [3mrun[0m[2m=[0m4 [3mtotal[0m[2m=[0m10
+[2m2026-12-20T14:24:22.877561Z[0m [32m INFO[0m [2myq_bench::controller[0m[2m:[0m receiver finished [3mframes[0m[2m=[0m121
+[2m2026-12-20T14:24:23.848953Z[0m [32m INFO[0m [2myq_bench::controller[0m[2m:[0m connected; the controlled side offered its stream [3mcodec[0m[2m=[0mH264 [3mwidth[0m[2m=[0m1280 [3mheight[0m[2m=[0m720
+[2m2026-12-20T14:24:23.849313Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m controller connected; starting the sender [3mrun[0m[2m=[0m4
+[2m2026-12-20T14:24:25.860869Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m sender finished [3mrun[0m[2m=[0m4
+[2m2026-12-20T14:24:25.861812Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m waiting for a controller to connect [3mrun[0m[2m=[0m5 [3mtotal[0m[2m=[0m10
+[2m2026-12-20T14:24:25.969552Z[0m [32m INFO[0m [2myq_bench::controller[0m[2m:[0m receiver finished [3mframes[0m[2m=[0m120
+[2m2026-12-20T14:24:26.946371Z[0m [32m INFO[0m [2myq_bench::controller[0m[2m:[0m connected; the controlled side offered its stream [3mcodec[0m[2m=[0mH264 [3mwidth[0m[2m=[0m1280 [3mheight[0m[2m=[0m720
+[2m2026-12-20T14:24:26.946492Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m controller connected; starting the sender [3mrun[0m[2m=[0m5
+[2m2026-12-20T14:24:28.970259Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m sender finished [3mrun[0m[2m=[0m5
+[2m2026-12-20T14:24:28.971413Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m waiting for a controller to connect [3mrun[0m[2m=[0m6 [3mtotal[0m[2m=[0m10
+[2m2026-12-20T14:24:29.069163Z[0m [32m INFO[0m [2myq_bench::controller[0m[2m:[0m receiver finished [3mframes[0m[2m=[0m119
+[2m2026-12-20T14:24:30.031994Z[0m [32m INFO[0m [2myq_bench::controller[0m[2m:[0m connected; the controlled side offered its stream [3mcodec[0m[2m=[0mH264 [3mwidth[0m[2m=[0m1280 [3mheight[0m[2m=[0m720
+[2m2026-12-20T14:24:30.032151Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m controller connected; starting the sender [3mrun[0m[2m=[0m6
+[2m2026-12-20T14:24:32.053737Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m sender finished [3mrun[0m[2m=[0m6
+[2m2026-12-20T14:24:32.054565Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m waiting for a controller to connect [3mrun[0m[2m=[0m7 [3mtotal[0m[2m=[0m10
+[2m2026-12-20T14:24:32.158639Z[0m [32m INFO[0m [2myq_bench::controller[0m[2m:[0m receiver finished [3mframes[0m[2m=[0m120
+[2m2026-12-20T14:24:33.101322Z[0m [32m INFO[0m [2myq_bench::controller[0m[2m:[0m connected; the controlled side offered its stream [3mcodec[0m[2m=[0mH264 [3mwidth[0m[2m=[0m1280 [3mheight[0m[2m=[0m720
+[2m2026-12-20T14:24:33.101515Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m controller connected; starting the sender [3mrun[0m[2m=[0m7
+[2m2026-12-20T14:24:35.113936Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m sender finished [3mrun[0m[2m=[0m7
+[2m2026-12-20T14:24:35.114760Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m waiting for a controller to connect [3mrun[0m[2m=[0m8 [3mtotal[0m[2m=[0m10
+[2m2026-12-20T14:24:35.233774Z[0m [32m INFO[0m [2myq_bench::controller[0m[2m:[0m receiver finished [3mframes[0m[2m=[0m120
+[2m2026-12-20T14:24:36.165402Z[0m [32m INFO[0m [2myq_bench::controller[0m[2m:[0m connected; the controlled side offered its stream [3mcodec[0m[2m=[0mH264 [3mwidth[0m[2m=[0m1280 [3mheight[0m[2m=[0m720
+[2m2026-12-20T14:24:36.165727Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m controller connected; starting the sender [3mrun[0m[2m=[0m8
+[2m2026-12-20T14:24:38.186230Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m sender finished [3mrun[0m[2m=[0m8
+[2m2026-12-20T14:24:38.187775Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m waiting for a controller to connect [3mrun[0m[2m=[0m9 [3mtotal[0m[2m=[0m10
+[2m2026-12-20T14:24:38.286605Z[0m [32m INFO[0m [2myq_bench::controller[0m[2m:[0m receiver finished [3mframes[0m[2m=[0m119
+[2m2026-12-20T14:24:39.254318Z[0m [32m INFO[0m [2myq_bench::controller[0m[2m:[0m connected; the controlled side offered its stream [3mcodec[0m[2m=[0mH264 [3mwidth[0m[2m=[0m1280 [3mheight[0m[2m=[0m720
+[2m2026-12-20T14:24:39.254526Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m controller connected; starting the sender [3mrun[0m[2m=[0m9
+[2m2026-12-20T14:24:41.278554Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m sender finished [3mrun[0m[2m=[0m9
+[2m2026-12-20T14:24:41.279392Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m waiting for a controller to connect [3mrun[0m[2m=[0m10 [3mtotal[0m[2m=[0m10
+[2m2026-12-20T14:24:41.390931Z[0m [32m INFO[0m [2myq_bench::controller[0m[2m:[0m receiver finished [3mframes[0m[2m=[0m119
+[2m2026-12-20T14:24:42.325124Z[0m [32m INFO[0m [2myq_bench::controller[0m[2m:[0m connected; the controlled side offered its stream [3mcodec[0m[2m=[0mH264 [3mwidth[0m[2m=[0m1280 [3mheight[0m[2m=[0m720
+[2m2026-12-20T14:24:42.325275Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m controller connected; starting the sender [3mrun[0m[2m=[0m10
+[2m2026-12-20T14:24:44.352378Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m sender finished [3mrun[0m[2m=[0m10
+[2m2026-12-20T14:24:44.455923Z[0m [32m INFO[0m [2myq_bench::controller[0m[2m:[0m receiver finished [3mframes[0m[2m=[0m119
+first-frame 1280x720 scene loopback 10 runs
+stage                    count       p50       p95       p99      mean       max
+first_frame_ms              10     48.11     59.27     61.76     49.76     62.39
+note: source: scene
+note: present route: HalDx12Shared
+note: present mode: Immediate
+note: controller window excluded from capture and cloaked (DWMWA_CLOAK set and read back; the cloak is meant to keep the window's own presents out of the filmed desktop's composition)
+note: clock rtt p50: 0.46 ms
+note: receiver report: received=122 decoded=120 dropped_stale=1 late=0
+note: build profile: release
+note: measured_at_system_ms: 1797776656681
+note: load: quiet window since unix_ms 1797776590311
+note: display: held on by the bench for this run (the turn-on call was delivered at the start; the display's idle timeout does not apply)
+note: primary display: 3072x1920 @ 60 Hz
+note: loopback: same-machine run, internal timestamps only (glass-to-glass ends at render completion, no display scan-out)
+note: fps (trace count, captures at/after the clock-estimate instant): 57.9 (118 traces / 2.0 s)
+note: fps (1000 / frame_interval_ms median): 60.3 — the --check gate uses the frame-interval one
+note: compositor: 61 compositions in the busiest second on a display reported as 60 Hz (not more than it refreshes)
+note: first_frame run 1: 49.2 ms
+note: first_frame run 2: 62.4 ms
+note: first_frame run 3: 45.7 ms
+note: first_frame run 4: 47.6 ms
+note: first_frame run 5: 55.5 ms
+note: first_frame run 6: 46.5 ms
+note: first_frame run 7: 45.5 ms
+note: first_frame run 8: 49.1 ms
+note: first_frame run 9: 48.5 ms
+note: first_frame run 10: 47.7 ms
+note: first-frame breakdown (medians over 10 runs): connect 3.2 ms, decoder 0.1 ms, start 16.8 ms, stream 28.1 ms
+note: before t0, not in first_frame_ms: window rendered once (overlay text included) and excluded from capture and cloaked after 748.2 ms (medians over 10 runs)
