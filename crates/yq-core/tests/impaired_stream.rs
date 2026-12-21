@@ -296,7 +296,7 @@ async fn two_percent_loss_never_blocks_later_frames() {
             stream.control.push_frame();
             settle_frames += 1;
             let slot = FRAMES + settle_frames;
-            tokio::time::sleep_until(start + Duration::from_millis(16) * (slot as u32 + 1)).await;
+            tokio::time::sleep_until(start + Duration::from_millis(16) * (slot as u32)).await;
         }
     })
     .await;
