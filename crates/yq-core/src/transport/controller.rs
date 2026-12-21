@@ -141,6 +141,31 @@ pub struct ClockView {
     pub rtt_ns: Option<u64>,
 }
 
+/// Which kind of network path a session rides on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathKind {
+    /// A direct IP path between the two endpoints.
+    Direct,
+    /// A path through a relay server.
+    Relay,
+    /// No path is open, or the selected path is neither direct nor relay.
+    Unknown,
+}
+
+/// The connection's own numbers for the statistics panel: which kind of path
+/// carries the session, the selected path's round-trip time, and the
+/// transport's lost fraction. Read with
+/// [`ControllerSession::connection_info`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConnectionInfo {
+    pub path: PathKind,
+    /// The selected path's latest round-trip time, in milliseconds.
+    pub rtt_ms: Option<f64>,
+    /// Lost packets ÷ sent packets as the transport reports them; `None`
+    /// before any packet was sent.
+    pub lost_fraction: Option<f32>,
+}
+
 /// Dials the ticket's address and, on success, returns an established
 /// session. See the module docs for the flow.
 pub async fn connect_controller(
@@ -917,6 +942,44 @@ impl ControllerSession {
         ClockView {
             offset_ns: sync.offset_ns(),
             rtt_ns: sync.rtt_ns(),
+        }
+    }
+
+    /// The connection's own numbers: which kind of path is selected, its
+    /// round-trip time, and the transport's lost fraction. The path is the
+    /// one [`Connection::paths`] reports as selected, else the first; with
+    /// no open path at all the kind is [`PathKind::Unknown`]. Reading
+    /// statistics changes no state, so this may be called from any thread at
+    /// any rate.
+    pub fn connection_info(&self) -> ConnectionInfo {
+        let paths = self.conn.paths();
+        let selected = paths
+            .iter()
+            .find(|path| path.is_selected())
+            .or_else(|| paths.iter().next());
+        let (path, rtt_ms) = match selected {
+            None => (PathKind::Unknown, None),
+            Some(path) => {
+                let kind = if path.is_relay() {
+                    PathKind::Relay
+                } else if path.is_ip() {
+                    PathKind::Direct
+                } else {
+                    PathKind::Unknown
+                };
+                (kind, Some(path.rtt().as_secs_f64() * 1000.0))
+            }
+        };
+        let stats = self.conn.stats();
+        let lost_fraction = if stats.sent_packets == 0 {
+            None
+        } else {
+            Some(stats.lost_packets as f32 / stats.sent_packets as f32)
+        };
+        ConnectionInfo {
+            path,
+            rtt_ms,
+            lost_fraction,
         }
     }
 
