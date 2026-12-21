@@ -170,7 +170,10 @@ pub fn run_first_frame(opts: FirstFrameOpts) -> Result<Report, String> {
     }
 
     // 最后一个控制器退出后，被控端还在收尾最后一轮发送：等它退出。
-    let status = children.wait_last(
+    // 被控端是第 0 个生成的孩子，排在每轮的控制器孩子之前：wait_first
+    // 按下标等它（fix F——wait_last 只会重等最后一个控制器孩子，它的
+    // 状态循环里已经读过，被控端的退出状态就没人看了）。
+    let status = children.wait_first(
         Duration::from_secs(u64::from(opts.runs) * (FIRST_FRAME_SECONDS + 60)),
         "the controlled child",
     )?;
