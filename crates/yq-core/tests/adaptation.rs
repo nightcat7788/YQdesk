@@ -486,10 +486,27 @@ async fn the_bitrate_and_the_rebuild_reach_the_encoder() {
     .await;
     // The encoder serves a rebuild request at its next frame, which is up
     // to a second away at the lowest rung — so the request is waited for,
-    // bounded, not slept a fixed grace for.
+    // bounded, not slept a fixed grace for. Every poll also records the
+    // controller's target as the snapshot holds it: a rebuild may be
+    // decided on a step that also moved the target, and on such a step the
+    // paired bitrate request is rightly not made (`rebuild_at` already
+    // puts the encoder there), so the rebuild's kbps is then a target the
+    // controller held but never asked via `set_bitrate_kbps`. The snapshot
+    // refreshes every 100 ms while receiver reports — the only things that
+    // move a step, and with it the target — arrive 100 ms apart or later,
+    // so the refresh that first counts a rebuild still shows the target
+    // that step held, and no step's target can live and die between two
+    // polls of this wait (25 ms, half the controller's minimum step of
+    // 50 ms). A kbps in neither `bitrates` nor this set is one the
+    // controller never held.
     let wait_started = tokio::time::Instant::now();
+    let mut targets_seen: Vec<u32> = Vec::new();
     loop {
-        let counted = stream.sender.snapshot.borrow().control.rebuilds as usize;
+        let view = stream.sender.snapshot.borrow().control;
+        let counted = view.rebuilds as usize;
+        if !targets_seen.contains(&view.bitrate_kbps) {
+            targets_seen.push(view.bitrate_kbps);
+        }
         let served = requests.lock().unwrap().rebuilds.len();
         if served >= counted {
             println!(
@@ -528,10 +545,11 @@ async fn the_bitrate_and_the_rebuild_reach_the_encoder() {
             requests
                 .rebuilds
                 .iter()
-                .all(|kbps| requests.bitrates.contains(kbps)),
-            "a rebuild came at a bitrate never asked for: {:?} vs {:?}",
+                .all(|kbps| requests.bitrates.contains(kbps) || targets_seen.contains(kbps)),
+            "a rebuild came at a bitrate the controller never held: rebuilds {:?}, asked {:?}, targets seen {:?}",
             requests.rebuilds,
-            requests.bitrates
+            requests.bitrates,
+            targets_seen
         );
         assert!(
             requests
