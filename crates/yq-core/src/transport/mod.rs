@@ -3,6 +3,8 @@
 pub mod controlled;
 pub mod controller;
 pub mod endpoint;
+#[cfg(feature = "testutil")]
+pub mod impair;
 pub mod keys;
 pub mod pin_alert;
 pub mod priority;
@@ -13,6 +15,7 @@ pub use controller::{
     AUTHORIZE_WAIT, ConnectionInfo, InputOptions, InputSender, MOVE_COALESCE, PathKind,
 };
 pub use endpoint::{
-    EndpointConfig, NodeEndpoint, ONLINE_TIMEOUT, RelayOpt, TransportError, build_endpoint,
+    CongestionControl, EndpointConfig, NodeEndpoint, ONLINE_TIMEOUT, RelayOpt, TransportError,
+    build_endpoint,
 };
 pub use keys::{KeyStoreError, NodeKey, SecretStore, load_or_create};

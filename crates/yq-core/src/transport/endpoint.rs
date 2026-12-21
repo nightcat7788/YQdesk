@@ -1,6 +1,8 @@
 //! iroh endpoint construction: relay choice, bind address and accept state.
 
-use std::{net::SocketAddr, str::FromStr, time::Duration};
+use std::{net::SocketAddr, str::FromStr, sync::Arc, time::Duration};
+
+use noq_proto::congestion::{Bbr3Config, ControllerFactory, CubicConfig};
 
 use iroh::endpoint::{IdleTimeout, QuicTransportConfig, presets};
 use iroh::{Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey};
@@ -22,6 +24,29 @@ pub enum RelayOpt {
     Custom(String),
 }
 
+/// Which congestion controller the endpoint's connections use.
+///
+/// CUBIC is iroh's default. It takes every lost packet for congestion, so
+/// on a path with random loss it collapses: with 2 % loss and a 30 ms
+/// round trip a bulk stream gets about 5 Mbit/s (plan C's measurements).
+/// BBR3 estimates the path's bandwidth instead and gets about 42 Mbit/s
+/// there; on a rate-capped path both fill the link and BBR3 queues less.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CongestionControl {
+    #[default]
+    Cubic,
+    Bbr3,
+}
+
+impl CongestionControl {
+    fn factory(self) -> Arc<dyn ControllerFactory + Send + Sync + 'static> {
+        match self {
+            Self::Cubic => Arc::new(CubicConfig::default()),
+            Self::Bbr3 => Arc::new(Bbr3Config::default()),
+        }
+    }
+}
+
 /// Configuration for building an endpoint.
 #[derive(Debug, Clone, Default)]
 pub struct EndpointConfig {
@@ -35,6 +60,9 @@ pub struct EndpointConfig {
     /// (the default) keeps the old behaviour: a fresh key, and with it a
     /// fresh node id, every run.
     pub secret_key: Option<SecretKey>,
+    /// The congestion controller of this endpoint's connections. The
+    /// default is iroh's own choice.
+    pub cc: CongestionControl,
 }
 
 /// A bound endpoint together with its reported address.
@@ -65,13 +93,7 @@ pub enum TransportError {
 /// 7.2: keep-alive every 5 s, idle timeout 30 s. When a relay is configured,
 /// the call waits up to [`ONLINE_TIMEOUT`] for the endpoint to come online.
 pub async fn build_endpoint(cfg: &EndpointConfig) -> Result<NodeEndpoint, TransportError> {
-    let transport = QuicTransportConfig::builder()
-        .keep_alive_interval(Duration::from_secs(5))
-        .max_idle_timeout(Some(
-            IdleTimeout::try_from(Duration::from_secs(30))
-                .map_err(|e| TransportError::Iroh(e.to_string()))?,
-        ))
-        .build();
+    let transport = transport_config(cfg)?;
 
     let bind = cfg
         .bind
@@ -112,4 +134,20 @@ pub async fn build_endpoint(cfg: &EndpointConfig) -> Result<NodeEndpoint, Transp
 
     let addr = endpoint.addr();
     Ok(NodeEndpoint { endpoint, addr })
+}
+
+/// The transport settings of every endpoint the product builds: iroh's
+/// defaults, the two values of design 7.2, and the configured congestion
+/// controller. `yq_core::testutil` builds the endpoints of an impaired
+/// link with the same function.
+pub(crate) fn transport_config(
+    cfg: &EndpointConfig,
+) -> Result<QuicTransportConfig, TransportError> {
+    let idle = IdleTimeout::try_from(Duration::from_secs(30))
+        .map_err(|e| TransportError::Iroh(e.to_string()))?;
+    Ok(QuicTransportConfig::builder()
+        .keep_alive_interval(Duration::from_secs(5))
+        .max_idle_timeout(Some(idle))
+        .congestion_controller_factory(cfg.cc.factory())
+        .build())
 }
