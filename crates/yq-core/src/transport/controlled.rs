@@ -625,6 +625,18 @@ impl ControlledSession {
         self.permission
     }
 
+    /// The round trip time the transport measures on the selected path;
+    /// `None` while there is none (the handshake is still running, or the
+    /// connection has ended). Plan C's adaptation (its Task 7) reads this as
+    /// one of its inputs.
+    pub fn rtt(&self) -> Option<Duration> {
+        self.conn
+            .paths()
+            .iter()
+            .find(|path| path.is_selected())
+            .map(|path| path.rtt())
+    }
+
     /// The permission bits actually granted — the requested ones unless the
     /// user downgraded the prompt.
     pub fn granted(&self) -> u8 {

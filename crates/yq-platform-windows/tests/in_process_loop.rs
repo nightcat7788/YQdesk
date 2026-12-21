@@ -14,7 +14,8 @@ use std::time::Duration;
 use yq_core::media::recv::{ReceiverConfig, run_receiver};
 use yq_core::media::send::{SenderConfig, run_sender};
 use yq_core::protocol::Codec;
-use yq_core::testutil::{FakePresenter, connected_pair, settle_clock};
+use yq_core::testutil::{FakePresenter, connected_pair, connected_pair_on, settle_clock};
+use yq_core::transport::impair::Profile;
 use yq_platform_windows::anim_window::AnimWindow;
 use yq_platform_windows::media::{controlled_media, controller_decoder};
 
@@ -82,6 +83,106 @@ async fn real_media_loop_over_loopback() {
 
     // 有界收尾：请求两条管线停下并限时等待它们结束；不 unwrap 超时结果，
     // 也不强杀任何东西。
+    receiver.stop();
+    sender.stop();
+    let stopped = tokio::time::timeout(Duration::from_secs(10), async {
+        if let Err(why) = sender.join().await {
+            eprintln!("sender pipeline ended with: {why}");
+        }
+        if let Err(why) = receiver.join().await {
+            eprintln!("receiver pipeline ended with: {why}");
+        }
+    })
+    .await;
+    assert!(stopped.is_ok(), "the pipelines did not stop within 10 s");
+}
+
+/// The exit criterion's network (`yq-core`'s `impaired_stream.rs`): 2 %
+/// packet loss, a 30 ms round trip, no jitter.
+fn loss2() -> Profile {
+    Profile {
+        loss: 0.02,
+        delay: Duration::from_millis(15),
+        jitter: Duration::ZERO,
+        ..Profile::CLEAN
+    }
+}
+
+/// The whole media path over the impaired link: 2 % loss, a 30 ms round
+/// trip. Same release numbers as the sibling test: in a debug build the
+/// hardware encoder takes 35-80 ms per 1080p frame and no pipeline reaches
+/// them. The gap bound is the same 10 s stall sentinel the `yq-core`
+/// suite pinned: under CUBIC on a lossy link the slow-start overshoot
+/// costs a 0.4-1.8 s gap early in the run and 1 s did not hold there.
+///
+/// 未验证：本任务的验证车道只有 `yq-core`，这条测试没有编译过、没有跑过。
+/// 实现后先 `cargo test -p yq-platform-windows --test in_process_loop -j 6`
+/// 证明编译并确认两条都 ignored；硬件的正式运行按本文件头的跑法、用户离开
+/// 时执行。若真实桌面编码出来的码率灌满了链路导致 10 s 内到不了 100 帧，
+/// 这是"源码率超出弱网链路容量"的量测发现，按发现上报，不得悄悄放宽阈值。
+#[tokio::test]
+#[ignore = "需要桌面会话和显卡"]
+async fn in_process_loop_survives_two_percent_loss() {
+    let mut anim = AnimWindow::new(320, 240).unwrap();
+    let (remote, session, _link) = connected_pair_on(loss2()).await;
+    settle_clock(&session).await;
+
+    // 被控端：真实抓屏 + 硬件编码；主控端：硬件解码 + 零延迟假呈现器。
+    let media = controlled_media(Codec::H264, 1920, 1080, 8000, 120, 0, false).unwrap();
+    let sender = run_sender(
+        remote,
+        media.capture,
+        media.encoder,
+        SenderConfig::default(),
+    )
+    .unwrap();
+    let (_gpu, decoder) = controller_decoder(Codec::H264, 1920, 1080).unwrap();
+    let receiver = run_receiver(
+        session,
+        decoder,
+        FakePresenter::default(),
+        ReceiverConfig::default(),
+    )
+    .unwrap();
+
+    // 跑 10 秒，同兄弟测试：对着第 n 个 16 ms 时刻等待，长期平均 60 Hz。
+    let start = tokio::time::Instant::now();
+    let mut frame_no = 0u32;
+    while start.elapsed() < Duration::from_secs(10) {
+        anim.tick(frame_no);
+        anim.pump_events();
+        frame_no += 1;
+        let next = start + Duration::from_millis(16) * frame_no;
+        tokio::time::sleep_until(next).await;
+    }
+
+    let report = receiver.snapshot.borrow().report.clone();
+    let sender_snap = sender.snapshot.borrow().clone();
+    let traces = receiver.drain_traces();
+    let mut times: Vec<u64> = traces.iter().map(|t| t.submitted_ns).collect();
+    times.sort_unstable();
+    let longest = times.windows(2).map(|p| p[1] - p[0]).max().unwrap_or(0);
+    eprintln!(
+        "in-process loop over loss2: {} ticks, {} frames presented, decoded {}, late {}, dropped_stale {}, keyframe_requests {}; longest presentation gap {:.1} ms (bound 10000)",
+        frame_no,
+        traces.len(),
+        report.decoded,
+        report.late,
+        report.dropped_stale,
+        sender_snap.keyframe_requests,
+        longest as f64 / 1e6,
+    );
+    assert!(
+        report.decoded >= 100,
+        "only {} frames decoded in 10 s",
+        report.decoded
+    );
+    assert!(
+        longest < 10_000_000_000,
+        "longest presentation gap {longest} ns reaches the stall sentinel"
+    );
+
+    // 有界收尾：请求两条管线停下并限时等待它们结束；不 unwrap 超时结果。
     receiver.stop();
     sender.stop();
     let stopped = tokio::time::timeout(Duration::from_secs(10), async {
