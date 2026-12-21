@@ -78,6 +78,15 @@ const MAX_UNKNOWN_HELLOS: u32 = 3;
 /// Queue capacity for both control directions (see [`ControlledSession`]).
 const CONTROL_QUEUE: usize = 64;
 
+/// How long [`ControlledSession::next_incoming`] waits for a stream's kind
+/// byte — the same few-seconds bound the controller's uni dispatcher puts on
+/// its header reads (see `controller::HEADER_READ_TIMEOUT`). iroh only
+/// surfaces a stream once data has arrived, so a peer that opens a stream
+/// and sends nothing never even gets here; the bound is symmetry, so a
+/// future transport that surfaces streams earlier cannot park the incoming
+/// loop on one silent stream.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// What the controlled side is offering to stream.
 ///
 /// The brief lists `Copy` among the derives, but `DisplayInfo` (Task 2's
@@ -625,6 +634,15 @@ impl ControlledSession {
     /// way. A connection error means the connection is finished, reported
     /// as `Ok(None)`.
     pub async fn next_incoming(&self) -> Result<Option<Incoming>, SessionError> {
+        self.next_incoming_within(HEADER_READ_TIMEOUT).await
+    }
+
+    /// [`next_incoming`](Self::next_incoming) with the kind byte's read bound
+    /// injectable (tests use a short one), in the file's `_within` style.
+    async fn next_incoming_within(
+        &self,
+        header_timeout: Duration,
+    ) -> Result<Option<Incoming>, SessionError> {
         loop {
             let mut recv = match self.conn.accept_uni().await {
                 Ok(recv) => recv,
@@ -632,11 +650,19 @@ impl ControlledSession {
                 Err(_) => return Ok(None),
             };
             let mut kind = [0u8; 1];
-            // A stream that ends before its kind byte carries nothing; skip.
-            // (iroh's accept_uni only returns once data has arrived, so the
-            // kind byte is normally always there.)
-            if recv.read_exact(&mut kind).await.is_err() {
-                continue;
+            match tokio::time::timeout(header_timeout, recv.read_exact(&mut kind)).await {
+                Ok(Ok(())) => {}
+                // A stream that ends before its kind byte carries nothing; skip.
+                // (iroh's accept_uni only returns once data has arrived, so the
+                // kind byte is normally always there.)
+                Ok(Err(_)) => continue,
+                // The kind byte stalled: stop the stream and skip it, so one
+                // silent stream cannot park the incoming loop.
+                Err(_) => {
+                    warn!("a stream never delivered its kind byte; skipping it");
+                    let _ = recv.stop(0u32.into());
+                    continue;
+                }
             }
             let is_input = kind[0] == StreamKind::Input as u8;
             let is_clipboard = kind[0] == StreamKind::Clipboard as u8;
@@ -795,5 +821,100 @@ fn stopped_error(e: StoppedError) -> SessionError {
     match e {
         StoppedError::ConnectionLost(_) => SessionError::Closed,
         e => SessionError::Write(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{ALPN, Capabilities, Codec, InputEvent, InputKind, write_input};
+    use crate::transport::{EndpointConfig, build_endpoint};
+
+    /// 一条授予 CONTROL 的最小会话：字段都在本模块可见，直接构造，省去整
+    /// 套握手——这里只测 `next_incoming` 的取流循环。
+    fn test_session(endpoint: Endpoint, conn: Connection) -> ControlledSession {
+        let (control_tx, _control_rx) = mpsc::channel(CONTROL_QUEUE);
+        let (broadcast_tx, _) = broadcast::channel(CONTROL_QUEUE);
+        ControlledSession {
+            endpoint,
+            conn,
+            capabilities: Capabilities {
+                codecs: vec![Codec::H264.as_u8()],
+                max_width: 3840,
+                max_height: 2160,
+            },
+            permission: permission::CONTROL,
+            granted: permission::CONTROL,
+            control_tx,
+            broadcast_tx,
+            refused: AtomicU64::new(0),
+        }
+    }
+
+    /// 一条没交出 kind 字节的流：iroh 只在数据到了之后才让 accept_uni 浮出
+    /// 流，所以"发了一半停住"对一字节的 kind 读根本到不了——零字节收尾是
+    /// iroh 让一条流不交 kind 字节就浮出的唯一办法。真正的停走上限分支在
+    /// iroh 1.7 上没有任何对端能触发（探测过：静默开流根本不浮出；浮出即
+    /// 有数据，一字节读立即满足），这个上限是对称的防御，为的是传输层将来
+    /// 改了行为也不至于让一条流卡住取流循环。
+    #[tokio::test]
+    async fn a_stream_that_never_delivers_its_kind_byte_does_not_block_the_next() {
+        let peer = build_endpoint(&EndpointConfig {
+            bind: Some("127.0.0.1:0".parse().unwrap()),
+            accept: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mine = build_endpoint(&EndpointConfig {
+            bind: Some("127.0.0.1:0".parse().unwrap()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let addr = peer.addr.clone();
+        // 先挂 accept 任务再连：iroh 只在有任务轮询 accept() 时推进入站握手。
+        let acceptor = tokio::spawn({
+            let peer = peer.clone();
+            async move {
+                let incoming = peer.endpoint.accept().await.unwrap();
+                let accepting = incoming.accept().unwrap();
+                accepting.await.unwrap()
+            }
+        });
+        let conn = mine.endpoint.connect(addr, ALPN).await.unwrap();
+        let peer_conn = acceptor.await.unwrap();
+        // 第一条流：零字节收尾，不交 kind 字节。
+        let mut empty = peer_conn.open_uni().await.unwrap();
+        empty.finish().unwrap();
+        // 第二条流：一条完整的输入流。
+        let mut stream = peer_conn.open_uni().await.unwrap();
+        stream.write_all(&[StreamKind::Input as u8]).await.unwrap();
+        write_input(
+            &mut stream,
+            &InputEvent {
+                seq: 1,
+                t_ns: 1,
+                kind: InputKind::KeyDown {
+                    scan: 0x1E,
+                    extended: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let session = Arc::new(test_session(mine.endpoint.clone(), conn));
+        let incoming = tokio::time::timeout(
+            Duration::from_secs(2),
+            session.next_incoming_within(Duration::from_millis(200)),
+        )
+        .await
+        .expect("next_incoming did not return within 2s")
+        .expect("next_incoming failed");
+        assert!(
+            matches!(incoming, Some(Incoming::Input(_))),
+            "the empty stream blocked the real one: {incoming:?}"
+        );
+        assert_eq!(session.refused_streams(), 0);
     }
 }

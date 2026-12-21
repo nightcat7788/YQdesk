@@ -192,6 +192,72 @@ async fn a_broken_clipboard_stream_does_not_stall_video() {
     );
 }
 
+/// 剪贴板流只发了 kind 字节就停住：分派任务不能被它卡住，视频要照常到位。
+#[tokio::test]
+async fn a_stalled_clipboard_stream_does_not_stall_video() {
+    let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
+    let stalled = controlled
+        .open_raw_uni(StreamKind::Clipboard as u8)
+        .await
+        .unwrap();
+    let mut video = controlled
+        .open_video(&FrameHeader {
+            seq: 9,
+            capture_ns: 9,
+            codec: 0,
+            flags: FLAG_KEYFRAME,
+            display_id: 0,
+            width: 1920,
+            height: 1080,
+            payload_len: 1,
+        })
+        .await
+        .unwrap();
+    video.write_payload(&[9]).await.unwrap();
+    video.finish().unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(2), controller.next_frame_stream())
+        .await
+        .expect("video stalled behind a clipboard stream that only sent its kind byte")
+        .unwrap()
+        .expect("video stream");
+    assert_eq!(frame.header.seq, 9);
+    let _ = stalled; // 停住的流随会话收尾一起消失
+}
+
+/// 视频流只发了 kind 字节、帧头永远不来：这条流要被跳过，后面的视频照常路由。
+#[tokio::test]
+async fn a_video_stream_whose_header_stalls_is_skipped() {
+    let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
+    let stalled = controlled
+        .open_raw_uni(StreamKind::Video as u8)
+        .await
+        .unwrap();
+    let mut video = controlled
+        .open_video(&FrameHeader {
+            seq: 10,
+            capture_ns: 10,
+            codec: 0,
+            flags: FLAG_KEYFRAME,
+            display_id: 0,
+            width: 1920,
+            height: 1080,
+            payload_len: 1,
+        })
+        .await
+        .unwrap();
+    video.write_payload(&[10]).await.unwrap();
+    video.finish().unwrap();
+    // 产品里帧头的上限是几秒（HEADER_READ_TIMEOUT）：停住的流在那之前占着
+    // 分派任务，到点被停掉、跳过，之后的视频照常到位。
+    let frame = tokio::time::timeout(Duration::from_secs(8), controller.next_frame_stream())
+        .await
+        .expect("a video stream whose frame header stalls parked the dispatcher past its bound")
+        .unwrap()
+        .expect("video stream");
+    assert_eq!(frame.header.seq, 10);
+    let _ = stalled; // 停住的流随会话收尾一起消失
+}
+
 #[tokio::test]
 async fn the_clipboard_switch_reaches_the_controlled_side() {
     let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
