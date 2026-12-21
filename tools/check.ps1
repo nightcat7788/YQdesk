@@ -5,19 +5,25 @@
 #   1. cargo fmt --all -- --check
 #   2. cargo clippy -p yq-core -p yq-platform-windows -p yq-bench
 #      -p yq-app-desktop --all-targets -- -D warnings
-#   3. cargo test --workspace
-#   4. cargo test --release -p yq-core --test end_to_end_loopback
+#   3. cargo clippy -p yq-core --all-targets --features testutil -- -D warnings
+#   4. cargo test --workspace
+#   5. cargo test --release -p yq-core --test end_to_end_loopback
 #      --test impaired_stream --test adaptation --test keyframe_patience
-#   5. the parser fuzz with a million rounds (YQ_FUZZ_ROUNDS)
+#   6. cargo test --release -p yq-core --features testutil --lib
+#   7. the parser fuzz with a million rounds (YQ_FUZZ_ROUNDS)
 #
-# Step 4 exists because those suites assert their bounds (290 frames, 40 ms
+# Step 5 exists because those suites assert their bounds (290 frames, 40 ms
 # a frame, 5 ms RTT; what the impaired link and the adaptation deliver) in
 # release builds only: a debug build is an order of magnitude slower, and on
 # a loaded machine its failures were the scheduler's. The default suites
 # still check the facts those bounds rest on; this step is where the bounds
-# themselves are enforced. Step 5 is the same fuzz the default suites run
-# (50 000 rounds), twenty times longer. Tests that need a desktop session or
-# a GPU are `#[ignore]`d and do not run here.
+# themselves are enforced. Step 6 exists because the lib's release-only
+# link bound (the 5 ms per-packet lateness pin in the impaired link) is
+# compiled out of step 4's debug run and the testutil feature out of its
+# lib target, so this is the only step where it executes. Step 7 is the
+# same fuzz the default suites run (50 000 rounds), twenty times longer,
+# and honours a pre-set YQ_FUZZ_ROUNDS (default 1 000 000). Tests that
+# need a desktop session or a GPU are `#[ignore]`d and do not run here.
 #
 # Example (repo root):
 #   powershell -ExecutionPolicy Bypass -File tools\check.ps1
@@ -53,7 +59,9 @@ Invoke-Step "cargo clippy -p yq-core -p yq-platform-windows -p yq-bench -p yq-ap
 Invoke-Step "cargo clippy -p yq-core --all-targets --features testutil -- -D warnings" { cargo clippy -p yq-core --all-targets --features testutil -- -D warnings }
 Invoke-Step "cargo test --workspace" { cargo test --workspace }
 Invoke-Step "cargo test --release -p yq-core (the suites whose bounds are release-only)" { cargo test --release -p yq-core --no-fail-fast --test end_to_end_loopback --test impaired_stream --test adaptation --test keyframe_patience }
-Invoke-Step "parser fuzz, 1000000 rounds" { $env:YQ_FUZZ_ROUNDS = "1000000"; cargo test -p yq-core --test parse_fuzz }
+Invoke-Step "cargo test --release -p yq-core --features testutil --lib (the lib's release-only link bound)" { cargo test --release -p yq-core --features testutil --lib }
+$env:YQ_FUZZ_ROUNDS = if ($env:YQ_FUZZ_ROUNDS) { $env:YQ_FUZZ_ROUNDS } else { "1000000" }
+Invoke-Step "parser fuzz, $env:YQ_FUZZ_ROUNDS rounds" { cargo test -p yq-core --test parse_fuzz }
 
 Write-Host ""
 Write-Host "All checks passed."

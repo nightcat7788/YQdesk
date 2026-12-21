@@ -10,15 +10,20 @@
 #   3. cargo test -p yq-core
 #   4. cargo test --release -p yq-core --test end_to_end_loopback
 #      --test impaired_stream --test adaptation --test keyframe_patience
-#   5. the parser fuzz with a million rounds (YQ_FUZZ_ROUNDS)
+#   5. cargo test --release -p yq-core --features testutil --lib
+#   6. the parser fuzz with a million rounds (YQ_FUZZ_ROUNDS)
 #
 # Step 4 exists because those suites assert their bounds (290 frames, 40 ms
 # a frame, 5 ms RTT; what the impaired link and the adaptation deliver) in
 # release builds only: a debug build is an order of magnitude slower, and on
 # a loaded machine its failures were the scheduler's. The default suites
 # still check the facts those bounds rest on; this step is where the bounds
-# themselves are enforced. Step 5 is the same fuzz the default suites run
-# (50 000 rounds), twenty times longer; CI's Ubuntu job runs it longer still.
+# themselves are enforced. Step 5 exists because the lib's release-only
+# link bound (the 5 ms per-packet lateness pin in the impaired link) is
+# compiled out of step 3's debug run and the testutil feature out of its
+# lib target, so this is the only step where it executes. Step 6 is the
+# same fuzz the default suites run (50 000 rounds), twenty times longer;
+# CI's Ubuntu job runs it longer still.
 #
 # Example (repo root):
 #   bash tools/check.sh
@@ -49,6 +54,8 @@ step "cargo test -p yq-core" cargo test -p yq-core
 step "cargo test --release -p yq-core (the suites whose bounds are release-only)" \
     cargo test --release -p yq-core --no-fail-fast \
     --test end_to_end_loopback --test impaired_stream --test adaptation --test keyframe_patience
+step "cargo test --release -p yq-core --features testutil --lib (the lib's release-only link bound)" \
+    cargo test --release -p yq-core --features testutil --lib
 
 export YQ_FUZZ_ROUNDS="${YQ_FUZZ_ROUNDS:-1000000}"
 step "parser fuzz, $YQ_FUZZ_ROUNDS rounds" cargo test -p yq-core --test parse_fuzz
