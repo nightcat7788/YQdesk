@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::clock::monotonic_ns;
 use crate::input::{InputError, InputStats, run_input};
 use crate::platform::{
-    Capture, CapturedFrame, CodedFrame, Decoder, EncodedBytes, Encoder, InputInjector,
+    Capture, CapturedFrame, Clipboard, CodedFrame, Decoder, EncodedBytes, Encoder, InputInjector,
     PlatformError, Presenter, VideoTexture,
 };
 use crate::protocol::{Capabilities, Codec, ControlMessage, DisplayInfo, InputKind, permission};
@@ -431,5 +431,98 @@ pub async fn wait_events(injector: &FakeInjector, count: usize) {
             panic!("wait_events: only {have} of {count} events arrived within 2s");
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// 文字、序列号、写入次数和一次性的读失败开关，都在一把 `Mutex` 后面：测试
+/// 和同步任务各拿一个句柄看同一份状态。`set_text` 和真实剪贴板一样推进序
+/// 列号，同步任务靠这一点认出自己刚写进去的内容，不再发回去。
+///
+/// 两个文字格子各有用途：[`user_copies`](Self::user_copies) 模拟的用户复制
+/// 是本机之外的动作，文字放进 [`Clipboard::text`]（剪贴板读者）读的那一格；
+/// [`text`](Self::text) 报告的则是 `new` 和 [`Clipboard::set_text`]（对端发
+/// 来、由同步任务写入）放进剪贴板的内容，测试用它盯住"对端的文字落进了本
+/// 机剪贴板"。
+pub struct FakeClipboard {
+    state: Mutex<FakeClipboardState>,
+}
+
+struct FakeClipboardState {
+    text: Option<String>,
+    user_text: Option<String>,
+    sequence: u64,
+    set_count: u64,
+    fail_next_read: bool,
+}
+
+impl FakeClipboard {
+    pub fn new(text: Option<&str>) -> Self {
+        Self {
+            state: Mutex::new(FakeClipboardState {
+                text: text.map(str::to_string),
+                user_text: None,
+                sequence: 0,
+                set_count: 0,
+                fail_next_read: false,
+            }),
+        }
+    }
+
+    /// 模拟用户复制：序列号加一，文字放进 [`Clipboard::text`] 读的那一格
+    /// （已在那里的用户复制被顶掉）。不是 `set_text`，不计入
+    /// [`set_count`](Self::set_count)。
+    pub fn user_copies(&self, text: &str) {
+        let mut state = self.lock();
+        state.user_text = Some(text.to_string());
+        state.sequence += 1;
+    }
+
+    /// `new` 和 [`Clipboard::set_text`] 放进剪贴板的文字；用户复制对它不可
+    /// 见，读失败开关也只管 [`Clipboard::text`] 的路径。
+    pub fn text(&self) -> Option<String> {
+        self.lock().text.clone()
+    }
+
+    /// [`Clipboard::set_text`] 被调用的次数。
+    pub fn set_count(&self) -> u64 {
+        self.lock().set_count
+    }
+
+    /// 让下一次 [`Clipboard::text`] 读取失败一次：剪贴板被别的程序占着的
+    /// 那一轮。`sequence` 和 `set_text` 不受影响。
+    pub fn fail_next_read(&self) {
+        self.lock().fail_next_read = true;
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, FakeClipboardState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl Clipboard for FakeClipboard {
+    fn sequence(&self) -> Result<u64, PlatformError> {
+        Ok(self.lock().sequence)
+    }
+
+    fn text(&self) -> Result<Option<String>, PlatformError> {
+        let mut state = self.lock();
+        if state.fail_next_read {
+            state.fail_next_read = false;
+            return Err(PlatformError::Other(
+                "the fake clipboard's next read fails".into(),
+            ));
+        }
+        // 用户复制优先：读者看到的是最近一次放到剪贴板上的内容。
+        Ok(state.user_text.clone().or_else(|| state.text.clone()))
+    }
+
+    fn set_text(&self, text: &str) -> Result<(), PlatformError> {
+        let mut state = self.lock();
+        state.text = Some(text.to_string());
+        state.sequence += 1;
+        state.set_count += 1;
+        Ok(())
     }
 }

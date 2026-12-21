@@ -127,3 +127,54 @@ impl<T: InputInjector + ?Sized> InputInjector for Box<T> {
         (**self).release_all()
     }
 }
+
+/// Reads and writes the machine's text clipboard. The methods take `&self`
+/// so one implementation can be shared: the clipboard sync polls it through
+/// its own handle while its owner keeps reading through another. The
+/// platform's change counter ([`Clipboard::sequence`]) advances on every
+/// write — including the sync's own [`Clipboard::set_text`] — which is how
+/// the sync tells its own writes from the user's copies.
+pub trait Clipboard: Send {
+    /// The clipboard's change counter; it advances on every write, whoever
+    /// made it.
+    fn sequence(&self) -> Result<u64, PlatformError>;
+    /// The current text, or `None` when the clipboard holds no text.
+    fn text(&self) -> Result<Option<String>, PlatformError>;
+    /// Replaces the clipboard's text; advances the sequence counter like
+    /// any user-made copy.
+    fn set_text(&self, text: &str) -> Result<(), PlatformError>;
+}
+
+/// An `Arc` around a clipboard is still a clipboard: the methods take
+/// `&self`, so a caller can hold the implementation for its own reads while
+/// handing the same `Arc` to [`crate::clipboard::run_clipboard_sync`] as a
+/// `Box<dyn Clipboard>`. The `Sync` bound is what `Arc<T>: Send` needs —
+/// the `Send` supertrait of [`Clipboard`] demands it on the trait object.
+impl<T: Clipboard + Sync + ?Sized> Clipboard for Arc<T> {
+    fn sequence(&self) -> Result<u64, PlatformError> {
+        (**self).sequence()
+    }
+
+    fn text(&self) -> Result<Option<String>, PlatformError> {
+        (**self).text()
+    }
+
+    fn set_text(&self, text: &str) -> Result<(), PlatformError> {
+        (**self).set_text(text)
+    }
+}
+
+/// A boxed clipboard is still a clipboard. Same pattern as [`Capture`].
+impl<T: Clipboard + ?Sized> Clipboard for Box<T> {
+    fn sequence(&self) -> Result<u64, PlatformError> {
+        (**self).sequence()
+    }
+
+    fn text(&self) -> Result<Option<String>, PlatformError> {
+        (**self).text()
+    }
+
+    fn set_text(&self, text: &str) -> Result<(), PlatformError> {
+        (**self).set_text(text)
+    }
+}
