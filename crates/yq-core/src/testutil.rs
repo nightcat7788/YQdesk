@@ -27,7 +27,7 @@ use crate::transport::controller::{ControllerSession, connect_controller};
 use crate::transport::endpoint::transport_config;
 #[cfg(feature = "testutil")]
 use crate::transport::impair::{ImpairNetwork, ImpairPreset, Profile, link_address};
-use crate::transport::{EndpointConfig, NodeEndpoint, build_endpoint};
+use crate::transport::{CongestionControl, EndpointConfig, NodeEndpoint, build_endpoint};
 #[cfg(feature = "testutil")]
 use iroh::{Endpoint, SecretKey, endpoint::presets};
 
@@ -313,12 +313,24 @@ pub async fn connected_pair() -> (Arc<ControlledSession>, Arc<ControllerSession>
 
 /// 一个只挂在损伤链路上的端点：不绑地址、不走中继、不查地址，包不进
 /// socket。`NodeEndpoint.addr` 是拼出来的"端点 id + 链路地址"，票据靠它——
-/// 只挂自定义传输的端点自己不报地址。
+/// 只挂自定义传输的端点自己不报地址。拥塞控制用默认（CUBIC）。
 #[cfg(feature = "testutil")]
 pub async fn endpoint_on(
     network: &Arc<ImpairNetwork>,
     key: SecretKey,
     accept: bool,
+) -> NodeEndpoint {
+    endpoint_on_with(network, key, accept, CongestionControl::default()).await
+}
+
+/// [`endpoint_on`] 带拥塞控制的选择：损伤场景要在同一条链路上对比 CUBIC
+/// 与 BBR3（探针的对比表），其余配置逐字节相同。
+#[cfg(feature = "testutil")]
+pub async fn endpoint_on_with(
+    network: &Arc<ImpairNetwork>,
+    key: SecretKey,
+    accept: bool,
+    cc: CongestionControl,
 ) -> NodeEndpoint {
     let transport = network
         .create_transport(key.public())
@@ -326,8 +338,11 @@ pub async fn endpoint_on(
     let mut builder = Endpoint::builder(presets::N0)
         .secret_key(key)
         .transport_config(
-            transport_config(&EndpointConfig::default())
-                .expect("testutil: 30 s is a valid idle timeout"),
+            transport_config(&EndpointConfig {
+                cc,
+                ..EndpointConfig::default()
+            })
+            .expect("testutil: 30 s is a valid idle timeout"),
         )
         .preset(ImpairPreset(transport))
         .clear_ip_transports()
@@ -345,8 +360,8 @@ pub async fn endpoint_on(
 }
 
 /// 一条跑在进程内损伤链路上的完整会话，规则见
-/// `transport::impair::Profile`。返回（被控端, 主控端, 链路）；链路留着是为了
-/// 读它的统计、让它断流。
+/// `transport::impair::Profile`。拥塞控制用默认（CUBIC）。返回（被控端,
+/// 主控端, 链路）；链路留着是为了读它的统计、让它断流。
 #[cfg(feature = "testutil")]
 pub async fn connected_pair_on(
     profile: Profile,
@@ -355,10 +370,24 @@ pub async fn connected_pair_on(
     Arc<ControllerSession>,
     Arc<ImpairNetwork>,
 ) {
+    connected_pair_on_with(profile, CongestionControl::default()).await
+}
+
+/// [`connected_pair_on`] 带拥塞控制的选择：两端用同一个控制器，其余与
+/// [`connected_pair_on`] 逐字节相同。
+#[cfg(feature = "testutil")]
+pub async fn connected_pair_on_with(
+    profile: Profile,
+    cc: CongestionControl,
+) -> (
+    Arc<ControlledSession>,
+    Arc<ControllerSession>,
+    Arc<ImpairNetwork>,
+) {
     let network = ImpairNetwork::new(profile);
     network.start();
-    let controlled = endpoint_on(&network, SecretKey::from([1u8; 32]), true).await;
-    let controller = endpoint_on(&network, SecretKey::from([2u8; 32]), false).await;
+    let controlled = endpoint_on_with(&network, SecretKey::from([1u8; 32]), true, cc).await;
+    let controller = endpoint_on_with(&network, SecretKey::from([2u8; 32]), false, cc).await;
     let addr = controlled.addr.clone();
     let accept = tokio::spawn(async move {
         match accept_controller(&controlled, PAIR_TOKEN, pair_offer(), false).await {

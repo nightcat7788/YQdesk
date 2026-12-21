@@ -19,7 +19,7 @@ use yq_core::stats::StageStat;
 use crate::quiet_window::{QuietOutcome, wait_for_quiet_window};
 use crate::report::{NETWORK_LABEL, Report, write_json};
 use crate::unix_ms_now;
-use crate::{ControlledArgs, ControllerArgs};
+use crate::{Cc, ControlledArgs, ControllerArgs, ImpairedProfile, RateMode};
 
 /// The quiet wait never runs longer than this (the plan's 45 minutes).
 const QUIET_CAP: Duration = Duration::from_secs(45 * 60);
@@ -93,7 +93,9 @@ impl Default for Detail {
 
 /// Everything one `stream` run needs; `skip_quiet_window` exists only for
 /// tests (the CLI never sets it — a report from a skipped quiet wait cannot
-/// count as evidence).
+/// count as evidence). The weak-net fields (from `impaired` on) are read by
+/// the in-process scenario only; with `impaired == none` (the default) the
+/// run is today's two-process scenario, unchanged.
 #[derive(Debug, Clone)]
 pub struct StreamOpts {
     pub seconds: u64,
@@ -102,6 +104,12 @@ pub struct StreamOpts {
     pub bitrate_kbps: u32,
     pub source: Source,
     pub detail: Detail,
+    pub impaired: ImpairedProfile,
+    pub cc: Cc,
+    pub fps_cap: u32,
+    pub adapt: bool,
+    pub rc: RateMode,
+    pub seed: u64,
     pub out: PathBuf,
     pub check: bool,
     pub skip_quiet_window: bool,

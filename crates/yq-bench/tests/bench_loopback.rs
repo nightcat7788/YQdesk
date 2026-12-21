@@ -14,6 +14,12 @@ fn short_stream_run_produces_a_report() {
         bitrate_kbps: 4000,
         source: yq_bench::Source::Scene,
         detail: yq_bench::Detail::Rich,
+        impaired: yq_bench::ImpairedProfile::None,
+        cc: yq_bench::Cc::Cubic,
+        fps_cap: 0,
+        adapt: false,
+        rc: yq_bench::RateMode::Cbr,
+        seed: 7,
         out: dir.path().join("r.json"),
         check: false,
         skip_quiet_window: true, // 在 cargo test 里跑，cargo.exe 自己就在任务列表里，等不到安静窗口

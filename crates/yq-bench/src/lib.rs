@@ -14,6 +14,7 @@ pub mod quiet_window;
 pub mod report;
 pub mod scene;
 pub mod stream;
+pub mod weaknet;
 
 pub(crate) mod click;
 pub(crate) mod click_pad;
@@ -31,6 +32,7 @@ use yq_core::transport::NodeEndpoint;
 pub use click::{ClickOpts, run_click};
 pub use first_frame::{FirstFrameOpts, run_first_frame};
 pub use stream::{Detail, Source, StreamOpts, run_stream};
+pub use weaknet::{Cc, ImpairedProfile, RateMode};
 
 /// The bitrate a source's run defaults to when the command line names no
 /// `--bitrate-kbps`: the middle of the design's M8 band for the synthetic
@@ -42,6 +44,49 @@ pub fn default_bitrate_kbps(source: Source) -> u32 {
         Source::Synth => 80_000,
         Source::Scene | Source::Desktop => 8_000,
     }
+}
+
+/// The bitrate default of an impaired run: the impaired links sit at or
+/// under 4 Mbit/s, so the source's own default (the synthetic 4K source's
+/// 80000) would be 20x the cap - the construction bitrate of an impaired
+/// run is 8000 whatever the source films.
+pub(crate) fn default_bitrate_for(opts_impaired: ImpairedProfile, source: Source) -> u32 {
+    match opts_impaired {
+        ImpairedProfile::None => default_bitrate_kbps(source),
+        _ => 8_000,
+    }
+}
+
+/// The cross-flag rules the parser cannot express.
+///
+/// `--cc` without `--impaired` is rejected: on the clean two-process path
+/// the congestion controller has nothing measurable to do (the probe's
+/// clean-loopback bulk numbers differ by under 0.1 s and no latency stage
+/// moves), while the plumbing - new flags on the two hidden child roles and
+/// both child builders - would spread across the files plan B's Task 16 is
+/// editing, for a knob whose effect lives on the impaired path. There the
+/// scenario runs in-process and takes `--cc` directly.
+pub fn validate_stream(opts: &StreamOpts) -> Result<(), String> {
+    if opts.impaired == ImpairedProfile::None && opts.cc != Cc::Cubic {
+        return Err(format!(
+            "--cc {} needs --impaired: on the clean two-process path the \
+             congestion controller has nothing measurable to do; the impaired \
+             scenarios run in-process and take --cc directly",
+            opts.cc.as_label()
+        ));
+    }
+    // The cap4 gate judges the steady state after the 10 s settle window;
+    // a run shorter than that window plus another window of it has nothing
+    // the gate can judge.
+    if opts.impaired == ImpairedProfile::Cap4 && opts.adapt && opts.check && opts.seconds < 20 {
+        return Err(format!(
+            "--impaired cap4 --adapt --check needs --seconds >= 20: the settle \
+             window alone is 10 s, and at least 10 s of steady state after it \
+             is what the gate judges (got {} s)",
+            opts.seconds
+        ));
+    }
+    Ok(())
 }
 
 /// The bench command line. `main.rs` only `Cli::parse()`s and hands the
@@ -98,7 +143,33 @@ pub struct StreamArgs {
     /// sources): plain is cheap content, rich is the 4K measurement's.
     #[arg(long, value_enum, default_value_t = Detail::Rich)]
     pub detail: Detail,
-    /// Report file; defaults to docs/bench/reports/stream-<w>x<h>-<source>.json.
+    /// The impaired link the run streams over. `none` (the default) runs
+    /// today's two-process scenario unchanged; the others run the in-process
+    /// weak-net scenario (the `weaknet` module): one process, the testutil
+    /// link, the receiver presenting into a fake presenter — no window.
+    #[arg(long, value_enum, default_value_t = ImpairedProfile::None)]
+    pub impaired: ImpairedProfile,
+    /// The congestion controller of an impaired run's endpoints
+    /// (`--cc` needs `--impaired`).
+    #[arg(long, value_enum, default_value_t = Cc::Cubic)]
+    pub cc: Cc,
+    /// Upper bound on the frames the capture hands over, fps; 0 (the
+    /// default) is no cap.
+    #[arg(long, default_value_t = 0)]
+    pub fps_cap: u32,
+    /// Let the adaptation controller follow the link (fps cap and bitrate
+    /// target from the receiver's reports).
+    #[arg(long)]
+    pub adapt: bool,
+    /// The encoder's rate-control mode: cbr pads cheap frames up to the
+    /// constructed budget, uvbr does not pad (Task 4's measurement).
+    #[arg(long, value_enum, default_value_t = RateMode::Cbr)]
+    pub rc: RateMode,
+    /// The impaired link's seed (the same seed makes the same decisions).
+    #[arg(long, default_value_t = 7)]
+    pub seed: u64,
+    /// Report file; defaults to docs/bench/reports/stream-<w>x<h>-<source>
+    /// [-<impaired>].json.
     #[arg(long)]
     pub out: Option<PathBuf>,
     /// Check the report against the thresholds; exit 1 on a miss.
@@ -112,22 +183,47 @@ impl From<StreamArgs> for StreamOpts {
         let height = args.height;
         let source = args.source;
         let detail = args.detail;
+        let impaired = args.impaired;
         Self {
             seconds: args.seconds,
             width,
             height,
-            // Unnamed: the source's default (8000, or M8's middle 80000
-            // for the synthetic 4K source).
+            // Unnamed: on an impaired link 8000 (the links sit at or under
+            // 4 Mbit/s; the synthetic 4K source's 80000 would be 20x the
+            // cap), else the source's default.
             bitrate_kbps: args
                 .bitrate_kbps
-                .unwrap_or_else(|| default_bitrate_kbps(source)),
+                .unwrap_or_else(|| default_bitrate_for(impaired, source)),
             source,
             detail,
-            out: args.out.unwrap_or_else(|| {
-                PathBuf::from(format!(
+            impaired,
+            cc: args.cc,
+            fps_cap: args.fps_cap,
+            adapt: args.adapt,
+            rc: args.rc,
+            seed: args.seed,
+            out: args.out.unwrap_or_else(|| match impaired {
+                ImpairedProfile::None => PathBuf::from(format!(
                     "docs/bench/reports/stream-{width}x{height}-{}.json",
                     source.as_label(),
-                ))
+                )),
+                impaired => {
+                    // The label names everything that changes the run:
+                    // link, the adapt switch, and a non-default controller
+                    // — so Task 13's matrix writes one file per cell.
+                    let mut label = impaired.as_label().to_string();
+                    if args.adapt {
+                        label.push_str("-adapt");
+                    }
+                    if args.cc != Cc::Cubic {
+                        label.push('-');
+                        label.push_str(args.cc.as_label());
+                    }
+                    PathBuf::from(format!(
+                        "docs/bench/reports/stream-{width}x{height}-{}-{label}.json",
+                        source.as_label(),
+                    ))
+                }
             }),
             check: args.check,
             // 命令行恒为假：等安静窗口是正式测量的行为，只有测试会跳过它。
@@ -262,19 +358,32 @@ pub fn run_command(command: Command) -> Result<i32, String> {
     match command {
         Command::Stream(args) => {
             let opts = StreamOpts::from(args);
-            let report = stream::run_stream(opts.clone())?;
+            validate_stream(&opts)?;
+            let impaired = opts.impaired;
+            let report = match impaired {
+                ImpairedProfile::None => stream::run_stream(opts.clone())?,
+                _ => weaknet::run_weaknet(&weaknet::WeakNetOpts::from(&opts))?,
+            };
             stream::print_table(&report);
             if opts.check {
                 // The synthetic source is gated on the design's 4K exit
                 // condition (35 ms median on a synthetic source, section 8
                 // step 1) plus its p99/fps initial values - not on the
                 // 1080p gate the other sources run against.
-                let thresholds = if opts.source == Source::Synth {
-                    BenchThresholds::synth_4k()
-                } else {
-                    BenchThresholds::default()
+                let result = match impaired {
+                    ImpairedProfile::None => {
+                        let thresholds = if opts.source == Source::Synth {
+                            BenchThresholds::synth_4k()
+                        } else {
+                            BenchThresholds::default()
+                        };
+                        check_stream(&report, &thresholds)
+                    }
+                    // The impaired gates read the run's own profile and
+                    // adapt flag (weaknet's named constants).
+                    _ => weaknet::check_weaknet(&report, impaired, opts.adapt),
                 };
-                match check_stream(&report, &thresholds) {
+                match result {
                     Ok(()) => Ok(0),
                     Err(misses) => {
                         for miss in misses {
