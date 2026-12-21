@@ -477,11 +477,28 @@ pub fn run_weaknet(opts: &WeakNetOpts) -> Result<Report, String> {
         }
     }
 
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(failure) => {
+            // 停不下来的运行先把收集到的部分报告写出去（模块头承诺“记录并
+            // 以非零退出”），错误照常返回。
+            if let Some(partial) = failure.partial {
+                dress_and_write(opts, *partial, &load)?;
+            }
+            return Err(failure.why);
+        }
+    };
+    dress_and_write(opts, outcome, &load)
+}
+
+/// 把一次运行的产物穿上报告的外衣并写到 `opts.out`。正常运行与停不下来
+/// 的部分产物走同一条路：标题、环境、网络标签、load 和码率注记只有一份。
+fn dress_and_write(opts: &WeakNetOpts, outcome: RunOutcome, load: &str) -> Result<Report, String> {
     let RunOutcome {
         facts,
         notes: base_notes,
         stages,
-    } = outcome?;
+    } = outcome;
     let mut notes = base_notes;
     notes.insert(0, format!("load: {load}"));
     notes.push(format!(
@@ -513,15 +530,41 @@ pub fn run_weaknet(opts: &WeakNetOpts) -> Result<Report, String> {
     Ok(report)
 }
 
+/// What `run_pipelines` fails with: the reason, and — on a stop time-out —
+/// the partial run built from what was collected before the stop, which
+/// the caller writes as a report before propagating the error (the module
+/// header promises "records and exits non-zero"). Every number in a
+/// partial run was measured; nothing in it is a placeholder zero.
+struct RunFailure {
+    why: String,
+    /// Boxed: the facts carry the whole timeline, and the error variant
+    /// must stay small.
+    partial: Option<Box<RunOutcome>>,
+}
+
+impl RunFailure {
+    fn bare(why: String) -> Self {
+        Self { why, partial: None }
+    }
+}
+
 /// One impaired run: the pair on the link, both pipelines, the sampling
 /// loop, and the reference stop order.
 async fn run_pipelines(
     opts: &WeakNetOpts,
     media: ControlledMedia,
     profile: Profile,
-) -> Result<RunOutcome, String> {
+) -> Result<RunOutcome, RunFailure> {
     let cc = CongestionControl::from(opts.cc);
-    let (remote, session, network) = connected_pair_on_with(profile, cc).await;
+    // In-process link, no network — but the header promises the scenario
+    // never hangs, so the connect gets the same bounded treatment as the
+    // stop below.
+    let (remote, session, network) =
+        tokio::time::timeout(Duration::from_secs(30), connected_pair_on_with(profile, cc))
+            .await
+            .map_err(|_| {
+                RunFailure::bare("the impaired pair did not come up within 30 s".into())
+            })?;
     let receiver = run_receiver(
         Arc::clone(&session),
         FakeDecoder {
@@ -530,7 +573,7 @@ async fn run_pipelines(
         FakePresenter::default(),
         ReceiverConfig::default(),
     )
-    .map_err(|e| format!("starting the receiver pipeline: {e}"))?;
+    .map_err(|e| RunFailure::bare(format!("starting the receiver pipeline: {e}")))?;
     let snap_rx = receiver.snapshot.clone();
     let first_frame = receiver.first_frame.clone();
     let sender = run_sender(
@@ -549,7 +592,7 @@ async fn run_pipelines(
             rebuild_shrinks_frames: opts.rc == RateMode::Cbr,
         },
     )
-    .map_err(|_| "run_sender must be called inside a runtime".to_string())?;
+    .map_err(|_| RunFailure::bare("run_sender must be called inside a runtime".to_string()))?;
 
     // 锚点：两条管线都在手上（发送端开始采集、接收端开始收）的瞬间。
     let started_ns = monotonic_ns();
@@ -598,16 +641,12 @@ async fn run_pipelines(
         }
     })
     .await;
-    if stopped.is_err() {
-        return Err(
-            "the pipelines did not stop within 10 s (a writer parked on flow control)".into(),
-        );
-    }
     let link_stats = network.stats();
     drop(network);
 
     let (facts, stages) = assemble(
         opts,
+        profile,
         timeline,
         settle,
         sender_final,
@@ -629,16 +668,36 @@ async fn run_pipelines(
     if let Some(why) = stopped_early {
         notes.push(why);
     }
-    Ok(RunOutcome {
+    let outcome = RunOutcome {
         facts,
         notes,
         stages,
-    })
+    };
+    if stopped.is_err() {
+        // The header promises "records and exits non-zero": the run that
+        // could not be stopped still takes its report with it. Everything
+        // in the section above was measured before the stop began — the
+        // join's confirmation is the only thing missing, and the note says
+        // exactly that. Nothing is rewritten into a placeholder zero.
+        let mut partial = outcome;
+        partial.notes.push(
+            "the pipelines did not stop within 10 s (a writer parked on flow \
+             control): this report holds what was collected before the stop, \
+             measured; only the stop's confirmation is missing"
+                .to_string(),
+        );
+        return Err(RunFailure {
+            why: "the pipelines did not stop within 10 s (a writer parked on flow control)".into(),
+            partial: Some(Box::new(partial)),
+        });
+    }
+    Ok(outcome)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn assemble(
     opts: &WeakNetOpts,
+    profile: Profile,
     timeline: Vec<TimelineSample>,
     settle: Option<(SenderSnapshot, ReceiverSnapshot)>,
     sender_final: SenderSnapshot,
@@ -713,7 +772,8 @@ fn assemble(
         stages.push(stage);
     }
 
-    let profile = opts.impaired.profile(opts.seed);
+    // The profile `run_pipelines` actually built the link from — not a
+    // second derivation from the seed.
     let facts = WeakNetFacts {
         kind: "weaknet",
         presented_by: "fake-presenter",
@@ -952,7 +1012,10 @@ fn steady_after_ms(samples: &[(u64, u64, u64)], settle_ms: u64) -> Option<u64> {
                     continue 'candidate;
                 }
             }
-            b = j;
+            // A window that swallowed no sample (two consecutive samples
+            // more than STEADY_WINDOW_MS apart — a mid-run stall) must not
+            // pin the scan here: advance by one sample.
+            b = j.max(b + 1);
         }
         return Some(samples[start].0);
     }
@@ -1019,9 +1082,10 @@ impl TimelineSample {
 #[cfg(test)]
 mod tests {
     use super::{
-        FREEZE_GAP_MS, ImpairedProfile, LOSS2_MAX_GAP_MS, SETTLE_MS, SETTLED_BACKLOG_MAX,
-        SETTLED_PRESENTED_MIN, gap_summary, max_backlog_after, settled_fraction, steady_after_ms,
-        weaknet_misses,
+        Cc, Detail, FREEZE_GAP_MS, ImpairedProfile, LOSS2_MAX_GAP_MS, LinkStats, RateMode,
+        ReceiverSnapshot, SETTLE_MS, SETTLED_BACKLOG_MAX, SETTLED_PRESENTED_MIN, SenderSnapshot,
+        Source, WeakNetOpts, assemble, gap_summary, max_backlog_after, settled_fraction,
+        steady_after_ms, weaknet_misses,
     };
 
     /// 间隔统计与卡顿判定用合成的时间戳，不碰显卡。
@@ -1178,5 +1242,74 @@ mod tests {
         // Never stable: nothing ever presents.
         let samples = run(u64::MAX, 40);
         assert_eq!(steady_after_ms(&samples, SETTLE_MS), None);
+    }
+
+    /// 两份相邻采样隔得比 [`STEADY_WINDOW_MS`] 还远（运行中间一次几秒的
+    /// 停顿或睡眠）：装不下任何样本的窗口算满足，但扫描本身必须前进一格，
+    /// 否则函数在候选上打转、基准跑完之后卡死。
+    #[test]
+    fn a_gap_wider_than_the_window_cannot_spin_the_scan() {
+        // 500 ms 采样到 10 s，然后一次 4 s 的空档（14 s 才有下一份采样），
+        // 之后照常。计数器是物理的：每份采样恰好多收一帧、多呈一帧。
+        let mut samples: Vec<(u64, u64, u64)> = Vec::new();
+        for i in 1..=25u64 {
+            let at = if i <= 20 {
+                i * 500
+            } else {
+                10_000 + (i - 20) * 4_000
+            };
+            samples.push((at, i, i));
+        }
+        // The gap sits between the first candidate (10 s) and the next
+        // sample: the old scan spun there forever.
+        assert_eq!(steady_after_ms(&samples, SETTLE_MS), Some(10_000));
+    }
+
+    /// assemble 是纯函数，缺的数序列化成 null，绝不序列化成看起来量到了
+    /// 的 0——停不下来的运行写出的部分报告就是这一形状。
+    #[test]
+    fn assemble_serializes_missing_numbers_as_nulls() {
+        let opts = WeakNetOpts {
+            seconds: 20,
+            width: 1920,
+            height: 1080,
+            bitrate_kbps: 8000,
+            source: Source::Synth,
+            detail: Detail::Plain,
+            impaired: ImpairedProfile::Cap4,
+            cc: Cc::Cubic,
+            fps_cap: 0,
+            adapt: true,
+            rc: RateMode::Cbr,
+            seed: 7,
+            out: std::path::PathBuf::from("unused.json"),
+        };
+        let (facts, stages) = assemble(
+            &opts,
+            opts.impaired.profile(opts.seed),
+            Vec::new(),
+            None,
+            SenderSnapshot::default(),
+            ReceiverSnapshot::default(),
+            Vec::new(),
+            None,
+            0,
+            LinkStats::default(),
+        );
+        assert!(stages.is_empty(), "no instants, no stages");
+        let json = serde_json::to_value(&facts).unwrap();
+        // Nothing presented: the optionals are null, not zero.
+        assert!(
+            json["receiver"]["first_present_ms"].is_null(),
+            "first_present_ms = {}",
+            json["receiver"]["first_present_ms"]
+        );
+        assert!(json["receiver"]["capture_to_present_p50_ms"].is_null());
+        assert!(json["receiver"]["capture_to_present_p99_ms"].is_null());
+        assert!(json["receiver"]["steady_after_ms"].is_null());
+        // The profile's own numbers are present: cap4 carries a rate and
+        // its 100 ms buffer in whole packets (42 x 1200 B).
+        assert_eq!(json["profile"]["rate_mbps"], 4);
+        assert_eq!(json["profile"]["buffer_bytes"], 50_400);
     }
 }
