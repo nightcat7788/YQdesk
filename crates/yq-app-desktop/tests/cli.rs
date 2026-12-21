@@ -1,7 +1,7 @@
 //! `Cli` 解析与选项转换：不实例化任何 Slint 组件，纯逻辑测试。
 
 use clap::Parser;
-use yq_app_desktop::{AppError, Cli, Command, ControlledOpts};
+use yq_app_desktop::{AppError, Cli, Command, ControlledOpts, ControllerOpts};
 
 #[test]
 fn controlled_defaults() {
@@ -134,9 +134,36 @@ fn an_unknown_auto_accept_value_is_rejected_with_an_explanation() {
     );
 }
 
+#[test]
+fn the_controller_asks_for_control_by_default_and_view_is_an_option() {
+    let cli = Cli::parse_from(["yq-app-desktop", "controller", "TICKET some-base64"]);
+    let opts = ControllerOpts::from(expect_controller(cli.command));
+    assert_eq!(opts.permission, yq_core::protocol::permission::CONTROL);
+
+    let cli = Cli::parse_from([
+        "yq-app-desktop",
+        "controller",
+        "--permission",
+        "view",
+        "TICKET some-base64",
+    ]);
+    let opts = ControllerOpts::from(expect_controller(cli.command));
+    assert_eq!(opts.permission, yq_core::protocol::permission::VIEW);
+
+    let odd = Cli::try_parse_from(["yq-app-desktop", "controller", "--permission", "root", "T"]);
+    assert!(odd.is_err(), "--permission must take view or control");
+}
+
 fn expect_controlled(cli: Cli) -> yq_app_desktop::ControlledArgs {
     let Command::Controlled(args) = cli.command else {
         panic!("expected the controlled subcommand");
+    };
+    args
+}
+
+fn expect_controller(command: Command) -> yq_app_desktop::ControllerArgs {
+    let Command::Controller(args) = command else {
+        panic!("expected the controller subcommand");
     };
     args
 }

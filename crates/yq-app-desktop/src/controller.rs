@@ -5,12 +5,30 @@
 //! `--exit-after-first-frame` 在第一帧确认渲染后打印 `FIRST_FRAME <毫秒>`
 //! 并以 0 退出。
 //!
+//! 权限与只读：`--permission view|control` 申请（默认 control），能不能控制
+//! 以被控端授予的（`session.permission()`）为准；不是 CONTROL 就不开输入
+//! 通道、不起剪贴板同步，窗口挂"只读"标记、采集面不转发指针
+//! （`input-enabled` 为假）。离开（断开按钮、窗口关闭、连接结束、首帧退出）
+//! 时先给被控端发一个 `ReleaseAll`，再停接收管线。
+//!
+//! 公钥告警：被控端出示的公钥与 pin 记录不符时（`ConnectError::IdentityChanged`），
+//! [`connect_trusting_new_key`] 把两个公钥显示在窗口的模态告警里等
+//! [`yq_core::transport::pin_alert::PIN_ALERT_WAIT`]；"信任并连接"把新公钥
+//! 记进 pin 再连一次，"取消"、超时和 `--no-pin` 都原样返回错误。令牌不受
+//! 威胁：核心在开口之前就核对公钥。
+//!
+//! 剪贴板：只在可控制会话里起三件套（本机同步、向被控端发送、从被控端接收）；
+//! 开关默认关着、会话建立后才打开——Task 5 的同步在开关打开那一刻取基线，
+//! 会话之前就在剪贴板里的内容不会被发出去；离开时三个任务一并 `abort()`。
+//!
 //! 线程与等待纪律与被控端一致（见 [`crate::controlled`]）：界面线程托管共用
 //! [`crate::controlled::UiHost`]。接收管线的句柄由所有者直接持有（收尾的
 //! `stop()` → 有界 `join()` 就在这里做），统计与首帧用 watch 克隆，见
 //! [`drive_receiver`]。
 
+use std::cell::RefCell;
 use std::io::Write as _;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,15 +37,21 @@ use slint::wgpu_30::wgpu;
 use tokio::sync::watch;
 use yq_core::clock::monotonic_ns;
 use yq_core::media::recv::{ReceiverConfig, ReceiverHandle, ReceiverSnapshot, run_receiver};
+use yq_core::panel::{Effect, PanelNumbers, PanelState, format_panel};
 use yq_core::pin::PinStore;
 use yq_core::platform::PlatformError;
-use yq_core::protocol::{Capabilities, Codec};
+use yq_core::protocol::{Capabilities, Codec, InputEvent, InputKind};
 use yq_core::ticket::Ticket;
 use yq_core::transport::RelayOpt;
 use yq_core::transport::controller::ControllerSession;
-use yq_core::transport::controller::{ConnectError, connect_controller};
+use yq_core::transport::controller::{ConnectError, connect_controller_report};
 use yq_core::transport::endpoint::{EndpointConfig, build_endpoint};
+use yq_core::transport::pin_alert::{PinAnswer, connect_trusting_new_key};
+use yq_core::transport::{ConnectionInfo, InputSender, PathKind};
 
+use crate::stream_input::{Capture, InputSink};
+
+use yq_platform_windows::clipboard::WinClipboard;
 use yq_platform_windows::decoder::MfDecoder;
 use yq_platform_windows::gpu::{Gpu, pick_render_gpu};
 use yq_platform_windows::media::{
@@ -111,6 +135,9 @@ pub fn run(opts: ControllerOpts) -> Result<(), AppError> {
     };
     let pins = pin_store.as_ref().map(|store| (store, label.as_str()));
 
+    // 公钥告警的按钮在界面线程上，答案要送回连接流程：通道两头分给两边。
+    let (answer_tx, answers) = tokio::sync::mpsc::unbounded_channel::<PinAnswer>();
+
     // 4. 窗口先行：渲染 GPU → 解码器预建线程 → 界面线程（窗口、VideoView、
     //    设备/队列都在线程上建）。预建线程趁窗口起来的时候把 MF 首用枚举付
     //    掉（本进程最贵的启动步，230–450 ms，diag-startup-report Q1）：按名
@@ -128,7 +155,7 @@ pub fn run(opts: ControllerOpts) -> Result<(), AppError> {
     let (ui_tx, ui_rx) = std::sync::mpsc::channel::<UiHandoff>();
     let host = UiHost::spawn(
         &gpu,
-        move |globals: &UiGlobals| build_ui(globals, ui_tx),
+        move |globals: &UiGlobals| build_ui(globals, ui_tx, answer_tx),
         UI_START_TIMEOUT,
     )
     .map_err(|e| AppError::Startup(format!("界面线程：{e}")))?;
@@ -144,7 +171,16 @@ pub fn run(opts: ControllerOpts) -> Result<(), AppError> {
     let outcome = runtime.block_on(with_ui_teardown(
         &host,
         TEARDOWN_BOUND,
-        flow(opts, ticket, pins, &host, handoff, gpu, decoder_build),
+        flow(
+            opts,
+            ticket,
+            pins,
+            answers,
+            &host,
+            handoff,
+            gpu,
+            decoder_build,
+        ),
     ));
     // 运行时收尾不无限期等后台阻塞任务：握着解码器预建线程句柄的那条
     // （限时放弃后仍在跑）可能比会话活得久，进程的退出不能被它拖住。
@@ -156,10 +192,14 @@ pub fn run(opts: ControllerOpts) -> Result<(), AppError> {
 /// 等离开条件。`gpu` 就是窗口所用（`run` 里挑好）的那块渲染 GPU：解码器
 /// 也建在它上面，一个主控端只有一块 D3D11 设备（界面线程只从它读适配器
 /// LUID，共享安全）。
+// 签名是任务定的：参数表加上公钥告警的答案通道后超过 clippy 的默认上限
+// （与核心的 connect_controller_within 同一处理）。
+#[allow(clippy::too_many_arguments)]
 async fn flow(
     opts: ControllerOpts,
     ticket: Ticket,
     pins: Option<(&PinStore, &str)>,
+    answers: tokio::sync::mpsc::UnboundedReceiver<PinAnswer>,
     host: &UiHost,
     handoff: UiHandoff,
     gpu: Gpu,
@@ -171,24 +211,69 @@ async fn flow(
         queue,
         view,
     } = handoff;
-    // 3. 中继模式跟着票据走；这一侧不接受入站连接。
+    // 3. 中继模式跟着票据走；这一侧不接受入站连接。节点私钥（Task 14）给
+    //    端点一个跨重启的身份——被控端把它 pin 在这台机器的公钥上；读不出
+    //    来换新了就记一句：这台机器的身份变了。
+    let node_key = crate::controlled::load_node_key()?;
+    if node_key.replaced_unreadable {
+        tracing::warn!("节点密钥读不出来，已换成新的：这台机器的身份变了");
+    }
     let node = build_endpoint(&EndpointConfig {
         relay: relay_mode_for(&ticket),
         bind: None,
         accept: false,
-        secret_key: None,
+        secret_key: Some(node_key.key),
     })
     .await
     .map_err(|e| AppError::Startup(format!("建立端点：{e}")))?;
 
-    // 5. t0 紧贴 connect_controller——FIRST_FRAME 的起点与基准的 first_frame_ms 一致。
+    // 4. t0 紧贴连接——FIRST_FRAME 的起点与基准的 first_frame_ms 一致。
     let t0 = monotonic_ns();
     let capabilities = Capabilities {
         codecs: vec![Codec::H264.as_u8()],
         max_width: 3840,
         max_height: 2160,
     };
-    let session = match connect_controller(&node, &ticket, capabilities, 0, pins).await {
+    // 5. 连接换成“先问再信”：被控端出示的公钥与 pin 记录不符时
+    //    （IdentityChanged），connect_trusting_new_key 把两个公钥摆到窗口的
+    //    模态告警里等人回答（60 s）——“信任并连接”把新公钥记进 pin 再连
+    //    一次；“取消”、超时、`--no-pin` 都原样返回错误。申请的权限来自
+    //    命令行（opts.permission）；对方确认授权时状态行先说一声。
+    let authorizing = |window: &StreamWindowHandle| {
+        let window = window.clone();
+        move || window.set_status("对方正在确认授权…".into())
+    };
+    let outcome = connect_trusting_new_key(
+        || {
+            let (node, ticket, caps, window) = (
+                node.clone(),
+                ticket.clone(),
+                capabilities.clone(),
+                window.clone(),
+            );
+            async move {
+                connect_controller_report(
+                    &node,
+                    &ticket,
+                    caps,
+                    opts.permission,
+                    pins,
+                    authorizing(&window),
+                )
+                .await
+            }
+        },
+        pins,
+        answers,
+        {
+            let window = window.clone();
+            move |text| window.set_pin_alert_text(text)
+        },
+    )
+    .await;
+    // 人没来得及回答（60 秒）时告警还挂着：不管怎么结束都先收起来。
+    window.set_pin_alert_text(Default::default());
+    let session = match outcome {
         Ok(session) => session,
         // 连接失败：状态行给用户看（IdentityChanged 会写出两个公钥，Busy 亦然），
         // 窗口留 3 s，然后带错误退出。预建的解码器没人要了：句柄就地丢弃
@@ -202,13 +287,32 @@ async fn flow(
         }
     };
     let session = Arc::new(session);
+    // 能不能控制看被控端给的，不看自己要的。
+    let control = session.permission() == yq_core::protocol::permission::CONTROL;
+    if !control {
+        tracing::info!("只读会话：被控端只允许观看");
+    }
     // 裁决 R34：连接一建立就打印 `CONNECTED` 并立刻刷新（冒烟测试等这一行
     // 确认建链，不猜固定宽限）；标准输出只承载协议行
     // （TICKET / CONNECTED / FIRST_FRAME）。
     println!("CONNECTED");
     let _ = std::io::stdout().flush();
 
-    // 6. 按协商出的编码尺寸调整窗口，建解码器和 presenter，启动接收管线。
+    // 可控制会话开输入通道（Task 4 的 open_input 在核心里也拒绝只读会话，
+    // 这里按 control 判断：只读会话从源头就没有输入流）。`input` 原件留给
+    // 下面的 drive_receiver，交给界面线程的那一份在窗口接线里克隆。
+    let input = if control {
+        Some(
+            session
+                .open_input()
+                .await
+                .map_err(|e| AppError::Startup(format!("打开输入通道：{e}")))?,
+        )
+    } else {
+        None
+    };
+
+    // 按协商出的编码尺寸调整窗口，建解码器和 presenter，启动接收管线。
     let welcome = session.welcome();
     let (width, height) = (welcome.width, welcome.height);
     window.set_physical_size(width as u32, height as u32);
@@ -256,19 +360,113 @@ async fn flow(
         ReceiverConfig::default(),
     )
     .map_err(|e| AppError::Startup(format!("接收管线：{e}")))?;
-    window.set_status("已连接，等待第一帧…".into());
+    // 连接成功后的状态行按权限写：只读会话明说。
+    window.set_status(if control {
+        "已连接，等待第一帧…".into()
+    } else {
+        "已连接（只读），等待第一帧…".into()
+    });
 
-    // 7/8. 驱动接收管线直到离开；join 的结果在这里决定退出码。
+    // 窗口接线（一次排到界面线程上）：采集面开关与只读标记、输入采集、
+    // 工具栏面板、断开按钮。剪贴板开关的 watch 默认关着（Task 5 的同步在
+    // 开关打开那一刻取基线，会话之前剪贴板里的内容不会被发出去）；可控制
+    // 会话在下面把开关打开。`input` 与 `session` 交给闭包的都是克隆的那份。
+    let (disconnect_tx, disconnect) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (clipboard_tx, clipboard_rx) = tokio::sync::watch::channel(false);
+    let runtime = tokio::runtime::Handle::current();
+    let sink = input
+        .clone()
+        .map(|input| Arc::new(input) as Arc<dyn InputSink>);
+    let ui_session = Arc::clone(&session);
+    let ui_clipboard_tx = clipboard_tx.clone();
+    window.with_component(move |ui| {
+        ui.set_input_enabled(control);
+        ui.set_read_only(!control);
+        let capture = sink.map(|sink| Rc::new(RefCell::new(Capture::new(sink))));
+        if let Some(capture) = &capture {
+            crate::stream_input::attach(ui, Rc::clone(capture));
+        }
+        let weak = ui.as_weak();
+        let remote = ui_session.clone();
+        crate::stream_panel::attach_panel(
+            ui,
+            Rc::new(RefCell::new(PanelState {
+                control,
+                ..PanelState::default()
+            })),
+            Rc::new(move |on: bool| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.window().set_fullscreen(on);
+                }
+            }),
+            // 文字框发出去的文字由 attach_panel 交给采集（它编序号、切段）。
+            capture.clone(),
+            // 全屏和文字由 attach_panel 自己接走，这里只收剪贴板开关。
+            Rc::new(RefCell::new(move |effect: Effect| match effect {
+                Effect::Fullscreen(_) | Effect::SendText(_) => {}
+                Effect::ClipboardSync(on) => {
+                    let _ = ui_clipboard_tx.send(on);
+                    let remote = remote.clone();
+                    runtime.spawn(async move {
+                        if let Err(error) = remote.set_clipboard_sync(on).await {
+                            tracing::warn!(error = %error, "剪贴板开关没有送到被控端");
+                        }
+                    });
+                }
+            })),
+        );
+        let weak = ui.as_weak();
+        ui.on_disconnect(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_notice("正在断开…".into());
+            }
+            let _ = disconnect_tx.send(());
+        });
+    });
+
+    // 剪贴板同步，只在可控制会话里：本机剪贴板 ↔ 会话的三件套，然后把
+    // 开关打开（基线取在打开那一刻，并告诉被控端也开始同步）。
+    let mut clipboard_tasks = Vec::new();
+    if control {
+        let (outgoing_tx, outgoing_rx) = tokio::sync::mpsc::channel(16);
+        let (incoming_tx, incoming_rx) = tokio::sync::mpsc::channel(16);
+        clipboard_tasks.push(tokio::spawn(yq_core::clipboard::run_clipboard_sync(
+            Box::new(WinClipboard::new()),
+            outgoing_tx,
+            incoming_rx,
+            clipboard_rx,
+        )));
+        clipboard_tasks.push(tokio::spawn(yq_core::clipboard::send_controller_clipboard(
+            outgoing_rx,
+            Arc::clone(&session),
+        )));
+        clipboard_tasks.push(tokio::spawn(
+            yq_core::clipboard::receive_controller_clipboard(Arc::clone(&session), incoming_tx),
+        ));
+        let _ = clipboard_tx.send(true);
+        if let Err(error) = session.set_clipboard_sync(true).await {
+            tracing::warn!(error = %error, "无法告诉被控端开始同步剪贴板");
+        }
+    }
+
+    // 驱动接收管线直到离开；join 的结果在这里决定退出码。
     let mut gone = host.gone();
+    let mut wiring = Control { input, disconnect };
     let end = drive_receiver(
         &session,
         receiver,
         &window,
         &mut gone,
+        &mut wiring,
         t0,
         opts.exit_after_first_frame,
     )
     .await;
+    // 剪贴板三件套随会话收：abort 让它们立刻停下来（通道关闭后它们自己也
+    // 会退出，这里只是不等下一轮轮询）。
+    for task in clipboard_tasks {
+        task.abort();
+    }
 
     // 收尾：`ControllerSession` 没有 close()——关掉本端端点（连带关掉与被控
     // 端的连接），被控端会看到连接结束并走它自己的收尾。限时内没关上只记
@@ -287,18 +485,30 @@ async fn flow(
             Ok(())
         }
         ReceiverEnd::UiGone => Ok(()),
+        // 断开也是用户要走的路：与窗口关闭同样干净地结束。
+        ReceiverEnd::Disconnected => Ok(()),
         // 窗口马上随进程关闭，状态行写了也没人能读到。
         ReceiverEnd::ConnectionEnded => Ok(()),
         ReceiverEnd::Failed(reason) => Err(AppError::Stream(reason)),
     }
 }
 
-/// 接收管线的四种结束方式。
+/// 会话的输入通道和窗口回调交给 `drive_receiver` 的东西。
+struct Control {
+    /// 只读会话没有。
+    input: Option<InputSender>,
+    /// 工具栏的“断开”按钮。
+    disconnect: tokio::sync::mpsc::UnboundedReceiver<()>,
+}
+
+/// 接收管线的五种结束方式。
 enum ReceiverEnd {
     /// 首帧已确认渲染，参数是 `(render_done_ns - t0) / 1e6`。
     FirstFrame(f64),
     /// 窗口被关（界面线程退出）。
     UiGone,
+    /// 用户点了工具栏的“断开”。
+    Disconnected,
     /// 连接结束、管线干净收场。
     ConnectionEnded,
     /// 管线自己放弃：非 0 退出（`AppError::Stream`）。
@@ -306,9 +516,9 @@ enum ReceiverEnd {
 }
 
 /// 驱动接收管线（所有者持有句柄）：统计浮层每 200 ms 刷新；等“界面关闭 /
-/// 会话断开 / 管线自己停了 / 首帧”里最早的一件。离开后由所有者按收尾顺序
-/// 自己执行 `stop()` → 有界 `join()`；join 报 Err（或限时内没停）按管线失败
-/// 以非 0 退出（`AppError::Stream`），干净收场按离开原因结束。
+/// 会话断开 / 管线自己停了 / 首帧 / 断开按钮”里最早的一件。离开后由所有者
+/// 按收尾顺序自己执行 `stop()` → 有界 `join()`；join 报 Err（或限时内没停）
+/// 按管线失败以非 0 退出（`AppError::Stream`），干净收场按离开原因结束。
 ///
 /// 统计与首帧用句柄的 watch 克隆，等待期间句柄不参与任何调用；“管线自己
 /// 停了”在统计 tick 里用 [`ReceiverHandle::running`] 察觉（对端断开后的止损、
@@ -318,16 +528,19 @@ async fn drive_receiver(
     receiver: ReceiverHandle,
     window: &StreamWindowHandle,
     gone: &mut watch::Receiver<bool>,
+    control: &mut Control,
     t0: u64,
     exit_after_first_frame: bool,
 ) -> ReceiverEnd {
     let mut snapshot = receiver.snapshot.clone();
     let mut first = receiver.first_frame.clone();
     let mut stats_ticker = tokio::time::interval(STATS_INTERVAL);
+    let mut disconnect_open = true;
 
     enum Leaving {
         FirstFrame(f64),
         UiGone,
+        UserDisconnect,
         ConnectionClosed,
         ReceiverStopped,
     }
@@ -340,9 +553,25 @@ async fn drive_receiver(
         tokio::select! {
             _ = gone.changed() => break Leaving::UiGone,
             _ = session.wait_closed() => break Leaving::ConnectionClosed,
+            answer = control.disconnect.recv(), if disconnect_open => {
+                match answer {
+                    Some(()) => break Leaving::UserDisconnect,
+                    // The window is gone and took its sender with it: stop asking.
+                    None => disconnect_open = false,
+                }
+            }
             _ = stats_ticker.tick() => {
                 let snap = snapshot.borrow_and_update().clone();
                 window.set_stats(format_stats(&snap));
+                window.set_panel_text(format_panel(&panel_numbers(
+                    &snap,
+                    &session.connection_info(),
+                )));
+                window.set_notice(if snap.awaiting_keyframe {
+                    "画面中断，等待恢复…".into()
+                } else {
+                    String::new()
+                });
                 if !receiver.running() {
                     break Leaving::ReceiverStopped;
                 }
@@ -360,11 +589,21 @@ async fn drive_receiver(
         reason = match &leaving {
             Leaving::FirstFrame(_) => "first frame",
             Leaving::UiGone => "window closed",
+            Leaving::UserDisconnect => "disconnect button",
             Leaving::ConnectionClosed => "connection ended",
             Leaving::ReceiverStopped => "receiver stopped",
         },
         "leave condition reached; tearing down"
     );
+
+    // 让被控端把还按着的键和鼠标键都松开；会话随后就关了。
+    if let Some(input) = &control.input {
+        let _ = input.send(InputEvent {
+            seq: u32::MAX,
+            t_ns: monotonic_ns(),
+            kind: InputKind::ReleaseAll,
+        });
+    }
 
     // 收尾顺序（brief）：`stop()` → 有界 `join()`。Err（含超时）一律按管线
     // 失败处理；干净收场按离开原因结束。
@@ -375,6 +614,7 @@ async fn drive_receiver(
     match leaving {
         Leaving::FirstFrame(past_ms) => ReceiverEnd::FirstFrame(past_ms),
         Leaving::UiGone => ReceiverEnd::UiGone,
+        Leaving::UserDisconnect => ReceiverEnd::Disconnected,
         Leaving::ConnectionClosed | Leaving::ReceiverStopped => ReceiverEnd::ConnectionEnded,
     }
 }
@@ -425,12 +665,37 @@ fn format_stats(snapshot: &ReceiverSnapshot) -> String {
     text
 }
 
-/// 界面线程上建串流窗口：640×360、“连接中…”、显示，然后在窗口上创建
-/// [`VideoView`]（渲染通知每窗口只能注册一次，`slint::Window` 只在界面线程
-/// 有效），把设备/队列克隆和视图一起交回所有者线程。
+/// 统计面板的数：接收快照和连接信息各取一半。
+fn panel_numbers(snapshot: &ReceiverSnapshot, info: &ConnectionInfo) -> PanelNumbers {
+    PanelNumbers {
+        path: match info.path {
+            PathKind::Direct => "直连",
+            PathKind::Relay => "中继",
+            PathKind::Unknown => "未知",
+        },
+        rtt_ms: info.rtt_ms,
+        lost_fraction: info.lost_fraction,
+        decoded_bytes_per_sec: snapshot.decoded_bytes_per_sec,
+        fps: snapshot.fps,
+        glass_to_glass_p50_ns: snapshot.glass_to_glass_p50_ns,
+        capture_to_recv_p50_ns: snapshot.capture_to_recv_p50_ns,
+        decode_p50_ns: snapshot.decode_p50_ns,
+        render_p50_ns: snapshot.render_p50_ns,
+        late: snapshot.report.late,
+        dropped_stale: snapshot.report.dropped_stale,
+        last_seq: snapshot.last_seq,
+    }
+}
+
+/// 界面线程上建串流窗口：640×360、“连接中…”、显示，先接好公钥告警的
+/// 两个按钮（告警可能在连接阶段就弹出来，所以要在交回句柄之前接好），
+/// 然后在窗口上创建 [`VideoView`]（渲染通知每窗口只能注册一次，
+/// `slint::Window` 只在界面线程有效），把设备/队列克隆和视图一起交回
+/// 所有者线程。
 fn build_ui(
     globals: &UiGlobals,
     ui_tx: std::sync::mpsc::Sender<UiHandoff>,
+    answer_tx: tokio::sync::mpsc::UnboundedSender<PinAnswer>,
 ) -> Result<Box<dyn UiHandle>, String> {
     let window = StreamWindowHandle::new().map_err(|e| format!("创建串流窗口失败：{e}"))?;
     window.set_physical_size(640, 360);
@@ -438,6 +703,23 @@ fn build_ui(
     window
         .show()
         .map_err(|e| format!("显示串流窗口失败：{e}"))?;
+
+    // 公钥告警的两个按钮只把答案投进通道并收起告警；连接流程那边等答案。
+    let weak = window.component();
+    let trust = answer_tx.clone();
+    window.on_trust_key(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.set_pin_alert_text(Default::default());
+        }
+        let _ = trust.send(PinAnswer::Trust);
+    });
+    let weak = window.component();
+    window.on_cancel_key(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.set_pin_alert_text(Default::default());
+        }
+        let _ = answer_tx.send(PinAnswer::Cancel);
+    });
 
     let weak = window.component();
     let show_frame = move |img: slint::Image| {
@@ -471,4 +753,32 @@ fn build_ui(
         view: Box::new(view),
     });
     Ok(Box::new(HideStreamWindowOnShutdown { hide }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_panel_takes_its_numbers_from_the_snapshot_and_the_connection() {
+        let mut snapshot = ReceiverSnapshot::default();
+        snapshot.report.late = 2;
+        snapshot.report.dropped_stale = 3;
+        snapshot.decoded_bytes_per_sec = 5_000_000;
+        snapshot.last_seq = 1234;
+        let info = ConnectionInfo {
+            path: PathKind::Relay,
+            rtt_ms: Some(42.0),
+            lost_fraction: Some(0.01),
+        };
+        let numbers = panel_numbers(&snapshot, &info);
+        assert_eq!(numbers.path, "中继");
+        assert_eq!(numbers.rtt_ms, Some(42.0));
+        assert_eq!(
+            (numbers.late, numbers.dropped_stale, numbers.last_seq),
+            (2, 3, 1234)
+        );
+        assert_eq!(numbers.decoded_bytes_per_sec, 5_000_000);
+        assert!(format_panel(&numbers).contains("往返        42.00 ms"));
+    }
 }

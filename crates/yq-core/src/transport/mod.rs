@@ -4,6 +4,7 @@ pub mod controlled;
 pub mod controller;
 pub mod endpoint;
 pub mod keys;
+pub mod pin_alert;
 pub mod priority;
 
 pub use controlled::Incoming;

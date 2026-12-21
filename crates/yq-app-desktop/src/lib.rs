@@ -72,6 +72,15 @@ pub struct ControlledArgs {
     pub auto_accept: String,
 }
 
+/// 主控端向被控端申请的权限。
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionArg {
+    /// 只看。
+    View,
+    /// 看并操作。
+    Control,
+}
+
 /// `controller` 子命令的参数。
 #[derive(clap::Args, Debug)]
 pub struct ControllerArgs {
@@ -83,6 +92,10 @@ pub struct ControllerArgs {
     /// 首帧解码后打印 `FIRST_FRAME <毫秒>` 并退出（只给冒烟测试用）。
     #[arg(long)]
     pub exit_after_first_frame: bool,
+    /// 向被控端申请的权限：`view`（只看）或 `control`（看并操作）。能不能
+    /// 控制以被控端实际授予的为准。
+    #[arg(long, value_enum, default_value_t = PermissionArg::Control)]
+    pub permission: PermissionArg,
 }
 
 /// 被控端校验后的选项。
@@ -102,6 +115,8 @@ pub struct ControllerOpts {
     pub ticket: String,
     pub no_pin: bool,
     pub exit_after_first_frame: bool,
+    /// 申请的权限（协议常量）；能不能控制看会话授予的。
+    pub permission: u8,
 }
 
 impl TryFrom<ControlledArgs> for ControlledOpts {
@@ -144,6 +159,10 @@ impl From<ControllerArgs> for ControllerOpts {
             ticket: args.ticket,
             no_pin: args.no_pin,
             exit_after_first_frame: args.exit_after_first_frame,
+            permission: match args.permission {
+                PermissionArg::View => yq_core::protocol::permission::VIEW,
+                PermissionArg::Control => yq_core::protocol::permission::CONTROL,
+            },
         }
     }
 }
