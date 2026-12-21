@@ -133,6 +133,7 @@ async fn accept_and_send(args: &ControlledArgs) -> Result<(), String> {
         relay: RelayOpt::Disabled,
         bind: Some(bind),
         accept: true,
+        secret_key: None,
     })
     .await
     .map_err(|e| format!("building the endpoint: {e}"))?;

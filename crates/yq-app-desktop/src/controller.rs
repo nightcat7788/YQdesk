@@ -176,6 +176,7 @@ async fn flow(
         relay: relay_mode_for(&ticket),
         bind: None,
         accept: false,
+        secret_key: None,
     })
     .await
     .map_err(|e| AppError::Startup(format!("建立端点：{e}")))?;

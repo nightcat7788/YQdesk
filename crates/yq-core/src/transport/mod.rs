@@ -3,6 +3,7 @@
 pub mod controlled;
 pub mod controller;
 pub mod endpoint;
+pub mod keys;
 pub mod priority;
 
 pub use controlled::Incoming;
@@ -11,3 +12,4 @@ pub use controller::AUTHORIZE_WAIT;
 pub use endpoint::{
     EndpointConfig, NodeEndpoint, ONLINE_TIMEOUT, RelayOpt, TransportError, build_endpoint,
 };
+pub use keys::{KeyStoreError, NodeKey, SecretStore, load_or_create};

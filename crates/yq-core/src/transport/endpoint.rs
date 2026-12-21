@@ -3,7 +3,7 @@
 use std::{net::SocketAddr, str::FromStr, time::Duration};
 
 use iroh::endpoint::{IdleTimeout, QuicTransportConfig, presets};
-use iroh::{Endpoint, EndpointAddr, RelayMode, RelayUrl};
+use iroh::{Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey};
 
 use crate::protocol::ALPN;
 
@@ -31,6 +31,10 @@ pub struct EndpointConfig {
     pub bind: Option<SocketAddr>,
     /// Register the YQdesk ALPN so the endpoint can accept inbound connections.
     pub accept: bool,
+    /// Node identity to reuse across restarts (see [`super::keys`]). `None`
+    /// (the default) keeps the old behaviour: a fresh key, and with it a
+    /// fresh node id, every run.
+    pub secret_key: Option<SecretKey>,
 }
 
 /// A bound endpoint together with its reported address.
@@ -76,6 +80,9 @@ pub async fn build_endpoint(cfg: &EndpointConfig) -> Result<NodeEndpoint, Transp
         .transport_config(transport)
         .bind_addr(bind)
         .map_err(|e| TransportError::Bind(e.to_string()))?;
+    if let Some(key) = &cfg.secret_key {
+        builder = builder.secret_key(key.clone());
+    }
 
     builder = match &cfg.relay {
         RelayOpt::Default => builder,

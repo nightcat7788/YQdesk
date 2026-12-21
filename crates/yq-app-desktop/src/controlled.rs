@@ -124,6 +124,7 @@ async fn flow(
         relay: opts.relay.clone(),
         bind: None,
         accept: true,
+        secret_key: None,
     })
     .await
     .map_err(|e| AppError::Startup(format!("建立端点：{e}")))?;

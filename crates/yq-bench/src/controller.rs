@@ -209,6 +209,7 @@ async fn session_run(
         relay: RelayOpt::Disabled,
         bind: None,
         accept: false,
+        secret_key: None,
     })
     .await
     .map_err(|e| format!("building the endpoint: {e}"))?;
