@@ -1,0 +1,88 @@
+# CI for YQdesk. Written against GitHub Actions as an assumption: there is
+# no remote yet, so nothing here has run — the first push is its first run,
+# and anything that fails there is fixed then, not hidden (no `continue-on-error`).
+#
+# Three jobs:
+#   core         yq-core wherever it is meant to build (tools/check.sh); on
+#                Ubuntu the parser fuzz runs ten times longer than the
+#                script's own million rounds.
+#   windows      everything, through tools/check.ps1 — the only system the
+#                platform crate, the bench and the app build on. Tests that
+#                need a desktop session or a GPU are `#[ignore]`d and do not
+#                run here; what they prove is measured on the reference
+#                machine and written up in docs/bench/.
+#   cross-target `cargo check` of yq-core for the other systems of the
+#                design (a desktop Linux, both Macs); Android and iOS need
+#                their own toolchains and are not attempted.
+
+name: ci
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  core:
+    name: yq-core on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check
+        shell: bash
+        run: bash tools/check.sh
+      - name: Longer fuzz
+        if: runner.os == 'Linux'
+        env:
+          YQ_FUZZ_ROUNDS: "10000000"
+        run: cargo test -p yq-core --test parse_fuzz
+
+  windows:
+    name: everything on Windows
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/check.ps1
+
+  cross-target:
+    name: yq-core checks for ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-13
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: check-${{ matrix.target }}
+      - run: cargo check -p yq-core --all-targets --features testutil --target ${{ matrix.target }}

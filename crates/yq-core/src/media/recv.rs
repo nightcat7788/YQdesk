@@ -15,7 +15,10 @@
 //!    each stream to its own read task. The stream wait races the stop
 //!    flag, so `stop()` lands even while parked on an idle connection.
 //! 2. **read task** (`tokio::spawn`, one per frame): `read_payload` under
-//!    `frame_deadline`. `read_payload` consumes the stream: the `RecvStream`
+//!    `frame_deadline` — or under `keyframe_deadline` for a keyframe, which
+//!    is never abandoned for being big: nothing after it can decode without
+//!    it and the next one would be just as large. `read_payload` consumes
+//!    the stream: the `RecvStream`
 //!    drops as soon as it returns, which sends STOP(0) and frees one of the
 //!    100 unidirectional stream slots iroh allows per connection — hoarding
 //!    streams would block the sender's `open_uni`. A complete frame goes
@@ -122,6 +125,12 @@ pub struct ReceiverConfig {
     /// How long one frame's payload may take to arrive; past it the frame is
     /// abandoned (`late`) and a keyframe is requested.
     pub frame_deadline: Duration,
+    /// How long a keyframe's payload may take to arrive instead: far longer
+    /// than [`ReceiverConfig::frame_deadline`], because a keyframe is never
+    /// abandoned for being big — nothing after it can decode without it and
+    /// the next one would be just as large. Waiting costs time, bounded by
+    /// this; it is the bound on cross-frame blocking.
+    pub keyframe_deadline: Duration,
     /// How often the report task sends [`ReceiverReport`] and refreshes the
     /// snapshot.
     pub report_interval: Duration,
@@ -131,6 +140,7 @@ impl Default for ReceiverConfig {
     fn default() -> Self {
         Self {
             frame_deadline: Duration::from_millis(60),
+            keyframe_deadline: Duration::from_secs(1),
             report_interval: Duration::from_millis(100),
         }
     }
@@ -658,6 +668,7 @@ async fn accept_task(
                     stream,
                     header_ns,
                     cfg.frame_deadline,
+                    cfg.keyframe_deadline,
                 ));
                 let mut reads = lock_shared(&pipeline.reads);
                 reads.retain(|handle| !handle.is_finished());
@@ -687,10 +698,18 @@ async fn read_task(
     stream: FrameStream,
     header_ns: u64,
     frame_deadline: Duration,
+    keyframe_deadline: Duration,
 ) {
     // FrameHeader 不带 Copy：read_payload 按值拿走整条流，头部先克隆出来
     let header = stream.header.clone();
-    let deadline = Instant::now() + frame_deadline;
+    // 关键帧不因大而作废：它之后的帧没有它都解不了，再要一条也一样大。
+    // 等它的代价只是时间，有自己的上界
+    let budget = if header.is_keyframe() {
+        keyframe_deadline
+    } else {
+        frame_deadline
+    };
+    let deadline = Instant::now() + budget;
     match stream.read_payload(deadline).await {
         Ok(data) => {
             let recv_done_ns = monotonic_ns();

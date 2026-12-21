@@ -30,7 +30,19 @@ use yq_core::transport::NodeEndpoint;
 
 pub use click::{ClickOpts, run_click};
 pub use first_frame::{FirstFrameOpts, run_first_frame};
-pub use stream::{Source, StreamOpts, run_stream};
+pub use stream::{Detail, Source, StreamOpts, run_stream};
+
+/// The bitrate a source's run defaults to when the command line names no
+/// `--bitrate-kbps`: the middle of the design's M8 band for the synthetic
+/// source (4K60 desktop content 50-150 Mbit/s; the MFT reads it once as a
+/// CBR padding budget only - plan C probe / Task 4 - so rich content is
+/// not held to it), plan A's 8000 otherwise.
+pub fn default_bitrate_kbps(source: Source) -> u32 {
+    match source {
+        Source::Synth => 80_000,
+        Source::Scene | Source::Desktop => 8_000,
+    }
+}
 
 /// The bench command line. `main.rs` only `Cli::parse()`s and hands the
 /// command over to [`run_command`].
@@ -74,11 +86,18 @@ pub struct StreamArgs {
     pub width: u16,
     #[arg(long, default_value_t = 1080)]
     pub height: u16,
-    #[arg(long, default_value_t = 8000)]
-    pub bitrate_kbps: u32,
-    /// What the capture films: the animated scene window or the desktop.
+    /// Encode bitrate; defaults per source ([`default_bitrate_kbps`]:
+    /// 8000, or the M8 middle 80000 for the synthetic source).
+    #[arg(long)]
+    pub bitrate_kbps: Option<u32>,
+    /// What the capture films: the animated scene window, the desktop, or
+    /// the synthetic source (the 4K path; no window is filmed).
     #[arg(long, value_enum, default_value_t = Source::Scene)]
     pub source: Source,
+    /// Entropy per frame of `--source synth` (ignored by the other
+    /// sources): plain is cheap content, rich is the 4K measurement's.
+    #[arg(long, value_enum, default_value_t = Detail::Rich)]
+    pub detail: Detail,
     /// Report file; defaults to docs/bench/reports/stream-<w>x<h>-<source>.json.
     #[arg(long)]
     pub out: Option<PathBuf>,
@@ -92,12 +111,18 @@ impl From<StreamArgs> for StreamOpts {
         let width = args.width;
         let height = args.height;
         let source = args.source;
+        let detail = args.detail;
         Self {
             seconds: args.seconds,
             width,
             height,
-            bitrate_kbps: args.bitrate_kbps,
+            // Unnamed: the source's default (8000, or M8's middle 80000
+            // for the synthetic 4K source).
+            bitrate_kbps: args
+                .bitrate_kbps
+                .unwrap_or_else(|| default_bitrate_kbps(source)),
             source,
+            detail,
             out: args.out.unwrap_or_else(|| {
                 PathBuf::from(format!(
                     "docs/bench/reports/stream-{width}x{height}-{}.json",
@@ -178,10 +203,15 @@ pub struct ControlledArgs {
     pub width: u16,
     #[arg(long, default_value_t = 1080)]
     pub height: u16,
-    #[arg(long, default_value_t = 8000)]
-    pub bitrate_kbps: u32,
+    /// Encode bitrate; defaults per source ([`default_bitrate_kbps`]).
+    #[arg(long)]
+    pub bitrate_kbps: Option<u32>,
     #[arg(long, value_enum, default_value_t = Source::Scene)]
     pub source: Source,
+    /// Entropy per frame of `--source synth` (ignored by the other
+    /// sources).
+    #[arg(long, value_enum, default_value_t = Detail::Rich)]
+    pub detail: Detail,
     /// Hidden: how many sequential controller connections to accept (the
     /// first-frame scenario reuses one process for all its runs).
     #[arg(long, hide = true, default_value_t = 1)]
@@ -235,7 +265,16 @@ pub fn run_command(command: Command) -> Result<i32, String> {
             let report = stream::run_stream(opts.clone())?;
             stream::print_table(&report);
             if opts.check {
-                match check_stream(&report, &BenchThresholds::default()) {
+                // The synthetic source is gated on the design's 4K exit
+                // condition (35 ms median on a synthetic source, section 8
+                // step 1) plus its p99/fps initial values - not on the
+                // 1080p gate the other sources run against.
+                let thresholds = if opts.source == Source::Synth {
+                    BenchThresholds::synth_4k()
+                } else {
+                    BenchThresholds::default()
+                };
+                match check_stream(&report, &thresholds) {
                     Ok(()) => Ok(0),
                     Err(misses) => {
                         for miss in misses {

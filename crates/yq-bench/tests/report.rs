@@ -169,3 +169,57 @@ fn a_run_whose_controller_window_is_not_cloaked_is_a_miss() {
     assert_eq!(misses.len(), 1, "{misses:?}");
     assert!(misses[0].contains("not cloaked"), "{misses:?}");
 }
+
+/// The synthetic 4K gate carries the design's exit-condition numbers
+/// (plan C Task 9): the 35 ms median from section 8's step 1, and the
+/// p99/fps initial values documented in the plan. The check must pass a
+/// report inside the bands, name a median miss, and name a p99 miss (a
+/// spiky stream whose median is fine but whose worst percentile blows the
+/// receiver's frame deadline).
+#[test]
+fn the_synth_4k_gate_uses_the_designs_numbers() {
+    let t = BenchThresholds::synth_4k();
+    assert_eq!(t.glass_to_glass_p50_ms, 35.0);
+    assert_eq!(t.glass_to_glass_p99_ms, 60.0);
+    assert_eq!(t.min_fps, 55.0);
+
+    let pass = report_with(&[("glass_to_glass_ms", 34.9), ("frame_interval_ms", 18.1)]);
+    assert_eq!(check_stream(&pass, &t), Ok(()));
+
+    let slow = report_with(&[("glass_to_glass_ms", 35.1), ("frame_interval_ms", 18.1)]);
+    let misses = check_stream(&slow, &t).unwrap_err();
+    assert!(
+        misses
+            .iter()
+            .any(|miss| miss.contains("exceeds the 35.0 ms threshold")),
+        "{misses:?}"
+    );
+
+    // A spiky stage: 90 samples at 30 ms and 10 at 70 ms. The median is
+    // fine, the 99th percentile is over the 60 ms the receiver's frame
+    // deadline already invalidates - the p99 line must fire, and alone.
+    let mut spiky = Samples::new();
+    for _ in 0..90 {
+        spiky.push(30.0);
+    }
+    for _ in 0..10 {
+        spiky.push(70.0);
+    }
+    let mut stages = Vec::new();
+    stages.push(StageStat::new("glass_to_glass_ms", "ms", &spiky));
+    let mut interval = Samples::new();
+    interval.push(18.1);
+    stages.push(StageStat::new("frame_interval_ms", "ms", &interval));
+    let spiky_report = Report {
+        title: "t".into(),
+        env: serde_json::Value::Null,
+        network_label: NETWORK_LABEL.into(),
+        stages,
+        notes: vec![],
+        // Plan B's field (its Task 16); every Report literal carries it.
+        extra: None,
+    };
+    let misses = check_stream(&spiky_report, &t).unwrap_err();
+    assert_eq!(misses.len(), 1, "{misses:?}");
+    assert!(misses[0].contains("p99"), "{misses:?}");
+}

@@ -17,6 +17,7 @@ use crate::capture_wgc::WgcCapture;
 use crate::decoder::MfDecoder;
 use crate::encoder::MfEncoder;
 use crate::gpu::{Gpu, pick_render_gpu};
+use crate::synth_capture::{SynthCapture, SynthDetail};
 
 /// The controlled side's media hardware: the render [`Gpu`], the desktop
 /// capture erased behind a trait object (`wgc` decides the concrete type),
@@ -48,6 +49,39 @@ pub fn controlled_media(
     } else {
         Box::new(DxgiCapture::new(&gpu, display_id)?)
     };
+    let encoder = MfEncoder::new(&gpu, codec, width, height, bitrate_kbps, gop)?;
+    Ok(ControlledMedia {
+        gpu,
+        capture,
+        encoder,
+    })
+}
+
+/// Builds the controlled side's media for a synthetic source (plan C
+/// Task 9): the encoder is exactly [`controlled_media`]'s; the "capture"
+/// is a [`SynthCapture`] drawing deterministic `width x height` BGRA
+/// frames at `fps` with `detail`'s entropy, on the same GPU as the
+/// encoder. No desktop session and no window are involved: this is the
+/// 4K path a machine without a 4K panel can still measure end to end
+/// (design section 8, 验证硬件的限制). The reported display id is 0,
+/// matching [`controlled_media`]'s DXGI default.
+pub fn controlled_media_synth(
+    codec: Codec,
+    width: u16,
+    height: u16,
+    bitrate_kbps: u32,
+    gop: u32,
+    detail: SynthDetail,
+    fps: u32,
+) -> Result<ControlledMedia, PlatformError> {
+    let gpu = pick_render_gpu()?;
+    let capture: Box<dyn Capture> = Box::new(SynthCapture::new(
+        &gpu,
+        u32::from(width),
+        u32::from(height),
+        fps,
+        detail,
+    )?);
     let encoder = MfEncoder::new(&gpu, codec, width, height, bitrate_kbps, gop)?;
     Ok(ControlledMedia {
         gpu,
