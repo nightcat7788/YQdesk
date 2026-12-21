@@ -1007,9 +1007,13 @@ async fn snapshot_carries_stage_medians_and_bitrate() {
         ReceiverConfig::default(),
     )
     .unwrap();
+    // 与邻居一样按 16 ms 一帧地喂：洪发会把开头的关键帧在解码线程第一次取帧
+    // 之前挤掉（槽容量 1），此后再无关键帧，快照永远填不上。
     send(&remote, 1, true).await;
+    tokio::time::sleep(Duration::from_millis(16)).await;
     for seq in 2..=40u64 {
         send(&remote, seq, false).await;
+        tokio::time::sleep(Duration::from_millis(16)).await;
     }
     // 报告任务每 100 ms 刷一次快照；等到分环延迟和码率都填上为止，最多 5 秒。
     let deadline = Instant::now() + Duration::from_secs(5);
