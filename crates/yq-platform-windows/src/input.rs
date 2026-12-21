@@ -31,9 +31,11 @@
 //! button is forgotten as held only once its releasing event was actually
 //! inserted; a press that was not inserted is never remembered. The same
 //! holds for a `Text` pair's Unicode key-down: a send that stopped between
-//! the down and the up leaves the unit recorded as pending, so the next
-//! [`InputInjector::release_all`] lifts it. [`InputInjector::release_all`]
-//! reports a partial send as an error and
+//! the down and the up leaves the unit recorded as pending, for the next
+//! [`InputInjector::release_all`] to lift — and the next `Text` event
+//! lifts it before its own pairs, so the slot never forgets a unit it is
+//! about to replace. [`InputInjector::release_all`] reports a partial send
+//! as an error and
 //! keeps every release that did not go through in the record, so the next
 //! `release_all` plans exactly what the machine is still holding and the
 //! caller's retry can actually recover.
@@ -354,15 +356,23 @@ fn plan(event: &InputKind, pressed: &Pressed) -> Vec<(INPUT, Applied)> {
             }
             out
         }
-        InputKind::Text(text) => text
-            .encode_utf16()
-            .flat_map(|unit| {
+        InputKind::Text(text) => {
+            // A `Text` planned while a previous pair's unit is still pending
+            // lifts that unit first: its key-down was inserted, its key-up
+            // never was, and this plan's own pairs would overwrite the slot
+            // and leave it stuck down.
+            let mut out = Vec::new();
+            if let Some(unit) = pressed.unicode_down {
+                out.push((unicode_event(unit, true), Applied::UnicodeUp));
+            }
+            out.extend(text.encode_utf16().flat_map(|unit| {
                 [
                     (unicode_event(unit, false), Applied::UnicodeDown(unit)),
                     (unicode_event(unit, true), Applied::UnicodeUp),
                 ]
-            })
-            .collect(),
+            }));
+            out
+        }
         // 开关本身不注入任何东西；注入器在 inject 里记下模式。
         InputKind::PointerMode { .. } => Vec::new(),
         // A delta that arrived after relative mode had ended.
@@ -902,6 +912,35 @@ mod tests {
         let release = release_all_plan(&held);
         let held = held_after(&held, &release, 0);
         assert_eq!(held.unicode_down, Some('中' as u16));
+    }
+
+    /// A `Text` planned while a previous pair's unit is still pending plans
+    /// that unit's lift first: its key-down was inserted and its key-up
+    /// never was, and the new pairs would otherwise overwrite the slot and
+    /// leave it stuck down.
+    #[test]
+    fn a_text_planned_over_a_pending_unit_lifts_it_first() {
+        let held0 = Pressed::default();
+        let planned = super::plan(&InputKind::Text("中".into()), &held0);
+        // The send stopped between the down and the up: 中 stays pending.
+        let held = held_after(&held0, &planned, 1);
+        // The next Text plans the pending unit's lift before its own pair.
+        let next = super::plan(&InputKind::Text("a".into()), &held);
+        assert_eq!(next.len(), 3);
+        let (scan, flags, _) = keyboard(&next[0].0);
+        assert_eq!(scan, '中' as u16);
+        assert!(flags & KEYEVENTF_UNICODE.0 != 0);
+        assert!(flags & KEYEVENTF_KEYUP.0 != 0);
+        // Fully inserted: the pending unit was lifted and the complete new
+        // pair records nothing.
+        let held = held_after(&held, &next, next.len());
+        assert_eq!(held.unicode_down, None);
+        // The new send stops after the lift and its own down: the slot then
+        // holds the new unit alone.
+        let held = held_after(&held0, &planned, 1);
+        let next = super::plan(&InputKind::Text("a".into()), &held);
+        let held = held_after(&held, &next, 2);
+        assert_eq!(held.unicode_down, Some('a' as u16));
     }
 
     #[test]
