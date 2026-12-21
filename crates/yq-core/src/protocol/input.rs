@@ -125,7 +125,7 @@ pub fn encode_input(event: &InputEvent) -> Result<Vec<u8>, WireError> {
 /// prefix above [`INPUT_MAX_LEN`] is [`FrameError::TooLarge`]; a right-sized
 /// body that does not decode is [`FrameError::Unknown`].
 pub fn decode_input(frame: &[u8]) -> Result<InputEvent, FrameError> {
-    split_bounded_frame(frame, INPUT_MAX_LEN)
+    unframe::<INPUT_MAX_LEN, _>(frame)
 }
 
 pub fn encode_clipboard(msg: &ClipboardMessage) -> Result<Vec<u8>, WireError> {
@@ -135,7 +135,7 @@ pub fn encode_clipboard(msg: &ClipboardMessage) -> Result<Vec<u8>, WireError> {
 /// Decodes one in-hand clipboard frame, with the same error mapping as
 /// [`decode_input`] against [`CLIPBOARD_MAX_LEN`].
 pub fn decode_clipboard(frame: &[u8]) -> Result<ClipboardMessage, FrameError> {
-    split_bounded_frame(frame, CLIPBOARD_MAX_LEN)
+    unframe::<CLIPBOARD_MAX_LEN, _>(frame)
 }
 
 /// Prepends the `[u32 little-endian length]` prefix to a bincode body.
@@ -149,19 +149,19 @@ fn framed(body: &[u8]) -> Vec<u8> {
 /// Splits one in-hand `[u32 little-endian length][bincode body]` frame and
 /// decodes its body. Shared by [`decode_input`] and [`decode_clipboard`];
 /// see [`decode_input`] for the error mapping.
-fn split_bounded_frame<T: DeserializeOwned>(frame: &[u8], max_len: usize) -> Result<T, FrameError> {
+fn unframe<const MAX_LEN: usize, T: DeserializeOwned>(frame: &[u8]) -> Result<T, FrameError> {
     let Some((len_bytes, body)) = frame.split_first_chunk::<4>() else {
         return Err(FrameError::Closed);
     };
     let len = u32::from_le_bytes(*len_bytes) as usize;
-    if len > max_len {
+    if len > MAX_LEN {
         return Err(FrameError::TooLarge);
     }
     if body.len() != len {
         return Err(FrameError::Closed);
     }
     // The full body is in hand; a decode failure means an unknown message.
-    decode(body).map_err(|_| FrameError::Unknown)
+    decode::<MAX_LEN, _>(body).map_err(|_| FrameError::Unknown)
 }
 
 /// Reads one length-prefixed body of at most `max_len` bytes. Shared by
@@ -202,7 +202,7 @@ pub async fn read_input(recv: &mut RecvStream) -> Result<InputEvent, FrameError>
     let body = read_bounded_frame(recv, INPUT_MAX_LEN).await?;
     // The body was read to its declared length; a decode failure means an
     // unknown event.
-    decode(&body).map_err(|_| FrameError::Unknown)
+    decode::<INPUT_MAX_LEN, _>(&body).map_err(|_| FrameError::Unknown)
 }
 
 pub async fn write_input(
@@ -225,7 +225,7 @@ pub async fn write_input(
 
 pub async fn read_clipboard(recv: &mut RecvStream) -> Result<ClipboardMessage, FrameError> {
     let body = read_bounded_frame(recv, CLIPBOARD_MAX_LEN).await?;
-    decode(&body).map_err(|_| FrameError::Unknown)
+    decode::<CLIPBOARD_MAX_LEN, _>(&body).map_err(|_| FrameError::Unknown)
 }
 
 pub async fn write_clipboard(

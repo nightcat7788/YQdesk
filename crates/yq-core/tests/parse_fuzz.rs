@@ -1,0 +1,321 @@
+//! Every parser of network data, fed random and mutated input from a fixed
+//! seed: none of them may panic, hang or allocate by an attacker's say-so.
+//!
+//! The default round count keeps the whole file under two seconds in the
+//! gate; CI raises it with `YQ_FUZZ_ROUNDS` (see `.github/workflows/ci.yml`).
+//! Each parser gets pure random bytes and honest messages that are mutated
+//! in the ways a broken or hostile peer produces: a flipped bit, a
+//! truncation, trailing bytes, and a length prefix that lies in either
+//! direction.
+use std::time::Instant;
+
+use iroh::SecretKey;
+use yq_core::protocol::{
+    CONTROL_MAX_LEN, ClipboardMessage, Codec, ControlMessage, FRAME_HEADER_LEN, FrameHeader,
+    InputEvent, InputKind, MouseButton, MoveDatagram, ReceiverReport, SenderStats,
+    decode_clipboard, decode_control, decode_input, decode_move_datagram, encode_clipboard,
+    encode_control, encode_input, encode_move_datagram, wire::decode,
+};
+use yq_core::ticket::{TICKET_TTL, Ticket, new_ticket};
+
+/// Rounds per parser in this run: the default, or `YQ_FUZZ_ROUNDS` when it
+/// parses to a positive number.
+fn rounds() -> usize {
+    std::env::var("YQ_FUZZ_ROUNDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|rounds: &usize| *rounds > 0)
+        .unwrap_or(50_000)
+}
+
+/// SplitMix64: tiny, public domain, the same on every platform — the
+/// generator the impaired link uses too.
+struct Rng(u64);
+
+impl Rng {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0x0BF5_8476_D1CE_4E5B);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next_u64() % n as u64) as usize
+    }
+
+    fn byte(&mut self) -> u8 {
+        (self.next_u64() >> 24) as u8
+    }
+
+    fn bytes(&mut self, max_len: usize) -> Vec<u8> {
+        (0..self.below(max_len + 1)).map(|_| self.byte()).collect()
+    }
+
+    /// One of the four mutations, applied in place.
+    fn mutate(&mut self, bytes: &mut Vec<u8>) {
+        match self.below(5) {
+            0 if !bytes.is_empty() => {
+                let at = self.below(bytes.len());
+                bytes[at] ^= 1 << self.below(8);
+            }
+            1 => bytes.truncate(self.below(bytes.len() + 1)),
+            2 => bytes.extend(self.bytes(64)),
+            // A length prefix that lies: far too large, or short of the body.
+            3 if bytes.len() >= 4 => {
+                let lie: [u8; 4] = if self.below(2) == 0 {
+                    u32::MAX.to_le_bytes()
+                } else {
+                    (self.below(1 << 20) as u32).to_le_bytes()
+                };
+                bytes[..4].copy_from_slice(&lie);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Runs `probe` for `rounds` rounds from `seed`; the clock only reports.
+fn fuzz<T>(name: &str, seed: u64, mut probe: impl FnMut(&mut Rng) -> T) {
+    let rounds = rounds();
+    let mut rng = Rng(seed);
+    let started = Instant::now();
+    for _ in 0..rounds {
+        probe(&mut rng);
+    }
+    let per_micros = started.elapsed().as_micros() as f64 / rounds as f64;
+    println!("{name}: {rounds} rounds, {per_micros:.2} µs per round");
+}
+
+/// One length-prefixed frame to hand a parser: pure random bytes, an honest
+/// one, or an honest one with trailing bytes — and half the time mutated.
+fn mixed_frame(rng: &mut Rng, honest: &[Vec<u8>]) -> Vec<u8> {
+    let mut frame = match rng.below(3) {
+        0 => rng.bytes(80),
+        1 => honest[rng.below(honest.len())].clone(),
+        _ => {
+            let mut frame = honest[rng.below(honest.len())].clone();
+            frame.extend(rng.bytes(200));
+            frame
+        }
+    };
+    if rng.below(2) == 0 {
+        rng.mutate(&mut frame);
+    }
+    frame
+}
+
+#[test]
+fn control_messages_take_any_bytes() {
+    fuzz("wire::decode::<ControlMessage>", 0x5951_0001, |rng| {
+        let bytes = rng.bytes(200);
+        let _ = decode::<CONTROL_MAX_LEN, ControlMessage>(&bytes);
+    });
+}
+
+#[test]
+fn control_frames_take_broken_and_lying_input() {
+    let messages = [
+        ControlMessage::Ping { t1: 7 },
+        ControlMessage::KeyframeRequest { after_seq: 99 },
+        ControlMessage::ReceiverReport(ReceiverReport {
+            received: 300,
+            decoded: 290,
+            dropped_stale: 2,
+            late: 8,
+            last_decoded_seq: 299,
+        }),
+        ControlMessage::SenderStats(SenderStats {
+            target_bitrate_kbps: 8000,
+            encode_us_p50: 8000,
+            queue_us_p50: 1200,
+            sent_fps: 59.5,
+            dropped_unsent: 1,
+            uni_open_waits: 0,
+        }),
+    ];
+    let honest: Vec<Vec<u8>> = messages
+        .iter()
+        .map(|message| encode_control(message).expect("a test message encodes"))
+        .collect();
+    // "Never panics" is only worth something for a parser that is not simply
+    // refusing everything: the honest frames must come back as sent.
+    for (message, frame) in messages.iter().zip(&honest) {
+        assert_eq!(decode_control(frame).ok().as_ref(), Some(message));
+    }
+    fuzz("decode_control", 0x5951_0002, |rng| {
+        let frame = mixed_frame(rng, &honest);
+        let _ = decode_control(&frame);
+    });
+}
+
+#[test]
+fn frame_headers_take_any_27_bytes() {
+    fuzz("FrameHeader::decode", 0x5951_0003, |rng| {
+        let mut bytes = [0u8; FRAME_HEADER_LEN];
+        for byte in &mut bytes {
+            *byte = rng.byte();
+        }
+        let _ = FrameHeader::decode(&bytes);
+    });
+}
+
+#[test]
+fn tickets_take_random_text_and_mutated_tickets() {
+    let alphabet: &[u8] =
+        b"YQ1.0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_=/+ ";
+    let honest = [
+        new_ticket(
+            iroh::EndpointAddr::new(SecretKey::from([9u8; 32]).public()),
+            [3; 32],
+            TICKET_TTL,
+        ),
+        new_ticket(
+            iroh::EndpointAddr::new(SecretKey::from([7u8; 32]).public()),
+            [5; 32],
+            TICKET_TTL,
+        ),
+    ]
+    .into_iter()
+    .map(|ticket| ticket.expect("a test ticket is created").encode_to_string())
+    .collect::<Vec<_>>();
+    fuzz("Ticket::decode_from_string", 0x5951_0004, |rng| {
+        let text = match rng.below(3) {
+            0 => (0..rng.below(400))
+                .map(|_| alphabet[rng.below(alphabet.len())] as char)
+                .collect::<String>(),
+            1 => {
+                let ticket = &honest[rng.below(honest.len())];
+                ticket[..rng.below(ticket.len())].to_string()
+            }
+            _ => {
+                let mut text = honest[rng.below(honest.len())].clone();
+                if !text.is_empty() {
+                    let at = rng.below(text.len());
+                    let one = (alphabet[rng.below(alphabet.len())] as char).to_string();
+                    text.replace_range(at..=at, &one);
+                }
+                text
+            }
+        };
+        let _ = Ticket::decode_from_string(&text);
+    });
+}
+
+#[test]
+fn every_codec_byte_has_a_defined_answer() {
+    for byte in 0..=255u8 {
+        let _ = Codec::from_u8(byte);
+    }
+}
+
+fn event(seq: u32, t_ns: u64, kind: InputKind) -> InputEvent {
+    InputEvent { seq, t_ns, kind }
+}
+
+#[test]
+fn input_frames_take_broken_and_lying_input() {
+    let events = [
+        event(
+            1,
+            2,
+            InputKind::KeyDown {
+                scan: 0x1E,
+                extended: false,
+            },
+        ),
+        event(
+            2,
+            3,
+            InputKind::KeyUp {
+                scan: 0x1E,
+                extended: true,
+            },
+        ),
+        event(3, 4, InputKind::MouseMove { x: 32768, y: 65535 }),
+        event(
+            4,
+            5,
+            InputKind::MouseButton {
+                button: MouseButton::X2,
+                down: true,
+                x: 0,
+                y: 1,
+            },
+        ),
+        event(
+            5,
+            6,
+            InputKind::Wheel {
+                dx: -120,
+                dy: 240,
+                x: 9,
+                y: 10,
+            },
+        ),
+        event(6, 7, InputKind::Text("你好，YQdesk".into())),
+        event(7, 8, InputKind::ReleaseAll),
+    ];
+    let honest: Vec<Vec<u8>> = events
+        .iter()
+        .map(|event| encode_input(event).expect("a test event encodes"))
+        .collect();
+    for (event, frame) in events.iter().zip(&honest) {
+        assert_eq!(decode_input(frame).ok().as_ref(), Some(event));
+    }
+    fuzz("decode_input", 0x5951_0005, |rng| {
+        let frame = mixed_frame(rng, &honest);
+        let _ = decode_input(&frame);
+    });
+}
+
+#[test]
+fn clipboard_frames_take_broken_and_lying_input() {
+    let messages = [
+        ClipboardMessage::Text(String::new()),
+        ClipboardMessage::Text("来自被控端".into()),
+        ClipboardMessage::Text("x".repeat(2000)),
+    ];
+    let honest: Vec<Vec<u8>> = messages
+        .iter()
+        .map(|message| encode_clipboard(message).expect("a test message encodes"))
+        .collect();
+    for (message, frame) in messages.iter().zip(&honest) {
+        assert_eq!(decode_clipboard(frame).ok().as_ref(), Some(message));
+    }
+    fuzz("decode_clipboard", 0x5951_0006, |rng| {
+        let frame = mixed_frame(rng, &honest);
+        let _ = decode_clipboard(&frame);
+    });
+}
+
+#[test]
+fn move_datagrams_take_any_bytes() {
+    let honest = encode_move_datagram(0x0102_0304, 0x0102_0304_0506_0708, 0x1122, 0x3344);
+    assert_eq!(
+        decode_move_datagram(&honest),
+        Some(MoveDatagram {
+            seq: 0x0102_0304,
+            t_ns: 0x0102_0304_0506_0708,
+            x: 0x1122,
+            y: 0x3344,
+        })
+    );
+    fuzz("decode_move_datagram", 0x5951_0007, |rng| {
+        let mut bytes = match rng.below(3) {
+            0 => rng.bytes(40),
+            1 => honest.to_vec(),
+            _ => {
+                // A datagram of another kind: the marker byte is not ours.
+                let mut bytes = honest.to_vec();
+                bytes[0] = rng.byte();
+                bytes
+            }
+        };
+        if rng.below(2) == 0 {
+            rng.mutate(&mut bytes);
+        }
+        let _ = decode_move_datagram(&bytes);
+    });
+}

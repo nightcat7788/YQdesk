@@ -20,6 +20,10 @@ pub const TICKET_PREFIX: &str = "YQ1.";
 /// How long a freshly created ticket stays valid: ten minutes.
 pub const TICKET_TTL: Duration = Duration::from_secs(600);
 
+/// The most bytes a ticket's body may take: a public key, a handful of
+/// addresses and a relay URL come to a few hundred.
+pub const TICKET_MAX_LEN: usize = 4096;
+
 /// The ticket body version this build writes and accepts.
 const TICKET_VERSION: u16 = 1;
 
@@ -128,7 +132,7 @@ impl Ticket {
         let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(body)
             .map_err(TicketError::Base64)?;
-        let ticket: Ticket = decode(&bytes).map_err(|error| match error {
+        let ticket: Ticket = decode::<TICKET_MAX_LEN, _>(&bytes).map_err(|error| match error {
             WireError::Decode(error) => TicketError::Decode(error),
             WireError::Encode(error) => TicketError::Encode(error),
         })?;

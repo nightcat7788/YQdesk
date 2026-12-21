@@ -48,6 +48,6 @@ impl FrameHeader {
     pub fn decode(bytes: &[u8; FRAME_HEADER_LEN]) -> Result<FrameHeader, WireError> {
         // `decode` rejects trailing bytes, so a shorter header left inside the
         // 27-byte slice is reported as a decode error, not silently accepted.
-        decode(bytes)
+        decode::<FRAME_HEADER_LEN, _>(bytes)
     }
 }

@@ -35,10 +35,10 @@ fn truncated_control_frame_is_rejected() {
 #[test]
 fn trailing_bytes_are_rejected() {
     let mut bytes = encode(&ControlMessage::Busy).unwrap();
-    assert!(decode::<ControlMessage>(&bytes).is_ok());
+    assert!(decode::<CONTROL_MAX_LEN, ControlMessage>(&bytes).is_ok());
     bytes.extend_from_slice(&[0u8; 4]);
     assert!(
-        decode::<ControlMessage>(&bytes).is_err(),
+        decode::<CONTROL_MAX_LEN, ControlMessage>(&bytes).is_err(),
         "wire::decode must not ignore trailing bytes"
     );
     // decode_control 的文档承诺：body 与长度前缀不符（含多出来的字节）
