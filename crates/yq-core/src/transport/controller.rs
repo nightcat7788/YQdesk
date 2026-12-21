@@ -714,6 +714,10 @@ async fn input_writer(
                             Some(sent) => now.duration_since(sent) >= MOVE_COALESCE,
                         };
                         if due {
+                            // The newer move supersedes the older one: a move
+                            // sent here must not be followed by the stale
+                            // pending move going out later — out of order.
+                            pending = None;
                             if send_move(
                                 &event,
                                 &mut send,

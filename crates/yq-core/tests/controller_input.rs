@@ -321,6 +321,60 @@ async fn a_controllable_sessions_set_clipboard_sync_is_broadcast() {
     assert_eq!(controlled.refused_streams(), 0);
 }
 
+/// 一条恰好在 2 ms 合并窗口边界上到达的位移：它立刻发出时，更早的那个
+/// 挂起位移必须被丢掉（新的取代旧的），不能再排到它后面发出去。
+/// 修复前的失败形态：新位移先上线路，旧位移随后跟着出去，被控端的过期
+/// 规则把它数进 skipped_stale。多轮重复，把抛硬币式的唤醒次序摊平。
+#[tokio::test]
+async fn a_boundary_move_is_not_followed_by_an_older_one() {
+    let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
+    let (injector, task) = start_fake_input(&controlled);
+    let input = stream_only_input(&controller).await;
+    for r in 0..40u32 {
+        let base = r * 10;
+        let m = |k: u16| InputEvent {
+            seq: base + u32::from(k),
+            t_ns: u64::from(base + u32::from(k)),
+            kind: InputKind::MouseMove {
+                x: (base + u32::from(k)) as u16,
+                y: 0,
+            },
+        };
+        input.send(m(1)).unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await; // A 写出，合并窗口挂起
+        input.send(m(2)).unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await; // B 落进窗口，被扣下
+        // 阻住运行时线程：B 的发稿时限到点，写任务却醒不了。
+        std::thread::sleep(Duration::from_millis(3));
+        // C 在时限已熟、队列已就绪的同一时刻排进队列，写任务醒来二选一。
+        input.send(m(3)).unwrap();
+        tokio::time::sleep(Duration::from_millis(7)).await; // 窗口收尾
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await; // 最后一轮的挂起（若有）也要走到线上
+    drop(input);
+    let stats = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the input run did not end within 10s")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stats.skipped_stale, 0,
+        "an older coalesced move followed a newer one on the wire: {stats:?}"
+    );
+    let xs: Vec<u16> = injector
+        .events()
+        .iter()
+        .filter_map(|kind| match kind {
+            InputKind::MouseMove { x, .. } => Some(*x),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        xs.windows(2).all(|pair| pair[1] > pair[0]),
+        "the injector saw a mouse move go backwards: {xs:?}"
+    );
+}
+
 #[tokio::test]
 async fn the_clipboard_switch_reaches_the_controlled_side() {
     let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
