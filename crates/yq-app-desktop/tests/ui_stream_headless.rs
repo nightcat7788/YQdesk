@@ -378,6 +378,63 @@ fn a_view_only_session_ignores_the_clipboard_switch() {
     });
 }
 
+/// The controller wires the panel the way a session starts: a controllable
+/// session with the switch on (sync is turned on right after wiring), a
+/// read-only one with it off.
+#[test]
+fn the_clipboard_switch_shows_the_truth_from_the_wiring_on() {
+    on_ui_thread(|| {
+        let ui = window();
+        let seen = Arc::new(Seen::default());
+        with_panel(
+            &ui,
+            PanelState {
+                control: true,
+                clipboard_on: true,
+                ..PanelState::default()
+            },
+            None,
+            &seen,
+        );
+        assert!(
+            ui.get_clipboard_on(),
+            "the switch read 关 while sync was live"
+        );
+        // The first toggle turns sync off, visibly.
+        ui.invoke_toggle_clipboard();
+        assert!(
+            !ui.get_clipboard_on(),
+            "the first toggle did not turn the switch off"
+        );
+        assert_eq!(
+            *seen.effects.lock().unwrap(),
+            [Effect::ClipboardSync(false)]
+        );
+    });
+}
+
+#[test]
+fn a_read_only_session_wires_the_clipboard_switch_off() {
+    on_ui_thread(|| {
+        let ui = window();
+        let seen = Arc::new(Seen::default());
+        with_panel(
+            &ui,
+            PanelState {
+                control: false,
+                clipboard_on: false,
+                ..PanelState::default()
+            },
+            None,
+            &seen,
+        );
+        assert!(
+            !ui.get_clipboard_on(),
+            "a read-only session's switch must read 关"
+        );
+    });
+}
+
 #[test]
 fn the_about_dialog_stops_clicks_on_the_picture() {
     on_ui_thread(|| {

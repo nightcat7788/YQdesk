@@ -397,6 +397,10 @@ async fn flow(
             ui,
             Rc::new(RefCell::new(PanelState {
                 control,
+                // 开关的初始值就是会话的真相：可控制会话的同步随连随开，
+                // 只读会话的按钮老实读“关”（attach_panel 把这份状态推给
+                // 窗口，按钮从接线起就说真话）。
+                clipboard_on: control,
                 ..PanelState::default()
             })),
             Rc::new(move |on: bool| {

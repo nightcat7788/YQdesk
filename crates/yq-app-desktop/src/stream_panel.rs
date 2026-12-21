@@ -144,4 +144,10 @@ pub fn attach_panel(
             )
         });
     }
+    // The window's properties start at the .slint defaults, which need not
+    // agree with the state it is wired to (a controllable session starts
+    // with the clipboard switch on, because sync is turned on right after
+    // wiring): push the state once here, so no future caller can leave the
+    // button reading the opposite of the truth until its first click.
+    show(ui, &panel.borrow());
 }
