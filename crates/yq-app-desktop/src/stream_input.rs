@@ -558,6 +558,11 @@ impl Capture {
 
     /// A wheel event of `(delta_x, delta_y)` logical pixels at `(px, py)`.
     pub fn scroll(&mut self, delta: (f32, f32), at: PointerAt, now: u64) {
+        // A wheel delta that is not finite is ignored before it reaches the
+        // accumulator.
+        if !delta.0.is_finite() || !delta.1.is_finite() {
+            return;
+        }
         let Some((dx, dy)) = self.wheel.push(delta.0, delta.1) else {
             return;
         };
@@ -1153,6 +1158,28 @@ mod tests {
         let mut r = rig();
         r.capture.scroll((0.0, 60.0), at(960.0, 0.0), r.now);
         r.capture.scroll((0.0, 0.0), at(960.0, 0.0), r.now);
+        assert_eq!(
+            r.kinds(),
+            [InputKind::Wheel {
+                dx: 0,
+                dy: 120,
+                x: 32768,
+                y: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn a_wheel_delta_that_is_not_finite_is_ignored() {
+        let mut r = rig();
+        r.capture.scroll((f32::NAN, 60.0), at(960.0, 0.0), r.now);
+        r.capture
+            .scroll((0.0, f32::INFINITY), at(960.0, 0.0), r.now);
+        r.capture
+            .scroll((f32::NEG_INFINITY, 0.0), at(960.0, 0.0), r.now);
+        assert!(r.kinds().is_empty(), "{:?}", r.kinds());
+        // Nothing was kept: the next real delta comes out whole.
+        r.capture.scroll((0.0, 60.0), at(960.0, 0.0), r.now);
         assert_eq!(
             r.kinds(),
             [InputKind::Wheel {
