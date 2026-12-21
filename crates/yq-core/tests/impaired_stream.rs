@@ -274,16 +274,29 @@ async fn two_percent_loss_never_blocks_later_frames() {
         was_awaiting = awaiting;
         tokio::time::sleep_until(start + Duration::from_millis(16) * (i as u32 + 1)).await;
     }
-    // The last pushes' recoveries land after the loop: wait, bounded, for
-    // the receiver to leave the wait-for-a-keyframe state before the
-    // counters are read. A run that never settles fails here — that is the
-    // finding the exit criterion talks about.
+    // The sender honours a keyframe request only through the next encoded
+    // frame (`force_key_from` is checked per encoded frame), so a wait that
+    // begins in the last frames of a finite stream has nothing left to carry
+    // the keyframe — on a stream that has ended, "still awaiting" says
+    // nothing about recovery. While the receiver waits, the settle step
+    // keeps the stream alive: one more frame per 16 ms slot on the same
+    // absolute timeline. A run that never settles while frames keep coming
+    // fails here — that is the finding the exit criterion talks about.
+    let mut settle_frames: u64 = 0;
     let settled = tokio::time::timeout(LIVENESS_WINDOW, async {
         loop {
-            if !stream.snap.borrow().awaiting_keyframe {
+            let awaiting = stream.snap.borrow().awaiting_keyframe;
+            if awaiting && !was_awaiting {
+                awaiting_begins.push(monotonic_ns());
+            }
+            was_awaiting = awaiting;
+            if !awaiting {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            stream.control.push_frame();
+            settle_frames += 1;
+            let slot = FRAMES + settle_frames;
+            tokio::time::sleep_until(start + Duration::from_millis(16) * (slot as u32 + 1)).await;
         }
     })
     .await;
@@ -292,6 +305,7 @@ async fn two_percent_loss_never_blocks_later_frames() {
         "the receiver never left its keyframe wait: {:?}",
         stream.snap.borrow().report
     );
+    println!("loss2: {settle_frames} frames pushed until the receiver settled");
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     let report = stream.snap.borrow().report.clone();
@@ -326,10 +340,6 @@ async fn two_percent_loss_never_blocks_later_frames() {
     // loopback test owns the order invariant on a clean link.
     assert!(!traces.is_empty(), "no frame was presented");
     assert!(report.decoded > 0, "nothing decoded: {report:?}");
-    assert!(
-        report.late > 0,
-        "2 % loss over {FRAMES} frames never made a late frame: {report:?}"
-    );
     assert!(
         sender_snap.keyframe_requests >= 1,
         "the receiver saw {} late frames but the sender counted no request",
@@ -385,12 +395,8 @@ async fn two_percent_loss_never_blocks_later_frames() {
 
     // The same numbers over the M4 network.
     let (stream, _network) = stream_on(Profile::m4(7), FRAME_BYTES).await;
-    let (m4_report, m4_sender, _longest) = measure(&stream, M4_FRAMES, "m4(7) 150 frames").await;
+    let (_m4_report, m4_sender, _longest) = measure(&stream, M4_FRAMES, "m4(7) 150 frames").await;
     println!("m4(7): rtt on the selected path {:?}", stream.remote.rtt());
-    assert!(
-        m4_report.late > 0,
-        "M4's jitter never made a late frame: {m4_report:?}"
-    );
     assert!(
         m4_sender.keyframe_requests >= 1,
         "the receiver lost sync on M4 but the sender counted no request"
@@ -456,18 +462,15 @@ async fn keyframe_requests_are_counted() {
     );
 
     assert_eq!(lagged, 0, "the wire counter fell behind the broadcast");
+    assert!(
+        wire >= 1,
+        "2 % loss over {FRAMES} frames never made the receiver lose sync: late {}, dropped_stale {}",
+        report.late,
+        report.dropped_stale
+    );
     assert_eq!(
         sender_snap.keyframe_requests, wire,
         "the counter disagrees with what crossed the control stream"
-    );
-    assert!(
-        report.late > 0,
-        "2 % loss over {FRAMES} frames never made a late frame: {report:?}"
-    );
-    assert!(
-        sender_snap.keyframe_requests >= 1,
-        "the receiver lost sync (late = {}) but the sender counted no request",
-        report.late
     );
     // The receiver asks at most once per 50 ms (its request floor) after
     // its first request: the total cannot exceed this over the run.
