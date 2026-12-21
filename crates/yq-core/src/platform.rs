@@ -117,8 +117,7 @@ pub trait InputInjector: Send {
 }
 
 /// A boxed injector is still an injector, so the input loop can hold a
-/// `Box<dyn InputInjector>` whose concrete type is chosen at runtime — the
-/// fake in tests, the real one in the platform crate — without a wrapper.
+/// `Box<dyn InputInjector>` whose concrete type is chosen at runtime.
 impl<T: InputInjector + ?Sized> InputInjector for Box<T> {
     fn inject(&mut self, event: &InputKind) -> Result<(), PlatformError> {
         (**self).inject(event)
@@ -126,21 +125,5 @@ impl<T: InputInjector + ?Sized> InputInjector for Box<T> {
 
     fn release_all(&mut self) -> Result<(), PlatformError> {
         (**self).release_all()
-    }
-}
-
-/// An `Arc` of a clonable injector is still an injector, so test support can
-/// box a shared handle (`Box::new(Arc::clone(&fake))`) for the input loop.
-/// `make_mut` clones the injector while the handle is shared: for a clone
-/// that shares its record (the test fakes) that is still the same injector,
-/// and an injector that owns its pressed state is not `Clone`, so a shared
-/// handle can never quietly split one.
-impl<T: InputInjector + Clone + Send + Sync> InputInjector for Arc<T> {
-    fn inject(&mut self, event: &InputKind) -> Result<(), PlatformError> {
-        Arc::make_mut(self).inject(event)
-    }
-
-    fn release_all(&mut self) -> Result<(), PlatformError> {
-        Arc::make_mut(self).release_all()
     }
 }
