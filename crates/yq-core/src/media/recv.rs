@@ -182,8 +182,10 @@ pub struct ReceiverSnapshot {
     /// Median render stage (`render_done_ns − submitted_ns`) over the same
     /// window; only frames with a render confirmation count.
     pub render_p50_ns: Option<u64>,
-    /// Payload bytes of frames decoded in the last report period, as bytes
-    /// per second; 0 on the first report.
+    /// Payload bytes of frames that decoded *and* presented in the last
+    /// report period, as bytes per second; 0 on the first report. The
+    /// counter sits in the present-success arm: a frame that decoded but was
+    /// never presented (the receiver stopped first) does not count.
     pub decoded_bytes_per_sec: u64,
     /// Frames submitted to the presenter in the trailing second.
     pub fps: f32,
