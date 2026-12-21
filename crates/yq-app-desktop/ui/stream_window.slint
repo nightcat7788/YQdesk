@@ -67,15 +67,16 @@ export component StreamWindow inherits Window {
         height: 100%;
 
         pointer-event(event) => {
-            if (root.input-enabled) {
-                if (event.kind == PointerEventKind.move) {
-                    // 指针回到画面里：它离开了顶边和工具栏（在那两处时事件到不了这里）。
-                    // 正在输入文字时不收工具栏：收了焦点就没了。
-                    root.top-edge(false);
-                    if (root.toolbar-shown && !root.typing) {
-                        root.toolbar-shown = false;
-                    }
+            if (event.kind == PointerEventKind.move) {
+                // 指针回到画面里：它离开了顶边和工具栏（在那两处时事件到不了这里）。
+                // 正在输入文字时不收工具栏：收了焦点就没了。收工具栏是窗口自己的
+                // 状态，与采集无关：只读会话（input-enabled 为假）也要能收起。
+                root.top-edge(false);
+                if (root.toolbar-shown && !root.typing) {
+                    root.toolbar-shown = false;
                 }
+            }
+            if (root.input-enabled) {
                 root.pointer-seen(self.mouse-x, self.mouse-y, self.width, self.height, event.kind, event.button);
             }
         }

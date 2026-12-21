@@ -501,3 +501,32 @@ fn the_text_entry_takes_the_focus_and_its_text_goes_to_the_capture() {
         assert!(!ui.get_toolbar_shown());
     });
 }
+
+#[test]
+fn the_toolbar_leaves_with_the_pointer_in_a_read_only_session_too() {
+    on_ui_thread(|| {
+        let (ui, recorder, capture) = capturing();
+        let seen = Arc::new(Seen::default());
+        with_panel(&ui, PanelState::default(), Some(capture), &seen);
+        ui.set_input_enabled(false);
+        // The raise was never gated on the capture: the strip still calls
+        // `top-edge(true)`, and after the dwell the toolbar is up.
+        move_to(&ui, point(960.0, 1.0));
+        wait_for_timers(TOOLBAR_DWELL);
+        assert!(
+            ui.get_toolbar_shown(),
+            "the toolbar never rose in a read-only session"
+        );
+        // The fold is not the capture's business either: back on the picture
+        // it must go, although nothing here is forwarded.
+        move_to(&ui, point(960.0, 540.0));
+        assert!(
+            !ui.get_toolbar_shown(),
+            "the toolbar stayed over the picture in a read-only session"
+        );
+        assert!(
+            recorder.kinds().is_empty(),
+            "a read-only session forwarded a pointer event"
+        );
+    });
+}
