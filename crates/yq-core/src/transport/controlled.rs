@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use bytes::Bytes;
 use iroh::endpoint::{Connection, RecvStream, SendStream, StoppedError, VarInt, WriteError};
 use iroh::{Endpoint, EndpointId};
 use tokio::sync::{broadcast, mpsc};
@@ -739,6 +740,14 @@ impl ControlledSession {
             .map_err(|e| SessionError::Open(e.to_string()))?;
         send.write_all(&[kind]).await.map_err(write_error)?;
         Ok(send)
+    }
+
+    /// Reads one datagram off the connection — the bare test-and-diagnostic
+    /// path mirroring the controller's `send_raw_datagram` (the product
+    /// input channel reads datagrams inside `run_input`). `None` once the
+    /// connection ended.
+    pub async fn read_raw_datagram(&self) -> Option<Bytes> {
+        self.conn.read_datagram().await.ok()
     }
 
     /// Completes when the controller closes the connection (or the connection
