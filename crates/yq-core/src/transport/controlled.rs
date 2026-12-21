@@ -26,6 +26,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -36,10 +37,12 @@ use tracing::{debug, warn};
 
 use crate::clock::monotonic_ns;
 use crate::protocol::{
-    Capabilities, Codec, ControlMessage, ControlReadError, DisplayInfo, FrameHeader,
-    PROTOCOL_VERSION, RejectReason, StreamKind, permission, read_control, write_control,
+    Capabilities, ClipboardMessage, Codec, ControlMessage, ControlReadError, DisplayInfo,
+    FrameHeader, PROTOCOL_VERSION, RejectReason, StreamKind, permission, read_control,
+    write_clipboard, write_control,
 };
 use crate::transport::NodeEndpoint;
+use crate::transport::priority;
 
 /// How long [`accept_controller`] waits for a controller to connect at all.
 pub const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -116,6 +119,17 @@ pub enum SessionError {
     Write(String),
     #[error("opening a stream failed: {0}")]
     Open(String),
+}
+
+/// A stream the controller opened that this session is allowed to hand out:
+/// everything else is stopped inside [`ControlledSession::next_incoming`]
+/// and never reaches the caller.
+#[derive(Debug)]
+pub enum Incoming {
+    /// The controller's input stream; feed it to [`crate::input::run_input`].
+    Input(RecvStream),
+    /// One clipboard message from the controller.
+    Clipboard(RecvStream),
 }
 
 /// What the controlled side shows its user when a controller knocks:
@@ -386,6 +400,7 @@ async fn accept_inner(
         granted,
         control_tx,
         broadcast_tx,
+        refused: AtomicU64::new(0),
     }))
 }
 
@@ -525,7 +540,10 @@ async fn read_task(
 
 /// Control send loop: drains queued messages onto the stream. Ends with a log
 /// line on a write error; finishes the stream once every sender is gone.
+/// Control outranks the ordinary video frames: a `Pong` or a clipboard
+/// notice must not queue behind them.
 async fn write_task(mut rx: mpsc::Receiver<ControlMessage>, mut send: SendStream) {
+    priority::apply(&send, priority::HIGH);
     while let Some(msg) = rx.recv().await {
         if let Err(e) = write_control(&mut send, &msg).await {
             debug!(error = %e, "control write task ending");
@@ -553,6 +571,9 @@ pub struct ControlledSession {
     control_tx: mpsc::Sender<ControlMessage>,
     /// Fan-out of incoming control messages, filled by the reader task.
     broadcast_tx: broadcast::Sender<ControlMessage>,
+    /// Streams [`next_incoming`](Self::next_incoming) stopped instead of
+    /// handing out: view-only input/clipboard streams and unknown kinds.
+    refused: AtomicU64,
 }
 
 impl ControlledSession {
@@ -592,14 +613,108 @@ impl ControlledSession {
         self.broadcast_tx.subscribe()
     }
 
+    /// Waits for the next stream the controller opens and hands it out.
+    ///
+    /// A session whose granted permission is not
+    /// [`permission::CONTROL`](crate::protocol::permission::CONTROL) never
+    /// hands out input or clipboard streams: they are stopped, counted in
+    /// [`refused_streams`](Self::refused_streams) and skipped here, so the
+    /// caller — and behind it the injector and the clipboard — never sees
+    /// them. Streams of an unknown kind are stopped and skipped the same
+    /// way. A connection error means the connection is finished, reported
+    /// as `Ok(None)`.
+    pub async fn next_incoming(&self) -> Result<Option<Incoming>, SessionError> {
+        loop {
+            let mut recv = match self.conn.accept_uni().await {
+                Ok(recv) => recv,
+                // The connection is finished; no more streams will come.
+                Err(_) => return Ok(None),
+            };
+            let mut kind = [0u8; 1];
+            // A stream that ends before its kind byte carries nothing; skip.
+            // (iroh's accept_uni only returns once data has arrived, so the
+            // kind byte is normally always there.)
+            if recv.read_exact(&mut kind).await.is_err() {
+                continue;
+            }
+            let is_input = kind[0] == StreamKind::Input as u8;
+            let is_clipboard = kind[0] == StreamKind::Clipboard as u8;
+            if !is_input && !is_clipboard {
+                debug!(kind = kind[0], "stopping a stream of an unknown kind");
+                let _ = recv.stop(0u32.into());
+                self.refused.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            if self.granted != permission::CONTROL {
+                // A view-only controller does not get to inject input or
+                // push clipboard content; the stream dies here, inside the
+                // core, before anything reads a byte of its payload.
+                warn!("a view-only controller opened an input or clipboard stream; refusing it");
+                let _ = recv.stop(0u32.into());
+                self.refused.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            return Ok(Some(if is_input {
+                Incoming::Input(recv)
+            } else {
+                Incoming::Clipboard(recv)
+            }));
+        }
+    }
+
+    /// How many streams [`next_incoming`](Self::next_incoming) stopped
+    /// instead of handing out — input and clipboard streams of a view-only
+    /// session, plus unknown stream kinds. Each count is one time the
+    /// controller did not stick to what was granted; for logging and stats.
+    pub fn refused_streams(&self) -> u64 {
+        self.refused.load(Ordering::Relaxed)
+    }
+
+    /// Sends one clipboard message to the controller on its own
+    /// [`priority::LOW`] stream: the kind byte, one frame, finished. A
+    /// view-only session does not sync the clipboard at all — the call is
+    /// refused without a stream being opened.
+    pub async fn send_clipboard(&self, msg: &ClipboardMessage) -> Result<(), SessionError> {
+        if self.granted != permission::CONTROL {
+            return Err(SessionError::Open(
+                "a view-only session does not sync the clipboard".into(),
+            ));
+        }
+        let mut send = self
+            .conn
+            .open_uni()
+            .await
+            .map_err(|e| SessionError::Open(e.to_string()))?;
+        priority::apply(&send, priority::LOW);
+        send.write_all(&[StreamKind::Clipboard as u8])
+            .await
+            .map_err(write_error)?;
+        write_clipboard(&mut send, msg).await.map_err(write_error)?;
+        if let Err(e) = send.finish() {
+            debug!(error = %e, "finishing the clipboard stream failed");
+        }
+        Ok(())
+    }
+
+    /// The underlying connection — for callers that read its datagrams (the
+    /// input channel's mouse moves). `pub(crate)`: an implementation detail
+    /// of this crate, not part of the session's API.
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
     /// Opens a fresh unidirectional stream for one video frame and writes the
     /// kind tag plus the frame header; payload follows via the [`VideoWriter`].
+    /// A keyframe goes out at [`priority::HIGH`], ahead of the small P-frames
+    /// opened just before or after it, so picture recovery starts with a
+    /// frame that decodes on its own.
     pub async fn open_video(&self, header: &FrameHeader) -> Result<VideoWriter, SessionError> {
         let mut send = self
             .conn
             .open_uni()
             .await
             .map_err(|e| SessionError::Open(e.to_string()))?;
+        priority::apply(&send, priority::for_frame(header.is_keyframe()));
         send.write_all(&[StreamKind::Video as u8])
             .await
             .map_err(write_error)?;

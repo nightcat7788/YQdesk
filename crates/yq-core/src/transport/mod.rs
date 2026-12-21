@@ -3,7 +3,9 @@
 pub mod controlled;
 pub mod controller;
 pub mod endpoint;
+pub mod priority;
 
+pub use controlled::Incoming;
 pub use controlled::{AUTHORIZE_TIMEOUT, ConnectRequest, Decision};
 pub use controller::AUTHORIZE_WAIT;
 pub use endpoint::{

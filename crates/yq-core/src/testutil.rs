@@ -4,17 +4,19 @@
 //! tests reach it through the crate's own `testutil` dev-dependency.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::clock::monotonic_ns;
+use crate::input::{InputError, InputStats, run_input};
 use crate::platform::{
-    Capture, CapturedFrame, CodedFrame, Decoder, EncodedBytes, Encoder, PlatformError, Presenter,
-    VideoTexture,
+    Capture, CapturedFrame, CodedFrame, Decoder, EncodedBytes, Encoder, InputInjector,
+    PlatformError, Presenter, VideoTexture,
 };
-use crate::protocol::{Capabilities, Codec, ControlMessage, DisplayInfo, permission};
+use crate::protocol::{Capabilities, Codec, ControlMessage, DisplayInfo, InputKind, permission};
 use crate::ticket::{TICKET_TTL, new_ticket};
+use crate::transport::Incoming;
 use crate::transport::controlled::{
     AcceptOutcome, ControlledSession, VideoOffer, accept_controller,
 };
@@ -249,7 +251,10 @@ fn pair_caps() -> Capabilities {
 /// iroh 只在有任务轮询 `endpoint.accept()` 时推进入站握手，所以 accept 任务
 /// 必须活到连接建立为止：这里先把它 spawn 出去，票据连上后再 await 会话。
 /// 返回（被控端, 主控端）两条会话，供发送/接收管线的测试共用。
-pub async fn connected_pair() -> (Arc<ControlledSession>, Arc<ControllerSession>) {
+/// 主控端以 `permission` 请求控制权，被控端照单全收（granted == 请求值）。
+pub async fn connected_pair_with_permission(
+    permission: u8,
+) -> (Arc<ControlledSession>, Arc<ControllerSession>) {
     let controlled = build_endpoint(&EndpointConfig {
         bind: Some("127.0.0.1:0".parse().unwrap()),
         accept: true,
@@ -273,13 +278,18 @@ pub async fn connected_pair() -> (Arc<ControlledSession>, Arc<ControllerSession>
         }
     });
     let ticket = new_ticket(addr, PAIR_TOKEN, TICKET_TTL).expect("testutil: creating the ticket");
-    let session = connect_controller(&controller, &ticket, pair_caps(), permission::VIEW, None)
+    let session = connect_controller(&controller, &ticket, pair_caps(), permission, None)
         .await
         .expect("testutil: the loopback connect failed");
     let remote = accept
         .await
         .expect("testutil: the loopback accept task panicked");
     (remote, Arc::new(session))
+}
+
+/// [`connected_pair_with_permission`] 以只读权限连接（原 `connected_pair` 的语义）。
+pub async fn connected_pair() -> (Arc<ControlledSession>, Arc<ControllerSession>) {
+    connected_pair_with_permission(permission::VIEW).await
 }
 
 /// 连发 20 个 Ping（间隔 20ms）再等 50ms，让时钟同步（最近 8 个样本的中位数）
@@ -292,4 +302,134 @@ pub async fn settle_clock(session: &ControllerSession) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
+/// Fake [`InputInjector`]: records every injected event so tests can assert
+/// on them. Sharing is the fake's own business — the record sits behind a
+/// mutex and the failure switch behind an atomic, so the input loop can hold
+/// the injector as `Box<dyn InputInjector>` around an `Arc` while the test
+/// keeps reading the same record through its own `Arc` handle.
+#[derive(Default)]
+pub struct FakeInjector {
+    record: Mutex<Vec<InputKind>>,
+    fail: AtomicBool,
+}
+
+impl FakeInjector {
+    pub fn new() -> Self {
+        Self {
+            record: Mutex::new(Vec::new()),
+            fail: AtomicBool::new(false),
+        }
+    }
+
+    /// Everything injected so far, in injection order.
+    pub fn events(&self) -> Vec<InputKind> {
+        self.record
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// From now on every `inject` fails (recording nothing) and every
+    /// `release_all` records first, then fails — mirroring a machine whose
+    /// `SendInput` is being blocked.
+    pub fn fail_everything(&self) {
+        self.fail.store(true, Ordering::Relaxed);
+    }
+
+    fn failing(&self) -> bool {
+        self.fail.load(Ordering::Relaxed)
+    }
+
+    fn inject_inner(&self, event: &InputKind) -> Result<(), PlatformError> {
+        if self.failing() {
+            return Err(PlatformError::Other(
+                "the fake injector fails everything".into(),
+            ));
+        }
+        self.record
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(event.clone());
+        Ok(())
+    }
+
+    fn release_all_inner(&self) -> Result<(), PlatformError> {
+        let failing = self.failing();
+        self.record
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(InputKind::ReleaseAll);
+        if failing {
+            return Err(PlatformError::Other(
+                "the fake injector fails everything".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl InputInjector for FakeInjector {
+    fn inject(&mut self, event: &InputKind) -> Result<(), PlatformError> {
+        self.inject_inner(event)
+    }
+
+    fn release_all(&mut self) -> Result<(), PlatformError> {
+        self.release_all_inner()
+    }
+}
+
+/// Lets `start_fake_input` hand `run_input` a `Box<dyn InputInjector>` built
+/// from the same `Arc` the test holds; the trait methods forward to the
+/// inherent `&self` bodies above. Deliberately only for `Arc<FakeInjector>`:
+/// a generic `impl<T> InputInjector for Arc<T>` would need shared mutability
+/// an `Arc` cannot provide.
+impl InputInjector for Arc<FakeInjector> {
+    fn inject(&mut self, event: &InputKind) -> Result<(), PlatformError> {
+        (**self).inject_inner(event)
+    }
+
+    fn release_all(&mut self) -> Result<(), PlatformError> {
+        (**self).release_all_inner()
+    }
+}
+
+/// `start_fake_input` 返回的输入通道任务；结果就是 [`run_input`] 的返回值。
+pub type InputRun = tokio::task::JoinHandle<Result<InputStats, InputError>>;
+
+/// 取来会话的输入流，用假注入器跑 [`run_input`]，返回（注入器, 任务）。
+/// 输入流取不到（连接先结束，或先来的是别的流）就在任务里 panic。
+pub fn start_fake_input(session: &Arc<ControlledSession>) -> (Arc<FakeInjector>, InputRun) {
+    let injector = Arc::new(FakeInjector::new());
+    let session = Arc::clone(session);
+    let shared = Arc::clone(&injector);
+    let task = tokio::spawn(async move {
+        let recv = match session.next_incoming().await {
+            Ok(Some(Incoming::Input(recv))) => recv,
+            Ok(Some(_)) => panic!("testutil: the session's first stream was not the input stream"),
+            Ok(None) => panic!("testutil: no input stream arrived before the connection ended"),
+            Err(e) => panic!("testutil: waiting for the input stream failed: {e}"),
+        };
+        // Box 出来的 Arc<FakeInjector> 走上面的转发实现；测试手里那个
+        // Arc<FakeInjector> 仍能读同一条记录。
+        run_input(session, recv, Box::new(shared)).await
+    });
+    (injector, task)
+}
+
+/// 等注入器的记录达到 `count` 条：每 5 ms 看一次，最多 2 秒，到时不够就带
+/// 两条数 panic。
+pub async fn wait_events(injector: &FakeInjector, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let have = injector.events().len();
+        if have >= count {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!("wait_events: only {have} of {count} events arrived within 2s");
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }

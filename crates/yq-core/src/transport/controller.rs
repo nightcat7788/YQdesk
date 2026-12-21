@@ -24,6 +24,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
 use iroh::endpoint::{Connection, ReadError, ReadExactError, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointId};
 use tokio::sync::{broadcast, mpsc};
@@ -38,6 +39,7 @@ use crate::protocol::{
 use crate::ticket::{Ticket, TicketError};
 use crate::transport::NodeEndpoint;
 use crate::transport::controlled::SessionError;
+use crate::transport::priority;
 
 /// How long [`connect_controller`] may spend on the dial and the handshake.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -417,7 +419,10 @@ async fn read_task(
 
 /// Control send loop: drains queued messages onto the stream. Ends with a log
 /// line on a write error; finishes the stream once every sender is gone.
+/// Control outranks the ordinary video frames, on this side too: a `Ping`
+/// must not queue behind them.
 async fn write_task(mut rx: mpsc::Receiver<ControlMessage>, mut send: SendStream) {
+    priority::apply(&send, priority::HIGH);
     while let Some(msg) = rx.recv().await {
         if let Err(e) = write_control(&mut send, &msg).await {
             debug!(error = %e, "control write task ending");
@@ -492,6 +497,31 @@ impl ControllerSession {
     /// (everything except `Pong`, which feeds the clock).
     pub fn subscribe_control(&self) -> broadcast::Receiver<ControlMessage> {
         self.broadcast_tx.subscribe()
+    }
+
+    /// Opens a raw unidirectional stream whose first byte is `kind`. The
+    /// bare test-and-diagnostic path, mirroring the controlled side's
+    /// `open_raw_uni`; the product input stream (Task 4's `open_input`) goes
+    /// through its own typed helper instead.
+    pub async fn open_raw_uni(&self, kind: u8) -> Result<SendStream, SessionError> {
+        let mut send = self
+            .conn
+            .open_uni()
+            .await
+            .map_err(|e| SessionError::Open(e.to_string()))?;
+        send.write_all(&[kind])
+            .await
+            .map_err(|e| SessionError::Write(e.to_string()))?;
+        Ok(send)
+    }
+
+    /// Sends one unreliable datagram. Mouse moves go this way (they are
+    /// lossy by design); anything larger than the connection currently
+    /// accommodates comes back as [`SessionError::Write`].
+    pub fn send_raw_datagram(&self, data: Bytes) -> Result<(), SessionError> {
+        self.conn
+            .send_datagram(data)
+            .map_err(|e| SessionError::Write(e.to_string()))
     }
 
     /// Waits for the next per-frame video stream and returns it together with
