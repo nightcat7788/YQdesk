@@ -1,4 +1,4 @@
-//! Hardware abstraction traits: capture, encode, decode and present.
+//! Hardware abstraction traits: capture, encode, decode, present and input.
 //!
 //! `yq-core` must stay free of Windows, GPU and UI dependencies; the real
 //! platform crate implements these traits on top of the actual media hardware.
@@ -7,7 +7,7 @@ use std::any::Any;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::protocol::{Codec, DisplayInfo, FrameHeader};
+use crate::protocol::{Codec, DisplayInfo, FrameHeader, InputKind};
 
 /// Everything that can go wrong on the media hardware path.
 #[derive(Debug, thiserror::Error)]
@@ -104,4 +104,26 @@ pub trait Decoder: Send {
 pub trait Presenter: Send {
     fn present(&mut self, texture: &VideoTexture) -> Result<u64, PlatformError>;
     fn take_rendered(&mut self) -> Option<(u64, u64)>;
+}
+
+/// Turns [`InputKind`] events into real keyboard and mouse input on the
+/// controlled machine. The contract callers rely on:
+/// [`InputInjector::release_all`] releases every key and mouse button still
+/// held, and callers run it on every exit path — a stream that ends
+/// mid-keystroke must not leave a key or button stuck down.
+pub trait InputInjector: Send {
+    fn inject(&mut self, event: &InputKind) -> Result<(), PlatformError>;
+    fn release_all(&mut self) -> Result<(), PlatformError>;
+}
+
+/// A boxed injector is still an injector, so the input loop can hold a
+/// `Box<dyn InputInjector>` whose concrete type is chosen at runtime.
+impl<T: InputInjector + ?Sized> InputInjector for Box<T> {
+    fn inject(&mut self, event: &InputKind) -> Result<(), PlatformError> {
+        (**self).inject(event)
+    }
+
+    fn release_all(&mut self) -> Result<(), PlatformError> {
+        (**self).release_all()
+    }
 }
