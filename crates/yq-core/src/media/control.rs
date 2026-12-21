@@ -451,8 +451,12 @@ impl Controller {
             rung = rung.max((current as f32 * FIRST_CUT_KEEP) as u32).max(1);
             kbps = kbps.max((self.bitrate_kbps as f32 * FIRST_CUT_KEEP) as u32);
         }
-        self.episode_cuts += 1;
         if self.fps_cap == 0 || rung < self.fps_cap {
+            // Count the episode's cut only when the cap actually moves: a
+            // first cut whose computed rung is not below the cap (an
+            // over-read capacity) must keep the first-cut halving for the
+            // cut that does lower something.
+            self.episode_cuts += 1;
             self.draining = rung < rung_under(self.source_fps, settled);
             self.fps_cap = rung;
             self.cuts += 1;

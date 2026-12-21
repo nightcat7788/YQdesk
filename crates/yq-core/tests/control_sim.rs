@@ -484,3 +484,82 @@ fn a_cap_under_the_link_must_not_become_the_capacity_read() {
         }
     }
 }
+
+/// A cut that moves nothing must not spend the episode's first-cut guard.
+///
+/// The model link cannot produce this shape — its receiver never counts
+/// ahead of the writer's own rate while a queue stands, so no spell inside
+/// one episode can over-read the capacity — so the reports are fed by hand
+/// (the controller's public API; the numbers are the same arithmetic the
+/// model link walks step by step):
+///
+/// - steps 2–4 build a queue on a stalled receiver; the first cut lands
+///   the cap at 27. Step 5 drains the queue below [`CREEP_FRAMES`]: the
+///   episode is over, the cap stays.
+/// - steps 6–9 build a queue again while the receiver bursts ahead of the
+///   writer: the spell reads ~50 frames/s, over what the link carries.
+///   That read is the point: the episode's first cut computes rung 30,
+///   which is not below the cap of 27, so it lowers nothing — and it must
+///   leave the first-cut guard unspent.
+/// - step 10 stalls the receiver; the read falls to 40 and the second
+///   cut's computed rung is 12. Held to the first-cut halving it lands at
+///   13 (half of 27, rung-floored); with the guard wrongly spent it lands
+///   at 12.
+#[test]
+fn a_cut_that_moves_nothing_does_not_spend_the_first_cut_guard() {
+    let mut controller = Controller::new(config(false, false));
+    // 100 ms report intervals, a 60 frame/s source, a 40 ms round trip
+    // (so one frame sits on the wire for every 17 ms of rate), frames of
+    // 16.7 KB.  Per step: cumulative written, received, written bytes.
+    let steps = [
+        (100, 6, 6, 6 * 16_700),      // baseline
+        (200, 12, 7, 12 * 16_700),    // queue 3.8: the spell begins
+        (300, 18, 8, 18 * 16_700),    // queue 8.8
+        (400, 24, 9, 24 * 16_700),    // cut 1: the cap lands at 27
+        (500, 30, 27, 30 * 16_700),   // queue 1.8: the episode is over
+        (600, 36, 32, 36 * 16_700),   // queue 2.8: the receiver runs ahead
+        (700, 42, 37, 42 * 16_700),   // queue 3.8: the spell reads 50/s
+        (800, 48, 42, 48 * 16_700),   // queue 4.8
+        (900, 54, 47, 54 * 16_700),   // cut 2: rung 30, moves nothing
+        (1_000, 60, 47, 60 * 16_700), // cut 3: rung 12 against a cap of 27
+    ];
+    let mut decisions = Vec::new();
+    let mut views = Vec::new();
+    for (now_ms, written, received, bytes) in steps {
+        let decision = controller.step(&Report {
+            now_ns: now_ms * 1_000_000,
+            written,
+            written_bytes: bytes,
+            received,
+            keyframe_requests: 0,
+            rtt_ns: 40_000_000,
+            source_fps: 60,
+        });
+        decisions.push(decision);
+        views.push(controller.view());
+    }
+    // The first episode: one cut, the cap at 27, then the queue drains and
+    // the episode is over while the cap stays.
+    assert_eq!(decisions[3].fps_cap, 27, "the first cut missed the ladder");
+    assert_eq!(decisions[4].fps_cap, 27);
+    assert!(
+        views[4].queue_frames < CREEP_FRAMES,
+        "step 5 must end the episode: the queue stands at {}",
+        views[4].queue_frames
+    );
+    // The second episode's first cut: an over-read capacity computes rung
+    // 30, not below the cap of 27 — it must lower nothing.
+    assert_eq!(
+        decisions[8].fps_cap, 27,
+        "the first cut of the episode moved the cap"
+    );
+    assert_eq!(views[8].capacity_fps, 50.0, "the spell over-read");
+    // The second cut: computed rung 12, held to the first-cut halving of
+    // the cap the episode started from.
+    let cap = decisions[9].fps_cap;
+    let floor = (27.0 * 0.5) as u32;
+    assert!(
+        cap >= floor,
+        "the second cut landed at {cap}, under the first-cut halving of 27"
+    );
+}
