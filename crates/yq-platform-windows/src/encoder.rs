@@ -175,6 +175,30 @@ fn codec_set_ui4(api: &ICodecAPI, guid: &windows::core::GUID, value: u32, what: 
     }
 }
 
+/// [`codec_set_ui4`]'s fallible sibling for the one knob whose failure the
+/// caller must see: `Encoder::set_bitrate_kbps`'s contract promises `Err`
+/// for "a hard failure of the request itself". Every other knob call keeps
+/// its best-effort logging.
+fn codec_set_ui4_checked(
+    api: &ICodecAPI,
+    guid: &windows::core::GUID,
+    value: u32,
+    what: &str,
+) -> Result<(), PlatformError> {
+    let mut var = VARIANT::default();
+    var.Anonymous.Anonymous = core::mem::ManuallyDrop::new(VARIANT_0_0 {
+        vt: VT_UI4,
+        wReserved1: 0,
+        wReserved2: 0,
+        wReserved3: 0,
+        Anonymous: VARIANT_0_0_0 { ulVal: value },
+    });
+    unsafe {
+        api.SetValue(guid, &var)
+            .map_err(|err| map_mf_err(what, err))
+    }
+}
+
 fn codec_set_bool(api: &ICodecAPI, guid: &windows::core::GUID, value: bool, what: &str) {
     let mut var = VARIANT::default();
     var.Anonymous.Anonymous = core::mem::ManuallyDrop::new(VARIANT_0_0 {
@@ -622,6 +646,10 @@ impl MfEncoder {
         self.force_next_keyframe = false;
         if force && let Some(api) = &self.codec_api {
             codec_set_ui4(api, &CODECAPI_AVEncVideoForceKeyFrame, 1, "force keyframe");
+        } else if force {
+            // 没有 codec API 就拧不上关键帧旋钮：重建换来的“下一帧是关键帧”
+            // 的保证丢了，这里必须留一条日志（真实 MFT 上到不了这里）。
+            tracing::warn!("codec_api is None: the requested keyframe cannot be forced");
         }
 
         unsafe {
@@ -705,6 +733,10 @@ impl MfEncoder {
         self.force_next_keyframe = false;
         if force && let Some(api) = &self.codec_api {
             codec_set_ui4(api, &CODECAPI_AVEncVideoForceKeyFrame, 1, "force keyframe");
+        } else if force {
+            // 没有 codec API 就拧不上关键帧旋钮：重建换来的“下一帧是关键帧”
+            // 的保证丢了，这里必须留一条日志（真实 MFT 上到不了这里）。
+            tracing::warn!("codec_api is None: the requested keyframe cannot be forced");
         }
 
         unsafe {
@@ -1056,12 +1088,12 @@ impl Encoder for MfEncoder {
                 "encoder has no codec API: the bitrate cannot be changed".into(),
             ));
         };
-        codec_set_ui4(
+        codec_set_ui4_checked(
             api,
             &CODECAPI_AVEncCommonMeanBitRate,
             bitrate_kbps * 1000,
             "mean bitrate (runtime request, expected to be ignored)",
-        );
+        )?;
         Ok(false)
     }
 
