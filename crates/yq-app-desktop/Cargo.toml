@@ -14,9 +14,7 @@ tracing-subscriber.workspace = true
 slint.workspace = true
 thiserror.workspace = true
 windows = { workspace = true, features = [
-    "Win32_System_DataExchange",
-    "Win32_System_Memory",
-    "Win32_System_Ole",
+    "Win32_Foundation",
 ] }
 serde_json.workspace = true
 # `short_id` 的签名里有 `iroh::EndpointId`（`yq-core` 不重导出 iroh）。
