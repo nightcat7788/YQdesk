@@ -417,14 +417,17 @@ fn rich_content_is_not_held_to_the_bitrate_in_either_mode() {
     }
 }
 
-/// (e) `MfEncoder::new` and `MfEncoder::with_rate_control(RateControl::Cbr)`
-/// are byte-identical: same knobs in the same order, deterministic hardware,
-/// so the same 120 plain frames come out with identical bytes, keyframe flags
-/// and frame numbers through both constructors (the default-mode choice stays
-/// with the user, not with a behaviour difference hidden in `new`).
+/// (e) Determinism: two encoders built the same way, fed the same 120 plain
+/// frames, emit identical bytes, keyframe flags and frame numbers. `new`
+/// *is* `with_rate_control(…, Cbr)`, so the two spellings here are one
+/// construction and byte-identity cannot detect a rate-control regression —
+/// the CBR pinning lives in (a)'s 16666 B band and (c)'s UnconstrainedVbr
+/// bands. What this pins instead: the encode path is deterministic on this
+/// hardware, so a future byte-level difference here is a real change, not
+/// encoder noise.
 #[test]
 #[ignore = "需要桌面会话和显卡"]
-fn new_and_with_rate_control_cbr_produce_identical_output() {
+fn two_encoders_built_alike_emit_identical_bytes() {
     let gpu = pick_render_gpu().unwrap();
     let rig = Rig::new(&gpu);
     let mut enc_a = MfEncoder::new(&gpu, Codec::H264, W as u16, H as u16, 8000, GOP).unwrap();

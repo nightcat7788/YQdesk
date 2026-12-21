@@ -56,7 +56,10 @@ const QUEUE_HI_FRAMES: f32 = 4.0;
 /// Steps a high backlog must last before a cut.
 const CONFIRM_STEPS: u32 = 2;
 /// A smaller backlog, for longer, means the cap is just over the mark.
-const CREEP_FRAMES: f32 = 2.0;
+/// Public on purpose: the simulation suite pins its law at this very
+/// number (`a_cap_under_the_link_must_not_become_the_capacity_read`),
+/// so a silent drift here cannot weaken that regression.
+pub const CREEP_FRAMES: f32 = 2.0;
 const CREEP_STEPS: u32 = 6;
 /// A cut aims at a cap that empties the backlog within this time.
 const DRAIN_TIME_S: f32 = 0.5;
@@ -171,8 +174,10 @@ fn rung_under(source_fps: u32, target_fps: f32) -> u32 {
 }
 
 /// The `count`-th rung above `cap`, or 0 — no cap — when fewer than
-/// `count` rungs lie above it.
+/// `count` rungs lie above it. `count` of 0 would index past the ladder;
+/// the callers always climb at least one rung.
 fn rungs_above(source_fps: u32, cap: u32, count: u32) -> u32 {
+    debug_assert!(count >= 1, "rungs_above climbs at least one rung");
     let above: Vec<u32> = rungs(source_fps).filter(|rung| *rung > cap).collect();
     match above.len().checked_sub(count as usize) {
         Some(at) => above[at],
@@ -448,8 +453,12 @@ impl Controller {
             rung = rung.max((current as f32 * FIRST_CUT_KEEP) as u32).max(1);
             kbps = kbps.max((self.bitrate_kbps as f32 * FIRST_CUT_KEEP) as u32);
         }
-        self.episode_cuts += 1;
         if self.fps_cap == 0 || rung < self.fps_cap {
+            // Count the episode's cut only when the cap actually moves: a
+            // first cut whose computed rung is not below the cap (an
+            // over-read capacity) must keep the first-cut halving for the
+            // cut that does lower something.
+            self.episode_cuts += 1;
             self.draining = rung < rung_under(self.source_fps, settled);
             self.fps_cap = rung;
             self.cuts += 1;
