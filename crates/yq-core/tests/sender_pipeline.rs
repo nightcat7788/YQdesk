@@ -358,3 +358,183 @@ async fn sender_stats_reach_the_controller() {
     sender.stop();
     sender.join().await.unwrap();
 }
+
+/// 读取 `window` 时间内到达的帧的 marker：deadline 到点或连接结束就收手，
+/// 到点绝不 panic。假编码器把采集侧的 marker 写进负载，所以这里跟着的是
+/// "采集到的帧"（上限扣帧、最新帧胜出都在 marker 序列里可见），而不是
+/// 假设每一帧采集都会被编码一次。
+async fn read_markers(
+    session: &yq_core::transport::controller::ControllerSession,
+    window: Duration,
+) -> Vec<u64> {
+    let deadline = tokio::time::Instant::now() + window;
+    let mut markers = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout_at(deadline, session.next_frame_stream()).await {
+            Ok(Ok(Some(stream))) => {
+                let (_header, data) = read_frame(stream).await;
+                markers.push(marker_of(&data));
+            }
+            // 连接结束或 deadline 到点：读到多少算多少
+            _ => break,
+        }
+    }
+    markers
+}
+
+/// 上限 30 扣住约 120 fps 的源：2 秒里发出 55..=70 帧。带的宽裕量是实测
+/// 出来的：tokio 的 sleep(8ms) 在本机实际 8-25ms 才返回（源节奏本身有
+/// 抖动），FakeCapture 的 condvar 等待有约 1ms 的粒度，调试构建里管线的
+/// 调度延迟（几十 ms）再把首尾的格子抹开一点。
+#[tokio::test]
+async fn a_cap_of_30_holds_back_a_120_fps_source_to_about_30() {
+    let (remote, session) = connected_pair().await;
+    let (capture, control) = FakeCapture::new(1920, 1080);
+    let sender = run_sender(
+        remote,
+        capture,
+        encoder(),
+        SenderConfig {
+            max_fps: 30,
+            ..SenderConfig::default()
+        },
+    )
+    .unwrap();
+    // 以 ~8ms 的节奏推 2 秒：窗口用 deadline 控制，不数帧数——tokio 的
+    // 定时器有迟到，数固定帧数会把 2 秒拉长，上限的读数就跟着变。
+    let start = tokio::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(2) {
+        control.push_frame();
+        tokio::time::sleep(Duration::from_millis(8)).await;
+    }
+    let markers = read_markers(&session, Duration::from_secs(1)).await;
+    sender.stop();
+    sender.join().await.unwrap();
+    println!("2s at a 30 fps cap: {} frames sent", markers.len());
+    assert!(
+        (55..=70).contains(&markers.len()),
+        "2s at a 30 fps cap sent {} frames: {markers:?}",
+        markers.len()
+    );
+    for pair in markers.windows(2) {
+        assert!(pair[1] > pair[0], "markers must increase: {markers:?}");
+    }
+}
+
+/// 扣帧时交出去的是最新的那一帧（marker 序列严格递增、发出去的少于推的），
+/// 而且源停下来之后，扣在手里的最后一帧也会交出去——绝不扣住不放。
+#[tokio::test]
+async fn the_newest_frame_is_the_one_delivered() {
+    let (remote, session) = connected_pair().await;
+    let (capture, control) = FakeCapture::new(1920, 1080);
+    let sender = run_sender(
+        remote,
+        capture,
+        encoder(),
+        SenderConfig {
+            max_fps: 30,
+            ..SenderConfig::default()
+        },
+    )
+    .unwrap();
+    let mut pushed = 0u64;
+    // 一段上限之下的慢流（正常交帧），随后一小串不睡等的快帧把扣着的帧
+    // 一路顶到最新
+    let start = tokio::time::Instant::now();
+    while start.elapsed() < Duration::from_millis(800) {
+        control.push_frame();
+        pushed += 1;
+        tokio::time::sleep(Duration::from_millis(8)).await;
+    }
+    for _ in 0..5 {
+        control.push_frame();
+        pushed += 1;
+    }
+    // 源停了：扣着的帧到点（至多一个间隔 + POLL）后必须交出去
+    let markers = read_markers(&session, Duration::from_secs(2)).await;
+    sender.stop();
+    sender.join().await.unwrap();
+    assert!(
+        markers.len() < pushed as usize,
+        "a 30 fps cap must hold frames back: {} of {pushed} pushed arrived",
+        markers.len()
+    );
+    println!(
+        "newest-wins: {} of {pushed} pushed frames arrived",
+        markers.len()
+    );
+    for pair in markers.windows(2) {
+        assert!(
+            pair[1] > pair[0],
+            "markers must increase (newest wins): {markers:?}"
+        );
+    }
+    assert_eq!(
+        markers.last().copied(),
+        Some(pushed),
+        "the last captured frame must be the one delivered after the source stops"
+    );
+}
+
+/// 跑动中改上限：60 → 30 之后，发出速率在一秒内减半。两段用 marker 的值
+/// 分段（第一段推的 marker 都小于第二段的），避开 tokio 定时器的迟到给
+/// "到达时刻"带来的模糊。
+#[tokio::test]
+async fn the_cap_can_change_while_running() {
+    let (remote, session) = connected_pair().await;
+    let (capture, control) = FakeCapture::new(1920, 1080);
+    let sender = run_sender(
+        remote,
+        capture,
+        encoder(),
+        SenderConfig {
+            max_fps: 60,
+            ..SenderConfig::default()
+        },
+    )
+    .unwrap();
+    let mut pushed = 0u64;
+    let start = tokio::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(1) {
+        control.push_frame();
+        pushed += 1;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let first_phase = pushed;
+    sender.set_fps_cap(30);
+    let start = tokio::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(1) {
+        control.push_frame();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    // 收割窗 1.5 秒：把两段各自欠着的交帧都收进来（段界按 marker 值切，
+    // 迟到的交帧仍算回它被采集的那一段）
+    let markers = read_markers(&session, Duration::from_millis(1500)).await;
+    sender.stop();
+    sender.join().await.unwrap();
+    assert!(
+        first_phase >= 55,
+        "the source must roughly outrun the 60 fps cap: only {first_phase} frames pushed in 1s"
+    );
+    for pair in markers.windows(2) {
+        assert!(pair[1] > pair[0], "markers must increase: {markers:?}");
+    }
+    let split = markers.partition_point(|m| *m <= first_phase);
+    let first = split;
+    let second = markers.len() - split;
+    println!(
+        "cap 60 then 30: first second {first} frames, second {second} frames (source pushed {first_phase} in the first second)"
+    );
+    assert!(
+        (50..=70).contains(&first),
+        "the first second at a 60 fps cap sent {first} frames: {markers:?}"
+    );
+    assert!(
+        (22..=40).contains(&second),
+        "the second after set_fps_cap(30) sent {second} frames: {markers:?}"
+    );
+    assert!(
+        second < first,
+        "halving the cap must halve the rate: first {first}, second {second}"
+    );
+}
