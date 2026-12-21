@@ -312,7 +312,17 @@ async fn two_percent_loss_never_blocks_later_frames() {
     let sender_snap = stream.sender.snapshot.borrow().clone();
     let traces = stream.receiver.drain_traces();
     let gaps = presentation_gaps(&traces);
-    print_run("loss2 300 frames", FRAMES, &sender_snap, &report, &gaps);
+    // The run captured everything it pushed: FRAMES plus the settle frames
+    // the liveness loop added. The sender snapshot carries no captured
+    // counter of its own (its numbers start at last_seq_sent), so the count
+    // is the push count, not the constant.
+    print_run(
+        "loss2 300 frames",
+        FRAMES + settle_frames,
+        &sender_snap,
+        &report,
+        &gaps,
+    );
     println!(
         "loss2: {} waits for a keyframe sampled; rtt on the selected path {:?}",
         awaiting_begins.len(),
