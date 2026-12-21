@@ -157,6 +157,53 @@ impl StreamWindowHandle {
         self.dispatch(move |window| window.set_status(value.into()));
     }
 
+    /// 提示条（画面中断、等待恢复）；空串不显示。
+    pub fn set_notice(&self, value: String) {
+        self.dispatch(move |window| window.set_notice(value.into()));
+    }
+
+    /// 统计面板的文字。
+    pub fn set_panel_text(&self, value: String) {
+        self.dispatch(move |window| window.set_panel_text(value.into()));
+    }
+
+    /// 只读标记。
+    pub fn set_read_only(&self, value: bool) {
+        self.dispatch(move |window| window.set_read_only(value));
+    }
+
+    /// 采集面是否把指针事件交给采集（只读会话关掉）。
+    pub fn set_input_enabled(&self, value: bool) {
+        self.dispatch(move |window| window.set_input_enabled(value));
+    }
+
+    /// 公钥告警的文字；空串不显示。
+    pub fn set_pin_alert_text(&self, value: String) {
+        self.dispatch(move |window| window.set_pin_alert_text(value.into()));
+    }
+
+    /// 把闭包排到界面线程上对组件执行一次（连接之后给窗口接线用）。
+    /// 窗口已关、或事件循环没在跑时闭包被丢弃，后者会记一条日志。
+    pub fn with_component(&self, apply: impl FnOnce(&StreamWindow) + Send + 'static) {
+        self.dispatch(apply);
+    }
+
+    /// 注册公钥告警的"信任并连接"。在界面线程上调用。
+    pub fn on_trust_key(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_trust_key(callback));
+    }
+
+    /// 注册公钥告警的"取消"。在界面线程上调用。
+    pub fn on_cancel_key(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_cancel_key(callback));
+    }
+
+    fn register(&self, apply: impl FnOnce(&StreamWindow)) {
+        if let Some(window) = self.weak.upgrade() {
+            apply(&window);
+        }
+    }
+
     /// 用物理像素设置窗口尺寸。
     pub fn set_physical_size(&self, width: u32, height: u32) {
         self.dispatch(move |window| {
