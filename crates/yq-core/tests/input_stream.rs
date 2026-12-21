@@ -206,6 +206,10 @@ async fn oversized_clipboard_frame_is_refused_without_allocating() {
 #[tokio::test]
 async fn stale_moves_are_dropped_newer_clicks_still_apply() {
     let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
+    let mut stream = controller
+        .open_raw_uni(StreamKind::Input as u8)
+        .await
+        .unwrap();
     let (injector, _task) = start_fake_input(&controlled);
     let move_to = |seq: u32, x: u16| {
         controller
@@ -220,10 +224,6 @@ async fn stale_moves_are_dropped_newer_clicks_still_apply() {
     move_to(1, 100);
     wait_events(&injector, 1).await;
     // 点击（序号 3）先到，随后才到的是一个迟到的位移（序号 2）。
-    let mut stream = controller
-        .open_raw_uni(StreamKind::Input as u8)
-        .await
-        .unwrap();
     write_input(&mut stream, &click(3, true)).await.unwrap();
     wait_events(&injector, 2).await;
     move_to(2, 200);
