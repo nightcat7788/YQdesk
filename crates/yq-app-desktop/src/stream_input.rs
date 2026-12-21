@@ -63,7 +63,10 @@
 //! whenever it comes within [`RECENTER_MARGIN`] of an edge. It is switched
 //! from the toolbar and from the Ctrl+Alt+Shift+R chord (the winit hook
 //! asks [`Capture::toggles_relative`] before forwarding the key, so the
-//! key itself stays here), and losing the window's focus ends it.
+//! key itself stays here), and losing the window's focus ends it. Every
+//! change of the mode is told to the controlled side as a `PointerMode`
+//! event, so its injector knows when to stop using the positions that
+//! clicks carry.
 //!
 //! # Behaviour rules
 //!
@@ -89,6 +92,9 @@
 //! - In relative mode clicks and wheel events go out exactly as in absolute
 //!   mode, position included: the controlled side does not use that
 //!   position while the mode is on.
+//! - A real change of relative mode — the switch, and the focus loss while
+//!   it was on — sends the controlled side a `PointerMode` event; its
+//!   injector drops absolute positions only while the mode is on.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -444,9 +450,15 @@ impl Capture {
     }
 
     /// Switches between absolute mapping and relative mode. The first
-    /// move in relative mode only sets the reference.
-    pub fn relative(&mut self, on: bool) {
-        self.relative = on;
+    /// move in relative mode only sets the reference. A real change is
+    /// told to the controlled side with a `PointerMode` event: its
+    /// injector drops the positions clicks carry only while the mode is
+    /// on, so it has to hear about it.
+    pub fn relative(&mut self, on: bool, now: u64) {
+        if on != self.relative {
+            self.relative = on;
+            self.emit(InputKind::PointerMode { relative: on }, now);
+        }
         self.rel = None;
     }
 
@@ -622,8 +634,9 @@ impl Capture {
         self.composing = false;
         self.typing = false;
         // The cursor comes back with the focus: relative mode ends here.
-        self.relative = false;
-        self.rel = None;
+        // The controlled side hears the PointerMode first; the release-all
+        // this method ends with lifts what was down.
+        self.relative(false, now);
         self.wheel = WheelAccumulator::default();
         self.echo.clear();
         self.emit(InputKind::ReleaseAll, now);
@@ -808,7 +821,9 @@ pub fn attach(ui: &StreamWindow, capture: SharedCapture) {
     {
         let (capture, weak) = (Rc::clone(&capture), ui.as_weak());
         ui.on_relative_changed(move |on| {
-            capture.borrow_mut().relative(on);
+            capture
+                .borrow_mut()
+                .relative(on, yq_core::clock::monotonic_ns());
             // The cursor is hidden while it is locked, and starts from the centre.
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -1378,38 +1393,45 @@ mod tests {
         // Absolute mapping is the default.
         r.pointer(Pointer::Move, UiButton::Other, 500.0, 500.0);
         assert!(matches!(r.kinds()[0], InputKind::MouseMove { .. }));
-        r.capture.relative(true);
+        r.capture.relative(true, r.now);
+        // The controlled side is told about the switch.
+        assert_eq!(r.kinds()[1..], [InputKind::PointerMode { relative: true }]);
         // The first move is only the reference.
         r.pointer(Pointer::Move, UiButton::Other, 960.0, 540.0);
-        assert_eq!(r.kinds().len(), 1);
+        assert_eq!(r.kinds().len(), 2);
         r.pointer(Pointer::Move, UiButton::Other, 970.5, 538.0);
-        assert_eq!(r.kinds()[1..], [InputKind::MouseRel { dx: 11, dy: -2 }]);
+        assert_eq!(r.kinds()[2..], [InputKind::MouseRel { dx: 11, dy: -2 }]);
         // Half of the 10.5 is owed: the next quarter does not make a pixel,
         // the one after is a whole one back.
         r.pointer(Pointer::Move, UiButton::Other, 970.75, 538.0);
-        assert_eq!(r.kinds().len(), 2);
+        assert_eq!(r.kinds().len(), 3);
         r.pointer(Pointer::Move, UiButton::Other, 970.25, 538.0);
-        assert_eq!(r.kinds()[2..], [InputKind::MouseRel { dx: -1, dy: 0 }]);
+        assert_eq!(r.kinds()[3..], [InputKind::MouseRel { dx: -1, dy: 0 }]);
         // Near the edge the cursor is put back and the next move is only
         // the new reference.
         r.pointer(Pointer::Move, UiButton::Other, 47.0, 538.0);
+        assert_eq!(r.kinds()[4..], [InputKind::MouseRel { dx: -923, dy: 0 }]);
         assert_eq!(recenters.get(), 1);
         r.pointer(Pointer::Move, UiButton::Other, 960.0, 540.0);
-        assert_eq!(r.kinds().len(), 4);
+        assert_eq!(r.kinds().len(), 5);
         r.pointer(Pointer::Move, UiButton::Other, 950.0, 540.0);
-        assert_eq!(r.kinds()[4..], [InputKind::MouseRel { dx: -10, dy: 0 }]);
+        assert_eq!(r.kinds()[5..], [InputKind::MouseRel { dx: -10, dy: 0 }]);
         // Clicks go on as in absolute mode.
         r.pointer(Pointer::Down, UiButton::Left, 950.0, 540.0);
         assert!(matches!(
-            r.kinds()[5],
+            r.kinds()[6],
             InputKind::MouseButton { down: true, .. }
         ));
         assert_eq!(recenters.get(), 1);
-        // Back to absolute mapping.
-        r.capture.relative(false);
+        // Back to absolute mapping: the controlled side is told too.
+        r.capture.relative(false, r.now);
+        assert_eq!(r.kinds()[7..], [InputKind::PointerMode { relative: false }]);
         r.tick(50);
         r.pointer(Pointer::Move, UiButton::Other, 900.0, 500.0);
-        assert!(matches!(r.kinds()[6], InputKind::MouseMove { .. }));
+        assert!(matches!(r.kinds()[8], InputKind::MouseMove { .. }));
+        // The mode is already off: switching it off again sends nothing.
+        r.capture.relative(false, r.now);
+        assert_eq!(r.kinds().len(), 9);
     }
 
     #[test]
@@ -1419,7 +1441,7 @@ mod tests {
         let count = Rc::clone(&recenters);
         r.capture
             .set_recenter(Rc::new(move || count.set(count.get() + 1)));
-        r.capture.relative(true);
+        r.capture.relative(true, r.now);
         let small = PointerAt {
             x: 1.0,
             y: 1.0,
@@ -1434,18 +1456,35 @@ mod tests {
             PointerAt { x: 2.0, ..small },
             r.now,
         );
-        assert_eq!(r.kinds(), [InputKind::MouseRel { dx: 1, dy: 0 }]);
+        assert_eq!(
+            r.kinds(),
+            [
+                InputKind::PointerMode { relative: true },
+                InputKind::MouseRel { dx: 1, dy: 0 },
+            ]
+        );
         assert_eq!(recenters.get(), 0);
         assert!(r.capture.is_relative());
         r.capture.focus_lost(r.now);
+        // Losing the focus takes the controlled side out of the mode too:
+        // the PointerMode goes out first, the release-all that focus_lost
+        // ends with comes last.
+        assert_eq!(
+            r.kinds()[2..],
+            [
+                InputKind::PointerMode { relative: false },
+                InputKind::ReleaseAll,
+            ]
+        );
         assert!(!r.capture.is_relative());
         // The mode is off: the next move is absolute again (after the
         // release-all that losing the focus sends).
         r.pointer(Pointer::Move, UiButton::Other, 960.0, 540.0);
         assert_eq!(
-            r.kinds()[2..],
+            r.kinds()[4..],
             [InputKind::MouseMove { x: 32768, y: 32768 }]
         );
+        assert_eq!(r.kinds().len(), 5);
     }
 
     #[test]

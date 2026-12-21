@@ -508,10 +508,17 @@ fn relative_mode_sends_deltas_and_the_switch_respects_a_read_only_session() {
         let (ui, recorder, _capture) = capturing();
         ui.invoke_toggle_relative();
         assert!(ui.get_relative());
-        // The first move is only the reference.
+        // The controlled side is told about the switch, and the first move
+        // is only the reference.
         move_to(&ui, point(960.0, 540.0));
         move_to(&ui, point(970.0, 530.0));
-        assert_eq!(recorder.kinds(), [InputKind::MouseRel { dx: 10, dy: -10 }]);
+        assert_eq!(
+            recorder.kinds(),
+            [
+                InputKind::PointerMode { relative: true },
+                InputKind::MouseRel { dx: 10, dy: -10 },
+            ]
+        );
         // A read-only session never locks the pointer.
         ui.set_input_enabled(false);
         ui.invoke_toggle_relative();
@@ -519,10 +526,26 @@ fn relative_mode_sends_deltas_and_the_switch_respects_a_read_only_session() {
             ui.get_relative(),
             "the switch worked on a read-only session"
         );
+        assert_eq!(
+            recorder.kinds(),
+            [
+                InputKind::PointerMode { relative: true },
+                InputKind::MouseRel { dx: 10, dy: -10 },
+            ],
+            "the read-only toggle changed what was sent"
+        );
         ui.set_input_enabled(true);
         ui.invoke_toggle_relative();
         assert!(!ui.get_relative());
+        // Slint defers `changed` callbacks to the event loop, and there is
+        // no event loop here: run the pending `relative-changed` by hand
+        // (a real loop does this at the top of every iteration).
+        slint::platform::update_timers_and_animations();
+        assert_eq!(
+            recorder.kinds()[2..],
+            [InputKind::PointerMode { relative: false }]
+        );
         move_to(&ui, point(100.0, 100.0));
-        assert!(matches!(recorder.kinds()[1], InputKind::MouseMove { .. }));
+        assert!(matches!(recorder.kinds()[3], InputKind::MouseMove { .. }));
     });
 }
