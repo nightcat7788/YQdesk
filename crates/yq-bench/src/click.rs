@@ -34,7 +34,7 @@ use yq_core::protocol::{InputEvent, InputKind, MouseButton};
 
 use crate::report::{NETWORK_LABEL, Report, write_json};
 use crate::stream::{
-    CHILD_GRACE, ChildGuard, Source, WorkDirGuard, child_notes, controlled_command,
+    CHILD_GRACE, ChildGuard, Detail, Source, WorkDirGuard, child_notes, controlled_command,
     controller_command, create_parent_dirs, ensure_stage_measured, ensure_success, keep_stages,
     load_note, parse_report_json, resolve_bench_exe,
 };
@@ -666,8 +666,9 @@ pub fn run_click(opts: ClickOpts) -> Result<Report, String> {
                 seconds: CLICK_SECONDS,
                 width: CLICK_WIDTH,
                 height: CLICK_HEIGHT,
-                bitrate_kbps: CLICK_BITRATE_KBPS,
+                bitrate_kbps: Some(CLICK_BITRATE_KBPS),
                 source: Source::Desktop,
+                detail: Detail::Rich,
                 runs: 1,
                 click_pad: true,
                 click_rect: Some(click_rect),

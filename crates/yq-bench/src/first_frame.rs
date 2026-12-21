@@ -27,7 +27,7 @@ use crate::capture_exclude::{ISOLATED_NOTE, NOT_CLOAKED_NOTE};
 use crate::controller::{COMPOSITOR_NOTE_PREFIX, UNPACED_NOTE};
 use crate::report::{NETWORK_LABEL, Report, write_json};
 use crate::stream::{
-    ChildGuard, Source, WorkDirGuard, child_notes, controlled_command, controller_command,
+    ChildGuard, Detail, Source, WorkDirGuard, child_notes, controlled_command, controller_command,
     create_parent_dirs, ensure_stage_measured, ensure_success, load_note, parse_report_json,
     resolve_bench_exe, stage_p50,
 };
@@ -75,8 +75,9 @@ pub fn run_first_frame(opts: FirstFrameOpts) -> Result<Report, String> {
                 seconds: FIRST_FRAME_SECONDS,
                 width: FIRST_FRAME_WIDTH,
                 height: FIRST_FRAME_HEIGHT,
-                bitrate_kbps: FIRST_FRAME_BITRATE_KBPS,
+                bitrate_kbps: Some(FIRST_FRAME_BITRATE_KBPS),
                 source: Source::Scene,
+                detail: Detail::Rich,
                 runs: opts.runs,
                 click_pad: false,
                 click_rect: None,
