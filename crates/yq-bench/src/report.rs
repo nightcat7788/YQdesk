@@ -319,13 +319,25 @@ pub fn check_first_frame(report: &Report, t: &BenchThresholds) -> Result<(), Vec
     }
 }
 
+/// The miss for a click run whose report says one of the watch's low-level
+/// hooks saw a person's input while the clicker ran (the note begins with
+/// [`crate::click::USER_INPUT_NOTE`]): someone used the machine during the
+/// measurement — the plan voids such a run, however good its numbers.
+fn user_input_returned(report: &Report) -> Option<String> {
+    let note = report
+        .notes
+        .iter()
+        .find(|note| note.starts_with(crate::click::USER_INPUT_NOTE))?;
+    Some(format!("the user returned during the click run ({note})"))
+}
+
 /// Checks a click report against `t`: the `click_to_glass_ms` median must
 /// not exceed `click_p50_ms` (a missing stage counts as a miss), and the
 /// report must say that every click it sent landed on the pad — one click
 /// the pad never stamped is a miss, however good the median. The report
 /// must also carry the click note at all (`landed_from_notes` finds
 /// nothing otherwise). Like the other checks it is voided by the display,
-/// compositor and cloak notes.
+/// compositor, cloak and user-input notes.
 pub fn check_click(report: &Report, t: &BenchThresholds) -> Result<(), Vec<String>> {
     let mut misses = Vec::new();
 
@@ -356,6 +368,7 @@ pub fn check_click(report: &Report, t: &BenchThresholds) -> Result<(), Vec<Strin
     misses.extend(display_not_held(report));
     misses.extend(compositor_unpaced(report));
     misses.extend(window_not_cloaked(report));
+    misses.extend(user_input_returned(report));
 
     if misses.is_empty() {
         Ok(())
@@ -416,5 +429,22 @@ mod tests {
         assert!(check_click(&slow, &thresholds).is_err());
         let empty = click_report(vec![], vec![crate::click::click_note(100, 100)]);
         assert!(check_click(&empty, &thresholds).is_err());
+    }
+
+    /// The click check also fails a run whose report says the watch saw a
+    /// person's input while the clicker ran (fix B1, re-ruled): such a run
+    /// is void, however good its numbers.
+    #[test]
+    fn a_click_run_the_report_says_saw_user_input_fails_the_check() {
+        let mut samples = Samples::new();
+        for ms in [22.0, 24.0, 26.0, 28.0, 30.0, 90.0] {
+            samples.push(ms);
+        }
+        let stages = vec![StageStat::new("click_to_glass_ms", "ms", &samples)];
+        let note = crate::click::user_input_returned_note();
+        let report = click_report(stages, vec![crate::click::click_note(100, 100), note]);
+        let misses = check_click(&report, &BenchThresholds::default()).unwrap_err();
+        assert_eq!(misses.len(), 1, "{misses:?}");
+        assert!(misses[0].contains("user returned"), "{misses:?}");
     }
 }

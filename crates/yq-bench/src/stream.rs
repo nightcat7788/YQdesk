@@ -128,9 +128,11 @@ pub fn run_stream(opts: StreamOpts) -> Result<Report, String> {
     )?;
 
     // 上限 秒数 + 60 秒；超时或失败时 guard 的 Drop 会杀掉并收割两个孩子。
-    let status = children.wait_last(wait_cap, "the controller child")?;
+    // wait_taken 从末尾依次取走并等待：先主控端（最后生成的），后被控端，
+    // 两边的退出状态都被读到（fix F——wait_last 会把主控端等两遍）。
+    let status = children.wait_taken(wait_cap, "the controller child")?;
     ensure_success(status, "the controller child")?;
-    let status = children.wait_last(wait_cap, "the controlled child")?;
+    let status = children.wait_taken(wait_cap, "the controlled child")?;
     ensure_success(status, "the controlled child")?;
 
     let text = std::fs::read_to_string(&child_report)
@@ -272,9 +274,9 @@ mod tests {
     }
 
     /// Waiting a guard that holds no child is a clean error, not a panic:
-    /// `wait_last` indexes the guard's list, `wait_taken` pops it — both
-    /// must refuse without a process. (The two-children order `wait_taken`
-    /// adds cannot be exercised in-process: it needs real spawned
+    /// `wait_last` and `wait_first` index the guard's list, `wait_taken`
+    /// pops it — all three must refuse without a process. (The children
+    /// order itself cannot be exercised in-process: it needs real spawned
     /// children, and the scenarios that spawn them are exactly the runs no
     /// test may start.)
     #[test]
@@ -282,6 +284,7 @@ mod tests {
         let mut guard = super::ChildGuard::default();
         assert!(guard.wait_last(std::time::Duration::ZERO, "x").is_err());
         assert!(guard.wait_taken(std::time::Duration::ZERO, "x").is_err());
+        assert!(guard.wait_first(std::time::Duration::ZERO, "x").is_err());
     }
 }
 
@@ -404,7 +407,7 @@ impl ChildGuard {
     /// `try_wait` every 50 ms, errors once `cap` elapsed (the caller's
     /// guard still kills the siblings on the error path). The child
     /// stays in the guard — waiting it again re-waits the same one,
-    /// which is what `run_stream` relies on.
+    /// which is what `first_frame`'s per-run waits rely on.
     pub(crate) fn wait_last(&mut self, cap: Duration, what: &str) -> Result<ExitStatus, String> {
         let index = self
             .children
@@ -414,10 +417,25 @@ impl ChildGuard {
         wait_bounded(&mut self.children[index], cap, what)
     }
 
+    /// Bounded wait for the first spawned child (index 0), the same poll
+    /// loop as [`ChildGuard::wait_last`]. The child stays in the guard:
+    /// `first_frame` spawns the controlled child first and a controller
+    /// child per run after it, so its final wait must reach index 0 —
+    /// `wait_last` would re-wait the last controller child, whose status
+    /// the loop already took, and the controlled child's exit status
+    /// would go unread (fix F).
+    pub(crate) fn wait_first(&mut self, cap: Duration, what: &str) -> Result<ExitStatus, String> {
+        let child = self
+            .children
+            .first_mut()
+            .ok_or_else(|| format!("{what}: no child was spawned"))?;
+        wait_bounded(child, cap, what)
+    }
+
     /// Removes the most recently spawned child from the guard and waits
     /// for it under `cap`, so the next wait sees the one before it: the
-    /// click scenario waits both of its children in order, and
-    /// [`ChildGuard::wait_last`] — which never removes — would re-wait
+    /// stream and click scenarios wait both of their children in order,
+    /// and [`ChildGuard::wait_last`] — which never removes — would re-wait
     /// the last one twice and leave the other's exit status unread
     /// (reaped only by the `Drop`). On the error path the child goes
     /// back into the guard, whose `Drop` still kills and reaps it.

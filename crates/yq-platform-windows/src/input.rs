@@ -29,8 +29,13 @@
 //! The planners are pure data: they only read the record of what is held,
 //! and `SendInput` is the only call that talks to the system. A key or
 //! button is forgotten as held only once its releasing event was actually
-//! inserted; a press that was not inserted is never remembered.
-//! [`InputInjector::release_all`] reports a partial send as an error and
+//! inserted; a press that was not inserted is never remembered. The same
+//! holds for a `Text` pair's Unicode key-down: a send that stopped between
+//! the down and the up leaves the unit recorded as pending, for the next
+//! [`InputInjector::release_all`] to lift — and the next `Text` event
+//! lifts it before its own pairs, so the slot never forgets a unit it is
+//! about to replace. [`InputInjector::release_all`] reports a partial send
+//! as an error and
 //! keeps every release that did not go through in the record, so the next
 //! `release_all` plans exactly what the machine is still holding and the
 //! caller's retry can actually recover.
@@ -189,13 +194,17 @@ struct Pressed {
     buttons: u8,
     /// The controller asked for relative pointer mode.
     relative: bool,
+    /// The Unicode unit whose key-down was inserted but whose key-up was
+    /// not: the pending half of a cut-off `Text` pair, lifted by
+    /// [`release_all_plan`]. A complete pair leaves this empty.
+    unicode_down: Option<u16>,
 }
 
 /// What inserting one planned event does to the held record. The plan is
 /// pure data; only [`held_after`] turns these steps into record changes.
 #[derive(Clone, Copy)]
 enum Applied {
-    /// The event does not touch the record (moves, wheel, text, the sweep).
+    /// The event does not touch the record (moves, wheel, the sweep).
     None,
     /// The event presses this key.
     Hold((u16, bool)),
@@ -203,6 +212,11 @@ enum Applied {
     Lift((u16, bool)),
     /// The event presses or releases this mouse button.
     Button { button: MouseButton, down: bool },
+    /// The event is a Unicode key-down: its unit is recorded as pending
+    /// until its key-up was inserted.
+    UnicodeDown(u16),
+    /// The event is the pending unit's Unicode key-up.
+    UnicodeUp,
 }
 
 fn key_event(scan: u16, extended: bool, up: bool) -> INPUT {
@@ -342,15 +356,23 @@ fn plan(event: &InputKind, pressed: &Pressed) -> Vec<(INPUT, Applied)> {
             }
             out
         }
-        InputKind::Text(text) => text
-            .encode_utf16()
-            .flat_map(|unit| {
+        InputKind::Text(text) => {
+            // A `Text` planned while a previous pair's unit is still pending
+            // lifts that unit first: its key-down was inserted, its key-up
+            // never was, and this plan's own pairs would overwrite the slot
+            // and leave it stuck down.
+            let mut out = Vec::new();
+            if let Some(unit) = pressed.unicode_down {
+                out.push((unicode_event(unit, true), Applied::UnicodeUp));
+            }
+            out.extend(text.encode_utf16().flat_map(|unit| {
                 [
-                    (unicode_event(unit, false), Applied::None),
-                    (unicode_event(unit, true), Applied::None),
+                    (unicode_event(unit, false), Applied::UnicodeDown(unit)),
+                    (unicode_event(unit, true), Applied::UnicodeUp),
                 ]
-            })
-            .collect(),
+            }));
+            out
+        }
         // 开关本身不注入任何东西；注入器在 inject 里记下模式。
         InputKind::PointerMode { .. } => Vec::new(),
         // A delta that arrived after relative mode had ended.
@@ -415,10 +437,11 @@ fn relative_event(dx: i16, dy: i16) -> INPUT {
 }
 
 /// The plan `release_all` sends: one lift per key and button remembered as
-/// held, then the eight-modifier sweep. The sweep events carry no record
-/// step — they are planned unconditionally, so a `release_all` whose send
-/// failed partway replans exactly what did not go through, plus the sweep.
-/// Pure: `pressed` is only read.
+/// held, the pending Unicode unit of a cut-off `Text` pair, then the
+/// eight-modifier sweep. The sweep events carry no record step — they are
+/// planned unconditionally, so a `release_all` whose send failed partway
+/// replans exactly what did not go through, plus the sweep. Pure: `pressed`
+/// is only read.
 fn release_all_plan(pressed: &Pressed) -> Vec<(INPUT, Applied)> {
     let mut out: Vec<(INPUT, Applied)> = pressed
         .keys
@@ -430,6 +453,9 @@ fn release_all_plan(pressed: &Pressed) -> Vec<(INPUT, Applied)> {
             )
         })
         .collect();
+    if let Some(unit) = pressed.unicode_down {
+        out.push((unicode_event(unit, true), Applied::UnicodeUp));
+    }
     for button in [
         MouseButton::Left,
         MouseButton::Right,
@@ -480,6 +506,8 @@ fn held_after(pressed: &Pressed, planned: &[(INPUT, Applied)], inserted: usize) 
                     held.buttons &= !bit;
                 }
             }
+            Applied::UnicodeDown(unit) => held.unicode_down = Some(unit),
+            Applied::UnicodeUp => held.unicode_down = None,
         }
     }
     held
@@ -848,6 +876,71 @@ mod tests {
         let held = sent(&InputKind::Text("中a".into()), &held0);
         assert!(held.keys.is_empty());
         assert!(plan(&InputKind::Text(String::new()), &held0).is_empty());
+    }
+
+    /// A `Text` batch whose send stopped between the down and the up of a
+    /// pair leaves that unit recorded, and the next `release_all` lifts
+    /// exactly it; a complete pair records nothing.
+    #[test]
+    fn a_text_batch_cut_mid_pair_leaves_the_unit_pending_and_release_all_lifts_it() {
+        let held0 = Pressed::default();
+        // 中 is one UTF-16 unit: one down/up pair.
+        let planned = super::plan(&InputKind::Text("中".into()), &held0);
+        assert_eq!(planned.len(), 2);
+        // The down was inserted, the up was not: the unit stays recorded,
+        // or nothing could ever lift it again.
+        let held = held_after(&held0, &planned, 1);
+        assert_eq!(held.unicode_down, Some('中' as u16));
+        // A complete pair records nothing.
+        assert_eq!(held_after(&held0, &planned, 2).unicode_down, None);
+        // Cut mid pair again: the release plan lifts exactly the pending
+        // unit, with the Unicode key-up flags, before the modifier sweep.
+        let held = held_after(&held0, &planned, 1);
+        let release = release_all_plan(&held);
+        assert_eq!(release.len(), 1 + MODIFIER_SWEEP.len());
+        let (scan, flags, _) = keyboard(&release[0].0);
+        assert_eq!(scan, '中' as u16);
+        assert!(flags & KEYEVENTF_UNICODE.0 != 0);
+        assert!(flags & KEYEVENTF_KEYUP.0 != 0);
+        // Once the release went through, nothing is pending and only the
+        // sweep is left.
+        let held = held_after(&held, &release, release.len());
+        assert_eq!(held.unicode_down, None);
+        assert_eq!(release_all_plan(&held).len(), MODIFIER_SWEEP.len());
+        // A release whose send stopped before the lift keeps the unit.
+        let held = held_after(&held0, &planned, 1);
+        let release = release_all_plan(&held);
+        let held = held_after(&held, &release, 0);
+        assert_eq!(held.unicode_down, Some('中' as u16));
+    }
+
+    /// A `Text` planned while a previous pair's unit is still pending plans
+    /// that unit's lift first: its key-down was inserted and its key-up
+    /// never was, and the new pairs would otherwise overwrite the slot and
+    /// leave it stuck down.
+    #[test]
+    fn a_text_planned_over_a_pending_unit_lifts_it_first() {
+        let held0 = Pressed::default();
+        let planned = super::plan(&InputKind::Text("中".into()), &held0);
+        // The send stopped between the down and the up: 中 stays pending.
+        let held = held_after(&held0, &planned, 1);
+        // The next Text plans the pending unit's lift before its own pair.
+        let next = super::plan(&InputKind::Text("a".into()), &held);
+        assert_eq!(next.len(), 3);
+        let (scan, flags, _) = keyboard(&next[0].0);
+        assert_eq!(scan, '中' as u16);
+        assert!(flags & KEYEVENTF_UNICODE.0 != 0);
+        assert!(flags & KEYEVENTF_KEYUP.0 != 0);
+        // Fully inserted: the pending unit was lifted and the complete new
+        // pair records nothing.
+        let held = held_after(&held, &next, next.len());
+        assert_eq!(held.unicode_down, None);
+        // The new send stops after the lift and its own down: the slot then
+        // holds the new unit alone.
+        let held = held_after(&held0, &planned, 1);
+        let next = super::plan(&InputKind::Text("a".into()), &held);
+        let held = held_after(&held, &next, 2);
+        assert_eq!(held.unicode_down, Some('a' as u16));
     }
 
     #[test]
