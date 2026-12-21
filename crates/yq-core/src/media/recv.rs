@@ -172,6 +172,19 @@ pub struct ReceiverSnapshot {
     /// Median glass-to-glass over the most recent [`SNAPSHOT_TRACE_WINDOW`]
     /// traces; `None` until confirmed frames exist.
     pub glass_to_glass_p50_ns: Option<u64>,
+    /// Median capture-to-recv over the same window — the payload's arrival
+    /// minus the controlled side's capture stamp, converted onto the
+    /// controller clock; `None` until a clock offset is estimated.
+    pub capture_to_recv_p50_ns: Option<u64>,
+    /// Median decode stage (`decode_done_ns − recv_done_ns`) over the same
+    /// window.
+    pub decode_p50_ns: Option<u64>,
+    /// Median render stage (`render_done_ns − submitted_ns`) over the same
+    /// window; only frames with a render confirmation count.
+    pub render_p50_ns: Option<u64>,
+    /// Payload bytes of frames decoded in the last report period, as bytes
+    /// per second; 0 on the first report.
+    pub decoded_bytes_per_sec: u64,
     /// Frames submitted to the presenter in the trailing second.
     pub fps: f32,
     /// True from [`run_receiver`] on: every non-keyframe is skipped (not
@@ -213,6 +226,8 @@ struct Pipeline {
     complete: Arc<LatestSlot<CompleteFrame>>,
     received: AtomicU64,
     decoded: AtomicU64,
+    /// 解码成功的帧负载字节累计：接收码率按报告周期之间的差值折算成每秒。
+    decoded_bytes: AtomicU64,
     late: AtomicU64,
     /// Sequence number of the newest accepted frame header.
     last_seq: AtomicU64,
@@ -388,6 +403,7 @@ pub fn run_receiver<D: Decoder + 'static, P: Presenter + 'static>(
         complete: Arc::new(LatestSlot::new(1)),
         received: AtomicU64::new(0),
         decoded: AtomicU64::new(0),
+        decoded_bytes: AtomicU64::new(0),
         late: AtomicU64::new(0),
         last_seq: AtomicU64::new(0),
         last_decoded_seq: AtomicU64::new(0),
@@ -707,6 +723,9 @@ fn decode_loop<D: Decoder, P: Presenter>(
                         consecutive_present = 0;
                         pipeline.decoded.fetch_add(1, Ordering::Relaxed);
                         pipeline
+                            .decoded_bytes
+                            .fetch_add(frame.coded.header.payload_len as u64, Ordering::Relaxed);
+                        pipeline
                             .last_decoded_seq
                             .store(frame.coded.header.seq, Ordering::Relaxed);
                         lock_shared(&pipeline.pending).push(FrameTrace {
@@ -845,6 +864,9 @@ async fn report_task(
     // 请求步骤的去重状态：上次请求的断点与时刻（从没请求过 = “很久以前”）
     let mut last_requested_after: Option<u64> = None;
     let mut last_request_ns: Option<Instant> = None;
+    // 接收码率的上一轮读数：decoded_bytes 与那一轮的时刻。第一轮没有上一轮，
+    // 码率是 0；之后每轮按两轮的差值与经过的时间折算成每秒。
+    let mut last_decoded: Option<(u64, Instant)> = None;
     while !closed && !stopping {
         tokio::select! {
             _ = ticker.tick() => {
@@ -885,27 +907,67 @@ async fn report_task(
             late: pipeline.late.load(Ordering::Relaxed),
             last_decoded_seq: pipeline.last_decoded_seq.load(Ordering::Relaxed),
         };
-        let (glass_to_glass_p50_ns, fps) = {
+        let (glass_to_glass_p50_ns, capture_to_recv_p50_ns, decode_p50_ns, render_p50_ns, fps) = {
             // p50 用 crate 里现成的 Samples（线性插值百分位）；负数估计
             // （时钟抖动）照旧按 0 计。窗口里没有样本就是 None，单位纳秒。
-            let p50 = {
+            // 三个分环中位数与玻璃到玻璃用同一个窗口（最近
+            // SNAPSHOT_TRACE_WINDOW 条迹），各用一个 Samples。
+            let (g2g, capture_to_recv, decode, render) = {
+                // 采集到收到是跨时钟差：时钟偏差还没估出来时整轮都是 None
+                let offset = session.clock().offset_ns;
                 let traces = lock_shared(&pipeline.traces);
-                let mut recent = Samples::new();
+                let mut g2g = Samples::new();
+                let mut capture_to_recv = Samples::new();
+                let mut decode = Samples::new();
+                let mut render = Samples::new();
                 for trace in traces.iter().rev().take(SNAPSHOT_TRACE_WINDOW) {
                     if let Some(glass) = trace.glass_to_glass_ns {
-                        recent.push(glass.max(0) as f64);
+                        g2g.push(glass.max(0) as f64);
+                    }
+                    if let Some(offset) = offset {
+                        // 负数按 0 计，与玻璃到玻璃的现有处理一致
+                        let stage = trace.recv_done_ns as i64 - trace.capture_ns as i64 + offset;
+                        capture_to_recv.push(stage.max(0) as f64);
+                    }
+                    // 解码完成减负载收齐：同一时钟上的两个戳
+                    decode.push(trace.decode_done_ns.saturating_sub(trace.recv_done_ns) as f64);
+                    // 渲染环节只统计有渲染确认的帧
+                    if let Some(render_done_ns) = trace.render_done_ns {
+                        render.push(render_done_ns.saturating_sub(trace.submitted_ns) as f64);
                     }
                 }
-                recent.percentile(50.0).map(|p| p as u64)
+                (g2g, capture_to_recv, decode, render)
             };
+            let p50 = |samples: Samples| samples.percentile(50.0).map(|p| p as u64);
             let now_ns = monotonic_ns();
             let fps = {
                 let mut times = lock_shared(&pipeline.submitted_times);
                 times.retain(|t| now_ns.saturating_sub(*t) <= WINDOW_NS);
                 times.len() as f32
             };
-            (p50, fps)
+            (
+                p50(g2g),
+                p50(capture_to_recv),
+                p50(decode),
+                p50(render),
+                fps,
+            )
         };
+        // 接收码率：本轮与上一轮 decoded_bytes 读数的差，按两轮之间经过的
+        // 时间折算成每秒；第一轮没有上一轮，是 0。
+        let now_bytes = pipeline.decoded_bytes.load(Ordering::Relaxed);
+        let decoded_bytes_per_sec = match last_decoded {
+            Some((prev_bytes, prev_at)) => {
+                let elapsed = prev_at.elapsed().as_secs_f64();
+                if elapsed > 0.0 {
+                    (now_bytes.saturating_sub(prev_bytes) as f64 / elapsed) as u64
+                } else {
+                    0
+                }
+            }
+            None => 0,
+        };
+        last_decoded = Some((now_bytes, Instant::now()));
         if let Err(err) = session
             .send_control(ControlMessage::ReceiverReport(report.clone()))
             .await
@@ -915,6 +977,10 @@ async fn report_task(
         pipeline.snapshot_tx.send_replace(ReceiverSnapshot {
             report,
             glass_to_glass_p50_ns,
+            capture_to_recv_p50_ns,
+            decode_p50_ns,
+            render_p50_ns,
+            decoded_bytes_per_sec,
             fps,
             awaiting_keyframe: pipeline.awaiting(),
             last_seq: pipeline.last_seq.load(Ordering::Relaxed),

@@ -991,3 +991,52 @@ async fn recv_done_is_stamped_when_the_payload_arrives_not_when_decode_takes_it(
     );
     receiver.stop();
 }
+
+#[tokio::test]
+async fn snapshot_carries_stage_medians_and_bitrate() {
+    let (remote, session) = connected_pair().await;
+    settle_clock(&session).await;
+    let mut presenter = FakePresenter::default();
+    presenter.render_delay = Duration::from_millis(1);
+    let receiver = run_receiver(
+        session,
+        FakeDecoder {
+            delay: Duration::from_millis(2),
+        },
+        presenter,
+        ReceiverConfig::default(),
+    )
+    .unwrap();
+    // 与邻居一样按 16 ms 一帧地喂：洪发会把开头的关键帧在解码线程第一次取帧
+    // 之前挤掉（槽容量 1），此后再无关键帧，快照永远填不上。
+    send(&remote, 1, true).await;
+    tokio::time::sleep(Duration::from_millis(16)).await;
+    for seq in 2..=40u64 {
+        send(&remote, seq, false).await;
+        tokio::time::sleep(Duration::from_millis(16)).await;
+    }
+    // 报告任务每 100 ms 刷一次快照；等到分环延迟和码率都填上为止，最多 5 秒。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap = receiver.snapshot.borrow().clone();
+        let ready = snap.capture_to_recv_p50_ns.is_some()
+            && snap.decode_p50_ns.is_some()
+            && snap.render_p50_ns.is_some()
+            && snap.decoded_bytes_per_sec > 0;
+        if ready {
+            assert!(snap.decode_p50_ns.unwrap() >= 2_000_000, "decode: {snap:?}");
+            assert!(snap.render_p50_ns.unwrap() >= 1_000_000, "render: {snap:?}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the snapshot never filled in: {snap:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    receiver.stop();
+    tokio::time::timeout(Duration::from_secs(10), receiver.join())
+        .await
+        .expect("the receiver did not stop")
+        .unwrap();
+}
