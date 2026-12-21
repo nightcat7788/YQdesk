@@ -27,3 +27,6 @@ slint-build.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# 无窗口的界面测试用软件渲染器顶替窗口系统；特性只在测试构建里合并，
+# 产品二进制不带它。
+slint = { workspace = true, features = ["renderer-software"] }

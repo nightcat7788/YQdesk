@@ -1,6 +1,4 @@
-// 主控端串流窗口：画面铺满窗口，右上角半透明统计浮层（照
-// spikes/media-loop/ui/spike.slint 的样式）。画面出来之前居中显示 status。
-// 窗口尺寸由 Rust 代码用物理像素设置（.slint 的尺寸是逻辑像素），这里不写死。
+// 主控端串流窗口（计划 B Task 10 之后的形态：采集面 + 计划 A 的浮层）。
 export component StreamWindow inherits Window {
     title: "YQdesk";
     background: black;
@@ -9,7 +7,10 @@ export component StreamWindow inherits Window {
     in-out property <string> stats;
     in-out property <string> status;
 
-    // 画面元素画在它上面；第一帧到达后这行字就被盖住了。
+    in property <bool> input-enabled: true;
+    callback pointer-seen(length, length, length, length, PointerEventKind, PointerEventButton);
+    callback scroll-seen(length, length, length, length, length, length);
+
     Text {
         text: root.status;
         color: white;
@@ -26,15 +27,32 @@ export component StreamWindow inherits Window {
         height: 100%;
     }
 
+    pad := TouchArea {
+        width: 100%;
+        height: 100%;
+
+        pointer-event(event) => {
+            if (root.input-enabled) {
+                root.pointer-seen(self.mouse-x, self.mouse-y, self.width, self.height, event.kind, event.button);
+            }
+        }
+        scroll-event(event) => {
+            if (root.input-enabled) {
+                root.scroll-seen(self.mouse-x, self.mouse-y, self.width, self.height, event.delta-x, event.delta-y);
+            }
+            return accept;
+        }
+    }
+
     Rectangle {
         x: parent.width - self.width - 8px;
         y: 8px;
-        width: overlay_text.preferred-width + 16px;
-        height: overlay_text.preferred-height + 12px;
+        width: overlay-text.preferred-width + 16px;
+        height: overlay-text.preferred-height + 12px;
         background: rgba(0, 0, 0, 0.55);
         border-radius: 6px;
 
-        overlay_text := Text {
+        overlay-text := Text {
             text: root.stats;
             color: white;
             x: 8px;
