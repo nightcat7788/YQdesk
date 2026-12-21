@@ -17,9 +17,17 @@
 //! what is being measured; the results document states this reading.
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, HHOOK, KBDLLHOOKSTRUCT, LLMHF_INJECTED, MSLLHOOKSTRUCT, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
+};
 use yq_core::stats::{Samples, StageStat};
 
 use yq_core::protocol::{InputEvent, InputKind, MouseButton};
@@ -336,51 +344,246 @@ pub fn landed_from_notes(notes: &[String]) -> Option<(u32, u32)> {
     Some((landed, total))
 }
 
-/// The start of the note a click report carries when the machine saw input
-/// while the clicker ran; the report's `--check` fails a run on it (see
-/// `crate::report`), like the display's [`crate::display::NOT_HELD_NOTE`].
+/// The start of the note a click report carries when the watch saw a
+/// person's input while the clicker ran; the report's `--check` fails a run
+/// on it (see `crate::report`), like the display's
+/// [`crate::display::NOT_HELD_NOTE`].
 pub(crate) const USER_INPUT_NOTE: &str = "user input: returned";
 
-/// The watchdog's decision (pure): `baseline` is the last-input tick
-/// sampled before t0, `current` the tick just polled. The two differ once
-/// any input event reached the machine after the baseline — someone is
-/// using it during the measurement — and the run is void: `Some` carries
-/// the report's note and the clicker stops. A missing reading on either
-/// side keeps the watchdog silent: no void may rest on data it does not
-/// have.
-pub(crate) fn user_input_note(baseline: Option<u32>, current: Option<u32>) -> Option<String> {
-    let (baseline, current) = (baseline?, current?);
-    if current == baseline {
-        return None;
+/// The full note line (pure): what the watch saw and when.
+pub(crate) fn user_input_returned_note() -> String {
+    format!(
+        "{USER_INPUT_NOTE}: a person's input — a mouse or keyboard event the \
+         low-level hooks did not mark injected — reached the machine while the \
+         clicker ran; the numbers do not count"
+    )
+}
+
+/// The prefix of the report's line that says whether the user-input watch
+/// was armed (the style of the `display:` and `controller window:` lines).
+pub(crate) const USER_INPUT_WATCH_NOTE: &str = "user input watch: ";
+
+/// The report's watch line (pure): a click run is always armed (the
+/// scenario refuses to click without both hooks); the other runs send no
+/// clicks and arm nothing.
+pub(crate) fn user_input_watch_note(armed: bool) -> String {
+    if armed {
+        format!(
+            "{USER_INPUT_WATCH_NOTE}armed: low-level mouse and keyboard hooks watched \
+             for a person's input while the clicker ran (injected events are ignored)"
+        )
+    } else {
+        format!("{USER_INPUT_WATCH_NOTE}not armed (this run sent no clicks)")
     }
-    Some(format!(
-        "{USER_INPUT_NOTE}: the machine's last-input tick moved while the clicker ran \
-         ({baseline} → {current} ms); input reached the machine during the measurement"
-    ))
 }
 
-/// The machine's last-input tick (`GetLastInputInfo`'s `dwTime`): the tick
-/// count of the last keyboard or mouse event the session saw, whatever its
-/// source. `None` when the call fails — the watchdog stays silent then.
-#[cfg(windows)]
-pub(crate) fn last_input_tick() -> Option<u32> {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+/// The stop flag the hook procedures set on the first event that is not
+/// marked injected, and the clicker's loop checks. This process runs one
+/// session, and the watch resets the flag when it arms.
+static USER_INPUT_STOP: AtomicBool = AtomicBool::new(false);
 
-    let mut info = LASTINPUTINFO {
-        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
-        dwTime: 0,
+/// Whether the watch has seen a person's input.
+pub(crate) fn user_input_stop_requested() -> bool {
+    USER_INPUT_STOP.load(Ordering::Relaxed)
+}
+
+/// The watch's pure decision: an event whose low-level-hook flags carry
+/// `LLMHF_INJECTED` was injected (`SendInput`, `keybd_event`/`mouse_event` —
+/// the bench's own clicks are among them, as is any other program's) and is
+/// not a person; an event without that flag is. `KBDLLHOOKSTRUCT.flags`
+/// carries the same bit for the keyboard (`LLKHF_INJECTED` is the same
+/// value), so one function decides for both hooks.
+pub(crate) fn is_user_input(flags: u32) -> bool {
+    flags & LLMHF_INJECTED == 0
+}
+
+/// The user-input watch for the click scenario: two low-level hooks
+/// (`WH_MOUSE_LL` and `WH_KEYBOARD_LL`, `SetWindowsHookExW`) held for the
+/// duration of the clicking and removed when the run ends. A hook event
+/// whose flags are marked injected is an injection — the bench's own or
+/// another program's — and is ignored; the first event without that mark
+/// is a person, and its procedure sets the stop flag the clicker's loop
+/// checks. The procedures observe only: they always call `CallNextHookEx`,
+/// and they never swallow an event, log, allocate or block — the system
+/// delivers them on the installing thread's message loop.
+///
+/// The hooks are installed on this process's own message-pumping thread,
+/// the bench window's UI thread (see `crate::controller::spawn_ui_thread`):
+/// low-level hooks must sit on a thread that pumps messages, and that is
+/// the one this process already has. The pad's window and its pump live in
+/// the controlled child — a different process, whose flag could never
+/// reach this process's clicker — so the pad's thread is not the installing
+/// one. Arming and disarming travel to the UI thread through
+/// `slint::invoke_from_event_loop`, and the caller waits bounded for the
+/// outcome.
+///
+/// Fail closed: the watch is armed only when BOTH hooks installed — if the
+/// second install fails, the first comes off again and the error names the
+/// hook that failed. A run never starts its clicker without both hooks.
+pub(crate) struct UserInputWatch {
+    /// The two hook handles as raw values: the hooks are installed and
+    /// removed on the same thread, and the values only travel between the
+    /// `invoke_from_event_loop` closures as plain integers.
+    mouse: usize,
+    keyboard: usize,
+}
+
+/// How long arming may take: the UI thread answers within an event-loop
+/// turn, and the bound only turns a wedged loop into a reported failure.
+const ARM_BOUND: Duration = Duration::from_secs(5);
+/// How long the removal may take (the same reasoning, at the run's end).
+const DISARM_BOUND: Duration = Duration::from_secs(5);
+
+/// The mouse hook's procedure: a person's event sets the stop flag, and
+/// every event passes on.
+unsafe extern "system" fn mouse_hook_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if ncode >= 0 {
+        // SAFETY: for `WH_MOUSE_LL` the system passes `lparam` as a pointer
+        // to the event's own `MSLLHOOKSTRUCT`; only its flags are read.
+        let event = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        if is_user_input(event.flags) {
+            USER_INPUT_STOP.store(true, Ordering::Relaxed);
+        }
+    }
+    // SAFETY: the chain call forwards the arguments the system gave this
+    // one; the hook observes and never swallows.
+    unsafe { CallNextHookEx(Some(HHOOK::default()), ncode, wparam, lparam) }
+}
+
+/// The keyboard hook's procedure, with the same discipline as the mouse's.
+unsafe extern "system" fn keyboard_hook_proc(
+    ncode: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if ncode >= 0 {
+        // SAFETY: for `WH_KEYBOARD_LL` the system passes `lparam` as a
+        // pointer to the event's own `KBDLLHOOKSTRUCT`; only its flags are
+        // read.
+        let event = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        if is_user_input(event.flags.0) {
+            USER_INPUT_STOP.store(true, Ordering::Relaxed);
+        }
+    }
+    // SAFETY: as in `mouse_hook_proc`.
+    unsafe { CallNextHookEx(Some(HHOOK::default()), ncode, wparam, lparam) }
+}
+
+/// Installs both hooks on the calling thread; both installed, or none.
+fn install_hooks() -> Result<UserInputWatch, String> {
+    // SAFETY: an argument-only call returning this process's own module
+    // handle; the system ignores it for the low-level hooks but the call
+    // takes one.
+    let hmodule =
+        unsafe { GetModuleHandleW(None) }.map_err(|e| format!("GetModuleHandleW: {e}"))?;
+    let hinstance = HINSTANCE(hmodule.0);
+    // SAFETY: the hooks are installed on this thread — the UI thread, whose
+    // event loop delivers their callbacks for as long as the watch lives —
+    // and the procedures only touch the stop flag and always pass the call
+    // on.
+    let mouse =
+        unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), Some(hinstance), 0) }
+            .map_err(|error| format!("SetWindowsHookExW(WH_MOUSE_LL): {error}"))?;
+    let keyboard =
+        unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), Some(hinstance), 0) }
+            .map_err(|error| {
+                // SAFETY: the mouse hook came from the install above and is removed
+                // nowhere else: the run never keeps half a watch.
+                unsafe {
+                    let _ = UnhookWindowsHookEx(mouse);
+                }
+                format!("SetWindowsHookExW(WH_KEYBOARD_LL): {error}")
+            })?;
+    Ok(UserInputWatch {
+        mouse: mouse.0 as usize,
+        keyboard: keyboard.0 as usize,
+    })
+}
+
+impl UserInputWatch {
+    /// Removes both hooks; runs on the thread that installed them. The
+    /// returned lines name the hooks that would not come off (empty means
+    /// both did).
+    fn unhook(self) -> Vec<String> {
+        let mut failures = Vec::new();
+        for (what, handle) in [
+            ("WH_MOUSE_LL", self.mouse),
+            ("WH_KEYBOARD_LL", self.keyboard),
+        ] {
+            let hook = HHOOK(handle as *mut core::ffi::c_void);
+            // SAFETY: the handle came from `install_hooks` and has not been
+            // removed before.
+            if let Err(error) = unsafe { UnhookWindowsHookEx(hook) } {
+                failures.push(format!("UnhookWindowsHookEx({what}): {error}"));
+            }
+        }
+        failures
+    }
+}
+
+/// Arms the watch: resets the stop flag, then installs both hooks on the
+/// UI thread and waits bounded for the outcome. Fail closed: the error
+/// names the hook that failed, and the caller must not start the clicker.
+pub(crate) fn arm_user_input_watch() -> Result<UserInputWatch, String> {
+    USER_INPUT_STOP.store(false, Ordering::Relaxed);
+    let outcome: Arc<Mutex<Option<Result<UserInputWatch, String>>>> = Arc::new(Mutex::new(None));
+    let cell = Arc::clone(&outcome);
+    slint::invoke_from_event_loop(move || {
+        *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(install_hooks());
+    })
+    .map_err(|error| format!("the UI thread refused the watch-arm call: {error}"))?;
+    let deadline = Instant::now() + ARM_BOUND;
+    loop {
+        let taken = outcome.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(result) = taken {
+            return result;
+        }
+        if Instant::now() >= deadline {
+            // The install may still land after this bound: its hooks then
+            // end when the installing thread exits, and this process is on
+            // its way out already.
+            return Err(format!(
+                "the UI thread did not arm the user-input watch within {ARM_BOUND:?}"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Removes the watch's hooks on the UI thread and warns about the ones
+/// that would not come off — a failed removal is a warn, never a run
+/// failure. Bounded: the UI thread is idle in its event loop here and
+/// answers within a turn.
+pub(crate) fn disarm_user_input_watch(watch: UserInputWatch) {
+    let failures: Arc<Mutex<Option<Vec<String>>>> = Arc::new(Mutex::new(None));
+    let cell = Arc::clone(&failures);
+    if let Err(error) = slint::invoke_from_event_loop(move || {
+        *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(watch.unhook());
+    }) {
+        tracing::warn!(
+            "the user-input watch could not be removed: {error}; the hooks end with the \
+             thread that installed them"
+        );
+        return;
+    }
+    let deadline = Instant::now() + DISARM_BOUND;
+    let failures = loop {
+        let taken = failures.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(failures) = taken {
+            break failures;
+        }
+        if Instant::now() >= deadline {
+            break vec![
+                "the UI thread did not report the removal in time; the hooks end with the \
+                 thread that installed them"
+                    .to_string(),
+            ];
+        }
+        std::thread::sleep(Duration::from_millis(20));
     };
-    // SAFETY: the struct is sized for the call and only its fields are read.
-    unsafe { GetLastInputInfo(&mut info) }
-        .as_bool()
-        .then_some(info.dwTime)
-}
-
-/// The same probe's shell off Windows: no tick, so the watchdog stays
-/// silent (the click scenario is Windows-only anyway).
-#[cfg(not(windows))]
-pub(crate) fn last_input_tick() -> Option<u32> {
-    None
+    for failure in failures {
+        tracing::warn!("the user-input watch was not fully removed: {failure}");
+    }
 }
 
 /// Everything one `click` run needs; `skip_quiet_window` exists only for
@@ -571,6 +774,7 @@ fn read_painted_ns(path: &std::path::Path) -> Result<Vec<u64>, String> {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+    use windows::Win32::UI::WindowsAndMessaging::LLMHF_LOWER_IL_INJECTED;
 
     const MS: u64 = 1_000_000;
 
@@ -806,18 +1010,21 @@ mod tests {
         );
     }
 
-    /// The watchdog's decision: the tick unchanged keeps the clicker
-    /// clicking, the tick moved means the user is back — the note says what
-    /// happened and the run is void — and a reading missing on either side
-    /// keeps the watchdog silent.
+    /// The watch's pure decision: the hooks mark injected events, and the
+    /// bench's own clicks are injected too — a person is an event without
+    /// the injected flag. The note keeps its prefix and says what happened.
     #[test]
-    fn the_user_input_watchdog_decides_on_the_tick_alone() {
-        assert_eq!(user_input_note(Some(1000), Some(1000)), None);
-        assert_eq!(user_input_note(None, Some(1000)), None);
-        assert_eq!(user_input_note(Some(1000), None), None);
-        let note = user_input_note(Some(1000), Some(1250)).expect("the tick moved");
+    fn the_watch_ignores_injected_events_and_sees_a_person() {
+        assert!(is_user_input(0));
+        assert!(!is_user_input(LLMHF_INJECTED));
+        // The lower-integrity injection mark rides beside the plain one.
+        assert!(!is_user_input(LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED));
+        let note = user_input_returned_note();
         assert!(note.starts_with(USER_INPUT_NOTE), "{note}");
-        assert!(note.contains("1250"), "the note says what happened: {note}");
+        assert!(
+            note.contains("person"),
+            "the note says what was seen: {note}"
+        );
         assert!(
             note.contains("while the clicker ran"),
             "the note says when: {note}"

@@ -315,10 +315,6 @@ async fn connect_and_measure(
         // ff_before_t0_ms 的终点：窗口渲染过一次、抓屏排除和隐匿也做完了。
         let before_t0_ns = monotonic_ns();
 
-        // 用户输入看门狗的基线（fix B1）：t0 之前采样最后一次输入的嘀嗒。
-        // 从这一刻起嘀嗒一动，就说明有人动了这台机器——点击器停，本轮作废。
-        let input_tick_baseline = crate::click::last_input_tick();
-
         // t0 紧贴 connect_controller：此刻窗口已渲染、GPU、端点都已就绪——
         // 与应用使用者点下“连接”的那一刻同一时刻。
         let t0 = monotonic_ns();
@@ -420,7 +416,6 @@ async fn connect_and_measure(
                 before_t0_ns,
                 entered_ns,
                 exclusion_note: &exclusion_note,
-                input_tick_baseline,
             },
         )
         .await
@@ -498,10 +493,6 @@ struct Measurement<'a> {
     before_t0_ns: u64,
     entered_ns: u64,
     exclusion_note: &'a str,
-    /// The last-input tick sampled before t0: the user-input watchdog's
-    /// baseline (`None` when the tick could not be read — the watchdog
-    /// stays silent then).
-    input_tick_baseline: Option<u32>,
 }
 
 /// The measurement itself: receive for `--seconds` while sampling the
@@ -560,8 +551,23 @@ async fn run_measurement(
     // --click 时的迹在循环里逐轮抽干累进（点击器只看本次点击发出之后捕获
     // 的帧）；没有 --click 时循环里也照样累进，循环结束后不再抽干。
     let mut all_traces: Vec<FrameTrace> = Vec::new();
-    // 用户输入看门狗的裁决备注（fix B1）：Some = 有人回来了，点击器已停，
-    // 本轮作废；备注跟着子报告走，--check 在它上面判不过（crate::report）。
+    // --click 时先武装用户输入看门狗（fix B1 重裁）：两个低级钩子必须装在
+    // 本进程里会泵消息的那条线程上——就是 Slint 的 UI 线程（见
+    // spawn_ui_thread；点击板线程在另一个子进程里，它的标志到不了这里的点
+    // 击器），安装/卸载都经 invoke_from_event_loop 派过去。装不上就按错误
+    // 收场，绝不带着缺一只钩子的看门狗开点（fail closed）。武装有界：UI
+    // 线程空闲时一个事件循环 turn 内就有回应；等待丢给 blocking 线程，
+    // 会话线程不阻塞——此刻点击器还没开点，管道任务各跑各的。
+    let watch = if clicker.is_some() {
+        let armed = tokio::task::spawn_blocking(crate::click::arm_user_input_watch)
+            .await
+            .map_err(|e| format!("the watch-arm task failed: {e}"))?;
+        Some(armed?)
+    } else {
+        None
+    };
+    // 看门狗的裁决备注（fix B1 重裁）：Some = 看门狗看见真人的输入了，
+    // 点击器已停，本轮作废；备注跟着子报告走，--check 在它上面判不过。
     let mut user_returned: Option<String> = None;
     loop {
         let clock = session.clock();
@@ -581,17 +587,12 @@ async fn run_measurement(
         let traces = receiver.drain_traces();
         all_traces.extend(traces.iter().copied());
         if let Some(clicker) = clicker.as_mut() {
-            // 看门狗（fix B1）：嘀嗒一动就停点，作废本轮；停下的点击器不再
-            // 前进，已发出的点击照常记账。
-            if user_returned.is_none() {
-                let note = crate::click::user_input_note(
-                    m.input_tick_baseline,
-                    crate::click::last_input_tick(),
-                );
-                if let Some(note) = note {
-                    tracing::warn!(note = %note, "the clicker stops: the run is void");
-                    user_returned = Some(note);
-                }
+            // 看门狗（fix B1 重裁）：看门狗的停止位一动就停点，作废本轮；
+            // 停下的点击器不再前进，已发出的点击照常记账。
+            if user_returned.is_none() && crate::click::user_input_stop_requested() {
+                let note = crate::click::user_input_returned_note();
+                tracing::warn!(note = %note, "the clicker stops: the run is void");
+                user_returned = Some(note);
             }
             if user_returned.is_none() {
                 clicker.advance(
@@ -637,6 +638,17 @@ async fn run_measurement(
     }
     let stopped_at = Instant::now();
 
+    // 看门狗收摊（fix B1 重裁）：点击不再进行，钩子在每个收场路径上都摘掉
+    // （循环只在时长到点时退出，之前的错误路径上还没有武装）。卸载有界、
+    // 失败只 warn，不影响收场结果。
+    let watch_armed = watch.is_some();
+    if let Some(watch) = watch
+        && let Err(e) =
+            tokio::task::spawn_blocking(move || crate::click::disarm_user_input_watch(watch)).await
+    {
+        tracing::warn!("the user-input watch disarm task failed: {e}");
+    }
+
     // first_frame 是 watch 的一次性值：用 watch API 等它，不轮询。
     let mut first_frame = receiver.first_frame.clone();
     let first_render_ns = wait_first_frame(&mut first_frame, Duration::from_secs(10)).await;
@@ -676,6 +688,7 @@ async fn run_measurement(
         receiver_report: &receiver_report,
         clicks,
         user_input_note: user_returned,
+        watch_armed,
     });
     write_json(&m.args.report, &report)
         .map_err(|e| format!("writing {}: {e}", m.args.report.display()))?;
@@ -733,6 +746,9 @@ struct ReportInput<'a> {
     /// The user-input watchdog's note when input reached the machine while
     /// the clicker ran; `None` otherwise.
     user_input_note: Option<String>,
+    /// Whether the user-input watch was armed for this run (a click run
+    /// always reports it armed: the scenario refuses to click otherwise).
+    watch_armed: bool,
 }
 
 /// A stage that carries exactly one sample (the first-frame breakdown
@@ -876,6 +892,9 @@ fn build_report(input: ReportInput<'_>) -> Report {
         // 单独运行这个角色时没有人保持。
         std::env::var("YQ_BENCH_DISPLAY_NOTE")
             .unwrap_or_else(|_| "display: not held (this role ran on its own)".to_string()),
+        // 用户输入看门狗（fix B1 重裁）是否武装过：点击场景的运行装不上
+        // 看门狗根本不会开点（fail closed），所以这里的点击运行一定 armed。
+        crate::click::user_input_watch_note(input.watch_armed),
         primary_display_note(),
         "loopback: same-machine run, internal timestamps only \
          (glass-to-glass ends at render completion, no display scan-out)"
@@ -959,7 +978,7 @@ fn build_report(input: ReportInput<'_>) -> Report {
         busiest_second_of(input.traces),
         primary_display_refresh_hz(),
     ));
-    // 看门狗的作废备注（fix B1）：有就带上，父报告原样携带，
+    // 看门狗的作废备注（fix B1 重裁）：有就带上，父报告原样携带，
     // --check 在它上面判不过（crate::report）。
     if let Some(note) = input.user_input_note {
         notes.push(note);

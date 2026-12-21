@@ -431,9 +431,9 @@ mod tests {
         assert!(check_click(&empty, &thresholds).is_err());
     }
 
-    /// The click check also fails a run whose report says the machine saw
-    /// input while the clicker ran (fix B1): such a run is void, however
-    /// good its numbers.
+    /// The click check also fails a run whose report says the watch saw a
+    /// person's input while the clicker ran (fix B1, re-ruled): such a run
+    /// is void, however good its numbers.
     #[test]
     fn a_click_run_the_report_says_saw_user_input_fails_the_check() {
         let mut samples = Samples::new();
@@ -441,7 +441,7 @@ mod tests {
             samples.push(ms);
         }
         let stages = vec![StageStat::new("click_to_glass_ms", "ms", &samples)];
-        let note = crate::click::user_input_note(Some(1000), Some(1250)).unwrap();
+        let note = crate::click::user_input_returned_note();
         let report = click_report(stages, vec![crate::click::click_note(100, 100), note]);
         let misses = check_click(&report, &BenchThresholds::default()).unwrap_err();
         assert_eq!(misses.len(), 1, "{misses:?}");
