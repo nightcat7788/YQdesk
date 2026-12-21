@@ -17,6 +17,9 @@ const ONE_WAY_NS: u64 = 15_000_000;
 const FRAME_BYTES: f32 = 16_700.0;
 const KEYFRAME_BYTES: f32 = 96_000.0;
 const KEYFRAME_EVERY: u64 = 120;
+/// The queue the controller itself calls a backlog, and the line under
+/// which a capacity read may not fall: `CREEP_FRAMES` in control.rs.
+const BACKLOG_FRAMES: f32 = 2.0;
 
 /// One frame on the link: what is left of it, and whether its first bytes
 /// have gone out — that is the moment the receiver counts it as received.
@@ -28,6 +31,10 @@ struct OnTheWire {
 struct Link {
     source_fps: f32,
     capacity_bytes_s: f32,
+    /// Bytes in a plain frame, and in a keyframe; an encoder that pads to
+    /// one size whatever it is asked sets both to that size.
+    plain_bytes: f32,
+    key_bytes: f32,
     /// Frames written, waiting for the link, in order.
     queue: VecDeque<OnTheWire>,
     /// The fraction of a frame produced but not yet written.
@@ -46,6 +53,8 @@ impl Link {
         Self {
             source_fps,
             capacity_bytes_s: capacity_mbps * 1e6 / 8.0,
+            plain_bytes: FRAME_BYTES,
+            key_bytes: KEYFRAME_BYTES,
             queue: VecDeque::new(),
             produced: 0.0,
             seq: 0,
@@ -74,9 +83,9 @@ impl Link {
             self.produced -= 1.0;
             let keyframe = self.seq.is_multiple_of(KEYFRAME_EVERY);
             let size = if keyframe {
-                KEYFRAME_BYTES
+                self.key_bytes
             } else {
-                FRAME_BYTES
+                self.plain_bytes
             };
             self.queue.push_back(OnTheWire {
                 left: size,
@@ -438,4 +447,41 @@ fn a_link_that_slows_gradually_is_followed_down() {
         carried >= 480.0,
         "{carried} frames carried over the last ten seconds"
     );
+}
+
+/// Task 7's release-3 observation, modelled: a 1 Mbit link carries about
+/// 7.6 frames of 16 KiB a second; a 62-frame source floods it; the encoder
+/// pads every frame to 16 KiB whatever target it is asked, and the rebuild
+/// the controller asks for does not shrink them inside the window (as in
+/// the run that failed). Once the first cuts settle, the controller's own
+/// cap holds the sender under what the link carries, a queue lingers, and
+/// the spell must not read the sender's rate as the link's capacity.
+///
+/// The law asserted here: a capacity read may never fall while the queue
+/// the controller itself holds is below its own backlog line
+/// (`CREEP_FRAMES`) — a lone leftover frame is the writer's plumbing, not
+/// a measurement of the link. What this does not fix, on purpose: with a
+/// correct read the cap still dips to the bottom rung on a link this slow,
+/// because the cut's drain aim is unachievable at any rung once a few
+/// frames stand — an open design question, not changed in this phase.
+#[test]
+fn a_cap_under_the_link_must_not_become_the_capacity_read() {
+    let mut sim = Sim::new(config(false, true), 62.5, 1.0);
+    sim.link.plain_bytes = 16.0 * 1024.0;
+    sim.link.key_bytes = sim.link.plain_bytes;
+    run(&mut sim, 30, |_, _| {});
+    let mut previous = 0.0;
+    for (k, view) in sim.views.iter().enumerate() {
+        let lowered = view.capacity_fps < previous && view.capacity_fps > 0.0;
+        previous = view.capacity_fps;
+        if lowered {
+            assert!(
+                view.queue_frames >= BACKLOG_FRAMES,
+                "step {} ms: the capacity read fell to {} on a queue of {} frames",
+                sim.decisions[k].0,
+                view.capacity_fps,
+                view.queue_frames
+            );
+        }
+    }
 }

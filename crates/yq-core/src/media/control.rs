@@ -7,9 +7,14 @@
 //! link carries less than the sender produces. Frames lost or jittered
 //! arrive late without any backlog, and v1 does not guess at those: the late
 //! and dropped counters stay out of the control law. The link's delivered
-//! rate is read off the whole spell of backlog ([`MIN_SPELL_NS`] at the
-//! least), never off one report: the receiver counts a frame when it takes
-//! its header, and under load it takes them in batches.
+//! rate is read off the whole spell of a backlog the controller acts on
+//! ([`CREEP_FRAMES`] up, [`MIN_SPELL_NS`] at the least), never off one
+//! report: the receiver counts a frame when it takes its header, and under
+//! load it takes them in batches. One standing frame is the writer's own
+//! leftovers, not a backlog, and while the cap holds the sender under the
+//! link it lingers for whole reports. And the estimate falls only on a spell
+//! that delivered fewer frames than it was offered: the link falling behind
+//! by a frame is the only evidence that it, not the sender, set the pace.
 //!
 //! Rules:
 //! - Two kinds of overuse. *Fast*: a backlog of [`QUEUE_HI_FRAMES`] frames
@@ -209,6 +214,10 @@ pub struct Controller {
     /// capacity is their running average.
     spell_received: u64,
     spell_ns: u64,
+    /// Frames the writer handed over during the same steps; a read may
+    /// only lower the estimate from a spell that delivered less than it
+    /// was offered — the link demonstrably fell behind.
+    spell_written: u64,
     bytes_per_frame: Option<f32>,
     queue_frames: f32,
     /// Steps the backlog has been high, and cuts made in that episode.
@@ -251,6 +260,7 @@ impl Controller {
             capacity_fps: None,
             spell_received: 0,
             spell_ns: 0,
+            spell_written: 0,
             bytes_per_frame: None,
             queue_frames: 0.0,
             high_steps: 0,
@@ -319,18 +329,31 @@ impl Controller {
         // step on a link that carries 30, and the cap went right back up
         // into the overload it had just cut out of. A spell cannot: what one
         // report counted late, the next one counts early.
-        if self.queue_frames >= 1.0 {
+        //
+        // A step counts toward the spell only while the queue is one the
+        // controller acts on (CREEP_FRAMES up): one standing frame is the
+        // writer's own leftovers, and while the cap holds the sender under
+        // the link it lingers for whole reports — counting it reads the
+        // sender's own rate as the link's. And the estimate falls only on a
+        // spell that delivered fewer frames than it was offered: a spell the
+        // link kept pace with read the sender's pace, and may only raise it.
+        if self.queue_frames >= CREEP_FRAMES {
             self.spell_received += received;
+            self.spell_written += written;
             self.spell_ns += dt_ns;
             let delivered = self.spell_received as f32 * NS_PER_S / self.spell_ns as f32;
             // A backlog shorter than MIN_SPELL_NS is one report, bunched or
             // not; the running average becomes the measurement from the
             // second step on.
-            if self.spell_ns >= MIN_SPELL_NS {
+            let fell_behind = self.spell_written > self.spell_received;
+            if self.spell_ns >= MIN_SPELL_NS
+                && (fell_behind || self.capacity_fps.is_none_or(|old| delivered >= old))
+            {
                 self.capacity_fps = Some(delivered);
             }
         } else {
             self.spell_received = 0;
+            self.spell_written = 0;
             self.spell_ns = 0;
         }
 
