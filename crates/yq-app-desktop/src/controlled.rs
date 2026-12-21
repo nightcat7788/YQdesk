@@ -498,10 +498,11 @@ async fn stream(
         tracing::warn!("会话没有在 {} s 内关闭", PIPELINE_JOIN_BOUND.as_secs());
     }
     // 接收循环限时：连接已关，它正常情况下早就退出（next_incoming 给出
-    // None）；到时没停才中止它。只中止 incoming_loop 本身——它里面起的
-    // run_input 任务（Task 3）不是取消安全的，中止会跳过 release_all，让
-    // 还按着的键卡住，所以那个句柄从不被碰。（借 `&mut` 等待，句柄留在
-    // 手里，超时分支才中止得动。）
+    // None）；到时没停才中止它。只中止 incoming_loop 本身——它里面 spawn
+    // 的 run_input 任务（Task 3）仍然不被特意中止：核心的 run_input 如今在
+    // 每条结束路径上都松开一切，future 被丢弃（取消）也在 Drop 里
+    // release_all，让它跑到自己的收尾只为留下通道统计。（借 `&mut` 等待，
+    // 句柄留在手里，超时分支才中止得动。）
     match tokio::time::timeout(PIPELINE_JOIN_BOUND, &mut incoming).await {
         Ok(Ok(())) => {}
         Ok(Err(reason)) => tracing::warn!(reason = %reason, "接收循环任务以错误结束"),
@@ -574,8 +575,8 @@ async fn incoming_loop(
     loop {
         match session.next_incoming().await {
             Ok(Some(Incoming::Input(recv))) => {
-                // run_input 不是取消安全的（Task 3：它的退出路径上才有
-                // release_all），所以这里只 spawn、不记句柄，让它跑到自己的收尾。
+                // run_input 在每条结束路径上都 release_all——包括 future 被
+                // 丢弃——所以这里只 spawn、不记句柄，让它跑到自己的收尾。
                 let session = Arc::clone(&session);
                 tokio::spawn(async move {
                     match run_input(session, recv, Box::new(SendInputInjector::new())).await {
