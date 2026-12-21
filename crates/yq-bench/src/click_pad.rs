@@ -82,7 +82,12 @@ impl ClickPad {
             )
             .map_err(|e| format!("CreateWindowExW: {e}"))?;
             let mut rect = RECT::default();
-            GetClientRect(hwnd, &mut rect).map_err(|e| format!("GetClientRect: {e}"))?;
+            if let Err(e) = GetClientRect(hwnd, &mut rect) {
+                // The window exists but the pad's state is not wired into it
+                // yet: this error path must not leave the window behind.
+                let _ = DestroyWindow(hwnd);
+                return Err(format!("GetClientRect: {e}"));
+            }
             let state = Box::into_raw(Box::new(PadState {
                 client_w: rect.right - rect.left,
                 client_h: rect.bottom - rect.top,
