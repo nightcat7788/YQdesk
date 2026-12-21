@@ -45,8 +45,8 @@ use crate::pin::{PinCheck, PinError, PinStore};
 use crate::protocol::{
     ALPN, Capabilities, ClipboardMessage, Codec, ControlMessage, ControlReadError, DisplayInfo,
     FRAME_HEADER_LEN, FrameHeader, InputEvent, InputKind, MOVE_DATAGRAM_LEN, PROTOCOL_VERSION,
-    RejectReason, StreamKind, encode_move_datagram, read_clipboard, read_control, write_clipboard,
-    write_control, write_input,
+    RejectReason, StreamKind, encode_move_datagram, permission, read_clipboard, read_control,
+    write_clipboard, write_control, write_input,
 };
 use crate::ticket::{Ticket, TicketError};
 use crate::transport::NodeEndpoint;
@@ -575,7 +575,8 @@ async fn uni_dispatcher(
 /// Exit paths: the connection ends (`conn.closed()` — dropping the queue
 /// makes every [`InputSender::send`] report [`SessionError::Closed`]), a
 /// stream write fails, or the last sender is dropped (finish the stream).
-/// Datagram send failures never end the task: datagrams are allowed to drop.
+/// Datagram send failures never end the task: datagrams are allowed to
+/// drop, the first one is warned about.
 async fn input_writer(
     mut rx: mpsc::UnboundedReceiver<InputEvent>,
     mut send: SendStream,
@@ -587,6 +588,8 @@ async fn input_writer(
     let mut last_move_sent: Option<tokio::time::Instant> = None;
     // A move inside the coalescing window, waiting for its deadline.
     let mut pending: Option<InputEvent> = None;
+    // Mouse-move datagrams the connection refused, for the warn-once log.
+    let mut datagram_drops: u64 = 0;
     loop {
         // The coalesce deadline, counted from the last sent move — enabled
         // (only) while a move is pending.
@@ -605,9 +608,15 @@ async fn input_writer(
                             Some(sent) => now.duration_since(sent) >= MOVE_COALESCE,
                         };
                         if due {
-                            if send_move(&event, &mut send, &conn, moves_on_datagrams)
-                                .await
-                                .is_err()
+                            if send_move(
+                                &event,
+                                &mut send,
+                                &conn,
+                                moves_on_datagrams,
+                                &mut datagram_drops,
+                            )
+                            .await
+                            .is_err()
                             {
                                 return;
                             }
@@ -629,9 +638,15 @@ async fn input_writer(
                         // Keep the stream in event order: the held move goes
                         // out before the event that follows it.
                         if let Some(moved) = pending.take() {
-                            if send_move(&moved, &mut send, &conn, moves_on_datagrams)
-                                .await
-                                .is_err()
+                            if send_move(
+                                &moved,
+                                &mut send,
+                                &conn,
+                                moves_on_datagrams,
+                                &mut datagram_drops,
+                            )
+                            .await
+                            .is_err()
                             {
                                 return;
                             }
@@ -659,9 +674,15 @@ async fn input_writer(
             } => {
                 // The coalesce window is over: send the latest held move.
                 if let Some(moved) = pending.take() {
-                    if send_move(&moved, &mut send, &conn, moves_on_datagrams)
-                        .await
-                        .is_err()
+                    if send_move(
+                        &moved,
+                        &mut send,
+                        &conn,
+                        moves_on_datagrams,
+                        &mut datagram_drops,
+                    )
+                    .await
+                    .is_err()
                     {
                         return;
                     }
@@ -676,19 +697,34 @@ async fn input_writer(
 }
 
 /// Sends one mouse move on its chosen path: as a datagram when that is what
-/// the session picked — one that does not fit the connection's current
-/// budget is logged and dropped, datagrams are lossy by design — or as one
-/// input frame on the stream, where a write error is fatal to the writer.
+/// the session picked — one the connection refuses is logged and dropped,
+/// datagrams are lossy by design — or as one input frame on the stream,
+/// where a write error is fatal to the writer. `datagram_drops` counts the
+/// refused datagrams: the first one (and then every hundredth, like the
+/// input run's other repeated-failure logs) is worth a `warn!` — e.g. the
+/// connection's `max_datagram_size` shrank below one mouse-move datagram
+/// mid-session — while the rest stay `debug`.
 async fn send_move(
     event: &InputEvent,
     send: &mut SendStream,
     conn: &Connection,
     moves_on_datagrams: bool,
+    datagram_drops: &mut u64,
 ) -> Result<(), WriteError> {
     if moves_on_datagrams && let InputKind::MouseMove { x, y } = event.kind {
         let bytes = encode_move_datagram(event.seq, event.t_ns, x, y);
         if let Err(e) = conn.send_datagram(Bytes::copy_from_slice(&bytes)) {
-            debug!(error = %e, seq = event.seq, "dropping a mouse-move datagram");
+            *datagram_drops += 1;
+            if *datagram_drops == 1 || (*datagram_drops).is_multiple_of(100) {
+                warn!(
+                    error = %e,
+                    dropped = *datagram_drops,
+                    seq = event.seq,
+                    "the connection refused a mouse-move datagram"
+                );
+            } else {
+                debug!(error = %e, seq = event.seq, "dropping a mouse-move datagram");
+            }
         }
         return Ok(());
     }
@@ -820,14 +856,24 @@ impl ControllerSession {
     }
 
     /// Opens the session's one input stream at [`priority::HIGH`] and hands
-    /// out an [`InputSender`] writing to it. A second attempt on the same
-    /// session is refused with [`SessionError::Open`]. With
-    /// `opts.moves_on_datagrams` (the default) absolute mouse moves travel
-    /// as datagrams whenever the connection's `max_datagram_size` can carry
-    /// one, and on the stream otherwise; a writer task drains the queue onto
-    /// the wire, coalescing moves that arrive less than [`MOVE_COALESCE`]
-    /// apart.
+    /// out an [`InputSender`] writing to it. A session whose granted
+    /// permission is not [`permission::CONTROL`] is refused here, inside the
+    /// core, before any stream is opened — the controlled side stops
+    /// view-only input streams on its own, but the sending side does not get
+    /// to open them in the first place. A second attempt on the same session
+    /// is refused with [`SessionError::Open`]; a failed open (the connection
+    /// broke mid-call) does not count as "already open" and can be retried.
+    /// With `opts.moves_on_datagrams` (the default) absolute mouse moves
+    /// travel as datagrams whenever the connection's `max_datagram_size` can
+    /// carry one, and on the stream otherwise; a writer task drains the
+    /// queue onto the wire, coalescing moves that arrive less than
+    /// [`MOVE_COALESCE`] apart.
     pub async fn open_input_with(&self, opts: InputOptions) -> Result<InputSender, SessionError> {
+        if self.permission() != permission::CONTROL {
+            return Err(SessionError::Open(
+                "a view-only session does not send input".into(),
+            ));
+        }
         if self
             .input_open
             .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
@@ -837,15 +883,22 @@ impl ControllerSession {
                 "the input stream is already open".into(),
             ));
         }
-        let mut send = self
-            .conn
-            .open_uni()
-            .await
-            .map_err(|e| SessionError::Open(e.to_string()))?;
+        let mut send = match self.conn.open_uni().await {
+            Ok(send) => send,
+            // A failed open is not "already open": release the one-shot flag
+            // so a retry takes the same path again.
+            Err(e) => {
+                self.input_open.store(false, Ordering::Relaxed);
+                return Err(SessionError::Open(e.to_string()));
+            }
+        };
         priority::apply(&send, priority::HIGH);
-        send.write_all(&[StreamKind::Input as u8])
-            .await
-            .map_err(|e| SessionError::Write(e.to_string()))?;
+        if let Err(e) = send.write_all(&[StreamKind::Input as u8]).await {
+            // Same as above: without the kind byte the stream never opened,
+            // so the flag is released.
+            self.input_open.store(false, Ordering::Relaxed);
+            return Err(SessionError::Write(e.to_string()));
+        }
         let moves_on_datagrams = opts.moves_on_datagrams
             && self
                 .conn
@@ -863,9 +916,17 @@ impl ControllerSession {
 
     /// Sends one clipboard message to the controlled machine on its own
     /// [`priority::LOW`] stream — the kind byte, one frame, finished, the
-    /// same one-message-per-stream shape the controlled side uses. Clipboard
-    /// never outranks video, so a slow message cannot delay a frame.
+    /// same one-message-per-stream shape the controlled side uses. A session
+    /// whose granted permission is not [`permission::CONTROL`] is refused
+    /// before any stream is opened, mirroring the controlled side's refusal.
+    /// Clipboard never outranks video, so a slow message cannot delay a
+    /// frame.
     pub async fn send_clipboard(&self, msg: &ClipboardMessage) -> Result<(), SessionError> {
+        if self.permission() != permission::CONTROL {
+            return Err(SessionError::Open(
+                "a view-only session does not sync the clipboard".into(),
+            ));
+        }
         let mut send = self
             .conn
             .open_uni()
@@ -891,8 +952,14 @@ impl ControllerSession {
     }
 
     /// Tells the controlled machine whether this controller syncs the
-    /// clipboard.
+    /// clipboard. A view-only session is refused before the message is
+    /// queued — it has no clipboard stream to sync.
     pub async fn set_clipboard_sync(&self, enabled: bool) -> Result<(), SessionError> {
+        if self.permission() != permission::CONTROL {
+            return Err(SessionError::Open(
+                "a view-only session does not sync the clipboard".into(),
+            ));
+        }
         self.send_control(ControlMessage::SetClipboardSync { enabled })
             .await
     }

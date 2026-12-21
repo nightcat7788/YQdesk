@@ -7,7 +7,7 @@ use yq_core::protocol::{
     decode_move_datagram, permission, read_input,
 };
 use yq_core::testutil::{
-    connected_pair_with_permission, settle_clock, start_fake_input, wait_events,
+    connected_pair, connected_pair_with_permission, settle_clock, start_fake_input, wait_events,
 };
 use yq_core::transport::Incoming;
 use yq_core::transport::controlled::SessionError;
@@ -237,4 +237,40 @@ async fn sending_after_the_session_ended_is_an_error() {
             Ok(()) => panic!("send still succeeded 2 s after the session ended"),
         }
     }
+}
+
+/// 只读到 VIEW 的会话：三条发送路径（输入流、剪贴板流、剪贴板开关）都在
+/// 主控端核心里被拒绝，不靠被控端停流兜底，也没有任何流发出去。
+#[tokio::test]
+async fn a_view_only_controller_sends_no_input_and_no_clipboard() {
+    let (controlled, controller) = connected_pair().await;
+    let err = controller.open_input().await.unwrap_err();
+    assert!(matches!(err, SessionError::Open(reason) if reason.contains("view-only session")));
+    let err = controller
+        .send_clipboard(&yq_core::protocol::ClipboardMessage::Text("hi".into()))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SessionError::Open(reason) if reason.contains("view-only session")));
+    let err = controller.set_clipboard_sync(true).await.unwrap_err();
+    assert!(matches!(err, SessionError::Open(reason) if reason.contains("view-only session")));
+    // 被控端既没有收到要停掉的流（refused 仍是 0），也等不到任何新流。
+    assert_eq!(controlled.refused_streams(), 0);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), controlled.next_incoming())
+            .await
+            .is_err()
+    );
+}
+
+/// 连接断开后 open_uni 必然失败：失败的打开不算"已经打开"，一次性标志被
+/// 放开，重试报的仍是同样的打开失败。
+#[tokio::test]
+async fn a_failed_open_can_be_retried_without_already_open() {
+    let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
+    controlled.close().await;
+    controller.wait_closed().await;
+    let first = controller.open_input().await.unwrap_err();
+    let second = controller.open_input().await.unwrap_err();
+    assert!(matches!(&first, SessionError::Open(reason) if !reason.contains("already open")));
+    assert!(matches!(&second, SessionError::Open(reason) if !reason.contains("already open")));
 }
