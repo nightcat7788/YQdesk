@@ -99,6 +99,11 @@ fn enum_values_are_stable() {
         encode(&RejectReason::NoCommonCodec).unwrap(),
         vec![4, 0, 0, 0]
     );
+    // 计划 B：流类型的值不变，鼠标键的值从此冻结。
+    assert_eq!(StreamKind::Video as u8, 1);
+    assert_eq!(StreamKind::Input as u8, 2);
+    assert_eq!(StreamKind::Clipboard as u8, 3);
+    assert_eq!(MouseButton::X2 as u8, 4);
 }
 
 #[test]

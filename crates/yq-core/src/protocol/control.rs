@@ -78,6 +78,7 @@ pub enum ControlMessage {
         codec: u8,
         width: u16,
         height: u16,
+        granted: u8,
     },
     Busy,
     Reject {
@@ -96,6 +97,10 @@ pub enum ControlMessage {
     },
     ReceiverReport(ReceiverReport),
     SenderStats(SenderStats),
+    Authorizing,
+    SetClipboardSync {
+        enabled: bool,
+    },
 }
 
 /// Hand-written `Debug`: the derived one prints `Hello`'s 32-byte token — a
@@ -123,6 +128,7 @@ impl std::fmt::Debug for ControlMessage {
                 codec,
                 width,
                 height,
+                granted,
             } => f
                 .debug_struct("Welcome")
                 .field("version", version)
@@ -130,6 +136,7 @@ impl std::fmt::Debug for ControlMessage {
                 .field("codec", codec)
                 .field("width", width)
                 .field("height", height)
+                .field("granted", granted)
                 .finish(),
             Self::Busy => f.write_str("Busy"),
             Self::Reject { reason } => f.debug_struct("Reject").field("reason", reason).finish(),
@@ -146,6 +153,11 @@ impl std::fmt::Debug for ControlMessage {
                 .finish(),
             Self::ReceiverReport(report) => f.debug_tuple("ReceiverReport").field(report).finish(),
             Self::SenderStats(stats) => f.debug_tuple("SenderStats").field(stats).finish(),
+            Self::Authorizing => f.write_str("Authorizing"),
+            Self::SetClipboardSync { enabled } => f
+                .debug_struct("SetClipboardSync")
+                .field("enabled", enabled)
+                .finish(),
         }
     }
 }
@@ -223,7 +235,7 @@ pub async fn write_control(
     send.write_all(&frame).await
 }
 
-async fn read_exact_or_closed(
+pub(crate) async fn read_exact_or_closed(
     recv: &mut RecvStream,
     buf: &mut [u8],
 ) -> Result<(), ControlReadError> {
