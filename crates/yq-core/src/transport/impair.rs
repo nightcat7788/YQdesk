@@ -228,7 +228,7 @@ impl Ord for Pending {
         // packets with the same time in the order they arrived.
         self.release_at
             .cmp(&other.release_at)
-            .then_with(|| other.seq.cmp(&self.seq))
+            .then_with(|| self.seq.cmp(&other.seq))
     }
 }
 
@@ -456,8 +456,8 @@ impl ImpairNetwork {
                 while let Some(network) = network.upgrade() {
                     // The guard ends with the statement.
                     let next = network.lock().link.next_release();
-                    if let Some(at) = next {
-                        wait_until(at);
+                    if next.is_some() {
+                        wait_until(|| network.lock().link.next_release());
                     } else {
                         std::thread::sleep(SLICE);
                     }
@@ -529,10 +529,16 @@ fn deliver(inner: &mut NetworkInner, pending: Pending) {
     }
 }
 
-/// Sleeps until `at` is at hand, then spins: in slices, because a packet may
-/// join the queue with an earlier release time.
-fn wait_until(at: Instant) {
+/// Sleeps until the queue's earliest release is at hand, then spins: in
+/// slices, with the earliest release re-read on every slice, because a
+/// packet may join the queue with an earlier release time meanwhile and
+/// must not wait for the target the wait started with.
+fn wait_until(mut next_release: impl FnMut() -> Option<Instant>) {
     loop {
+        let Some(at) = next_release() else {
+            std::thread::sleep(SLICE);
+            continue;
+        };
         let left = at.saturating_duration_since(Instant::now());
         if left <= SPIN_AHEAD {
             while Instant::now() < at {
@@ -813,5 +819,177 @@ mod tests {
         assert!(link.release_due(now + Duration::from_millis(60)).is_none());
         assert_eq!(link.stats.dropped_blackout, 2);
         assert!(!link.is_blacked_out(now + Duration::from_millis(111)));
+    }
+
+    #[test]
+    fn same_time_releases_come_out_in_arrival_order() {
+        let mut link = Link::new(Profile {
+            delay: Duration::from_millis(10),
+            ..Profile::CLEAN
+        });
+        let now = Instant::now();
+        let mut release = None;
+        for byte in 1u8..=3 {
+            let Admission::At(at) = link.admit(now, 1200) else {
+                panic!("a clean link drops nothing");
+            };
+            // One `now` for all and no jitter: the packets share a release
+            // time, and the heap must keep their arrival order.
+            match release {
+                Some(seen) => assert_eq!(at, seen),
+                None => release = Some(at),
+            }
+            link.hold(Pending {
+                release_at: at,
+                seq: 0,
+                data: Bytes::from(vec![byte]),
+                from: id(1),
+                to: id(2),
+            });
+        }
+        let at = release.expect("the first packet got a release time");
+        for byte in 1u8..=3 {
+            let pending = link.release_due(at).expect("the packet is due");
+            assert_eq!(&pending.data[..], &[byte]);
+        }
+        assert!(link.release_due(at).is_none());
+    }
+
+    #[test]
+    fn the_wait_re_targets_when_an_earlier_release_joins() {
+        // The queue's head sits 60 ms out; 10 ms in, a packet joins with a
+        // 20 ms release.  The wait must come back at the earlier time, not
+        // hold the packet to the target it started with.
+        let (tx, rx) = std::sync::mpsc::channel::<Instant>();
+        let started = Instant::now();
+        let late = started + Duration::from_millis(60);
+        let early = started + Duration::from_millis(20);
+        let waiter = std::thread::spawn(move || {
+            let mut head = late;
+            wait_until(|| {
+                if let Ok(joined) = rx.try_recv() {
+                    head = head.min(joined);
+                }
+                Some(head)
+            });
+            started.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(10));
+        tx.send(early).expect("the waiter is still there");
+        let waited = waiter.join().expect("the waiter did not panic");
+        assert!(waited >= Duration::from_millis(18), "{waited:?}");
+        assert!(waited < Duration::from_millis(45), "{waited:?}");
+    }
+
+    #[test]
+    fn a_packet_joined_behind_a_later_head_is_not_held_to_the_head() {
+        // Seed 3 draws the opening this test needs (SplitMix64 is fixed):
+        // sent 1 ms apart, more than ten of the first 39 packets after the
+        // first draw a release at least 15 ms before the first packet's - a
+        // wait that stays on its first target holds them back to the head's
+        // release instead of theirs.
+        let profile = Profile {
+            delay: Duration::from_millis(15),
+            jitter: Duration::from_millis(30),
+            seed: 3,
+            ..Profile::CLEAN
+        };
+        let network = ImpairNetwork::new(profile);
+        network.start();
+        let (from, to) = (id(1), id(2));
+        // The receiver must be on the link for its inbox to exist; nothing
+        // reads it, the channel buffer holds the packets for this test.
+        let _receiver = network
+            .create_transport(to)
+            .expect("the receiver joins the link");
+        let packets = 60usize;
+
+        // A thread of its own follows `stats` while the packets are still on
+        // their way: a sampler that started after the sends would stamp
+        // every delivery with the same "now", and measure itself, not the
+        // link.
+        let sampler_network = Arc::clone(&network);
+        let sampler = std::thread::spawn(move || {
+            let mut out_times: Vec<Instant> = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut seen = 0u64;
+            while out_times.len() < packets {
+                let stats = sampler_network.stats();
+                while seen < stats.delivered {
+                    out_times.push(Instant::now());
+                    seen += 1;
+                }
+                if Instant::now() >= deadline {
+                    panic!("only {seen} of {packets} packets delivered in 5s: {stats:?}");
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            out_times
+        });
+
+        // Send at 1 ms spacing and record each packet's own release time as
+        // the link decides it.  The delivery thread is under test here, so
+        // the sends go through the same lock it uses.
+        let started = Instant::now();
+        let mut releases = Vec::new();
+        for i in 0..packets {
+            let now = Instant::now();
+            let release = {
+                let mut inner = network.lock();
+                let Admission::At(release) = inner.link.admit(now, 200) else {
+                    panic!("a loss-free link drops nothing");
+                };
+                inner.link.hold(Pending {
+                    release_at: release,
+                    seq: 0,
+                    data: Bytes::from(vec![i as u8]),
+                    from,
+                    to,
+                });
+                release
+            };
+            releases.push(release);
+            let next = started + Duration::from_millis(i as u64 + 1);
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        }
+        let head = releases[0];
+        let joiners = releases[1..40]
+            .iter()
+            .filter(|r| **r <= head - Duration::from_millis(15))
+            .count();
+        assert!(
+            joiners >= 10,
+            "the seed did not draw the head-heavy opening this test needs: \
+             only {joiners} of the 39 join at least 15 ms early"
+        );
+
+        // The sampler joined: every packet is in its inbox.  The counts hold
+        // in every build; the per-packet bound is a release-build assertion,
+        // because a debug build's thread scheduling measures the machine,
+        // not the link.
+        let out_times = sampler.join().expect("the sampler did not panic");
+        let stats = network.stats();
+        assert_eq!(stats.delivered, packets as u64, "{stats:?}");
+        assert_eq!(stats.dropped_inbox, 0, "{stats:?}");
+        #[cfg(not(debug_assertions))]
+        {
+            // Deliveries leave the queue in release order, so the k-th
+            // packet out is the k-th smallest release.
+            let mut sorted = releases;
+            sorted.sort();
+            for (out, release) in out_times.iter().zip(sorted.iter()) {
+                let late = out.saturating_duration_since(*release);
+                // 5 ms: one 1 ms slice, the 0.5 ms spin window, a scheduler
+                // overshoot and the 0.2 ms sampling step together - an
+                // order of magnitude under what a wait stuck on the head
+                // held these packets back by.
+                assert!(
+                    late <= Duration::from_millis(5),
+                    "a packet landed {late:?} after its own release"
+                );
+            }
+        }
+        #[cfg(debug_assertions)]
+        let _ = out_times;
     }
 }
