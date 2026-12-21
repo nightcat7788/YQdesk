@@ -31,12 +31,31 @@ impl FontCache {
         *self
             .fonts
             .entry((font.data.clone().into(), font.index))
-            .or_insert_with(move || {
-                text_context
-                    .add_shared_font_with_index(font.data.clone(), font.index)
-                    .unwrap()
-            })
+            .or_insert_with(move || load_font(&text_context, font))
     }
+}
+
+// YQdesk patch: opt-in timing of font loads, for the startup investigation
+// (plan B Task 17). With `YQ_TEXT_TIMING` set, each load is logged to stderr.
+fn load_font(text_context: &femtovg::TextContext, font: &parley::FontData) -> femtovg::FontId {
+    let started = std::time::Instant::now();
+    let id = text_context
+        .add_shared_font_with_index(font.data.clone(), font.index)
+        .unwrap();
+    if text_timing() {
+        eprintln!(
+            "yq text timing: font load ({} bytes, index {}): {} ms",
+            font.data.len(),
+            font.index,
+            started.elapsed().as_millis()
+        );
+    }
+    id
+}
+
+/// YQdesk patch: whether the text renderings are timed (`YQ_TEXT_TIMING`).
+pub(crate) fn text_timing() -> bool {
+    std::env::var_os("YQ_TEXT_TIMING").is_some_and(|value| !value.is_empty())
 }
 
 thread_local! {

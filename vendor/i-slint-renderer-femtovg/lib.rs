@@ -117,6 +117,33 @@ pub trait GraphicsBackend {
     }
 }
 
+// YQdesk patch: logs how long a render took when `YQ_TEXT_TIMING` is set
+// (the first eight on each thread).
+struct RenderTiming(Option<(std::time::Instant, u32)>);
+
+impl RenderTiming {
+    fn start() -> Self {
+        thread_local!(static RENDERS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+        let count = RENDERS.with(|count| count.get());
+        RENDERS.with(|count| count.set(count.get() + 1));
+        Self(
+            (count < 8 && crate::font_cache::text_timing())
+                .then(|| (std::time::Instant::now(), count + 1)),
+        )
+    }
+}
+
+impl Drop for RenderTiming {
+    fn drop(&mut self) {
+        if let Some((started, count)) = self.0 {
+            eprintln!(
+                "yq text timing: render #{count} on this thread: {} ms",
+                started.elapsed().as_millis()
+            );
+        }
+    }
+}
+
 /// Use the FemtoVG renderer when implementing a custom Slint platform where you deliver events to
 /// Slint and want the scene to be rendered using OpenGL. The rendering is done using the [FemtoVG](https://github.com/femtovg/femtovg)
 /// library.
@@ -169,6 +196,9 @@ impl<B: GraphicsBackend> FemtoVGRenderer<B> {
         translation: (f32, f32),
         surface_size: i_slint_core::api::PhysicalSize,
     ) -> Result<DrawOutcome, i_slint_core::platform::PlatformError> {
+        // YQdesk patch: opt-in timing of the first renders (`YQ_TEXT_TIMING=1`),
+        // for the startup investigation (plan B Task 17).
+        let _timing = RenderTiming::start();
         let surface = match self.graphics_backend.begin_surface_rendering()? {
             BeginRendering::Acquired(s) => s,
             BeginRendering::Skipped(outcome) => return Ok(outcome),
