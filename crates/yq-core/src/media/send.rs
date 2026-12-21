@@ -32,6 +32,7 @@
 //!    is stopped and `running` becomes false in the snapshot.
 //! 5. **keyframe task** (`tokio::spawn`): applies the controller's
 //!    `KeyframeRequest { after_seq }` as `force_key_from = after_seq + 1`.
+//!    Every applied request is counted in `keyframe_requests`.
 //!
 //! The pipeline holds the `Arc<ControlledSession>` for as long as its tasks
 //! run: dropping the last endpoint handle would close the connection
@@ -135,6 +136,9 @@ pub struct SenderSnapshot {
     pub stats: SenderStats,
     pub last_seq_sent: u64,
     pub keyframes: u64,
+    /// `KeyframeRequest`s the keyframe task applied; the receiver asks for
+    /// one every time it loses sync, so this counts that.
+    pub keyframe_requests: u64,
     pub running: bool,
 }
 
@@ -151,6 +155,7 @@ impl Default for SenderSnapshot {
             },
             last_seq_sent: 0,
             keyframes: 0,
+            keyframe_requests: 0,
             running: false,
         }
     }
@@ -172,6 +177,7 @@ struct Pipeline {
     /// controller asked for it; `u64::MAX` while no request is pending.
     force_key_from: AtomicU64,
     keyframes: AtomicU64,
+    keyframe_requests: AtomicU64,
     last_seq_sent: AtomicU64,
     uni_open_waits: AtomicU64,
     /// The capture pacer's interval in ns; `0` = no cap. Written by
@@ -237,6 +243,7 @@ pub fn run_sender<C: Capture + 'static, E: Encoder + 'static>(
         },
         last_seq_sent: 0,
         keyframes: 0,
+        keyframe_requests: 0,
         running: true,
     };
     let (snapshot_tx, snapshot_rx) = watch::channel(initial);
@@ -246,6 +253,7 @@ pub fn run_sender<C: Capture + 'static, E: Encoder + 'static>(
         encoded: Arc::clone(&encoded),
         force_key_from: AtomicU64::new(u64::MAX),
         keyframes: AtomicU64::new(0),
+        keyframe_requests: AtomicU64::new(0),
         last_seq_sent: AtomicU64::new(0),
         uni_open_waits: AtomicU64::new(0),
         fps_cap_ns: AtomicU64::new(fps_cap_interval_ns(cfg.max_fps)),
@@ -714,6 +722,7 @@ async fn stats_task(
             stats,
             last_seq_sent: pipeline.last_seq_sent.load(Ordering::Relaxed),
             keyframes: pipeline.keyframes.load(Ordering::Relaxed),
+            keyframe_requests: pipeline.keyframe_requests.load(Ordering::Relaxed),
             running: !closed && !stopping,
         });
     }
@@ -738,6 +747,7 @@ async fn keyframe_task(
                 pipeline
                     .force_key_from
                     .store(after_seq.saturating_add(1), Ordering::Relaxed);
+                pipeline.keyframe_requests.fetch_add(1, Ordering::Relaxed);
             }
             Ok(_) => {}
             Err(RecvError::Lagged(missed)) => {
