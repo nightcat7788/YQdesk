@@ -15,24 +15,26 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
-use windows::Win32::Foundation::{GetLastError, GlobalFree, HANDLE, HGLOBAL};
-use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-};
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::System::Ole::CF_UNICODETEXT;
 
+use yq_core::clipboard::{read_clipboard_stream, run_clipboard_sync, send_controlled_clipboard};
+use yq_core::input::run_input;
 use yq_core::media::send::{SenderConfig, SenderSnapshot, run_sender};
+use yq_core::platform::Clipboard as _;
 use yq_core::platform::PlatformError;
-use yq_core::protocol::{Codec, DisplayInfo, RejectReason, permission};
+use yq_core::protocol::{Codec, ControlMessage, DisplayInfo, RejectReason, permission};
 use yq_core::ticket::{TICKET_TTL, Ticket, generate_token, new_ticket};
+use yq_core::transport::Incoming;
 use yq_core::transport::controlled::{
     AUTHORIZE_TIMEOUT, AcceptError, AcceptOutcome, ConnectRequest, ControlledSession, Decision,
     VideoOffer, accept_controller_with,
 };
 use yq_core::transport::endpoint::{EndpointConfig, NodeEndpoint, build_endpoint};
+use yq_core::transport::keys::{NodeKey, load_or_create};
 
+use yq_platform_windows::clipboard::WinClipboard;
+use yq_platform_windows::dpapi::DpapiFileStore;
 use yq_platform_windows::gpu::{Gpu, pick_render_gpu};
+use yq_platform_windows::input::SendInputInjector;
 use yq_platform_windows::media::{ControlledMedia, controlled_media};
 use yq_platform_windows::slint_ui::{UiGlobals, UiHandle, UiThread, spawn_ui_thread};
 
@@ -64,6 +66,20 @@ const WATCH_POLL: Duration = Duration::from_millis(200);
 
 /// 等待连接时的明细提示。
 const WAITING_DETAIL: &str = "把票据发给主控端；连接结束后票据会自动更换";
+
+/// 等待主控端时的明细行。节点密钥换过（Task 6 的 `replaced_unreadable`）时
+/// 第一行说明身份变了——这一次运行里，记着旧公钥的主控端都会弹出告警。
+/// 分成两行：明细行是不带 `wrap` 的单行 `Text`，一行长字会在窗口边缘被截
+/// 断，`\n` 给出的第二行由布局自己撑开。
+fn waiting_detail(identity_changed: bool) -> String {
+    if identity_changed {
+        format!(
+            "节点密钥读不出来，已换成新的：这台机器的身份变了，主控端会提示。\n{WAITING_DETAIL}"
+        )
+    } else {
+        WAITING_DETAIL.to_owned()
+    }
+}
 
 /// 界面线程发给所有者的按钮请求。
 #[derive(Debug)]
@@ -142,6 +158,14 @@ pub fn run(opts: ControlledOpts) -> Result<(), AppError> {
     outcome
 }
 
+/// 数据目录下的节点私钥：经 [`DpapiFileStore`] 调 [`load_or_create`]（Task 6：
+/// 存着的照用、没存的新建并存盘、读不出来挪开换新并报告）。
+pub fn load_node_key() -> Result<NodeKey, AppError> {
+    let dir = crate::paths::data_dir().map_err(|e| AppError::Startup(format!("数据目录：{e}")))?;
+    let store = DpapiFileStore::new(dir.join("node.key"));
+    load_or_create(&store).map_err(|e| AppError::Startup(format!("节点密钥：{e}")))
+}
+
 /// 主循环：建端点 →（换）票据 → 接受连接 → 串流 → 收尾换票，直到窗口关闭。
 async fn flow(
     opts: ControlledOpts,
@@ -151,17 +175,25 @@ async fn flow(
     current_ticket: Arc<Mutex<String>>,
     prompt_rx: PromptAnswers,
 ) -> Result<(), AppError> {
+    // 节点私钥：数据目录下的 node.key（Task 6 的规则：读不出来先挪开再换
+    // 新）。换了身份，等待主控端时的明细第一行就说明它——这一次运行里，
+    // 记着旧公钥的主控端都会弹出告警。
+    let node_key = load_node_key()?;
+    let identity_changed = node_key.replaced_unreadable;
+    if identity_changed {
+        tracing::warn!("节点密钥读不出来，已换成新的：这台机器的身份变了");
+    }
     let node = build_endpoint(&EndpointConfig {
         relay: opts.relay.clone(),
         bind: None,
         accept: true,
-        secret_key: None,
+        secret_key: Some(node_key.key),
     })
     .await
     .map_err(|e| AppError::Startup(format!("建立端点：{e}")))?;
 
     window.set_status("等待主控端连接".into());
-    window.set_detail(WAITING_DETAIL.into());
+    window.set_detail(waiting_detail(identity_changed));
 
     let mut gone = host.gone();
     // None 表示“下一轮必须换新票”（启动、重新生成、断开之后）。
@@ -277,7 +309,7 @@ async fn flow(
                     Ok(StreamEnd::UiGone) => return Ok(()),
                     Ok(StreamEnd::Continue) => {
                         window.set_status("等待主控端连接".into());
-                        window.set_detail(WAITING_DETAIL.into());
+                        window.set_detail(waiting_detail(identity_changed));
                         // 断开后换新票据（重新打印 TICKET）；下一轮顶部会
                         // 起一轮新的构建。
                         ticket = None;
@@ -430,6 +462,9 @@ async fn stream(
     )
     .map_err(|e| AppError::Startup(format!("发送管线：{e}")))?;
 
+    // 输入与剪贴板的接收循环（Task 14）随会话起、随会话收。
+    let mut incoming = tokio::spawn(incoming_loop(Arc::clone(&session)));
+
     let mut snapshot = sender.snapshot.clone();
     let end = tokio::select! {
         _ = gone.changed() => StreamEnd::UiGone,
@@ -443,8 +478,9 @@ async fn stream(
         _ = wait_running_false(&mut snapshot) => StreamEnd::Continue,
     };
 
-    // 收尾顺序：停发送端 → 有界 join（记下 Err）→ 有界关会话；媒体（捕获、
-    // 编码器已随 run_sender 移走，这里只剩 GPU 句柄）在函数返回时一起销毁。
+    // 收尾顺序：停发送端 → 有界 join（记下 Err）→ 有界关会话 → 有界等接收
+    // 循环；媒体（捕获、编码器已随 run_sender 移走，这里只剩 GPU 句柄）在
+    // 函数返回时一起销毁。
     sender.stop();
     match tokio::time::timeout(PIPELINE_JOIN_BOUND, sender.join()).await {
         Ok(Ok(())) => {}
@@ -458,7 +494,95 @@ async fn stream(
     {
         tracing::warn!("会话没有在 {} s 内关闭", PIPELINE_JOIN_BOUND.as_secs());
     }
+    // 接收循环限时：连接已关，它正常情况下早就退出（next_incoming 给出
+    // None）；到时没停才中止它。只中止 incoming_loop 本身——它里面起的
+    // run_input 任务（Task 3）不是取消安全的，中止会跳过 release_all，让
+    // 还按着的键卡住，所以那个句柄从不被碰。（借 `&mut` 等待，句柄留在
+    // 手里，超时分支才中止得动。）
+    match tokio::time::timeout(PIPELINE_JOIN_BOUND, &mut incoming).await {
+        Ok(Ok(())) => {}
+        Ok(Err(reason)) => tracing::warn!(reason = %reason, "接收循环任务以错误结束"),
+        Err(_) => {
+            incoming.abort();
+            tracing::warn!("接收循环没有在 {} s 内停下", PIPELINE_JOIN_BOUND.as_secs());
+        }
+    }
     Ok(end)
+}
+
+/// 剪贴板消息通道的容量：消息小而稀少，16 够缓冲一轮开关。
+const CLIPBOARD_QUEUE: usize = 16;
+
+/// 被控端会话期间输入与剪贴板的接收循环：唯一调
+/// [`ControlledSession::next_incoming`] 的地方。先建剪贴板同步的三件套
+/// （[`WinClipboard`]、两条消息通道、默认关着的开关——开关由主控端的
+/// [`ControlMessage::SetClipboardSync`] 经 [`ControlledSession::subscribe_control`]
+/// 搬动），再把流交出去：输入流给 [`run_input`]（只读会话在核心里就领不到
+/// 输入流，Task 3，所以这里不用再判权限；[`SendInputInjector`] 的第一次真
+/// 注入就发生在这条路上），剪贴板流给 [`read_clipboard_stream`]。连接结束
+/// （`next_incoming` 给出 `None` 或出错）循环就结束；spawn 出去的任务各自
+/// 随通道/连接的关闭收尾，[`run_input`] 退出时自己 `release_all`。
+async fn incoming_loop(session: Arc<ControlledSession>) {
+    let (sync_tx, sync_rx) = watch::channel(false);
+    let (outgoing_tx, outgoing_rx) = mpsc::channel(CLIPBOARD_QUEUE);
+    let (incoming_tx, incoming_rx) = mpsc::channel(CLIPBOARD_QUEUE);
+    tokio::spawn(run_clipboard_sync(
+        Box::new(WinClipboard::new()),
+        outgoing_tx,
+        incoming_rx,
+        sync_rx,
+    ));
+    tokio::spawn(send_controlled_clipboard(outgoing_rx, Arc::clone(&session)));
+    // 开关跟随者：SetClipboardSync 之外的广播消息忽略；广播通道滞后只记
+    // 一句继续（开关短暂落后，下一条 SetClipboardSync 会纠正）；发送端没了
+    // （会话结束）任务退出。
+    tokio::spawn({
+        let mut control = session.subscribe_control();
+        let sync_tx = sync_tx.clone();
+        async move {
+            loop {
+                match control.recv().await {
+                    Ok(ControlMessage::SetClipboardSync { enabled }) => {
+                        let _ = sync_tx.send(enabled);
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "控制消息落后了，剪贴板开关可能不是最新值");
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    });
+    loop {
+        match session.next_incoming().await {
+            Ok(Some(Incoming::Input(recv))) => {
+                // run_input 不是取消安全的（Task 3：它的退出路径上才有
+                // release_all），所以这里只 spawn、不记句柄，让它跑到自己的收尾。
+                let session = Arc::clone(&session);
+                tokio::spawn(async move {
+                    match run_input(session, recv, Box::new(SendInputInjector::new())).await {
+                        Ok(stats) => tracing::info!(
+                            injected = stats.injected,
+                            skipped_stale = stats.skipped_stale,
+                            failed = stats.failed,
+                            "输入通道结束"
+                        ),
+                        Err(error) => tracing::warn!(error = %error, "输入通道以错误结束"),
+                    }
+                });
+            }
+            Ok(Some(Incoming::Clipboard(recv))) => {
+                tokio::spawn(read_clipboard_stream(recv, incoming_tx.clone()));
+            }
+            // 连接结束：一条流都不会再来了。
+            Ok(None) => break,
+            Err(error) => {
+                tracing::warn!(error = %error, "接收循环读流失败，结束");
+                break;
+            }
+        }
+    }
 }
 
 /// 挂起直到发送管线的 `running` 翻成 false（管线放弃或已停止）。
@@ -563,62 +687,12 @@ fn copy_ticket(current_ticket: &Mutex<String>, window: &MainWindowHandle) {
     }
 }
 
-/// 把 UTF-16 文本放进剪贴板（`CF_UNICODETEXT`）。剪贴板在每条路径上都关闭；
-/// `SetClipboardData` 成功后内存归系统，失败路径上自己 `GlobalFree`。
+/// 把文本放进剪贴板：Task 9 的 [`WinClipboard`]（占用重试、UTF-16 编码、
+/// 每条路径上的资源清理都在那个带单元测试的实现里）。
 fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
-    let mut utf16: Vec<u16> = text.encode_utf16().collect();
-    utf16.push(0); // 终止 NUL
-    let bytes = utf16.len() * std::mem::size_of::<u16>();
-    unsafe {
-        if let Err(error) = OpenClipboard(None) {
-            return Err(format!("OpenClipboard：{error}"));
-        }
-        let outcome = place_on_clipboard(&utf16, bytes);
-        let closed = CloseClipboard();
-        match (outcome, closed) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(reason), _) => Err(reason),
-            (Ok(()), Err(error)) => Err(format!("CloseClipboard：{error}")),
-        }
-    }
-}
-
-/// 剪贴板已打开时的放置动作。
-unsafe fn place_on_clipboard(utf16: &[u16], bytes: usize) -> Result<(), String> {
-    // edition 2024：unsafe fn 体内的 unsafe 操作仍需显式块。
-    unsafe {
-        if let Err(error) = EmptyClipboard() {
-            return Err(format!("EmptyClipboard：{error}"));
-        }
-        let handle: HGLOBAL = match GlobalAlloc(GMEM_MOVEABLE, bytes) {
-            Ok(handle) => handle,
-            Err(error) => return Err(format!("GlobalAlloc：{error}")),
-        };
-        let pointer = GlobalLock(handle);
-        if pointer.is_null() {
-            let _ = GlobalFree(Some(handle));
-            return Err(format!(
-                "GlobalLock 失败（GetLastError={}）",
-                GetLastError().0
-            ));
-        }
-        pointer
-            .cast::<u16>()
-            .copy_from_nonoverlapping(utf16.as_ptr(), utf16.len());
-        // `GlobalUnlock` 的返回值只报告"还有没有别的锁定"：计数归零（正常
-        // 成功）时它返回 FALSE、GetLastError 是 NO_ERROR，windows-rs 把它包成
-        // code 为 0 的 Err（实测 2026-12-20：`Err(Error { code: HRESULT(0) })`）。
-        // 从前把它当失败，"复制"每次都报"复制失败：GlobalUnlock：操作成功完成"。
-        let _ = GlobalUnlock(handle);
-        match SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(handle.0))) {
-            // 系统接管内存；释放责任转移出去。
-            Ok(_) => Ok(()),
-            Err(error) => {
-                let _ = GlobalFree(Some(handle));
-                Err(format!("SetClipboardData：{error}"))
-            }
-        }
-    }
+    WinClipboard::new()
+        .set_text(text)
+        .map_err(|e| e.to_string())
 }
 
 /// 界面线程托管：所有权槽 + 存活探测 + 看护线程。controlled 和 controller 共用。
@@ -771,5 +845,18 @@ mod tests {
             answer_to_decision(PromptAnswer::Reject),
             Decision::Reject(RejectReason::Unauthorized)
         );
+    }
+
+    #[test]
+    fn the_waiting_detail_carries_the_identity_notice() {
+        let notice = waiting_detail(true);
+        assert!(
+            notice.starts_with("节点密钥读不出来，已换成新的：这台机器的身份变了"),
+            "第一行必须是身份变化的说明：{notice}"
+        );
+        // 明细行是不带 wrap 的单行 Text：第二行就是普通的等待提示。
+        let second = notice.split_once('\n').expect("通知与等待提示分两行").1;
+        assert_eq!(second, WAITING_DETAIL, "第二行必须是普通的等待提示");
+        assert_eq!(waiting_detail(false), WAITING_DETAIL);
     }
 }
