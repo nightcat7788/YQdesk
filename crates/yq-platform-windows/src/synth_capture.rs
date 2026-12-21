@@ -75,11 +75,21 @@ pub enum SynthDetail {
     Rich,
 }
 
+/// The moving block's size on the plain pattern, clamped to the frame (a
+/// source smaller than the block still gets the biggest block that fits -
+/// the same rule [`noise_layout`] applies to the noise blocks - so every
+/// size the constructor accepts draws a box inside the texture).
+fn block_size(w: u32, h: u32) -> (u32, u32) {
+    (BLOCK.min(w), BLOCK.min(h))
+}
+
 /// Position of the plain pattern's moving block for `frame_no` (the same
-/// recipe as `synth::make_bgra_pattern`'s square).
+/// recipe as `synth::make_bgra_pattern`'s square); the position range
+/// follows from [`block_size`], so the block never leaves the frame.
 fn moving_block(w: u32, h: u32, frame_no: u64) -> (u32, u32) {
-    let x = frame_no.wrapping_mul(13) % u64::from(w.saturating_sub(BLOCK) + 1);
-    let y = frame_no.wrapping_mul(7) % u64::from(h.saturating_sub(BLOCK) + 1);
+    let (bw, bh) = block_size(w, h);
+    let x = frame_no.wrapping_mul(13) % u64::from(w.saturating_sub(bw) + 1);
+    let y = frame_no.wrapping_mul(7) % u64::from(h.saturating_sub(bh) + 1);
     (x as u32, y as u32)
 }
 
@@ -250,10 +260,13 @@ fn copy_region(
     let region = pixel_region(src_xy.0, src_xy.1, size.0, size.1);
     let region_ptr = &region as *const D3D11_BOX;
     unsafe {
-        // SAFETY: both textures are live on `context`'s device and the
-        // source rectangle stays inside `src` (the rich base is `SCROLL`
-        // px wider and taller than the frame; the plain block is 64x64 at
-        // a position `moving_block` keeps inside the frame).
+        // SAFETY: both textures are live on `context`'s device; the source
+        // rectangle stays inside `src` (the rich base is `SCROLL` px wider
+        // and taller than the frame; the plain block is clamped to the
+        // frame at a position inside it), and `dst_xy + size` stays inside
+        // `dst` as well (the plain restore lands at its original position
+        // in a same-size texture; the rich window lands at the origin of
+        // a same-size frame).
         context.CopySubresourceRegion(dst, 0, dst_xy.0, dst_xy.1, 0, src, 0, Some(region_ptr));
     }
     Ok(())
@@ -356,7 +369,12 @@ impl SynthCapture {
                 for tex in &pool {
                     upload_bytes(&gpu.context, tex, &background, width as usize * 4)?;
                 }
-                create_bgra_texture(&gpu.device, width, height, none, misc)?
+                // The restore source carries the background too: the erase
+                // copies from it, so an unfilled base would paint the
+                // erased rectangle black.
+                let base = create_bgra_texture(&gpu.device, width, height, none, misc)?;
+                upload_bytes(&gpu.context, &base, &background, width as usize * 4)?;
+                base
             }
             SynthDetail::Rich => {
                 let base =
@@ -380,7 +398,10 @@ impl SynthCapture {
             ],
         };
         let block_pixels = match detail {
-            SynthDetail::Plain => vec![255u8; (BLOCK * BLOCK * 4) as usize],
+            SynthDetail::Plain => {
+                let (bw, bh) = block_size(width, height);
+                vec![255u8; (bw * bh * 4) as usize]
+            }
             SynthDetail::Rich => Vec::new(),
         };
 
@@ -436,25 +457,20 @@ impl SynthCapture {
     }
 
     /// Erases the block the texture still shows and draws the new one: two
-    /// 64x64-px region updates, no full-frame work.
+    /// small region updates at the block's clamped size, no full-frame
+    /// work.
     fn produce_plain(
         &mut self,
         slot: usize,
         tex: &ID3D11Texture2D,
         frame_no: u64,
     ) -> Result<(), PlatformError> {
+        let (bw, bh) = block_size(self.width, self.height);
         if let Some((x, y)) = self.drawn[slot] {
-            copy_region(
-                &self.context,
-                tex,
-                (x, y),
-                &self.base,
-                (x, y),
-                (BLOCK, BLOCK),
-            )?;
+            copy_region(&self.context, tex, (x, y), &self.base, (x, y), (bw, bh))?;
         }
         let (x, y) = moving_block(self.width, self.height, frame_no);
-        let region = pixel_region(x, y, BLOCK, BLOCK);
+        let region = pixel_region(x, y, bw, bh);
         update_region(&self.context, tex, &region, &self.block_pixels)?;
         self.drawn[slot] = Some((x, y));
         Ok(())
@@ -527,8 +543,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        SynthDetail, moving_block, noise_block_origin, noise_block_sizes, noise_layout, noise_seed,
-        wait_until_due,
+        BLOCK, SynthDetail, block_size, moving_block, noise_block_origin, noise_block_sizes,
+        noise_layout, noise_seed, wait_until_due,
     };
     use yq_core::clock::monotonic_ns;
 
@@ -548,6 +564,40 @@ mod tests {
                 (x1, y1) != (x0, y0),
                 "frame 1 must move the block at {w}x{h}"
             );
+        }
+    }
+
+    /// Every size the constructor accepts (it rejects only zero) gets a
+    /// defined box: the block's clamped size and its position range keep
+    /// it inside the frame, sizes under 64 px included (the box would
+    /// otherwise run past the texture and make `UpdateSubresource`
+    /// undefined).
+    #[test]
+    fn the_moving_block_fits_every_size_the_constructor_accepts() {
+        for (w, h) in [
+            (1u32, 1u32),
+            (2, 3),
+            (47, 48),
+            (63, 63),
+            (64, 64),
+            (65, 65),
+            (48, 100),
+            (100, 48),
+            (3840, 1),
+            (1, 2160),
+            (3840, 2160),
+            (3072, 1920),
+        ] {
+            let (bw, bh) = block_size(w, h);
+            assert_eq!(bw, BLOCK.min(w), "block width clamped at {w}x{h}");
+            assert_eq!(bh, BLOCK.min(h), "block height clamped at {w}x{h}");
+            for f in [0u64, 1, 13, 63, 64, 1_000, 123_456] {
+                let (x, y) = moving_block(w, h, f);
+                assert!(
+                    x + bw <= w && y + bh <= h,
+                    "{w}x{h} frame {f}: block {bw}x{bh} at ({x}, {y}) leaves the frame"
+                );
+            }
         }
     }
 

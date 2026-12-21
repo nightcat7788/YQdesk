@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 use yq_core::platform::{Capture, Encoder};
 use yq_core::protocol::Codec;
 use yq_platform_windows::encoder::MfEncoder;
-use yq_platform_windows::gpu::{adapter_name, pick_render_gpu};
+use yq_platform_windows::gpu::{adapter_name, pick_render_gpu, readback_bytes};
 use yq_platform_windows::synth_capture::{SynthCapture, SynthDetail};
+use yq_platform_windows::texture::WinTexture;
 
 /// Segment length: two seconds at the requested cadence.
 const SEGMENT_FRAMES: usize = 120;
@@ -44,6 +45,28 @@ const WARM_UP_FRAMES: usize = 24;
 fn percentile(sorted: &[f64], pct: f64) -> f64 {
     let index = ((pct / 100.0) * sorted.len() as f64).ceil() as usize;
     sorted[index.clamp(1, sorted.len()) - 1]
+}
+
+/// One texel of the plain background (the same gradients and 64-px
+/// checker `SynthDetail::Plain` draws), for the pixel assertions below.
+fn plain_texel(x: u32, y: u32) -> [u8; 4] {
+    let b = ((x as usize * 255) / (W as usize - 1)) as u8;
+    let g = ((y as usize * 255) / (H as usize - 1)) as u8;
+    let r = if ((x >> 6) ^ (y >> 6)) & 1 == 1 {
+        90u8
+    } else {
+        30
+    };
+    [b, g, r, 255]
+}
+
+/// The plain block's top-left corner for `frame_no` (the same recipe the
+/// capture draws with; 4K is past the block's 64-px clamp, so the block
+/// is 64x64 here).
+fn block_at(frame_no: u64) -> (u32, u32) {
+    let x = frame_no.wrapping_mul(13) % u64::from(W - 64 + 1);
+    let y = frame_no.wrapping_mul(7) % u64::from(H - 64 + 1);
+    (x as u32, y as u32)
 }
 
 #[test]
@@ -185,6 +208,47 @@ fn synth_plain_4k_frames_stay_on_cadence_and_encode() {
     assert!(
         (0..=1).contains(&keyframes),
         "at most the segment's GOP keyframe: got {keyframes}"
+    );
+    // Pixel semantics (a correctness check, so it holds in every build):
+    // the texture pool holds four frames (see the capture's module
+    // header), so this frame's texture carried the block four frames ago
+    // and this frame erased it from the untouched background before
+    // drawing its own. A texel the block left must equal the background's
+    // texel there, and a texel inside the current block must not.
+    let frame = capture
+        .next_frame(FRAME_WAIT)
+        .unwrap()
+        .expect("the synthetic source must deliver within the wait");
+    let texture = WinTexture::from_video(&frame.texture).unwrap();
+    let plane = readback_bytes(&gpu.context, texture, W as usize * 4, H as usize).unwrap();
+    let texel = |x: u32, y: u32| {
+        let at = (y as usize * W as usize + x as usize) * 4;
+        [plane[at], plane[at + 1], plane[at + 2], plane[at + 3]]
+    };
+    let f = (WARM_UP_FRAMES + SEGMENT_FRAMES) as u64;
+    let current = block_at(f);
+    let mut left = None;
+    for k in 1..=8u64 {
+        let (x, y) = block_at(f - 4 * k);
+        let (tx, ty) = (x + 2, y + 2);
+        let inside_current =
+            tx >= current.0 && tx < current.0 + 64 && ty >= current.1 && ty < current.1 + 64;
+        if !inside_current {
+            left = Some((tx, ty));
+            break;
+        }
+    }
+    let (lx, ly) = left.expect("an earlier block on this texture must clear the current one");
+    assert_eq!(
+        texel(lx, ly),
+        plain_texel(lx, ly),
+        "the texel the moving block left must be restored to the background at ({lx}, {ly})"
+    );
+    let (ix, iy) = (current.0 + 32, current.1 + 32);
+    assert_ne!(
+        texel(ix, iy),
+        plain_texel(ix, iy),
+        "the texel inside the moving block must not show the background at ({ix}, {iy})"
     );
     if cfg!(debug_assertions) {
         return;
