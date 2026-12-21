@@ -137,8 +137,12 @@ impl Clipboard for WinClipboard {
         // SAFETY: the clipboard is open on this thread; once handed over, the
         // system owns the block.
         unsafe {
-            EmptyClipboard()
-                .map_err(|error| PlatformError::Other(format!("EmptyClipboard：{error}")))?;
+            if let Err(error) = EmptyClipboard() {
+                // The block is still ours until SetClipboardData accepts it:
+                // this path must not leak it either.
+                let _ = GlobalFree(Some(handle));
+                return Err(PlatformError::Other(format!("EmptyClipboard：{error}")));
+            }
             match SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(handle.0))) {
                 Ok(_) => Ok(()),
                 Err(error) => {
