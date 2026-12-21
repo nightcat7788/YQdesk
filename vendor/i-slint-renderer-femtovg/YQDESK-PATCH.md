@@ -3,7 +3,10 @@
 A copy of the crates.io package `i-slint-renderer-femtovg` 1.19.1 (Slint's
 FemtoVG renderer). What differs from the published package:
 
-- the lines marked `// YQdesk patch:` in `wgpu.rs` (described below);
+- the lines marked `// YQdesk patch:` in `wgpu.rs` (described below), in
+  `font_cache.rs` (the `load_font` wrapper and the `text_timing` switch) and
+  in `lib.rs` (the `RenderTiming` guard; both described under
+  `YQ_TEXT_TIMING` below);
 - the layout of the sources: this repository's `cargo fmt --all` formats its
   path dependencies too, so the six `.rs` files carry this toolchain's
   rustfmt layout (line breaks, trailing commas, import order). Formatted the
@@ -20,8 +23,9 @@ FemtoVG renderer). What differs from the published package:
   the missing `tests/`, a `Cargo.lock` that formatting a package on its own
   creates, the registry's bookkeeping files that came with the copy
   (`.cargo-ok`, `.cargo_vcs_info.json`, `Cargo.toml.orig`), and the marked
-  lines of `wgpu.rs` (last run on 2026-12-19: three hunks in `wgpu.rs`,
-  two in `Cargo.toml`, nothing else);
+  lines of `wgpu.rs`, `font_cache.rs` and `lib.rs` (last run on 2026-12-21:
+  three hunks in `wgpu.rs`, two in `font_cache.rs`, two in `lib.rs`, two in
+  `Cargo.toml`, nothing else);
 - in `Cargo.toml`: no `[[test]]` for `image_source` (the published manifest
   lists that test but carries no `slint` dev-dependency, so it cannot build
   from the published package, and a test target that cannot build fails
@@ -60,6 +64,23 @@ for good when the first surface does not list `Immediate` — `resize` has no
 capabilities to check against, and a later `set_present_mode` must not undo
 the fallback. The `[patch.crates-io]` table in the workspace root points the
 dependency at this directory.
+
+**YQ_TEXT_TIMING.** An opt-in switch for measuring where the first render
+that draws text spends its time (plan B Task 17: font loading, glyph
+rasterization, or pipeline and shader work — plan A measured 1.3–2.5 s on
+the first text render and the fix depends on the answer). With
+`YQ_TEXT_TIMING` set to a non-empty value the renderer logs to stderr how
+long each of the first eight renders on a thread took
+(`yq text timing: render #N on this thread: X ms`) and how long each font
+load took (`yq text timing: font load (B bytes, index I): X ms`): the
+`load_font` wrapper and the `text_timing` check in `font_cache.rs`, and the
+`RenderTiming` guard at the top of `internal_render_transformed` in `lib.rs`
+— a guard because that function returns early in several places, and each
+of them must print its line. Without the variable the code path is exactly
+what it was before the patch, plus one `std::env::var_os` call per render.
+It stays in this copy because the question comes back: the next Slint
+upgrade or a change of render path (plan C's startup work) needs the same
+measurement, and it must run on a real desktop with real fonts.
 
 **Cost.** `Immediate` presents without waiting for the vertical blank, so a
 window the display scans out directly can tear; windows the desktop
