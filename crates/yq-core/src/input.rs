@@ -11,7 +11,9 @@
 //! which is normal — is counted, never fatal to the channel. When the
 //! stream ends, every key and button still held is released before the
 //! stats come back, so a stream that dies mid-keystroke cannot leave a key
-//! stuck down.
+//! stuck down. The release does not depend on the run running to its end:
+//! the injector sits in a drop guard for the whole run, so a cancelled or
+//! aborted run — the future dropped at an await — releases too.
 
 use std::sync::Arc;
 
@@ -19,7 +21,7 @@ use iroh::endpoint::{Connection, RecvStream};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
-use crate::platform::InputInjector;
+use crate::platform::{InputInjector, PlatformError};
 use crate::protocol::{FrameError, InputEvent, InputKind, decode_move_datagram, read_input};
 use crate::transport::controlled::ControlledSession;
 
@@ -48,12 +50,17 @@ pub enum InputError {
 /// Runs the controlled side's input channel until the input stream ends:
 /// reads [`read_input`] frames off `recv`, reads mouse-move datagrams off
 /// the session's connection, applies the ordering rule and injects what
-/// survives into `injector`. Returns the stats; `injector.release_all()` has
-/// run on every exit path before they are returned.
+/// survives into `injector`. Returns the stats.
+///
+/// Every end releases what the run left held — the stream ending, a read
+/// error, the connection dying, and the future being dropped at an await
+/// alike: the injector sits in [`ReleaseAllOnDrop`] for the whole run, so an
+/// aborted or cancelled run releases too, and callers need not await the run
+/// to be sure the keys come up.
 pub async fn run_input(
     session: Arc<ControlledSession>,
     mut recv: RecvStream,
-    mut injector: Box<dyn InputInjector>,
+    injector: Box<dyn InputInjector>,
 ) -> Result<InputStats, InputError> {
     let (stream_tx, mut stream_rx) = mpsc::channel(INPUT_QUEUE);
     let (move_tx, mut move_rx) = mpsc::channel(INPUT_QUEUE);
@@ -108,6 +115,12 @@ pub async fn run_input(
     // The datagram branch is switched off once its task is gone, so the
     // select does not spin on a closed channel.
     let mut moves_open = true;
+    // The whole run holds the injector in the drop guard: the two `recv()`
+    // awaits below are where a cancellation lands, and the guard is what
+    // makes an aborted future release anyway.
+    let mut injector = ReleaseAllOnDrop {
+        injector: Some(injector),
+    };
     loop {
         let event = tokio::select! {
             event = stream_rx.recv() => match event {
@@ -143,11 +156,52 @@ pub async fn run_input(
             }
         }
     }
-    // Every exit path releases what the stream left held down.
-    if let Err(e) = injector.release_all() {
-        warn!(error = %e, "releasing the held keys and buttons failed");
-    }
+    // The normal path's one release, with today's warning on failure; the
+    // guard defuses itself, so its own `Drop` right after releases nothing a
+    // second time. (A second release would be harmless anyway: the real
+    // injector's held record is empty after a first `release_all` — there is
+    // nothing left to lift — but the drop path only exists for the cancelled
+    // run, and here it is already disarmed.)
+    injector.release_now();
     Ok(stats)
+}
+
+/// Holds the injector for the length of one input run and releases what it
+/// left held on every end. The explicit [`release_now`](Self::release_now)
+/// is the normal path's release (its outcome warns exactly as before);
+/// `Drop` covers the abnormal one — the future dropped at an await, where
+/// the old code skipped the release and left keys stuck down.
+struct ReleaseAllOnDrop {
+    /// `None` once the release ran, so dropping the guard cannot release
+    /// twice (see `release_now`).
+    injector: Option<Box<dyn InputInjector>>,
+}
+
+impl ReleaseAllOnDrop {
+    /// Injects one event through the held injector.
+    fn inject(&mut self, event: &InputKind) -> Result<(), PlatformError> {
+        match self.injector.as_mut() {
+            // The slot is only emptied by `release_now`, which runs after the
+            // loop (or from `Drop`), so it is always `Some` here.
+            Some(injector) => injector.inject(event),
+            None => Ok(()),
+        }
+    }
+
+    /// Releases and defuses: the run's one release on the normal path.
+    fn release_now(&mut self) {
+        if let Some(mut injector) = self.injector.take()
+            && let Err(e) = injector.release_all()
+        {
+            warn!(error = %e, "releasing the held keys and buttons failed");
+        }
+    }
+}
+
+impl Drop for ReleaseAllOnDrop {
+    fn drop(&mut self) {
+        self.release_now();
+    }
 }
 
 /// One ordering rule for the whole channel: a mouse move whose `seq` is not

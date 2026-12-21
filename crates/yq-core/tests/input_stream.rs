@@ -242,6 +242,33 @@ async fn stale_moves_are_dropped_newer_clicks_still_apply() {
     );
 }
 
+/// 输入任务被中止（future 在 await 上被丢弃）也要把按住的键放开：
+/// 释放挂在注入器的 Drop 守卫上，取消落在哪个 await 上都绕不过它。
+#[tokio::test]
+async fn an_aborted_run_input_still_releases() {
+    let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
+    let (injector, task) = start_fake_input(&controlled);
+    let mut stream = controller
+        .open_raw_uni(StreamKind::Input as u8)
+        .await
+        .unwrap();
+    write_input(&mut stream, &key(1, true)).await.unwrap();
+    wait_events(&injector, 1).await; // 键已按住
+    task.abort();
+    // 被丢弃的 future 的守卫必须补上 ReleaseAll。
+    wait_events(&injector, 2).await;
+    assert_eq!(
+        injector.events(),
+        [
+            InputKind::KeyDown {
+                scan: 0x1E,
+                extended: false
+            },
+            InputKind::ReleaseAll,
+        ]
+    );
+}
+
 #[tokio::test]
 async fn injection_failures_are_counted_not_fatal() {
     let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
