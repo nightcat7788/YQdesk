@@ -18,6 +18,7 @@ fn report_with(stages: &[(&str, f64)]) -> Report {
             })
             .collect(),
         notes: vec![],
+        extra: None,
     }
 }
 

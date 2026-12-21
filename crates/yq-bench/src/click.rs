@@ -1,0 +1,790 @@
+//! The `click` scenario (design 2.2's M9): the controller presses the
+//! mouse, and the press shows up on the controller's screen. On one machine
+//! over loopback: the controlled child shows a topmost "click pad" window
+//! and injects the clicks with `SendInput`, the controller child sends one
+//! click every so often through its input stream (never a real mouse, never
+//! Slint's event dispatch), the pad repaints the moment it receives the
+//! button-down and stamps when its repaint is done, and the controller
+//! reads each frame's `capture_ns`: the first frame captured at or after
+//! the pad's repaint stamp is the first one that shows the click, and its
+//! present time minus the send time is `click_to_glass_ms`.
+//!
+//! Why timestamps and not a pixel read-back: same machine, one monotonic
+//! clock. The pad stamps after its synchronous repaint (`UpdateWindow`
+//! returned), and a frame's `capture_ns` is the compositor's present time
+//! for that frame, so a frame captured at or after the stamp carries the
+//! repainted pad. Reading pixels would hook the present path and slow down
+//! what is being measured; the results document states this reading.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde_json::Value;
+use yq_core::stats::{Samples, StageStat};
+
+use yq_core::protocol::{InputEvent, InputKind, MouseButton};
+
+use crate::report::{NETWORK_LABEL, Report, write_json};
+use crate::stream::{
+    CHILD_GRACE, ChildGuard, Source, WorkDirGuard, child_notes, controlled_command,
+    controller_command, create_parent_dirs, ensure_stage_measured, ensure_success, keep_stages,
+    load_note, parse_report_json, resolve_bench_exe,
+};
+use crate::{ControlledArgs, ControllerArgs};
+
+/// How long the stream runs before the first click is sent.
+pub const WARM_UP_NS: u64 = 700_000_000;
+/// How long the mouse button is held.
+pub const HOLD_NS: u64 = 8_000_000;
+/// How long each click is observed before the next one is sent.
+pub const SETTLE_NS: u64 = 200_000_000;
+/// The pause after one click settled before the next is sent.
+pub const PAUSE_NS: u64 = 100_000_000;
+
+/// The start of the note every click report carries:
+/// `click: <landed> of <total> landed on the pad`.
+pub const CLICK_NOTE: &str = "click: ";
+
+/// One click as the controller child saw it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClickRecord {
+    /// 1-based: the order the clicks were sent in.
+    pub index: u32,
+    pub sent_ns: u64,
+    /// `(capture_ns, render_done_ns)` of every frame captured after the
+    /// click was sent, in capture order.
+    pub frames: Vec<(u64, Option<u64>)>,
+}
+
+/// What one click measured, in milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClickSample {
+    /// The controller sent the click → the pad had repainted itself.
+    pub to_pad_ms: Option<f64>,
+    /// The controller sent the click → a frame that shows the pad's repaint
+    /// had rendered in the controller's window.
+    pub to_glass_ms: Option<f64>,
+    /// The pad repainted → that frame rendered.
+    pub pad_to_glass_ms: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    WarmUp,
+    Idle,
+    Held,
+    Settling,
+    Done,
+}
+
+/// Sends one click after another and keeps the frames captured after each.
+/// The controller child's measurement loop advances it; `now` is
+/// `monotonic_ns()`, so tests drive it on their own clock.
+pub struct Clicker<'a> {
+    target: (u16, u16),
+    remaining: u32,
+    seq: u32,
+    next_step_ns: u64,
+    phase: Phase,
+    current: ClickRecord,
+    records: Vec<ClickRecord>,
+    send: Box<dyn FnMut(InputEvent) + 'a>,
+}
+
+fn button((x, y): (u16, u16), down: bool) -> InputKind {
+    InputKind::MouseButton {
+        button: MouseButton::Left,
+        down,
+        x,
+        y,
+    }
+}
+
+impl<'a> Clicker<'a> {
+    /// `count` clicks at `target` (the wire's 0..65535 axes), the first one
+    /// [`WARM_UP_NS`] after `started_ns`. `send` is the session's input
+    /// sender.
+    pub fn new(
+        count: u32,
+        target: (u16, u16),
+        started_ns: u64,
+        send: impl FnMut(InputEvent) + 'a,
+    ) -> Self {
+        Self {
+            target,
+            remaining: count,
+            seq: 0,
+            next_step_ns: started_ns + WARM_UP_NS,
+            phase: Phase::WarmUp,
+            current: ClickRecord {
+                index: 0,
+                sent_ns: 0,
+                frames: Vec::new(),
+            },
+            records: Vec::new(),
+            send: Box::new(send),
+        }
+    }
+
+    /// Feeds the frames drained since the last call — `(seq, capture_ns,
+    /// render_done_ns)` — and moves the machine on to `now`.
+    pub fn advance(&mut self, now: u64, frames: impl IntoIterator<Item = (u64, u64, Option<u64>)>) {
+        if self.phase == Phase::Settling {
+            self.current.frames.extend(
+                frames
+                    .into_iter()
+                    .map(|(_seq, capture_ns, render_done_ns)| (capture_ns, render_done_ns)),
+            );
+        }
+        if self.phase == Phase::WarmUp {
+            if now < self.next_step_ns {
+                return;
+            }
+            self.phase = Phase::Idle;
+        }
+        match self.phase {
+            Phase::Done | Phase::WarmUp => {}
+            Phase::Idle => {
+                if self.remaining == 0 {
+                    self.phase = Phase::Done;
+                } else if now >= self.next_step_ns {
+                    self.seq += 1;
+                    (self.send)(InputEvent {
+                        seq: self.seq,
+                        t_ns: now,
+                        kind: button(self.target, true),
+                    });
+                    self.current = ClickRecord {
+                        index: self.records.len() as u32 + 1,
+                        sent_ns: now,
+                        frames: Vec::new(),
+                    };
+                    self.phase = Phase::Held;
+                    self.next_step_ns = now + HOLD_NS;
+                }
+            }
+            Phase::Held => {
+                if now >= self.next_step_ns {
+                    self.seq += 1;
+                    (self.send)(InputEvent {
+                        seq: self.seq,
+                        t_ns: now,
+                        kind: button(self.target, false),
+                    });
+                    self.phase = Phase::Settling;
+                    self.next_step_ns = now + SETTLE_NS;
+                }
+            }
+            Phase::Settling => {
+                if now >= self.next_step_ns {
+                    self.records.push(std::mem::take(&mut self.current));
+                    self.remaining -= 1;
+                    self.phase = Phase::Idle;
+                    self.next_step_ns = now + PAUSE_NS;
+                }
+            }
+        }
+    }
+
+    /// True once every click was sent and settled.
+    // run_measurement 按秒数收尾，不看点击器是否点完；目前只有单元测试
+    // 问这个问题。没有调用者的 pub(crate) 方法会触发 dead_code，而 -D
+    // warnings 是硬门槛。
+    #[allow(dead_code)]
+    pub fn is_done(&self) -> bool {
+        self.phase == Phase::Done
+    }
+
+    /// The clicks sent so far, in order.
+    pub fn records(&self) -> &[ClickRecord] {
+        &self.records
+    }
+}
+
+/// Joins the controller's clicks with the pad's paint stamps. Returns one
+/// sample per click and how many clicks did not land on the pad.
+///
+/// Same machine, one clock: the pad stamps the moment its repaint is done,
+/// and a frame's `capture_ns` is the compositor's present time, so the first
+/// frame captured at or after the stamp is the first one that shows the
+/// repaint.
+pub fn measure(records: &[ClickRecord], painted_ns: &[u64]) -> (Vec<ClickSample>, u32) {
+    let mut missed = painted_ns.len().saturating_sub(records.len()) as u32;
+    let samples = records
+        .iter()
+        .enumerate()
+        .map(|(i, record)| {
+            let none = ClickSample {
+                to_pad_ms: None,
+                to_glass_ms: None,
+                pad_to_glass_ms: None,
+            };
+            let Some(painted) = painted_ns.get(i) else {
+                missed += 1;
+                return none;
+            };
+            let shown = record
+                .frames
+                .iter()
+                .find(|(capture_ns, render_done_ns)| {
+                    *capture_ns >= *painted && render_done_ns.is_some()
+                })
+                .and_then(|(_, render_done_ns)| *render_done_ns);
+            ClickSample {
+                to_pad_ms: Some((*painted as f64 - record.sent_ns as f64) / 1e6),
+                to_glass_ms: shown.map(|render| (render as f64 - record.sent_ns as f64) / 1e6),
+                pad_to_glass_ms: shown.map(|render| (render as f64 - *painted as f64) / 1e6),
+            }
+        })
+        .collect();
+    (samples, missed)
+}
+
+/// The stages a click report carries besides the stream ones.
+pub fn click_stages(samples: &[ClickSample]) -> Vec<StageStat> {
+    let stage = |name: &str, pick: fn(&ClickSample) -> Option<f64>| {
+        let mut values = Samples::new();
+        for sample in samples {
+            if let Some(value) = pick(sample) {
+                values.push(value);
+            }
+        }
+        StageStat::new(name, "ms", &values)
+    };
+    vec![
+        stage("click_to_glass_ms", |s| s.to_glass_ms),
+        stage("click_to_pad_ms", |s| s.to_pad_ms),
+        stage("pad_to_glass_ms", |s| s.pad_to_glass_ms),
+    ]
+}
+
+/// The wire coordinates — the 0..65535 axes of the primary screen — of a
+/// screen rectangle's centre.
+pub fn click_target(
+    (x, y, w, h): (i32, i32, i32, i32),
+    (screen_w, screen_h): (i32, i32),
+) -> (u16, u16) {
+    let axis = |pixel: i32, size: i32| {
+        (f64::from(pixel) / f64::from(size - 1) * 65535.0)
+            .round()
+            .clamp(0.0, 65535.0) as u16
+    };
+    (axis(x + w / 2, screen_w), axis(y + h / 2, screen_h))
+}
+
+/// The controller child's clicks as the JSON its report's `extra` carries.
+pub fn clicks_to_json(records: &[ClickRecord]) -> serde_json::Value {
+    serde_json::json!({
+        "click": {
+            "clicks": records.iter().map(|record| serde_json::json!({
+                "index": record.index,
+                "sent_ns": record.sent_ns,
+                "frames": record.frames.iter()
+                    .map(|(capture_ns, render_done_ns)| serde_json::json!([capture_ns, render_done_ns]))
+                    .collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+        }
+    })
+}
+
+/// The clicks out of that JSON.
+pub fn records_from_extra(extra: &serde_json::Value) -> Result<Vec<ClickRecord>, String> {
+    let field = |value: &serde_json::Value, what: &str| {
+        value
+            .as_u64()
+            .map(|number| number as u32)
+            .ok_or_else(|| format!("a click record has no {what}"))
+    };
+    let clicks = extra
+        .pointer("/click/clicks")
+        .and_then(|value| value.as_array())
+        .ok_or("the controller's report carries no click records")?;
+    clicks
+        .iter()
+        .map(|click| {
+            let frames = click["frames"]
+                .as_array()
+                .ok_or("a click record has no frames")?
+                .iter()
+                .map(|frame| {
+                    let capture_ns = frame[0].as_u64().ok_or("a frame has no capture time")?;
+                    Ok((capture_ns, frame[1].as_u64()))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            Ok(ClickRecord {
+                index: field(&click["index"], "index")?,
+                sent_ns: click["sent_ns"]
+                    .as_u64()
+                    .ok_or("a click record has no send time")?,
+                frames,
+            })
+        })
+        .collect()
+}
+
+/// `click: <landed> of <total> landed on the pad`.
+pub fn click_note(landed: u32, total: u32) -> String {
+    format!("{CLICK_NOTE}{landed} of {total} landed on the pad")
+}
+
+/// `(landed, total)` from the click note; `None` when the report has none.
+pub fn landed_from_notes(notes: &[String]) -> Option<(u32, u32)> {
+    let note = notes.iter().find(|note| note.starts_with(CLICK_NOTE))?;
+    let mut words = note[CLICK_NOTE.len()..].split_whitespace();
+    let landed = words.next()?.parse().ok()?;
+    let total = words.nth(1)?.parse().ok()?;
+    Some((landed, total))
+}
+
+/// Everything one `click` run needs; `skip_quiet_window` exists only for
+/// tests (the CLI never sets it — a report from a skipped quiet wait cannot
+/// count as evidence).
+#[derive(Debug, Clone)]
+pub struct ClickOpts {
+    pub clicks: u32,
+    pub out: PathBuf,
+    pub check: bool,
+    pub skip_quiet_window: bool,
+}
+
+/// The click run films the desktop at the stream scenario's reference size
+/// and bitrate, for this many seconds.
+const CLICK_WIDTH: u16 = 1920;
+const CLICK_HEIGHT: u16 = 1080;
+const CLICK_BITRATE_KBPS: u32 = 8000;
+const CLICK_SECONDS: u64 = 45;
+
+/// The click pad's size on the screen (centred, see `run_click`).
+const PAD_WIDTH: i32 = 400;
+const PAD_HEIGHT: i32 = 300;
+
+/// Runs one `click` measurement: waits for the quiet window unless
+/// skipped, spawns the two child roles — the controlled one with the click
+/// pad over the desktop, the controller one sending `opts.clicks` clicks
+/// through its input stream — waits for both under a hard cap, joins the
+/// controller's clicks with the pad's stamps and writes the final report to
+/// `opts.out`. No printing (the caller owns the table).
+///
+/// This scenario really moves the mouse cursor and clicks: it is only ever
+/// run on an unlocked desktop with nobody at the machine (the plan's
+/// measurement step, Task 18, runs it — never a test).
+pub fn run_click(opts: ClickOpts) -> Result<Report, String> {
+    // 先开每显示器 DPI 感知再取屏幕度量：父进程没感知时拿到的是虚化坐标，和子进程窗口的物理像素不是同一套，缩放屏上点击板矩形和注入目标对不上，点击全落空。
+    yq_platform_windows::dpi::enable_per_monitor_v2()
+        .map_err(|e| format!("enabling per-monitor-v2 DPI: {e}"))?;
+    // 显示器亮着的整个场景才算数（见 `display` 模块）：等安静窗口之前就唤醒
+    // 并保持，运行结束时放开——与 `run_stream` 同一套。
+    let (_display, display_note) = crate::display::DisplayOn::keep_on();
+    let load = load_note(opts.skip_quiet_window);
+    let bench_exe = resolve_bench_exe()?;
+    let work = WorkDirGuard::create()?;
+    let ticket = work.path().join("ticket.txt");
+    let child_report = work.path().join("controller-report.json");
+    let click_log = work.path().join("click-log.json");
+    create_parent_dirs(&opts.out)?;
+
+    // 点击板 400x300 放在主屏正中；点击落在它的中心（线的 0..65535 坐标）。
+    let screen = primary_screen_size()?;
+    let rect = (
+        (screen.0 - PAD_WIDTH) / 2,
+        (screen.1 - PAD_HEIGHT) / 2,
+        PAD_WIDTH,
+        PAD_HEIGHT,
+    );
+    let target = click_target(rect, screen);
+    let click_rect = format!("{},{},{},{}", rect.0, rect.1, rect.2, rect.3);
+    let click_target_text = format!("{},{}", target.0, target.1);
+
+    let wait_cap = Duration::from_secs(CLICK_SECONDS + 60);
+    let mut children = ChildGuard::default();
+
+    children.spawn(
+        controlled_command(
+            &bench_exe,
+            &ControlledArgs {
+                ticket_file: ticket.clone(),
+                seconds: CLICK_SECONDS,
+                width: CLICK_WIDTH,
+                height: CLICK_HEIGHT,
+                bitrate_kbps: CLICK_BITRATE_KBPS,
+                source: Source::Desktop,
+                runs: 1,
+                click_pad: true,
+                click_rect: Some(click_rect),
+                click_log: Some(click_log.clone()),
+            },
+        )?
+        .env("YQ_BENCH_LOAD_NOTE", &load)
+        .env("YQ_BENCH_DISPLAY_NOTE", &display_note)
+        .env("YQ_BENCH_SOURCE", Source::Desktop.as_label()),
+    )?;
+    std::thread::sleep(CHILD_GRACE);
+    children.spawn(
+        controller_command(
+            &bench_exe,
+            &ControllerArgs {
+                ticket_file: ticket.clone(),
+                seconds: CLICK_SECONDS,
+                report: child_report.clone(),
+                no_window_exclusion: false,
+                click: Some(opts.clicks),
+                click_target: Some(click_target_text),
+            },
+        )?
+        .env("YQ_BENCH_LOAD_NOTE", &load)
+        .env("YQ_BENCH_DISPLAY_NOTE", &display_note)
+        .env("YQ_BENCH_SOURCE", Source::Desktop.as_label()),
+    )?;
+
+    // 上限 秒数 + 60 秒；超时或失败时 guard 的 Drop 会杀掉并收割两个孩子。
+    // wait_taken 依次取走并等待：wait_last 永远盯着最后一个孩子（主控端），
+    // 第二次调用会把主控端等两遍，被控端的退出状态就没人读了。
+    let status = children.wait_taken(wait_cap, "the controller child")?;
+    ensure_success(status, "the controller child")?;
+    let status = children.wait_taken(wait_cap, "the controlled child")?;
+    ensure_success(status, "the controlled child")?;
+
+    let text = std::fs::read_to_string(&child_report)
+        .map_err(|e| format!("reading {}: {e}", child_report.display()))?;
+    let child = parse_report_json(&text)?;
+    // Nothing rendered means no measurement happened (review A1), and the
+    // pad must have stamped at least one landing for the same reason.
+    ensure_stage_measured(&child, "glass_to_glass_ms")?;
+    let painted = read_painted_ns(&click_log)?;
+
+    let records = records_from_extra(&child["extra"])?;
+    let (samples, missed) = measure(&records, &painted);
+    let landed = opts.clicks.saturating_sub(missed);
+    let mut stages = click_stages(&samples);
+    stages.extend(keep_stages(
+        &child,
+        &["glass_to_glass_ms", "frame_interval_ms"],
+    )?);
+    let mut notes = child_notes(&child)?;
+    notes.push(click_note(landed, opts.clicks));
+
+    let report = Report {
+        title: format!("click {CLICK_WIDTH}x{CLICK_HEIGHT} desktop loopback {CLICK_SECONDS} s",),
+        env: child.get("env").cloned().unwrap_or(Value::Null),
+        network_label: NETWORK_LABEL.to_string(),
+        stages,
+        notes,
+        extra: None,
+    };
+
+    write_json(&opts.out, &report).map_err(|e| format!("writing {}: {e}", opts.out.display()))?;
+    Ok(report)
+}
+
+/// The primary screen's size in pixels (`GetSystemMetrics`); the click pad
+/// is placed inside it and the clicks' wire coordinates are scaled to it.
+#[cfg(windows)]
+fn primary_screen_size() -> Result<(i32, i32), String> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+
+    let (width, height) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    if width <= 0 || height <= 0 {
+        return Err(format!(
+            "GetSystemMetrics reported a {width}x{height} primary screen"
+        ));
+    }
+    Ok((width, height))
+}
+
+#[cfg(not(windows))]
+fn primary_screen_size() -> Result<(i32, i32), String> {
+    Err("the click scenario measures a Windows desktop".to_string())
+}
+
+/// The pad's landing stamps out of its JSON log (one object, key
+/// `painted_ns`, the stamps in landing order).
+fn read_painted_ns(path: &std::path::Path) -> Result<Vec<u64>, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let value: Value =
+        serde_json::from_str(&text).map_err(|e| format!("parsing {}: {e}", path.display()))?;
+    let stamps = value
+        .get("painted_ns")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{} carries no painted_ns", path.display()))?;
+    stamps
+        .iter()
+        .map(|stamp| {
+            stamp.as_u64().ok_or_else(|| {
+                format!(
+                    "a painted_ns entry in {} is not a timestamp",
+                    path.display()
+                )
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    const MS: u64 = 1_000_000;
+
+    struct Rig {
+        sent: Arc<Mutex<Vec<InputEvent>>>,
+        clicker: Clicker<'static>,
+        now: u64,
+    }
+
+    fn rig(count: u32) -> Rig {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&sent);
+        Rig {
+            sent,
+            clicker: Clicker::new(count, (32768, 32768), 0, move |event| {
+                sink.lock().unwrap().push(event)
+            }),
+            now: 0,
+        }
+    }
+
+    impl Rig {
+        fn tick(&mut self, ms: u64) {
+            self.now += ms * MS;
+            self.clicker.advance(self.now, []);
+        }
+
+        fn downs(&self) -> usize {
+            self.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| matches!(event.kind, InputKind::MouseButton { down: true, .. }))
+                .count()
+        }
+
+        fn sent(&self) -> Vec<InputEvent> {
+            self.sent.lock().unwrap().clone()
+        }
+    }
+
+    fn record(index: u32, sent_ns: u64, frames: Vec<(u64, Option<u64>)>) -> ClickRecord {
+        ClickRecord {
+            index,
+            sent_ns,
+            frames,
+        }
+    }
+
+    #[test]
+    fn clicks_wait_for_the_warm_up_are_held_briefly_and_pause_between() {
+        let mut r = rig(3);
+        r.tick(WARM_UP_NS / MS - 1);
+        assert!(r.sent().is_empty(), "a click was sent during the warm-up");
+        r.tick(1);
+        assert_eq!(r.downs(), 1);
+        let first = r.sent()[0].clone();
+        assert_eq!((first.seq, first.t_ns), (1, WARM_UP_NS));
+        assert!(matches!(
+            first.kind,
+            InputKind::MouseButton {
+                button: MouseButton::Left,
+                down: true,
+                x: 32768,
+                y: 32768
+            }
+        ));
+        r.tick(HOLD_NS / MS - 1);
+        assert_eq!(
+            r.sent().len(),
+            1,
+            "the button was released before its hold time"
+        );
+        r.tick(1);
+        assert_eq!(r.sent().len(), 2);
+        r.tick(SETTLE_NS / MS - 1);
+        assert!(r.clicker.records().is_empty());
+        r.tick(1);
+        assert_eq!(r.clicker.records().len(), 1);
+        r.tick(PAUSE_NS / MS - 1);
+        assert_eq!(
+            r.downs(),
+            1,
+            "the next click came before the pause was over"
+        );
+        r.tick(1);
+        assert_eq!(r.downs(), 2);
+    }
+
+    #[test]
+    fn frames_captured_after_a_click_are_kept_with_that_click() {
+        let mut r = rig(1);
+        r.tick(WARM_UP_NS / MS);
+        let sent_ns = WARM_UP_NS;
+        // While the button is held the settle window has not opened yet.
+        r.clicker
+            .advance(r.now, [(1, sent_ns + 1, Some(sent_ns + 2))]);
+        r.tick(HOLD_NS / MS);
+        r.clicker.advance(
+            r.now,
+            [
+                (2, sent_ns + 3, Some(sent_ns + 9)),
+                (3, sent_ns + 20, None),
+                (4, sent_ns + 35, Some(sent_ns + 40)),
+            ],
+        );
+        r.tick(SETTLE_NS / MS);
+        let records = r.clicker.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].index, 1);
+        assert_eq!(records[0].sent_ns, sent_ns);
+        assert_eq!(
+            records[0].frames,
+            [
+                (sent_ns + 3, Some(sent_ns + 9)),
+                (sent_ns + 20, None),
+                (sent_ns + 35, Some(sent_ns + 40)),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_clicker_stops_after_its_count() {
+        let mut r = rig(2);
+        for _ in 0..200 {
+            r.tick(10);
+        }
+        assert!(r.clicker.is_done());
+        assert_eq!(r.sent().len(), 4, "two presses and two releases");
+        let seqs: Vec<u32> = r.sent().iter().map(|event| event.seq).collect();
+        assert_eq!(seqs, [1, 2, 3, 4]);
+        assert_eq!(r.clicker.records().len(), 2);
+        assert_eq!(r.clicker.records()[1].index, 2);
+    }
+
+    #[test]
+    fn a_click_no_frame_confirms_is_recorded_and_the_run_goes_on() {
+        let mut r = rig(2);
+        r.tick(WARM_UP_NS / MS);
+        r.tick(HOLD_NS / MS);
+        r.tick(SETTLE_NS / MS);
+        assert_eq!(r.clicker.records().len(), 1);
+        assert!(r.clicker.records()[0].frames.is_empty());
+        r.tick(PAUSE_NS / MS + 1);
+        assert_eq!(r.downs(), 2, "the run stopped after an unconfirmed click");
+    }
+
+    #[test]
+    fn a_landed_click_measures_the_input_path_and_click_to_glass() {
+        let sent = 10_000_000_000;
+        let painted = sent + 3 * MS;
+        let clicks = [record(
+            1,
+            sent,
+            vec![
+                (sent + MS, Some(sent + 2 * MS)),
+                (painted, Some(sent + 20 * MS)),
+            ],
+        )];
+        let (samples, missed) = measure(&clicks, &[painted]);
+        assert_eq!(missed, 0);
+        assert_eq!(samples[0].to_pad_ms, Some(3.0));
+        assert_eq!(samples[0].to_glass_ms, Some(20.0));
+        assert_eq!(samples[0].pad_to_glass_ms, Some(17.0));
+    }
+
+    #[test]
+    fn frames_captured_before_the_pad_repainted_do_not_count() {
+        // Two frames were captured and rendered after the click was sent but
+        // before the pad had repainted: they do not show the click.
+        let clicks = [record(
+            1,
+            0,
+            vec![
+                (2 * MS, Some(4 * MS)),
+                (4 * MS, Some(9 * MS)),
+                (5 * MS, Some(12 * MS)),
+                (6 * MS, Some(13 * MS)),
+            ],
+        )];
+        let (samples, _) = measure(&clicks, &[5 * MS]);
+        assert_eq!(samples[0].to_glass_ms, Some(12.0));
+        assert_eq!(samples[0].pad_to_glass_ms, Some(7.0));
+    }
+
+    #[test]
+    fn a_frame_that_never_rendered_is_skipped() {
+        let clicks = [record(1, 0, vec![(5 * MS, None), (6 * MS, Some(14 * MS))])];
+        let (samples, _) = measure(&clicks, &[5 * MS]);
+        assert_eq!(samples[0].to_glass_ms, Some(14.0));
+        // Nothing after the repaint rendered: the click has no glass time.
+        let clicks = [record(1, 0, vec![(5 * MS, None)])];
+        let (samples, _) = measure(&clicks, &[5 * MS]);
+        assert_eq!(samples[0].to_glass_ms, None);
+        assert_eq!(samples[0].to_pad_ms, Some(5.0));
+    }
+
+    #[test]
+    fn clicks_that_did_not_land_on_the_pad_are_counted_as_missed() {
+        let (samples, missed) = measure(&[record(1, 0, vec![]), record(2, 0, vec![])], &[10]);
+        assert_eq!(missed, 1);
+        assert_eq!(samples[1].to_pad_ms, None);
+        // More pad stamps than clicks (a stray click reached the pad) counts
+        // as a miss too: then something other than the bench clicked.
+        let (_, missed) = measure(&[record(1, 0, vec![])], &[10, 20]);
+        assert_eq!(missed, 1);
+    }
+
+    #[test]
+    fn the_clicks_travel_through_the_child_report_unchanged() {
+        let clicks = [
+            record(1, 50, vec![(60, Some(75)), (80, None)]),
+            record(2, 100, vec![]),
+        ];
+        let extra = clicks_to_json(&clicks);
+        assert_eq!(records_from_extra(&extra).unwrap(), clicks);
+        assert!(records_from_extra(&serde_json::json!({})).is_err());
+        let broken = serde_json::json!({"click": {"clicks": [{"index": 1}]}});
+        assert!(records_from_extra(&broken).is_err());
+    }
+
+    #[test]
+    fn the_click_target_is_the_centre_of_the_pad_on_the_wire_axes() {
+        // A 400x300 pad centred on a 1920x1080 screen: its centre is pixel
+        // (960, 540), and the wire axes map 0..65535 onto 0..1919 and 0..1079
+        // (the injector's `MOUSEEVENTF_ABSOLUTE`).
+        let rect = (760, 390, 400, 300);
+        assert_eq!(click_target(rect, (1920, 1080)), (32785, 32798));
+        assert_eq!(click_target((0, 0, 2, 2), (1920, 1080)), (34, 61));
+        assert_eq!(
+            click_target((1918, 1078, 2, 2), (1920, 1080)),
+            (65535, 65535)
+        );
+    }
+
+    #[test]
+    fn the_stages_and_the_note_carry_what_the_check_needs() {
+        let samples = [
+            ClickSample {
+                to_pad_ms: Some(3.0),
+                to_glass_ms: Some(20.0),
+                pad_to_glass_ms: Some(17.0),
+            },
+            ClickSample {
+                to_pad_ms: Some(4.0),
+                to_glass_ms: None,
+                pad_to_glass_ms: None,
+            },
+        ];
+        let stages = click_stages(&samples);
+        assert_eq!(
+            stages
+                .iter()
+                .map(|stage| stage.name.as_str())
+                .collect::<Vec<_>>(),
+            ["click_to_glass_ms", "click_to_pad_ms", "pad_to_glass_ms"]
+        );
+        assert_eq!(stages[0].count, 1);
+        assert_eq!(stages[0].p50, Some(20.0));
+        assert_eq!(stages[1].count, 2);
+        assert_eq!(landed_from_notes(&[click_note(99, 100)]), Some((99, 100)));
+        assert_eq!(landed_from_notes(&["display: NOT held".to_string()]), None);
+    }
+}

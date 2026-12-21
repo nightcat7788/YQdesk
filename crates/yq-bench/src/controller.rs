@@ -48,7 +48,7 @@ use tokio::sync::watch;
 use yq_core::clock::monotonic_ns;
 use yq_core::media::recv::{FrameTrace, ReceiverConfig, run_receiver};
 use yq_core::platform::PlatformError;
-use yq_core::protocol::{Capabilities, Codec};
+use yq_core::protocol::{Capabilities, Codec, permission};
 use yq_core::stats::{Samples, StageStat};
 use yq_core::ticket::Ticket;
 use yq_core::transport::controller::{ControllerSession, connect_controller};
@@ -63,6 +63,8 @@ use yq_platform_windows::present::{ImportRoute, SlintPresenter};
 use yq_platform_windows::slint_ui::{
     UiGlobals, UiHandle, UiThread, VideoView, request_redraw_now, spawn_ui_thread,
 };
+
+use crate::click::{ClickRecord, Clicker, clicks_to_json};
 
 /// The decoder pre-build thread's handle (`run` starts it before the
 /// runtime; `connect_and_measure` joins it through `spawn_blocking` when
@@ -198,6 +200,24 @@ fn wait_for_ticket(path: &Path, cap: Duration) -> Result<String, String> {
     }
 }
 
+/// Parses the clicks' landing point `x,y` on the wire's 0..65535 axes
+/// (the parent computes it from the click pad's rectangle; see
+/// `crate::click::click_target`).
+fn parse_click_target(text: Option<&str>) -> Result<(u16, u16), String> {
+    let Some(text) = text else {
+        return Err("--click needs --click-target x,y".to_string());
+    };
+    let (x, y) = text
+        .split_once(',')
+        .ok_or_else(|| format!("--click-target {text:?} is not x,y"))?;
+    let axis = |what: &str, raw: &str| -> Result<u16, String> {
+        raw.trim()
+            .parse::<u16>()
+            .map_err(|e| format!("--click-target {what}: {e}"))
+    };
+    Ok((axis("x", x)?, axis("y", y)?))
+}
+
 async fn session_run(
     ticket: Ticket,
     args: ControllerArgs,
@@ -298,8 +318,15 @@ async fn connect_and_measure(
         // t0 紧贴 connect_controller：此刻窗口已渲染、GPU、端点都已就绪——
         // 与应用使用者点下“连接”的那一刻同一时刻。
         let t0 = monotonic_ns();
+        // --click 时请求可控制权限（被控端在 --click-pad 时自动授予，基准里
+        // 没有人在场）；其余场景照旧只请求只读——它们不需要输入通道。
+        let requested_permission = if args.click.is_some() {
+            permission::CONTROL
+        } else {
+            permission::VIEW
+        };
         let session = Arc::new(
-            connect_controller(node, &ticket, caps, 0, None)
+            connect_controller(node, &ticket, caps, requested_permission, None)
                 .await
                 .map_err(|e| format!("connecting: {e}"))?,
         );
@@ -486,6 +513,34 @@ async fn run_measurement(
     .map_err(|_| "run_receiver must be called inside a runtime".to_string())?;
     let receiver_ready_ns = monotonic_ns();
 
+    // --click 时：握手已完成（connect_controller 在 connect_and_measure 里），
+    // 测量开始前打开会话唯一的输入流并建好点击器——它经由 InputSender 发
+    // 点击，不经过真人按键和 Slint 的事件分发。view-only 场景没有 --click，
+    // 不会走到 open_input（它对只读会话本来就会拒绝）。
+    let mut clicker = match m.args.click {
+        None => None,
+        Some(count) => {
+            let target = parse_click_target(m.args.click_target.as_deref())?;
+            let input = session
+                .open_input()
+                .await
+                .map_err(|e| format!("opening the input stream: {e}"))?;
+            Some(Clicker::new(
+                count,
+                target,
+                receiver_ready_ns,
+                move |event| {
+                    let seq = event.seq;
+                    // 拒发意味着输入流没了（会话正在收尾）：不吭声的话，
+                    // 冒烟里落空的点击无从查起。
+                    if let Err(e) = input.send(event) {
+                        tracing::warn!(seq, error = %e, "sending a click failed; the input stream is gone");
+                    }
+                },
+            ))
+        }
+    };
+
     let started = Instant::now();
     let duration = Duration::from_secs(m.args.seconds);
     let mut rtt_ms = Samples::new();
@@ -493,6 +548,9 @@ async fn run_measurement(
     // 同一时刻的本进程单调钟读数（ns）：与迹的捕获时刻（换算到本钟）比较用。
     let mut clock_established_ns: Option<u64> = None;
     let mut offset_ns: Option<i64> = None;
+    // --click 时的迹在循环里逐轮抽干累进（点击器只看本次点击发出之后捕获
+    // 的帧）；没有 --click 时循环里也照样累进，循环结束后不再抽干。
+    let mut all_traces: Vec<FrameTrace> = Vec::new();
     loop {
         let clock = session.clock();
         if let Some(rtt) = clock.rtt_ns {
@@ -507,6 +565,16 @@ async fn run_measurement(
         }
         if started.elapsed() >= duration {
             break;
+        }
+        let traces = receiver.drain_traces();
+        all_traces.extend(traces.iter().copied());
+        if let Some(clicker) = clicker.as_mut() {
+            clicker.advance(
+                monotonic_ns(),
+                traces
+                    .iter()
+                    .map(|t| (t.seq, t.capture_ns, t.render_done_ns)),
+            );
         }
         let snapshot = receiver.snapshot.borrow().clone();
         let text = format!(
@@ -532,7 +600,14 @@ async fn run_measurement(
                 ui.set_stats(text.into());
             }
         });
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // --click 时每 10 ms 一轮：点击的时间分辨率就在循环的步长上（HOLD
+        // 8 ms、SETTLE 200 ms 都比 10 ms 粗）；没有 --click 时仍是 100 ms。
+        tokio::time::sleep(Duration::from_millis(if clicker.is_some() {
+            10
+        } else {
+            100
+        }))
+        .await;
     }
     let stopped_at = Instant::now();
 
@@ -541,15 +616,17 @@ async fn run_measurement(
     let first_render_ns = wait_first_frame(&mut first_frame, Duration::from_secs(10)).await;
 
     receiver.stop();
-    let traces = receiver.drain_traces();
     let receiver_report = receiver.snapshot.borrow().report.clone();
     tokio::time::timeout(Duration::from_secs(45), receiver.join())
         .await
         .map_err(|_| "the receiver join timed out after 45 s".to_string())?
         .map_err(|e| format!("the receiver gave up: {e}"))?;
-    tracing::info!(frames = traces.len(), "receiver finished");
+    tracing::info!(frames = all_traces.len(), "receiver finished");
 
     let clock = session.clock();
+    let clicks = clicker
+        .as_ref()
+        .map_or(&[][..], |clicker| clicker.records());
     let report = build_report(ReportInput {
         width: session.welcome().width,
         height: session.welcome().height,
@@ -561,7 +638,7 @@ async fn run_measurement(
         receiver_ready_ns,
         before_t0_ns: m.before_t0_ns,
         entered_ns: m.entered_ns,
-        traces: &traces,
+        traces: &all_traces,
         first_render_ns,
         offset_ns: offset_ns.or(clock.offset_ns),
         rtt_ms: &rtt_ms,
@@ -571,6 +648,7 @@ async fn run_measurement(
         route: m.route,
         exclusion_note: m.exclusion_note,
         receiver_report: &receiver_report,
+        clicks,
     });
     write_json(&m.args.report, &report)
         .map_err(|e| format!("writing {}: {e}", m.args.report.display()))?;
@@ -623,6 +701,8 @@ struct ReportInput<'a> {
     route: ImportRoute,
     exclusion_note: &'a str,
     receiver_report: &'a yq_core::protocol::ReceiverReport,
+    /// The clicks the scenario sent (`--click`); empty without it.
+    clicks: &'a [ClickRecord],
 }
 
 /// A stage that carries exactly one sample (the first-frame breakdown
@@ -859,6 +939,13 @@ fn build_report(input: ReportInput<'_>) -> Report {
         network_label: NETWORK_LABEL.to_string(),
         stages,
         notes,
+        // --click 的子报告用 extra 把点击记录带给父进程；没有点击记录的
+        // 运行整个省去这个字段（父进程读到 None，计划 A 的读者不受影响）。
+        extra: if input.clicks.is_empty() {
+            None
+        } else {
+            Some(clicks_to_json(input.clicks))
+        },
     }
 }
 

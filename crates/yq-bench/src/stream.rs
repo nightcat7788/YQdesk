@@ -100,6 +100,9 @@ pub fn run_stream(opts: StreamOpts) -> Result<Report, String> {
                 bitrate_kbps: opts.bitrate_kbps,
                 source: opts.source,
                 runs: 1,
+                click_pad: false,
+                click_rect: None,
+                click_log: None,
             },
         )?
         .env("YQ_BENCH_LOAD_NOTE", &load)
@@ -115,6 +118,8 @@ pub fn run_stream(opts: StreamOpts) -> Result<Report, String> {
                 seconds: opts.seconds,
                 report: child_report.clone(),
                 no_window_exclusion: false,
+                click: None,
+                click_target: None,
             },
         )?
         .env("YQ_BENCH_LOAD_NOTE", &load)
@@ -157,6 +162,9 @@ fn final_stream_report(child: &Value, opts: &StreamOpts) -> Result<Report, Strin
         network_label: NETWORK_LABEL.to_string(),
         stages: keep_stages(child, &STREAM_STAGES)?,
         notes: child_notes(child)?,
+        // 流场景的子报告不带 extra 有效载荷（那是点击场景的）；最终报告
+        // 整个省去这个字段，计划 A 的报告读起来不变。
+        extra: None,
     })
 }
 
@@ -262,6 +270,19 @@ mod tests {
             resolved.display()
         );
     }
+
+    /// Waiting a guard that holds no child is a clean error, not a panic:
+    /// `wait_last` indexes the guard's list, `wait_taken` pops it — both
+    /// must refuse without a process. (The two-children order `wait_taken`
+    /// adds cannot be exercised in-process: it needs real spawned
+    /// children, and the scenarios that spawn them are exactly the runs no
+    /// test may start.)
+    #[test]
+    fn waiting_an_empty_guard_is_a_clean_error() {
+        let mut guard = super::ChildGuard::default();
+        assert!(guard.wait_last(std::time::Duration::ZERO, "x").is_err());
+        assert!(guard.wait_taken(std::time::Duration::ZERO, "x").is_err());
+    }
 }
 
 /// A unique scratch directory under the system temp dir for tickets and
@@ -323,6 +344,16 @@ pub(crate) fn controlled_command(
         .args(["--runs", &args.runs.to_string()])
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    // 点击板的三个参数只在点击场景给出（Option 为 None 时不加参数）。
+    if args.click_pad {
+        cmd.arg("--click-pad");
+    }
+    if let Some(rect) = &args.click_rect {
+        cmd.args(["--click-rect", rect]);
+    }
+    if let Some(log) = &args.click_log {
+        cmd.args(["--click-log"]).arg(log);
+    }
     Ok(cmd)
 }
 
@@ -340,6 +371,13 @@ pub(crate) fn controller_command(
         .stderr(Stdio::inherit());
     if args.no_window_exclusion {
         cmd.arg("--no-window-exclusion");
+    }
+    // 点击的两个参数只在点击场景给出（Option 为 None 时不加参数）。
+    if let Some(clicks) = args.click {
+        cmd.args(["--click", &clicks.to_string()]);
+    }
+    if let Some(target) = &args.click_target {
+        cmd.args(["--click-target", target]);
     }
     Ok(cmd)
 }
@@ -364,26 +402,54 @@ impl ChildGuard {
 
     /// Bounded wait for the most recently spawned child: polls
     /// `try_wait` every 50 ms, errors once `cap` elapsed (the caller's
-    /// guard still kills the siblings on the error path).
+    /// guard still kills the siblings on the error path). The child
+    /// stays in the guard — waiting it again re-waits the same one,
+    /// which is what `run_stream` relies on.
     pub(crate) fn wait_last(&mut self, cap: Duration, what: &str) -> Result<ExitStatus, String> {
         let index = self
             .children
             .len()
             .checked_sub(1)
             .ok_or_else(|| format!("{what}: no child was spawned"))?;
-        let child = &mut self.children[index];
-        let deadline = Instant::now() + cap;
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => return Ok(status),
-                Ok(None) => {}
-                Err(e) => return Err(format!("{what}: try_wait: {e}")),
+        wait_bounded(&mut self.children[index], cap, what)
+    }
+
+    /// Removes the most recently spawned child from the guard and waits
+    /// for it under `cap`, so the next wait sees the one before it: the
+    /// click scenario waits both of its children in order, and
+    /// [`ChildGuard::wait_last`] — which never removes — would re-wait
+    /// the last one twice and leave the other's exit status unread
+    /// (reaped only by the `Drop`). On the error path the child goes
+    /// back into the guard, whose `Drop` still kills and reaps it.
+    pub(crate) fn wait_taken(&mut self, cap: Duration, what: &str) -> Result<ExitStatus, String> {
+        let Some(mut child) = self.children.pop() else {
+            return Err(format!("{what}: no child was spawned"));
+        };
+        match wait_bounded(&mut child, cap, what) {
+            Ok(status) => Ok(status),
+            // 回到 guard 里：Drop 的杀加收割不能因为这次等待失败而漏掉它。
+            Err(e) => {
+                self.children.push(child);
+                Err(e)
             }
-            if Instant::now() >= deadline {
-                return Err(format!("{what} did not exit within {cap:?}"));
-            }
-            std::thread::sleep(Duration::from_millis(50));
         }
+    }
+}
+
+/// Bounded wait for one already-spawned child: polls `try_wait` every
+/// 50 ms, errors once `cap` elapsed.
+fn wait_bounded(child: &mut Child, cap: Duration, what: &str) -> Result<ExitStatus, String> {
+    let deadline = Instant::now() + cap;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(e) => return Err(format!("{what}: try_wait: {e}")),
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("{what} did not exit within {cap:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 

@@ -20,17 +20,22 @@
 use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use yq_core::media::send::{SenderConfig, run_sender};
 use yq_core::protocol::{Codec, DisplayInfo};
 use yq_core::ticket::{TICKET_TTL, generate_token, new_ticket};
-use yq_core::transport::controlled::{AcceptError, AcceptOutcome, VideoOffer, accept_controller};
+use yq_core::transport::controlled::{
+    AcceptError, AcceptOutcome, Decision, Incoming, VideoOffer, accept_controller,
+    accept_controller_with,
+};
 use yq_core::transport::{EndpointConfig, NodeEndpoint, RelayOpt, build_endpoint};
 use yq_platform_windows::dpi::enable_per_monitor_v2;
+use yq_platform_windows::input::SendInputInjector;
 use yq_platform_windows::media::controlled_media;
 
+use crate::click_pad::ClickPad;
 use crate::scene::SceneWindow;
 use crate::{ControlledArgs, Source};
 
@@ -39,6 +44,15 @@ use crate::{ControlledArgs, Source};
 type SceneThread = (
     std::thread::JoinHandle<()>,
     mpsc::Receiver<Result<(), String>>,
+);
+
+/// The click pad thread plus the channel its window-creation result comes
+/// back on, and the stamp list the pad pushes every landing onto (the
+/// caller keeps a handle to write the log after the run).
+type ClickPadThread = (
+    std::thread::JoinHandle<()>,
+    mpsc::Receiver<Result<(), String>>,
+    Arc<Mutex<Vec<u64>>>,
 );
 
 /// How long each accept wait may total (all runs included) before the
@@ -68,6 +82,31 @@ pub(crate) fn run(args: ControlledArgs) -> Result<(), String> {
         }
     }
 
+    // --click-pad 时：点击板线程在端点起来之前就位——窗口必须先存在，控制
+    // 器的点击才有落点。创建结果经通道交回，失败即整轮失败。
+    let stop_pad = Arc::new(AtomicBool::new(false));
+    let pad = if args.click_pad {
+        let rect = parse_click_rect(args.click_rect.as_deref())?;
+        if args.click_log.is_none() {
+            return Err("--click-pad needs --click-log".to_string());
+        }
+        let painted = Arc::new(Mutex::new(Vec::new()));
+        Some(spawn_click_pad_thread(
+            Arc::clone(&stop_pad),
+            rect,
+            Arc::clone(&painted),
+        )?)
+    } else {
+        None
+    };
+    if let Some((_, created, _)) = &pad {
+        match created.recv_timeout(Duration::from_secs(10)) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(format!("click pad window: {e}")),
+            Err(_) => return Err("the click pad thread never reported its window".to_string()),
+        }
+    }
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -85,7 +124,111 @@ pub(crate) fn run(args: ControlledArgs) -> Result<(), String> {
             tracing::warn!("the scene thread did not stop within 2 s; abandoning it");
         }
     }
-    result
+    // 点击板线程同样有界停住；run_rounds 已返回，落板时刻不会再增加，把
+    // 它们写进 --click-log（先 .tmp 再改名，和票据同一个写法）。
+    stop_pad.store(true, Ordering::Relaxed);
+    let painted = if let Some((thread, _, painted)) = &pad {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !thread.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !thread.is_finished() {
+            tracing::warn!("the click pad thread did not stop within 2 s; abandoning it");
+        }
+        Some(painted)
+    } else {
+        None
+    };
+    let logged = if let (Some(painted), Some(log)) = (painted, args.click_log.as_deref()) {
+        write_click_log(log, painted)
+    } else {
+        Ok(())
+    };
+    // 运行自身的错误优先：日志和运行都失败时报运行的那个——日志写不出，
+    // 多半也是运行失败惹的。
+    result.and(logged)
+}
+
+/// Spawns the thread that owns the click pad window: it creates the pad
+/// over the given screen rectangle, then pumps its messages every 10 ms
+/// until `stop` is set (only the creating thread may drive the window).
+/// The creation result travels back through `created`; the stamps land in
+/// `painted_ns` (which the caller keeps a clone of for the log).
+fn spawn_click_pad_thread(
+    stop: Arc<AtomicBool>,
+    rect: (i32, i32, i32, i32),
+    painted_ns: Arc<Mutex<Vec<u64>>>,
+) -> Result<ClickPadThread, String> {
+    let (created_tx, created_rx) = mpsc::channel();
+    let painted_for_pad = Arc::clone(&painted_ns);
+    let thread = std::thread::Builder::new()
+        .name("yq-bench-click-pad".to_string())
+        .spawn(move || {
+            match ClickPad::new(rect, painted_for_pad) {
+                Ok(mut pad) => {
+                    let _ = created_tx.send(Ok(()));
+                    while !stop.load(Ordering::Relaxed) {
+                        if !pad.pump_events() {
+                            // 窗口被外部关掉：点击不再有落点，整轮落空。
+                            tracing::warn!(
+                                "the click pad window was closed; clicks now land nowhere"
+                            );
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    // `pad` 在此 drop：销毁窗口（`ClickPad` 的 Drop）。
+                }
+                Err(e) => {
+                    let _ = created_tx.send(Err(e));
+                }
+            }
+        })
+        .map_err(|e| format!("spawning the click pad thread: {e}"))?;
+    Ok((thread, created_rx, painted_ns))
+}
+
+/// Parses the click pad's screen rectangle `x,y,w,h` (screen pixels).
+fn parse_click_rect(text: Option<&str>) -> Result<(i32, i32, i32, i32), String> {
+    let Some(text) = text else {
+        return Err("--click-pad needs --click-rect x,y,w,h".to_string());
+    };
+    let parts: Vec<&str> = text.split(',').collect();
+    if parts.len() != 4 {
+        return Err(format!("--click-rect {text:?} is not x,y,w,h"));
+    }
+    let number = |what: &str, raw: &str| -> Result<i32, String> {
+        raw.trim()
+            .parse::<i32>()
+            .map_err(|e| format!("--click-rect {what}: {e}"))
+    };
+    Ok((
+        number("x", parts[0])?,
+        number("y", parts[1])?,
+        number("w", parts[2])?,
+        number("h", parts[3])?,
+    ))
+}
+
+/// Writes the pad's landing stamps as JSON (one object, key `painted_ns`,
+/// the stamps in landing order) to `path`: `.tmp` first, then renamed into
+/// place — the same discipline as the ticket, so a reader never sees a
+/// half-written file.
+fn write_click_log(path: &Path, painted: &Mutex<Vec<u64>>) -> Result<(), String> {
+    let stamps = painted.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let value = serde_json::json!({ "painted_ns": stamps });
+    let text =
+        serde_json::to_string(&value).map_err(|e| format!("serializing the click log: {e}"))?;
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = Path::new(&tmp_name);
+    std::fs::write(tmp, text).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    std::fs::rename(tmp, path).map_err(|e| {
+        format!(
+            "renaming the click log into place at {}: {e}",
+            path.display()
+        )
+    })
 }
 
 /// Spawns the thread that owns the scene window: it creates the window,
@@ -184,7 +327,19 @@ async fn run_rounds(node: &NodeEndpoint, args: &ControlledArgs) -> Result<(), St
                     "no controller connected for run {run} before the deadline"
                 ));
             }
-            match accept_controller(node, token, offer.clone(), false).await {
+            // --click-pad 时：授权提示是给人的，基准里没有人在场——自动授予
+            // 控制器请求的权限（Task 2 的 accept_controller_with）。没有它，
+            // 控制器的 open_input 会被拒（view-only 会话不发输入流）。其余
+            // 角色照旧：accept_controller 立即授予所请求的权限。
+            let accepted = if args.click_pad {
+                accept_controller_with(node, token, offer.clone(), false, |request| async move {
+                    Decision::Allow(request.requested)
+                })
+                .await
+            } else {
+                accept_controller(node, token, offer.clone(), false).await
+            };
+            match accepted {
                 Ok(AcceptOutcome::Session(session)) => break session,
                 Ok(AcceptOutcome::Busy) => {
                     media_task.abort();
@@ -225,6 +380,37 @@ async fn run_rounds(node: &NodeEndpoint, args: &ControlledArgs) -> Result<(), St
         )
         .map_err(|_| "run_sender must be called inside a runtime".to_string())?;
 
+        // --click-pad 时：会话已建立、发送管线已起好——取来控制器的输入流，
+        // 交给 run_input 注入（SendInputInjector）。这是本计划里被控端第一
+        // 次真的注入输入：它只在 --click-pad 时发生。
+        let mut input_task = None;
+        if args.click_pad {
+            let recv = loop {
+                match session.next_incoming().await {
+                    Ok(Some(Incoming::Input(recv))) => break recv,
+                    // 基准的控制器不发剪贴板；真来了也不是本通道的事，跳过。
+                    Ok(Some(Incoming::Clipboard(_))) => continue,
+                    Ok(None) => {
+                        return Err(format!(
+                            "the controller closed the session before its input stream \
+                             arrived (run {run})"
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "waiting for the controller's input stream (run {run}): {e}"
+                        ));
+                    }
+                }
+            };
+            let injector = SendInputInjector::new();
+            input_task = Some(tokio::spawn(yq_core::input::run_input(
+                Arc::clone(&session),
+                recv,
+                Box::new(injector),
+            )));
+        }
+
         // 跑满 --seconds；控制器提前关连接或发送端放弃时提前结束。
         let end = tokio::time::Instant::now() + Duration::from_secs(args.seconds);
         loop {
@@ -249,6 +435,27 @@ async fn run_rounds(node: &NodeEndpoint, args: &ControlledArgs) -> Result<(), St
             .map_err(|_| format!("the sender join timed out after 45 s (run {run})"))?
             .map_err(|e| format!("the sender gave up (run {run}): {e}"))?;
         tracing::info!(run, "sender finished");
+
+        // 会话结束：等输入通道跑完（run_input 结尾要 release_all，它不是可
+        // 取消安全的——放弃或中止它都会跳过释放，所以只等，绝不 abort；上限
+        // 1 s。超时只是不再等：丢掉 JoinHandle 是脱离，任务自己继续跑完）。
+        if let Some(task) = input_task {
+            match tokio::time::timeout(Duration::from_secs(1), task).await {
+                Ok(Ok(Ok(stats))) => tracing::info!(?stats, run, "the input run finished"),
+                Ok(Ok(Err(e))) => {
+                    return Err(format!("the input run gave up (run {run}): {e}"));
+                }
+                Ok(Err(e)) => {
+                    return Err(format!("the input run task failed (run {run}): {e}"));
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        run,
+                        "the input run did not finish within 1 s; waiting no longer for it"
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }

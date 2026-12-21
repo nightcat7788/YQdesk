@@ -1,6 +1,6 @@
 # run-phase1a-bench.ps1 - the phase 1A measurement suite (Task 18).
 #
-# Builds the release binaries, then runs the four yq-bench commands from
+# Builds the release binaries, then runs the five yq-bench commands from
 # the plan, in the plan's order. yq-bench itself waits for a quiet window
 # before each measurement (capped at 45 minutes); this script does not
 # wait again and adds nothing to that wait.
@@ -89,35 +89,47 @@ $reportsDir = Join-Path $repoRoot "docs/bench/reports"
 $logsDir = Join-Path $reportsDir "logs"
 $exe = Join-Path $targetDir "release\yq-bench.exe"
 
-# --- the four measurement commands, in the plan's order -------------------
+# --- the five measurement commands, in the plan's order -------------------
 #
 # Check marks whether the command carries --check: yq-bench exits 1 then
 # for a missed threshold and, since its display, compositor and cloak
 # checks, for
 # an invalid run as well. Commands 3 and 4 only record and carry no
 # --check. Either way a non-zero exit ends the script with that code.
+#
+# The fifth command (click --check) REALLY moves the mouse cursor and
+# clicks one hundred times on the desktop: the preconditions above (an
+# unlocked desktop, nobody at mouse or keyboard) are not optional for it -
+# a click landing on the wrong window is a stray input on a live machine.
 
 $commands = @(
-    [pscustomobject]@{ Name = "[1/4] first-frame --runs 10 --check"
+    [pscustomobject]@{ Name = "[1/5] first-frame --runs 10 --check"
         Args = @("first-frame", "--runs", "10", "--check", "--out", "docs/bench/reports/phase1a-first-frame.json")
         Log = "1-first-frame.log"
         Report = "docs/bench/reports/phase1a-first-frame.json"
         Check = $true }
-    [pscustomobject]@{ Name = "[2/4] stream 1920x1080 scene --check"
+    [pscustomobject]@{ Name = "[2/5] stream 1920x1080 scene --check"
         Args = @("stream", "--seconds", "30", "--width", "1920", "--height", "1080", "--source", "scene", "--check", "--out", "docs/bench/reports/phase1a-stream-1080p-scene.json")
         Log = "2-stream-1080p-scene.log"
         Report = "docs/bench/reports/phase1a-stream-1080p-scene.json"
         Check = $true }
-    [pscustomobject]@{ Name = "[3/4] stream 1920x1080 desktop"
+    [pscustomobject]@{ Name = "[3/5] stream 1920x1080 desktop"
         Args = @("stream", "--seconds", "30", "--width", "1920", "--height", "1080", "--source", "desktop", "--out", "docs/bench/reports/phase1a-stream-1080p-desktop.json")
         Log = "3-stream-1080p-desktop.log"
         Report = "docs/bench/reports/phase1a-stream-1080p-desktop.json"
         Check = $false }
-    [pscustomobject]@{ Name = "[4/4] stream 2560x1600 scene"
+    [pscustomobject]@{ Name = "[4/5] stream 2560x1600 scene"
         Args = @("stream", "--seconds", "30", "--width", "2560", "--height", "1600", "--source", "scene", "--out", "docs/bench/reports/phase1a-stream-2560x1600-scene.json")
         Log = "4-stream-2560x1600-scene.log"
         Report = "docs/bench/reports/phase1a-stream-2560x1600-scene.json"
         Check = $false }
+    # Moves the mouse cursor and really clicks 100 times: unlocked desktop,
+    # user away - the preconditions above are not optional for this one.
+    [pscustomobject]@{ Name = "[5/5] click --check"
+        Args = @("click", "--clicks", "100", "--check", "--out", "docs/bench/reports/phase1b-click.json")
+        Log = "5-click.log"
+        Report = "docs/bench/reports/phase1b-click.json"
+        Check = $true }
 )
 
 # --- preflight --------------------------------------------------------------
@@ -583,5 +595,5 @@ if ($stoppedExit -ne 0) {
     Write-Host ("Phase 1A bench: FAILED - stopped at {0} with its exit code {1}; see the summary and the logs above." -f $stoppedName, $stoppedExit)
     exit $stoppedExit
 }
-Write-Host "Phase 1A bench: all four reports written, every --check passed."
+Write-Host "Phase 1A bench: all five reports written, every --check passed."
 exit 0

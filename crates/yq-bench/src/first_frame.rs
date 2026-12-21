@@ -78,6 +78,9 @@ pub fn run_first_frame(opts: FirstFrameOpts) -> Result<Report, String> {
                 bitrate_kbps: FIRST_FRAME_BITRATE_KBPS,
                 source: Source::Scene,
                 runs: opts.runs,
+                click_pad: false,
+                click_rect: None,
+                click_log: None,
             },
         )?
         .env("YQ_BENCH_LOAD_NOTE", &load)
@@ -110,6 +113,8 @@ pub fn run_first_frame(opts: FirstFrameOpts) -> Result<Report, String> {
                     seconds: FIRST_FRAME_SECONDS,
                     report: child_report.clone(),
                     no_window_exclusion: false,
+                    click: None,
+                    click_target: None,
                 },
             )?
             .env("YQ_BENCH_LOAD_NOTE", &load)
@@ -188,6 +193,7 @@ pub fn run_first_frame(opts: FirstFrameOpts) -> Result<Report, String> {
         // 首帧报告只有 first_frame_ms 一个阶段；分解只出现在备注里。
         stages: vec![StageStat::new("first_frame_ms", "ms", &samples)],
         notes,
+        extra: None,
     };
     write_json(&opts.out, &report).map_err(|e| format!("writing {}: {e}", opts.out.display()))?;
     Ok(report)
