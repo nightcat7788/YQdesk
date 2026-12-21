@@ -44,7 +44,7 @@ async fn read_up_to(
                     "marker went backwards: {marker} after {last_marker}"
                 );
                 assert!(
-                    marker >= header.seq + 1,
+                    marker > header.seq,
                     "marker {marker} behind seq {}: frames were reordered",
                     header.seq
                 );
@@ -171,7 +171,7 @@ async fn frames_flow_in_order_and_the_first_is_a_keyframe() {
             "marker went backwards: {marker} after {last_marker}"
         );
         assert!(
-            marker >= header.seq + 1,
+            marker > header.seq,
             "marker {marker} behind seq {}: frames were reordered",
             header.seq
         );
