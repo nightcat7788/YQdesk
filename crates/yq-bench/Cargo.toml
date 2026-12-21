@@ -5,7 +5,10 @@ edition.workspace = true
 publish = false
 
 [dependencies]
-yq-core.workspace = true
+# testutil brings the impaired link (impair module, connected_pair_on_with)
+# and FakePresenter: the weak-net scenario runs in-process; this is the only
+# bench-side consumer.
+yq-core = { workspace = true, features = ["testutil"] }
 yq-platform-windows.workspace = true
 clap.workspace = true
 tokio.workspace = true

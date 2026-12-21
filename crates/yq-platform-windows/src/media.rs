@@ -9,7 +9,7 @@
 //! captures initialize their own COM apartment too, so callers need no COM
 //! setup of their own.
 
-use yq_core::platform::{Capture, PlatformError};
+use yq_core::platform::{Capture, PlatformError, RateControl};
 use yq_core::protocol::Codec;
 
 use crate::capture_dxgi::DxgiCapture;
@@ -43,13 +43,42 @@ pub fn controlled_media(
     display_id: u8,
     wgc: bool,
 ) -> Result<ControlledMedia, PlatformError> {
+    controlled_media_with_rate_control(
+        codec,
+        width,
+        height,
+        bitrate_kbps,
+        gop,
+        display_id,
+        wgc,
+        RateControl::default(),
+    )
+}
+
+/// [`controlled_media`] with the rate-control mode made explicit (Task 4:
+/// CBR pads cheap frames up to the constructed budget, UnconstrainedVBR
+/// does not; neither holds rich content to the bitrate). The bench's
+/// weak-net scenario is the caller (`--rc`); every other call site keeps
+/// [`controlled_media`]'s CBR default.
+#[allow(clippy::too_many_arguments)]
+pub fn controlled_media_with_rate_control(
+    codec: Codec,
+    width: u16,
+    height: u16,
+    bitrate_kbps: u32,
+    gop: u32,
+    display_id: u8,
+    wgc: bool,
+    rate_control: RateControl,
+) -> Result<ControlledMedia, PlatformError> {
     let gpu = pick_render_gpu()?;
     let capture: Box<dyn Capture> = if wgc {
         Box::new(WgcCapture::new(&gpu, display_id)?)
     } else {
         Box::new(DxgiCapture::new(&gpu, display_id)?)
     };
-    let encoder = MfEncoder::new(&gpu, codec, width, height, bitrate_kbps, gop)?;
+    let encoder =
+        MfEncoder::with_rate_control(&gpu, codec, width, height, bitrate_kbps, gop, rate_control)?;
     Ok(ControlledMedia {
         gpu,
         capture,
@@ -74,6 +103,32 @@ pub fn controlled_media_synth(
     detail: SynthDetail,
     fps: u32,
 ) -> Result<ControlledMedia, PlatformError> {
+    controlled_media_synth_with_rate_control(
+        codec,
+        width,
+        height,
+        bitrate_kbps,
+        gop,
+        detail,
+        fps,
+        RateControl::default(),
+    )
+}
+
+/// [`controlled_media_synth`] with the rate-control mode made explicit —
+/// the same knob as [`controlled_media_with_rate_control`], for the same
+/// caller (`--rc`).
+#[allow(clippy::too_many_arguments)]
+pub fn controlled_media_synth_with_rate_control(
+    codec: Codec,
+    width: u16,
+    height: u16,
+    bitrate_kbps: u32,
+    gop: u32,
+    detail: SynthDetail,
+    fps: u32,
+    rate_control: RateControl,
+) -> Result<ControlledMedia, PlatformError> {
     let gpu = pick_render_gpu()?;
     let capture: Box<dyn Capture> = Box::new(SynthCapture::new(
         &gpu,
@@ -82,7 +137,8 @@ pub fn controlled_media_synth(
         fps,
         detail,
     )?);
-    let encoder = MfEncoder::new(&gpu, codec, width, height, bitrate_kbps, gop)?;
+    let encoder =
+        MfEncoder::with_rate_control(&gpu, codec, width, height, bitrate_kbps, gop, rate_control)?;
     Ok(ControlledMedia {
         gpu,
         capture,

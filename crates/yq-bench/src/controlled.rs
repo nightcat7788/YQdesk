@@ -44,8 +44,9 @@ use crate::{ControlledArgs, Source};
 const SYNTH_FPS: u32 = 60;
 
 /// The scene thread plus the channel its window-creation result comes
-/// back on (`Ok(())` once the window exists).
-type SceneThread = (
+/// back on (`Ok(())` once the window exists). `pub(crate)` so the
+/// in-process weak-net scenario can run `--source scene` too.
+pub(crate) type SceneThread = (
     std::thread::JoinHandle<()>,
     mpsc::Receiver<Result<(), String>>,
 );
@@ -240,8 +241,9 @@ fn write_click_log(path: &Path, painted: &Mutex<Vec<u64>>) -> Result<(), String>
 /// Spawns the thread that owns the scene window: it creates the window,
 /// then loops `tick(frame)` + `pump_events()` every 16 ms for the whole
 /// run (only the creating thread may drive the window). The creation
-/// result travels back through `created`.
-fn spawn_scene_thread(stop: Arc<AtomicBool>) -> Result<SceneThread, String> {
+/// result travels back through `created`. `pub(crate)` so the in-process
+/// weak-net scenario can run `--source scene` too.
+pub(crate) fn spawn_scene_thread(stop: Arc<AtomicBool>) -> Result<SceneThread, String> {
     let (created_tx, created_rx) = mpsc::channel();
     let thread = std::thread::Builder::new()
         .name("yq-bench-scene".to_string())

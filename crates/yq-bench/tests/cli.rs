@@ -221,3 +221,162 @@ fn source_and_detail_labels_round_through_the_cli() {
     assert_eq!(args.source, Source::Synth);
     assert_eq!(args.detail, yq_bench::Detail::Plain);
 }
+
+/// The weak-net flags parse with their documented defaults (plan C Task 8):
+/// the clean two-process path is untouched by default.
+#[test]
+fn weaknet_flags_parse_with_their_defaults() {
+    let cli = Cli::parse_from(["yq-bench", "stream"]);
+    let Command::Stream(args) = cli.command else {
+        panic!("the stream subcommand should parse into Command::Stream");
+    };
+    let opts = StreamOpts::from(args);
+    assert_eq!(opts.impaired, yq_bench::ImpairedProfile::None);
+    assert_eq!(opts.cc, yq_bench::Cc::Cubic);
+    assert_eq!(opts.fps_cap, 0, "no fps cap by default");
+    assert!(!opts.adapt, "the controller is off by default");
+    assert_eq!(opts.rc, yq_bench::RateMode::Cbr);
+    assert_eq!(opts.seed, 7, "the link's default seed");
+    assert_eq!(opts.bitrate_kbps, 8000, "the clean default is unchanged");
+    assert_eq!(
+        opts.out,
+        PathBuf::from("docs/bench/reports/stream-1920x1080-scene.json"),
+        "the clean default keeps its path"
+    );
+}
+
+/// The impaired flags carry onto the opts, the bitrate default collapses to
+/// the link's 8000, and the report file name gains the link label.
+#[test]
+fn the_impaired_flags_carry_onto_the_opts_and_the_file_name() {
+    let cli = Cli::parse_from([
+        "yq-bench",
+        "stream",
+        "--impaired",
+        "loss2",
+        "--cc",
+        "bbr3",
+        "--fps-cap",
+        "30",
+        "--adapt",
+        "--rc",
+        "uvbr",
+        "--seed",
+        "9",
+    ]);
+    let Command::Stream(args) = cli.command else {
+        panic!("the stream subcommand should parse into Command::Stream");
+    };
+    let opts = StreamOpts::from(args);
+    assert_eq!(opts.impaired, yq_bench::ImpairedProfile::Loss2);
+    assert_eq!(opts.cc, yq_bench::Cc::Bbr3);
+    assert_eq!(opts.fps_cap, 30);
+    assert!(opts.adapt);
+    assert_eq!(opts.rc, yq_bench::RateMode::Uvbr);
+    assert_eq!(opts.seed, 9);
+    assert_eq!(
+        opts.bitrate_kbps, 8000,
+        "the impaired default is 8000 whatever the source"
+    );
+    assert_eq!(
+        opts.out,
+        PathBuf::from("docs/bench/reports/stream-1920x1080-scene-loss2-adapt-bbr3.json"),
+        "the file name carries the link, the adapt switch and the controller"
+    );
+}
+
+/// The synthetic source's 80000 default stands only on the clean path: on
+/// an impaired link it would be 20x the 4 Mbit/s cap.
+#[test]
+fn the_impaired_bitrate_default_ignores_the_source() {
+    let cli = Cli::parse_from([
+        "yq-bench",
+        "stream",
+        "--source",
+        "synth",
+        "--impaired",
+        "cap4",
+    ]);
+    let Command::Stream(args) = cli.command else {
+        panic!("the stream subcommand should parse into Command::Stream");
+    };
+    assert_eq!(StreamOpts::from(args).bitrate_kbps, 8000);
+
+    let cli = Cli::parse_from(["yq-bench", "stream", "--source", "synth"]);
+    let Command::Stream(args) = cli.command else {
+        panic!("the stream subcommand should parse into Command::Stream");
+    };
+    assert_eq!(StreamOpts::from(args).bitrate_kbps, 80_000);
+}
+
+/// `--cc` without `--impaired` is rejected with the reason; the impaired
+/// combinations and the clean default are accepted.
+#[test]
+fn cc_without_impaired_is_rejected() {
+    let cli = Cli::parse_from(["yq-bench", "stream", "--cc", "bbr3"]);
+    let Command::Stream(args) = cli.command else {
+        panic!("the stream subcommand should parse into Command::Stream");
+    };
+    let opts = StreamOpts::from(args);
+    let err = yq_bench::validate_stream(&opts).unwrap_err();
+    assert!(
+        err.contains("--cc bbr3 needs --impaired"),
+        "the rejection names the flag and the reason: {err}"
+    );
+
+    let cli = Cli::parse_from(["yq-bench", "stream", "--impaired", "m4", "--cc", "bbr3"]);
+    let Command::Stream(args) = cli.command else {
+        panic!("the stream subcommand should parse into Command::Stream");
+    };
+    assert!(yq_bench::validate_stream(&StreamOpts::from(args)).is_ok());
+
+    let cli = Cli::parse_from(["yq-bench", "stream"]);
+    let Command::Stream(args) = cli.command else {
+        panic!("the stream subcommand should parse into Command::Stream");
+    };
+    assert!(yq_bench::validate_stream(&StreamOpts::from(args)).is_ok());
+}
+
+/// The cap4 gate needs a run long enough to hold a steady window after its
+/// settle window: a 10-second `--check` run is rejected with the reason,
+/// a 20-second one is accepted.
+#[test]
+fn the_cap4_gate_needs_at_least_twenty_seconds() {
+    let cli = Cli::parse_from([
+        "yq-bench",
+        "stream",
+        "--source",
+        "synth",
+        "--impaired",
+        "cap4",
+        "--adapt",
+        "--seconds",
+        "10",
+        "--check",
+    ]);
+    let Command::Stream(args) = cli.command else {
+        panic!("the stream subcommand should parse into Command::Stream");
+    };
+    let err = yq_bench::validate_stream(&StreamOpts::from(args)).unwrap_err();
+    assert!(
+        err.contains("needs --seconds >= 20"),
+        "the rejection says why: {err}"
+    );
+
+    let cli = Cli::parse_from([
+        "yq-bench",
+        "stream",
+        "--source",
+        "synth",
+        "--impaired",
+        "cap4",
+        "--adapt",
+        "--seconds",
+        "30",
+        "--check",
+    ]);
+    let Command::Stream(args) = cli.command else {
+        panic!("the stream subcommand should parse into Command::Stream");
+    };
+    assert!(yq_bench::validate_stream(&StreamOpts::from(args)).is_ok());
+}
