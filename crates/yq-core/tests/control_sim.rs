@@ -10,16 +10,15 @@
 
 use std::collections::VecDeque;
 
-use yq_core::media::control::{ControlConfig, ControlView, Controller, Decision, Report};
+use yq_core::media::control::{
+    CREEP_FRAMES, ControlConfig, ControlView, Controller, Decision, Report,
+};
 
 const REPORT_NS: u64 = 100_000_000;
 const ONE_WAY_NS: u64 = 15_000_000;
 const FRAME_BYTES: f32 = 16_700.0;
 const KEYFRAME_BYTES: f32 = 96_000.0;
 const KEYFRAME_EVERY: u64 = 120;
-/// The queue the controller itself calls a backlog, and the line under
-/// which a capacity read may not fall: `CREEP_FRAMES` in control.rs.
-const BACKLOG_FRAMES: f32 = 2.0;
 
 /// One frame on the link: what is left of it, and whether its first bytes
 /// have gone out — that is the moment the receiver counts it as received.
@@ -476,7 +475,7 @@ fn a_cap_under_the_link_must_not_become_the_capacity_read() {
         previous = view.capacity_fps;
         if lowered {
             assert!(
-                view.queue_frames >= BACKLOG_FRAMES,
+                view.queue_frames >= CREEP_FRAMES,
                 "step {} ms: the capacity read fell to {} on a queue of {} frames",
                 sim.decisions[k].0,
                 view.capacity_fps,

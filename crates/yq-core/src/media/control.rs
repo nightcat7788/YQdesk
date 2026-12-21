@@ -56,7 +56,10 @@ const QUEUE_HI_FRAMES: f32 = 4.0;
 /// Steps a high backlog must last before a cut.
 const CONFIRM_STEPS: u32 = 2;
 /// A smaller backlog, for longer, means the cap is just over the mark.
-const CREEP_FRAMES: f32 = 2.0;
+/// Public on purpose: the simulation suite pins its law at this very
+/// number (`a_cap_under_the_link_must_not_become_the_capacity_read`),
+/// so a silent drift here cannot weaken that regression.
+pub const CREEP_FRAMES: f32 = 2.0;
 const CREEP_STEPS: u32 = 6;
 /// A cut aims at a cap that empties the backlog within this time.
 const DRAIN_TIME_S: f32 = 0.5;
