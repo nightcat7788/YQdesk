@@ -1,6 +1,8 @@
 mod common;
 use common::*;
 use iroh::SecretKey;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use yq_core::clock::monotonic_ns;
 use yq_core::pin::*;
@@ -78,6 +80,7 @@ async fn connect_via_ticket_gets_welcome_and_streams_video() {
             codec: Codec::H264,
             width: 1920,
             height: 1080,
+            granted: permission::VIEW,
         }
     );
     for seq in 0..3u64 {
@@ -376,4 +379,99 @@ async fn oversized_payload_len_is_refused_without_allocating() {
         .unwrap()
         .unwrap();
     assert!(stopped.is_some());
+}
+
+#[tokio::test]
+async fn authorizing_extends_the_wait_and_ends_in_a_result() {
+    let (controlled, controller) = build_pair().await;
+    let ticket = new_ticket(controlled.addr.clone(), TOKEN, TICKET_TTL).unwrap();
+    let accepted = tokio::spawn(async move {
+        accept_controller_with(&controlled, TOKEN, offer(), false, |_| async {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            Decision::Allow(permission::VIEW)
+        })
+        .await
+        .unwrap()
+    });
+    let told = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&told);
+    // 连接上界 300 ms：提示花了 600 ms，没有延长等待的话这里早就超时了。
+    let session = connect_controller_within(
+        &controller,
+        &ticket,
+        test_caps(),
+        permission::CONTROL,
+        None,
+        Duration::from_millis(300),
+        Duration::from_secs(5),
+        move || flag.store(true, Ordering::SeqCst),
+    )
+    .await
+    .unwrap();
+    assert!(
+        told.load(Ordering::SeqCst),
+        "the controller was not told the remote is asking"
+    );
+    assert_eq!(session.permission(), permission::VIEW);
+    let AcceptOutcome::Session(_remote) = accepted.await.unwrap() else {
+        panic!("expected a session")
+    };
+}
+
+#[tokio::test]
+async fn a_refused_prompt_is_a_rejected_connect() {
+    let (controlled, controller) = build_pair().await;
+    let ticket = new_ticket(controlled.addr.clone(), TOKEN, TICKET_TTL).unwrap();
+    let accepted = tokio::spawn(async move {
+        accept_controller_with(&controlled, TOKEN, offer(), false, |_| async {
+            Decision::Reject(RejectReason::Unauthorized)
+        })
+        .await
+        .unwrap()
+    });
+    let err = connect_controller(&controller, &ticket, test_caps(), permission::CONTROL, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ConnectError::Rejected(RejectReason::Unauthorized)
+    ));
+    assert!(matches!(
+        accepted.await.unwrap(),
+        AcceptOutcome::Rejected(RejectReason::Unauthorized)
+    ));
+}
+
+#[tokio::test]
+async fn a_prompt_that_never_ends_times_out() {
+    let (controlled, controller) = build_pair().await;
+    let ticket = new_ticket(controlled.addr.clone(), TOKEN, TICKET_TTL).unwrap();
+    let accepted = tokio::spawn(async move {
+        accept_controller_with_within(
+            &controlled,
+            TOKEN,
+            offer(),
+            false,
+            Duration::from_secs(5),
+            Duration::from_secs(10), // 被控端自己还没放弃
+            |_| std::future::pending::<Decision>(),
+        )
+        .await
+    });
+    let started = Instant::now();
+    let err = connect_controller_within(
+        &controller,
+        &ticket,
+        test_caps(),
+        permission::CONTROL,
+        None,
+        Duration::from_millis(300),
+        Duration::from_millis(400),
+        || {},
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, ConnectError::AuthorizeTimeout));
+    assert!(started.elapsed() >= Duration::from_millis(400));
+    drop(accepted);
 }

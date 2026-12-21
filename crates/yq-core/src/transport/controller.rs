@@ -6,10 +6,18 @@
 //! checks the pinned public key, and performs the `Hello` exchange: only a
 //! `Welcome` with the current protocol version starts a session; `Busy`,
 //! `Reject` and everything else close the connection and come back as errors.
-//! On success it returns a [`ControllerSession`] that owns the control
-//! streams: a background task turns every `Pong` into a [`ClockSync`] sample
-//! and fans other incoming messages out to subscribers, another drains
-//! outgoing messages onto the wire, and a third sends one `Ping` per
+//! The controlled side asks its user before answering, so the first reply
+//! may be `Authorizing` instead: the controller reports that through
+//! [`connect_controller_report`]'s callback and keeps waiting — the final
+//! answer (`Welcome` with the granted permission, or the user's `Reject`)
+//! arrives under [`AUTHORIZE_WAIT`]; silence there ends as
+//! [`ConnectError::AuthorizeTimeout`]. `Busy` and the handshake-phase
+//! `Reject`s (token, version, codec) never come behind `Authorizing`: the
+//! controlled side answers them before asking its user. On success it
+//! returns a [`ControllerSession`] that owns the control streams: a
+//! background task turns every `Pong` into a [`ClockSync`] sample and fans
+//! other incoming messages out to subscribers, another drains outgoing
+//! messages onto the wire, and a third sends one `Ping` per
 //! [`PING_INTERVAL`]. Video frames arrive as one unidirectional stream per
 //! frame, handed out via [`ControllerSession::next_frame_stream`].
 
@@ -33,6 +41,14 @@ use crate::transport::controlled::SessionError;
 
 /// How long [`connect_controller`] may spend on the dial and the handshake.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the controller waits for the remote to finish asking its user —
+/// the second reply after `Authorizing` — before closing the connection
+/// with [`ConnectError::AuthorizeTimeout`]. The controlled side's own bound
+/// ([`crate::transport::controlled::AUTHORIZE_TIMEOUT`]) is shorter, so in
+/// practice it answers with a `Reject` first; this bound only stops a
+/// silent or stuck peer from parking the connect forever.
+pub const AUTHORIZE_WAIT: Duration = Duration::from_secs(40);
 
 /// How often the background clock task sends a `Ping`.
 pub const PING_INTERVAL: Duration = Duration::from_secs(1);
@@ -67,6 +83,8 @@ pub enum ConnectError {
     IdentityChanged { pinned: String, presented: String },
     #[error("no answer within {CONNECT_TIMEOUT:?}")]
     Timeout,
+    #[error("the remote did not finish asking its user within {AUTHORIZE_WAIT:?}")]
+    AuthorizeTimeout,
     #[error("pin store: {0}")]
     Pin(#[from] PinError),
     #[error("transport: {0}")]
@@ -81,6 +99,9 @@ pub struct Welcome {
     pub codec: Codec,
     pub width: u16,
     pub height: u16,
+    /// The permission the controlled side granted after asking its user —
+    /// never more than what was requested, possibly less.
+    pub granted: u8,
 }
 
 /// The clock sync numbers as of the last received `Pong`.
@@ -99,6 +120,63 @@ pub async fn connect_controller(
     permission: u8,
     pins: Option<(&PinStore, &str)>,
 ) -> Result<ControllerSession, ConnectError> {
+    connect_controller_within(
+        node,
+        ticket,
+        caps,
+        permission,
+        pins,
+        CONNECT_TIMEOUT,
+        AUTHORIZE_WAIT,
+        || {},
+    )
+    .await
+}
+
+/// [`connect_controller`] that gets told when the remote starts asking its
+/// user: `on_authorizing` runs once, the moment the `Authorizing` reply
+/// arrives — the app shows "waiting for the other side to accept" from it.
+pub async fn connect_controller_report(
+    node: &NodeEndpoint,
+    ticket: &Ticket,
+    caps: Capabilities,
+    permission: u8,
+    pins: Option<(&PinStore, &str)>,
+    on_authorizing: impl FnOnce() + Send,
+) -> Result<ControllerSession, ConnectError> {
+    connect_controller_within(
+        node,
+        ticket,
+        caps,
+        permission,
+        pins,
+        CONNECT_TIMEOUT,
+        AUTHORIZE_WAIT,
+        on_authorizing,
+    )
+    .await
+}
+
+/// [`connect_controller`] with both bounds injectable (tests use short
+/// ones). `connect_timeout` covers the dial, opening the control stream,
+/// sending the `Hello` and reading the **first** reply — dial plus handshake
+/// together, as before. If that first reply is `Authorizing`,
+/// `on_authorizing` runs once and `authorize_wait` bounds the wait for the
+/// second reply; its expiry closes the connection and comes back as
+/// [`ConnectError::AuthorizeTimeout`].
+// The signature is the plan's: node, ticket, caps, permission, pins and the
+// two bounds plus the callback — one over clippy's default count.
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_controller_within(
+    node: &NodeEndpoint,
+    ticket: &Ticket,
+    caps: Capabilities,
+    permission: u8,
+    pins: Option<(&PinStore, &str)>,
+    connect_timeout: Duration,
+    authorize_wait: Duration,
+    on_authorizing: impl FnOnce() + Send,
+) -> Result<ControllerSession, ConnectError> {
     // Expiry is checked before any network activity: an expired ticket never
     // dials.
     let now_ms = SystemTime::now()
@@ -108,81 +186,118 @@ pub async fn connect_controller(
     if ticket.is_expired(now_ms) {
         return Err(ConnectError::Expired);
     }
-    match tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        dial_and_handshake(node, ticket, caps, permission, pins),
+    dial_and_handshake(
+        node,
+        ticket,
+        caps,
+        permission,
+        pins,
+        connect_timeout,
+        authorize_wait,
+        on_authorizing,
     )
     .await
-    {
-        Ok(result) => result,
-        Err(_) => Err(ConnectError::Timeout),
-    }
 }
 
-/// The dial, identity check and `Hello` exchange, always under
-/// [`connect_controller`]'s timeout.
+/// The dial, identity check and `Hello` exchange. The dial through the first
+/// reply share one deadline, taken before dialing; waiting out the remote's
+/// user prompt is bounded by `authorize_wait` on its own.
+#[allow(clippy::too_many_arguments)]
 async fn dial_and_handshake(
     node: &NodeEndpoint,
     ticket: &Ticket,
     caps: Capabilities,
     permission: u8,
     pins: Option<(&PinStore, &str)>,
+    connect_timeout: Duration,
+    authorize_wait: Duration,
+    on_authorizing: impl FnOnce() + Send,
 ) -> Result<ControllerSession, ConnectError> {
-    let conn = node
-        .endpoint
-        .connect(ticket.addr.clone(), ALPN)
-        .await
-        .map_err(|e| ConnectError::Transport(e.to_string()))?;
+    let deadline = tokio::time::Instant::now() + connect_timeout;
+    let first = tokio::time::timeout_at(deadline, async {
+        let conn = node
+            .endpoint
+            .connect(ticket.addr.clone(), ALPN)
+            .await
+            .map_err(|e| ConnectError::Transport(e.to_string()))?;
 
-    // Identity pinning before anything is said on the wire: a machine whose
-    // public key changed since the last visit is not talked to at all.
-    if let Some((store, label)) = pins
-        && store.check(label, &conn.remote_id())? == PinCheck::Changed
-    {
-        let pinned = store.stored_key(label)?.unwrap_or_default();
-        conn.close(0u32.into(), b"");
-        return Err(ConnectError::IdentityChanged {
-            pinned,
-            presented: key_string(&conn.remote_id()),
-        });
-    }
+        // Identity pinning before anything is said on the wire: a machine whose
+        // public key changed since the last visit is not talked to at all.
+        if let Some((store, label)) = pins
+            && store.check(label, &conn.remote_id())? == PinCheck::Changed
+        {
+            let pinned = store.stored_key(label)?.unwrap_or_default();
+            conn.close(0u32.into(), b"");
+            return Err(ConnectError::IdentityChanged {
+                pinned,
+                presented: key_string(&conn.remote_id()),
+            });
+        }
 
-    let (mut send, mut recv) = match conn.open_bi().await {
-        Ok(streams) => streams,
-        Err(e) => {
+        let (mut send, mut recv) = match conn.open_bi().await {
+            Ok(streams) => streams,
+            Err(e) => {
+                conn.close(0u32.into(), b"");
+                return Err(ConnectError::Transport(e.to_string()));
+            }
+        };
+
+        let hello = ControlMessage::Hello {
+            version: PROTOCOL_VERSION,
+            token: ticket.token,
+            capabilities: caps,
+            permission,
+        };
+        if let Err(e) = write_control(&mut send, &hello).await {
             conn.close(0u32.into(), b"");
             return Err(ConnectError::Transport(e.to_string()));
         }
-    };
 
-    let hello = ControlMessage::Hello {
-        version: PROTOCOL_VERSION,
-        token: ticket.token,
-        capabilities: caps,
-        permission,
-    };
-    if let Err(e) = write_control(&mut send, &hello).await {
-        conn.close(0u32.into(), b"");
-        return Err(ConnectError::Transport(e.to_string()));
-    }
-
-    let reply = match read_reply(&mut recv).await {
-        Ok(reply) => reply,
-        Err(e) => {
-            conn.close(0u32.into(), b"");
-            return Err(e);
+        match read_reply(&mut recv).await {
+            Ok(reply) => Ok((conn, send, recv, reply)),
+            Err(e) => {
+                conn.close(0u32.into(), b"");
+                Err(e)
+            }
         }
+    })
+    .await;
+    let (conn, send, mut recv, reply) = match first {
+        Ok(Ok(parts)) => parts,
+        Ok(Err(e)) => return Err(e),
+        Err(_) => return Err(ConnectError::Timeout),
     };
 
-    let (version, display, codec_byte, width, height) = match reply {
+    // `Authorizing` means the controlled side is asking its user. Tell the
+    // caller, then wait for the real answer under its own bound: `Busy` and
+    // the handshake-phase rejects (token, version, codec) never come behind
+    // `Authorizing`, so whatever lands here ends the handshake either way.
+    let reply = if reply == ControlMessage::Authorizing {
+        on_authorizing();
+        match tokio::time::timeout(authorize_wait, read_reply(&mut recv)).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(e)) => {
+                conn.close(0u32.into(), b"");
+                return Err(e);
+            }
+            Err(_) => {
+                conn.close(0u32.into(), b"");
+                return Err(ConnectError::AuthorizeTimeout);
+            }
+        }
+    } else {
+        reply
+    };
+
+    let (version, display, codec_byte, width, height, granted) = match reply {
         ControlMessage::Welcome {
             version,
             display,
             codec,
             width,
             height,
-            granted: _,
-        } => (version, display, codec, width, height),
+            granted,
+        } => (version, display, codec, width, height, granted),
         ControlMessage::Busy => {
             conn.close(0u32.into(), b"");
             return Err(ConnectError::Busy);
@@ -237,6 +352,7 @@ async fn dial_and_handshake(
             codec,
             width,
             height,
+            granted,
         },
         control_tx,
         broadcast_tx,
@@ -355,6 +471,13 @@ impl ControllerSession {
     /// What the controlled machine announced in its `Welcome`.
     pub fn welcome(&self) -> Welcome {
         self.welcome.clone()
+    }
+
+    /// The permission the controlled side granted — the controller goes by
+    /// this, not by what it asked for: its user may have downgraded the
+    /// prompt (a control request can come back view-only).
+    pub fn permission(&self) -> u8 {
+        self.welcome.granted
     }
 
     /// Queues a control message for the controlled machine.

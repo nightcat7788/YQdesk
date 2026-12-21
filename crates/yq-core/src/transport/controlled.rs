@@ -2,18 +2,30 @@
 //! connection afterwards.
 //!
 //! [`accept_controller`] waits for a controller, reads its `Hello`, checks
-//! version, token, codec support and the busy flag, and answers `Welcome`,
-//! `Busy` or `Reject`. The whole handshake — the peer's QUIC connect
-//! (`Incoming::accept`) through the `hello_verdict` result — runs under one
-//! [`HANDSHAKE_TIMEOUT`] bound, so a peer that connects and then sends
-//! nothing (or a partial frame) cannot park the accept loop forever; the
-//! bound is injectable through [`accept_controller_within`]. On success it
-//! returns a [`ControlledSession`] that owns the control streams: a
-//! background task answers `Ping` with `Pong` for clock sync and fans every
-//! other incoming message out to subscribers, another drains outgoing
-//! messages onto the wire. Video frames go out as one unidirectional stream
-//! per frame, handed out via [`ControlledSession::open_video`].
+//! version, token, codec support and the busy flag, and then announces
+//! `Authorizing` before asking the local user about the connection through
+//! [`accept_controller_with`]'s callback. Both accept paths announce
+//! `Authorizing` before the final answer, so the controller always sees the
+//! same wire order: `Authorizing`, then `Welcome`, or a `Reject` carrying
+//! the user's reason, or nothing at all. `Busy` and the handshake-phase
+//! `Reject`s (token, version, codec) are *not* behind `Authorizing` — they
+//! are answered before the user is ever asked. Nobody answering within
+//! [`AUTHORIZE_TIMEOUT`] counts as a refusal. What was granted is written
+//! into `Welcome`'s `granted` and never exceeds what the controller asked
+//! for ([`Decision::Allow`] is clamped to the request). The handshake — the
+//! peer's QUIC connect (`Incoming::accept`) through the `hello_verdict`
+//! result — runs under one [`HANDSHAKE_TIMEOUT`] bound, so a peer that
+//! connects and then sends nothing (or a partial frame) cannot park the
+//! accept loop forever; the bound is injectable through
+//! [`accept_controller_within`]. On success it returns a
+//! [`ControlledSession`] that owns the control streams: a background task
+//! answers `Ping` with `Pong` for clock sync and fans every other incoming
+//! message out to subscribers, another drains outgoing messages onto the
+//! wire. Video frames go out as one unidirectional stream per frame, handed
+//! out via [`ControlledSession::open_video`].
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -25,7 +37,7 @@ use tracing::{debug, warn};
 use crate::clock::monotonic_ns;
 use crate::protocol::{
     Capabilities, Codec, ControlMessage, ControlReadError, DisplayInfo, FrameHeader,
-    PROTOCOL_VERSION, RejectReason, StreamKind, read_control, write_control,
+    PROTOCOL_VERSION, RejectReason, StreamKind, permission, read_control, write_control,
 };
 use crate::transport::NodeEndpoint;
 
@@ -39,6 +51,12 @@ pub const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 /// this bound anyone who knows the controlled node id (it is in every
 /// ticket) could hold the accept loop until the app restarts.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long [`accept_controller_with`] waits for its user to answer the
+/// prompt. No answer in time counts as a
+/// [`Decision::Reject`](Decision::Reject) with
+/// [`RejectReason::Unauthorized`] — the controller always gets a result.
+pub const AUTHORIZE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long the handshake waits for the controller's first bidirectional
 /// stream after the QUIC connection is up.
@@ -100,6 +118,30 @@ pub enum SessionError {
     Open(String),
 }
 
+/// What the controlled side shows its user when a controller knocks:
+/// who is connecting and which permission they asked for.
+pub struct ConnectRequest {
+    pub remote: EndpointId,
+    pub requested: u8,
+}
+
+/// The local user's answer to a [`ConnectRequest`].
+///
+/// The brief lists `Copy` among the derives, but `RejectReason` (a protocol
+/// type from the frozen file) does not implement `Copy`, so `Clone` is the
+/// strongest derive `Decision` can carry without touching the frozen
+/// protocol file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// Grant the carried permission. It is clamped to the request: granting
+    /// control to a session that only asked to watch does nothing — the
+    /// granted permission never exceeds the requested one, and permission
+    /// bytes nobody knows count as view-only.
+    Allow(u8),
+    /// Refuse the connection with the given reason.
+    Reject(RejectReason),
+}
+
 /// Waits for one controller, performs the handshake and takes over the
 /// connection. See the module docs for the flow.
 pub async fn accept_controller(
@@ -117,13 +159,105 @@ pub async fn accept_controller(
 /// inner bounds and their more specific messages stay as they are. On
 /// expiry the connection — once it exists — is closed the same way the
 /// other handshake paths close it, and [`AcceptError::Transport`] names the
-/// bound.
+/// bound. Like [`accept_controller`], it announces `Authorizing` before the
+/// `Welcome` and grants exactly the requested permission immediately.
 pub async fn accept_controller_within(
     node: &NodeEndpoint,
     token: [u8; 32],
     offer: VideoOffer,
     busy: bool,
     handshake_timeout: Duration,
+) -> Result<AcceptOutcome, AcceptError> {
+    accept_inner(
+        node,
+        token,
+        offer,
+        busy,
+        handshake_timeout,
+        AUTHORIZE_TIMEOUT,
+        None,
+    )
+    .await
+}
+
+/// [`accept_controller`], but the local user answers a prompt: after the
+/// handshake the controlled side announces `Authorizing`, hands the
+/// [`ConnectRequest`] to `authorizer` and grants what the user decided
+/// (clamped to the requested permission — see [`Decision::Allow`]). No
+/// answer within [`AUTHORIZE_TIMEOUT`] counts as
+/// [`Decision::Reject`]ing with [`RejectReason::Unauthorized`], so the
+/// controller always gets a result either way.
+///
+/// `F` and `Fut` are `'static` because the answer travels through
+/// `accept_inner`'s boxed callback.
+pub async fn accept_controller_with<F, Fut>(
+    node: &NodeEndpoint,
+    token: [u8; 32],
+    offer: VideoOffer,
+    busy: bool,
+    authorizer: F,
+) -> Result<AcceptOutcome, AcceptError>
+where
+    F: FnOnce(ConnectRequest) -> Fut + Send + 'static,
+    Fut: Future<Output = Decision> + Send + 'static,
+{
+    accept_controller_with_within(
+        node,
+        token,
+        offer,
+        busy,
+        HANDSHAKE_TIMEOUT,
+        AUTHORIZE_TIMEOUT,
+        authorizer,
+    )
+    .await
+}
+
+/// [`accept_controller_with`] with both bounds injectable (tests use short
+/// ones): `handshake_timeout` covers the peer's QUIC connect through the
+/// `hello_verdict` result as before, `authorize_timeout` covers the user's
+/// answer after `Authorizing` has gone out. `F` and `Fut` are `'static`
+/// because the answer travels through `accept_inner`'s boxed callback.
+pub async fn accept_controller_with_within<F, Fut>(
+    node: &NodeEndpoint,
+    token: [u8; 32],
+    offer: VideoOffer,
+    busy: bool,
+    handshake_timeout: Duration,
+    authorize_timeout: Duration,
+    authorizer: F,
+) -> Result<AcceptOutcome, AcceptError>
+where
+    F: FnOnce(ConnectRequest) -> Fut + Send + 'static,
+    Fut: Future<Output = Decision> + Send + 'static,
+{
+    accept_inner(
+        node,
+        token,
+        offer,
+        busy,
+        handshake_timeout,
+        authorize_timeout,
+        Some(Box::new(move |request| Box::pin(authorizer(request)))),
+    )
+    .await
+}
+
+/// The user-answer half of the `_with` variants, boxed for `accept_inner`.
+type Authorizer =
+    Box<dyn FnOnce(ConnectRequest) -> Pin<Box<dyn Future<Output = Decision> + Send>> + Send>;
+
+/// The one accept path behind every public `accept_controller*`: the
+/// without-authorizer entry points pass `None` and grant exactly the
+/// requested permission, the `_with` entry points pass the user's callback.
+async fn accept_inner(
+    node: &NodeEndpoint,
+    token: [u8; 32],
+    offer: VideoOffer,
+    busy: bool,
+    handshake_timeout: Duration,
+    authorize_timeout: Duration,
+    authorizer: Option<Authorizer>,
 ) -> Result<AcceptOutcome, AcceptError> {
     let incoming = match tokio::time::timeout(ACCEPT_TIMEOUT, node.endpoint.accept()).await {
         Ok(Some(incoming)) => incoming,
@@ -174,11 +308,54 @@ pub async fn accept_controller_within(
             }
         };
 
-    let (capabilities, permission) = match verdict {
+    let (capabilities, requested) = match verdict {
         Verdict::Accept(capabilities, permission) => (capabilities, permission),
         Verdict::Reject(reason) => return Ok(AcceptOutcome::Rejected(reason)),
         Verdict::Busy => return Ok(AcceptOutcome::Busy),
         Verdict::Broken(e) => return Err(e),
+    };
+
+    // `Authorizing` goes out before every `Welcome`, so both accept paths
+    // (auto accept and user prompt) show the controller the same wire order.
+    // `Busy` and the handshake-phase rejects (token, version, codec) are not
+    // behind it: `hello_verdict` answered those before the user was asked.
+    write_control(&mut send, &ControlMessage::Authorizing)
+        .await
+        .map_err(|e| {
+            conn.close(0u32.into(), b"bye");
+            AcceptError::Transport(e.to_string())
+        })?;
+
+    let granted = match authorizer {
+        // Auto accept: grant exactly what was requested.
+        None => requested,
+        Some(authorizer) => {
+            let request = ConnectRequest {
+                remote: conn.remote_id(),
+                requested,
+            };
+            let decision = match tokio::time::timeout(authorize_timeout, authorizer(request)).await
+            {
+                Ok(decision) => decision,
+                // Nobody answered the prompt in time: count it as a refusal.
+                Err(_) => Decision::Reject(RejectReason::Unauthorized),
+            };
+            match decision {
+                Decision::Allow(p) => {
+                    if requested == permission::CONTROL && p == permission::CONTROL {
+                        permission::CONTROL
+                    } else {
+                        // A view-only request can never become controllable;
+                        // unknown permission bytes count as view-only.
+                        permission::VIEW
+                    }
+                }
+                Decision::Reject(reason) => {
+                    reply_and_close(&conn, &mut send, &rejected(reason.clone())).await;
+                    return Ok(AcceptOutcome::Rejected(reason));
+                }
+            }
+        }
     };
 
     let welcome = ControlMessage::Welcome {
@@ -187,7 +364,7 @@ pub async fn accept_controller_within(
         codec: offer.codec.as_u8(),
         width: offer.width,
         height: offer.height,
-        granted: permission,
+        granted,
     };
     write_control(&mut send, &welcome).await.map_err(|e| {
         conn.close(0u32.into(), b"bye");
@@ -205,7 +382,8 @@ pub async fn accept_controller_within(
         endpoint: node.endpoint.clone(),
         conn,
         capabilities,
-        permission,
+        permission: requested,
+        granted,
         control_tx,
         broadcast_tx,
     }))
@@ -369,6 +547,8 @@ pub struct ControlledSession {
     conn: Connection,
     capabilities: Capabilities,
     permission: u8,
+    /// What was actually granted; `permission` stays what was requested.
+    granted: u8,
     /// Outgoing control messages, drained by the writer task.
     control_tx: mpsc::Sender<ControlMessage>,
     /// Fan-out of incoming control messages, filled by the reader task.
@@ -390,6 +570,12 @@ impl ControlledSession {
     /// The permission bits the controller requested in its `Hello`.
     pub fn permission(&self) -> u8 {
         self.permission
+    }
+
+    /// The permission bits actually granted — the requested ones unless the
+    /// user downgraded the prompt.
+    pub fn granted(&self) -> u8 {
+        self.granted
     }
 
     /// Queues a control message for the controller.
