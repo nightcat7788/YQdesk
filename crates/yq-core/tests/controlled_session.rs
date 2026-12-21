@@ -247,3 +247,151 @@ async fn silent_client_hits_the_handshake_bound_and_the_loop_stays_live() {
     );
     session.await.unwrap();
 }
+
+#[tokio::test]
+async fn the_grant_never_exceeds_the_request() {
+    let (controlled, controller) = build_pair().await;
+    let addr = controlled.addr.clone();
+    let controller_id = controller.addr.id;
+    let session = tokio::spawn(async move {
+        accept_controller_with(
+            &controlled,
+            TOKEN,
+            offer(),
+            false,
+            move |request| async move {
+                assert_eq!(request.remote, controller_id);
+                assert_eq!(request.requested, permission::VIEW);
+                // 用户点的按钮是"允许控制"，但对方只请求了"看"
+                Decision::Allow(permission::CONTROL)
+            },
+        )
+        .await
+        .unwrap()
+    });
+    let conn = controller.endpoint.connect(addr, ALPN).await.unwrap();
+    let (_send, _recv, first, second) = hello_and_two_replies(&conn, TOKEN, permission::VIEW).await;
+    assert_eq!(first, ControlMessage::Authorizing);
+    assert_eq!(second, welcome(permission::VIEW));
+    let AcceptOutcome::Session(session) = session.await.unwrap() else {
+        panic!("expected a session")
+    };
+    assert_eq!(session.permission(), permission::VIEW);
+    assert_eq!(session.granted(), permission::VIEW);
+}
+
+#[tokio::test]
+async fn an_unknown_grant_byte_is_view_only() {
+    let (controlled, controller) = build_pair().await;
+    let addr = controlled.addr.clone();
+    let _session = tokio::spawn(async move {
+        accept_controller_with(&controlled, TOKEN, offer(), false, |_| async {
+            Decision::Allow(0x80)
+        })
+        .await
+        .unwrap()
+    });
+    let conn = controller.endpoint.connect(addr, ALPN).await.unwrap();
+    let (_send, _recv, _first, second) =
+        hello_and_two_replies(&conn, TOKEN, permission::CONTROL).await;
+    assert_eq!(second, welcome(permission::VIEW));
+}
+
+#[tokio::test]
+async fn the_user_may_downgrade_to_view_only() {
+    let (controlled, controller) = build_pair().await;
+    let addr = controlled.addr.clone();
+    let session = tokio::spawn(async move {
+        accept_controller_with(&controlled, TOKEN, offer(), false, |_| async {
+            Decision::Allow(permission::VIEW)
+        })
+        .await
+        .unwrap()
+    });
+    let conn = controller.endpoint.connect(addr, ALPN).await.unwrap();
+    let (_send, _recv, first, second) =
+        hello_and_two_replies(&conn, TOKEN, permission::CONTROL).await;
+    assert_eq!(first, ControlMessage::Authorizing);
+    assert_eq!(second, welcome(permission::VIEW));
+    let AcceptOutcome::Session(session) = session.await.unwrap() else {
+        panic!("expected a session")
+    };
+    assert_eq!(session.granted(), permission::VIEW);
+    assert_eq!(session.permission(), permission::CONTROL);
+}
+
+#[tokio::test]
+async fn a_refused_prompt_is_replied_with_the_reason() {
+    let (controlled, controller) = build_pair().await;
+    let addr = controlled.addr.clone();
+    let session = tokio::spawn(async move {
+        accept_controller_with(&controlled, TOKEN, offer(), false, |_| async {
+            Decision::Reject(RejectReason::Unauthorized)
+        })
+        .await
+        .unwrap()
+    });
+    let conn = controller.endpoint.connect(addr, ALPN).await.unwrap();
+    let (_send, _recv, first, second) =
+        hello_and_two_replies(&conn, TOKEN, permission::CONTROL).await;
+    assert_eq!(first, ControlMessage::Authorizing);
+    assert_eq!(
+        second,
+        ControlMessage::Reject {
+            reason: RejectReason::Unauthorized
+        }
+    );
+    assert!(matches!(
+        session.await.unwrap(),
+        AcceptOutcome::Rejected(RejectReason::Unauthorized)
+    ));
+}
+
+#[tokio::test]
+async fn unanswered_prompt_becomes_a_reject() {
+    let (controlled, controller) = build_pair().await;
+    let addr = controlled.addr.clone();
+    let session = tokio::spawn(async move {
+        accept_controller_with_within(
+            &controlled,
+            TOKEN,
+            offer(),
+            false,
+            Duration::from_secs(5),
+            Duration::from_millis(300),
+            |_| std::future::pending::<Decision>(),
+        )
+        .await
+        .unwrap()
+    });
+    let conn = controller.endpoint.connect(addr, ALPN).await.unwrap();
+    let (_send, _recv, first, second) =
+        hello_and_two_replies(&conn, TOKEN, permission::CONTROL).await;
+    assert_eq!(first, ControlMessage::Authorizing);
+    assert_eq!(
+        second,
+        ControlMessage::Reject {
+            reason: RejectReason::Unauthorized
+        }
+    );
+    assert!(matches!(
+        session.await.unwrap(),
+        AcceptOutcome::Rejected(RejectReason::Unauthorized)
+    ));
+}
+
+#[tokio::test]
+async fn auto_accept_announces_authorizing_then_grants_what_was_asked() {
+    let (controlled, controller) = build_pair().await;
+    let addr = controlled.addr.clone();
+    let session = tokio::spawn(async move {
+        accept_controller(&controlled, TOKEN, offer(), false)
+            .await
+            .unwrap()
+    });
+    let conn = controller.endpoint.connect(addr, ALPN).await.unwrap();
+    let (_send, _recv, first, second) = hello_and_two_replies(&conn, TOKEN, permission::VIEW).await;
+    assert_eq!(first, ControlMessage::Authorizing);
+    assert_eq!(second, welcome(permission::VIEW));
+    assert!(matches!(session.await.unwrap(), AcceptOutcome::Session(_)));
+}
