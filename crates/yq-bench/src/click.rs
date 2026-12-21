@@ -25,8 +25,8 @@ use serde_json::Value;
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, HHOOK, KBDLLHOOKSTRUCT, LLMHF_INJECTED, MSLLHOOKSTRUCT, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    CallNextHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSLLHOOKSTRUCT,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
 };
 use yq_core::stats::{Samples, StageStat};
 
@@ -387,14 +387,24 @@ pub(crate) fn user_input_stop_requested() -> bool {
     USER_INPUT_STOP.load(Ordering::Relaxed)
 }
 
-/// The watch's pure decision: an event whose low-level-hook flags carry
-/// `LLMHF_INJECTED` was injected (`SendInput`, `keybd_event`/`mouse_event` —
-/// the bench's own clicks are among them, as is any other program's) and is
-/// not a person; an event without that flag is. `KBDLLHOOKSTRUCT.flags`
-/// carries the same bit for the keyboard (`LLKHF_INJECTED` is the same
-/// value), so one function decides for both hooks.
-pub(crate) fn is_user_input(flags: u32) -> bool {
+/// The watch's pure decision for the mouse hook: an event whose
+/// low-level-hook flags carry `LLMHF_INJECTED` (= 1) was injected
+/// (`SendInput`, `keybd_event`/`mouse_event` — the bench's own clicks are
+/// among them, as is any other program's) and is not a person; an event
+/// without that flag is.
+pub(crate) fn is_user_mouse_input(flags: u32) -> bool {
     flags & LLMHF_INJECTED == 0
+}
+
+/// The same decision for the keyboard hook, with the keyboard struct's own
+/// injected mark: `KBDLLHOOKSTRUCT.flags` speaks `LLKHF_*`, where the
+/// injected mark is `LLKHF_INJECTED` (= 16) — NOT the mouse's `LLMHF_INJECTED`
+/// (= 1); the two marks differ, and bit 1 of the keyboard flags is
+/// `LLKHF_EXTENDED`. Judging a keyboard event on the mouse's bit would
+/// classify a person's every extended key (arrows, Delete, Home/End,
+/// Insert, the numpad, the Win key) as an injection.
+pub(crate) fn is_user_keyboard_input(flags: u32) -> bool {
+    flags & LLKHF_INJECTED.0 == 0
 }
 
 /// The user-input watch for the click scenario: two low-level hooks
@@ -441,7 +451,7 @@ unsafe extern "system" fn mouse_hook_proc(ncode: i32, wparam: WPARAM, lparam: LP
         // SAFETY: for `WH_MOUSE_LL` the system passes `lparam` as a pointer
         // to the event's own `MSLLHOOKSTRUCT`; only its flags are read.
         let event = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-        if is_user_input(event.flags) {
+        if is_user_mouse_input(event.flags) {
             USER_INPUT_STOP.store(true, Ordering::Relaxed);
         }
     }
@@ -461,7 +471,7 @@ unsafe extern "system" fn keyboard_hook_proc(
         // pointer to the event's own `KBDLLHOOKSTRUCT`; only its flags are
         // read.
         let event = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        if is_user_input(event.flags.0) {
+        if is_user_keyboard_input(event.flags.0) {
             USER_INPUT_STOP.store(true, Ordering::Relaxed);
         }
     }
@@ -774,7 +784,9 @@ fn read_painted_ns(path: &std::path::Path) -> Result<Vec<u64>, String> {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
-    use windows::Win32::UI::WindowsAndMessaging::LLMHF_LOWER_IL_INJECTED;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLMHF_LOWER_IL_INJECTED,
+    };
 
     const MS: u64 = 1_000_000;
 
@@ -1010,15 +1022,17 @@ mod tests {
         );
     }
 
-    /// The watch's pure decision: the hooks mark injected events, and the
+    /// The mouse hook's decision: the hook marks injected events, and the
     /// bench's own clicks are injected too — a person is an event without
     /// the injected flag. The note keeps its prefix and says what happened.
     #[test]
     fn the_watch_ignores_injected_events_and_sees_a_person() {
-        assert!(is_user_input(0));
-        assert!(!is_user_input(LLMHF_INJECTED));
+        assert!(is_user_mouse_input(0));
+        assert!(!is_user_mouse_input(LLMHF_INJECTED));
         // The lower-integrity injection mark rides beside the plain one.
-        assert!(!is_user_input(LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED));
+        assert!(!is_user_mouse_input(
+            LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED
+        ));
         let note = user_input_returned_note();
         assert!(note.starts_with(USER_INPUT_NOTE), "{note}");
         assert!(
@@ -1029,6 +1043,22 @@ mod tests {
             note.contains("while the clicker ran"),
             "the note says when: {note}"
         );
+    }
+
+    /// The keyboard side of the watch's decision: the keyboard struct's
+    /// flags speak `LLKHF_*`, where bit 1 is `LLKHF_EXTENDED` and the
+    /// injected mark sits at 16 — a person's extended key (arrows, Delete,
+    /// the numpad, the Win key) must not be classified as an injection.
+    #[test]
+    fn the_keyboard_watch_lets_an_extended_key_through() {
+        // The struct's flags reach the decision as their raw value (the
+        // hook proc reads `KBDLLHOOKSTRUCT.flags.0`).
+        assert!(is_user_keyboard_input(LLKHF_EXTENDED.0));
+        assert!(!is_user_keyboard_input(LLKHF_INJECTED.0));
+        assert!(!is_user_keyboard_input(
+            (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED).0
+        ));
+        assert!(is_user_keyboard_input(0));
     }
 
     #[test]

@@ -319,8 +319,8 @@ pub fn check_first_frame(report: &Report, t: &BenchThresholds) -> Result<(), Vec
     }
 }
 
-/// The miss for a click run whose controller child saw the machine's
-/// last-input tick move while the clicker ran (the note begins with
+/// The miss for a click run whose report says one of the watch's low-level
+/// hooks saw a person's input while the clicker ran (the note begins with
 /// [`crate::click::USER_INPUT_NOTE`]): someone used the machine during the
 /// measurement — the plan voids such a run, however good its numbers.
 fn user_input_returned(report: &Report) -> Option<String> {
