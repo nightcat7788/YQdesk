@@ -191,3 +191,79 @@ async fn a_failed_read_is_tried_again_on_the_next_poll() {
     );
     assert_eq!(a.done.available_permits(), 0);
 }
+
+/// 剪贴板被别的程序一连占住几个轮询周期：失败一轮轮重试、不丢内容、不把
+/// 任务弄死；恢复后那一轮把攒下的复制发出去。（第一轮 warn、其余 debug 的
+/// 分级靠日志订阅器才抓得到，并行测试进程里 depends on 调用点注册顺序，
+/// 抓不稳——分级本身在 clipboard.rs 的实现里，见那边的注释。）
+#[tokio::test]
+async fn a_run_of_failed_reads_keeps_retrying_and_sends_when_reads_recover() {
+    let (outgoing_tx, mut outgoing) = mpsc::channel(16);
+    let (_incoming_tx, incoming) = mpsc::channel(16);
+    let a = start(None, true, outgoing_tx, incoming).await;
+    a.clip.fail_all_reads();
+    a.clip.user_copies("kept");
+    // 占住几个轮询周期再松手：不管窗口里有没有轮到轮询，结局都一样——
+    // 攒下的复制只发一次，任务活着。
+    tokio::time::sleep(POLL * 3).await;
+    a.clip.let_reads_succeed_again();
+    // 失败没丢内容：恢复后照发，且只发一次。
+    assert_eq!(
+        next(&mut outgoing).await,
+        ClipboardMessage::Text("kept".into())
+    );
+    tokio::time::sleep(POLL * 5).await;
+    assert!(is_empty(&mut outgoing), "the kept text was sent twice");
+    assert_eq!(a.done.available_permits(), 0);
+}
+
+/// 上限的粗筛：恰好还能编码下的最长文字照发——粗筛放行的必须是权威检查
+/// 也放行的，一条正经的长消息都不能被它误伤。
+#[tokio::test]
+async fn text_just_under_the_cap_still_flows() {
+    let (outgoing_tx, mut outgoing) = mpsc::channel(16);
+    let (_incoming_tx, incoming) = mpsc::channel(16);
+    let a = start(None, true, outgoing_tx, incoming).await;
+    // 编码后帧正文的上限：变体 u32 + 字符串长度 u64 + 文字字节。
+    let text = "x".repeat(CLIPBOARD_MAX_LEN - 12);
+    a.clip.user_copies(&text);
+    assert_eq!(
+        next(&mut outgoing).await,
+        ClipboardMessage::Text(text.clone())
+    );
+    assert_eq!(a.done.available_permits(), 0);
+}
+
+/// 启动基线读不到序列号：恢复后第一件事是立基线，不许把基线前就在剪贴板
+/// 里的内容当成新复制推出去。
+#[tokio::test]
+async fn a_failed_startup_baseline_suppresses_the_old_content() {
+    // 内容已在剪贴板里、序列号已推进，然后才启动同步循环；基线读不出来。
+    let clip = Arc::new(FakeClipboard::new(Some("old")));
+    clip.user_copies("seeded");
+    clip.fail_all_sequence_reads();
+    let (_enabled, enabled_rx) = watch::channel(true);
+    let (outgoing_tx, mut outgoing) = mpsc::channel(16);
+    let (_incoming_tx, incoming) = mpsc::channel(16);
+    let done = Arc::new(Semaphore::new(0));
+    let (task_clip, task_done) = (Arc::clone(&clip), Arc::clone(&done));
+    tokio::spawn(async move {
+        run_clipboard_sync_with(Box::new(task_clip), outgoing_tx, incoming, enabled_rx, POLL).await;
+        task_done.add_permits(1);
+    });
+    tokio::task::yield_now().await;
+    // 序列号恢复：第一轮成功只立基线，老内容不发。
+    clip.let_reads_succeed_again();
+    tokio::time::sleep(POLL * 5).await;
+    assert!(
+        is_empty(&mut outgoing),
+        "the pre-baseline content was pushed"
+    );
+    // 之后真正的新复制照发。
+    clip.user_copies("fresh");
+    assert_eq!(
+        next(&mut outgoing).await,
+        ClipboardMessage::Text("fresh".into())
+    );
+    assert_eq!(done.available_permits(), 0);
+}
