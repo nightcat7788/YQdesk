@@ -218,7 +218,7 @@ impl DxgiCapture {
     /// Note the two capture paths disagree on multi-monitor machines: this
     /// module maps `display_id` through the adapter's `EnumOutputs` order
     /// while `capture_wgc` maps it through `EnumDisplayMonitors` order; the
-    /// numbers need not denote the same monitor. Plan B's multi-display
+    /// numbers need not denote the same monitor. Step 2's multi-display
     /// work must unify them (same TODO noted in `capture_wgc`).
     pub fn new(gpu: &Gpu, display_id: u8) -> Result<Self, PlatformError> {
         let session = open_session(gpu, display_id)?;
@@ -607,7 +607,7 @@ fn other(context: &str, e: windows::core::Error) -> PlatformError {
 /// are skipped, matching the WGC side's "attached monitors only" view.
 /// On multi-monitor machines this order need not agree with `capture_wgc`'s
 /// `EnumDisplayMonitors` order - the two capture paths can map one
-/// `display_id` to different monitors. Plan B's multi-display work lands
+/// `display_id` to different monitors. Step 2's multi-display work lands
 /// here (and in `capture_wgc`'s `monitor_by_index`) and must unify the two.
 fn attached_output(adapter: &IDXGIAdapter, display_id: u8) -> Result<IDXGIOutput, PlatformError> {
     let mut attached = 0u32;
