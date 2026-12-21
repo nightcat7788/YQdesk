@@ -15,17 +15,26 @@
 //!   own position and presses or releases the button, so a click always
 //!   lands on the pixel it was sent for.
 //! - `Wheel`: the absolute move first, then one vertical event for `dy`
-//!   and one horizontal for `dx` (skipped when zero) — notch multiples as
-//!   signed `WHEEL_NOTCH` counts in `mouseData`.
+//!   and one horizontal for `dx` (skipped when zero); `mouseData` carries
+//!   the raw signed delta, a multiple of the wheel delta (120).
 //! - `Text`: a down/up pair of `KEYEVENTF_UNICODE` events per UTF-16
 //!   unit; surrogate pairs come through unchanged, an empty string sends
 //!   nothing.
 //! - `ReleaseAll`: what `InputInjector::release_all` does.
 //!
-//! `release_all` first lifts every key and mouse button it remembers as
-//! down, then sweeps the eight modifier keys (left/right ctrl, shift and
-//! alt, both windows keys) whether or not it remembers them: lifting a
-//! key that is not down has no side effect, and an injector rebuilt
+//! The planners are pure data: they only read the record of what is held,
+//! and `SendInput` is the only call that talks to the system. A key or
+//! button is forgotten as held only once its releasing event was actually
+//! inserted; a press that was not inserted is never remembered.
+//! [`InputInjector::release_all`] reports a partial send as an error and
+//! keeps every release that did not go through in the record, so the next
+//! `release_all` plans exactly what the machine is still holding and the
+//! caller's retry can actually recover.
+//!
+//! `release_all` plans one lift per key and button it remembers as down,
+//! then sweeps the eight modifier keys (left/right ctrl, shift and alt,
+//! both windows keys) whether or not it remembers them: lifting a key
+//! that is not down has no side effect, and an injector rebuilt
 //! mid-session starts with an empty record, so the sweep is what
 //! guarantees the session never leaves a key stuck down.
 //!
@@ -47,16 +56,25 @@
 //! injected again a few milliseconds later — a click storm. winit and
 //! Slint events do not expose `dwExtraInfo`, so the drop happens in the
 //! window procedure: the filter subclasses the window (subclass id
-//! 0x5951_0002) and, for the nineteen [`INPUT_MESSAGES`], returns 0
+//! 0x5951_0002) and, for the thirty-six [`INPUT_MESSAGES`], returns 0
 //! without calling the window's own procedure whenever
-//! `GetMessageExtraInfo` carries the tag; every other message, and every
-//! window without the filter, proceeds as before, so other programs on
-//! this machine still receive what the controlled side injects. Install
-//! it on the window's own thread and drop it there too
-//! ([`SendInputInjector`] itself has no thread restriction). The filter
-//! only recognizes this crate's tag: input injected by other remote
-//! desktop software carries a different `dwExtraInfo` and reaches the
-//! window as usual.
+//! `GetMessageExtraInfo` carries the tag. That is all of them: the eight
+//! keyboard messages; the fifteen client mouse messages, including the
+//! double-click forms (`WM_LBUTTONDBLCLK` and friends — a `CS_DBLCLKS`
+//! window turns two quick tagged clicks into one tagged double click,
+//! which winit would hand the app as a double click) and the wheels; and
+//! the thirteen non-client mouse messages (`WM_NCLBUTTONDOWN` and
+//! friends — a tagged click on the window's frame or title bar would
+//! otherwise reach `DefWindowProc` and start a system move/size loop on
+//! the controller's own window). Every other message, and every window
+//! without the filter, proceeds as before, so other programs on this
+//! machine still receive what the controlled side injects. On a
+//! two-machine session the filter is inert by construction: the
+//! controller's window never sees tagged input. Install it on the
+//! window's own thread and drop it there too ([`SendInputInjector`]
+//! itself has no thread restriction). The filter only recognizes this
+//! crate's tag: input injected by other remote desktop software carries
+//! a different `dwExtraInfo` and reaches the window as usual.
 
 use std::mem::size_of;
 
@@ -71,10 +89,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetMessageExtraInfo, WM_CHAR, WM_DEADCHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SYSCHAR, WM_SYSDEADCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, XBUTTON1, XBUTTON2,
+    GetMessageExtraInfo, WM_CHAR, WM_DEADCHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
+    WM_NCMBUTTONDBLCLK, WM_NCMBUTTONDOWN, WM_NCMBUTTONUP, WM_NCMOUSEMOVE, WM_NCRBUTTONDBLCLK,
+    WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_NCXBUTTONDBLCLK, WM_NCXBUTTONDOWN, WM_NCXBUTTONUP,
+    WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSDEADCHAR, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
 };
 
 use yq_core::platform::InputInjector;
@@ -103,9 +124,12 @@ const MODIFIER_SWEEP: [(u16, bool); 8] = [
     (0x5C, true),  // right windows
 ];
 
-/// The messages that hand a window its user input: eight keyboard, eleven
-/// mouse.
-pub const INPUT_MESSAGES: [u32; 19] = [
+/// The messages that hand a window its user input, all 36 of them: the
+/// eight keyboard messages; the fifteen client mouse messages (moves,
+/// button presses and releases, their double-click forms, the wheels);
+/// and the thirteen non-client mouse messages. The window filter drops a
+/// tagged event on every one of these.
+pub const INPUT_MESSAGES: [u32; 36] = [
     WM_KEYDOWN,
     WM_KEYUP,
     WM_SYSKEYDOWN,
@@ -125,6 +149,23 @@ pub const INPUT_MESSAGES: [u32; 19] = [
     WM_XBUTTONUP,
     WM_MOUSEWHEEL,
     WM_MOUSEHWHEEL,
+    WM_LBUTTONDBLCLK,
+    WM_RBUTTONDBLCLK,
+    WM_MBUTTONDBLCLK,
+    WM_XBUTTONDBLCLK,
+    WM_NCMOUSEMOVE,
+    WM_NCLBUTTONDOWN,
+    WM_NCLBUTTONUP,
+    WM_NCRBUTTONDOWN,
+    WM_NCRBUTTONUP,
+    WM_NCMBUTTONDOWN,
+    WM_NCMBUTTONUP,
+    WM_NCXBUTTONDOWN,
+    WM_NCXBUTTONUP,
+    WM_NCLBUTTONDBLCLK,
+    WM_NCRBUTTONDBLCLK,
+    WM_NCMBUTTONDBLCLK,
+    WM_NCXBUTTONDBLCLK,
 ];
 
 pub fn is_injected(extra_info: usize) -> bool {
@@ -136,12 +177,26 @@ pub fn is_input_message(msg: u32) -> bool {
 }
 
 /// What the injector remembers as held down.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Pressed {
     /// Keys held, in press order: (scan code, extended).
     keys: Vec<(u16, bool)>,
     /// One bit per `MouseButton` value.
     buttons: u8,
+}
+
+/// What inserting one planned event does to the held record. The plan is
+/// pure data; only [`held_after`] turns these steps into record changes.
+#[derive(Clone, Copy)]
+enum Applied {
+    /// The event does not touch the record (moves, wheel, text, the sweep).
+    None,
+    /// The event presses this key.
+    Hold((u16, bool)),
+    /// The event releases this key.
+    Lift((u16, bool)),
+    /// The event presses or releases this mouse button.
+    Button { button: MouseButton, down: bool },
 }
 
 fn key_event(scan: u16, extended: bool, up: bool) -> INPUT {
@@ -218,35 +273,30 @@ fn button_event(button: MouseButton, down: bool) -> INPUT {
     mouse_event(0, 0, flag, data)
 }
 
-/// The events one input event turns into, and what it changes in `pressed`.
-fn plan(event: &InputKind, pressed: &mut Pressed) -> Vec<INPUT> {
+/// The events one input event turns into, each with the step that says
+/// what inserting it does to the held record. Pure: `pressed` is only
+/// read; [`held_after`] applies the steps.
+fn plan(event: &InputKind, pressed: &Pressed) -> Vec<(INPUT, Applied)> {
     match event {
         InputKind::KeyDown { scan, extended } => {
-            let key = (*scan, *extended);
-            if !pressed.keys.contains(&key) {
-                pressed.keys.push(key);
-            }
-            vec![key_event(*scan, *extended, false)]
+            vec![(
+                key_event(*scan, *extended, false),
+                Applied::Hold((*scan, *extended)),
+            )]
         }
         InputKind::KeyUp { scan, extended } => {
-            pressed.keys.retain(|key| *key != (*scan, *extended));
-            vec![key_event(*scan, *extended, true)]
+            vec![(
+                key_event(*scan, *extended, true),
+                Applied::Lift((*scan, *extended)),
+            )]
         }
         InputKind::MouseMove { x, y } => {
-            vec![mouse_event(
-                *x,
-                *y,
-                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
-                0,
+            vec![(
+                mouse_event(*x, *y, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0),
+                Applied::None,
             )]
         }
         InputKind::MouseButton { button, down, x, y } => {
-            let bit = 1u8 << (*button as u8);
-            if *down {
-                pressed.buttons |= bit;
-            } else {
-                pressed.buttons &= !bit;
-            }
             let (flag, data) = match (*button, *down) {
                 (MouseButton::X1, true) => (MOUSEEVENTF_XDOWN, u32::from(XBUTTON1)),
                 (MouseButton::X1, false) => (MOUSEEVENTF_XUP, u32::from(XBUTTON1)),
@@ -259,53 +309,61 @@ fn plan(event: &InputKind, pressed: &mut Pressed) -> Vec<INPUT> {
                 (MouseButton::Middle, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
                 (MouseButton::Middle, false) => (MOUSEEVENTF_MIDDLEUP, 0),
             };
-            vec![mouse_event(
-                *x,
-                *y,
-                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | flag,
-                data,
+            vec![(
+                mouse_event(*x, *y, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | flag, data),
+                Applied::Button {
+                    button: *button,
+                    down: *down,
+                },
             )]
         }
         InputKind::Wheel { dx, dy, x, y } => {
-            let mut out = vec![mouse_event(
-                *x,
-                *y,
-                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
-                0,
+            let mut out = vec![(
+                mouse_event(*x, *y, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0),
+                Applied::None,
             )];
             if *dy != 0 {
-                out.push(mouse_event(
-                    *x,
-                    *y,
-                    MOUSEEVENTF_WHEEL,
-                    i32::from(*dy) as u32,
+                out.push((
+                    mouse_event(*x, *y, MOUSEEVENTF_WHEEL, i32::from(*dy) as u32),
+                    Applied::None,
                 ));
             }
             if *dx != 0 {
-                out.push(mouse_event(
-                    *x,
-                    *y,
-                    MOUSEEVENTF_HWHEEL,
-                    i32::from(*dx) as u32,
+                out.push((
+                    mouse_event(*x, *y, MOUSEEVENTF_HWHEEL, i32::from(*dx) as u32),
+                    Applied::None,
                 ));
             }
             out
         }
         InputKind::Text(text) => text
             .encode_utf16()
-            .flat_map(|unit| [unicode_event(unit, false), unicode_event(unit, true)])
+            .flat_map(|unit| {
+                [
+                    (unicode_event(unit, false), Applied::None),
+                    (unicode_event(unit, true), Applied::None),
+                ]
+            })
             .collect(),
         InputKind::ReleaseAll => release_all_plan(pressed),
     }
 }
 
-/// Lifts every key and button remembered as down, then sweeps the eight
-/// modifier keys, and forgets everything.
-fn release_all_plan(pressed: &mut Pressed) -> Vec<INPUT> {
-    let mut out: Vec<INPUT> = pressed
+/// The plan `release_all` sends: one lift per key and button remembered as
+/// held, then the eight-modifier sweep. The sweep events carry no record
+/// step — they are planned unconditionally, so a `release_all` whose send
+/// failed partway replans exactly what did not go through, plus the sweep.
+/// Pure: `pressed` is only read.
+fn release_all_plan(pressed: &Pressed) -> Vec<(INPUT, Applied)> {
+    let mut out: Vec<(INPUT, Applied)> = pressed
         .keys
-        .drain(..)
-        .map(|(scan, extended)| key_event(scan, extended, true))
+        .iter()
+        .map(|(scan, extended)| {
+            (
+                key_event(*scan, *extended, true),
+                Applied::Lift((*scan, *extended)),
+            )
+        })
         .collect();
     for button in [
         MouseButton::Left,
@@ -316,31 +374,76 @@ fn release_all_plan(pressed: &mut Pressed) -> Vec<INPUT> {
     ] {
         let bit = 1u8 << (button as u8);
         if pressed.buttons & bit != 0 {
-            out.push(button_event(button, false));
+            out.push((
+                button_event(button, false),
+                Applied::Button {
+                    button,
+                    down: false,
+                },
+            ));
         }
     }
-    pressed.buttons = 0;
     out.extend(
         MODIFIER_SWEEP
             .iter()
-            .map(|(scan, extended)| key_event(*scan, *extended, true)),
+            .map(|(scan, extended)| (key_event(*scan, *extended, true), Applied::None)),
     );
     out
 }
 
-fn send_all(inputs: &[INPUT]) -> Result<(), PlatformError> {
+/// Given the record before a send, the plan and how many of the plan's
+/// events were actually inserted, the record that matches reality:
+/// inserted presses are remembered, inserted lifts are forgotten, and
+/// every key or button whose releasing event was not inserted stays held,
+/// so the next `release_all` plans it again. Pure: no system calls.
+fn held_after(pressed: &Pressed, planned: &[(INPUT, Applied)], inserted: usize) -> Pressed {
+    let mut held = pressed.clone();
+    for (_, step) in planned.iter().take(inserted.min(planned.len())) {
+        match *step {
+            Applied::None => {}
+            Applied::Hold(key) => {
+                if !held.keys.contains(&key) {
+                    held.keys.push(key);
+                }
+            }
+            Applied::Lift(key) => held.keys.retain(|held_key| *held_key != key),
+            Applied::Button { button, down } => {
+                let bit = 1u8 << (button as u8);
+                if down {
+                    held.buttons |= bit;
+                } else {
+                    held.buttons &= !bit;
+                }
+            }
+        }
+    }
+    held
+}
+
+/// Sends the events in chunks of [`SEND_CHUNK`] and reports how many the
+/// system inserted. `Err` carries that count with the error, because a
+/// blocked send can stop anywhere in the plan (an elevated foreground
+/// window blocks `SendInput` wholesale) and the caller must know how far
+/// it got before updating the record.
+fn send_all(inputs: &[INPUT]) -> Result<usize, (usize, PlatformError)> {
+    let mut inserted = 0usize;
     for chunk in inputs.chunks(SEND_CHUNK) {
         // SAFETY: the slice is made of `INPUT` values built above and the
         // size is the type's own.
-        let inserted = unsafe { SendInput(chunk, size_of::<INPUT>() as i32) };
-        if usize::try_from(inserted).unwrap_or(usize::MAX) != chunk.len() {
-            return Err(PlatformError::Other(format!(
-                "SendInput 只插入了 {inserted}/{} 个事件",
-                chunk.len()
-            )));
+        let chunk_inserted = unsafe { SendInput(chunk, size_of::<INPUT>() as i32) };
+        let chunk_inserted = usize::try_from(chunk_inserted).unwrap_or(usize::MAX);
+        if chunk_inserted != chunk.len() {
+            return Err((
+                inserted.saturating_add(chunk_inserted),
+                PlatformError::Other(format!(
+                    "SendInput 只插入了 {chunk_inserted}/{} 个事件",
+                    chunk.len()
+                )),
+            ));
         }
+        inserted += chunk_inserted;
     }
-    Ok(())
+    Ok(inserted)
 }
 
 /// Turns `InputKind` values into real keyboard and mouse input.
@@ -360,17 +463,34 @@ impl SendInputInjector {
             pressed: Pressed::default(),
         }
     }
+
+    /// Sends a plan and then brings the record in line with what the
+    /// system actually inserted. A partial send also updates the record —
+    /// what was not inserted stays held — and is still reported as an
+    /// error.
+    fn apply(&mut self, planned: Vec<(INPUT, Applied)>) -> Result<(), PlatformError> {
+        let events: Vec<INPUT> = planned.iter().map(|(input, _)| *input).collect();
+        let inserted = match send_all(&events) {
+            Ok(inserted) => inserted,
+            Err((inserted, error)) => {
+                self.pressed = held_after(&self.pressed, &planned, inserted);
+                return Err(error);
+            }
+        };
+        self.pressed = held_after(&self.pressed, &planned, inserted);
+        Ok(())
+    }
 }
 
 impl InputInjector for SendInputInjector {
     fn inject(&mut self, event: &InputKind) -> Result<(), PlatformError> {
-        let inputs = plan(event, &mut self.pressed);
-        send_all(&inputs)
+        let planned = plan(event, &self.pressed);
+        self.apply(planned)
     }
 
     fn release_all(&mut self) -> Result<(), PlatformError> {
-        let inputs = release_all_plan(&mut self.pressed);
-        send_all(&inputs)
+        let planned = release_all_plan(&self.pressed);
+        self.apply(planned)
     }
 }
 
@@ -421,7 +541,16 @@ impl InjectedInputFilter {
 impl Drop for InjectedInputFilter {
     fn drop(&mut self) {
         // SAFETY: dropped on the window's thread while the window lives.
-        let _ = unsafe { RemoveWindowSubclass(self.hwnd, Some(filter_proc), FILTER_SUBCLASS_ID) };
+        let removed =
+            unsafe { RemoveWindowSubclass(self.hwnd, Some(filter_proc), FILTER_SUBCLASS_ID) };
+        if !removed.as_bool() {
+            // SAFETY: a thread-local read of the last error.
+            let error = unsafe { GetLastError() };
+            tracing::warn!(
+                "RemoveWindowSubclass failed ({error}): the injected-input filter stays installed \
+                 (dropped off the window's thread?)"
+            );
+        }
     }
 }
 
@@ -458,22 +587,53 @@ mod tests {
         (mi.dx, mi.dy, mi.dwFlags.0, mi.mouseData, mi.dwExtraInfo)
     }
 
-    fn plan(event: &InputKind, pressed: &mut Pressed) -> Vec<INPUT> {
-        super::plan(event, pressed)
+    /// The events one input event turns into, without their record steps.
+    fn plan(event: &InputKind, held: &Pressed) -> Vec<INPUT> {
+        super::plan(event, held)
+            .into_iter()
+            .map(|(input, _)| input)
+            .collect()
+    }
+
+    /// The record as if every event `event` plans for had been inserted.
+    fn sent(event: &InputKind, held: &Pressed) -> Pressed {
+        let planned = super::plan(event, held);
+        held_after(held, &planned, planned.len())
+    }
+
+    /// The record as if the whole release plan had been inserted.
+    fn sent_release_all(held: &Pressed) -> Pressed {
+        let planned = release_all_plan(held);
+        held_after(held, &planned, planned.len())
+    }
+
+    /// The release plan's events, without their record steps.
+    fn release_plan(held: &Pressed) -> Vec<INPUT> {
+        release_all_plan(held)
+            .into_iter()
+            .map(|(input, _)| input)
+            .collect()
     }
 
     #[test]
     fn key_events_carry_the_scan_code_the_direction_and_the_tag() {
-        let mut pressed = Pressed::default();
+        let held0 = Pressed::default();
         let down = plan(
             &InputKind::KeyDown {
                 scan: 0x1E,
                 extended: false,
             },
-            &mut pressed,
+            &held0,
+        );
+        let held = sent(
+            &InputKind::KeyDown {
+                scan: 0x1E,
+                extended: false,
+            },
+            &held0,
         );
         assert!(
-            pressed.keys.contains(&(0x1E, false)),
+            held.keys.contains(&(0x1E, false)),
             "the key was not remembered as down"
         );
         let up = plan(
@@ -481,12 +641,16 @@ mod tests {
                 scan: 0x1E,
                 extended: false,
             },
-            &mut pressed,
+            &held,
         );
-        assert!(
-            pressed.keys.is_empty(),
-            "the key was not forgotten on key up"
+        let held = sent(
+            &InputKind::KeyUp {
+                scan: 0x1E,
+                extended: false,
+            },
+            &held,
         );
+        assert!(held.keys.is_empty(), "the key was not forgotten on key up");
         assert_eq!(down.len(), 1);
         assert_eq!(up.len(), 1);
         assert_eq!(keyboard(&down[0]).0, 0x1E);
@@ -498,30 +662,35 @@ mod tests {
 
     #[test]
     fn extended_keys_get_the_extended_flag() {
-        let mut pressed = Pressed::default();
+        let held0 = Pressed::default();
         let events = plan(
             &InputKind::KeyDown {
                 scan: 0x1D,
                 extended: true,
             },
-            &mut pressed,
+            &held0,
         );
         assert!(keyboard(&events[0]).1 & KEYEVENTF_EXTENDEDKEY.0 != 0);
-        assert_eq!(pressed.keys, [(0x1D, true)]);
+        let held = sent(
+            &InputKind::KeyDown {
+                scan: 0x1D,
+                extended: true,
+            },
+            &held0,
+        );
+        assert_eq!(held.keys, [(0x1D, true)]);
     }
 
     #[test]
     fn a_click_moves_the_cursor_to_its_own_position_in_one_event() {
-        let mut pressed = Pressed::default();
-        let events = plan(
-            &InputKind::MouseButton {
-                button: MouseButton::Left,
-                down: true,
-                x: 1000,
-                y: 60000,
-            },
-            &mut pressed,
-        );
+        let held0 = Pressed::default();
+        let click = InputKind::MouseButton {
+            button: MouseButton::Left,
+            down: true,
+            x: 1000,
+            y: 60000,
+        };
+        let events = plan(&click, &held0);
         assert_eq!(events.len(), 1);
         let (dx, dy, flags, _, tag) = mouse(&events[0]);
         assert_eq!((dx, dy), (1000, 60000));
@@ -529,40 +698,38 @@ mod tests {
         assert!(flags & MOUSEEVENTF_ABSOLUTE.0 != 0);
         assert!(flags & MOUSEEVENTF_LEFTDOWN.0 != 0);
         assert_eq!(tag, YQ_INJECT_TAG);
-        assert_eq!(pressed.buttons, 1);
+        let held = sent(&click, &held0);
+        assert_eq!(held.buttons, 1);
     }
 
     #[test]
     fn side_buttons_use_the_x_flags_and_their_number() {
-        let mut pressed = Pressed::default();
-        let down = plan(
-            &InputKind::MouseButton {
-                button: MouseButton::X2,
-                down: true,
-                x: 0,
-                y: 0,
-            },
-            &mut pressed,
-        );
-        let up = plan(
-            &InputKind::MouseButton {
-                button: MouseButton::X2,
-                down: false,
-                x: 0,
-                y: 0,
-            },
-            &mut pressed,
-        );
+        let held0 = Pressed::default();
+        let down_event = InputKind::MouseButton {
+            button: MouseButton::X2,
+            down: true,
+            x: 0,
+            y: 0,
+        };
+        let up_event = InputKind::MouseButton {
+            button: MouseButton::X2,
+            down: false,
+            x: 0,
+            y: 0,
+        };
+        let down = plan(&down_event, &held0);
+        let up = plan(&up_event, &held0);
+        let held = sent(&down_event, &held0);
+        let held = sent(&up_event, &held);
         let (_, _, flags, data, _) = mouse(&down[0]);
         assert!(flags & MOUSEEVENTF_XDOWN.0 != 0);
         assert_eq!(data, u32::from(XBUTTON2));
         assert!(mouse(&up[0]).2 & MOUSEEVENTF_XUP.0 != 0);
-        assert_eq!(pressed.buttons, 0);
+        assert_eq!(held.buttons, 0);
     }
 
     #[test]
     fn wheel_notches_are_signed_120ths_after_a_move() {
-        let mut pressed = Pressed::default();
         let events = plan(
             &InputKind::Wheel {
                 dx: -120,
@@ -570,7 +737,7 @@ mod tests {
                 x: 5,
                 y: 7,
             },
-            &mut pressed,
+            &Pressed::default(),
         );
         assert_eq!(events.len(), 3);
         let (dx, dy, _, _, _) = mouse(&events[0]);
@@ -585,8 +752,8 @@ mod tests {
 
     #[test]
     fn text_becomes_a_down_up_pair_per_utf16_unit() {
-        let mut pressed = Pressed::default();
-        let events = plan(&InputKind::Text("中a".into()), &mut pressed);
+        let held0 = Pressed::default();
+        let events = plan(&InputKind::Text("中a".into()), &held0);
         assert_eq!(events.len(), 4);
         for pair in events.chunks(2) {
             let down = keyboard(&pair[0]);
@@ -598,18 +765,19 @@ mod tests {
         }
         assert_eq!(keyboard(&events[0]).0, '中' as u16);
         // A surrogate pair: two units, four events.
-        let events = plan(&InputKind::Text("\u{1D11E}".into()), &mut pressed);
+        let events = plan(&InputKind::Text("\u{1D11E}".into()), &held0);
         assert_eq!(events.len(), 4);
         assert_eq!(keyboard(&events[0]).0, 0xD834);
         assert_eq!(keyboard(&events[2]).0, 0xDD1E);
         // Text changes nothing in the held-key record.
-        assert!(pressed.keys.is_empty());
-        assert!(plan(&InputKind::Text(String::new()), &mut pressed).is_empty());
+        let held = sent(&InputKind::Text("中a".into()), &held0);
+        assert!(held.keys.is_empty());
+        assert!(plan(&InputKind::Text(String::new()), &held0).is_empty());
     }
 
     #[test]
     fn release_all_lifts_what_is_down_and_sweeps_the_modifiers() {
-        let mut pressed = Pressed::default();
+        let mut held = Pressed::default();
         for event in [
             InputKind::KeyDown {
                 scan: 0x1E,
@@ -632,9 +800,9 @@ mod tests {
                 y: 0,
             },
         ] {
-            plan(&event, &mut pressed);
+            held = sent(&event, &held);
         }
-        let events = release_all_plan(&mut pressed);
+        let events = release_plan(&held);
         let keys: Vec<(u16, bool, bool)> = events
             .iter()
             .filter(|input| input.r#type == INPUT_KEYBOARD)
@@ -663,25 +831,28 @@ mod tests {
             .filter(|input| input.r#type == INPUT_MOUSE)
             .count();
         assert_eq!(mouse_ups, 2);
-        assert!(pressed.keys.is_empty());
-        assert_eq!(pressed.buttons, 0);
+        // Once everything went through, nothing is held.
+        let held = sent_release_all(&held);
+        assert!(held.keys.is_empty());
+        assert_eq!(held.buttons, 0);
         // Once more: only the sweep is left.
-        assert_eq!(release_all_plan(&mut pressed).len(), MODIFIER_SWEEP.len());
+        assert_eq!(release_plan(&held).len(), MODIFIER_SWEEP.len());
     }
 
     #[test]
     fn a_release_all_event_lifts_what_the_stream_had_down() {
-        let mut pressed = Pressed::default();
-        plan(
+        let held0 = Pressed::default();
+        let held = sent(
             &InputKind::KeyDown {
                 scan: 0x1E,
                 extended: false,
             },
-            &mut pressed,
+            &held0,
         );
-        let events = plan(&InputKind::ReleaseAll, &mut pressed);
+        let events = plan(&InputKind::ReleaseAll, &held);
         assert_eq!(events.len(), 1 + MODIFIER_SWEEP.len());
-        assert!(pressed.keys.is_empty());
+        let held = sent(&InputKind::ReleaseAll, &held);
+        assert!(held.keys.is_empty());
     }
 
     #[test]
@@ -689,7 +860,7 @@ mod tests {
         assert!(is_injected(YQ_INJECT_TAG));
         assert!(!is_injected(0));
         assert!(!is_injected(YQ_INJECT_TAG ^ 1));
-        assert_eq!(INPUT_MESSAGES.len(), 19);
+        assert_eq!(INPUT_MESSAGES.len(), 36);
         let mut sorted = INPUT_MESSAGES;
         sorted.sort_unstable();
         assert!(
@@ -704,10 +875,101 @@ mod tests {
             WM_MOUSEWHEEL,
             WM_MOUSEHWHEEL,
             WM_XBUTTONUP,
+            WM_LBUTTONDBLCLK,
+            WM_XBUTTONDBLCLK,
+            WM_NCMOUSEMOVE,
+            WM_NCLBUTTONDOWN,
+            WM_NCXBUTTONUP,
+            WM_NCLBUTTONDBLCLK,
         ] {
             assert!(INPUT_MESSAGES.contains(&msg), "{msg} is missing");
         }
         assert!(is_tagged(LPARAM(YQ_INJECT_TAG as isize)));
         assert!(!is_tagged(LPARAM(0)));
+    }
+
+    #[test]
+    fn a_partial_insert_keeps_the_releases_it_did_not_send() {
+        let mut held = Pressed::default();
+        for scan in [0x1Eu16, 0x1F, 0x20] {
+            held = sent(
+                &InputKind::KeyDown {
+                    scan,
+                    extended: false,
+                },
+                &held,
+            );
+        }
+        assert_eq!(
+            held.keys.len(),
+            3,
+            "the three presses were not all remembered"
+        );
+        // Three lifts plus the unconditional modifier sweep.
+        let planned = release_all_plan(&held);
+        assert_eq!(planned.len(), 3 + MODIFIER_SWEEP.len());
+        // The sender reports one event inserted: that key was lifted, the
+        // other two are still held.
+        let held = held_after(&held, &planned, 1);
+        assert_eq!(held.keys, [(0x1F, false), (0x20, false)]);
+        // The next release plans exactly what is still held, plus the sweep.
+        let again = release_plan(&held);
+        assert_eq!(again.len(), 2 + MODIFIER_SWEEP.len());
+        let lifted: Vec<u16> = again[..2].iter().map(|input| keyboard(input).0).collect();
+        assert_eq!(lifted, [0x1F, 0x20]);
+        assert!(
+            again[..2]
+                .iter()
+                .all(|input| keyboard(input).1 & KEYEVENTF_KEYUP.0 != 0)
+        );
+    }
+
+    #[test]
+    fn presses_and_lifts_take_effect_only_once_they_were_inserted() {
+        let held0 = Pressed::default();
+        // A press the system did not insert is not remembered as held;
+        // an inserted one is.
+        let planned = super::plan(
+            &InputKind::KeyDown {
+                scan: 0x1E,
+                extended: false,
+            },
+            &held0,
+        );
+        assert!(held_after(&held0, &planned, 0).keys.is_empty());
+        let held = held_after(&held0, &planned, 1);
+        assert_eq!(held.keys, [(0x1E, false)]);
+        // A lift that was not inserted leaves the key held; an inserted
+        // one forgets it.
+        let planned = super::plan(
+            &InputKind::KeyUp {
+                scan: 0x1E,
+                extended: false,
+            },
+            &held,
+        );
+        assert_eq!(held_after(&held, &planned, 0).keys, [(0x1E, false)]);
+        assert!(held_after(&held, &planned, 1).keys.is_empty());
+        // Mouse buttons share the one event for the move and the press or
+        // release; the record only changes when that event was inserted.
+        let down = InputKind::MouseButton {
+            button: MouseButton::Left,
+            down: true,
+            x: 0,
+            y: 0,
+        };
+        let planned = super::plan(&down, &held0);
+        assert_eq!(held_after(&held0, &planned, 0).buttons, 0);
+        assert_eq!(held_after(&held0, &planned, 1).buttons, 1);
+        let held = held_after(&held0, &planned, 1);
+        let up = InputKind::MouseButton {
+            button: MouseButton::Left,
+            down: false,
+            x: 0,
+            y: 0,
+        };
+        let planned = super::plan(&up, &held);
+        assert_eq!(held_after(&held, &planned, 0).buttons, 1);
+        assert_eq!(held_after(&held, &planned, 1).buttons, 0);
     }
 }
