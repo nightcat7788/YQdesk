@@ -796,6 +796,11 @@ impl ControlledSession {
     /// path mirroring the controller's `send_raw_datagram` (the product
     /// input channel reads datagrams inside `run_input`). `None` once the
     /// connection ended.
+    ///
+    /// Hidden from the docs and not part of the session's real API: a caller
+    /// that uses it races `run_input`'s datagram reader for the same
+    /// datagrams. Nothing outside `yq-core` uses it.
+    #[doc(hidden)]
     pub async fn read_raw_datagram(&self) -> Option<Bytes> {
         self.conn.read_datagram().await.ok()
     }

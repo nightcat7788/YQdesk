@@ -20,12 +20,6 @@ pub const INPUT_MAX_LEN: usize = 4096;
 /// Upper bound for one clipboard frame's body. Checked before any allocation.
 pub const CLIPBOARD_MAX_LEN: usize = 1024 * 1024;
 
-/// Largest axis value the controller sends for a pointer position.
-pub const MOUSE_AXIS_MAX: u16 = u16::MAX;
-
-/// Windows wheel delta of one notch; wheel events carry multiples of it.
-pub const WHEEL_NOTCH: i16 = 120;
-
 /// First byte of every mouse-move datagram; any other first byte means the
 /// datagram is dropped.
 pub const MOVE_MARKER: u8 = 1;

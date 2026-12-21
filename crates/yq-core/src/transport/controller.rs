@@ -674,9 +674,11 @@ async fn uni_dispatcher_within(
 /// [`InputSender`]'s queue onto it. Absolute mouse moves go as datagrams
 /// when `moves_on_datagrams` is set and as stream frames otherwise; moves
 /// less than [`MOVE_COALESCE`] apart are coalesced into the latest one. Any
-/// other event first flushes a pending move (so the stream keeps event
-/// order), then goes out itself; `ReleaseAll` throws the pending move away
-/// instead of flushing it and goes out at once.
+/// other event first flushes a pending move, then goes out itself — that
+/// keeps the stream in event order only while moves travel on the stream
+/// too; with moves on datagrams the two paths race, and the controlled
+/// side's stale rule drops whichever older move lands late. `ReleaseAll`
+/// throws the pending move away instead of flushing it and goes out at once.
 ///
 /// Exit paths: the connection ends (`conn.closed()` — dropping the queue
 /// makes every [`InputSender::send`] report [`SessionError::Closed`]), a
@@ -746,7 +748,10 @@ async fn input_writer(
                         }
                     } else {
                         // Keep the stream in event order: the held move goes
-                        // out before the event that follows it.
+                        // out before the event that follows it. (True while
+                        // moves travel on this stream; with moves on
+                        // datagrams the paths race, and the controlled side's
+                        // stale rule drops the older move.)
                         if let Some(moved) = pending.take() {
                             if send_move(
                                 &moved,
