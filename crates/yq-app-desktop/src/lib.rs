@@ -6,6 +6,7 @@
 pub mod controlled;
 pub mod controller;
 pub mod paths;
+pub mod stream_input;
 pub mod ui;
 
 use std::time::Duration;
