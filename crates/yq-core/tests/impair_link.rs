@@ -68,9 +68,20 @@ async fn endpoints_talk_through_the_link_by_address() {
     assert!(a.addr().addrs.is_empty(), "{:?}", a.addr());
     let addr = link_addr(&a);
 
-    let conn = b.connect(addr, ALPN).await.unwrap();
+    let conn = tokio::time::timeout(Duration::from_secs(30), b.connect(addr, ALPN))
+        .await
+        .unwrap_or_else(|_| panic!("the clean link's connect did not finish in 30 s"))
+        .unwrap();
     let payload = vec![7u8; 1 << 20];
-    assert_eq!(echo_round_trip(&conn, &payload).await, payload);
+    let echoed = tokio::time::timeout(Duration::from_secs(30), echo_round_trip(&conn, &payload))
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "clean link: 1 MiB did not come back in 30 s: {:?}",
+                link.stats()
+            )
+        });
+    assert_eq!(echoed, payload);
     let stats = link.stats();
     assert!(stats.delivered > 0 && stats.dropped_loss == 0, "{stats:?}");
     println!("clean link, 1 MiB and back: {stats:?}");
@@ -85,10 +96,16 @@ async fn the_delay_is_the_round_trip() {
     })
     .await;
     echo(a.clone());
-    let conn = b.connect(link_addr(&a), ALPN).await.unwrap();
+    let conn = tokio::time::timeout(Duration::from_secs(30), b.connect(link_addr(&a), ALPN))
+        .await
+        .unwrap_or_else(|_| panic!("the 15 ms link's connect did not finish in 30 s"))
+        .unwrap();
     for _ in 0..10 {
         let started = Instant::now();
-        assert_eq!(echo_round_trip(&conn, &[1u8]).await, [1u8]);
+        let echoed = tokio::time::timeout(Duration::from_secs(30), echo_round_trip(&conn, &[1u8]))
+            .await
+            .unwrap_or_else(|_| panic!("the 15 ms link did not answer a ping in 30 s"));
+        assert_eq!(echoed, [1u8]);
         let elapsed = started.elapsed();
         assert!(elapsed >= Duration::from_millis(29), "{elapsed:?}");
         assert!(elapsed < Duration::from_millis(200), "{elapsed:?}");
@@ -150,10 +167,21 @@ async fn two_percent_loss_leaves_the_stream_completing() {
 async fn the_rate_cap_holds_the_link_to_its_rate() {
     let (a, b, link) = pair(Profile::capped(4, 3)).await;
     echo(a.clone());
-    let conn = b.connect(link_addr(&a), ALPN).await.unwrap();
+    let conn = tokio::time::timeout(Duration::from_secs(30), b.connect(link_addr(&a), ALPN))
+        .await
+        .unwrap_or_else(|_| panic!("the capped link's connect did not finish in 30 s"))
+        .unwrap();
     let payload = vec![5u8; 400 * 1024];
     let started = Instant::now();
-    assert_eq!(echo_round_trip(&conn, &payload).await, payload);
+    let echoed = tokio::time::timeout(Duration::from_secs(30), echo_round_trip(&conn, &payload))
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "capped link: 400 KiB did not come back in 30 s: {:?}",
+                link.stats()
+            )
+        });
+    assert_eq!(echoed, payload);
     let elapsed = started.elapsed();
     let stats = link.stats();
     let mbps = stats.delivered_bytes as f64 * 8.0 / elapsed.as_secs_f64() / 1e6;
@@ -202,12 +230,18 @@ async fn a_blackout_drops_everything_in_its_window_and_the_session_survives() {
 
 #[tokio::test]
 async fn the_handshake_and_the_ping_cross_the_link() {
-    let (_controlled, controller, link) = connected_pair_on(Profile::m4(3)).await;
-    for _ in 0..10 {
-        controller
-            .send_control(ControlMessage::Ping { t1: monotonic_ns() })
+    let (_controlled, controller, link) =
+        tokio::time::timeout(Duration::from_secs(30), connected_pair_on(Profile::m4(3)))
             .await
-            .unwrap();
+            .unwrap_or_else(|_| panic!("the M4 pair did not come up in 30 s"));
+    for _ in 0..10 {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            controller.send_control(ControlMessage::Ping { t1: monotonic_ns() }),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("a Ping did not go out within 30 s"))
+        .unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     // 每个 Ping 都要过链路到被控端，Pong 要回来：回来的 Pong 给主控端时钟。
