@@ -15,7 +15,9 @@ edition = "2024"
 iroh = "1.7"
 iroh-base = "1.7"
 noq-udp = "1.7"
-noq-proto = "1.7"
+# Only to choose the congestion controller; its defaults would add a package
+# (`fastbloom`) that nothing here uses.
+noq-proto = { version = "1.7", default-features = false }
 n0-watcher = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "fs"] }
 serde = { version = "1", features = ["derive"] }
