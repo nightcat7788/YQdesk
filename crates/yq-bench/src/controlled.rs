@@ -33,11 +33,15 @@ use yq_core::transport::controlled::{
 use yq_core::transport::{EndpointConfig, NodeEndpoint, RelayOpt, build_endpoint};
 use yq_platform_windows::dpi::enable_per_monitor_v2;
 use yq_platform_windows::input::SendInputInjector;
-use yq_platform_windows::media::controlled_media;
+use yq_platform_windows::media::{controlled_media, controlled_media_synth};
+use yq_platform_windows::synth_capture::SynthDetail;
 
 use crate::click_pad::ClickPad;
 use crate::scene::SceneWindow;
 use crate::{ControlledArgs, Source};
+
+/// The synthetic source's cadence: the design's 60 fps baseline (M7).
+const SYNTH_FPS: u32 = 60;
 
 /// The scene thread plus the channel its window-creation result comes
 /// back on (`Ok(())` once the window exists).
@@ -70,7 +74,9 @@ pub(crate) fn run(args: ControlledArgs) -> Result<(), String> {
     let stop_scene = Arc::new(AtomicBool::new(false));
     let scene = match args.source {
         Source::Scene => Some(spawn_scene_thread(Arc::clone(&stop_scene))?),
-        Source::Desktop => None,
+        // `desktop` films the real desktop; `synth` draws its frames on
+        // the GPU: neither has a window to keep alive.
+        Source::Desktop | Source::Synth => None,
     };
     // The scene window must exist before the run is worth starting: a
     // failed creation would leave the capture filming a static desktop.
@@ -290,6 +296,11 @@ async fn accept_and_send(args: &ControlledArgs) -> Result<(), String> {
 
 /// 每一轮：发布票据 → 接受连接 → 发送 `--seconds` → 停发并 join。
 async fn run_rounds(node: &NodeEndpoint, args: &ControlledArgs) -> Result<(), String> {
+    // 码率未显式给出时按源取默认（合成源是 M8 带宽的中点 80000，其余
+    // 8000）；父进程通常会显式传。合成源的出帧节奏是设计的 60 帧/秒基线。
+    let bitrate_kbps = args
+        .bitrate_kbps
+        .unwrap_or_else(|| crate::default_bitrate_kbps(args.source));
     let offer = VideoOffer {
         display: DisplayInfo {
             display_id: 0,
@@ -311,14 +322,32 @@ async fn run_rounds(node: &NodeEndpoint, args: &ControlledArgs) -> Result<(), St
             "waiting for a controller to connect"
         );
 
-        // 媒体在等待连接时就开始建（GPU 选择 + DXGI 捕获 + 编码器 MFT，
-        // 400–800 ms）：与控制器的拨号/握手重叠，连接一被接受就能发帧。
+        // 媒体在等待连接时就开始建（GPU 选择 + 捕获（桌面或合成）+ 编码器
+        // MFT，400–800 ms）：与控制器的拨号/握手重叠，连接一被接受就能发帧。
         // 捕获会话与编码器因此在等待期间就存在——DxgiCapture 本就会重建
         // 被桌面收走的会话。任何提前返回（超时/Busy/拒绝/accept 错误）都
         // 中止构建任务，不让它活过这一轮。
-        let (width, height, bitrate_kbps) = (args.width, args.height, args.bitrate_kbps);
-        let media_task = tokio::task::spawn_blocking(move || {
-            controlled_media(Codec::H264, width, height, bitrate_kbps, 120, 0, false)
+        let (width, height, bitrate_kbps) = (args.width, args.height, bitrate_kbps);
+        let (source, detail) = (
+            args.source,
+            match args.detail {
+                crate::Detail::Plain => SynthDetail::Plain,
+                crate::Detail::Rich => SynthDetail::Rich,
+            },
+        );
+        let media_task = tokio::task::spawn_blocking(move || match source {
+            // 合成源：捕获是 GPU 上确定性出帧的 SynthCapture（4K 只能来自
+            // 合成源，设计第 8 节），其余仍走桌面捕获。
+            Source::Synth => controlled_media_synth(
+                Codec::H264,
+                width,
+                height,
+                bitrate_kbps,
+                120,
+                detail,
+                SYNTH_FPS,
+            ),
+            _ => controlled_media(Codec::H264, width, height, bitrate_kbps, 120, 0, false),
         });
         let session = loop {
             if Instant::now() >= deadline {
@@ -374,7 +403,7 @@ async fn run_rounds(node: &NodeEndpoint, args: &ControlledArgs) -> Result<(), St
             media.encoder,
             SenderConfig {
                 codec: Codec::H264,
-                bitrate_kbps: args.bitrate_kbps,
+                bitrate_kbps,
                 keyframe_interval: 120,
                 max_fps: 0,
             },

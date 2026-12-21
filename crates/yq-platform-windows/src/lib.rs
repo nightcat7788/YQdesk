@@ -38,6 +38,8 @@ pub mod slint_ui;
 #[cfg(windows)]
 pub mod synth;
 #[cfg(windows)]
+pub mod synth_capture;
+#[cfg(windows)]
 pub mod texture;
 #[cfg(windows)]
 mod texture_pool;

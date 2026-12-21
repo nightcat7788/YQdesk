@@ -172,9 +172,15 @@ fn reg_query_raw(subkey: PCWSTR, value: PCWSTR, data: *mut u8, cap: u32) -> Opti
 /// Pass/fail thresholds for a measurement run. `Default` carries the
 /// values this plan agreed on: 20 ms glass-to-glass median, 58 fps floor,
 /// 150 ms first-frame median, 40 ms click-to-glass median.
+/// [`BenchThresholds::synth_4k`] carries the synthetic 4K source's gate
+/// (plan C Task 9).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BenchThresholds {
     pub glass_to_glass_p50_ms: f64,
+    /// The glass-to-glass 99th percentile. Above it, frames the receiver's
+    /// own 60 ms deadline would have invalidated are being counted as
+    /// seen. The default sits well above the 1080p runs' measured p99.
+    pub glass_to_glass_p99_ms: f64,
     pub min_fps: f64,
     pub first_frame_p50_ms: f64,
     pub click_p50_ms: f64,
@@ -184,7 +190,32 @@ impl Default for BenchThresholds {
     fn default() -> Self {
         Self {
             glass_to_glass_p50_ms: 20.0,
+            glass_to_glass_p99_ms: 45.0,
             min_fps: 58.0,
+            first_frame_p50_ms: 150.0,
+            click_p50_ms: 40.0,
+        }
+    }
+}
+
+impl BenchThresholds {
+    /// The synthetic 4K source's gate, on the design's numbers: the
+    /// 35 ms glass-to-glass median is section 8's step-1 exit condition
+    /// ("4K60 画面延迟 ≤ 35ms（合成源）", against the M6 target of
+    /// 30 ms); the p99 and fps values are initial values with their
+    /// provenance - p99 at 60 ms, the receiver's frame deadline (a frame
+    /// not complete within 60 ms of its header is invalidated, so a
+    /// glass-to-glass beyond it marks frames the pipeline itself drops;
+    /// the design's own latency budget tops out at 45 ms), and 55 fps,
+    /// below plan A's measured 60.1-60.2 and phase 0's 4K synth chain at
+    /// 59.9 fps, with margin for the ~12 ms 4K encode on this iGPU inside
+    /// the 16.7 ms frame budget. Task 13's first measured 4K distribution
+    /// tightens these and the results document records them.
+    pub fn synth_4k() -> Self {
+        Self {
+            glass_to_glass_p50_ms: 35.0,
+            glass_to_glass_p99_ms: 60.0,
+            min_fps: 55.0,
             first_frame_p50_ms: 150.0,
             click_p50_ms: 40.0,
         }
@@ -247,7 +278,8 @@ fn window_not_cloaked(report: &Report) -> Option<String> {
 }
 
 /// Checks a stream report against `t`: the glass-to-glass median must not
-/// exceed `glass_to_glass_p50_ms`, and the frame rate implied by the
+/// exceed `glass_to_glass_p50_ms`, the glass-to-glass 99th percentile must
+/// not exceed `glass_to_glass_p99_ms`, and the frame rate implied by the
 /// `frame_interval_ms` median (1000 / median) must reach `min_fps`.
 /// Every missed threshold yields one explanatory line; a missing stage
 /// counts as a miss too, and so does a run the report says was measured
@@ -265,6 +297,23 @@ pub fn check_stream(report: &Report, t: &BenchThresholds) -> Result<(), Vec<Stri
         None => misses.push(format!(
             "stage glass_to_glass_ms missing: cannot compare against the {:.1} ms threshold",
             t.glass_to_glass_p50_ms
+        )),
+    }
+
+    match report
+        .stages
+        .iter()
+        .find(|s| s.name == "glass_to_glass_ms")
+        .and_then(|s| s.p99)
+    {
+        Some(p99) if p99 <= t.glass_to_glass_p99_ms => {}
+        Some(p99) => misses.push(format!(
+            "glass_to_glass_ms p99 {p99:.1} ms exceeds the {:.1} ms threshold",
+            t.glass_to_glass_p99_ms
+        )),
+        None => misses.push(format!(
+            "stage glass_to_glass_ms p99 missing: cannot compare against the {:.1} ms threshold",
+            t.glass_to_glass_p99_ms
         )),
     }
 

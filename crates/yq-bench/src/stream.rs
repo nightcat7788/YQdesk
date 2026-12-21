@@ -44,6 +44,10 @@ const STREAM_STAGES: [&str; 5] = [
 pub enum Source {
     Scene,
     Desktop,
+    /// A deterministic GPU-drawn source (`crates/yq-platform-windows`
+    /// `SynthCapture`): the 4K path a machine without a 4K panel can still
+    /// measure end to end (design section 8, 验证硬件的限制).
+    Synth,
 }
 
 impl Source {
@@ -52,7 +56,38 @@ impl Source {
         match self {
             Source::Scene => "scene",
             Source::Desktop => "desktop",
+            Source::Synth => "synth",
         }
+    }
+}
+
+/// How much entropy the synthetic source carries per frame (`--detail`;
+/// only read by `--source synth`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Detail {
+    /// Cheap content: a static background with one moving block - the
+    /// cheap side a CBR padding budget is read against.
+    Plain,
+    /// Expensive content: a scrolled checkerboard plus fresh noise per
+    /// frame - the content the 4K measurement runs on.
+    Rich,
+}
+
+impl Detail {
+    /// The lowercase label used in CLI values and the child command line.
+    pub fn as_label(self) -> &'static str {
+        match self {
+            Detail::Plain => "plain",
+            Detail::Rich => "rich",
+        }
+    }
+}
+
+/// Rich is the default: the synthetic source exists for the 4K
+/// measurement, and that measurement runs on demanding content.
+impl Default for Detail {
+    fn default() -> Self {
+        Detail::Rich
     }
 }
 
@@ -66,6 +101,7 @@ pub struct StreamOpts {
     pub height: u16,
     pub bitrate_kbps: u32,
     pub source: Source,
+    pub detail: Detail,
     pub out: PathBuf,
     pub check: bool,
     pub skip_quiet_window: bool,
@@ -97,8 +133,9 @@ pub fn run_stream(opts: StreamOpts) -> Result<Report, String> {
                 seconds: opts.seconds,
                 width: opts.width,
                 height: opts.height,
-                bitrate_kbps: opts.bitrate_kbps,
+                bitrate_kbps: Some(opts.bitrate_kbps),
                 source: opts.source,
+                detail: opts.detail,
                 runs: 1,
                 click_pad: false,
                 click_rect: None,
@@ -336,14 +373,21 @@ pub(crate) fn controlled_command(
     bench_exe: &Path,
     args: &ControlledArgs,
 ) -> Result<Command, String> {
+    // The parent always passes the bitrate explicitly; the source default
+    // is only here so a hand-built args struct still produces a valid
+    // command line (the same rule the child applies to its own args).
+    let bitrate_kbps = args
+        .bitrate_kbps
+        .unwrap_or_else(|| crate::default_bitrate_kbps(args.source));
     let mut cmd = Command::new(bench_exe);
     cmd.args(["_controlled", "--ticket-file"])
         .arg(&args.ticket_file)
         .args(["--seconds", &args.seconds.to_string()])
         .args(["--width", &args.width.to_string()])
         .args(["--height", &args.height.to_string()])
-        .args(["--bitrate-kbps", &args.bitrate_kbps.to_string()])
+        .args(["--bitrate-kbps", &bitrate_kbps.to_string()])
         .args(["--source", args.source.as_label()])
+        .args(["--detail", args.detail.as_label()])
         .args(["--runs", &args.runs.to_string()])
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
