@@ -99,7 +99,12 @@ async fn moves_travel_as_datagrams_when_the_peer_supports_them() {
     // 先开输入流再取流：产品的真实顺序（控制器先 open_input，被控端才取
     // 得到流），反过来等待会永远等不到（分派裁决，见任务报告）。
     let input = controller.open_input().await.unwrap();
-    let Some(Incoming::Input(mut stream)) = controlled.next_incoming().await.unwrap() else {
+    let Some(Incoming::Input(mut stream)) =
+        tokio::time::timeout(Duration::from_secs(10), controlled.next_incoming())
+            .await
+            .expect("the input stream did not arrive within 10s")
+            .unwrap()
+    else {
         panic!("expected the input stream")
     };
     input.send(r#move(7, 1234)).unwrap();
@@ -142,12 +147,14 @@ async fn video_and_clipboard_streams_reach_their_callers() {
     video.write_payload(&[7]).await.unwrap();
     video.finish().unwrap();
     assert_eq!(
-        controller.next_clipboard().await,
+        tokio::time::timeout(Duration::from_secs(10), controller.next_clipboard())
+            .await
+            .expect("the clipboard message did not arrive within 10s"),
         Some(yq_core::protocol::ClipboardMessage::Text("hi".into()))
     );
-    let frame = controller
-        .next_frame_stream()
+    let frame = tokio::time::timeout(Duration::from_secs(10), controller.next_frame_stream())
         .await
+        .expect("the video stream did not arrive within 10s")
         .unwrap()
         .expect("video stream");
     assert_eq!(frame.header.seq, 7);
@@ -408,7 +415,9 @@ async fn sending_after_the_session_ended_is_an_error() {
     let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
     let input = controller.open_input().await.unwrap();
     controlled.close().await;
-    controller.wait_closed().await;
+    tokio::time::timeout(Duration::from_secs(10), controller.wait_closed())
+        .await
+        .expect("the session did not close within 10s");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
         match input.send(click(1)) {
@@ -451,7 +460,9 @@ async fn a_view_only_controller_sends_no_input_and_no_clipboard() {
 async fn a_failed_open_can_be_retried_without_already_open() {
     let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
     controlled.close().await;
-    controller.wait_closed().await;
+    tokio::time::timeout(Duration::from_secs(10), controller.wait_closed())
+        .await
+        .expect("the session did not close within 10s");
     let first = controller.open_input().await.unwrap_err();
     let second = controller.open_input().await.unwrap_err();
     assert!(matches!(&first, SessionError::Open(reason) if !reason.contains("already open")));

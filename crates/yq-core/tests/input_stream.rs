@@ -100,7 +100,11 @@ async fn events_reach_the_injector_in_order_and_release_on_end() {
     );
     // 流一结束，注入器就释放全部按键，然后任务才返回。
     stream.finish().unwrap();
-    let stats = task.await.unwrap().unwrap();
+    let stats = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the input run did not end within 10s")
+        .unwrap()
+        .unwrap();
     assert_eq!(
         stats,
         InputStats {
@@ -121,7 +125,11 @@ async fn a_view_only_session_refuses_input_and_clipboard_streams_both_ways() {
         let controlled = Arc::clone(&controlled);
         async move {
             let mut handed_out = 0;
-            while let Ok(Some(_)) = controlled.next_incoming().await {
+            while let Ok(Some(_)) =
+                tokio::time::timeout(Duration::from_secs(10), controlled.next_incoming())
+                    .await
+                    .expect("next_incoming did not return within 10s")
+            {
                 handed_out += 1;
             }
             handed_out
@@ -186,7 +194,12 @@ async fn oversized_clipboard_frame_is_refused_without_allocating() {
     write_clipboard(&mut good, &ClipboardMessage::Text("fine".into()))
         .await
         .unwrap();
-    let Some(Incoming::Clipboard(mut first)) = controlled.next_incoming().await.unwrap() else {
+    let Some(Incoming::Clipboard(mut first)) =
+        tokio::time::timeout(Duration::from_secs(10), controlled.next_incoming())
+            .await
+            .expect("the first incoming stream did not arrive within 10s")
+            .unwrap()
+    else {
         panic!("expected a clipboard stream")
     };
     assert!(matches!(
@@ -194,7 +207,12 @@ async fn oversized_clipboard_frame_is_refused_without_allocating() {
         Err(yq_core::protocol::FrameError::TooLarge)
     ));
     let _ = first.stop(0u32.into());
-    let Some(Incoming::Clipboard(mut second)) = controlled.next_incoming().await.unwrap() else {
+    let Some(Incoming::Clipboard(mut second)) =
+        tokio::time::timeout(Duration::from_secs(10), controlled.next_incoming())
+            .await
+            .expect("the second incoming stream did not arrive within 10s")
+            .unwrap()
+    else {
         panic!("expected a clipboard stream")
     };
     assert_eq!(
@@ -282,7 +300,11 @@ async fn injection_failures_are_counted_not_fatal() {
         write_input(&mut stream, &event).await.unwrap();
     }
     stream.finish().unwrap();
-    let stats = task.await.unwrap().unwrap();
+    let stats = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the input run did not end within 10s")
+        .unwrap()
+        .unwrap();
     assert_eq!(
         stats,
         InputStats {
@@ -315,7 +337,11 @@ async fn a_control_session_sends_one_clipboard_stream_per_message() {
             ..
         }
     ));
-    let yq_core::transport::controlled::AcceptOutcome::Session(remote) = session.await.unwrap()
+    let yq_core::transport::controlled::AcceptOutcome::Session(remote) =
+        tokio::time::timeout(Duration::from_secs(10), session)
+            .await
+            .expect("the accept task did not finish within 10s")
+            .unwrap()
     else {
         panic!("expected a session")
     };
@@ -328,7 +354,10 @@ async fn a_control_session_sends_one_clipboard_stream_per_message() {
         .await
         .unwrap();
     for expected in ["one", "two"] {
-        let mut recv = conn.accept_uni().await.unwrap();
+        let mut recv = tokio::time::timeout(Duration::from_secs(10), conn.accept_uni())
+            .await
+            .expect("the clipboard stream did not arrive within 10s")
+            .unwrap();
         let mut kind = [0u8; 1];
         recv.read_exact(&mut kind).await.unwrap();
         assert_eq!(kind[0], StreamKind::Clipboard as u8);
