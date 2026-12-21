@@ -501,3 +501,28 @@ fn the_text_entry_takes_the_focus_and_its_text_goes_to_the_capture() {
         assert!(!ui.get_toolbar_shown());
     });
 }
+
+#[test]
+fn relative_mode_sends_deltas_and_the_switch_respects_a_read_only_session() {
+    on_ui_thread(|| {
+        let (ui, recorder, _capture) = capturing();
+        ui.invoke_toggle_relative();
+        assert!(ui.get_relative());
+        // The first move is only the reference.
+        move_to(&ui, point(960.0, 540.0));
+        move_to(&ui, point(970.0, 530.0));
+        assert_eq!(recorder.kinds(), [InputKind::MouseRel { dx: 10, dy: -10 }]);
+        // A read-only session never locks the pointer.
+        ui.set_input_enabled(false);
+        ui.invoke_toggle_relative();
+        assert!(
+            ui.get_relative(),
+            "the switch worked on a read-only session"
+        );
+        ui.set_input_enabled(true);
+        ui.invoke_toggle_relative();
+        assert!(!ui.get_relative());
+        move_to(&ui, point(100.0, 100.0));
+        assert!(matches!(recorder.kinds()[1], InputKind::MouseMove { .. }));
+    });
+}

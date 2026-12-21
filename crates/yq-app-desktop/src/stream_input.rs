@@ -55,6 +55,16 @@
 //! control stays broken (the moves run away on their own), it just does not
 //! click forever. The unit tests pin every case with an explicit clock.
 //!
+//! # Relative mode
+//!
+//! Relative mode ("locked pointer", for games) sends a move as the delta
+//! of two neighbouring pointer reports, in window logical pixels, and the
+//! glue hides the OS cursor and puts it back at the window's centre
+//! whenever it comes within [`RECENTER_MARGIN`] of an edge. It is switched
+//! from the toolbar and from the Ctrl+Alt+Shift+R chord (the winit hook
+//! asks [`Capture::toggles_relative`] before forwarding the key, so the
+//! key itself stays here), and losing the window's focus ends it.
+//!
 //! # Behaviour rules
 //!
 //! - `Pointer::Cancel` (Slint's "the element lost the pointer") lifts every
@@ -76,6 +86,9 @@
 //!   method's text stays local.
 //! - `focus_lost` sends `ReleaseAll` and clears the held keys, buttons, the
 //!   input-method state, `typing`, the wheel remainder and the echo records.
+//! - In relative mode clicks and wheel events go out exactly as in absolute
+//!   mode, position included: the controlled side does not use that
+//!   position while the mode is on.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -96,6 +109,14 @@ use crate::ui::StreamWindow;
 /// How long after this controller sent a button or key-up transition an
 /// identical incoming transition is taken for its own echo and dropped.
 pub const ECHO_WINDOW_NS: u64 = 25_000_000;
+
+/// In relative mode the OS cursor is put back at the centre of the
+/// window once the pointer comes this close (logical pixels) to an edge.
+pub const RECENTER_MARGIN: f32 = 48.0;
+
+/// The scan code of the key that toggles relative mode with Ctrl, Alt and
+/// Shift held.
+pub const RELATIVE_KEY: u16 = 0x13;
 
 /// Logical pixels Slint reports per wheel notch on Windows (`LineDelta * 60`).
 const SLINT_NOTCH_PX: f32 = 60.0;
@@ -302,6 +323,16 @@ fn fresh(last: Option<u64>, now: u64) -> bool {
     }
 }
 
+/// The reference of relative mode: where the pointer was, and the
+/// fractions of a pixel not sent yet.
+#[derive(Clone, Copy)]
+struct RelRef {
+    x: f32,
+    y: f32,
+    rest_x: f32,
+    rest_y: f32,
+}
+
 /// The capture's state machine. Every method takes the current
 /// `monotonic_ns()` so tests can supply their own clock.
 pub struct Capture {
@@ -316,6 +347,13 @@ pub struct Capture {
     wheel: WheelAccumulator,
     echo: EchoGuard,
     stats: CaptureStats,
+    /// Relative mode ("locked pointer", for games): moves are sent as deltas.
+    relative: bool,
+    /// Where the pointer was at the last move of relative mode, and the
+    /// fractions of a pixel not sent yet. `None` until a move is seen.
+    rel: Option<RelRef>,
+    /// Asks for the OS cursor to be put back at the centre of the window.
+    recenter: Option<Rc<dyn Fn()>>,
 }
 
 impl Capture {
@@ -330,6 +368,9 @@ impl Capture {
             wheel: WheelAccumulator::default(),
             echo: EchoGuard::default(),
             stats: CaptureStats::default(),
+            relative: false,
+            rel: None,
+            recenter: None,
         }
     }
 
@@ -340,6 +381,10 @@ impl Capture {
     /// A pointer event at window-relative logical pixel `(px, py)` in a
     /// capture area of `width` x `height` logical pixels.
     pub fn pointer(&mut self, kind: Pointer, button: UiButton, at: PointerAt, now: u64) {
+        if self.relative {
+            self.pointer_relative(kind, button, at, now);
+            return;
+        }
         let (x, y) = at.normalized();
         match kind {
             Pointer::Move => {
@@ -396,6 +441,95 @@ impl Capture {
         } else {
             self.stats.dropped_echo += 1;
         }
+    }
+
+    /// Switches between absolute mapping and relative mode. The first
+    /// move in relative mode only sets the reference.
+    pub fn relative(&mut self, on: bool) {
+        self.relative = on;
+        self.rel = None;
+    }
+
+    pub fn is_relative(&self) -> bool {
+        self.relative
+    }
+
+    /// What to do when the pointer runs out of window: the glue puts the
+    /// OS cursor back at the centre of the window.
+    pub fn set_recenter(&mut self, request: Rc<dyn Fn()>) {
+        self.recenter = Some(request);
+    }
+
+    fn pointer_relative(&mut self, kind: Pointer, button: UiButton, at: PointerAt, now: u64) {
+        if let Pointer::Move = kind {
+            self.move_relative(at, now);
+            return;
+        }
+        // Buttons are handled exactly as in absolute mode. The controlled
+        // side drops the position while in relative mode.
+        self.relative = false;
+        self.pointer(kind, button, at, now);
+        self.relative = true;
+    }
+
+    fn move_relative(&mut self, at: PointerAt, now: u64) {
+        let Some(last) = self.rel else {
+            self.rel = Some(RelRef {
+                x: at.x,
+                y: at.y,
+                rest_x: 0.0,
+                rest_y: 0.0,
+            });
+            return;
+        };
+        let (fx, fy) = (at.x - last.x + last.rest_x, at.y - last.y + last.rest_y);
+        let (dx, dy) = (fx.round(), fy.round());
+        self.rel = Some(RelRef {
+            x: at.x,
+            y: at.y,
+            rest_x: fx - dx,
+            rest_y: fy - dy,
+        });
+        if dx != 0.0 || dy != 0.0 {
+            self.emit(
+                InputKind::MouseRel {
+                    dx: dx as i16,
+                    dy: dy as i16,
+                },
+                now,
+            );
+        }
+        let near_edge = at.x < RECENTER_MARGIN
+            || at.y < RECENTER_MARGIN
+            || at.x > at.width - RECENTER_MARGIN
+            || at.y > at.height - RECENTER_MARGIN;
+        // A window narrower than two margins would recenter on every move.
+        let room = at.width > 2.0 * RECENTER_MARGIN && at.height > 2.0 * RECENTER_MARGIN;
+        if near_edge && room {
+            // The next move is the cursor arriving at the centre, or a real
+            // one that overtook it: either way it is only a new reference.
+            self.rel = None;
+            let request = self.recenter.clone();
+            if let Some(request) = request {
+                request();
+            }
+        }
+    }
+
+    /// Whether a press of `scan` is the chord that toggles relative mode
+    /// (Ctrl, Alt and Shift held). Ask before forwarding the key, so the key
+    /// itself can stay here.
+    pub fn toggles_relative(&self, scan: u32) -> bool {
+        let (code, extended) = split_scancode(scan);
+        code == RELATIVE_KEY
+            && !extended
+            && self.held(&[0x1D])
+            && self.held(&[0x38])
+            && self.held(&[0x2A, 0x36])
+    }
+
+    fn held(&self, codes: &[u16]) -> bool {
+        self.keys_down.iter().any(|(code, _)| codes.contains(code))
     }
 
     /// A wheel event of `(delta_x, delta_y)` logical pixels at `(px, py)`.
@@ -487,6 +621,9 @@ impl Capture {
         self.buttons_down = 0;
         self.composing = false;
         self.typing = false;
+        // The cursor comes back with the focus: relative mode ends here.
+        self.relative = false;
+        self.rel = None;
         self.wheel = WheelAccumulator::default();
         self.echo.clear();
         self.emit(InputKind::ReleaseAll, now);
@@ -603,7 +740,7 @@ pub fn attach(ui: &StreamWindow, capture: SharedCapture) {
     }
     let window = ui.window();
     {
-        let capture = Rc::clone(&capture);
+        let (capture, weak) = (Rc::clone(&capture), ui.as_weak());
         // The hook is one slot per window: this is the only registration.
         window.on_winit_window_event(move |_window, event: &WinitWindowEvent| {
             let mut capture = capture.borrow_mut();
@@ -616,14 +753,34 @@ pub fn attach(ui: &StreamWindow, capture: SharedCapture) {
                 } => {
                     // winit 合成的按下/抬起（窗口得到或失去焦点时）不转发：失焦由下面的事件统一处理。
                     if !*is_synthetic && let Some(scan) = event.physical_key.to_scancode() {
-                        capture.key(scan, event.state == ElementState::Pressed, now);
+                        let pressed = event.state == ElementState::Pressed;
+                        // Ctrl+Alt+Shift+R 开关相对鼠标模式：R 自己不发出去。
+                        if pressed && capture.toggles_relative(scan) {
+                            drop(capture);
+                            if let Some(ui) = weak.upgrade()
+                                && ui.get_input_enabled()
+                            {
+                                ui.set_relative(!ui.get_relative());
+                            }
+                        } else {
+                            capture.key(scan, pressed, now);
+                        }
                     }
                 }
                 WinitWindowEvent::Ime(Ime::Preedit(text, _)) => {
                     capture.composition(!text.is_empty())
                 }
                 WinitWindowEvent::Ime(Ime::Commit(text)) => capture.commit_text(text, now),
-                WinitWindowEvent::Focused(false) => capture.focus_lost(now),
+                WinitWindowEvent::Focused(false) => {
+                    capture.focus_lost(now);
+                    // 光标得在别的程序里露面：相对模式随焦点一起结束。
+                    drop(capture);
+                    if let Some(ui) = weak.upgrade()
+                        && ui.get_relative()
+                    {
+                        ui.set_relative(false);
+                    }
+                }
                 _ => {}
             }
             EventResult::Propagate
@@ -637,7 +794,58 @@ pub fn attach(ui: &StreamWindow, capture: SharedCapture) {
                 .typing(typing, yq_core::clock::monotonic_ns());
         });
     }
+    {
+        let weak = ui.as_weak();
+        ui.on_toggle_relative(move || {
+            // A read-only session never locks the pointer.
+            if let Some(ui) = weak.upgrade()
+                && ui.get_input_enabled()
+            {
+                ui.set_relative(!ui.get_relative());
+            }
+        });
+    }
+    {
+        let (capture, weak) = (Rc::clone(&capture), ui.as_weak());
+        ui.on_relative_changed(move |on| {
+            capture.borrow_mut().relative(on);
+            // The cursor is hidden while it is locked, and starts from the centre.
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            let _ = ui.window().with_winit_window(
+                |winit_window: &slint::winit_030::winit::window::Window| {
+                    winit_window.set_cursor_visible(!on);
+                    if on {
+                        recenter(winit_window);
+                    }
+                },
+            );
+        });
+    }
+    {
+        let (capture, weak) = (Rc::clone(&capture), ui.as_weak());
+        capture.borrow_mut().set_recenter(Rc::new(move || {
+            if let Some(ui) = weak.upgrade() {
+                let _ = ui.window().with_winit_window(
+                    |winit_window: &slint::winit_030::winit::window::Window| recenter(winit_window),
+                );
+            }
+        }));
+    }
     install_filter_when_ready(ui.as_weak());
+}
+
+/// Puts the OS cursor at the centre of the window: what relative mode
+/// does instead of letting the pointer leave the window.
+fn recenter(winit_window: &slint::winit_030::winit::window::Window) {
+    use slint::winit_030::winit::dpi::PhysicalPosition;
+    let size = winit_window.inner_size();
+    let centre = PhysicalPosition {
+        x: f64::from(size.width) / 2.0,
+        y: f64::from(size.height) / 2.0,
+    };
+    let _ = winit_window.set_cursor_position(centre);
 }
 
 ///
@@ -1153,5 +1361,109 @@ mod tests {
             [1_000_000_000, 1_005_000_000]
         );
         assert_eq!(r.capture.stats().sent, 2);
+    }
+
+    #[test]
+    fn relative_mode_sends_deltas_and_recenters_at_the_edge() {
+        let recenters = Rc::new(std::cell::Cell::new(0u32));
+        let recorder = Arc::new(Recorder::default());
+        let mut r = Rig {
+            capture: Capture::new(recorder.clone()),
+            recorder,
+            now: 1_000_000_000,
+        };
+        let count = Rc::clone(&recenters);
+        r.capture
+            .set_recenter(Rc::new(move || count.set(count.get() + 1)));
+        // Absolute mapping is the default.
+        r.pointer(Pointer::Move, UiButton::Other, 500.0, 500.0);
+        assert!(matches!(r.kinds()[0], InputKind::MouseMove { .. }));
+        r.capture.relative(true);
+        // The first move is only the reference.
+        r.pointer(Pointer::Move, UiButton::Other, 960.0, 540.0);
+        assert_eq!(r.kinds().len(), 1);
+        r.pointer(Pointer::Move, UiButton::Other, 970.5, 538.0);
+        assert_eq!(r.kinds()[1..], [InputKind::MouseRel { dx: 11, dy: -2 }]);
+        // Half of the 10.5 is owed: the next quarter does not make a pixel,
+        // the one after is a whole one back.
+        r.pointer(Pointer::Move, UiButton::Other, 970.75, 538.0);
+        assert_eq!(r.kinds().len(), 2);
+        r.pointer(Pointer::Move, UiButton::Other, 970.25, 538.0);
+        assert_eq!(r.kinds()[2..], [InputKind::MouseRel { dx: -1, dy: 0 }]);
+        // Near the edge the cursor is put back and the next move is only
+        // the new reference.
+        r.pointer(Pointer::Move, UiButton::Other, 47.0, 538.0);
+        assert_eq!(recenters.get(), 1);
+        r.pointer(Pointer::Move, UiButton::Other, 960.0, 540.0);
+        assert_eq!(r.kinds().len(), 4);
+        r.pointer(Pointer::Move, UiButton::Other, 950.0, 540.0);
+        assert_eq!(r.kinds()[4..], [InputKind::MouseRel { dx: -10, dy: 0 }]);
+        // Clicks go on as in absolute mode.
+        r.pointer(Pointer::Down, UiButton::Left, 950.0, 540.0);
+        assert!(matches!(
+            r.kinds()[5],
+            InputKind::MouseButton { down: true, .. }
+        ));
+        assert_eq!(recenters.get(), 1);
+        // Back to absolute mapping.
+        r.capture.relative(false);
+        r.tick(50);
+        r.pointer(Pointer::Move, UiButton::Other, 900.0, 500.0);
+        assert!(matches!(r.kinds()[6], InputKind::MouseMove { .. }));
+    }
+
+    #[test]
+    fn relative_mode_never_recenters_in_a_small_window_and_ends_with_the_focus() {
+        let recenters = Rc::new(std::cell::Cell::new(0u32));
+        let mut r = rig();
+        let count = Rc::clone(&recenters);
+        r.capture
+            .set_recenter(Rc::new(move || count.set(count.get() + 1)));
+        r.capture.relative(true);
+        let small = PointerAt {
+            x: 1.0,
+            y: 1.0,
+            width: 80.0,
+            height: 60.0,
+        };
+        r.capture
+            .pointer(Pointer::Move, UiButton::Other, small, r.now);
+        r.capture.pointer(
+            Pointer::Move,
+            UiButton::Other,
+            PointerAt { x: 2.0, ..small },
+            r.now,
+        );
+        assert_eq!(r.kinds(), [InputKind::MouseRel { dx: 1, dy: 0 }]);
+        assert_eq!(recenters.get(), 0);
+        assert!(r.capture.is_relative());
+        r.capture.focus_lost(r.now);
+        assert!(!r.capture.is_relative());
+        // The mode is off: the next move is absolute again (after the
+        // release-all that losing the focus sends).
+        r.pointer(Pointer::Move, UiButton::Other, 960.0, 540.0);
+        assert_eq!(
+            r.kinds()[2..],
+            [InputKind::MouseMove { x: 32768, y: 32768 }]
+        );
+    }
+
+    #[test]
+    fn ctrl_alt_shift_r_is_the_relative_mode_chord() {
+        let mut r = rig();
+        r.key(0x1D, true);
+        r.key(0x38, true);
+        assert!(
+            !r.capture.toggles_relative(0x13),
+            "Ctrl and Alt alone are not the chord"
+        );
+        r.key(0x2A, true);
+        assert!(r.capture.toggles_relative(0x13));
+        assert!(!r.capture.toggles_relative(0x1E));
+        r.key(0x2A, false);
+        assert!(!r.capture.toggles_relative(0x13));
+        // The right-hand modifiers count too.
+        r.key(0x36, true);
+        assert!(r.capture.toggles_relative(0x13));
     }
 }
