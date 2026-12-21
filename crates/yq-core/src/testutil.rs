@@ -153,7 +153,10 @@ impl CapturedFrame {
     }
 }
 
-/// Fake [`Encoder`]: marker as little-endian `u64` plus zero padding.
+/// Fake [`Encoder`]: marker as little-endian `u64` plus zero padding. It
+/// follows bitrate requests (`Ok(true)`) and rebuilds without error, so the
+/// sender-pipeline tests exercise the controller paths that a real
+/// cooperative encoder would take.
 pub struct FakeEncoder {
     pub delay: Duration,
     pub frame_bytes: usize,
@@ -182,6 +185,14 @@ impl Encoder for FakeEncoder {
             data,
             encode_done_ns: monotonic_ns(),
         })
+    }
+
+    fn set_bitrate_kbps(&mut self, _bitrate_kbps: u32) -> Result<bool, PlatformError> {
+        Ok(true)
+    }
+
+    fn rebuild_at(&mut self, _bitrate_kbps: u32) -> Result<(), PlatformError> {
+        Ok(())
     }
 }
 
@@ -629,5 +640,23 @@ impl Clipboard for FakeClipboard {
         state.sequence += 1;
         state.set_count += 1;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fake_encoder_follows_bitrate_requests_and_rebuilds() {
+        let mut enc = FakeEncoder {
+            delay: Duration::ZERO,
+            frame_bytes: 64,
+        };
+        assert!(
+            enc.set_bitrate_kbps(2000).unwrap(),
+            "the fake encoder must follow bitrate requests"
+        );
+        enc.rebuild_at(2000).unwrap();
     }
 }

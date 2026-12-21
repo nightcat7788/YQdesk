@@ -15,9 +15,13 @@
 //! [`MfEncoder::submit`]/[`MfEncoder::wait_output`]/[`MfEncoder::drain`]
 //! primitives the order/count test drives.
 //!
-//! The bitrate is set once here in [`MfEncoder::new`] before streaming starts
-//! (`CODECAPI_AVEncCommonMeanBitRate`); there is deliberately no runtime
-//! bitrate change in this plan.
+//! The bitrate is read once by the MFT at construction
+//! (`CODECAPI_AVEncCommonMeanBitRate` in [`MfEncoder::new`]). At runtime the
+//! [`Encoder`] trait can *ask* for a new target
+//! ([`Encoder::set_bitrate_kbps`], which this MFT accepts and silently
+//! ignores - measured) or rebuild the encoder in place at the new target
+//! ([`Encoder::rebuild_at`]); the rate-control mode is a construction-time
+//! choice ([`MfEncoder::with_rate_control`]).
 //!
 //! Poisoning: the MFT pairs one output to one input, in order. If the
 //! single-frame path ever times out waiting for an output (the `OUTPUT_WAIT`
@@ -37,7 +41,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{LUID, RPC_E_CHANGED_MODE, VARIANT_BOOL};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_RESOURCE_MISC_FLAG, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_RESOURCE_MISC_FLAG, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
@@ -62,6 +66,7 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
     MFT_REGISTER_TYPE_INFO, MFTEnum2, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC,
     MFVideoFormat_NV12, MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_CBR,
+    eAVEncCommonRateControlMode_UnconstrainedVBR,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4};
@@ -72,7 +77,7 @@ use crate::gpu::{Gpu, create_nv12_texture};
 use crate::gpu_wait::gpu_flush_and_wait;
 use crate::texture::WinTexture;
 use yq_core::clock::monotonic_ns;
-use yq_core::platform::{CapturedFrame, EncodedBytes, Encoder, PlatformError};
+use yq_core::platform::{CapturedFrame, EncodedBytes, Encoder, PlatformError, RateControl};
 use yq_core::protocol::Codec;
 
 /// Adapter enumeration works through `MFTEnum2` with the
@@ -253,7 +258,15 @@ pub struct MfEncoder {
     width: u16,
     height: u16,
     bitrate_kbps: u32,
-    context: ID3D11DeviceContext,
+    /// GOP size the encoder was constructed with; kept so [`Encoder::rebuild_at`]
+    /// can reconstruct an identical encoder at a new bitrate.
+    gop: u32,
+    /// Rate-control mode the encoder was constructed with; kept for
+    /// [`Encoder::rebuild_at`].
+    rate_control: RateControl,
+    /// The render GPU this encoder runs on; kept for [`Encoder::rebuild_at`]
+    /// (a rebuild constructs a fresh MFT on the same device).
+    gpu: Gpu,
     converter: ColorConverter,
     nv12_pool: [ID3D11Texture2D; NV12_POOL_SIZE],
     nv12_slot: usize,
@@ -282,6 +295,9 @@ pub struct MfEncoder {
     /// poisoning paragraph): the reason is named in every later error. Never
     /// cleared — the misalignment is not recoverable mid-stream.
     poisoned: Option<String>,
+    /// Set by [`Encoder::rebuild_at`]: the first submission of the fresh
+    /// stream forces a keyframe so the receiver can resynchronize.
+    force_next_keyframe: bool,
 }
 
 /// The typed error every entry point returns once the encoder is poisoned.
@@ -299,9 +315,10 @@ impl MfEncoder {
     /// Activates the first hardware encoder of `codec` on the render GPU's
     /// adapter and configures it: D3D11-aware, async-unlocked, CBR at
     /// `bitrate_kbps`, no B-frames, low-latency, GOP as requested. The
-    /// bitrate is fixed for the encoder's lifetime; mid-stream adjustment
-    /// is left to plan C. The nominal cadence is 60 fps (the MFT only needs
-    /// monotonic timestamps).
+    /// bitrate is read by the MFT at construction only; mid-stream, callers
+    /// can ask through [`Encoder::set_bitrate_kbps`] (this MFT ignores the
+    /// request - measured) or rebuild through [`Encoder::rebuild_at`]. The
+    /// nominal cadence is 60 fps (the MFT only needs monotonic timestamps).
     pub fn new(
         gpu: &Gpu,
         codec: Codec,
@@ -309,6 +326,32 @@ impl MfEncoder {
         height: u16,
         bitrate_kbps: u32,
         gop: u32,
+    ) -> Result<Self, PlatformError> {
+        Self::with_rate_control(
+            gpu,
+            codec,
+            width,
+            height,
+            bitrate_kbps,
+            gop,
+            RateControl::Cbr,
+        )
+    }
+
+    /// Like [`MfEncoder::new`], but picks the rate-control mode; see
+    /// [`RateControl`] for what each mode does on this hardware (padding
+    /// budget vs no padding, and neither holds rich content to the
+    /// bitrate). Everything else - the knobs, their order, low latency,
+    /// the 60 fps cadence - is identical, and [`MfEncoder::new`] is exactly
+    /// this function with `RateControl::Cbr`.
+    pub fn with_rate_control(
+        gpu: &Gpu,
+        codec: Codec,
+        width: u16,
+        height: u16,
+        bitrate_kbps: u32,
+        gop: u32,
+        rate_control: RateControl,
     ) -> Result<Self, PlatformError> {
         init_mf();
         let mut matches = encoders_on_adapter(gpu, codec)?;
@@ -416,16 +459,25 @@ impl MfEncoder {
                 .SetInputType(0, &input_type, 0)
                 .map_err(|e| map_mf_err("SetInputType", e))?;
 
-            // Rate control and latency knobs. The bitrate is set once, here,
-            // before streaming starts; there is deliberately no runtime
-            // bitrate change in this plan.
+            // Rate control and latency knobs. The MFT reads the bitrate and
+            // the rate-control mode once, here, before streaming starts;
+            // runtime SetValue calls on the same knobs are accepted but
+            // ignored (measured), which is why [`Encoder::rebuild_at`]
+            // constructs a fresh MFT instead.
             let codec_api = transform.cast::<ICodecAPI>().ok();
             if let Some(api) = &codec_api {
+                let (rc_mode, rc_mode_what) = match rate_control {
+                    RateControl::Cbr => (eAVEncCommonRateControlMode_CBR, "CBR rate control"),
+                    RateControl::UnconstrainedVbr => (
+                        eAVEncCommonRateControlMode_UnconstrainedVBR,
+                        "UnconstrainedVBR rate control",
+                    ),
+                };
                 codec_set_ui4(
                     api,
                     &CODECAPI_AVEncCommonRateControlMode,
-                    eAVEncCommonRateControlMode_CBR.0 as u32,
-                    "CBR rate control",
+                    rc_mode.0 as u32,
+                    rc_mode_what,
                 );
                 codec_set_ui4(
                     api,
@@ -476,7 +528,9 @@ impl MfEncoder {
                 width,
                 height,
                 bitrate_kbps,
-                context: gpu.context.clone(),
+                gop,
+                rate_control,
+                gpu: gpu.clone(),
                 converter,
                 nv12_pool,
                 nv12_slot: 0,
@@ -494,6 +548,7 @@ impl MfEncoder {
                 mft_provides_output_samples,
                 output_cb_size: stream_info.cbSize,
                 poisoned: None,
+                force_next_keyframe: false,
             })
         }
     }
@@ -540,9 +595,7 @@ impl MfEncoder {
         // This is a public entry point too: it must work on a pipeline thread
         // that never ran init_mf, so join the MTA before touching COM.
         ensure_mta();
-        if force_keyframe && let Some(api) = &self.codec_api {
-            codec_set_ui4(api, &CODECAPI_AVEncVideoForceKeyFrame, 1, "force keyframe");
-        }
+        let force = force_keyframe || self.force_next_keyframe;
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             self.pump_events()?;
@@ -566,6 +619,10 @@ impl MfEncoder {
             std::thread::sleep(Duration::from_millis(1));
         }
         self.need_input = false;
+        self.force_next_keyframe = false;
+        if force && let Some(api) = &self.codec_api {
+            codec_set_ui4(api, &CODECAPI_AVEncVideoForceKeyFrame, 1, "force keyframe");
+        }
 
         unsafe {
             // Wrap the GPU texture; no pixel ever crosses to the CPU here.
@@ -620,9 +677,7 @@ impl MfEncoder {
             return Err(poisoned_error(self.poisoned.as_deref()));
         }
         ensure_mta();
-        if force_keyframe && let Some(api) = &self.codec_api {
-            codec_set_ui4(api, &CODECAPI_AVEncVideoForceKeyFrame, 1, "force keyframe");
-        }
+        let force = force_keyframe || self.force_next_keyframe;
         let mut ready: Vec<EncodedFrame> = self.pending.drain(..).collect();
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -647,6 +702,10 @@ impl MfEncoder {
             std::thread::sleep(PIPELINE_POLL);
         }
         self.need_input = false;
+        self.force_next_keyframe = false;
+        if force && let Some(api) = &self.codec_api {
+            codec_set_ui4(api, &CODECAPI_AVEncVideoForceKeyFrame, 1, "force keyframe");
+        }
 
         unsafe {
             // Wrap the GPU texture; no pixel ever crosses to the CPU here.
@@ -944,11 +1003,11 @@ impl Encoder for MfEncoder {
         // Capture delivers BGRA: convert to the encoder's NV12 (scaling the
         // full source onto the encode resolution on the way).
         self.converter
-            .bgra_to_nv12(&self.context, bgra, &nv12, w, h)?;
+            .bgra_to_nv12(&self.gpu.context, bgra, &nv12, w, h)?;
         // The encode timestamp must reflect finished GPU work, so wait for
         // the conversion before entering the MFT path; encode_done_ns below
         // is only taken after this wait.
-        gpu_flush_and_wait(&self.context)?;
+        gpu_flush_and_wait(&self.gpu.context)?;
         let ready = match self.encode_nv12(&nv12, force_keyframe)? {
             Some(out) => Some(out),
             // The single-frame path can beat the hardware: the first output
@@ -977,6 +1036,59 @@ impl Encoder for MfEncoder {
             data: out.data,
             encode_done_ns: monotonic_ns(),
         })
+    }
+
+    /// Asks the running MFT for a new target bitrate and returns
+    /// `Ok(false)`: the write goes through the same
+    /// `CODECAPI_AVEncCommonMeanBitRate` SetValue the construction uses and
+    /// is *accepted but ignored* on the reference machine's Intel MFTs -
+    /// measured (plan C probe) at 16-20 µs per call, returning Ok, readable
+    /// back, with the output byte-identical in every order, rate-control
+    /// mode and with/without an IDR in between, on H.264 ("Intel® Quick
+    /// Sync Video H.264 Encoder MF") and HEVC ("Intel® Hardware H265
+    /// Encoder MF") alike. `self.bitrate_kbps` therefore keeps the
+    /// construction value (the MFT still honours it on output-type
+    /// renegotiation), and the `false` return tells the caller to fall back
+    /// to [`Encoder::rebuild_at`].
+    fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> Result<bool, PlatformError> {
+        let Some(api) = &self.codec_api else {
+            return Err(PlatformError::Other(
+                "encoder has no codec API: the bitrate cannot be changed".into(),
+            ));
+        };
+        codec_set_ui4(
+            api,
+            &CODECAPI_AVEncCommonMeanBitRate,
+            bitrate_kbps * 1000,
+            "mean bitrate (runtime request, expected to be ignored)",
+        );
+        Ok(false)
+    }
+
+    /// Drops the MFT and constructs a fresh one at `bitrate_kbps`, keeping
+    /// codec, resolution, GOP and rate-control mode, on the same GPU device
+    /// (measured cost on the reference machine: ~210 ms cold, ~102-114 ms
+    /// warm). The first frame of the fresh stream is a keyframe (measured,
+    /// and additionally forced here through
+    /// `CODECAPI_AVEncVideoForceKeyFrame` so the contract holds without
+    /// relying on the MFT's stream-start behaviour). Frames the old MFT
+    /// still had queued are dropped with it, and a poisoned encoder is
+    /// replaced like any other - nothing touches the broken MFT on the way,
+    /// so this is also the "restart the stream" recovery path the poisoning
+    /// contract names.
+    fn rebuild_at(&mut self, bitrate_kbps: u32) -> Result<(), PlatformError> {
+        let rebuilt = Self::with_rate_control(
+            &self.gpu,
+            self.codec,
+            self.width,
+            self.height,
+            bitrate_kbps,
+            self.gop,
+            self.rate_control,
+        )?;
+        *self = rebuilt;
+        self.force_next_keyframe = true;
+        Ok(())
     }
 }
 
