@@ -174,8 +174,10 @@ fn rung_under(source_fps: u32, target_fps: f32) -> u32 {
 }
 
 /// The `count`-th rung above `cap`, or 0 — no cap — when fewer than
-/// `count` rungs lie above it.
+/// `count` rungs lie above it. `count` of 0 would index past the ladder;
+/// the callers always climb at least one rung.
 fn rungs_above(source_fps: u32, cap: u32, count: u32) -> u32 {
+    debug_assert!(count >= 1, "rungs_above climbs at least one rung");
     let above: Vec<u32> = rungs(source_fps).filter(|rung| *rung > cap).collect();
     match above.len().checked_sub(count as usize) {
         Some(at) => above[at],
