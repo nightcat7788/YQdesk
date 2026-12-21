@@ -27,9 +27,13 @@ use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
 
 use crate::platform::Clipboard;
-use crate::protocol::{CLIPBOARD_MAX_LEN, ClipboardMessage, read_clipboard};
+use crate::protocol::{CLIPBOARD_MAX_LEN, ClipboardMessage, encode_clipboard, read_clipboard};
 use crate::transport::controlled::ControlledSession;
 use crate::transport::controller::ControllerSession;
+
+/// The length prefix of the input/clipboard frame format (protocol::input):
+/// `[u32 little-endian length][bincode body]`.
+const LEN_PREFIX: usize = 4;
 
 /// How often the local clipboard's sequence number is polled in production.
 pub const CLIPBOARD_POLL: Duration = Duration::from_millis(250);
@@ -53,13 +57,8 @@ pub async fn run_clipboard_sync_with(
     mut enabled: watch::Receiver<bool>,
     poll: Duration,
 ) {
-    // 启动基线取 0，`last_text` 是最后一次发出的文字。同步任务启动之后用
-    // 户复制的内容（哪怕发生在第一轮轮询之前，任务还没被调度到）也要发给
-    // 对端；只有 new() 带进剪贴板的内容序列号还是 0，它就是"启动那一刻已
-    // 经在剪贴板里的东西"，不发。开关打开的那一刻会用 clip.sequence() 重
-    // 新取基线，把当时剪贴板里的内容吸收掉（同步默认是关的，正常路径都走
-    // 那里）。
-    let mut last_seq: u64 = 0;
+    // 启动基线：此刻剪贴板里的内容不算新变化，`last_text` 是最后一次发出的文字。
+    let mut last_seq = current_seq(&*clip, 0);
     let mut last_text: Option<String> = None;
     // 开关的本地镜像，只在 changed() 里推进：这样一轮轮询永远不会在开关已
     // 经打开、基线还没重取的窗口里跑起来——那个窗口会把打开开关那一刻就在
@@ -96,7 +95,17 @@ pub async fn run_clipboard_sync_with(
                 if text.is_empty() || last_text.as_deref() == Some(text.as_str()) {
                     continue;
                 }
-                if text.len() > CLIPBOARD_MAX_LEN {
+                // 上限按编码后的帧正文算，不按文字本身的字节数：正文里还有
+                // 变体标签和长度前缀，按字节数放行差几个字节就会在对端被拒
+                // 成 TooLarge。编码失败（同样是装不下）也在这里就地拒绝。
+                let frame = match encode_clipboard(&ClipboardMessage::Text(text.clone())) {
+                    Ok(frame) => frame,
+                    Err(e) => {
+                        warn!(error = %e, "encoding the clipboard text failed; not sending it");
+                        continue;
+                    }
+                };
+                if frame.len() > CLIPBOARD_MAX_LEN + LEN_PREFIX {
                     warn!("not sending clipboard text longer than CLIPBOARD_MAX_LEN");
                     continue;
                 }

@@ -17,7 +17,7 @@ struct Handle {
     done: Arc<Semaphore>,
 }
 
-fn start(
+async fn start(
     text: Option<&str>,
     on: bool,
     outgoing: mpsc::Sender<ClipboardMessage>,
@@ -32,6 +32,8 @@ fn start(
         run_clipboard_sync_with(Box::new(task_clip), outgoing, incoming, enabled_rx, POLL).await;
         task_done.add_permits(1);
     });
+    // 让出一步：运行时在此期间轮询同步任务，它的启动基线先于测试里第一次复制被取走。
+    tokio::task::yield_now().await;
     Handle {
         clip,
         enabled,
@@ -67,8 +69,8 @@ async fn local_copy_reaches_the_remote_side() {
     // 两侧真接起来：A 发出的进 B 的收到，反过来也一样。
     let (a_to_b_tx, a_to_b_rx) = mpsc::channel(16);
     let (b_to_a_tx, b_to_a_rx) = mpsc::channel(16);
-    let a = start(None, true, a_to_b_tx, b_to_a_rx);
-    let b = start(None, true, b_to_a_tx, a_to_b_rx);
+    let a = start(None, true, a_to_b_tx, b_to_a_rx).await;
+    let b = start(None, true, b_to_a_tx, a_to_b_rx).await;
     a.clip.user_copies("hello");
     until(2.0, "B's clipboard to hold the copy", || {
         b.clip.text().as_deref() == Some("hello")
@@ -89,7 +91,7 @@ async fn local_copy_reaches_the_remote_side() {
 async fn remote_text_is_not_sent_back() {
     let (outgoing_tx, mut outgoing) = mpsc::channel(16);
     let (incoming_tx, incoming) = mpsc::channel(16);
-    let a = start(Some("old"), true, outgoing_tx, incoming);
+    let a = start(Some("old"), true, outgoing_tx, incoming).await;
     incoming_tx
         .send(ClipboardMessage::Text("from remote".into()))
         .await
@@ -108,7 +110,7 @@ async fn remote_text_is_not_sent_back() {
 async fn nothing_flows_until_sync_is_enabled() {
     let (outgoing_tx, mut outgoing) = mpsc::channel(16);
     let (incoming_tx, incoming) = mpsc::channel(16);
-    let a = start(None, false, outgoing_tx, incoming);
+    let a = start(None, false, outgoing_tx, incoming).await;
     a.clip.user_copies("secret");
     // 开着的那一侧发来的消息，关着的一侧也不写进剪贴板
     incoming_tx
@@ -117,7 +119,11 @@ async fn nothing_flows_until_sync_is_enabled() {
         .unwrap();
     tokio::time::sleep(POLL * 5).await;
     assert!(is_empty(&mut outgoing));
-    assert_eq!(a.clip.text(), None);
+    assert_eq!(
+        a.clip.text().as_deref(),
+        Some("secret"),
+        "the remote text was not written: the sync is off"
+    );
     a.enabled.send(true).unwrap();
     // 打开开关时在剪贴板里的内容不算新变化，不发
     tokio::time::sleep(POLL * 5).await;
@@ -133,7 +139,7 @@ async fn nothing_flows_until_sync_is_enabled() {
 async fn text_present_before_enabling_is_not_sent() {
     let (outgoing_tx, mut outgoing) = mpsc::channel(16);
     let (_incoming_tx, incoming) = mpsc::channel(16);
-    let a = start(Some("old"), false, outgoing_tx, incoming);
+    let a = start(Some("old"), false, outgoing_tx, incoming).await;
     a.enabled.send(true).unwrap();
     tokio::time::sleep(POLL * 5).await;
     assert!(is_empty(&mut outgoing));
@@ -143,7 +149,7 @@ async fn text_present_before_enabling_is_not_sent() {
 async fn changes_between_two_polls_send_only_the_latest() {
     let (outgoing_tx, mut outgoing) = mpsc::channel(16);
     let (_incoming_tx, incoming) = mpsc::channel(16);
-    let a = start(None, true, outgoing_tx, incoming);
+    let a = start(None, true, outgoing_tx, incoming).await;
     a.clip.user_copies("first");
     a.clip.user_copies("second");
     assert_eq!(
@@ -158,7 +164,7 @@ async fn changes_between_two_polls_send_only_the_latest() {
 async fn oversized_text_is_not_sent() {
     let (outgoing_tx, mut outgoing) = mpsc::channel(16);
     let (_incoming_tx, incoming) = mpsc::channel(16);
-    let a = start(None, true, outgoing_tx, incoming);
+    let a = start(None, true, outgoing_tx, incoming).await;
     a.clip.user_copies(&"x".repeat(CLIPBOARD_MAX_LEN + 1));
     tokio::time::sleep(POLL * 5).await;
     assert!(is_empty(&mut outgoing));
@@ -174,7 +180,7 @@ async fn oversized_text_is_not_sent() {
 async fn a_failed_read_is_tried_again_on_the_next_poll() {
     let (outgoing_tx, mut outgoing) = mpsc::channel(16);
     let (_incoming_tx, incoming) = mpsc::channel(16);
-    let a = start(None, true, outgoing_tx, incoming);
+    let a = start(None, true, outgoing_tx, incoming).await;
     // 剪贴板被别的程序占着：这一轮读不到文字。
     a.clip.fail_next_read();
     a.clip.user_copies("kept");

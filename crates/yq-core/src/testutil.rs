@@ -434,22 +434,16 @@ pub async fn wait_events(injector: &FakeInjector, count: usize) {
     }
 }
 
-/// 文字、序列号、写入次数和一次性的读失败开关，都在一把 `Mutex` 后面：测试
-/// 和同步任务各拿一个句柄看同一份状态。`set_text` 和真实剪贴板一样推进序
-/// 列号，同步任务靠这一点认出自己刚写进去的内容，不再发回去。
-///
-/// 两个文字格子各有用途：[`user_copies`](Self::user_copies) 模拟的用户复制
-/// 是本机之外的动作，文字放进 [`Clipboard::text`]（剪贴板读者）读的那一格；
-/// [`text`](Self::text) 报告的则是 `new` 和 [`Clipboard::set_text`]（对端发
-/// 来、由同步任务写入）放进剪贴板的内容，测试用它盯住"对端的文字落进了本
-/// 机剪贴板"。
+/// 一把 `Mutex` 后面的文字、序列号、写入次数和一次性的读失败开关：测试和
+/// 同步任务各拿一个句柄看同一份剪贴板。`new`、[`user_copies`](Self::user_copies)
+/// 和 [`Clipboard::set_text`] 写的都是同一个文字格；`set_text` 和真实剪贴板
+/// 一样推进序列号，同步任务靠这一点认出自己刚写进去的内容，不再发回去。
 pub struct FakeClipboard {
     state: Mutex<FakeClipboardState>,
 }
 
 struct FakeClipboardState {
     text: Option<String>,
-    user_text: Option<String>,
     sequence: u64,
     set_count: u64,
     fail_next_read: bool,
@@ -460,7 +454,6 @@ impl FakeClipboard {
         Self {
             state: Mutex::new(FakeClipboardState {
                 text: text.map(str::to_string),
-                user_text: None,
                 sequence: 0,
                 set_count: 0,
                 fail_next_read: false,
@@ -468,17 +461,15 @@ impl FakeClipboard {
         }
     }
 
-    /// 模拟用户复制：序列号加一，文字放进 [`Clipboard::text`] 读的那一格
-    /// （已在那里的用户复制被顶掉）。不是 `set_text`，不计入
+    /// 模拟用户复制：写入文字并把序列号加一。不是 `set_text`，不计入
     /// [`set_count`](Self::set_count)。
     pub fn user_copies(&self, text: &str) {
         let mut state = self.lock();
-        state.user_text = Some(text.to_string());
+        state.text = Some(text.to_string());
         state.sequence += 1;
     }
 
-    /// `new` 和 [`Clipboard::set_text`] 放进剪贴板的文字；用户复制对它不可
-    /// 见，读失败开关也只管 [`Clipboard::text`] 的路径。
+    /// 当前文字；读失败开关对它无效——那是 [`Clipboard::text`] 的路径。
     pub fn text(&self) -> Option<String> {
         self.lock().text.clone()
     }
@@ -514,8 +505,7 @@ impl Clipboard for FakeClipboard {
                 "the fake clipboard's next read fails".into(),
             ));
         }
-        // 用户复制优先：读者看到的是最近一次放到剪贴板上的内容。
-        Ok(state.user_text.clone().or_else(|| state.text.clone()))
+        Ok(state.text.clone())
     }
 
     fn set_text(&self, text: &str) -> Result<(), PlatformError> {
