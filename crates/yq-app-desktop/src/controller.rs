@@ -405,13 +405,17 @@ async fn flow(
             Rc::new(RefCell::new(move |effect: Effect| match effect {
                 Effect::Fullscreen(_) | Effect::SendText(_) => {}
                 Effect::ClipboardSync(on) => {
-                    let _ = ui_clipboard_tx.send(on);
-                    let remote = remote.clone();
-                    runtime.spawn(async move {
-                        if let Err(error) = remote.set_clipboard_sync(on).await {
-                            tracing::warn!(error = %error, "剪贴板开关没有送到被控端");
-                        }
-                    });
+                    // 只读会话在这里也拦一道：开关的保证不只靠
+                    // yq_core::panel::apply 的闸门（那道闸仍在）。
+                    if control {
+                        let _ = ui_clipboard_tx.send(on);
+                        let remote = remote.clone();
+                        runtime.spawn(async move {
+                            if let Err(error) = remote.set_clipboard_sync(on).await {
+                                tracing::warn!(error = %error, "剪贴板开关没有送到被控端");
+                            }
+                        });
+                    }
                 }
             })),
         );
