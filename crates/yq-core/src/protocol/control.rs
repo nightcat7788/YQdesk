@@ -206,7 +206,7 @@ pub fn decode_control(frame: &[u8]) -> Result<ControlMessage, ControlReadError> 
         return Err(ControlReadError::Closed);
     }
     // The full body is in hand; a decode failure means an unknown message.
-    decode(body).map_err(|_| ControlReadError::Unknown)
+    decode::<CONTROL_MAX_LEN, _>(body).map_err(|_| ControlReadError::Unknown)
 }
 
 /// Reads one control frame from a receive stream.
@@ -223,7 +223,7 @@ pub async fn read_control(recv: &mut RecvStream) -> Result<ControlMessage, Contr
     }
     let mut body = vec![0u8; len];
     read_exact_or_closed(recv, &mut body).await?;
-    decode(&body).map_err(|_| ControlReadError::Unknown)
+    decode::<CONTROL_MAX_LEN, _>(&body).map_err(|_| ControlReadError::Unknown)
 }
 
 pub async fn write_control(
