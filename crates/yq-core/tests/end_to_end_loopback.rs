@@ -116,7 +116,8 @@ async fn clock_offset_stays_stable() {
 /// 五条慢写流（payload_len = 262144，分 16 块、块间 20ms）在 30ms 的
 /// frame_deadline 下必然全部迟到：3 秒后 `report.late == 5`，每条流被
 /// read_payload 的超时 STOP(0)，写端据此在 2 秒内得到信号（stopped()
-/// 返回，或 write_payload/finish 报 Err），各任务不 panic。
+/// 返回，或 write_payload/finish 报 Err），各任务不 panic。关键帧的
+/// 时限也配成 30ms，默认是 1 秒。
 #[tokio::test]
 async fn stopped_writer_finishes_cleanly() {
     let (remote, session) = connected_pair().await;
@@ -128,6 +129,10 @@ async fn stopped_writer_finishes_cleanly() {
         FakePresenter::default(),
         ReceiverConfig {
             frame_deadline: Duration::from_millis(30),
+            // 这五条慢流都是关键帧，默认等的是关键帧自己的 1 秒时限：这里
+            // 同样压到 30ms。本条测试钉的是被作废的流怎样收尾，与关键帧
+            // 的耐心无关
+            keyframe_deadline: Duration::from_millis(30),
             ..ReceiverConfig::default()
         },
     )
