@@ -10,9 +10,13 @@ pub mod capture_dxgi;
 #[cfg(windows)]
 pub mod capture_wgc;
 #[cfg(windows)]
+pub mod clipboard;
+#[cfg(windows)]
 pub mod color;
 #[cfg(windows)]
 pub mod decoder;
+#[cfg(windows)]
+pub mod dpapi;
 #[cfg(windows)]
 pub mod dpi;
 #[cfg(windows)]

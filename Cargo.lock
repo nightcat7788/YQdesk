@@ -8244,8 +8244,10 @@ name = "yq-platform-windows"
 version = "0.1.0"
 dependencies = [
  "i-slint-renderer-femtovg",
+ "iroh",
  "pollster",
  "slint",
+ "tempfile",
  "tokio",
  "tracing",
  "windows 0.101.0",
