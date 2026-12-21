@@ -19,10 +19,11 @@ windows = { workspace = true, features = [
     "Win32_System_Ole",
 ] }
 serde_json.workspace = true
+# `short_id` 的签名里有 `iroh::EndpointId`（`yq-core` 不重导出 iroh）。
+iroh.workspace = true
 
 [build-dependencies]
 slint-build.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-iroh.workspace = true

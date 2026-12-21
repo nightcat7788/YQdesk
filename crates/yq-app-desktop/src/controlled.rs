@@ -24,10 +24,12 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 
 use yq_core::media::send::{SenderConfig, SenderSnapshot, run_sender};
 use yq_core::platform::PlatformError;
-use yq_core::protocol::{Codec, DisplayInfo};
+use yq_core::protocol::{Codec, DisplayInfo, RejectReason, permission};
 use yq_core::ticket::{TICKET_TTL, Ticket, generate_token, new_ticket};
-use yq_core::transport::controlled::ControlledSession;
-use yq_core::transport::controlled::{AcceptError, AcceptOutcome, VideoOffer, accept_controller};
+use yq_core::transport::controlled::{
+    AUTHORIZE_TIMEOUT, AcceptError, AcceptOutcome, ConnectRequest, ControlledSession, Decision,
+    VideoOffer, accept_controller_with,
+};
 use yq_core::transport::endpoint::{EndpointConfig, NodeEndpoint, build_endpoint};
 
 use yq_platform_windows::gpu::{Gpu, pick_render_gpu};
@@ -35,10 +37,10 @@ use yq_platform_windows::media::{ControlledMedia, controlled_media};
 use yq_platform_windows::slint_ui::{UiGlobals, UiHandle, UiThread, spawn_ui_thread};
 
 use crate::ui::MainWindowHandle;
-use crate::{AppError, ControlledOpts};
+use crate::{AppError, AutoAccept, ControlledOpts};
 
-/// 剩余寿齿低于这个值就换新票据（`accept_controller` 的接受窗口是 30 s，
-/// 一张临近过期的票不该被继续挂出去）。
+/// 剩余寿齿低于这个值就换新票据（接受连接的窗口是 30 s，一张临近过期的票
+/// 不该被继续挂出去）。
 const RENEW_AHEAD: Duration = Duration::from_secs(120);
 
 /// 发送管线收尾等待的上界。
@@ -72,10 +74,37 @@ enum Request {
     Disconnect,
 }
 
+/// 界面线程投进授权提示通道的按钮答案。按钮只投递，不做别的事。
+#[derive(Debug)]
+enum PromptAnswer {
+    Control,
+    View,
+    Reject,
+}
+
+/// 按钮答案映射成核心的授权决定：拒绝就是 `Unauthorized`（与核心对无应答
+/// 的兜底一致）。
+fn answer_to_decision(answer: PromptAnswer) -> Decision {
+    match answer {
+        PromptAnswer::Control => Decision::Allow(permission::CONTROL),
+        PromptAnswer::View => Decision::Allow(permission::VIEW),
+        PromptAnswer::Reject => Decision::Reject(RejectReason::Unauthorized),
+    }
+}
+
+/// 授权提示答案通道的接收端。授权回调要求 `'static` 捕获，而通道要活过一
+/// 轮轮会话（接收端随第一个提示的 future 一起被消耗就会把通道关死），所以
+/// 接收端装进 `Arc<tokio::sync::Mutex>`：每轮提示独占访问，发送端始终在界
+/// 面线程的按钮回调手里。
+type PromptAnswers = Arc<tokio::sync::Mutex<mpsc::Receiver<PromptAnswer>>>;
+
 /// 被控端入口：建运行时、起界面、跑主循环。阻塞等待都不在异步线程上。
 pub fn run(opts: ControlledOpts) -> Result<(), AppError> {
     let gpu = pick_render_gpu()?;
     let (requests_tx, requests_rx) = mpsc::unbounded_channel::<Request>();
+    // 授权提示的按钮答案通道：发送端进界面线程的按钮回调，接收端随流程轮转。
+    let (prompt_tx, prompt_rx) = mpsc::channel::<PromptAnswer>(1);
+    let prompt_rx: PromptAnswers = Arc::new(tokio::sync::Mutex::new(prompt_rx));
     // “复制”按钮在界面线程上就地取票据文本；所有者每次换票都更新这个单元格。
     let current_ticket = Arc::new(Mutex::new(String::new()));
     let (window_tx, window_rx) = std::sync::mpsc::channel::<MainWindowHandle>();
@@ -86,7 +115,8 @@ pub fn run(opts: ControlledOpts) -> Result<(), AppError> {
             let requests_tx = requests_tx.clone();
             let current_ticket = Arc::clone(&current_ticket);
             move |_globals| {
-                build_ui(requests_tx, current_ticket, window_tx).map_err(|e| e.to_string())
+                build_ui(requests_tx, prompt_tx, current_ticket, window_tx)
+                    .map_err(|e| e.to_string())
             }
         },
         UI_START_TIMEOUT,
@@ -104,7 +134,7 @@ pub fn run(opts: ControlledOpts) -> Result<(), AppError> {
     let outcome = runtime.block_on(with_ui_teardown(
         &host,
         UI_TEARDOWN_BOUND,
-        flow(opts, &host, window, requests_rx, current_ticket),
+        flow(opts, &host, window, requests_rx, current_ticket, prompt_rx),
     ));
     // 运行时收尾不无限期等后台阻塞任务：等待期间开建的媒体构建可能还在
     // 跑（上限 crate::RUNTIME_SHUTDOWN_BOUND）。界面看护线程随进程结束。
@@ -119,6 +149,7 @@ async fn flow(
     window: MainWindowHandle,
     mut requests_rx: mpsc::UnboundedReceiver<Request>,
     current_ticket: Arc<Mutex<String>>,
+    prompt_rx: PromptAnswers,
 ) -> Result<(), AppError> {
     let node = build_endpoint(&EndpointConfig {
         relay: opts.relay.clone(),
@@ -153,7 +184,7 @@ async fn flow(
             return Err(AppError::Startup("内部错误：没有可用的票据".into()));
         };
 
-        // 接受一轮回合：永远停在 accept_controller 里或会话等待里，绝不空转。
+        // 接受一轮回合：永远停在 accept_round 里或会话等待里，绝不空转。
         let offer = VideoOffer {
             display: DisplayInfo {
                 display_id: opts.display,
@@ -177,8 +208,11 @@ async fn flow(
                 // 请求通道关了 = 界面线程没了；gone 分支随后也会触发。
                 None => return Ok(()),
             },
-            result = accept_controller(&node, current.token, offer, false) => result,
+            result = accept_round(&opts, &node, current.token, offer, &window, &prompt_rx) => result,
         };
+        // 授权回合结束（任何结果）都把提示收起来：set_prompting 走 dispatch，
+        // 在运行时线程上调没问题。
+        window.set_prompting(false);
 
         match outcome {
             Err(AcceptError::Timeout) => {
@@ -211,9 +245,16 @@ async fn flow(
             }
             Ok(AcceptOutcome::Session(session)) => {
                 window.set_status("已连接".into());
+                // 权限在应用层的体现：非 CONTROL 的会话一律只读（Task 14 据
+                // 此不接输入通道），明细行写明白。
+                let session_kind = if session.granted() == permission::CONTROL {
+                    "可控制会话"
+                } else {
+                    "只读会话"
+                };
                 window.set_detail(format!(
-                    "{}x{}  H.264  {} kbit/s  display {}",
-                    opts.width, opts.height, opts.bitrate_kbps, opts.display
+                    "{}x{}  H.264  {} kbit/s  display {}  {}",
+                    opts.width, opts.height, opts.bitrate_kbps, opts.display, session_kind
                 ));
                 let session = Arc::new(session);
                 // 控制器连上的此刻收下建好的媒体；构建失败在这里浮出——
@@ -246,6 +287,81 @@ async fn flow(
             }
         }
     }
+}
+
+/// 一轮接受连接：按 `auto_accept` 自动应答（只给基准和测试用），或把请求
+/// 摆到界面上等人回答。
+async fn accept_round(
+    opts: &ControlledOpts,
+    node: &NodeEndpoint,
+    token: [u8; 32],
+    offer: VideoOffer,
+    window: &MainWindowHandle,
+    prompt_rx: &PromptAnswers,
+) -> Result<AcceptOutcome, AcceptError> {
+    match opts.auto_accept {
+        // 基准与测试：自动允许所请求的权限（核心会钳到请求，见 Decision::Allow）。
+        AutoAccept::Control => {
+            accept_controller_with(node, token, offer, false, |request| async move {
+                Decision::Allow(request.requested)
+            })
+            .await
+        }
+        // 基准与测试：自动只允许观看。
+        AutoAccept::View => {
+            accept_controller_with(node, token, offer, false, |_| async {
+                Decision::Allow(permission::VIEW)
+            })
+            .await
+        }
+        // 默认：弹提示等人点。回调要求 'static，窗口句柄和接收端都按值搬进去。
+        AutoAccept::Off => {
+            let window = window.clone();
+            let prompt_rx = Arc::clone(prompt_rx);
+            accept_controller_with(node, token, offer, false, move |request| {
+                prompt(window, request, prompt_rx)
+            })
+            .await
+        }
+    }
+}
+
+/// 把一次连接请求摆到界面上等人回答。核心那边在 [`AUTHORIZE_TIMEOUT`] 后
+/// 自己按拒绝收尾；这里早 1 秒放弃，保证界面先于握手结果安静下来。
+async fn prompt(
+    window: MainWindowHandle,
+    request: ConnectRequest,
+    prompt_rx: PromptAnswers,
+) -> Decision {
+    // 排空迟到的旧答案：只有这次提示弹出的回答作数。
+    while prompt_rx.lock().await.try_recv().is_ok() {}
+    let requested = if request.requested == permission::CONTROL {
+        "可控制"
+    } else {
+        "只读"
+    };
+    window.set_prompt_text(format!(
+        "来源：{}\n请求的权限：{}",
+        short_id(&request.remote),
+        requested
+    ));
+    window.set_prompting(true);
+    let answer = {
+        let mut rx = prompt_rx.lock().await;
+        tokio::time::timeout(AUTHORIZE_TIMEOUT - Duration::from_secs(1), rx.recv()).await
+    };
+    match answer {
+        Ok(Some(answer)) => answer_to_decision(answer),
+        // 超时（或提示通道关闭）按拒绝处理：与核心对无应答的兜底一致。
+        _ => Decision::Reject(RejectReason::Unauthorized),
+    }
+}
+
+/// 对方节点公钥的缩写：十六进制形式的前 8 位加“…”加后 4 位。只有授权提示
+/// 用它（主控端的公钥告警显示的是两个完整的公钥）。
+fn short_id(id: &iroh::EndpointId) -> String {
+    let full = id.to_string();
+    format!("{}…{}", &full[..8], &full[full.len() - 4..])
 }
 
 /// 在途媒体构建任务（一轮 spawn_blocking）。流程的任何退出路径（窗口关
@@ -391,9 +507,11 @@ fn ticket_remaining(ticket: &Ticket) -> Duration {
     Duration::from_millis(ticket.expires_unix_ms.saturating_sub(now_ms))
 }
 
-/// 在界面线程上建主窗口：注册三个按钮回调并显示。按钮只发请求；复制就地做。
+/// 在界面线程上建主窗口：注册按钮回调并显示。按钮只发请求（票据按钮进请
+/// 求通道，提示按钮进提示通道）；复制就地做。
 fn build_ui(
     requests_tx: UnboundedSender<Request>,
+    prompt_tx: mpsc::Sender<PromptAnswer>,
     current_ticket: Arc<Mutex<String>>,
     window_tx: std::sync::mpsc::Sender<MainWindowHandle>,
 ) -> Result<Box<dyn UiHandle>, std::string::String> {
@@ -406,6 +524,18 @@ fn build_ui(
     let tx = requests_tx.clone();
     window.on_disconnect(move || {
         let _ = tx.send(Request::Disconnect);
+    });
+    // 提示的三个按钮只把答案投进通道（容量 1，迟到答案由下一次提示排空）。
+    let tx = prompt_tx.clone();
+    window.on_allow_control(move || {
+        let _ = tx.try_send(PromptAnswer::Control);
+    });
+    let tx = prompt_tx.clone();
+    window.on_allow_view(move || {
+        let _ = tx.try_send(PromptAnswer::View);
+    });
+    window.on_reject(move || {
+        let _ = prompt_tx.try_send(PromptAnswer::Reject);
     });
     let ticket_cell = Arc::clone(&current_ticket);
     let ticket_window = window.clone();
@@ -611,4 +741,34 @@ impl UiHandle for NoCleanup {
 /// 锁互斥量，毒化时取回内部值（与仓库其他地方一致的处理）。
 pub(crate) fn lock_shared<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_id_keeps_the_ends_of_the_key() {
+        let id = iroh::SecretKey::generate().public();
+        let full = id.to_string();
+        let short = short_id(&id);
+        assert_eq!(short, format!("{}…{}", &full[..8], &full[full.len() - 4..]));
+        assert_eq!(short.len(), 8 + '…'.len_utf8() + 4);
+    }
+
+    #[test]
+    fn prompt_answers_map_to_decisions() {
+        assert_eq!(
+            answer_to_decision(PromptAnswer::Control),
+            Decision::Allow(permission::CONTROL)
+        );
+        assert_eq!(
+            answer_to_decision(PromptAnswer::View),
+            Decision::Allow(permission::VIEW)
+        );
+        assert_eq!(
+            answer_to_decision(PromptAnswer::Reject),
+            Decision::Reject(RejectReason::Unauthorized)
+        );
+    }
 }
