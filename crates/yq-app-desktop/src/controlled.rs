@@ -67,6 +67,20 @@ const WATCH_POLL: Duration = Duration::from_millis(200);
 /// 等待连接时的明细提示。
 const WAITING_DETAIL: &str = "把票据发给主控端；连接结束后票据会自动更换";
 
+/// 等待主控端时的明细行。节点密钥换过（Task 6 的 `replaced_unreadable`）时
+/// 第一行说明身份变了——这一次运行里，记着旧公钥的主控端都会弹出告警。
+/// 分成两行：明细行是不带 `wrap` 的单行 `Text`，一行长字会在窗口边缘被截
+/// 断，`\n` 给出的第二行由布局自己撑开。
+fn waiting_detail(identity_changed: bool) -> String {
+    if identity_changed {
+        format!(
+            "节点密钥读不出来，已换成新的：这台机器的身份变了，主控端会提示。\n{WAITING_DETAIL}"
+        )
+    } else {
+        WAITING_DETAIL.to_owned()
+    }
+}
+
 /// 界面线程发给所有者的按钮请求。
 #[derive(Debug)]
 enum Request {
@@ -162,12 +176,12 @@ async fn flow(
     prompt_rx: PromptAnswers,
 ) -> Result<(), AppError> {
     // 节点私钥：数据目录下的 node.key（Task 6 的规则：读不出来先挪开再换
-    // 新；换了身份，明细行必须告诉用户）。
+    // 新）。换了身份，等待主控端时的明细第一行就说明它——这一次运行里，
+    // 记着旧公钥的主控端都会弹出告警。
     let node_key = load_node_key()?;
-    if node_key.replaced_unreadable {
+    let identity_changed = node_key.replaced_unreadable;
+    if identity_changed {
         tracing::warn!("节点密钥读不出来，已换成新的：这台机器的身份变了");
-        window
-            .set_detail("节点密钥读不出来，已换成新的：这台机器的身份变了，主控端会提示。".into());
     }
     let node = build_endpoint(&EndpointConfig {
         relay: opts.relay.clone(),
@@ -179,7 +193,7 @@ async fn flow(
     .map_err(|e| AppError::Startup(format!("建立端点：{e}")))?;
 
     window.set_status("等待主控端连接".into());
-    window.set_detail(WAITING_DETAIL.into());
+    window.set_detail(waiting_detail(identity_changed));
 
     let mut gone = host.gone();
     // None 表示“下一轮必须换新票”（启动、重新生成、断开之后）。
@@ -295,7 +309,7 @@ async fn flow(
                     Ok(StreamEnd::UiGone) => return Ok(()),
                     Ok(StreamEnd::Continue) => {
                         window.set_status("等待主控端连接".into());
-                        window.set_detail(WAITING_DETAIL.into());
+                        window.set_detail(waiting_detail(identity_changed));
                         // 断开后换新票据（重新打印 TICKET）；下一轮顶部会
                         // 起一轮新的构建。
                         ticket = None;
@@ -831,5 +845,18 @@ mod tests {
             answer_to_decision(PromptAnswer::Reject),
             Decision::Reject(RejectReason::Unauthorized)
         );
+    }
+
+    #[test]
+    fn the_waiting_detail_carries_the_identity_notice() {
+        let notice = waiting_detail(true);
+        assert!(
+            notice.starts_with("节点密钥读不出来，已换成新的：这台机器的身份变了"),
+            "第一行必须是身份变化的说明：{notice}"
+        );
+        // 明细行是不带 wrap 的单行 Text：第二行就是普通的等待提示。
+        let second = notice.split_once('\n').expect("通知与等待提示分两行").1;
+        assert_eq!(second, WAITING_DETAIL, "第二行必须是普通的等待提示");
+        assert_eq!(waiting_detail(false), WAITING_DETAIL);
     }
 }
