@@ -78,6 +78,15 @@ const MAX_UNKNOWN_HELLOS: u32 = 3;
 /// Queue capacity for both control directions (see [`ControlledSession`]).
 const CONTROL_QUEUE: usize = 64;
 
+/// How long [`ControlledSession::next_incoming`] waits for a stream's kind
+/// byte — the same few-seconds bound the controller's uni dispatcher puts on
+/// its header reads (see `controller::HEADER_READ_TIMEOUT`). iroh only
+/// surfaces a stream once data has arrived, so a peer that opens a stream
+/// and sends nothing never even gets here; the bound is symmetry, so a
+/// future transport that surfaces streams earlier cannot park the incoming
+/// loop on one silent stream.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// What the controlled side is offering to stream.
 ///
 /// The brief lists `Copy` among the derives, but `DisplayInfo` (Task 2's
@@ -388,7 +397,14 @@ async fn accept_inner(
 
     let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE);
     let (broadcast_tx, _) = broadcast::channel(CONTROL_QUEUE);
-    tokio::spawn(read_task(recv, control_tx.clone(), broadcast_tx.clone()));
+    let refused = Arc::new(AtomicU64::new(0));
+    tokio::spawn(read_task(
+        recv,
+        control_tx.clone(),
+        broadcast_tx.clone(),
+        granted,
+        Arc::clone(&refused),
+    ));
     tokio::spawn(write_task(control_rx, send));
 
     Ok(AcceptOutcome::Session(ControlledSession {
@@ -401,7 +417,7 @@ async fn accept_inner(
         granted,
         control_tx,
         broadcast_tx,
-        refused: AtomicU64::new(0),
+        refused,
     }))
 }
 
@@ -505,11 +521,17 @@ fn tokens_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
 }
 
 /// Control receive loop: answers `Ping` immediately and fans everything else
-/// out to subscribers. Ends with a log line on any stream error.
+/// out to subscribers. A session whose grant is not
+/// [`permission::CONTROL`] does not broadcast `SetClipboardSync` — the
+/// generic control path must not become the way around the core's
+/// view-only refusals — and counts the message with the refused streams.
+/// Ends with a log line on any stream error.
 async fn read_task(
     mut recv: RecvStream,
     control_tx: mpsc::Sender<ControlMessage>,
     broadcast_tx: broadcast::Sender<ControlMessage>,
+    granted: u8,
+    refused: Arc<AtomicU64>,
 ) {
     loop {
         match read_control(&mut recv).await {
@@ -527,6 +549,13 @@ async fn read_task(
             }
             // Send errors only mean nobody subscribed; keep reading.
             Ok(msg) => {
+                if granted != permission::CONTROL
+                    && matches!(msg, ControlMessage::SetClipboardSync { .. })
+                {
+                    warn!("a view-only controller sent SetClipboardSync; refusing it");
+                    refused.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 let _ = broadcast_tx.send(msg);
             }
             // Undecodable bodies are newer/unknown messages; skip them.
@@ -573,8 +602,10 @@ pub struct ControlledSession {
     /// Fan-out of incoming control messages, filled by the reader task.
     broadcast_tx: broadcast::Sender<ControlMessage>,
     /// Streams [`next_incoming`](Self::next_incoming) stopped instead of
-    /// handing out: view-only input/clipboard streams and unknown kinds.
-    refused: AtomicU64,
+    /// handing out — view-only input/clipboard streams and unknown kinds —
+    /// plus the `SetClipboardSync` messages the read task refuses for a
+    /// view-only session. Shared with the read task behind an `Arc`.
+    refused: Arc<AtomicU64>,
 }
 
 impl ControlledSession {
@@ -625,6 +656,15 @@ impl ControlledSession {
     /// way. A connection error means the connection is finished, reported
     /// as `Ok(None)`.
     pub async fn next_incoming(&self) -> Result<Option<Incoming>, SessionError> {
+        self.next_incoming_within(HEADER_READ_TIMEOUT).await
+    }
+
+    /// [`next_incoming`](Self::next_incoming) with the kind byte's read bound
+    /// injectable (tests use a short one), in the file's `_within` style.
+    async fn next_incoming_within(
+        &self,
+        header_timeout: Duration,
+    ) -> Result<Option<Incoming>, SessionError> {
         loop {
             let mut recv = match self.conn.accept_uni().await {
                 Ok(recv) => recv,
@@ -632,11 +672,19 @@ impl ControlledSession {
                 Err(_) => return Ok(None),
             };
             let mut kind = [0u8; 1];
-            // A stream that ends before its kind byte carries nothing; skip.
-            // (iroh's accept_uni only returns once data has arrived, so the
-            // kind byte is normally always there.)
-            if recv.read_exact(&mut kind).await.is_err() {
-                continue;
+            match tokio::time::timeout(header_timeout, recv.read_exact(&mut kind)).await {
+                Ok(Ok(())) => {}
+                // A stream that ends before its kind byte carries nothing; skip.
+                // (iroh's accept_uni only returns once data has arrived, so the
+                // kind byte is normally always there.)
+                Ok(Err(_)) => continue,
+                // The kind byte stalled: stop the stream and skip it, so one
+                // silent stream cannot park the incoming loop.
+                Err(_) => {
+                    warn!("a stream never delivered its kind byte; skipping it");
+                    let _ = recv.stop(0u32.into());
+                    continue;
+                }
             }
             let is_input = kind[0] == StreamKind::Input as u8;
             let is_clipboard = kind[0] == StreamKind::Clipboard as u8;
@@ -665,8 +713,10 @@ impl ControlledSession {
 
     /// How many streams [`next_incoming`](Self::next_incoming) stopped
     /// instead of handing out — input and clipboard streams of a view-only
-    /// session, plus unknown stream kinds. Each count is one time the
-    /// controller did not stick to what was granted; for logging and stats.
+    /// session, plus unknown stream kinds — and how many `SetClipboardSync`
+    /// messages the read task refused for a view-only session. Each count is
+    /// one time the controller did not stick to what was granted; for
+    /// logging and stats.
     pub fn refused_streams(&self) -> u64 {
         self.refused.load(Ordering::Relaxed)
     }
@@ -746,6 +796,11 @@ impl ControlledSession {
     /// path mirroring the controller's `send_raw_datagram` (the product
     /// input channel reads datagrams inside `run_input`). `None` once the
     /// connection ended.
+    ///
+    /// Hidden from the docs and not part of the session's real API: a caller
+    /// that uses it races `run_input`'s datagram reader for the same
+    /// datagrams. Nothing outside `yq-core` uses it.
+    #[doc(hidden)]
     pub async fn read_raw_datagram(&self) -> Option<Bytes> {
         self.conn.read_datagram().await.ok()
     }
@@ -795,5 +850,100 @@ fn stopped_error(e: StoppedError) -> SessionError {
     match e {
         StoppedError::ConnectionLost(_) => SessionError::Closed,
         e => SessionError::Write(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{ALPN, Capabilities, Codec, InputEvent, InputKind, write_input};
+    use crate::transport::{EndpointConfig, build_endpoint};
+
+    /// 一条授予 CONTROL 的最小会话：字段都在本模块可见，直接构造，省去整
+    /// 套握手——这里只测 `next_incoming` 的取流循环。
+    fn test_session(endpoint: Endpoint, conn: Connection) -> ControlledSession {
+        let (control_tx, _control_rx) = mpsc::channel(CONTROL_QUEUE);
+        let (broadcast_tx, _) = broadcast::channel(CONTROL_QUEUE);
+        ControlledSession {
+            endpoint,
+            conn,
+            capabilities: Capabilities {
+                codecs: vec![Codec::H264.as_u8()],
+                max_width: 3840,
+                max_height: 2160,
+            },
+            permission: permission::CONTROL,
+            granted: permission::CONTROL,
+            control_tx,
+            broadcast_tx,
+            refused: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// 一条没交出 kind 字节的流：iroh 只在数据到了之后才让 accept_uni 浮出
+    /// 流，所以"发了一半停住"对一字节的 kind 读根本到不了——零字节收尾是
+    /// iroh 让一条流不交 kind 字节就浮出的唯一办法。真正的停走上限分支在
+    /// iroh 1.7 上没有任何对端能触发（探测过：静默开流根本不浮出；浮出即
+    /// 有数据，一字节读立即满足），这个上限是对称的防御，为的是传输层将来
+    /// 改了行为也不至于让一条流卡住取流循环。
+    #[tokio::test]
+    async fn a_stream_that_never_delivers_its_kind_byte_does_not_block_the_next() {
+        let peer = build_endpoint(&EndpointConfig {
+            bind: Some("127.0.0.1:0".parse().unwrap()),
+            accept: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mine = build_endpoint(&EndpointConfig {
+            bind: Some("127.0.0.1:0".parse().unwrap()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let addr = peer.addr.clone();
+        // 先挂 accept 任务再连：iroh 只在有任务轮询 accept() 时推进入站握手。
+        let acceptor = tokio::spawn({
+            let peer = peer.clone();
+            async move {
+                let incoming = peer.endpoint.accept().await.unwrap();
+                let accepting = incoming.accept().unwrap();
+                accepting.await.unwrap()
+            }
+        });
+        let conn = mine.endpoint.connect(addr, ALPN).await.unwrap();
+        let peer_conn = acceptor.await.unwrap();
+        // 第一条流：零字节收尾，不交 kind 字节。
+        let mut empty = peer_conn.open_uni().await.unwrap();
+        empty.finish().unwrap();
+        // 第二条流：一条完整的输入流。
+        let mut stream = peer_conn.open_uni().await.unwrap();
+        stream.write_all(&[StreamKind::Input as u8]).await.unwrap();
+        write_input(
+            &mut stream,
+            &InputEvent {
+                seq: 1,
+                t_ns: 1,
+                kind: InputKind::KeyDown {
+                    scan: 0x1E,
+                    extended: false,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let session = Arc::new(test_session(mine.endpoint.clone(), conn));
+        let incoming = tokio::time::timeout(
+            Duration::from_secs(2),
+            session.next_incoming_within(Duration::from_millis(200)),
+        )
+        .await
+        .expect("next_incoming did not return within 2s")
+        .expect("next_incoming failed");
+        assert!(
+            matches!(incoming, Some(Incoming::Input(_))),
+            "the empty stream blocked the real one: {incoming:?}"
+        );
+        assert_eq!(session.refused_streams(), 0);
     }
 }

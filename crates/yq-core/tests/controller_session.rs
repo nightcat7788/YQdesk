@@ -112,6 +112,58 @@ async fn connect_via_ticket_gets_welcome_and_streams_video() {
     assert!(session.next_frame_stream().await.unwrap().is_none());
 }
 
+/// 裸对端用 v1 `Welcome` 的字节回答 v2 `Hello`：主控端必须报版本错误。
+/// （被控端方向的 v1 `Hello` 由 controlled_session 的
+/// `version_1_hello_is_rejected_with_version` 钉死，这里是反方向。）
+#[tokio::test]
+async fn version_1_welcome_is_refused_with_a_version_error() {
+    let (controlled, controller) = build_pair().await;
+    let addr = controlled.addr.clone();
+    // 裸对端：答完 Authorizing，再发一条 version = 1 的 Welcome。
+    let responder = tokio::spawn(async move {
+        let incoming = controlled.endpoint.accept().await.unwrap();
+        let accepting = incoming.accept().unwrap();
+        let conn = accepting.await.unwrap();
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        assert!(matches!(
+            read_control(&mut recv).await.unwrap(),
+            ControlMessage::Hello { .. }
+        ));
+        write_control(&mut send, &ControlMessage::Authorizing)
+            .await
+            .unwrap();
+        write_control(
+            &mut send,
+            &ControlMessage::Welcome {
+                version: 1,
+                display: DisplayInfo {
+                    display_id: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+                codec: Codec::H264.as_u8(),
+                width: 1920,
+                height: 1080,
+                granted: permission::VIEW,
+            },
+        )
+        .await
+        .unwrap();
+        // 写完别急着丢端点：句柄一掉，没打包出去的答复跟着被丢。主控端
+        // 读完版本错误就会关连接，等它关（有限时间）再收尾。
+        let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+    });
+    let ticket = new_ticket(addr, TOKEN, TICKET_TTL).unwrap();
+    let err = connect_controller(&controller, &ticket, test_caps(), permission::CONTROL, None)
+        .await
+        .unwrap_err();
+    responder.await.unwrap();
+    assert!(
+        matches!(&err, ConnectError::Handshake(msg) if msg.contains("version 1")),
+        "a v1 Welcome must be refused with the version error: {err:?}"
+    );
+}
+
 #[tokio::test]
 async fn second_controller_is_told_busy() {
     let (controlled, controller) = build_pair().await;

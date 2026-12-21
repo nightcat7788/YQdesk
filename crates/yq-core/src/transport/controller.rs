@@ -91,6 +91,20 @@ const FRAME_QUEUE: usize = 64;
 /// queue is dropped: the clipboard must never hold up video.
 const CLIPBOARD_QUEUE: usize = 16;
 
+/// How long the uni dispatcher waits for one stream's header bytes — the
+/// kind byte, or a video frame's header. Headers are tiny, so a few seconds
+/// is far more than any live sender needs, and short enough that one silent
+/// stream cannot park stream routing for more than that.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the spawned clipboard reader may spend on one whole clipboard
+/// message. A legitimate message can be a megabyte ([`CLIPBOARD_MAX_LEN`])
+/// on a slow link, so this must be generous — about a minute — or a real
+/// message would be cut in half; a total bound is wrong for the tiny headers
+/// above precisely because they are tiny, and right here only because it is
+/// generous.
+const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Two mouse moves less than this far apart are coalesced into the latest
 /// one; a coalesced move goes out at `last_move_sent + MOVE_COALESCE` at the
 /// earliest, so a stream of moves paces itself to one per window.
@@ -514,13 +528,47 @@ async fn clock_task(control_tx: mpsc::Sender<ControlMessage>) {
 /// [`next_frame_stream`](ControllerSession::next_frame_stream)'s queue,
 /// clipboard messages to
 /// [`next_clipboard`](ControllerSession::next_clipboard)'s queue, and every
-/// other kind stopped and skipped. `accept_uni` failing means the connection
-/// is finished: the task ends, its senders drop with it, and both queues
-/// report `None` from then on.
+/// other kind stopped and skipped. Header reads are bounded by
+/// [`HEADER_READ_TIMEOUT`] and a clipboard message is read by its own spawned
+/// task under [`CLIPBOARD_READ_TIMEOUT`], so one silent stream cannot park
+/// stream routing (see [`uni_dispatcher_within`]). `accept_uni` failing means
+/// the connection is finished: the task ends, its senders drop with it, and
+/// both queues report `None` from then on.
 async fn uni_dispatcher(
     conn: Connection,
     frame_tx: mpsc::Sender<FrameStream>,
     clipboard_tx: mpsc::Sender<ClipboardMessage>,
+) {
+    uni_dispatcher_within(
+        conn,
+        frame_tx,
+        clipboard_tx,
+        HEADER_READ_TIMEOUT,
+        CLIPBOARD_READ_TIMEOUT,
+    )
+    .await
+}
+
+/// [`uni_dispatcher`] with both read bounds injectable (tests use short
+/// ones), in the file's `_within` style.
+///
+/// Every read is bounded so a peer that opens a stream and falls silent
+/// cannot park stream routing: the kind byte and a video frame's header get
+/// the short header bound (they are tiny — a few seconds is generous for
+/// them), while a clipboard message is handed to a spawned reader with a
+/// generous total bound (a megabyte on a slow link must complete). On expiry
+/// the stream is stopped, a `warn!` names it, and the dispatcher goes on to
+/// the next stream. Skipping cannot desynchronise anything: each frame and
+/// each clipboard message is its own stream, so the next stream always
+/// starts at its own kind byte. A spawned reader parked on a stalled peer
+/// ends at its bound, and earlier still when the session ends and the
+/// connection closes under the read — it cannot outlive either.
+async fn uni_dispatcher_within(
+    conn: Connection,
+    frame_tx: mpsc::Sender<FrameStream>,
+    clipboard_tx: mpsc::Sender<ClipboardMessage>,
+    header_timeout: Duration,
+    clipboard_timeout: Duration,
 ) {
     loop {
         let mut recv = match conn.accept_uni().await {
@@ -529,15 +577,31 @@ async fn uni_dispatcher(
             Err(_) => return,
         };
         let mut kind = [0u8; 1];
-        // A stream that ends before its kind byte carries nothing; skip.
-        if recv.read_exact(&mut kind).await.is_err() {
-            continue;
+        // A stream that ends before its kind byte carries nothing; skip. (A
+        // stream that never sends anything never surfaces in `accept_uni`,
+        // so this read is bounded for symmetry with the header read below.)
+        match tokio::time::timeout(header_timeout, recv.read_exact(&mut kind)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => continue,
+            Err(_) => {
+                warn!("a stream never delivered its kind byte; skipping it");
+                let _ = recv.stop(0u32.into());
+                continue;
+            }
         }
         if kind[0] == StreamKind::Video as u8 {
             let mut bytes = [0u8; FRAME_HEADER_LEN];
-            if recv.read_exact(&mut bytes).await.is_err() {
-                warn!("a video stream ended before its frame header");
-                continue;
+            match tokio::time::timeout(header_timeout, recv.read_exact(&mut bytes)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    warn!("a video stream ended before its frame header");
+                    continue;
+                }
+                Err(_) => {
+                    warn!("a video stream stalled before its frame header; skipping it");
+                    let _ = recv.stop(0u32.into());
+                    continue;
+                }
             }
             let header = match FrameHeader::decode(&bytes) {
                 Ok(header) => header,
@@ -566,22 +630,39 @@ async fn uni_dispatcher(
                 return;
             }
         } else if kind[0] == StreamKind::Clipboard as u8 {
-            match read_clipboard(&mut recv).await {
-                Ok(msg) => match clipboard_tx.try_send(msg) {
-                    Ok(()) => {}
-                    // The session (and with it the queue) is gone.
-                    Err(mpsc::error::TrySendError::Closed(_)) => return,
-                    // Queue full: drop the message instead of waiting —
-                    // the clipboard must never hold up video.
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        warn!("the clipboard queue is full; dropping a message");
+            // One spawned reader per clipboard message: while it reads, the
+            // dispatcher goes on accepting streams, so a slow message cannot
+            // park stream routing. It ends at `clipboard_timeout` — a whole
+            // message may be a megabyte on a slow link, so that bound is
+            // generous — or earlier, when the session ends and the stream
+            // errors under the read; it cannot outlive either.
+            let clipboard_tx = clipboard_tx.clone();
+            tokio::spawn(async move {
+                match tokio::time::timeout(clipboard_timeout, read_clipboard(&mut recv)).await {
+                    Ok(Ok(msg)) => match clipboard_tx.try_send(msg) {
+                        Ok(()) => {}
+                        // The session (and with it the queue) is gone; the
+                        // task's last expression ends it.
+                        Err(mpsc::error::TrySendError::Closed(_)) => {}
+                        // Queue full: drop the message instead of waiting —
+                        // the clipboard must never hold up video.
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            warn!("the clipboard queue is full; dropping a message");
+                        }
+                    },
+                    Ok(Err(e)) => {
+                        warn!(error = %e, "reading a clipboard message failed");
+                        let _ = recv.stop(0u32.into());
                     }
-                },
-                Err(e) => {
-                    warn!(error = %e, "reading a clipboard message failed");
-                    let _ = recv.stop(0u32.into());
+                    Err(_) => {
+                        warn!(
+                            "a clipboard message did not arrive whole within \
+                             {clipboard_timeout:?}; stopping its stream"
+                        );
+                        let _ = recv.stop(0u32.into());
+                    }
                 }
-            }
+            });
         } else {
             debug!(kind = kind[0], "stopping a stream of an unknown kind");
             let _ = recv.stop(0u32.into());
@@ -593,9 +674,11 @@ async fn uni_dispatcher(
 /// [`InputSender`]'s queue onto it. Absolute mouse moves go as datagrams
 /// when `moves_on_datagrams` is set and as stream frames otherwise; moves
 /// less than [`MOVE_COALESCE`] apart are coalesced into the latest one. Any
-/// other event first flushes a pending move (so the stream keeps event
-/// order), then goes out itself; `ReleaseAll` throws the pending move away
-/// instead of flushing it and goes out at once.
+/// other event first flushes a pending move, then goes out itself — that
+/// keeps the stream in event order only while moves travel on the stream
+/// too; with moves on datagrams the two paths race, and the controlled
+/// side's stale rule drops whichever older move lands late. `ReleaseAll`
+/// throws the pending move away instead of flushing it and goes out at once.
 ///
 /// Exit paths: the connection ends (`conn.closed()` — dropping the queue
 /// makes every [`InputSender::send`] report [`SessionError::Closed`]), a
@@ -633,6 +716,10 @@ async fn input_writer(
                             Some(sent) => now.duration_since(sent) >= MOVE_COALESCE,
                         };
                         if due {
+                            // The newer move supersedes the older one: a move
+                            // sent here must not be followed by the stale
+                            // pending move going out later — out of order.
+                            pending = None;
                             if send_move(
                                 &event,
                                 &mut send,
@@ -661,7 +748,10 @@ async fn input_writer(
                         }
                     } else {
                         // Keep the stream in event order: the held move goes
-                        // out before the event that follows it.
+                        // out before the event that follows it. (True while
+                        // moves travel on this stream; with moves on
+                        // datagrams the paths race, and the controlled side's
+                        // stale rule drops the older move.)
                         if let Some(moved) = pending.take() {
                             if send_move(
                                 &moved,
@@ -1114,4 +1204,214 @@ pub enum FrameReadError {
     Closed,
     #[error("read failed: {0}")]
     Read(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{Codec, FLAG_KEYFRAME, encode_clipboard};
+    use crate::transport::{EndpointConfig, build_endpoint};
+
+    /// 一对回环连接：`peer` 是发流的远端（测试手里握着它的发送端），
+    /// `conn` 上挂被测的分派任务。两个端点都必须活在测试作用域里——掉了
+    /// 最后一个句柄，端点就关了，连接也跟着断。
+    async fn loopback_pair() -> (Connection, NodeEndpoint, NodeEndpoint, Connection) {
+        let peer = build_endpoint(&EndpointConfig {
+            bind: Some("127.0.0.1:0".parse().unwrap()),
+            accept: true,
+            ..Default::default()
+        })
+        .await
+        .expect("test: binding the peer endpoint");
+        let mine = build_endpoint(&EndpointConfig {
+            bind: Some("127.0.0.1:0".parse().unwrap()),
+            ..Default::default()
+        })
+        .await
+        .expect("test: binding the dispatcher endpoint");
+        let addr = peer.addr.clone();
+        // 先挂 accept 任务再连：iroh 只在有任务轮询 accept() 时推进入站握手。
+        let acceptor = tokio::spawn({
+            let peer = peer.clone();
+            async move {
+                let incoming = peer.endpoint.accept().await.unwrap();
+                let accepting = incoming.accept().unwrap();
+                accepting.await.unwrap()
+            }
+        });
+        let conn = mine
+            .endpoint
+            .connect(addr, ALPN)
+            .await
+            .expect("test: the loopback connect failed");
+        let peer_conn = acceptor.await.unwrap();
+        (conn, mine, peer, peer_conn)
+    }
+
+    fn frame_header(seq: u64, payload_len: u32) -> FrameHeader {
+        FrameHeader {
+            seq,
+            capture_ns: seq,
+            codec: Codec::H264.as_u8(),
+            flags: FLAG_KEYFRAME,
+            display_id: 0,
+            width: 1920,
+            height: 1080,
+            payload_len,
+        }
+    }
+
+    /// 在 peer 连接上开一条完整的视频流：kind 字节、帧头、一字节负载。
+    async fn push_video(peer: &Connection, seq: u64) {
+        let mut send = peer.open_uni().await.unwrap();
+        send.write_all(&[StreamKind::Video as u8]).await.unwrap();
+        send.write_all(&frame_header(seq, 1).encode())
+            .await
+            .unwrap();
+        send.write_all(&[seq as u8]).await.unwrap();
+        send.finish().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stalled_clipboard_stream_is_stopped_at_the_bound_and_video_flows() {
+        let (conn, _mine, _peer, peer_conn) = loopback_pair().await;
+        let (frame_tx, mut frame_rx) = mpsc::channel(4);
+        let (clipboard_tx, mut clipboard_rx) = mpsc::channel(4);
+        tokio::spawn(uni_dispatcher_within(
+            conn,
+            frame_tx,
+            clipboard_tx,
+            Duration::from_millis(200),
+            Duration::from_millis(400),
+        ));
+        // 坏流：剪贴板 kind 字节之后一个字节也不来。
+        let mut stalled = peer_conn.open_uni().await.unwrap();
+        stalled
+            .write_all(&[StreamKind::Clipboard as u8])
+            .await
+            .unwrap();
+        // 好流：一帧完整的视频，坏流停着也必须照常到位。
+        push_video(&peer_conn, 7).await;
+        let frame = tokio::time::timeout(Duration::from_secs(2), frame_rx.recv())
+            .await
+            .expect("video stalled behind a stalled clipboard stream")
+            .expect("the frame queue closed");
+        assert_eq!(frame.header.seq, 7);
+        // 剪贴板上限（测试里 400 ms）到点：坏流被停掉，通道里什么都没有。
+        let stopped = tokio::time::timeout(Duration::from_secs(2), stalled.stopped())
+            .await
+            .expect("waiting for the stalled stream's stop failed")
+            .expect("the connection ended");
+        assert!(
+            stopped.is_some(),
+            "the stalled stream was not stopped at the bound"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), clipboard_rx.recv())
+                .await
+                .is_err(),
+            "the stalled clipboard stream produced a message"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_video_stream_whose_header_stalls_is_skipped_and_the_next_is_routed() {
+        let (conn, _mine, _peer, peer_conn) = loopback_pair().await;
+        let (frame_tx, mut frame_rx) = mpsc::channel(4);
+        // 队列的接收端要活着：掉接收端会让 try_send 报 Closed。
+        let (clipboard_tx, _clipboard_rx) = mpsc::channel(4);
+        tokio::spawn(uni_dispatcher_within(
+            conn,
+            frame_tx,
+            clipboard_tx,
+            Duration::from_millis(200),
+            Duration::from_secs(60),
+        ));
+        // 坏流：video kind 字节之后帧头永远不来。
+        let mut stalled = peer_conn.open_uni().await.unwrap();
+        stalled.write_all(&[StreamKind::Video as u8]).await.unwrap();
+        // 好流：又一帧完整的视频。
+        push_video(&peer_conn, 8).await;
+        let frame = tokio::time::timeout(Duration::from_secs(2), frame_rx.recv())
+            .await
+            .expect("a stalled frame header parked the dispatcher")
+            .expect("the frame queue closed");
+        assert_eq!(frame.header.seq, 8);
+        // 帧头上限（测试里 200 ms）到点：坏流被停掉。
+        let stopped = tokio::time::timeout(Duration::from_secs(2), stalled.stopped())
+            .await
+            .expect("waiting for the stalled stream's stop failed")
+            .expect("the connection ended");
+        assert!(
+            stopped.is_some(),
+            "the stalled stream was not stopped at the bound"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_large_clipboard_message_still_arrives_whole() {
+        let (conn, _mine, _peer, peer_conn) = loopback_pair().await;
+        let (frame_tx, mut frame_rx) = mpsc::channel(4);
+        let (clipboard_tx, mut clipboard_rx) = mpsc::channel(4);
+        tokio::spawn(uni_dispatcher_within(
+            conn,
+            frame_tx,
+            clipboard_tx,
+            Duration::from_millis(200),
+            Duration::from_secs(10),
+        ));
+        // 300 KB 的正经消息：上限内、远超头部大小，必须一字不少地到达。
+        let text = "x".repeat(300_000);
+        let msg = ClipboardMessage::Text(text.clone());
+        let frame = encode_clipboard(&msg).unwrap();
+        let mut send = peer_conn.open_uni().await.unwrap();
+        send.write_all(&[StreamKind::Clipboard as u8])
+            .await
+            .unwrap();
+        send.write_all(&frame).await.unwrap();
+        send.finish().unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), clipboard_rx.recv())
+            .await
+            .expect("a large clipboard message never arrived")
+            .expect("the clipboard queue closed");
+        assert_eq!(got, msg);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), frame_rx.recv())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slowly_delivered_clipboard_message_still_arrives() {
+        let (conn, _mine, _peer, peer_conn) = loopback_pair().await;
+        // 队列的接收端要活着：掉接收端会让 try_send 报 Closed。
+        let (frame_tx, _frame_rx) = mpsc::channel(4);
+        let (clipboard_tx, mut clipboard_rx) = mpsc::channel(4);
+        // 头部上限 150 ms、剪贴板上限 3 s：慢投递（约 0.5 s）卡在两者之间，
+        // 证明两条上限没有被弄混——剪贴板的正文不受头部上限约束。
+        tokio::spawn(uni_dispatcher_within(
+            conn,
+            frame_tx,
+            clipboard_tx,
+            Duration::from_millis(150),
+            Duration::from_secs(3),
+        ));
+        let msg = ClipboardMessage::Text("slow but whole".into());
+        let frame = encode_clipboard(&msg).unwrap();
+        let mut send = peer_conn.open_uni().await.unwrap();
+        send.write_all(&[StreamKind::Clipboard as u8])
+            .await
+            .unwrap();
+        let (head, tail) = frame.split_at(frame.len() / 2);
+        send.write_all(head).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        send.write_all(tail).await.unwrap();
+        send.finish().unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), clipboard_rx.recv())
+            .await
+            .expect("the slowly delivered clipboard message never arrived")
+            .expect("the clipboard queue closed");
+        assert_eq!(got, msg);
+    }
 }

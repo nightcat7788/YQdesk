@@ -438,6 +438,10 @@ pub async fn wait_events(injector: &FakeInjector, count: usize) {
 /// 同步任务各拿一个句柄看同一份剪贴板。`new`、[`user_copies`](Self::user_copies)
 /// 和 [`Clipboard::set_text`] 写的都是同一个文字格；`set_text` 和真实剪贴板
 /// 一样推进序列号，同步任务靠这一点认出自己刚写进去的内容，不再发回去。
+///
+/// 注意空文字的语义：这里存的是 `Some("")`，而真实剪贴板的
+/// [`Clipboard::text`] 对空串回 `Ok(None)`——断言“剪贴板是空的”时两边
+/// 不能照搬。
 pub struct FakeClipboard {
     state: Mutex<FakeClipboardState>,
 }
@@ -447,6 +451,8 @@ struct FakeClipboardState {
     sequence: u64,
     set_count: u64,
     fail_next_read: bool,
+    fail_reads: bool,
+    fail_sequence: bool,
 }
 
 impl FakeClipboard {
@@ -457,6 +463,8 @@ impl FakeClipboard {
                 sequence: 0,
                 set_count: 0,
                 fail_next_read: false,
+                fail_reads: false,
+                fail_sequence: false,
             }),
         }
     }
@@ -485,6 +493,28 @@ impl FakeClipboard {
         self.lock().fail_next_read = true;
     }
 
+    /// 让每一次 [`Clipboard::text`] 读取都失败：剪贴板被别的程序一直占着
+    /// 的那种情况。`sequence` 和 `set_text` 不受影响；与
+    /// [`fail_next_read`](Self::fail_next_read) 叠加时先消耗那一次。
+    pub fn fail_all_reads(&self) {
+        self.lock().fail_reads = true;
+    }
+
+    /// 让每一次 [`Clipboard::sequence`] 读取都失败：启动基线读不到的那种
+    /// 平台。`text`、`set_text` 和内部序列号不受影响。
+    pub fn fail_all_sequence_reads(&self) {
+        self.lock().fail_sequence = true;
+    }
+
+    /// 让被 [`fail_all_reads`](Self::fail_all_reads) 和
+    /// [`fail_all_sequence_reads`](Self::fail_all_sequence_reads) 拦住的读取
+    /// 全部恢复成功。
+    pub fn let_reads_succeed_again(&self) {
+        let mut state = self.lock();
+        state.fail_reads = false;
+        state.fail_sequence = false;
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, FakeClipboardState> {
         self.state
             .lock()
@@ -494,7 +524,13 @@ impl FakeClipboard {
 
 impl Clipboard for FakeClipboard {
     fn sequence(&self) -> Result<u64, PlatformError> {
-        Ok(self.lock().sequence)
+        let state = self.lock();
+        if state.fail_sequence {
+            return Err(PlatformError::Other(
+                "the fake clipboard's sequence read fails".into(),
+            ));
+        }
+        Ok(state.sequence)
     }
 
     fn text(&self) -> Result<Option<String>, PlatformError> {
@@ -503,6 +539,11 @@ impl Clipboard for FakeClipboard {
             state.fail_next_read = false;
             return Err(PlatformError::Other(
                 "the fake clipboard's next read fails".into(),
+            ));
+        }
+        if state.fail_reads {
+            return Err(PlatformError::Other(
+                "the fake clipboard's reads all fail".into(),
             ));
         }
         Ok(state.text.clone())

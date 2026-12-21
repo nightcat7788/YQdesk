@@ -10,6 +10,7 @@
 use iroh::endpoint::{RecvStream, SendStream};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use super::control::{ControlReadError, read_exact_or_closed};
 use super::wire::{WireError, decode, encode};
@@ -19,12 +20,6 @@ pub const INPUT_MAX_LEN: usize = 4096;
 
 /// Upper bound for one clipboard frame's body. Checked before any allocation.
 pub const CLIPBOARD_MAX_LEN: usize = 1024 * 1024;
-
-/// Largest axis value the controller sends for a pointer position.
-pub const MOUSE_AXIS_MAX: u16 = u16::MAX;
-
-/// Windows wheel delta of one notch; wheel events carry multiples of it.
-pub const WHEEL_NOTCH: i16 = 120;
 
 /// First byte of every mouse-move datagram; any other first byte means the
 /// datagram is dropped.
@@ -214,8 +209,17 @@ pub async fn write_input(
     send: &mut SendStream,
     event: &InputEvent,
 ) -> Result<(), iroh::endpoint::WriteError> {
-    // InputEvent is small POD plus a short string; encoding cannot fail.
-    let frame = encode_input(event).expect("encoding an InputEvent cannot fail");
+    // Encoding a plain enum without a size limit is statically infallible,
+    // but an input event is droppable and a panic is not: on the (theoretical)
+    // encode error, warn and go on without writing, matching the fallible
+    // handling `clipboard.rs` gives the same encoder.
+    let frame = match encode_input(event) {
+        Ok(frame) => frame,
+        Err(e) => {
+            warn!(error = %e, "encoding an input event failed; dropping it");
+            return Ok(());
+        }
+    };
     send.write_all(&frame).await
 }
 
@@ -228,9 +232,15 @@ pub async fn write_clipboard(
     send: &mut SendStream,
     msg: &ClipboardMessage,
 ) -> Result<(), iroh::endpoint::WriteError> {
-    // ClipboardMessage is a variant tag plus one bounded string; encoding
-    // cannot fail.
-    let frame = encode_clipboard(msg).expect("encoding a ClipboardMessage cannot fail");
+    // Same stance as `write_input`: the encode is statically infallible, the
+    // event is droppable, a panic is not.
+    let frame = match encode_clipboard(msg) {
+        Ok(frame) => frame,
+        Err(e) => {
+            warn!(error = %e, "encoding a clipboard message failed; dropping it");
+            return Ok(());
+        }
+    };
     send.write_all(&frame).await
 }
 

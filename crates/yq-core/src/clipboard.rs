@@ -35,6 +35,13 @@ use crate::transport::controller::ControllerSession;
 /// `[u32 little-endian length][bincode body]`.
 const LEN_PREFIX: usize = 4;
 
+/// What encoding a `ClipboardMessage::Text` adds around the text itself,
+/// under the wire's fixed-int bincode config: the variant tag (u32) plus the
+/// string length (u64). `text.len() + ENCODE_OVERHEAD > CLIPBOARD_MAX_LEN`
+/// is exactly the texts whose encoded body the cap would refuse, so the
+/// pre-filter can skip them without cloning and encoding first.
+const ENCODE_OVERHEAD: usize = 12;
+
 /// How often the local clipboard's sequence number is polled in production.
 pub const CLIPBOARD_POLL: Duration = Duration::from_millis(250);
 
@@ -57,9 +64,16 @@ pub async fn run_clipboard_sync_with(
     mut enabled: watch::Receiver<bool>,
     poll: Duration,
 ) {
-    // 启动基线：此刻剪贴板里的内容不算新变化，`last_text` 是最后一次发出的文字。
-    let mut last_seq = current_seq(&*clip, 0);
+    // 启动基线：此刻剪贴板里的内容不算新变化，`last_text` 是最后一次发出的
+    // 文字。序列号用 Option 记：还没成功读到过序列号就是 `None`，`None` 期间
+    // 一帧也不发——第一次成功读到序列号的那一轮只立基线。这样启动那一次读
+    // 失败（或任何平台上一时间读不出来）不会留下 `last_seq = 0`，日后再把
+    // 基线前就在剪贴板里的内容当成新复制推出去。
+    let mut last_seq = current_seq(&*clip);
     let mut last_text: Option<String> = None;
+    // 文字读失败连着的轮数：第一轮 warn，之后 debug，读成功的那轮再 warn
+    // 收尾——剪贴板被别的程序占住时不能每 250 ms 一条 warn 刷屏。
+    let mut text_failures: u32 = 0;
     // 开关的本地镜像，只在 changed() 里推进：这样一轮轮询永远不会在开关已
     // 经打开、基线还没重取的窗口里跑起来——那个窗口会把打开开关那一刻就在
     // 剪贴板里的内容当成新复制发出去。
@@ -78,21 +92,42 @@ pub async fn run_clipboard_sync_with(
                         continue;
                     }
                 };
-                if seq == last_seq {
+                // 基线还没立起来：这一轮只把序列号记下，什么也不发。
+                let Some(last) = last_seq else {
+                    last_seq = Some(seq);
+                    continue;
+                };
+                if seq == last {
                     continue;
                 }
                 let text = match clip.text() {
                     // 读失败的那一轮不记序列号：下一轮再读一次，内容不会丢。
                     Err(e) => {
-                        warn!(error = %e, "reading the clipboard text failed; retrying next poll");
+                        text_failures += 1;
+                        if text_failures == 1 {
+                            warn!(error = %e, "reading the clipboard text failed; retrying next poll");
+                        } else {
+                            debug!(error = %e, failures = text_failures, "reading the clipboard text still failing");
+                        }
                         continue;
                     }
                     Ok(text) => text,
                 };
-                // 读成功了：这个序列号的内容已经看过。
-                last_seq = seq;
+                // 读成功了：这个序列号的内容已经看过；前面那串失败在这里收尾。
+                if text_failures > 0 {
+                    warn!(failures = text_failures, "reading the clipboard text succeeded again");
+                    text_failures = 0;
+                }
+                last_seq = Some(seq);
                 let Some(text) = text else { continue };
                 if text.is_empty() || last_text.as_deref() == Some(text.as_str()) {
+                    continue;
+                }
+                // 上限的粗筛先跑：文字字节数加上编码的固定开销超了就直接跳
+                // 过，不先克隆再编码一大段注定发不出去的文字；下面按编码后
+                // 帧长的那道检查仍是权威。
+                if text.len() + ENCODE_OVERHEAD > CLIPBOARD_MAX_LEN {
+                    warn!("not sending clipboard text longer than CLIPBOARD_MAX_LEN");
                     continue;
                 }
                 // 上限按编码后的帧正文算，不按文字本身的字节数：正文里还有
@@ -125,9 +160,9 @@ pub async fn run_clipboard_sync_with(
                         warn!(error = %e, "writing the remote text to the clipboard failed");
                         continue;
                     }
-                    // 自己写进去的也推进了序列号——把它记下来，这一轮的变
-                    // 化不再发回去。
-                    last_seq = current_seq(&*clip, last_seq);
+                    // 自己写进去的也推进了序列号——把它记下来（读不回来就保
+                    // 持旧值），这一轮的变化不再发回去。
+                    last_seq = current_seq(&*clip).or(last_seq);
                     last_text = Some(text);
                 }
                 // 会话结束了，循环结束。
@@ -138,7 +173,7 @@ pub async fn run_clipboard_sync_with(
                     // 开关动了：重新取基线，打开开关那一刻剪贴板里已有的
                     // 内容不会被当成新变化发出去。
                     sync_on = *enabled.borrow();
-                    last_seq = current_seq(&*clip, last_seq);
+                    last_seq = current_seq(&*clip).or(last_seq);
                     last_text = None;
                 }
                 Err(_) => watch_open = false,
@@ -147,15 +182,15 @@ pub async fn run_clipboard_sync_with(
     }
 }
 
-/// Reads the clipboard's sequence number, keeping `fallback` (and logging)
-/// when the read fails: the loop then behaves as if nothing changed, and
-/// the next poll or write reads again.
-fn current_seq(clip: &dyn Clipboard, fallback: u64) -> u64 {
+/// Reads the clipboard's sequence number as an `Option`: `None` (logged)
+/// when the read fails, meaning "no baseline yet" — the loop then behaves as
+/// if nothing changed, and the next poll or write reads again.
+fn current_seq(clip: &dyn Clipboard) -> Option<u64> {
     match clip.sequence() {
-        Ok(seq) => seq,
+        Ok(seq) => Some(seq),
         Err(e) => {
             warn!(error = %e, "reading the clipboard sequence failed");
-            fallback
+            None
         }
     }
 }

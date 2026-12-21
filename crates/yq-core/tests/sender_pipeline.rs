@@ -29,11 +29,26 @@ async fn read_up_to(
     deadline: tokio::time::Instant,
 ) -> Vec<(u64, u8)> {
     let mut seqs = Vec::new();
+    let mut last_marker = 0u64;
     while seqs.len() < want {
         match tokio::time::timeout_at(deadline, session.next_frame_stream()).await {
             Ok(Ok(Some(stream))) => {
                 let (header, data) = read_frame(stream).await;
-                assert_eq!(marker_of(&data), header.seq + 1);
+                let marker = marker_of(&data);
+                // 负载下容量 1 的槽会挤掉个别帧（见 keyframes_repeat_at_the_
+                // configured_interval 的注释）：帧丢了，捕获标记就跑在发送序号
+                // 前面。所以只要求标记严格递增且不小于 seq + 1——重排和倒退
+                // 依旧算失败，个别丢帧不再算失败。
+                assert!(
+                    marker > last_marker,
+                    "marker went backwards: {marker} after {last_marker}"
+                );
+                assert!(
+                    marker > header.seq,
+                    "marker {marker} behind seq {}: frames were reordered",
+                    header.seq
+                );
+                last_marker = marker;
                 seqs.push((header.seq, header.flags));
             }
             // Ok(None)/Err(SessionError)：连接结束；Err(Elapsed)：deadline 到点
@@ -140,6 +155,7 @@ async fn frames_flow_in_order_and_the_first_is_a_keyframe() {
     // 之后的 3 秒内能读到多少读多少：并行跑测试时机器偶尔卡一下会挤掉一两帧，不算失败
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut seqs = Vec::new();
+    let mut last_marker = 0u64;
     // 印刷稿上的 .unwrap() 会在 deadline 到点时 panic（外层 Err(Elapsed)）：
     // 连接还开着，next_frame_stream 永远等不到下一帧。到点就退出循环去做断言。
     while let Ok(Some(stream)) = tokio::time::timeout_at(deadline, session.next_frame_stream())
@@ -147,7 +163,19 @@ async fn frames_flow_in_order_and_the_first_is_a_keyframe() {
         .unwrap_or(Ok(None))
     {
         let (header, data) = read_frame(stream).await;
-        assert_eq!(marker_of(&data), header.seq + 1);
+        // 丢帧让标记跑在序号前面（见 read_up_to 的注释）：只要求标记严格
+        // 递增且不小于 seq + 1。
+        let marker = marker_of(&data);
+        assert!(
+            marker > last_marker,
+            "marker went backwards: {marker} after {last_marker}"
+        );
+        assert!(
+            marker > header.seq,
+            "marker {marker} behind seq {}: frames were reordered",
+            header.seq
+        );
+        last_marker = marker;
         seqs.push((header.seq, header.flags));
     }
     assert!(seqs.len() >= 28, "only {} frames arrived", seqs.len());
