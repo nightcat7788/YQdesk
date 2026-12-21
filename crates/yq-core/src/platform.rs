@@ -83,14 +83,76 @@ impl<T: Capture + ?Sized> Capture for Box<T> {
     }
 }
 
-/// Turns captured frames into [`EncodedBytes`]. The bitrate is fixed at
-/// construction time; mid-stream adjustment is left to plan C.
+/// The rate-control mode an encoder is constructed with.
+///
+/// Measured on the reference machine's Intel hardware H.264 MFT ("Intel®
+/// Quick Sync Video H.264 Encoder MF") on synthetic 1080p60 NV12 content
+/// (plan C probe, 180-frame segments at the 60 fps cadence):
+///
+/// - `Cbr` pads every frame up to the per-frame budget the construction
+///   bitrate implies (8000 kbps → exactly 16666 B/frame once the budget
+///   window fills, 2000 kbps → exactly 4166 B/frame). The padding is a
+///   budget for *cheap* content, not a cap for expensive content: a rich
+///   source that demands ~9-10 Mbit/s is emitted at ~9.1-10.0 Mbit/s
+///   regardless of a 2000 kbps construction.
+/// - `UnconstrainedVbr` pads nothing: the same plain content comes out at
+///   0.15-0.25 Mbit/s (frames of a few hundred bytes) and the rich source
+///   still at ~9.1-9.8 Mbit/s — the construction bitrate changes neither.
+///
+/// Neither mode holds rich content to the bitrate; the choice between
+/// padding (steady filler bytes, steady decoder load) and no padding
+/// (small quiet-screen output) is the user's, made at construction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RateControl {
+    /// Constant bitrate: the encoder pads cheap frames up to the per-frame
+    /// budget implied by the construction bitrate; expensive content is not
+    /// capped (see the enum docs for the measurements).
+    #[default]
+    Cbr,
+    /// Unconstrained VBR: no padding at all, output follows the content's
+    /// entropy; the construction bitrate is recorded but never clamps
+    /// anything (see the enum docs for the measurements).
+    UnconstrainedVbr,
+}
+
+/// Turns captured frames into [`EncodedBytes`].
+///
+/// The construction bitrate is the only bitrate most encoders act on; the
+/// runtime knobs below exist so the adaptation controller can *ask* and
+/// fall back to [`Encoder::rebuild_at`] when the answer is "accepted but
+/// not followed".
 pub trait Encoder: Send {
     fn encode(
         &mut self,
         frame: CapturedFrame,
         force_keyframe: bool,
     ) -> Result<EncodedBytes, PlatformError>;
+
+    /// Asks for a new target bitrate, in effect from the next frame on.
+    /// `Ok(true)`: the encoder will follow the new target. `Ok(false)`: the
+    /// request was accepted but the encoder will *not* follow it — callers
+    /// must treat the old bitrate as still in force. A hard failure of the
+    /// request itself is an `Err`.
+    ///
+    /// The default is `Ok(false)`: an encoder that reads its bitrate only at
+    /// construction cannot follow, and implementors that can should
+    /// override.
+    fn set_bitrate_kbps(&mut self, _bitrate_kbps: u32) -> Result<bool, PlatformError> {
+        Ok(false)
+    }
+
+    /// Rebuilds the encoder in place at `bitrate_kbps`, keeping codec,
+    /// resolution and rate-control mode. The next frame is a keyframe, so
+    /// the receiver can resynchronize on it. Frames the old instance still
+    /// had queued internally are dropped.
+    ///
+    /// The default fails with [`PlatformError::Unsupported`]: implementors
+    /// that can reconstruct their hardware encoder should override.
+    fn rebuild_at(&mut self, _bitrate_kbps: u32) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported(
+            "this encoder cannot be rebuilt at a new bitrate".into(),
+        ))
+    }
 }
 
 /// Turns [`CodedFrame`]s back into textures; `Ok(None)` while buffering.
@@ -176,5 +238,44 @@ impl<T: Clipboard + ?Sized> Clipboard for Box<T> {
 
     fn set_text(&self, text: &str) -> Result<(), PlatformError> {
         (**self).set_text(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An implementor that overrides nothing: it must inherit the defaults
+    /// (the bitrate request is not followed, the rebuild is unsupported) so
+    /// the adaptation controller can rely on those answers for any encoder.
+    struct MinimalEncoder;
+
+    impl Encoder for MinimalEncoder {
+        fn encode(
+            &mut self,
+            _frame: CapturedFrame,
+            _force_keyframe: bool,
+        ) -> Result<EncodedBytes, PlatformError> {
+            Err(PlatformError::Unsupported("not a real encoder".into()))
+        }
+    }
+
+    #[test]
+    fn the_default_encoder_does_not_follow_a_bitrate_request() {
+        let mut enc = MinimalEncoder;
+        assert!(
+            !enc.set_bitrate_kbps(2000).unwrap(),
+            "the default must answer Ok(false): accepted but not followed"
+        );
+    }
+
+    #[test]
+    fn the_default_encoder_cannot_be_rebuilt() {
+        let mut enc = MinimalEncoder;
+        let err = enc.rebuild_at(2000).unwrap_err();
+        assert!(
+            matches!(err, PlatformError::Unsupported(_)),
+            "the default rebuild must be Unsupported, got: {err}"
+        );
     }
 }
