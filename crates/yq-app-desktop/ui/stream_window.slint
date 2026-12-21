@@ -43,6 +43,12 @@ export component StreamWindow inherits Window {
 
     changed typing => { root.typing-changed(self.typing); }
 
+    // 相对鼠标模式（"锁定指针"，游戏用）：位移按增量发，光标藏起来、到窗口边就回到中央。
+    in-out property <bool> relative: false;
+    callback toggle-relative();
+    callback relative-changed(bool);
+    changed relative => { root.relative-changed(self.relative); }
+
     // 画面出来之前居中显示 status；第一帧到达后它被画面盖住。
     Text {
         text: root.status;
@@ -181,6 +187,10 @@ export component StreamWindow inherits Window {
                 }
             }
             Button {
+                text: root.relative ? "相对鼠标：开" : "相对鼠标：关";
+                clicked => { root.toggle-relative(); }
+            }
+            Button {
                 text: "关于";
                 clicked => { root.show-about(); }
             }
@@ -291,6 +301,12 @@ export component StreamWindow inherits Window {
                             color: #c0c0c0;
                         }
                         AboutSlint { }
+                        Text {
+                            text: "相对鼠标模式（游戏用）：工具栏的按钮打开，Ctrl+Alt+Shift+R 开关，窗口失去焦点时自动关闭。";
+                            color: #c0c0c0;
+                            width: 360px;
+                            wrap: word-wrap;
+                        }
                         Button {
                             text: "关闭";
                             clicked => { root.close-about(); }

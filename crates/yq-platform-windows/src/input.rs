@@ -17,6 +17,10 @@
 //! - `Wheel`: the absolute move first, then one vertical event for `dy`
 //!   and one horizontal for `dx` (skipped when zero); `mouseData` carries
 //!   the raw signed delta, a multiple of the wheel delta (120).
+//! - `PointerMode`: injects nothing; the injector remembers the mode, and
+//!   while it is on no absolute position reaches `SendInput`.
+//! - `MouseRel`: one relative move (`MOUSEEVENTF_MOVE` without
+//!   `MOUSEEVENTF_ABSOLUTE`) while the mode is on; dropped when it is off.
 //! - `Text`: a down/up pair of `KEYEVENTF_UNICODE` events per UTF-16
 //!   unit; surrogate pairs come through unchanged, an empty string sends
 //!   nothing.
@@ -183,6 +187,8 @@ struct Pressed {
     keys: Vec<(u16, bool)>,
     /// One bit per `MouseButton` value.
     buttons: u8,
+    /// The controller asked for relative pointer mode.
+    relative: bool,
 }
 
 /// What inserting one planned event does to the held record. The plan is
@@ -345,7 +351,66 @@ fn plan(event: &InputKind, pressed: &Pressed) -> Vec<(INPUT, Applied)> {
                 ]
             })
             .collect(),
+        // 开关本身不注入任何东西；注入器在 inject 里记下模式。
+        InputKind::PointerMode { .. } => Vec::new(),
+        // A delta that arrived after relative mode had ended.
+        InputKind::MouseRel { .. } => Vec::new(),
         InputKind::ReleaseAll => release_all_plan(pressed),
+    }
+}
+
+/// What an event becomes while the pointer is in relative mode; `None`
+/// for the events that are the same in both modes. Pure, like [`plan`]:
+/// the steps only say what an inserted event changes, and [`held_after`]
+/// applies them.
+fn plan_relative(event: &InputKind) -> Option<Vec<(INPUT, Applied)>> {
+    match event {
+        InputKind::MouseRel { dx, dy } => Some(vec![(relative_event(*dx, *dy), Applied::None)]),
+        // The remote pointer is wherever the game put it: buttons come
+        // without a position, and the button mark is the same as in
+        // absolute mode.
+        InputKind::MouseButton { button, down, .. } => Some(vec![(
+            button_event(*button, *down),
+            Applied::Button {
+                button: *button,
+                down: *down,
+            },
+        )]),
+        InputKind::Wheel { dx, dy, .. } => {
+            let mut out = Vec::new();
+            if *dy != 0 {
+                out.push((
+                    mouse_event(0, 0, MOUSEEVENTF_WHEEL, i32::from(*dy) as u32),
+                    Applied::None,
+                ));
+            }
+            if *dx != 0 {
+                out.push((
+                    mouse_event(0, 0, MOUSEEVENTF_HWHEEL, i32::from(*dx) as u32),
+                    Applied::None,
+                ));
+            }
+            Some(out)
+        }
+        InputKind::MouseMove { .. } => Some(Vec::new()),
+        _ => None,
+    }
+}
+
+/// A relative move of `dx`/`dy` pixels: no absolute flag.
+fn relative_event(dx: i16, dy: i16) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: i32::from(dx),
+                dy: i32::from(dy),
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE,
+                time: 0,
+                dwExtraInfo: YQ_INJECT_TAG,
+            },
+        },
     }
 }
 
@@ -484,6 +549,16 @@ impl SendInputInjector {
 
 impl InputInjector for SendInputInjector {
     fn inject(&mut self, event: &InputKind) -> Result<(), PlatformError> {
+        // 开关本身不注入任何东西：注入器先记下模式，再照常规划。
+        if let InputKind::PointerMode { relative } = event {
+            self.pressed.relative = *relative;
+        }
+        // 相对模式下指针不落绝对坐标。
+        if self.pressed.relative
+            && let Some(planned) = plan_relative(event)
+        {
+            return self.apply(planned);
+        }
         let planned = plan(event, &self.pressed);
         self.apply(planned)
     }
@@ -971,5 +1046,48 @@ mod tests {
         let planned = super::plan(&up, &held);
         assert_eq!(held_after(&held, &planned, 0).buttons, 1);
         assert_eq!(held_after(&held, &planned, 1).buttons, 0);
+    }
+
+    /// The events one input event turns into while the pointer is in
+    /// relative mode, without their record steps.
+    fn relative_plan(event: &InputKind) -> Vec<INPUT> {
+        plan_relative(event)
+            .unwrap()
+            .into_iter()
+            .map(|(input, _)| input)
+            .collect()
+    }
+
+    #[test]
+    fn relative_mode_moves_by_deltas_and_drops_positions() {
+        let held0 = Pressed::default();
+        // The switch injects nothing; the injector records the mode itself
+        // before planning, so this test plans the relative events directly.
+        assert!(plan(&InputKind::PointerMode { relative: true }, &held0).is_empty());
+        let events = relative_plan(&InputKind::MouseRel { dx: 7, dy: -3 });
+        assert_eq!(
+            mouse(&events[0]),
+            (7, -3, MOUSEEVENTF_MOVE.0, 0, YQ_INJECT_TAG)
+        );
+        // A click carries no position, so the remote pointer stays where it
+        // is, and the record of held buttons still follows the insertion.
+        let click = InputKind::MouseButton {
+            button: MouseButton::Left,
+            down: true,
+            x: 40000,
+            y: 40000,
+        };
+        let events = relative_plan(&click);
+        assert_eq!(
+            mouse(&events[0]),
+            (0, 0, MOUSEEVENTF_LEFTDOWN.0, 0, YQ_INJECT_TAG)
+        );
+        let planned = plan_relative(&click).unwrap();
+        assert_eq!(held_after(&held0, &planned, 1).buttons, 1);
+        // Absolute moves are dropped, and so is a late delta once the mode
+        // is off.
+        assert!(relative_plan(&InputKind::MouseMove { x: 1, y: 1 }).is_empty());
+        assert!(plan(&InputKind::PointerMode { relative: false }, &held0).is_empty());
+        assert!(plan(&InputKind::MouseRel { dx: 1, dy: 1 }, &held0).is_empty());
     }
 }

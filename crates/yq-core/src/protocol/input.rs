@@ -72,6 +72,15 @@ pub enum InputKind {
     },
     Text(String),
     ReleaseAll,
+    /// Relative pointer mode on or off ("locked pointer", for games).
+    PointerMode {
+        relative: bool,
+    },
+    /// A relative move, in logical pixels of the controller's window.
+    MouseRel {
+        dx: i16,
+        dy: i16,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
