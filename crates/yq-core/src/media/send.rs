@@ -1,8 +1,9 @@
 //! The controlled-side sender pipeline: capture → encode → write.
 //!
-//! Five execution units cooperate through two [`LatestSlot`]s of capacity 1
+//! Six execution units cooperate through two [`LatestSlot`]s of capacity 1
 //! and a pair of watch channels, under one rule: latency never accumulates.
-//! When a stage falls behind, the older frame is dropped, never queued.
+//! When a stage falls behind, the older frame is dropped, never queued. The
+//! sixth, the adapt task, runs only with `SenderConfig::adapt`.
 //!
 //! 1. **capture thread** (`std::thread`): polls `capture.next_frame` into
 //!    the captured slot. With a fps cap set (`SenderConfig::max_fps`,
@@ -33,6 +34,11 @@
 //! 5. **keyframe task** (`tokio::spawn`): applies the controller's
 //!    `KeyframeRequest { after_seq }` as `force_key_from = after_seq + 1`.
 //!    Every applied request is counted in `keyframe_requests`.
+//! 6. **adapt task** (`tokio::spawn`, only with `SenderConfig::adapt`):
+//!    steps a [`Controller`] on every `ReceiverReport` and applies its
+//!    decision: the fps cap here and now, the bitrate target and the rebuild
+//!    through request slots that the encode thread serves before its next
+//!    frame (`apply_encoder_requests`).
 //!
 //! The pipeline holds the `Arc<ControlledSession>` for as long as its tasks
 //! run: dropping the last endpoint handle would close the connection
@@ -47,7 +53,7 @@
 //! encoder objects it owns. This is what makes a panic unwinding through a
 //! dropped handle safe.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -56,6 +62,7 @@ use tokio::sync::{broadcast, watch};
 use tracing::{debug, warn};
 
 use crate::clock::monotonic_ns;
+use crate::media::control::{ControlConfig, ControlView, Controller, Report};
 use crate::media::pacer::FramePacer;
 use crate::media::slot::LatestSlot;
 use crate::platform::{Capture, CapturedFrame, CodedFrame, Encoder, PlatformError};
@@ -90,6 +97,15 @@ pub struct SenderConfig {
     /// (the design's 120/60/30 levels); `0` — the default — means no cap
     /// and today's behavior.
     pub max_fps: u32,
+    /// Let the adaptation controller set the fps cap and the bitrate target
+    /// from the receiver's reports (`crate::media::control`). Off by
+    /// default: without it the pipeline is the one that existed before the
+    /// controller did.
+    pub adapt: bool,
+    /// Whether an encoder rebuilt at a lower bitrate makes plain frames
+    /// smaller (one that pads does); only then does the controller ever ask
+    /// for a rebuild.
+    pub rebuild_shrinks_frames: bool,
 }
 
 impl Default for SenderConfig {
@@ -99,6 +115,8 @@ impl Default for SenderConfig {
             bitrate_kbps: 8000,
             keyframe_interval: 120,
             max_fps: 0,
+            adapt: false,
+            rebuild_shrinks_frames: true,
         }
     }
 }
@@ -139,6 +157,12 @@ pub struct SenderSnapshot {
     /// `KeyframeRequest`s the keyframe task applied; the receiver asks for
     /// one every time it loses sync, so this counts that.
     pub keyframe_requests: u64,
+    /// The adaptation controller's view of the link; all zeros while
+    /// `SenderConfig::adapt` is off.
+    pub control: ControlView,
+    /// Frames the capture delivered in the trailing second, as the adapt
+    /// task last measured it; `0` while `SenderConfig::adapt` is off.
+    pub source_fps: u32,
     pub running: bool,
 }
 
@@ -156,6 +180,8 @@ impl Default for SenderSnapshot {
             last_seq_sent: 0,
             keyframes: 0,
             keyframe_requests: 0,
+            control: ControlView::default(),
+            source_fps: 0,
             running: false,
         }
     }
@@ -166,7 +192,7 @@ impl Default for SenderSnapshot {
 #[error("the pipeline must be started inside a Tokio runtime")]
 pub struct NoRuntime;
 
-/// State shared by the five execution units.
+/// State shared by the six execution units.
 struct Pipeline {
     stop_tx: watch::Sender<bool>,
     snapshot_tx: watch::Sender<SenderSnapshot>,
@@ -181,8 +207,28 @@ struct Pipeline {
     last_seq_sent: AtomicU64,
     uni_open_waits: AtomicU64,
     /// The capture pacer's interval in ns; `0` = no cap. Written by
-    /// [`SenderHandle::set_fps_cap`], read by the capture loop every turn.
+    /// [`Pipeline::set_fps_cap`] — by the handle on request, by the adapt
+    /// task on every report — and read by the capture loop every turn.
     fps_cap_ns: AtomicU64,
+    /// Frames the writer handed to the transport, and their payload bytes:
+    /// what the adaptation controller reads against the receiver's count.
+    written_frames: AtomicU64,
+    written_bytes: AtomicU64,
+    /// `monotonic_ns` of the frames the capture delivered, pruned by the
+    /// adapt task over the trailing second.
+    captured_times: Mutex<Vec<u64>>,
+    /// The adaptation controller; `None` while `SenderConfig::adapt` is
+    /// off. The adapt task steps it, the stats task reads its view.
+    controller: Mutex<Option<Controller>>,
+    /// The bitrate target the adapt task left for the encode thread, and a
+    /// rebuild at a bitrate; each is served before the next frame is
+    /// encoded, and only once.
+    bitrate_request: Mutex<Option<u32>>,
+    rebuild_request: Mutex<Option<u32>>,
+    /// The encoder's latest answer to `Encoder::set_bitrate_kbps`.
+    bitrate_honoured: AtomicBool,
+    /// The source rate as the adapt task last measured it.
+    source_fps: AtomicU32,
     /// `monotonic_ns` of frames written, pruned by the stats task.
     write_times: Mutex<Vec<u64>>,
     /// One sample per encoded frame, pruned by the stats task.
@@ -195,6 +241,14 @@ impl Pipeline {
     /// Sets the stop flag; every unit observes it within one [`POLL`].
     fn signal_stop(&self) {
         let _ = self.stop_tx.send(true);
+    }
+
+    /// Sets the capture thread's fps cap; `0` removes it. The capture loop
+    /// picks the new interval up at its next turn; the pacer keeps the slot
+    /// already scheduled, so a change never causes a burst.
+    fn set_fps_cap(&self, fps: u32) {
+        self.fps_cap_ns
+            .store(fps_cap_interval_ns(fps), Ordering::Relaxed);
     }
 
     /// A unit gave up (30 straight failures, device lost): remember why, then
@@ -213,9 +267,10 @@ fn lock_shared<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Starts the sender pipeline: five units that turn captured frames into
-/// unidirectional video streams, one stream per frame, oldest dropped first
-/// when anyone falls behind.
+/// Starts the sender pipeline: six units — the sixth only with
+/// `SenderConfig::adapt` — that turn captured frames into unidirectional
+/// video streams, one stream per frame, oldest dropped first when anyone
+/// falls behind.
 ///
 /// Must be called inside a Tokio runtime. Stop with [`SenderHandle::stop`],
 /// then wait for [`SenderHandle::join`]; when the controller disconnects, the
@@ -244,6 +299,8 @@ pub fn run_sender<C: Capture + 'static, E: Encoder + 'static>(
         last_seq_sent: 0,
         keyframes: 0,
         keyframe_requests: 0,
+        control: ControlView::default(),
+        source_fps: 0,
         running: true,
     };
     let (snapshot_tx, snapshot_rx) = watch::channel(initial);
@@ -257,6 +314,20 @@ pub fn run_sender<C: Capture + 'static, E: Encoder + 'static>(
         last_seq_sent: AtomicU64::new(0),
         uni_open_waits: AtomicU64::new(0),
         fps_cap_ns: AtomicU64::new(fps_cap_interval_ns(cfg.max_fps)),
+        written_frames: AtomicU64::new(0),
+        written_bytes: AtomicU64::new(0),
+        captured_times: Mutex::new(Vec::new()),
+        controller: Mutex::new(cfg.adapt.then(|| {
+            Controller::new(ControlConfig {
+                bitrate_kbps: cfg.bitrate_kbps,
+                bitrate_honoured: false,
+                rebuild_shrinks_frames: cfg.rebuild_shrinks_frames,
+            })
+        })),
+        bitrate_request: Mutex::new(None),
+        rebuild_request: Mutex::new(None),
+        bitrate_honoured: AtomicBool::new(false),
+        source_fps: AtomicU32::new(0),
         write_times: Mutex::new(Vec::new()),
         stage: Mutex::new(Vec::new()),
         fatal: Mutex::new(None),
@@ -315,6 +386,13 @@ pub fn run_sender<C: Capture + 'static, E: Encoder + 'static>(
         Arc::clone(&pipeline),
         stop_rx.clone(),
     ));
+    let adapt = cfg.adapt.then(|| {
+        tokio::spawn(adapt_task(
+            Arc::clone(&session),
+            Arc::clone(&pipeline),
+            stop_rx.clone(),
+        ))
+    });
     let stats = tokio::spawn(stats_task(
         session,
         Arc::clone(&pipeline),
@@ -331,17 +409,20 @@ pub fn run_sender<C: Capture + 'static, E: Encoder + 'static>(
             writer,
             stats,
             keyframes,
+            adapt,
         }),
     })
 }
 
-/// The join handles of all five units.
+/// The join handles of all six units.
 struct Units {
     capture: Option<std::thread::JoinHandle<()>>,
     encode: Option<std::thread::JoinHandle<()>>,
     writer: tokio::task::JoinHandle<()>,
     stats: tokio::task::JoinHandle<()>,
     keyframes: tokio::task::JoinHandle<()>,
+    /// `None` while `SenderConfig::adapt` is off.
+    adapt: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// Controls one running sender pipeline.
@@ -374,14 +455,13 @@ impl SenderHandle {
     /// Sets the capture thread's fps cap (the design's 120/60/30 levels);
     /// `0` removes the cap. The capture loop picks the new interval up at
     /// its next turn; the pacer keeps the slot already scheduled, so a cap
-    /// change never causes a burst.
+    /// change never causes a burst. With `SenderConfig::adapt` on the
+    /// controller sets the same cap on every report and overrides this.
     pub fn set_fps_cap(&self, fps: u32) {
-        self.pipeline
-            .fps_cap_ns
-            .store(fps_cap_interval_ns(fps), Ordering::Relaxed);
+        self.pipeline.set_fps_cap(fps);
     }
 
-    /// Waits for all five units to end.
+    /// Waits for all six units to end.
     ///
     /// `Err` names the reason a unit gave up (30 consecutive failures, lost
     /// capture device) or which unit panicked. Call [`SenderHandle::stop`]
@@ -410,6 +490,11 @@ impl SenderHandle {
         }
         if let Err(err) = units.stats.await {
             return Err(format!("stats task: {err}"));
+        }
+        if let Some(adapt) = units.adapt
+            && let Err(err) = adapt.await
+        {
+            return Err(format!("adapt task: {err}"));
         }
         if let Err(err) = units.keyframes.await {
             return Err(format!("keyframe task: {err}"));
@@ -468,6 +553,9 @@ fn capture_loop<C: Capture>(
             Ok(Some(frame)) => {
                 // Newest wins: the frame held back so far is dropped.
                 held = Some(frame);
+                // The source's own rate, counted whatever a cap does to the
+                // frames handed over: the controller sizes its ladder by it.
+                lock_shared(&pipeline.captured_times).push(monotonic_ns());
             }
             Ok(None) => {}
             // 采集错误只记日志，下一轮继续；设备丢了才有止损的意义
@@ -506,6 +594,9 @@ fn encode_loop<E: Encoder>(
         };
         let seq = next_seq;
         next_seq += 1;
+        // The adaptation's requests are served first: a rebuild makes this
+        // very frame the keyframe the receiver is waiting for.
+        apply_encoder_requests(&mut encoder, &pipeline, seq);
         let capture_ns = frame.capture_ns;
         let display_id = frame.display.display_id;
         // 关键帧判定：序号 0、控制器强制（after_seq + 1）、或到达配置间隔；
@@ -578,6 +669,33 @@ fn encode_loop<E: Encoder>(
     }
 }
 
+/// The encode thread's share of the adaptation: serves the rebuild and the
+/// bitrate request the adapt task left, before `seq` is encoded. A rebuild
+/// makes that frame a keyframe — `Encoder::rebuild_at` promises as much, and
+/// the header then says so whatever the encoder does — so the receiver
+/// resynchronizes on it. A request the encoder refuses is not retried: the
+/// pipeline goes on at the bitrate it has.
+fn apply_encoder_requests<E: Encoder>(encoder: &mut E, pipeline: &Pipeline, seq: u64) {
+    let rebuild = lock_shared(&pipeline.rebuild_request).take();
+    let bitrate = lock_shared(&pipeline.bitrate_request).take();
+    match (rebuild, bitrate) {
+        (Some(kbps), _) => match encoder.rebuild_at(kbps) {
+            Ok(()) => {
+                pipeline.force_key_from.fetch_min(seq, Ordering::Relaxed);
+                debug!(seq, kbps, "the encoder was rebuilt at a new bitrate");
+            }
+            Err(err) => warn!(error = %err, kbps, "rebuilding the encoder failed"),
+        },
+        (None, Some(kbps)) => match encoder.set_bitrate_kbps(kbps) {
+            Ok(honoured) => {
+                pipeline.bitrate_honoured.store(honoured, Ordering::Relaxed);
+            }
+            Err(err) => warn!(error = %err, kbps, "the encoder refused the bitrate request"),
+        },
+        (None, None) => {}
+    }
+}
+
 /// Unit 3: writes one frame per unidirectional stream.
 async fn writer_task(
     session: Arc<ControlledSession>,
@@ -633,6 +751,10 @@ async fn writer_task(
                     pipeline
                         .last_seq_sent
                         .store(frame.header.seq, Ordering::Relaxed);
+                    pipeline.written_frames.fetch_add(1, Ordering::Relaxed);
+                    pipeline
+                        .written_bytes
+                        .fetch_add(u64::from(frame.header.payload_len), Ordering::Relaxed);
                     lock_shared(&pipeline.write_times).push(monotonic_ns());
                     consecutive = 0;
                 }
@@ -704,8 +826,16 @@ async fn stats_task(
             times.retain(|t| now_ns.saturating_sub(*t) <= WINDOW_NS);
             times.len() as f32
         };
+        let (control, target_bitrate_kbps) = {
+            let controller = lock_shared(&pipeline.controller);
+            match controller.as_ref() {
+                // 自适应关着时目标就是配置的码率；开着时随控制器
+                None => (ControlView::default(), bitrate_kbps),
+                Some(controller) => (controller.view(), controller.decision_now().bitrate_kbps),
+            }
+        };
         let stats = SenderStats {
-            target_bitrate_kbps: bitrate_kbps,
+            target_bitrate_kbps,
             encode_us_p50,
             queue_us_p50,
             sent_fps,
@@ -723,6 +853,8 @@ async fn stats_task(
             last_seq_sent: pipeline.last_seq_sent.load(Ordering::Relaxed),
             keyframes: pipeline.keyframes.load(Ordering::Relaxed),
             keyframe_requests: pipeline.keyframe_requests.load(Ordering::Relaxed),
+            control,
+            source_fps: pipeline.source_fps.load(Ordering::Relaxed),
             running: !closed && !stopping,
         });
     }
@@ -755,6 +887,71 @@ async fn keyframe_task(
             }
             // Closed: the session is gone; the stats task stops the rest.
             Err(_) => return,
+        }
+    }
+}
+
+/// Unit 6: steps the adaptation controller on every receiver report and
+/// applies its decision. The receiver's counters in a report were made half
+/// a round trip before it arrives; the sender's own are read as it does —
+/// the controller allows for the frames on the wire.
+async fn adapt_task(
+    session: Arc<ControlledSession>,
+    pipeline: Arc<Pipeline>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let mut control = session.subscribe_control();
+    // The bitrate the encoder was last asked for. Nothing yet: the first
+    // report asks for the construction bitrate once, which is how the
+    // controller learns whether this encoder follows requests at all.
+    let mut asked_kbps: Option<u32> = None;
+    loop {
+        let message = tokio::select! {
+            received = control.recv() => received,
+            // Any change is stop (the flag only goes false → true).
+            _ = stop_rx.changed() => return,
+        };
+        let report = match message {
+            Ok(ControlMessage::ReceiverReport(report)) => report,
+            Ok(_) => continue,
+            Err(RecvError::Lagged(missed)) => {
+                warn!(missed, "the adapt task fell behind the control stream");
+                continue;
+            }
+            // Closed: the session is gone; the stats task stops the rest.
+            Err(_) => return,
+        };
+        let source_fps = {
+            let mut times = lock_shared(&pipeline.captured_times);
+            let now_ns = monotonic_ns();
+            times.retain(|at| now_ns.saturating_sub(*at) <= WINDOW_NS);
+            times.len() as u32
+        };
+        pipeline.source_fps.store(source_fps, Ordering::Relaxed);
+        let input = Report {
+            now_ns: monotonic_ns(),
+            written: pipeline.written_frames.load(Ordering::Relaxed),
+            written_bytes: pipeline.written_bytes.load(Ordering::Relaxed),
+            received: report.received,
+            keyframe_requests: pipeline.keyframe_requests.load(Ordering::Relaxed),
+            rtt_ns: session.rtt().map_or(0, |rtt| rtt.as_nanos() as u64),
+            source_fps,
+        };
+        let decision = {
+            let mut controller = lock_shared(&pipeline.controller);
+            let Some(controller) = controller.as_mut() else {
+                return;
+            };
+            controller.set_bitrate_honoured(pipeline.bitrate_honoured.load(Ordering::Relaxed));
+            controller.step(&input)
+        };
+        pipeline.set_fps_cap(decision.fps_cap);
+        if asked_kbps != Some(decision.bitrate_kbps) {
+            asked_kbps = Some(decision.bitrate_kbps);
+            *lock_shared(&pipeline.bitrate_request) = Some(decision.bitrate_kbps);
+        }
+        if decision.rebuild {
+            *lock_shared(&pipeline.rebuild_request) = Some(decision.bitrate_kbps);
         }
     }
 }

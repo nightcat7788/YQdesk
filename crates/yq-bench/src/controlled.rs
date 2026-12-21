@@ -407,6 +407,8 @@ async fn run_rounds(node: &NodeEndpoint, args: &ControlledArgs) -> Result<(), St
                 bitrate_kbps,
                 keyframe_interval: 120,
                 max_fps: 0,
+                adapt: false,
+                rebuild_shrinks_frames: true,
             },
         )
         .map_err(|_| "run_sender must be called inside a runtime".to_string())?;
