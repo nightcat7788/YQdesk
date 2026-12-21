@@ -1,0 +1,250 @@
+//! Input and clipboard frames, and the mouse-move datagram.
+//!
+//! Layout conventions, frozen like every wire byte: input and clipboard
+//! frames are both `[u32 little-endian length][bincode body]`, the same
+//! framing as control messages. The mouse-move datagram is 17 fixed bytes,
+//! `[MOVE_MARKER][seq u32 little-endian][t_ns u64 little-endian][x u16
+//! little-endian][y u16 little-endian]`; it never goes through bincode, and
+//! a datagram whose marker byte is not [`MOVE_MARKER`] is always dropped.
+
+use iroh::endpoint::{RecvStream, SendStream};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use super::control::{ControlReadError, read_exact_or_closed};
+use super::wire::{WireError, decode, encode};
+
+/// Upper bound for one input frame's body. Checked before any allocation.
+pub const INPUT_MAX_LEN: usize = 4096;
+
+/// Upper bound for one clipboard frame's body. Checked before any allocation.
+pub const CLIPBOARD_MAX_LEN: usize = 1024 * 1024;
+
+/// Largest axis value the controller sends for a pointer position.
+pub const MOUSE_AXIS_MAX: u16 = u16::MAX;
+
+/// Windows wheel delta of one notch; wheel events carry multiples of it.
+pub const WHEEL_NOTCH: i16 = 120;
+
+/// First byte of every mouse-move datagram; any other first byte means the
+/// datagram is dropped.
+pub const MOVE_MARKER: u8 = 1;
+
+/// Fixed on-the-wire size of a mouse-move datagram.
+pub const MOVE_DATAGRAM_LEN: usize = 17;
+
+/// Append-only: never renumber, only add at the end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MouseButton {
+    Left = 0,
+    Right = 1,
+    Middle = 2,
+    X1 = 3,
+    X2 = 4,
+}
+
+/// Append-only: never renumber, only add at the end.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InputKind {
+    KeyDown {
+        scan: u16,
+        extended: bool,
+    },
+    KeyUp {
+        scan: u16,
+        extended: bool,
+    },
+    MouseMove {
+        x: u16,
+        y: u16,
+    },
+    MouseButton {
+        button: MouseButton,
+        down: bool,
+        x: u16,
+        y: u16,
+    },
+    Wheel {
+        dx: i16,
+        dy: i16,
+        x: u16,
+        y: u16,
+    },
+    Text(String),
+    ReleaseAll,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputEvent {
+    pub seq: u32,
+    pub t_ns: u64,
+    pub kind: InputKind,
+}
+
+/// Append-only: never renumber, only add at the end.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClipboardMessage {
+    Text(String),
+}
+
+/// Everything that can go wrong while reading one input or clipboard frame.
+#[derive(Debug, thiserror::Error)]
+pub enum FrameError {
+    #[error("unknown message")]
+    Unknown,
+    #[error("frame too large")]
+    TooLarge,
+    #[error("the stream is closed")]
+    Closed,
+    #[error("read failed: {0}")]
+    Read(#[source] iroh::endpoint::ReadError),
+}
+
+/// One mouse-move datagram: fixed-size, decodable without allocation, and
+/// lossy by design — a dropped datagram is superseded by the next one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MoveDatagram {
+    pub seq: u32,
+    pub t_ns: u64,
+    pub x: u16,
+    pub y: u16,
+}
+
+pub fn encode_input(event: &InputEvent) -> Result<Vec<u8>, WireError> {
+    Ok(framed(&encode(event)?))
+}
+
+/// Decodes one in-hand input frame.
+///
+/// Errors: a frame shorter than the length prefix, or a body whose size
+/// differs from the prefix in either direction, is [`FrameError::Closed`]; a
+/// prefix above [`INPUT_MAX_LEN`] is [`FrameError::TooLarge`]; a right-sized
+/// body that does not decode is [`FrameError::Unknown`].
+pub fn decode_input(frame: &[u8]) -> Result<InputEvent, FrameError> {
+    split_bounded_frame(frame, INPUT_MAX_LEN)
+}
+
+pub fn encode_clipboard(msg: &ClipboardMessage) -> Result<Vec<u8>, WireError> {
+    Ok(framed(&encode(msg)?))
+}
+
+/// Decodes one in-hand clipboard frame, with the same error mapping as
+/// [`decode_input`] against [`CLIPBOARD_MAX_LEN`].
+pub fn decode_clipboard(frame: &[u8]) -> Result<ClipboardMessage, FrameError> {
+    split_bounded_frame(frame, CLIPBOARD_MAX_LEN)
+}
+
+/// Prepends the `[u32 little-endian length]` prefix to a bincode body.
+fn framed(body: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(4 + body.len());
+    frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    frame.extend_from_slice(body);
+    frame
+}
+
+/// Splits one in-hand `[u32 little-endian length][bincode body]` frame and
+/// decodes its body. Shared by [`decode_input`] and [`decode_clipboard`];
+/// see [`decode_input`] for the error mapping.
+fn split_bounded_frame<T: DeserializeOwned>(frame: &[u8], max_len: usize) -> Result<T, FrameError> {
+    let Some((len_bytes, body)) = frame.split_first_chunk::<4>() else {
+        return Err(FrameError::Closed);
+    };
+    let len = u32::from_le_bytes(*len_bytes) as usize;
+    if len > max_len {
+        return Err(FrameError::TooLarge);
+    }
+    if body.len() != len {
+        return Err(FrameError::Closed);
+    }
+    // The full body is in hand; a decode failure means an unknown message.
+    decode(body).map_err(|_| FrameError::Unknown)
+}
+
+/// Reads one length-prefixed body of at most `max_len` bytes. Shared by
+/// [`read_input`] and [`read_clipboard`]: the 4-byte prefix and the body are
+/// each read with `read_exact`; a stream or connection that ends or is reset
+/// maps to [`FrameError::Closed`], anything else to [`FrameError::Read`].
+pub(crate) async fn read_bounded_frame(
+    recv: &mut RecvStream,
+    max_len: usize,
+) -> Result<Vec<u8>, FrameError> {
+    let mut len_bytes = [0u8; 4];
+    read_exact_or_closed(recv, &mut len_bytes)
+        .await
+        .map_err(read_error)?;
+    let len = u32::from_le_bytes(len_bytes) as usize;
+    if len > max_len {
+        return Err(FrameError::TooLarge);
+    }
+    let mut body = vec![0u8; len];
+    read_exact_or_closed(recv, &mut body)
+        .await
+        .map_err(read_error)?;
+    Ok(body)
+}
+
+/// `read_exact_or_closed` reports in `ControlReadError`; `Closed` and `Read`
+/// map one to one, `TooLarge` keeps its meaning, and `Unknown` (which a
+/// plain read never produces) maps to `Closed`.
+fn read_error(e: ControlReadError) -> FrameError {
+    match e {
+        ControlReadError::Unknown | ControlReadError::Closed => FrameError::Closed,
+        ControlReadError::TooLarge => FrameError::TooLarge,
+        ControlReadError::Read(e) => FrameError::Read(e),
+    }
+}
+
+pub async fn read_input(recv: &mut RecvStream) -> Result<InputEvent, FrameError> {
+    let body = read_bounded_frame(recv, INPUT_MAX_LEN).await?;
+    // The body was read to its declared length; a decode failure means an
+    // unknown event.
+    decode(&body).map_err(|_| FrameError::Unknown)
+}
+
+pub async fn write_input(
+    send: &mut SendStream,
+    event: &InputEvent,
+) -> Result<(), iroh::endpoint::WriteError> {
+    // InputEvent is small POD plus a short string; encoding cannot fail.
+    let frame = encode_input(event).expect("encoding an InputEvent cannot fail");
+    send.write_all(&frame).await
+}
+
+pub async fn read_clipboard(recv: &mut RecvStream) -> Result<ClipboardMessage, FrameError> {
+    let body = read_bounded_frame(recv, CLIPBOARD_MAX_LEN).await?;
+    decode(&body).map_err(|_| FrameError::Unknown)
+}
+
+pub async fn write_clipboard(
+    send: &mut SendStream,
+    msg: &ClipboardMessage,
+) -> Result<(), iroh::endpoint::WriteError> {
+    // ClipboardMessage is a variant tag plus one bounded string; encoding
+    // cannot fail.
+    let frame = encode_clipboard(msg).expect("encoding a ClipboardMessage cannot fail");
+    send.write_all(&frame).await
+}
+
+pub fn encode_move_datagram(seq: u32, t_ns: u64, x: u16, y: u16) -> [u8; MOVE_DATAGRAM_LEN] {
+    let mut bytes = [0u8; MOVE_DATAGRAM_LEN];
+    bytes[0] = MOVE_MARKER;
+    bytes[1..5].copy_from_slice(&seq.to_le_bytes());
+    bytes[5..13].copy_from_slice(&t_ns.to_le_bytes());
+    bytes[13..15].copy_from_slice(&x.to_le_bytes());
+    bytes[15..17].copy_from_slice(&y.to_le_bytes());
+    bytes
+}
+
+/// Decodes one mouse-move datagram. `None` for any other length or any other
+/// marker byte: an unknown datagram is dropped, never a connection error.
+pub fn decode_move_datagram(bytes: &[u8]) -> Option<MoveDatagram> {
+    if bytes.len() != MOVE_DATAGRAM_LEN || bytes[0] != MOVE_MARKER {
+        return None;
+    }
+    Some(MoveDatagram {
+        seq: u32::from_le_bytes(bytes[1..5].try_into().ok()?),
+        t_ns: u64::from_le_bytes(bytes[5..13].try_into().ok()?),
+        x: u16::from_le_bytes(bytes[13..15].try_into().ok()?),
+        y: u16::from_le_bytes(bytes[15..17].try_into().ok()?),
+    })
+}

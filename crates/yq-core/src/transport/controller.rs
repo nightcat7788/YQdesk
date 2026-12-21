@@ -181,6 +181,7 @@ async fn dial_and_handshake(
             codec,
             width,
             height,
+            granted: _,
         } => (version, display, codec, width, height),
         ControlMessage::Busy => {
             conn.close(0u32.into(), b"");

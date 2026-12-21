@@ -5,6 +5,7 @@
 
 pub mod control;
 pub mod frame;
+pub mod input;
 pub mod stream;
 pub mod wire;
 
@@ -13,5 +14,11 @@ pub use control::{
     RejectReason, SenderStats, decode_control, encode_control, read_control, write_control,
 };
 pub use frame::{FLAG_KEYFRAME, FRAME_HEADER_LEN, FrameHeader};
+pub use input::{
+    CLIPBOARD_MAX_LEN, ClipboardMessage, FrameError, INPUT_MAX_LEN, InputEvent, InputKind,
+    MOUSE_AXIS_MAX, MOVE_DATAGRAM_LEN, MOVE_MARKER, MouseButton, MoveDatagram, WHEEL_NOTCH,
+    decode_clipboard, decode_input, decode_move_datagram, encode_clipboard, encode_input,
+    encode_move_datagram, read_clipboard, read_input, write_clipboard, write_input,
+};
 pub use stream::{ALPN, Codec, PROTOCOL_VERSION, StreamKind, permission};
 pub use wire::{WireError, decode, encode, wire_config};

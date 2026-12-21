@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use yq_core::protocol::{
-    Capabilities, ControlMessage, DisplayInfo, FLAG_KEYFRAME, FrameHeader, ReceiverReport,
-    encode_control, permission,
+    Capabilities, ControlMessage, DisplayInfo, FLAG_KEYFRAME, FrameHeader, PROTOCOL_VERSION,
+    ReceiverReport, encode_control, permission,
 };
 
 #[test]
@@ -41,32 +41,45 @@ fn snapshot_path(name: &str) -> PathBuf {
 
 #[test]
 fn control_messages_match_their_snapshots() {
-    let cases: [(&str, ControlMessage); 3] = [
+    let caps = Capabilities {
+        codecs: vec![0],
+        max_width: 3840,
+        max_height: 2160,
+    };
+    let display = DisplayInfo {
+        display_id: 0,
+        width: 1920,
+        height: 1080,
+    };
+    let cases: [(&str, ControlMessage); 6] = [
+        // 版本 1 的 Hello 留着：它钉住"版本 1 的对端被拒绝"的测试用的就是这些字节。
         (
             "hello_v1.bin",
             ControlMessage::Hello {
                 version: 1,
                 token: [7; 32],
-                capabilities: Capabilities {
-                    codecs: vec![0],
-                    max_width: 3840,
-                    max_height: 2160,
-                },
+                capabilities: caps.clone(),
                 permission: permission::VIEW,
             },
         ),
         (
-            "welcome_v1.bin",
+            "hello_v2.bin",
+            ControlMessage::Hello {
+                version: 2,
+                token: [7; 32],
+                capabilities: caps,
+                permission: permission::CONTROL,
+            },
+        ),
+        (
+            "welcome_v2.bin",
             ControlMessage::Welcome {
-                version: 1,
-                display: DisplayInfo {
-                    display_id: 0,
-                    width: 1920,
-                    height: 1080,
-                },
+                version: 2,
+                display,
                 codec: 0,
                 width: 1920,
                 height: 1080,
+                granted: permission::VIEW,
             },
         ),
         (
@@ -78,6 +91,11 @@ fn control_messages_match_their_snapshots() {
                 late: 0,
                 last_decoded_seq: 9,
             }),
+        ),
+        ("authorizing_v1.bin", ControlMessage::Authorizing),
+        (
+            "set_clipboard_sync_v1.bin",
+            ControlMessage::SetClipboardSync { enabled: true },
         ),
     ];
     for (name, msg) in &cases {
@@ -94,4 +112,9 @@ fn control_messages_match_their_snapshots() {
             "control message {name} drifted from its frozen snapshot"
         );
     }
+}
+
+#[test]
+fn protocol_version_is_2() {
+    assert_eq!(PROTOCOL_VERSION, 2);
 }

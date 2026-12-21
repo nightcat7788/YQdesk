@@ -43,6 +43,7 @@ async fn valid_hello_gets_welcome() {
             codec: 0,
             width: 1920,
             height: 1080,
+            granted: permission::VIEW,
         }
     );
     let AcceptOutcome::Session(session) = session.await.unwrap() else {
@@ -51,6 +52,40 @@ async fn valid_hello_gets_welcome() {
     assert_eq!(session.remote_id(), controller.addr.id);
     assert_eq!(session.capabilities(), &test_caps());
     assert_eq!(session.permission(), permission::VIEW);
+}
+
+#[tokio::test]
+async fn version_1_hello_is_rejected_with_version() {
+    let (controlled, controller) = build_pair().await;
+    let addr = controlled.addr.clone();
+    let session = tokio::spawn(async move {
+        accept_controller(&controlled, TOKEN, offer(), false)
+            .await
+            .unwrap()
+    });
+    let conn = controller.endpoint.connect(addr, ALPN).await.unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    write_control(
+        &mut send,
+        &ControlMessage::Hello {
+            version: 1,
+            token: TOKEN,
+            capabilities: test_caps(),
+            permission: permission::VIEW,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read_control(&mut recv).await.unwrap(),
+        ControlMessage::Reject {
+            reason: RejectReason::Version
+        }
+    );
+    assert!(matches!(
+        session.await.unwrap(),
+        AcceptOutcome::Rejected(RejectReason::Version)
+    ));
 }
 
 #[tokio::test]

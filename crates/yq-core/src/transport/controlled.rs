@@ -187,6 +187,7 @@ pub async fn accept_controller_within(
         codec: offer.codec.as_u8(),
         width: offer.width,
         height: offer.height,
+        granted: permission,
     };
     write_control(&mut send, &welcome).await.map_err(|e| {
         conn.close(0u32.into(), b"bye");
