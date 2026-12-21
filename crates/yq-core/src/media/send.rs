@@ -4,9 +4,13 @@
 //! and a pair of watch channels, under one rule: latency never accumulates.
 //! When a stage falls behind, the older frame is dropped, never queued.
 //!
-//! 1. **capture thread** (`std::thread`): polls `capture.next_frame(100ms)`
-//!    into the captured slot. Capture errors are logged and the loop
-//!    continues; `DeviceLost` stops the pipeline.
+//! 1. **capture thread** (`std::thread`): polls `capture.next_frame` into
+//!    the captured slot. With a fps cap set (`SenderConfig::max_fps`,
+//!    `SenderHandle::set_fps_cap`) it holds the newest frame and hands it
+//!    over when the pacer's grid is due — capture keeps polling, nothing
+//!    is dropped; without a cap (the default) every polled frame is handed
+//!    over at once. Capture errors are logged and the loop continues;
+//!    `DeviceLost` stops the pipeline.
 //! 2. **encode thread** (`std::thread`): takes a frame, decides the keyframe
 //!    (sequence 0, forced by the controller, or at the configured interval),
 //!    encodes, and puts the [`CodedFrame`] into the encoded slot; the frame
@@ -51,6 +55,7 @@ use tokio::sync::{broadcast, watch};
 use tracing::{debug, warn};
 
 use crate::clock::monotonic_ns;
+use crate::media::pacer::FramePacer;
 use crate::media::slot::LatestSlot;
 use crate::platform::{Capture, CapturedFrame, CodedFrame, Encoder, PlatformError};
 use crate::protocol::{Codec, ControlMessage, FLAG_KEYFRAME, FrameHeader, SenderStats};
@@ -80,6 +85,10 @@ pub struct SenderConfig {
     pub codec: Codec,
     pub bitrate_kbps: u32,
     pub keyframe_interval: u64,
+    /// Upper bound on the frames the capture thread hands over, in fps
+    /// (the design's 120/60/30 levels); `0` — the default — means no cap
+    /// and today's behavior.
+    pub max_fps: u32,
 }
 
 impl Default for SenderConfig {
@@ -88,7 +97,18 @@ impl Default for SenderConfig {
             codec: Codec::H264,
             bitrate_kbps: 8000,
             keyframe_interval: 120,
+            max_fps: 0,
         }
+    }
+}
+
+/// A fps cap as the pacer's interval in ns; `0` fps means no cap and
+/// stores `0`.
+fn fps_cap_interval_ns(fps: u32) -> u64 {
+    if fps == 0 {
+        0
+    } else {
+        1_000_000_000 / u64::from(fps)
     }
 }
 
@@ -154,6 +174,9 @@ struct Pipeline {
     keyframes: AtomicU64,
     last_seq_sent: AtomicU64,
     uni_open_waits: AtomicU64,
+    /// The capture pacer's interval in ns; `0` = no cap. Written by
+    /// [`SenderHandle::set_fps_cap`], read by the capture loop every turn.
+    fps_cap_ns: AtomicU64,
     /// `monotonic_ns` of frames written, pruned by the stats task.
     write_times: Mutex<Vec<u64>>,
     /// One sample per encoded frame, pruned by the stats task.
@@ -225,6 +248,7 @@ pub fn run_sender<C: Capture + 'static, E: Encoder + 'static>(
         keyframes: AtomicU64::new(0),
         last_seq_sent: AtomicU64::new(0),
         uni_open_waits: AtomicU64::new(0),
+        fps_cap_ns: AtomicU64::new(fps_cap_interval_ns(cfg.max_fps)),
         write_times: Mutex::new(Vec::new()),
         stage: Mutex::new(Vec::new()),
         fatal: Mutex::new(None),
@@ -339,6 +363,16 @@ impl SenderHandle {
         self.pipeline.signal_stop();
     }
 
+    /// Sets the capture thread's fps cap (the design's 120/60/30 levels);
+    /// `0` removes the cap. The capture loop picks the new interval up at
+    /// its next turn; the pacer keeps the slot already scheduled, so a cap
+    /// change never causes a burst.
+    pub fn set_fps_cap(&self, fps: u32) {
+        self.pipeline
+            .fps_cap_ns
+            .store(fps_cap_interval_ns(fps), Ordering::Relaxed);
+    }
+
     /// Waits for all five units to end.
     ///
     /// `Err` names the reason a unit gave up (30 consecutive failures, lost
@@ -396,20 +430,36 @@ impl SenderHandle {
     }
 }
 
-/// Unit 1: polls the capture into the captured slot, newest wins.
+/// Unit 1: polls the capture into the captured slot, newest wins. With a
+/// cap the loop holds the newest frame and hands it over on a due slot of
+/// the pacer's grid — capture keeps polling, nothing is dropped (R36);
+/// without a cap every polled frame is handed over at once, as before.
 fn capture_loop<C: Capture>(
     mut capture: C,
     captured: Arc<LatestSlot<CapturedFrame>>,
     pipeline: Arc<Pipeline>,
     stop_rx: watch::Receiver<bool>,
 ) {
+    let mut pacer = FramePacer::new(Duration::ZERO);
+    let mut held: Option<CapturedFrame> = None;
     loop {
         if *stop_rx.borrow() {
             return;
         }
-        match capture.next_frame(POLL) {
+        // The cap can change mid-run: pick it up every turn.
+        pacer.set_interval(Duration::from_nanos(
+            pipeline.fps_cap_ns.load(Ordering::Relaxed),
+        ));
+        // A held frame only waits for its next slot, and never longer than
+        // POLL: the stop flag and a cap change stay one poll away.
+        let timeout = match held.as_ref() {
+            Some(_) => pacer.wait_from(monotonic_ns()).unwrap_or(POLL).min(POLL),
+            None => POLL,
+        };
+        match capture.next_frame(timeout) {
             Ok(Some(frame)) => {
-                let _ = captured.put(frame);
+                // Newest wins: the frame held back so far is dropped.
+                held = Some(frame);
             }
             Ok(None) => {}
             // 采集错误只记日志，下一轮继续；设备丢了才有止损的意义
@@ -418,6 +468,11 @@ fn capture_loop<C: Capture>(
                 return;
             }
             Err(err) => warn!(error = %err, "capture failed; skipping this cycle"),
+        }
+        // Hand the held frame over only on a due slot; asking the pacer
+        // with nothing held would move the grid for nothing.
+        if let Some(frame) = held.take_if(|_| pacer.due(monotonic_ns())) {
+            let _ = captured.put(frame);
         }
     }
 }
