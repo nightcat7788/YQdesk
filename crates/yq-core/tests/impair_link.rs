@@ -117,7 +117,10 @@ async fn the_delay_is_the_round_trip() {
 async fn a_clean_link_carries_four_mebibytes() {
     let (a, b, link) = pair(Profile::CLEAN).await;
     echo(a.clone());
-    let conn = b.connect(link_addr(&a), ALPN).await.unwrap();
+    let conn = tokio::time::timeout(Duration::from_secs(30), b.connect(link_addr(&a), ALPN))
+        .await
+        .unwrap_or_else(|_| panic!("the clean link's connect did not finish in 30 s"))
+        .unwrap();
     let payload = vec![8u8; 4 << 20];
     let started = Instant::now();
     let echoed = tokio::time::timeout(Duration::from_secs(20), echo_round_trip(&conn, &payload))
@@ -136,7 +139,10 @@ async fn a_clean_link_carries_four_mebibytes() {
 async fn two_percent_loss_leaves_the_stream_completing() {
     let (a, b, link) = pair(Profile::m4(7)).await;
     echo(a.clone());
-    let conn = b.connect(link_addr(&a), ALPN).await.unwrap();
+    let conn = tokio::time::timeout(Duration::from_secs(30), b.connect(link_addr(&a), ALPN))
+        .await
+        .unwrap_or_else(|_| panic!("the M4 link's connect did not finish in 30 s"))
+        .unwrap();
     let payload = vec![9u8; 256 << 10];
     let started = Instant::now();
     let echoed = tokio::time::timeout(Duration::from_secs(30), echo_round_trip(&conn, &payload))
@@ -201,7 +207,10 @@ async fn the_rate_cap_holds_the_link_to_its_rate() {
 async fn a_blackout_drops_everything_in_its_window_and_the_session_survives() {
     let (a, b, link) = pair(Profile::m4(11)).await;
     echo(a.clone());
-    let conn = b.connect(link_addr(&a), ALPN).await.unwrap();
+    let conn = tokio::time::timeout(Duration::from_secs(30), b.connect(link_addr(&a), ALPN))
+        .await
+        .unwrap_or_else(|_| panic!("the blackout link's connect did not finish in 30 s"))
+        .unwrap();
     let payload = vec![3u8; 256 * 1024];
     // The transfer runs while the link goes away for 300 ms.
     let stream = {
