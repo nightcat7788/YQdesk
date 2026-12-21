@@ -8,7 +8,9 @@ use slint::ComponentHandle as _;
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, PlatformError, WindowAdapter};
 use yq_app_desktop::stream_input::{Capture, InputSink, SharedCapture, attach};
+use yq_app_desktop::stream_panel::{TOOLBAR_DWELL, attach_panel};
 use yq_app_desktop::ui::StreamWindow;
+use yq_core::panel::{Effect, PanelState};
 use yq_core::protocol::{InputEvent, InputKind, MouseButton};
 
 struct Headless;
@@ -196,5 +198,306 @@ fn a_disabled_capture_sends_nothing() {
             },
         );
         assert!(recorder.kinds().is_empty());
+    });
+}
+
+/// Lets a timer come due and runs it (there is no event loop here).
+fn wait_for_timers(wait: std::time::Duration) {
+    std::thread::sleep(wait + std::time::Duration::from_millis(50));
+    slint::platform::update_timers_and_animations();
+}
+
+/// A key event. `text` is the character typed, or one of
+/// `slint::platform::Key` for the special keys.
+fn key(ui: &StreamWindow, pressed: bool, text: impl Into<slint::SharedString>) {
+    send(
+        ui,
+        if pressed {
+            slint::platform::WindowEvent::KeyPressed { text: text.into() }
+        } else {
+            slint::platform::WindowEvent::KeyReleased { text: text.into() }
+        },
+    );
+}
+
+/// What the panel glue handed out.
+#[derive(Default)]
+struct Seen {
+    fullscreen: Mutex<Vec<bool>>,
+    effects: Mutex<Vec<Effect>>,
+}
+
+/// `text_out` is the capture the text entry's text goes to (`None`: read-only).
+fn with_panel(
+    ui: &StreamWindow,
+    state: PanelState,
+    text_out: Option<SharedCapture>,
+    seen: &Arc<Seen>,
+) {
+    attach_panel(
+        ui,
+        Rc::new(RefCell::new(state)),
+        {
+            let seen = Arc::clone(seen);
+            Rc::new(move |on: bool| seen.fullscreen.lock().unwrap().push(on))
+        },
+        text_out,
+        {
+            let seen = Arc::clone(seen);
+            Rc::new(RefCell::new(move |effect: Effect| {
+                seen.effects.lock().unwrap().push(effect)
+            }))
+        },
+    );
+}
+
+#[test]
+fn the_toolbar_comes_up_after_a_rest_on_the_top_edge_and_leaves_with_the_pointer() {
+    on_ui_thread(|| {
+        let (ui, recorder, capture) = capturing();
+        let seen = Arc::new(Seen::default());
+        with_panel(&ui, PanelState::default(), Some(capture), &seen);
+        assert!(!ui.get_toolbar_shown());
+        move_to(&ui, point(960.0, 1.0));
+        // At the edge the picture still gets its events: the remote cursor
+        // follows all the way to the top.
+        assert_eq!(recorder.kinds(), [InputKind::MouseMove { x: 32768, y: 61 }]);
+        assert!(
+            !ui.get_toolbar_shown(),
+            "the toolbar came up before the pointer had rested"
+        );
+        wait_for_timers(TOOLBAR_DWELL);
+        assert!(
+            ui.get_toolbar_shown(),
+            "resting on the top edge did not show the toolbar"
+        );
+        // Over the toolbar itself the picture gets no events, so it stays.
+        move_to(&ui, point(960.0, 14.0));
+        assert!(
+            ui.get_toolbar_shown(),
+            "the toolbar hid while the pointer was on it"
+        );
+        move_to(&ui, point(960.0, 540.0));
+        assert!(
+            !ui.get_toolbar_shown(),
+            "moving back over the picture did not hide it"
+        );
+        assert_eq!(
+            recorder.kinds()[1..],
+            [InputKind::MouseMove { x: 32768, y: 32768 }]
+        );
+    });
+}
+
+#[test]
+fn a_passing_touch_of_the_top_edge_does_not_raise_the_toolbar() {
+    on_ui_thread(|| {
+        let (ui, _recorder, capture) = capturing();
+        let seen = Arc::new(Seen::default());
+        with_panel(&ui, PanelState::default(), Some(capture), &seen);
+        move_to(&ui, point(960.0, 1.0));
+        move_to(&ui, point(960.0, 60.0));
+        wait_for_timers(TOOLBAR_DWELL);
+        assert!(
+            !ui.get_toolbar_shown(),
+            "the toolbar came up after the pointer had left the edge"
+        );
+    });
+}
+
+#[test]
+fn clicks_on_the_top_edge_reach_the_capture_too() {
+    on_ui_thread(|| {
+        let (ui, recorder, _capture) = capturing();
+        let edge = point(480.0, 1.0);
+        button(&ui, edge, slint::language::PointerEventButton::Left, true);
+        button(&ui, edge, slint::language::PointerEventButton::Left, false);
+        assert_eq!(
+            recorder.kinds(),
+            [
+                InputKind::MouseMove { x: 16384, y: 61 },
+                InputKind::MouseButton {
+                    button: MouseButton::Left,
+                    down: true,
+                    x: 16384,
+                    y: 61,
+                },
+                InputKind::MouseButton {
+                    button: MouseButton::Left,
+                    down: false,
+                    x: 16384,
+                    y: 61,
+                },
+            ]
+        );
+    });
+}
+
+#[test]
+fn the_toolbar_switches_act_on_the_panel_and_report_their_effects() {
+    on_ui_thread(|| {
+        let ui = window();
+        let seen = Arc::new(Seen::default());
+        with_panel(
+            &ui,
+            PanelState {
+                control: true,
+                ..PanelState::default()
+            },
+            None,
+            &seen,
+        );
+        ui.invoke_toggle_stats();
+        assert!(ui.get_stats_shown());
+        ui.invoke_toggle_stats();
+        assert!(!ui.get_stats_shown());
+        ui.invoke_toggle_clipboard();
+        assert!(!ui.get_clipboard_on());
+        ui.invoke_show_about();
+        assert!(ui.get_about_shown());
+        ui.invoke_close_about();
+        assert!(!ui.get_about_shown());
+        ui.invoke_toggle_fullscreen();
+        assert_eq!(*seen.fullscreen.lock().unwrap(), [true]);
+        assert_eq!(
+            *seen.effects.lock().unwrap(),
+            [Effect::ClipboardSync(false)]
+        );
+    });
+}
+
+#[test]
+fn a_view_only_session_ignores_the_clipboard_switch() {
+    on_ui_thread(|| {
+        let ui = window();
+        let seen = Arc::new(Seen::default());
+        with_panel(&ui, PanelState::default(), None, &seen);
+        ui.invoke_toggle_clipboard();
+        assert!(ui.get_clipboard_on());
+        assert!(seen.effects.lock().unwrap().is_empty());
+    });
+}
+
+#[test]
+fn the_about_dialog_stops_clicks_on_the_picture() {
+    on_ui_thread(|| {
+        let (ui, recorder, _capture) = capturing();
+        let centre = point(960.0, 540.0);
+        ui.set_about_shown(true);
+        button(&ui, centre, slint::language::PointerEventButton::Left, true);
+        button(
+            &ui,
+            centre,
+            slint::language::PointerEventButton::Left,
+            false,
+        );
+        assert!(
+            recorder.kinds().is_empty(),
+            "a click went through the About dialog"
+        );
+        ui.set_about_shown(false);
+        move_to(&ui, point(10.0, 10.0));
+        assert_eq!(recorder.kinds(), [InputKind::MouseMove { x: 341, y: 607 }]);
+    });
+}
+
+#[test]
+fn the_pin_alert_stops_clicks_on_the_picture() {
+    on_ui_thread(|| {
+        let (ui, recorder, _capture) = capturing();
+        let centre = point(960.0, 540.0);
+        ui.set_pin_alert_text("被控端的身份变了".into());
+        button(&ui, centre, slint::language::PointerEventButton::Left, true);
+        assert!(
+            recorder.kinds().is_empty(),
+            "a click went through the pin alert"
+        );
+    });
+}
+
+#[test]
+fn the_text_entry_takes_the_focus_and_its_text_goes_to_the_capture() {
+    on_ui_thread(|| {
+        let (ui, recorder, capture) = capturing();
+        let seen = Arc::new(Seen::default());
+        with_panel(
+            &ui,
+            PanelState {
+                control: true,
+                ..PanelState::default()
+            },
+            Some(capture),
+            &seen,
+        );
+        assert!(!ui.get_typing());
+        move_to(&ui, point(960.0, 1.0));
+        wait_for_timers(TOOLBAR_DWELL);
+        assert!(ui.get_toolbar_shown());
+        // The entry sits in the toolbar after three buttons, whose widths
+        // depend on the fonts: click along the toolbar's row until the entry
+        // has the focus. The row is walked from well inside the toolbar: a
+        // step outside it would land on the picture and hide the toolbar.
+        // The buttons on the way are toggled by those clicks; this test
+        // does not look at the panel state, and the scan stops before the
+        // two buttons that follow the entry.
+        for x in (760..1150).step_by(4) {
+            button(
+                &ui,
+                point(x as f32, 14.0),
+                slint::language::PointerEventButton::Left,
+                true,
+            );
+            button(
+                &ui,
+                point(x as f32, 14.0),
+                slint::language::PointerEventButton::Left,
+                false,
+            );
+            if ui.get_typing() {
+                break;
+            }
+        }
+        assert!(ui.get_typing(), "the text entry never got the focus");
+        // Taking the focus tells the capture, which lifts what the controlled
+        // side was holding.
+        assert_eq!(
+            recorder.kinds(),
+            [
+                InputKind::MouseMove { x: 32768, y: 61 },
+                InputKind::ReleaseAll
+            ]
+        );
+        for text in ["你", "好"] {
+            key(&ui, true, text);
+            key(&ui, false, text);
+        }
+        key(&ui, true, slint::platform::Key::Return);
+        key(&ui, false, slint::platform::Key::Return);
+        // Enter hands the text to the toolbar, which gives it to the
+        // capture although the entry still has the focus at that moment,
+        // and then gives up the focus. The keys typed before it stayed
+        // local.
+        assert_eq!(
+            recorder.kinds(),
+            [
+                InputKind::MouseMove { x: 32768, y: 61 },
+                InputKind::ReleaseAll,
+                InputKind::Text("你好".into()),
+            ]
+        );
+        assert!(!ui.get_typing());
+        assert!(
+            !seen
+                .effects
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|effect| matches!(effect, Effect::SendText(_))),
+            "the text went to the effect sink instead of the capture"
+        );
+        // With the focus gone the pointer's next move over the picture
+        // hides the toolbar again.
+        move_to(&ui, point(960.0, 540.0));
+        assert!(!ui.get_toolbar_shown());
     });
 }

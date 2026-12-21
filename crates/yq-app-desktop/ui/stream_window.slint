@@ -1,4 +1,8 @@
-// 主控端串流窗口（计划 B Task 10 之后的形态：采集面 + 计划 A 的浮层）。
+// 主控端串流窗口（计划 B 的完整形态，供编译核实）：画面铺满窗口；顶边 3px
+// 的触发条呼出浮动工具栏；右上角一行紧凑统计；可选的统计面板、提示条、
+// 只读标记、关于和公钥告警。
+import { Button, AboutSlint } from "std-widgets.slint";
+
 export component StreamWindow inherits Window {
     title: "YQdesk";
     background: black;
@@ -7,10 +11,39 @@ export component StreamWindow inherits Window {
     in-out property <string> stats;
     in-out property <string> status;
 
+    // ---- 采集（Task 10）----
     in property <bool> input-enabled: true;
     callback pointer-seen(length, length, length, length, PointerEventKind, PointerEventButton);
     callback scroll-seen(length, length, length, length, length, length);
 
+    // ---- 工具栏与面板（Task 11）----
+    in-out property <bool> toolbar-shown;
+    in-out property <bool> stats-shown;
+    in-out property <bool> about-shown;
+    in-out property <bool> clipboard-on;
+    in property <bool> read-only: false;
+    in property <string> notice;
+    in property <string> panel-text;
+    in property <string> pin-alert-text;
+    callback toggle-fullscreen();
+    callback toggle-clipboard();
+    callback toggle-stats();
+    callback show-about();
+    callback close-about();
+    callback disconnect();
+    callback send-text(string);
+    callback trust-key();
+    callback cancel-key();
+    // 指针到了顶边触发条上（true），或回到画面上（false）。停满一小会儿工具栏
+    // 才出来，计时在 Rust 里（stream_panel.rs）。
+    callback top-edge(bool);
+    // 工具栏的文字输入框有焦点：按键和输入法的文字归它，不发给被控端（见 stream_input.rs）。
+    in-out property <bool> typing: text-input.has-focus;
+    callback typing-changed(bool);
+
+    changed typing => { root.typing-changed(self.typing); }
+
+    // 画面出来之前居中显示 status；第一帧到达后它被画面盖住。
     Text {
         text: root.status;
         color: white;
@@ -27,12 +60,22 @@ export component StreamWindow inherits Window {
         height: 100%;
     }
 
+    // 采集面：指针事件和滚轮都从这里转给 Rust。键盘不走 Slint（扫描码经
+    // winit 的事件钩子取，见 stream_input.rs）。
     pad := TouchArea {
         width: 100%;
         height: 100%;
 
         pointer-event(event) => {
             if (root.input-enabled) {
+                if (event.kind == PointerEventKind.move) {
+                    // 指针回到画面里：它离开了顶边和工具栏（在那两处时事件到不了这里）。
+                    // 正在输入文字时不收工具栏：收了焦点就没了。
+                    root.top-edge(false);
+                    if (root.toolbar-shown && !root.typing) {
+                        root.toolbar-shown = false;
+                    }
+                }
                 root.pointer-seen(self.mouse-x, self.mouse-y, self.width, self.height, event.kind, event.button);
             }
         }
@@ -44,6 +87,110 @@ export component StreamWindow inherits Window {
         }
     }
 
+    // 顶边触发条：指针停在这里一小会儿，工具栏就出来。这一条上的指针事件
+    // 照常转给采集——远端画面最上面的 3 像素仍然点得到，光标也跟得到。
+    trigger := TouchArea {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 3px;
+
+        pointer-event(event) => {
+            if (root.input-enabled) {
+                root.pointer-seen(self.mouse-x, self.mouse-y, root.width, root.height, event.kind, event.button);
+            }
+            if (event.kind == PointerEventKind.move) {
+                root.top-edge(true);
+            }
+        }
+        scroll-event(event) => {
+            if (root.input-enabled) {
+                root.scroll-seen(self.mouse-x, self.mouse-y, root.width, root.height, event.delta-x, event.delta-y);
+            }
+            return accept;
+        }
+    }
+
+    // 浮动工具栏。不显示时只是不可见（不可见的元素不接指针事件），这样它的
+    // 文字输入框的焦点状态从外面看得到。
+    toolbar := Rectangle {
+        visible: root.toolbar-shown;
+        x: (parent.width - self.width) / 2;
+        y: 3px;
+        width: bar-layout.preferred-width;
+        height: bar-layout.preferred-height;
+        background: rgba(24, 24, 24, 0.88);
+        border-radius: 6px;
+
+        // 整块接住指针：按钮之间的空隙和四周的留白也不漏给画面——漏了的话
+        // 指针一进空隙工具栏就收起，落在空隙上的点击还会发到被控端。
+        TouchArea { }
+
+        bar-layout := HorizontalLayout {
+            padding: 4px;
+            spacing: 6px;
+
+            Button {
+                text: "全屏";
+                clicked => { root.toggle-fullscreen(); }
+            }
+            Button {
+                text: root.clipboard-on ? "剪贴板：开" : "剪贴板：关";
+                clicked => { root.toggle-clipboard(); }
+            }
+            Button {
+                text: "统计";
+                clicked => { root.toggle-stats(); }
+            }
+            // 用 TextInput 直接拼而不用 std-widgets 的 LineEdit：后者不暴露
+            // 有没有焦点，而按键该不该发给被控端取决于它。
+            Rectangle {
+                width: 220px;
+                height: 28px;
+                background: #202020;
+                border-radius: 4px;
+                border-color: text-input.has-focus ? #2aa5ff : #606060;
+                border-width: 1px;
+                clip: true;
+
+                text-input := TextInput {
+                    x: 8px;
+                    width: parent.width - 16px;
+                    height: 100%;
+                    color: white;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    single-line: true;
+                    accepted => {
+                        root.send-text(self.text);
+                        self.text = "";
+                        self.clear-focus();
+                    }
+                }
+
+                // 占位文字（TextInput 自己没有这个属性；文字不接指针事件）
+                if text-input.text == "": Text {
+                    x: 8px;
+                    width: parent.width - 16px;
+                    height: 100%;
+                    text: "输入文字，回车发送";
+                    color: #909090;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                }
+            }
+            Button {
+                text: "关于";
+                clicked => { root.show-about(); }
+            }
+            Button {
+                text: "断开";
+                clicked => { root.disconnect(); }
+            }
+        }
+    }
+
+    // 右上角一行紧凑统计（计划 A 的浮层）
     Rectangle {
         x: parent.width - self.width - 8px;
         y: 8px;
@@ -52,12 +199,159 @@ export component StreamWindow inherits Window {
         background: rgba(0, 0, 0, 0.55);
         border-radius: 6px;
 
-        overlay-text := Text {
+        overlay_text := Text {
             text: root.stats;
             color: white;
             x: 8px;
             y: 6px;
             font-size: 13px;
+        }
+    }
+
+    // 只读标记
+    if root.read-only: Text {
+        x: 8px;
+        y: 10px;
+        text: "只读";
+        color: #ffb000;
+        font-size: 13px;
+    }
+
+    // 提示条（画面中断、等待恢复）
+    if root.notice != "": Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: parent.height / 2 - 20px;
+        width: notice-text.preferred-width + 24px;
+        height: notice-text.preferred-height + 12px;
+        background: rgba(0, 0, 0, 0.7);
+        border-radius: 6px;
+
+        notice-text := Text {
+            x: 12px;
+            y: 6px;
+            text: root.notice;
+            color: white;
+            font-size: 14px;
+        }
+    }
+
+    // 统计面板（不挡指针：面板上按下、移动都落回采集面）
+    if root.stats-shown: Rectangle {
+        x: parent.width - self.width - 8px;
+        y: 48px;
+        width: panel-text.preferred-width + 16px;
+        height: panel-text.preferred-height + 12px;
+        background: rgba(0, 0, 0, 0.7);
+        border-radius: 6px;
+
+        panel-text := Text {
+            x: 8px;
+            y: 6px;
+            text: root.panel-text;
+            color: white;
+            font-size: 13px;
+        }
+    }
+
+    // 关于（模态：盖住整个窗口，挡住落在画面上的点击）
+    if root.about-shown: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: rgba(0, 0, 0, 0.6);
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: about-col.preferred-width;
+                    height: about-col.preferred-height;
+                    background: #202020;
+                    border-radius: 8px;
+                    border-color: gray;
+                    border-width: 1px;
+
+                    about-col := VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+                        Text {
+                            text: "YQdesk";
+                            font-size: 20px;
+                            font-weight: 700;
+                            color: white;
+                        }
+                        Text {
+                            text: "Windows 对 Windows 的远程桌面（第 1 步）";
+                            color: #c0c0c0;
+                        }
+                        AboutSlint { }
+                        Button {
+                            text: "关闭";
+                            clicked => { root.close-about(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 公钥变化的告警（模态）
+    if root.pin-alert-text != "": Rectangle {
+        width: 100%;
+        height: 100%;
+        background: rgba(0, 0, 0, 0.6);
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: alert-col.preferred-width;
+                    height: alert-col.preferred-height;
+                    background: #202020;
+                    border-radius: 8px;
+                    border-color: #ffb000;
+                    border-width: 1px;
+
+                    alert-col := VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+                        Text {
+                            text: "被控端的身份变了";
+                            font-size: 16px;
+                            font-weight: 700;
+                            color: #ffb000;
+                        }
+                        Text {
+                            text: root.pin-alert-text;
+                            color: white;
+                            width: 420px;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Button {
+                                text: "信任并连接";
+                                clicked => { root.trust-key(); }
+                            }
+                            Button {
+                                text: "取消";
+                                clicked => { root.cancel-key(); }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

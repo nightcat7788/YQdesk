@@ -4,6 +4,7 @@ pub mod clipboard;
 pub mod clock;
 pub mod input;
 pub mod media;
+pub mod panel;
 pub mod pin;
 pub mod platform;
 pub mod protocol;

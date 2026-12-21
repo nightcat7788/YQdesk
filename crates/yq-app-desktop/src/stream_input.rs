@@ -629,6 +629,14 @@ pub fn attach(ui: &StreamWindow, capture: SharedCapture) {
             EventResult::Propagate
         });
     }
+    {
+        let capture = Rc::clone(&capture);
+        ui.on_typing_changed(move |typing| {
+            capture
+                .borrow_mut()
+                .typing(typing, yq_core::clock::monotonic_ns());
+        });
+    }
     install_filter_when_ready(ui.as_weak());
 }
 
