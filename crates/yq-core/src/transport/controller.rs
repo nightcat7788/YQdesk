@@ -17,15 +17,25 @@
 //! returns a [`ControllerSession`] that owns the control streams: a
 //! background task turns every `Pong` into a [`ClockSync`] sample and fans
 //! other incoming messages out to subscribers, another drains outgoing
-//! messages onto the wire, and a third sends one `Ping` per
-//! [`PING_INTERVAL`]. Video frames arrive as one unidirectional stream per
-//! frame, handed out via [`ControllerSession::next_frame_stream`].
+//! messages onto the wire, a third sends one `Ping` per
+//! [`PING_INTERVAL`], and a fourth — the uni dispatcher — accepts every
+//! unidirectional stream the controlled machine opens and routes it by its
+//! kind byte: video frames are queued for
+//! [`ControllerSession::next_frame_stream`], clipboard messages for
+//! [`ControllerSession::next_clipboard`], and unknown kinds are stopped. On
+//! the controller's own sending side,
+//! [`ControllerSession::open_input`] hands out an [`InputSender`] whose
+//! events go to a [`priority::HIGH`] input stream — absolute mouse moves as
+//! datagrams when the peer supports them — and
+//! [`ControllerSession::send_clipboard`] pushes one clipboard message per
+//! [`priority::LOW`] stream.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use iroh::endpoint::{Connection, ReadError, ReadExactError, RecvStream, SendStream};
+use iroh::endpoint::{Connection, ReadError, ReadExactError, RecvStream, SendStream, WriteError};
 use iroh::{Endpoint, EndpointId};
 use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, warn};
@@ -33,8 +43,10 @@ use tracing::{debug, warn};
 use crate::clock::{ClockSync, estimate_offset, monotonic_ns};
 use crate::pin::{PinCheck, PinError, PinStore};
 use crate::protocol::{
-    ALPN, Capabilities, Codec, ControlMessage, ControlReadError, DisplayInfo, FRAME_HEADER_LEN,
-    FrameHeader, PROTOCOL_VERSION, RejectReason, StreamKind, read_control, write_control,
+    ALPN, Capabilities, ClipboardMessage, Codec, ControlMessage, ControlReadError, DisplayInfo,
+    FRAME_HEADER_LEN, FrameHeader, InputEvent, InputKind, MOVE_DATAGRAM_LEN, PROTOCOL_VERSION,
+    RejectReason, StreamKind, encode_move_datagram, read_clipboard, read_control, write_clipboard,
+    write_control, write_input,
 };
 use crate::ticket::{Ticket, TicketError};
 use crate::transport::NodeEndpoint;
@@ -67,6 +79,22 @@ const MAX_UNKNOWN_REPLIES: u32 = 3;
 
 /// Queue capacity for both control directions (mirrors the controlled side).
 const CONTROL_QUEUE: usize = 64;
+
+/// Queue capacity for per-frame video streams between the uni dispatcher
+/// and [`ControllerSession::next_frame_stream`]. While the receiver pipeline
+/// is not taking frames, the dispatcher blocks on this queue — backpressure
+/// ends up at the peer's sender, as before.
+const FRAME_QUEUE: usize = 64;
+
+/// Queue capacity for clipboard messages between the uni dispatcher and
+/// [`ControllerSession::next_clipboard`]. A message that arrives into a full
+/// queue is dropped: the clipboard must never hold up video.
+const CLIPBOARD_QUEUE: usize = 16;
+
+/// Two mouse moves less than this far apart are coalesced into the latest
+/// one; a coalesced move goes out at `last_move_sent + MOVE_COALESCE` at the
+/// earliest, so a stream of moves paces itself to one per window.
+pub const MOVE_COALESCE: Duration = Duration::from_millis(2);
 
 /// Everything that can go wrong before a session exists.
 #[derive(Debug, thiserror::Error)]
@@ -338,10 +366,13 @@ async fn dial_and_handshake(
 
     let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE);
     let (broadcast_tx, _) = broadcast::channel(CONTROL_QUEUE);
+    let (frame_tx, frame_rx) = mpsc::channel(FRAME_QUEUE);
+    let (clipboard_tx, clipboard_rx) = mpsc::channel(CLIPBOARD_QUEUE);
     let clock = Arc::new(Mutex::new(ClockSync::default()));
     tokio::spawn(read_task(recv, clock.clone(), broadcast_tx.clone()));
     tokio::spawn(write_task(control_rx, send));
     tokio::spawn(clock_task(control_tx.clone()));
+    tokio::spawn(uni_dispatcher(conn.clone(), frame_tx, clipboard_tx));
 
     Ok(ControllerSession {
         // Keep an endpoint handle for as long as the session lives: dropping
@@ -359,6 +390,9 @@ async fn dial_and_handshake(
         control_tx,
         broadcast_tx,
         clock,
+        frame_rx: tokio::sync::Mutex::new(frame_rx),
+        clipboard_rx: tokio::sync::Mutex::new(clipboard_rx),
+        input_open: AtomicBool::new(false),
     })
 }
 
@@ -450,6 +484,252 @@ async fn clock_task(control_tx: mpsc::Sender<ControlMessage>) {
     }
 }
 
+/// The uni-stream dispatcher: accepts every unidirectional stream the
+/// controlled machine opens and routes it by its kind byte — video frames to
+/// [`next_frame_stream`](ControllerSession::next_frame_stream)'s queue,
+/// clipboard messages to
+/// [`next_clipboard`](ControllerSession::next_clipboard)'s queue, and every
+/// other kind stopped and skipped. `accept_uni` failing means the connection
+/// is finished: the task ends, its senders drop with it, and both queues
+/// report `None` from then on.
+async fn uni_dispatcher(
+    conn: Connection,
+    frame_tx: mpsc::Sender<FrameStream>,
+    clipboard_tx: mpsc::Sender<ClipboardMessage>,
+) {
+    loop {
+        let mut recv = match conn.accept_uni().await {
+            Ok(recv) => recv,
+            // The connection is finished; no more streams will come.
+            Err(_) => return,
+        };
+        let mut kind = [0u8; 1];
+        // A stream that ends before its kind byte carries nothing; skip.
+        if recv.read_exact(&mut kind).await.is_err() {
+            continue;
+        }
+        if kind[0] == StreamKind::Video as u8 {
+            let mut bytes = [0u8; FRAME_HEADER_LEN];
+            if recv.read_exact(&mut bytes).await.is_err() {
+                warn!("a video stream ended before its frame header");
+                continue;
+            }
+            let header = match FrameHeader::decode(&bytes) {
+                Ok(header) => header,
+                Err(e) => {
+                    warn!(error = %e, "a video stream carried an undecodable frame header");
+                    let _ = recv.stop(0u32.into());
+                    continue;
+                }
+            };
+            if header.payload_len > MAX_PAYLOAD_LEN {
+                // Forged or broken header: allocating the declared size would
+                // hand the peer control over our memory. Stop this stream and
+                // keep going — each frame is its own stream, so skipping
+                // cannot desynchronise anything.
+                warn!(
+                    seq = header.seq,
+                    payload_len = header.payload_len,
+                    "refusing a frame whose payload_len exceeds {MAX_PAYLOAD_LEN}"
+                );
+                let _ = recv.stop(0u32.into());
+                continue;
+            }
+            // Waiting here when the receiver pipeline is not taking frames
+            // keeps the backpressure where it was before the dispatcher.
+            if frame_tx.send(FrameStream { header, recv }).await.is_err() {
+                return;
+            }
+        } else if kind[0] == StreamKind::Clipboard as u8 {
+            match read_clipboard(&mut recv).await {
+                Ok(msg) => match clipboard_tx.try_send(msg) {
+                    Ok(()) => {}
+                    // The session (and with it the queue) is gone.
+                    Err(mpsc::error::TrySendError::Closed(_)) => return,
+                    // Queue full: drop the message instead of waiting —
+                    // the clipboard must never hold up video.
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        warn!("the clipboard queue is full; dropping a message");
+                    }
+                },
+                Err(e) => {
+                    warn!(error = %e, "reading a clipboard message failed");
+                    let _ = recv.stop(0u32.into());
+                }
+            }
+        } else {
+            debug!(kind = kind[0], "stopping a stream of an unknown kind");
+            let _ = recv.stop(0u32.into());
+        }
+    }
+}
+
+/// The controller's input writer: owns the input stream and drains the
+/// [`InputSender`]'s queue onto it. Absolute mouse moves go as datagrams
+/// when `moves_on_datagrams` is set and as stream frames otherwise; moves
+/// less than [`MOVE_COALESCE`] apart are coalesced into the latest one. Any
+/// other event first flushes a pending move (so the stream keeps event
+/// order), then goes out itself; `ReleaseAll` throws the pending move away
+/// instead of flushing it and goes out at once.
+///
+/// Exit paths: the connection ends (`conn.closed()` — dropping the queue
+/// makes every [`InputSender::send`] report [`SessionError::Closed`]), a
+/// stream write fails, or the last sender is dropped (finish the stream).
+/// Datagram send failures never end the task: datagrams are allowed to drop.
+async fn input_writer(
+    mut rx: mpsc::UnboundedReceiver<InputEvent>,
+    mut send: SendStream,
+    conn: Connection,
+    moves_on_datagrams: bool,
+) {
+    // When the last move of this session actually went out; the coalescing
+    // window is measured against it, not against a pending move's arrival.
+    let mut last_move_sent: Option<tokio::time::Instant> = None;
+    // A move inside the coalescing window, waiting for its deadline.
+    let mut pending: Option<InputEvent> = None;
+    loop {
+        // The coalesce deadline, counted from the last sent move — enabled
+        // (only) while a move is pending.
+        let deadline = match (&pending, last_move_sent) {
+            (Some(_), Some(sent)) => Some(sent + MOVE_COALESCE),
+            _ => None,
+        };
+        tokio::select! {
+            event = rx.recv() => match event {
+                Some(event) => {
+                    if let InputKind::MouseMove { .. } = event.kind {
+                        let now = tokio::time::Instant::now();
+                        let due = match last_move_sent {
+                            // This session's first move goes out at once.
+                            None => true,
+                            Some(sent) => now.duration_since(sent) >= MOVE_COALESCE,
+                        };
+                        if due {
+                            if send_move(&event, &mut send, &conn, moves_on_datagrams)
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            last_move_sent = Some(now);
+                        } else {
+                            // Too close to the last one: hold it back,
+                            // superseding any earlier pending move.
+                            pending = Some(event);
+                        }
+                    } else if matches!(event.kind, InputKind::ReleaseAll) {
+                        // Release everything now. A pending move would
+                        // re-apply a position the user is leaving, so drop it.
+                        pending = None;
+                        if write_input(&mut send, &event).await.is_err() {
+                            warn!("writing an input frame failed; ending the input writer");
+                            return;
+                        }
+                    } else {
+                        // Keep the stream in event order: the held move goes
+                        // out before the event that follows it.
+                        if let Some(moved) = pending.take() {
+                            if send_move(&moved, &mut send, &conn, moves_on_datagrams)
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            last_move_sent = Some(tokio::time::Instant::now());
+                        }
+                        if write_input(&mut send, &event).await.is_err() {
+                            warn!("writing an input frame failed; ending the input writer");
+                            return;
+                        }
+                    }
+                }
+                // Every sender is gone: finish the stream and end.
+                None => {
+                    if let Err(e) = send.finish() {
+                        debug!(error = %e, "finishing the input stream failed");
+                    }
+                    return;
+                }
+            },
+            _ = async {
+                match deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                // The coalesce window is over: send the latest held move.
+                if let Some(moved) = pending.take() {
+                    if send_move(&moved, &mut send, &conn, moves_on_datagrams)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    last_move_sent = Some(tokio::time::Instant::now());
+                }
+            },
+            // The connection ended: drop the queue so `InputSender::send`
+            // reports `Closed`, then end.
+            _ = conn.closed() => return,
+        }
+    }
+}
+
+/// Sends one mouse move on its chosen path: as a datagram when that is what
+/// the session picked — one that does not fit the connection's current
+/// budget is logged and dropped, datagrams are lossy by design — or as one
+/// input frame on the stream, where a write error is fatal to the writer.
+async fn send_move(
+    event: &InputEvent,
+    send: &mut SendStream,
+    conn: &Connection,
+    moves_on_datagrams: bool,
+) -> Result<(), WriteError> {
+    if moves_on_datagrams && let InputKind::MouseMove { x, y } = event.kind {
+        let bytes = encode_move_datagram(event.seq, event.t_ns, x, y);
+        if let Err(e) = conn.send_datagram(Bytes::copy_from_slice(&bytes)) {
+            debug!(error = %e, seq = event.seq, "dropping a mouse-move datagram");
+        }
+        return Ok(());
+    }
+    write_input(send, event).await
+}
+
+/// Options for [`ControllerSession::open_input_with`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputOptions {
+    /// Absolute mouse moves travel as datagrams when the connection's
+    /// `max_datagram_size` can carry one (datagrams are lossy by design);
+    /// `false` puts every event, moves included, on the input stream in
+    /// order — tests use this to assert exact sequences.
+    pub moves_on_datagrams: bool,
+}
+
+impl Default for InputOptions {
+    fn default() -> Self {
+        Self {
+            moves_on_datagrams: true,
+        }
+    }
+}
+
+/// The controller's end of the input channel, handed out by
+/// [`ControllerSession::open_input`]. Clone it for every producer; `send`
+/// never blocks (the UI thread calls it) and never panics — a session that
+/// is gone, or whose input writer has ended, comes back as
+/// [`SessionError::Closed`].
+#[derive(Clone, Debug)]
+pub struct InputSender {
+    tx: mpsc::UnboundedSender<InputEvent>,
+}
+
+impl InputSender {
+    /// Queues one input event for the input writer task.
+    pub fn send(&self, event: InputEvent) -> Result<(), SessionError> {
+        self.tx.send(event).map_err(|_| SessionError::Closed)
+    }
+}
+
 /// An established connection to a controlled machine.
 #[derive(Debug)]
 pub struct ControllerSession {
@@ -464,6 +744,15 @@ pub struct ControllerSession {
     /// Fan-out of incoming control messages, filled by the reader task.
     broadcast_tx: broadcast::Sender<ControlMessage>,
     clock: Arc<Mutex<ClockSync>>,
+    /// Video streams queued by the uni dispatcher, taken one at a time by
+    /// [`next_frame_stream`](Self::next_frame_stream).
+    frame_rx: tokio::sync::Mutex<mpsc::Receiver<FrameStream>>,
+    /// Clipboard messages queued by the uni dispatcher, taken one at a time
+    /// by [`next_clipboard`](Self::next_clipboard).
+    clipboard_rx: tokio::sync::Mutex<mpsc::Receiver<ClipboardMessage>>,
+    /// Guards the session's one input stream
+    /// ([`open_input_with`](Self::open_input_with)).
+    input_open: AtomicBool,
 }
 
 impl ControllerSession {
@@ -524,49 +813,102 @@ impl ControllerSession {
             .map_err(|e| SessionError::Write(e.to_string()))
     }
 
+    /// Opens the input stream with the default options and hands out its
+    /// [`InputSender`].
+    pub async fn open_input(&self) -> Result<InputSender, SessionError> {
+        self.open_input_with(InputOptions::default()).await
+    }
+
+    /// Opens the session's one input stream at [`priority::HIGH`] and hands
+    /// out an [`InputSender`] writing to it. A second attempt on the same
+    /// session is refused with [`SessionError::Open`]. With
+    /// `opts.moves_on_datagrams` (the default) absolute mouse moves travel
+    /// as datagrams whenever the connection's `max_datagram_size` can carry
+    /// one, and on the stream otherwise; a writer task drains the queue onto
+    /// the wire, coalescing moves that arrive less than [`MOVE_COALESCE`]
+    /// apart.
+    pub async fn open_input_with(&self, opts: InputOptions) -> Result<InputSender, SessionError> {
+        if self
+            .input_open
+            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return Err(SessionError::Open(
+                "the input stream is already open".into(),
+            ));
+        }
+        let mut send = self
+            .conn
+            .open_uni()
+            .await
+            .map_err(|e| SessionError::Open(e.to_string()))?;
+        priority::apply(&send, priority::HIGH);
+        send.write_all(&[StreamKind::Input as u8])
+            .await
+            .map_err(|e| SessionError::Write(e.to_string()))?;
+        let moves_on_datagrams = opts.moves_on_datagrams
+            && self
+                .conn
+                .max_datagram_size()
+                .is_some_and(|max| max >= MOVE_DATAGRAM_LEN);
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(input_writer(
+            rx,
+            send,
+            self.conn.clone(),
+            moves_on_datagrams,
+        ));
+        Ok(InputSender { tx })
+    }
+
+    /// Sends one clipboard message to the controlled machine on its own
+    /// [`priority::LOW`] stream — the kind byte, one frame, finished, the
+    /// same one-message-per-stream shape the controlled side uses. Clipboard
+    /// never outranks video, so a slow message cannot delay a frame.
+    pub async fn send_clipboard(&self, msg: &ClipboardMessage) -> Result<(), SessionError> {
+        let mut send = self
+            .conn
+            .open_uni()
+            .await
+            .map_err(|e| SessionError::Open(e.to_string()))?;
+        priority::apply(&send, priority::LOW);
+        send.write_all(&[StreamKind::Clipboard as u8])
+            .await
+            .map_err(|e| SessionError::Write(e.to_string()))?;
+        write_clipboard(&mut send, msg)
+            .await
+            .map_err(|e| SessionError::Write(e.to_string()))?;
+        if let Err(e) = send.finish() {
+            debug!(error = %e, "finishing the clipboard stream failed");
+        }
+        Ok(())
+    }
+
+    /// Waits for the next clipboard message from the controlled machine;
+    /// `None` once the session is over.
+    pub async fn next_clipboard(&self) -> Option<ClipboardMessage> {
+        self.clipboard_rx.lock().await.recv().await
+    }
+
+    /// Tells the controlled machine whether this controller syncs the
+    /// clipboard.
+    pub async fn set_clipboard_sync(&self, enabled: bool) -> Result<(), SessionError> {
+        self.send_control(ControlMessage::SetClipboardSync { enabled })
+            .await
+    }
+
     /// Waits for the next per-frame video stream and returns it together with
     /// its already-decoded frame header.
     ///
-    /// Streams whose first byte is not the `Video` kind (known kinds
-    /// included) are stopped and skipped. A connection error means the
-    /// connection is finished, reported as `Ok(None)`.
+    /// The queue is filled by the uni dispatcher, which accepts every
+    /// unidirectional stream the controlled machine opens and routes it by
+    /// its kind byte: video streams are queued here, clipboard messages go
+    /// to [`next_clipboard`](Self::next_clipboard), and every other kind
+    /// (known kinds included) is stopped and skipped there. When the
+    /// connection is finished the dispatcher ends and this returns
+    /// `Ok(None)`.
     pub async fn next_frame_stream(&self) -> Result<Option<FrameStream>, SessionError> {
-        loop {
-            let mut recv = match self.conn.accept_uni().await {
-                Ok(recv) => recv,
-                // The connection is finished; no more streams will come.
-                Err(_) => return Ok(None),
-            };
-            let mut kind = [0u8; 1];
-            // A stream that ends before its kind byte carries nothing; skip.
-            if recv.read_exact(&mut kind).await.is_err() {
-                continue;
-            }
-            if kind[0] != StreamKind::Video as u8 {
-                let _ = recv.stop(0u32.into());
-                continue;
-            }
-            let mut bytes = [0u8; FRAME_HEADER_LEN];
-            recv.read_exact(&mut bytes)
-                .await
-                .map_err(|_| SessionError::Closed)?;
-            let header = FrameHeader::decode(&bytes)
-                .map_err(|e| SessionError::Open(format!("frame header: {e}")))?;
-            if header.payload_len > MAX_PAYLOAD_LEN {
-                // Forged or broken header: allocating the declared size would
-                // hand the peer control over our memory. Stop this stream and
-                // keep waiting — each frame is its own stream, so skipping
-                // cannot desynchronise anything.
-                warn!(
-                    seq = header.seq,
-                    payload_len = header.payload_len,
-                    "refusing a frame whose payload_len exceeds {MAX_PAYLOAD_LEN}"
-                );
-                let _ = recv.stop(0u32.into());
-                continue;
-            }
-            return Ok(Some(FrameStream { header, recv }));
-        }
+        Ok(self.frame_rx.lock().await.recv().await)
     }
 
     /// The current clock view: latest filtered offset and best round trip.
