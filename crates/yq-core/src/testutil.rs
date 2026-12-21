@@ -14,6 +14,8 @@ use crate::platform::{
     Capture, CapturedFrame, Clipboard, CodedFrame, Decoder, EncodedBytes, Encoder, InputInjector,
     PlatformError, Presenter, VideoTexture,
 };
+#[cfg(feature = "testutil")]
+use crate::protocol::ALPN;
 use crate::protocol::{Capabilities, Codec, ControlMessage, DisplayInfo, InputKind, permission};
 use crate::ticket::{TICKET_TTL, new_ticket};
 use crate::transport::Incoming;
@@ -21,7 +23,13 @@ use crate::transport::controlled::{
     AcceptOutcome, ControlledSession, VideoOffer, accept_controller,
 };
 use crate::transport::controller::{ControllerSession, connect_controller};
-use crate::transport::{EndpointConfig, build_endpoint};
+#[cfg(feature = "testutil")]
+use crate::transport::endpoint::transport_config;
+#[cfg(feature = "testutil")]
+use crate::transport::impair::{ImpairNetwork, ImpairPreset, Profile, link_address};
+use crate::transport::{EndpointConfig, NodeEndpoint, build_endpoint};
+#[cfg(feature = "testutil")]
+use iroh::{Endpoint, SecretKey, endpoint::presets};
 
 /// The payload carried through the whole fake pipeline; its `marker` makes it
 /// possible to follow one frame from capture to presentation.
@@ -290,6 +298,72 @@ pub async fn connected_pair_with_permission(
 /// [`connected_pair_with_permission`] 以只读权限连接（原 `connected_pair` 的语义）。
 pub async fn connected_pair() -> (Arc<ControlledSession>, Arc<ControllerSession>) {
     connected_pair_with_permission(permission::VIEW).await
+}
+
+/// 一个只挂在损伤链路上的端点：不绑地址、不走中继、不查地址，包不进
+/// socket。`NodeEndpoint.addr` 是拼出来的"端点 id + 链路地址"，票据靠它——
+/// 只挂自定义传输的端点自己不报地址。
+#[cfg(feature = "testutil")]
+pub async fn endpoint_on(
+    network: &Arc<ImpairNetwork>,
+    key: SecretKey,
+    accept: bool,
+) -> NodeEndpoint {
+    let transport = network
+        .create_transport(key.public())
+        .expect("testutil: the endpoint id is already on the link");
+    let mut builder = Endpoint::builder(presets::N0)
+        .secret_key(key)
+        .transport_config(
+            transport_config(&EndpointConfig::default())
+                .expect("testutil: 30 s is a valid idle timeout"),
+        )
+        .preset(ImpairPreset(transport))
+        .clear_ip_transports()
+        .clear_relay_transports()
+        .clear_address_lookup();
+    if accept {
+        builder = builder.alpns(vec![ALPN.to_vec()]);
+    }
+    let endpoint = builder
+        .bind()
+        .await
+        .expect("testutil: binding an endpoint on the link");
+    let addr = link_address(&endpoint);
+    NodeEndpoint { endpoint, addr }
+}
+
+/// 一条跑在进程内损伤链路上的完整会话，规则见
+/// `transport::impair::Profile`。返回（被控端, 主控端, 链路）；链路留着是为了
+/// 读它的统计、让它断流。
+#[cfg(feature = "testutil")]
+pub async fn connected_pair_on(
+    profile: Profile,
+) -> (
+    Arc<ControlledSession>,
+    Arc<ControllerSession>,
+    Arc<ImpairNetwork>,
+) {
+    let network = ImpairNetwork::new(profile);
+    network.start();
+    let controlled = endpoint_on(&network, SecretKey::from([1u8; 32]), true).await;
+    let controller = endpoint_on(&network, SecretKey::from([2u8; 32]), false).await;
+    let addr = controlled.addr.clone();
+    let accept = tokio::spawn(async move {
+        match accept_controller(&controlled, PAIR_TOKEN, pair_offer(), false).await {
+            Ok(AcceptOutcome::Session(session)) => Arc::new(session),
+            Ok(_) => panic!("testutil: the controller on the link was refused"),
+            Err(err) => panic!("testutil: the accept on the link failed: {err}"),
+        }
+    });
+    let ticket = new_ticket(addr, PAIR_TOKEN, TICKET_TTL).expect("testutil: creating the ticket");
+    let session = connect_controller(&controller, &ticket, pair_caps(), permission::VIEW, None)
+        .await
+        .expect("testutil: the connect on the link failed");
+    let remote = accept
+        .await
+        .expect("testutil: the accept task on the link panicked");
+    (remote, Arc::new(session), network)
 }
 
 /// 连发 20 个 Ping（间隔 20ms）再等 50ms，让时钟同步（最近 8 个样本的中位数）

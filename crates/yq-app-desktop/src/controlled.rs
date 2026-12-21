@@ -188,6 +188,7 @@ async fn flow(
         bind: None,
         accept: true,
         secret_key: Some(node_key.key),
+        cc: Default::default(),
     })
     .await
     .map_err(|e| AppError::Startup(format!("建立端点：{e}")))?;

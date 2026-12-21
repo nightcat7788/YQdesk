@@ -230,6 +230,7 @@ async fn session_run(
         bind: None,
         accept: false,
         secret_key: None,
+        cc: Default::default(),
     })
     .await
     .map_err(|e| format!("building the endpoint: {e}"))?;

@@ -5,10 +5,22 @@ edition.workspace = true
 publish = false
 
 [features]
-testutil = []
+# The impaired link is an iroh custom transport: three of iroh's own
+# dependencies become ours, to name its types. All are in the lock file.
+testutil = [
+    "iroh/unstable-custom-transports",
+    "dep:iroh-base",
+    "dep:noq-udp",
+    "dep:n0-watcher",
+]
 
 [dependencies]
 iroh.workspace = true
+iroh-base = { workspace = true, optional = true }
+noq-udp = { workspace = true, optional = true }
+n0-watcher = { workspace = true, optional = true }
+# Only to choose the congestion controller (`CongestionControl`).
+noq-proto.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
