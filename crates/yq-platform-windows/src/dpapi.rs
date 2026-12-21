@@ -107,7 +107,7 @@ fn write_replaced(path: &Path, bytes: &[u8]) -> Result<(), KeyStoreError> {
 /// Wraps `plain` for the current user; the blob is bound to this Windows
 /// account on this machine.
 fn protect(plain: &[u8]) -> Result<Vec<u8>, KeyStoreError> {
-    let input = as_blob(plain);
+    let input = as_blob(plain)?;
     let mut output = CRYPT_INTEGER_BLOB {
         cbData: 0,
         pbData: std::ptr::null_mut(),
@@ -131,7 +131,7 @@ fn protect(plain: &[u8]) -> Result<Vec<u8>, KeyStoreError> {
 
 /// Unwraps a blob `protect` made.
 fn unprotect(blob: &[u8]) -> Result<Vec<u8>, KeyStoreError> {
-    let input = as_blob(blob);
+    let input = as_blob(blob)?;
     let mut output = CRYPT_INTEGER_BLOB {
         cbData: 0,
         pbData: std::ptr::null_mut(),
@@ -163,13 +163,22 @@ fn unprotect(blob: &[u8]) -> Result<Vec<u8>, KeyStoreError> {
     take_blob(output)
 }
 
-/// A `CRYPT_INTEGER_BLOB` view of `bytes`.
-fn as_blob(bytes: &[u8]) -> CRYPT_INTEGER_BLOB {
-    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-    CRYPT_INTEGER_BLOB {
+/// A `CRYPT_INTEGER_BLOB` view of `bytes`. An input over `u32::MAX` bytes
+/// does not fit `cbData`: it is refused with an error instead of clamping
+/// the length past the buffer's end. Unreachable through the 32-byte node
+/// key; the check keeps the blob honest whatever the caller passes.
+fn as_blob(bytes: &[u8]) -> Result<CRYPT_INTEGER_BLOB, KeyStoreError> {
+    let len = u32::try_from(bytes.len()).map_err(|_| {
+        KeyStoreError(format!(
+            "DPAPI 的输入有 {} 字节，超过 DPAPI 能表达的 {} 字节上限",
+            bytes.len(),
+            u32::MAX
+        ))
+    })?;
+    Ok(CRYPT_INTEGER_BLOB {
         cbData: len,
         pbData: bytes.as_ptr() as *mut u8,
-    }
+    })
 }
 
 /// Copies a blob DPAPI produced out of its buffer and releases the buffer.
