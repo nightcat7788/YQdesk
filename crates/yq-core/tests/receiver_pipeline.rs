@@ -1040,3 +1040,148 @@ async fn snapshot_carries_stage_medians_and_bitrate() {
         .expect("the receiver did not stop")
         .unwrap();
 }
+
+/// 断流在接收端计一次冻结（M4 的口径：相邻两次上屏的间隔超过阈值，冻结
+/// 时长记整个间隔）：250ms 的断流报出一次冻结，之后的第二次（350ms）继续
+/// 计入——计数不会停。测试里读快照必须插在第二次断流的静默中：断流之间
+/// 的任何长等待本身就是一个新的上屏间隔，会被计成多余的冻结。每一帧都带
+/// 关键帧标志：容量 1 的槽在机器忙时有挤帧竞态，被挤掉的帧记断点、让后面
+/// 的 P 帧全部跳过——全是关键帧时下一帧立刻重新同步，上屏节奏不受影响。
+/// 阈值的下限是 50ms，调试构建里发送与解码的调度延迟有几十 ms，带的宽裕
+/// 量按实测（250ms 的间隔量出 266-282ms）放大。
+#[tokio::test]
+async fn a_stall_in_the_stream_counts_as_a_freeze() {
+    let (remote, session) = connected_pair().await;
+    let receiver = run_receiver(
+        session.clone(),
+        decoder(),
+        FakePresenter::default(),
+        ReceiverConfig::default(),
+    )
+    .unwrap();
+    // 稳定段：约 10ms 一帧推 27 帧（实际 18-33ms 一帧），上一秒的帧率把
+    // 冻结阈值压在 max(3 × 帧间隔, 50ms) 的低位；序号连续，不触发关键帧
+    // 请求（挤帧竞态例外，见上）
+    for seq in 0..27u64 {
+        send(&remote, seq, true).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // 第一次断流 250ms；闭合后立刻续一小段常速流——两次断流之间不留
+    // 静默，否则它自己会变成第三个间隔
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    for seq in 27..41u64 {
+        send(&remote, seq, true).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // 第二次断流开始；第一个冻结的折叠发生在断流 1 闭合后的第一个报告拍
+    // 上，此刻必然已在快照里——在静默中段读快照，恰好看"报一次冻结"
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let snap = receiver.snapshot.borrow().clone();
+    println!(
+        "mid second stall: freeze {:?}, longest_gap {} ms, presented {}",
+        snap.freeze,
+        snap.longest_gap_ns / 1_000_000,
+        snap.presented
+    );
+    assert_eq!(
+        snap.freeze.freeze_count, 1,
+        "exactly the 250ms stall counts: {:?}",
+        snap.freeze
+    );
+    assert!(
+        (230..=700).contains(&snap.freeze.frozen_ms),
+        "the whole gap counts as frozen time: {:?}",
+        snap.freeze
+    );
+    assert!(
+        (230..=700).contains(&(snap.longest_gap_ns / 1_000_000)),
+        "longest_gap_ns = {}",
+        snap.longest_gap_ns
+    );
+    // 断流 2 闭合：计数继续到 2，最长的间隔跟着更新
+    send(&remote, 41, true).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let snap = receiver.snapshot.borrow().clone();
+    println!(
+        "after second stall closed: freeze {:?}, longest_gap {} ms, presented {}",
+        snap.freeze,
+        snap.longest_gap_ns / 1_000_000,
+        snap.presented
+    );
+    assert_eq!(
+        snap.freeze.freeze_count, 2,
+        "the meter must keep counting after the first freeze: {:?}",
+        snap.freeze
+    );
+    assert!(
+        (320..=900).contains(&(snap.longest_gap_ns / 1_000_000)),
+        "longest_gap_ns = {} must track the 350ms stall",
+        snap.longest_gap_ns
+    );
+    assert!(
+        snap.presented >= 38,
+        "presented = {}, every presented frame must be counted",
+        snap.presented
+    );
+    receiver.stop();
+    match tokio::time::timeout(Duration::from_secs(3), receiver.join()).await {
+        Ok(result) => assert_eq!(result, Ok(()), "join reported: {result:?}"),
+        Err(_) => panic!("receiver.join() did not return within 3s after stop()"),
+    }
+}
+
+/// 接收端把自己发出的关键帧请求计数：快照的 keyframe_requests 与控制广播
+/// 里能看到的请求条数完全一致。开头无关键帧（断点 0）加上序号缺口（断点
+/// 1），等待期间同点按重试节奏反复要——计数把每一条都算上。
+#[tokio::test]
+async fn keyframe_requests_are_counted_at_the_receiver() {
+    let (remote, session) = connected_pair().await;
+    // 广播只送达订阅之后发出的消息：先订阅再启动接收端
+    let mut requests = remote.subscribe_control();
+    let receiver = run_receiver(
+        session.clone(),
+        decoder(),
+        FakePresenter::default(),
+        ReceiverConfig::default(),
+    )
+    .unwrap();
+    send(&remote, 0, false).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    send(&remote, 1, false).await;
+    send(&remote, 3, false).await; // 1→3 缺口：断点 1
+    // 收 700ms：下限 50ms、同点重试 200ms，能攒出好几条请求
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    receiver.stop();
+    // 单元至多一个 POLL 周期内停工，之后不再有新的请求发出
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    // join 会拿走句柄：先比对计数与广播，再收尾。stop 之后两边都停稳，
+    // 计数与广播里看到的条数必须完全一致
+    let mut seen = 0u64;
+    loop {
+        match requests.try_recv() {
+            Ok(ControlMessage::KeyframeRequest { .. }) => seen += 1,
+            Ok(_) => {}
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+            Err(_) => break,
+        }
+    }
+    let snap = receiver.snapshot.borrow();
+    println!(
+        "keyframe_requests {} ({} seen on the wire)",
+        snap.keyframe_requests, seen
+    );
+    assert!(
+        snap.keyframe_requests >= 2,
+        "keyframe_requests = {}, expected at least the two break points' requests",
+        snap.keyframe_requests
+    );
+    assert_eq!(
+        snap.keyframe_requests, seen,
+        "the counter must equal the requests that left the receiver"
+    );
+    drop(snap);
+    match tokio::time::timeout(Duration::from_secs(3), receiver.join()).await {
+        Ok(result) => assert_eq!(result, Ok(()), "join reported: {result:?}"),
+        Err(_) => panic!("receiver.join() did not return within 3s after stop()"),
+    }
+}

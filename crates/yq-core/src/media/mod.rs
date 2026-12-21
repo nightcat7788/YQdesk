@@ -1,5 +1,6 @@
 //! Media pipeline building blocks shared by the sender and receiver loops.
 
+pub mod freeze;
 pub mod pacer;
 pub mod recv;
 pub mod send;
