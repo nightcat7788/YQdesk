@@ -1070,8 +1070,11 @@ impl Encoder for MfEncoder {
         })
     }
 
-    /// Asks the running MFT for a new target bitrate and returns
-    /// `Ok(false)`: the write goes through the same
+    /// Asks the running MFT for a new target bitrate. A hard failure of the
+    /// `SetValue` is an `Err` — a lost GPU device comes back as
+    /// [`PlatformError::SessionUnavailable`], anything else as
+    /// [`PlatformError::Other`] — and `Ok(false)` is answered only after the
+    /// write succeeded: the write goes through the same
     /// `CODECAPI_AVEncCommonMeanBitRate` SetValue the construction uses and
     /// is *accepted but ignored* on the reference machine's Intel MFTs -
     /// measured (plan C probe) at 16-20 µs per call, returning Ok, readable

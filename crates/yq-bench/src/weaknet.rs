@@ -481,9 +481,17 @@ pub fn run_weaknet(opts: &WeakNetOpts) -> Result<Report, String> {
         Ok(outcome) => outcome,
         Err(failure) => {
             // 停不下来的运行先把收集到的部分报告写出去（模块头承诺“记录并
-            // 以非零退出”），错误照常返回。
-            if let Some(partial) = failure.partial {
-                dress_and_write(opts, *partial, &load)?;
+            // 以非零退出”），错误照常返回。写报告自身失败时，返回的错误必须
+            // 两件事都点名：停不下来（报告为什么只是部分）和写失败（哪个路
+            // 径、什么错）——不掩盖原因，也不落一份占位报告。
+            if let Some(partial) = failure.partial
+                && let Err(write_err) = dress_and_write(opts, *partial, &load)
+            {
+                return Err(format!(
+                    "{}; besides, writing the partial report to {} failed: {write_err}",
+                    failure.why,
+                    opts.out.display()
+                ));
             }
             return Err(failure.why);
         }

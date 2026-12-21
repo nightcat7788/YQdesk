@@ -19,8 +19,8 @@
 # still check the facts those bounds rest on; this step is where the bounds
 # themselves are enforced. Step 6 exists because the lib's release-only
 # link bound (the 5 ms per-packet lateness pin in the impaired link) is
-# compiled out of step 4's debug run and the testutil feature out of its
-# lib target, so this is the only step where it executes. Step 7 is the
+# compiled out of every debug step and no other release step runs the
+# lib, so this is the only step where it executes. Step 7 is the
 # same fuzz the default suites run (50 000 rounds), twenty times longer,
 # and honours a pre-set YQ_FUZZ_ROUNDS (default 1 000 000). Tests that
 # need a desktop session or a GPU are `#[ignore]`d and do not run here.
