@@ -39,6 +39,12 @@ pub struct Report {
     pub network_label: String, // 见 NETWORK_LABEL
     pub stages: Vec<StageStat>,
     pub notes: Vec<String>,
+    /// Scenario-specific payload only the child reports carry (the click
+    /// scenario's click records); plan A's reports have no such field, and
+    /// readers of them treat it as `None`. The final reports skip the field
+    /// entirely when there is nothing to carry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra: Option<Value>,
 }
 
 pub fn write_json(path: &Path, report: &Report) -> std::io::Result<()> {
@@ -165,12 +171,13 @@ fn reg_query_raw(subkey: PCWSTR, value: PCWSTR, data: *mut u8, cap: u32) -> Opti
 
 /// Pass/fail thresholds for a measurement run. `Default` carries the
 /// values this plan agreed on: 20 ms glass-to-glass median, 58 fps floor,
-/// 150 ms first-frame median.
+/// 150 ms first-frame median, 40 ms click-to-glass median.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BenchThresholds {
     pub glass_to_glass_p50_ms: f64,
     pub min_fps: f64,
     pub first_frame_p50_ms: f64,
+    pub click_p50_ms: f64,
 }
 
 impl Default for BenchThresholds {
@@ -179,6 +186,7 @@ impl Default for BenchThresholds {
             glass_to_glass_p50_ms: 20.0,
             min_fps: 58.0,
             first_frame_p50_ms: 150.0,
+            click_p50_ms: 40.0,
         }
     }
 }
@@ -311,8 +319,102 @@ pub fn check_first_frame(report: &Report, t: &BenchThresholds) -> Result<(), Vec
     }
 }
 
+/// Checks a click report against `t`: the `click_to_glass_ms` median must
+/// not exceed `click_p50_ms` (a missing stage counts as a miss), and the
+/// report must say that every click it sent landed on the pad — one click
+/// the pad never stamped is a miss, however good the median. The report
+/// must also carry the click note at all (`landed_from_notes` finds
+/// nothing otherwise). Like the other checks it is voided by the display,
+/// compositor and cloak notes.
+pub fn check_click(report: &Report, t: &BenchThresholds) -> Result<(), Vec<String>> {
+    let mut misses = Vec::new();
+
+    match stage_p50(report, "click_to_glass_ms") {
+        Some(p50) if p50 <= t.click_p50_ms => {}
+        Some(p50) => misses.push(format!(
+            "click_to_glass_ms p50 {p50:.1} ms exceeds the {:.1} ms threshold",
+            t.click_p50_ms
+        )),
+        None => misses.push(format!(
+            "stage click_to_glass_ms missing: cannot compare against the {:.1} ms threshold",
+            t.click_p50_ms
+        )),
+    }
+
+    match crate::click::landed_from_notes(&report.notes) {
+        Some((landed, total)) if landed == total => {}
+        Some((landed, total)) => misses.push(format!(
+            "{landed} of {total} clicks landed on the pad: a click the pad never \
+             stamped is a miss"
+        )),
+        None => misses.push(
+            "the report carries no click note: it cannot say every click landed on the pad"
+                .to_string(),
+        ),
+    }
+
+    misses.extend(display_not_held(report));
+    misses.extend(compositor_unpaced(report));
+    misses.extend(window_not_cloaked(report));
+
+    if misses.is_empty() {
+        Ok(())
+    } else {
+        Err(misses)
+    }
+}
+
 /// Median of the named stage, if the report carries that stage with
 /// samples.
 fn stage_p50(report: &Report, name: &str) -> Option<f64> {
     report.stages.iter().find(|s| s.name == name)?.p50
+}
+
+#[cfg(test)]
+mod tests {
+    use yq_core::stats::{Samples, StageStat};
+
+    use super::*;
+
+    /// `Report` 不派生 `Clone`（`StageStat` 不是 `Clone`，别为测试给它们加
+    /// 不该有的派生）：这个测试自己重建每一份报告。
+    fn click_report(stages: Vec<StageStat>, notes: Vec<String>) -> Report {
+        Report {
+            title: "click".into(),
+            env: serde_json::Value::Null,
+            network_label: NETWORK_LABEL.to_string(),
+            stages,
+            notes,
+            extra: None,
+        }
+    }
+
+    #[test]
+    fn a_click_report_passes_only_with_a_good_median_and_no_missed_click() {
+        let mut samples = Samples::new();
+        for ms in [22.0, 24.0, 26.0, 28.0, 30.0, 90.0] {
+            samples.push(ms);
+        }
+        let stages = || vec![StageStat::new("click_to_glass_ms", "ms", &samples)];
+        let thresholds = BenchThresholds::default();
+        let report = click_report(stages(), vec![crate::click::click_note(100, 100)]);
+        assert!(check_click(&report, &thresholds).is_ok());
+        // One click the pad never saw is a miss, however good the median.
+        let missed = click_report(stages(), vec![crate::click::click_note(99, 100)]);
+        let misses = check_click(&missed, &thresholds).unwrap_err();
+        assert_eq!(misses.len(), 1, "{misses:?}");
+        // No note at all: the report cannot say every click landed.
+        let silent = click_report(stages(), vec![]);
+        assert!(check_click(&silent, &thresholds).is_err());
+        // A slow median, and a report with no stage.
+        let mut values = Samples::new();
+        values.push(55.0);
+        let slow = click_report(
+            vec![StageStat::new("click_to_glass_ms", "ms", &values)],
+            vec![crate::click::click_note(100, 100)],
+        );
+        assert!(check_click(&slow, &thresholds).is_err());
+        let empty = click_report(vec![], vec![crate::click::click_note(100, 100)]);
+        assert!(check_click(&empty, &thresholds).is_err());
+    }
 }

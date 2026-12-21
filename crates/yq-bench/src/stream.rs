@@ -100,6 +100,9 @@ pub fn run_stream(opts: StreamOpts) -> Result<Report, String> {
                 bitrate_kbps: opts.bitrate_kbps,
                 source: opts.source,
                 runs: 1,
+                click_pad: false,
+                click_rect: None,
+                click_log: None,
             },
         )?
         .env("YQ_BENCH_LOAD_NOTE", &load)
@@ -115,6 +118,8 @@ pub fn run_stream(opts: StreamOpts) -> Result<Report, String> {
                 seconds: opts.seconds,
                 report: child_report.clone(),
                 no_window_exclusion: false,
+                click: None,
+                click_target: None,
             },
         )?
         .env("YQ_BENCH_LOAD_NOTE", &load)
@@ -157,6 +162,9 @@ fn final_stream_report(child: &Value, opts: &StreamOpts) -> Result<Report, Strin
         network_label: NETWORK_LABEL.to_string(),
         stages: keep_stages(child, &STREAM_STAGES)?,
         notes: child_notes(child)?,
+        // 流场景的子报告不带 extra 有效载荷（那是点击场景的）；最终报告
+        // 整个省去这个字段，计划 A 的报告读起来不变。
+        extra: None,
     })
 }
 
@@ -323,6 +331,16 @@ pub(crate) fn controlled_command(
         .args(["--runs", &args.runs.to_string()])
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    // 点击板的三个参数只在点击场景给出（Option 为 None 时不加参数）。
+    if args.click_pad {
+        cmd.arg("--click-pad");
+    }
+    if let Some(rect) = &args.click_rect {
+        cmd.args(["--click-rect", rect]);
+    }
+    if let Some(log) = &args.click_log {
+        cmd.args(["--click-log"]).arg(log);
+    }
     Ok(cmd)
 }
 
@@ -340,6 +358,13 @@ pub(crate) fn controller_command(
         .stderr(Stdio::inherit());
     if args.no_window_exclusion {
         cmd.arg("--no-window-exclusion");
+    }
+    // 点击的两个参数只在点击场景给出（Option 为 None 时不加参数）。
+    if let Some(clicks) = args.click {
+        cmd.args(["--click", &clicks.to_string()]);
+    }
+    if let Some(target) = &args.click_target {
+        cmd.args(["--click-target", target]);
     }
     Ok(cmd)
 }

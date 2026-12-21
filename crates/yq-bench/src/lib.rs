@@ -15,6 +15,8 @@ pub mod report;
 pub mod scene;
 pub mod stream;
 
+pub(crate) mod click;
+pub(crate) mod click_pad;
 mod controlled;
 mod controller;
 mod display;
@@ -23,9 +25,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
-use report::{BenchThresholds, check_first_frame, check_stream};
+use report::{BenchThresholds, check_click, check_first_frame, check_stream};
 use yq_core::transport::NodeEndpoint;
 
+pub use click::{ClickOpts, run_click};
 pub use first_frame::{FirstFrameOpts, run_first_frame};
 pub use stream::{Source, StreamOpts, run_stream};
 
@@ -47,6 +50,12 @@ pub enum Command {
     Stream(StreamArgs),
     /// Measure the first-frame latency over `runs` fresh connections.
     FirstFrame(FirstFrameArgs),
+    /// Measure how long a click takes from the controller's send to a frame
+    /// that shows it: the controlled child shows a click pad and injects
+    /// the clicks, the controller child sends them through its input
+    /// stream. This one really moves the cursor and clicks — only ever run
+    /// on an unlocked desktop with nobody at the machine.
+    Click(ClickArgs),
     /// The controlled-side child role (spawned by the scenarios).
     #[command(name = "_controlled", hide = true)]
     Controlled(ControlledArgs),
@@ -130,6 +139,33 @@ impl From<FirstFrameArgs> for FirstFrameOpts {
 }
 
 #[derive(Debug, Args)]
+pub struct ClickArgs {
+    /// How many clicks to send.
+    #[arg(long, default_value_t = 100)]
+    pub clicks: u32,
+    /// Report file; defaults to docs/bench/reports/click.json.
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// Check the report against the thresholds; exit 1 on a miss.
+    #[arg(long)]
+    pub check: bool,
+}
+
+impl From<ClickArgs> for ClickOpts {
+    fn from(args: ClickArgs) -> Self {
+        Self {
+            clicks: args.clicks,
+            out: args
+                .out
+                .unwrap_or_else(|| PathBuf::from("docs/bench/reports/click.json")),
+            check: args.check,
+            // 同 StreamOpts：命令行恒为假。
+            skip_quiet_window: false,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
 pub struct ControlledArgs {
     /// Where the connection ticket is published (written via a .tmp file
     /// first, then renamed into place).
@@ -150,6 +186,18 @@ pub struct ControlledArgs {
     /// first-frame scenario reuses one process for all its runs).
     #[arg(long, hide = true, default_value_t = 1)]
     pub runs: u32,
+    /// Hidden: show the click pad window over the desktop (the click
+    /// scenario). Clicks on it are injected with `SendInput` and the pad
+    /// logs when each repaint finished.
+    #[arg(long, hide = true)]
+    pub click_pad: bool,
+    /// Hidden: the click pad's screen rectangle, `x,y,w,h` in screen pixels.
+    #[arg(long, hide = true)]
+    pub click_rect: Option<String>,
+    /// Hidden: where the click pad writes its landing timestamps (a JSON
+    /// object, key `painted_ns`).
+    #[arg(long, hide = true)]
+    pub click_log: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -168,6 +216,13 @@ pub struct ControllerArgs {
     /// presents cannot feed the capture on a same-machine run).
     #[arg(long)]
     pub no_window_exclusion: bool,
+    /// Hidden: send this many clicks during the measurement (the click
+    /// scenario; asks for the control permission).
+    #[arg(long, hide = true)]
+    pub click: Option<u32>,
+    /// Hidden: where the clicks land, `x,y` on the protocol's 0..65535 axes.
+    #[arg(long, hide = true)]
+    pub click_target: Option<String>,
 }
 
 /// Hands one parsed command over to the library and returns the process
@@ -199,6 +254,24 @@ pub fn run_command(command: Command) -> Result<i32, String> {
             stream::print_table(&report);
             if opts.check {
                 match check_first_frame(&report, &BenchThresholds::default()) {
+                    Ok(()) => Ok(0),
+                    Err(misses) => {
+                        for miss in misses {
+                            println!("{miss}");
+                        }
+                        Ok(1)
+                    }
+                }
+            } else {
+                Ok(0)
+            }
+        }
+        Command::Click(args) => {
+            let opts = ClickOpts::from(args);
+            let report = click::run_click(opts.clone())?;
+            stream::print_table(&report);
+            if opts.check {
+                match check_click(&report, &BenchThresholds::default()) {
                     Ok(()) => Ok(0),
                     Err(misses) => {
                         for miss in misses {

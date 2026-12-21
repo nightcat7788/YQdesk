@@ -28,6 +28,9 @@ windows = { workspace = true, features = [
     # 控制器窗口的隐匿：DwmSetWindowAttribute / DwmGetWindowAttribute
     # （capture_exclude.rs）。此前只靠别的依赖把这一项带进来，这里显式声明。
     "Win32_Graphics_Dwm",
+    # 点击板窗口的模块句柄：GetModuleHandleW（click_pad.rs）。工作区表里
+    # 已有这一项，此前只是靠别的 crate 带进来的；按规矩自己声明。
+    "Win32_System_LibraryLoader",
 ] }
 
 [dev-dependencies]
