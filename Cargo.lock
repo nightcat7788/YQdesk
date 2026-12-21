@@ -8206,6 +8206,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "bincode",
+ "bytes",
  "getrandom 0.2.17",
  "iroh",
  "serde",
