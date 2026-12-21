@@ -220,6 +220,9 @@ async fn first_keyframe_request(
 async fn late_frame_is_stopped_and_counted() {
     let (remote, session) = connected_pair().await;
     let mut requests = remote.subscribe_control();
+    // 这条流的头部带关键帧标志：默认的关键帧时限是 1 秒，本条测试靠的是
+    // 帧时限一到就作废，所以 keyframe_deadline 也压到 50ms——钉的仍是
+    // 被叫停的流怎样收尾，与关键帧的耐心无关
     // 开一条声称 100 字节负载的视频流，但不写任何负载：deadline 一到就该放弃
     let mut w = remote.open_video(&header(0, true, 100)).await.unwrap();
     let receiver = run_receiver(
@@ -228,6 +231,7 @@ async fn late_frame_is_stopped_and_counted() {
         FakePresenter::default(),
         ReceiverConfig {
             frame_deadline: Duration::from_millis(50),
+            keyframe_deadline: Duration::from_millis(50),
             ..ReceiverConfig::default()
         },
     )
