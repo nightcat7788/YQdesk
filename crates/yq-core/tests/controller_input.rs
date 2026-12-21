@@ -258,6 +258,69 @@ async fn a_video_stream_whose_header_stalls_is_skipped() {
     let _ = stalled; // 停住的流随会话收尾一起消失
 }
 
+/// 只读会话里，裸的 `SetClipboardSync` 不能穿过通用控制路径到达订阅者：
+/// 被控端不广播它，按拒收计数并告警——保证留在核心里。
+#[tokio::test]
+async fn a_view_only_sessions_raw_set_clipboard_sync_is_not_broadcast() {
+    let (controlled, controller) = connected_pair().await;
+    let mut rx = controlled.subscribe_control();
+    controller
+        .send_control(ControlMessage::SetClipboardSync { enabled: true })
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(800), async {
+            loop {
+                match rx.recv().await {
+                    Ok(ControlMessage::SetClipboardSync { .. }) => {
+                        panic!("SetClipboardSync reached a view-only session's subscriber")
+                    }
+                    Ok(_) => continue, // 别的控制消息（时钟、报告）
+                    Err(e) => panic!("the control broadcast ended: {e}"),
+                }
+            }
+        })
+        .await
+        .is_err(),
+        "a view-only session broadcast SetClipboardSync"
+    );
+    // 被拒的开关计入拒收流。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while controlled.refused_streams() < 1 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        controlled.refused_streams(),
+        1,
+        "the refused switch was not counted"
+    );
+}
+
+/// 可控会话里，`SetClipboardSync` 照常广播（T3 只拦只读会话的）。
+#[tokio::test]
+async fn a_controllable_sessions_set_clipboard_sync_is_broadcast() {
+    let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
+    let mut rx = controlled.subscribe_control();
+    controller
+        .send_control(ControlMessage::SetClipboardSync { enabled: true })
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(left, rx.recv()).await {
+            Ok(Ok(ControlMessage::SetClipboardSync { enabled })) => {
+                assert!(enabled);
+                break;
+            }
+            Ok(Ok(_)) => continue, // 别的控制消息（时钟、报告）
+            Ok(Err(e)) => panic!("the control broadcast ended: {e}"),
+            Err(_) => panic!("SetClipboardSync did not arrive within 2 s"),
+        }
+    }
+    assert_eq!(controlled.refused_streams(), 0);
+}
+
 #[tokio::test]
 async fn the_clipboard_switch_reaches_the_controlled_side() {
     let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;

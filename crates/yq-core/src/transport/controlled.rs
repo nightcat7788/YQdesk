@@ -397,7 +397,14 @@ async fn accept_inner(
 
     let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE);
     let (broadcast_tx, _) = broadcast::channel(CONTROL_QUEUE);
-    tokio::spawn(read_task(recv, control_tx.clone(), broadcast_tx.clone()));
+    let refused = Arc::new(AtomicU64::new(0));
+    tokio::spawn(read_task(
+        recv,
+        control_tx.clone(),
+        broadcast_tx.clone(),
+        granted,
+        Arc::clone(&refused),
+    ));
     tokio::spawn(write_task(control_rx, send));
 
     Ok(AcceptOutcome::Session(ControlledSession {
@@ -410,7 +417,7 @@ async fn accept_inner(
         granted,
         control_tx,
         broadcast_tx,
-        refused: AtomicU64::new(0),
+        refused,
     }))
 }
 
@@ -514,11 +521,17 @@ fn tokens_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
 }
 
 /// Control receive loop: answers `Ping` immediately and fans everything else
-/// out to subscribers. Ends with a log line on any stream error.
+/// out to subscribers. A session whose grant is not
+/// [`permission::CONTROL`] does not broadcast `SetClipboardSync` — the
+/// generic control path must not become the way around the core's
+/// view-only refusals — and counts the message with the refused streams.
+/// Ends with a log line on any stream error.
 async fn read_task(
     mut recv: RecvStream,
     control_tx: mpsc::Sender<ControlMessage>,
     broadcast_tx: broadcast::Sender<ControlMessage>,
+    granted: u8,
+    refused: Arc<AtomicU64>,
 ) {
     loop {
         match read_control(&mut recv).await {
@@ -536,6 +549,13 @@ async fn read_task(
             }
             // Send errors only mean nobody subscribed; keep reading.
             Ok(msg) => {
+                if granted != permission::CONTROL
+                    && matches!(msg, ControlMessage::SetClipboardSync { .. })
+                {
+                    warn!("a view-only controller sent SetClipboardSync; refusing it");
+                    refused.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 let _ = broadcast_tx.send(msg);
             }
             // Undecodable bodies are newer/unknown messages; skip them.
@@ -582,8 +602,10 @@ pub struct ControlledSession {
     /// Fan-out of incoming control messages, filled by the reader task.
     broadcast_tx: broadcast::Sender<ControlMessage>,
     /// Streams [`next_incoming`](Self::next_incoming) stopped instead of
-    /// handing out: view-only input/clipboard streams and unknown kinds.
-    refused: AtomicU64,
+    /// handing out — view-only input/clipboard streams and unknown kinds —
+    /// plus the `SetClipboardSync` messages the read task refuses for a
+    /// view-only session. Shared with the read task behind an `Arc`.
+    refused: Arc<AtomicU64>,
 }
 
 impl ControlledSession {
@@ -691,8 +713,10 @@ impl ControlledSession {
 
     /// How many streams [`next_incoming`](Self::next_incoming) stopped
     /// instead of handing out — input and clipboard streams of a view-only
-    /// session, plus unknown stream kinds. Each count is one time the
-    /// controller did not stick to what was granted; for logging and stats.
+    /// session, plus unknown stream kinds — and how many `SetClipboardSync`
+    /// messages the read task refused for a view-only session. Each count is
+    /// one time the controller did not stick to what was granted; for
+    /// logging and stats.
     pub fn refused_streams(&self) -> u64 {
         self.refused.load(Ordering::Relaxed)
     }
@@ -847,7 +871,7 @@ mod tests {
             granted: permission::CONTROL,
             control_tx,
             broadcast_tx,
-            refused: AtomicU64::new(0),
+            refused: Arc::new(AtomicU64::new(0)),
         }
     }
 
