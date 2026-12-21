@@ -329,6 +329,10 @@ async fn a_slow_link_is_followed_down() {
                 == samples[i - 1].receiver.keyframe_requests
             && samples[i - 1].receiver.keyframe_requests == samples[i].receiver.keyframe_requests
     };
+    // One counter caveat: a frame received just before the first counted
+    // bucket can decode inside it, so the steady decoded share may read a
+    // small credit above 100 % — bounded by the pipeline's depth; the
+    // whole-window ratio printed beside it is not sampled.
     let mut received = 0;
     let mut decoded = 0;
     let mut late = 0;
@@ -449,6 +453,10 @@ async fn a_clean_link_is_left_alone() {
         let requests = requests.lock().unwrap();
         // The one request a run makes is the construction bitrate, asked at the
         // start so the controller learns whether this encoder follows requests.
+        // Asserting it was asked at all is what separates a controller that
+        // stepped from one whose reports never reached it: every other
+        // assertion here also holds on a controller that never stepped.
+        assert!(!requests.bitrates.is_empty(), "{requests:?}");
         assert!(
             requests.bitrates.iter().all(|kbps| *kbps == 8000),
             "{requests:?}"

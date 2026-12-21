@@ -340,7 +340,7 @@ pub fn run_sender<C: Capture + 'static, E: Encoder + 'static>(
         let stop_rx = stop_rx.clone();
         std::thread::Builder::new()
             .name("yq-send-capture".into())
-            .spawn(move || capture_loop(capture, captured, pipeline, stop_rx))
+            .spawn(move || capture_loop(capture, captured, pipeline, stop_rx, cfg.adapt))
     };
     let capture_thread = match capture_thread {
         Ok(handle) => Some(handle),
@@ -532,6 +532,7 @@ fn capture_loop<C: Capture>(
     captured: Arc<LatestSlot<CapturedFrame>>,
     pipeline: Arc<Pipeline>,
     stop_rx: watch::Receiver<bool>,
+    adapt: bool,
 ) {
     let mut pacer = FramePacer::new(Duration::ZERO);
     let mut held: Option<CapturedFrame> = None;
@@ -555,7 +556,13 @@ fn capture_loop<C: Capture>(
                 held = Some(frame);
                 // The source's own rate, counted whatever a cap does to the
                 // frames handed over: the controller sizes its ladder by it.
-                lock_shared(&pipeline.captured_times).push(monotonic_ns());
+                // Only recorded with `adapt`: the controller is this list's
+                // only reader and `source_fps` is specified as 0 without it,
+                // so the default path keeps the old pipeline's per-frame cost
+                // and an unbounded list never builds up behind it.
+                if adapt {
+                    lock_shared(&pipeline.captured_times).push(monotonic_ns());
+                }
             }
             Ok(None) => {}
             // 采集错误只记日志，下一轮继续；设备丢了才有止损的意义
