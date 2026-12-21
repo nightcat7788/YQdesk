@@ -530,7 +530,12 @@ async fn run_measurement(
                 target,
                 receiver_ready_ns,
                 move |event| {
-                    let _ = input.send(event);
+                    let seq = event.seq;
+                    // 拒发意味着输入流没了（会话正在收尾）：不吭声的话，
+                    // 冒烟里落空的点击无从查起。
+                    if let Err(e) = input.send(event) {
+                        tracing::warn!(seq, error = %e, "sending a click failed; the input stream is gone");
+                    }
                 },
             ))
         }

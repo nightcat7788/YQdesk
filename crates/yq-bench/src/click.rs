@@ -369,6 +369,9 @@ const PAD_HEIGHT: i32 = 300;
 /// run on an unlocked desktop with nobody at the machine (the plan's
 /// measurement step, Task 18, runs it — never a test).
 pub fn run_click(opts: ClickOpts) -> Result<Report, String> {
+    // 先开每显示器 DPI 感知再取屏幕度量：父进程没感知时拿到的是虚化坐标，和子进程窗口的物理像素不是同一套，缩放屏上点击板矩形和注入目标对不上，点击全落空。
+    yq_platform_windows::dpi::enable_per_monitor_v2()
+        .map_err(|e| format!("enabling per-monitor-v2 DPI: {e}"))?;
     // 显示器亮着的整个场景才算数（见 `display` 模块）：等安静窗口之前就唤醒
     // 并保持，运行结束时放开——与 `run_stream` 同一套。
     let (_display, display_note) = crate::display::DisplayOn::keep_on();
@@ -434,9 +437,11 @@ pub fn run_click(opts: ClickOpts) -> Result<Report, String> {
     )?;
 
     // 上限 秒数 + 60 秒；超时或失败时 guard 的 Drop 会杀掉并收割两个孩子。
-    let status = children.wait_last(wait_cap, "the controller child")?;
+    // wait_taken 依次取走并等待：wait_last 永远盯着最后一个孩子（主控端），
+    // 第二次调用会把主控端等两遍，被控端的退出状态就没人读了。
+    let status = children.wait_taken(wait_cap, "the controller child")?;
     ensure_success(status, "the controller child")?;
-    let status = children.wait_last(wait_cap, "the controlled child")?;
+    let status = children.wait_taken(wait_cap, "the controlled child")?;
     ensure_success(status, "the controlled child")?;
 
     let text = std::fs::read_to_string(&child_report)
