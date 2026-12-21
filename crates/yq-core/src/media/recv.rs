@@ -74,6 +74,7 @@ use tokio::sync::watch;
 use tracing::{debug, warn};
 
 use crate::clock::monotonic_ns;
+use crate::media::freeze::{FreezeMeter, FreezeReport};
 use crate::media::slot::LatestSlot;
 use crate::platform::{CodedFrame, Decoder, Presenter};
 use crate::protocol::{ControlMessage, ReceiverReport};
@@ -194,6 +195,20 @@ pub struct ReceiverSnapshot {
     /// is decoded.
     pub awaiting_keyframe: bool,
     pub last_seq: u64,
+    /// Cumulative freeze statistics of the session: a freeze is a gap
+    /// between consecutive presentations over max(3 × frame interval,
+    /// 50 ms), and the frozen time is the whole gap (M4's quantity). Fed
+    /// from the meter's read-and-reset once per report.
+    pub freeze: FreezeReport,
+    /// The longest interval between consecutive presentations of the whole
+    /// session, whether or not it counts as a freeze — the number the
+    /// cross-frame blocking bound is checked against.
+    pub longest_gap_ns: u64,
+    /// Keyframe requests the report task actually sent.
+    pub keyframe_requests: u64,
+    /// Frames counted as presented: confirmed renders, plus frames whose
+    /// confirmation never came (counted at their submission instead).
+    pub presented: u64,
 }
 
 /// [`run_receiver`] was called outside any Tokio runtime.
@@ -256,6 +271,16 @@ struct Pipeline {
     request_epoch_tx: watch::Sender<u64>,
     /// Submission timestamps of presented frames, pruned by the report task.
     submitted_times: Mutex<Vec<u64>>,
+    /// Freeze meter, fed by the decode thread's render reclaim (confirmed
+    /// renders at `render_done_ns`, unconfirmed frames at `submitted_ns`).
+    freeze_meter: Mutex<FreezeMeter>,
+    /// Cumulative session totals, folded from each report's read-and-reset
+    /// of the meter.
+    freeze_totals: Mutex<FreezeReport>,
+    /// Frames counted as presented (see [`ReceiverSnapshot::presented`]).
+    presented: AtomicU64,
+    /// Keyframe requests the report task actually sent.
+    keyframe_requests: AtomicU64,
     /// Traces of rendered frames, oldest first, capped at
     /// [`TRACE_RING_CAPACITY`]; drained by `ReceiverHandle::drain_traces`.
     traces: Mutex<VecDeque<FrameTrace>>,
@@ -414,6 +439,10 @@ pub fn run_receiver<D: Decoder + 'static, P: Presenter + 'static>(
         sync_state: AtomicU64::new(NO_BREAK),
         request_epoch_tx,
         submitted_times: Mutex::new(Vec::new()),
+        freeze_meter: Mutex::new(FreezeMeter::new(Duration::from_nanos(1_000_000_000 / 60))),
+        freeze_totals: Mutex::new(FreezeReport::default()),
+        presented: AtomicU64::new(0),
+        keyframe_requests: AtomicU64::new(0),
         traces: Mutex::new(VecDeque::new()),
         pending: Mutex::new(Vec::new()),
         reads: Mutex::new(Vec::new()),
@@ -805,6 +834,7 @@ fn reclaim_rendered<P: Presenter>(
         if let Some(mut trace) = trace {
             trace.render_done_ns = Some(render_done_ns);
             trace.glass_to_glass_ns = glass_to_glass(session, trace.capture_ns, render_done_ns);
+            feed_freeze(pipeline, render_done_ns);
             record_rendered(pipeline, trace);
         }
     }
@@ -825,8 +855,23 @@ fn reclaim_rendered<P: Presenter>(
             seq = trace.seq,
             "no render confirmation; recording the trace without one"
         );
+        // A frame without a confirmation within 200 ms counts as presented
+        // at its submitted_ns: nothing more precise will ever arrive for
+        // it, and the picture did change at the submission.
+        feed_freeze(pipeline, trace.submitted_ns);
         record_rendered(pipeline, trace);
     }
+}
+
+/// Feeds the freeze meter for one presented frame; the first presentation
+/// arms the meter, so it is live from the first presentation until the
+/// pipeline stops. Also counts the frame as presented and advances the
+/// session-wide longest-gap tracking (inside the meter).
+fn feed_freeze(pipeline: &Pipeline, presented_ns: u64) {
+    pipeline.presented.fetch_add(1, Ordering::Relaxed);
+    let mut meter = lock_shared(&pipeline.freeze_meter);
+    meter.set_live(true);
+    meter.feed(presented_ns);
 }
 
 /// Appends a trace to the ring buffer (oldest overwritten when full) and
@@ -976,6 +1021,29 @@ async fn report_task(
         {
             debug!(error = %err, "sending ReceiverReport failed");
         }
+        // The freeze threshold follows the trailing second's presentation
+        // rate (1 / fps; 16.7 ms of 60 fps before any rate exists). The
+        // interval report is read-and-reset and folded into the session
+        // totals the snapshot carries.
+        let interval = if fps > 0.0 {
+            Duration::from_nanos((1_000_000_000.0 / f64::from(fps)) as u64)
+        } else {
+            Duration::from_nanos(1_000_000_000 / 60)
+        };
+        let (longest_gap_ns, interval_report) = {
+            let mut meter = lock_shared(&pipeline.freeze_meter);
+            meter.set_interval(interval);
+            let interval_report = meter.take();
+            (meter.longest_gap_ns(), interval_report)
+        };
+        {
+            let mut totals = lock_shared(&pipeline.freeze_totals);
+            totals.freeze_count += interval_report.freeze_count;
+            totals.frozen_ms += interval_report.frozen_ms;
+            totals.longest_freeze_ms = totals
+                .longest_freeze_ms
+                .max(interval_report.longest_freeze_ms);
+        }
         pipeline.snapshot_tx.send_replace(ReceiverSnapshot {
             report,
             glass_to_glass_p50_ns,
@@ -986,6 +1054,10 @@ async fn report_task(
             fps,
             awaiting_keyframe: pipeline.awaiting(),
             last_seq: pipeline.last_seq.load(Ordering::Relaxed),
+            freeze: *lock_shared(&pipeline.freeze_totals),
+            longest_gap_ns,
+            keyframe_requests: pipeline.keyframe_requests.load(Ordering::Relaxed),
+            presented: pipeline.presented.load(Ordering::Relaxed),
         });
     }
 }
@@ -1022,5 +1094,9 @@ async fn request_keyframes(
         .await
     {
         debug!(error = %err, after_seq = wanted, "sending KeyframeRequest failed");
+    } else {
+        // Counted where the request actually left: a failed send (the
+        // session closing) never reached the peer and must not count.
+        pipeline.keyframe_requests.fetch_add(1, Ordering::Relaxed);
     }
 }
