@@ -24,6 +24,8 @@ pub mod gpu_wait;
 #[cfg(windows)]
 pub mod imgutil;
 #[cfg(windows)]
+pub mod input;
+#[cfg(windows)]
 pub mod media;
 #[cfg(windows)]
 pub mod present;

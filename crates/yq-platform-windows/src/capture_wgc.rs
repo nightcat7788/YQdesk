@@ -321,7 +321,7 @@ fn captured_frame(
 /// Note the two capture paths disagree on multi-monitor machines: this
 /// module maps `display_id` through `EnumDisplayMonitors` order while
 /// `capture_dxgi` maps it through the adapter's `EnumOutputs` order; the
-/// numbers need not denote the same monitor. Plan B's multi-display work
+/// numbers need not denote the same monitor. Step 2's multi-display work
 /// lands here (and in `capture_dxgi`'s `attached_output`) and must unify
 /// the two.
 fn monitor_by_index(index: u8) -> Result<HMONITOR, PlatformError> {
