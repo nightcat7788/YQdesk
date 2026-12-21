@@ -96,6 +96,9 @@ fn write_replaced(path: &Path, bytes: &[u8]) -> Result<(), KeyStoreError> {
     file.sync_all().map_err(|e| failed("刷盘", e))?;
     drop(file);
     std::fs::rename(&tmp, path).map_err(|e| {
+        // 其余三支都经 `failed` 清掉同目录的 `.tmp`：改名失败也不能留下一份
+        // 写好的第二把密钥。
+        let _ = std::fs::remove_file(&tmp);
         KeyStoreError(format!(
             "把 {} 改名为 {}：{e}",
             tmp.display(),
@@ -319,6 +322,41 @@ mod tests {
         drop(held);
         store.discard().unwrap();
         assert!(!path.exists());
+    }
+
+    /// A save whose rename fails leaves no second blob behind: the sibling
+    /// `.tmp` it wrote is removed on that path too, the target keeps its old
+    /// content, and the directory holds only the original file.
+    #[test]
+    fn a_failed_rename_removes_the_tmp_it_wrote() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let (_dir, store, path) = store("node.key");
+        let first = SecretKey::generate();
+        store.save(&first).unwrap();
+        // A handle that shares nothing: the sibling's rename onto the file
+        // fails with a sharing violation.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(
+            store.save(&SecretKey::generate()).is_err(),
+            "the save must fail at the rename"
+        );
+        drop(held);
+        assert_eq!(
+            store.load().unwrap().unwrap().public(),
+            first.public(),
+            "the failed save left the old key in place"
+        );
+        let entries: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, ["node.key"], "{entries:?}");
+        // With the handle gone, saving works again.
+        store.save(&SecretKey::generate()).unwrap();
     }
 
     #[test]
