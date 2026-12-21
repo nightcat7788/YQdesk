@@ -336,6 +336,53 @@ pub fn landed_from_notes(notes: &[String]) -> Option<(u32, u32)> {
     Some((landed, total))
 }
 
+/// The start of the note a click report carries when the machine saw input
+/// while the clicker ran; the report's `--check` fails a run on it (see
+/// `crate::report`), like the display's [`crate::display::NOT_HELD_NOTE`].
+pub(crate) const USER_INPUT_NOTE: &str = "user input: returned";
+
+/// The watchdog's decision (pure): `baseline` is the last-input tick
+/// sampled before t0, `current` the tick just polled. The two differ once
+/// any input event reached the machine after the baseline — someone is
+/// using it during the measurement — and the run is void: `Some` carries
+/// the report's note and the clicker stops. A missing reading on either
+/// side keeps the watchdog silent: no void may rest on data it does not
+/// have.
+pub(crate) fn user_input_note(baseline: Option<u32>, current: Option<u32>) -> Option<String> {
+    let (baseline, current) = (baseline?, current?);
+    if current == baseline {
+        return None;
+    }
+    Some(format!(
+        "{USER_INPUT_NOTE}: the machine's last-input tick moved while the clicker ran \
+         ({baseline} → {current} ms); input reached the machine during the measurement"
+    ))
+}
+
+/// The machine's last-input tick (`GetLastInputInfo`'s `dwTime`): the tick
+/// count of the last keyboard or mouse event the session saw, whatever its
+/// source. `None` when the call fails — the watchdog stays silent then.
+#[cfg(windows)]
+pub(crate) fn last_input_tick() -> Option<u32> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: the struct is sized for the call and only its fields are read.
+    unsafe { GetLastInputInfo(&mut info) }
+        .as_bool()
+        .then_some(info.dwTime)
+}
+
+/// The same probe's shell off Windows: no tick, so the watchdog stays
+/// silent (the click scenario is Windows-only anyway).
+#[cfg(not(windows))]
+pub(crate) fn last_input_tick() -> Option<u32> {
+    None
+}
+
 /// Everything one `click` run needs; `skip_quiet_window` exists only for
 /// tests (the CLI never sets it — a report from a skipped quiet wait cannot
 /// count as evidence).
@@ -756,6 +803,24 @@ mod tests {
         assert_eq!(
             click_target((1918, 1078, 2, 2), (1920, 1080)),
             (65535, 65535)
+        );
+    }
+
+    /// The watchdog's decision: the tick unchanged keeps the clicker
+    /// clicking, the tick moved means the user is back — the note says what
+    /// happened and the run is void — and a reading missing on either side
+    /// keeps the watchdog silent.
+    #[test]
+    fn the_user_input_watchdog_decides_on_the_tick_alone() {
+        assert_eq!(user_input_note(Some(1000), Some(1000)), None);
+        assert_eq!(user_input_note(None, Some(1000)), None);
+        assert_eq!(user_input_note(Some(1000), None), None);
+        let note = user_input_note(Some(1000), Some(1250)).expect("the tick moved");
+        assert!(note.starts_with(USER_INPUT_NOTE), "{note}");
+        assert!(note.contains("1250"), "the note says what happened: {note}");
+        assert!(
+            note.contains("while the clicker ran"),
+            "the note says when: {note}"
         );
     }
 
