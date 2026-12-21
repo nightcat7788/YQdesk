@@ -460,6 +460,8 @@ async fn stream(
             bitrate_kbps: opts.bitrate_kbps,
             keyframe_interval: 120,
             max_fps: 0,
+            adapt: false,
+            rebuild_shrinks_frames: true,
         },
     )
     .map_err(|e| AppError::Startup(format!("发送管线：{e}")))?;
