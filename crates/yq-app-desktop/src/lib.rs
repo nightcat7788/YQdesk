@@ -34,6 +34,18 @@ pub enum Command {
     Controller(ControllerArgs),
 }
 
+/// `--auto-accept` 的取值：被控端收到连接请求时是否跳过授权提示（只给基准
+/// 和测试用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoAccept {
+    /// 每次询问（默认）。
+    Off,
+    /// 自动允许观看。
+    View,
+    /// 自动允许控制。
+    Control,
+}
+
 /// `controlled` 子命令的参数。
 #[derive(clap::Args, Debug)]
 pub struct ControlledArgs {
@@ -52,6 +64,10 @@ pub struct ControlledArgs {
     /// 目标视频码率（kbit/s）。
     #[arg(long, default_value_t = 8000)]
     pub bitrate_kbps: u32,
+    /// 授权提示的自动应答：`off`（每次询问）、`view`（自动允许观看）或
+    /// `control`（自动允许控制）。
+    #[arg(long, default_value = "off")]
+    pub auto_accept: String,
 }
 
 /// `controller` 子命令的参数。
@@ -75,6 +91,7 @@ pub struct ControlledOpts {
     pub width: u16,
     pub height: u16,
     pub bitrate_kbps: u32,
+    pub auto_accept: AutoAccept,
 }
 
 /// 主控端选项。
@@ -98,12 +115,23 @@ impl TryFrom<ControlledArgs> for ControlledOpts {
                 )));
             }
         };
+        let auto_accept = match args.auto_accept.as_str() {
+            "off" => AutoAccept::Off,
+            "view" => AutoAccept::View,
+            "control" => AutoAccept::Control,
+            other => {
+                return Err(AppError::Startup(format!(
+                    "未知的 --auto-accept 值 {other:?}：可选 off（每次询问）、view（自动允许观看）或 control（自动允许控制）"
+                )));
+            }
+        };
         Ok(Self {
             relay,
             display: args.display,
             width: args.width,
             height: args.height,
             bitrate_kbps: args.bitrate_kbps,
+            auto_accept,
         })
     }
 }

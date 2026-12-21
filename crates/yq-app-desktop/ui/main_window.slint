@@ -1,7 +1,9 @@
 // 被控端主窗口：显示连接票据、连接状态和明细，并提供复制/重新生成/断开按钮。
-// 主窗口不设固定尺寸，取内容的首选大小（逻辑像素，Slint 自行布局）——对小
-// 对话框来说这正是想要的行为；只有串流窗口由 Rust 用物理像素设置尺寸（与
-// 编码帧大小一致）。
+// 有人拿着有效票据来连时（prompting 为真）整个窗口变成一个授权提示：谁在
+// 连、要什么权限，三个按钮——允许控制、仅允许观看、拒绝；票据那一组控件
+// 藏起来，提示结束（应答或超时）后恢复原样。主窗口不设固定尺寸，取内容的
+// 首选大小（逻辑像素，Slint 自行布局）——对小对话框来说这正是想要的行为；
+// 只有串流窗口由 Rust 用物理像素设置尺寸（与编码帧大小一致）。
 import { Button, LineEdit } from "std-widgets.slint";
 
 export component MainWindow inherits Window {
@@ -10,11 +12,16 @@ export component MainWindow inherits Window {
     in-out property <string> ticket;
     in-out property <string> status;
     in-out property <string> detail;
+    in-out property <bool> prompting;
+    in-out property <string> prompt-text;
     callback copy-ticket();
     callback new-ticket();
     callback disconnect();
+    callback allow-control();
+    callback allow-view();
+    callback reject();
 
-    VerticalLayout {
+    if !root.prompting: VerticalLayout {
         padding: 16px;
         spacing: 10px;
 
@@ -63,6 +70,40 @@ export component MainWindow inherits Window {
             text: root.detail;
             font-size: 12px;
             color: gray;
+        }
+    }
+
+    if root.prompting: VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        Text {
+            text: "有主控端请求连接";
+            font-size: 20px;
+            font-weight: 700;
+        }
+
+        Text {
+            text: root.prompt-text;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            Button {
+                text: "允许控制";
+                clicked => root.allow-control();
+            }
+
+            Button {
+                text: "仅允许观看";
+                clicked => root.allow-view();
+            }
+
+            Button {
+                text: "拒绝";
+                clicked => root.reject();
+            }
         }
     }
 }

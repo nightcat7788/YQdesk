@@ -14,6 +14,7 @@ fn controlled_defaults() {
     assert_eq!(args.width, 1920);
     assert_eq!(args.height, 1080);
     assert_eq!(args.bitrate_kbps, 8000);
+    assert_eq!(args.auto_accept, "off");
 }
 
 #[test]
@@ -32,7 +33,7 @@ fn controlled_accepts_explicit_values() {
         "--bitrate-kbps",
         "4000",
     ]);
-    let opts = ControlledOpts::try_from(expect_controlled(cli.command)).unwrap();
+    let opts = ControlledOpts::try_from(expect_controlled(cli)).unwrap();
     assert_eq!(opts.relay, yq_core::transport::RelayOpt::Disabled);
     assert_eq!(opts.display, 1);
     assert_eq!(opts.width, 1280);
@@ -78,7 +79,7 @@ fn controller_flags_set_to_true_and_convert() {
 #[test]
 fn unknown_relay_value_is_rejected_with_an_explanation() {
     let cli = Cli::parse_from(["yq-app-desktop", "controlled", "--relay", "bogus"]);
-    let err = ControlledOpts::try_from(expect_controlled(cli.command)).unwrap_err();
+    let err = ControlledOpts::try_from(expect_controlled(cli)).unwrap_err();
     let message = err.to_string();
     assert!(
         message.contains("disabled") && message.contains("default"),
@@ -90,12 +91,51 @@ fn unknown_relay_value_is_rejected_with_an_explanation() {
 #[test]
 fn default_relay_converts_to_relay_opt_default() {
     let cli = Cli::parse_from(["yq-app-desktop", "controlled"]);
-    let opts = ControlledOpts::try_from(expect_controlled(cli.command)).unwrap();
+    let opts = ControlledOpts::try_from(expect_controlled(cli)).unwrap();
     assert_eq!(opts.relay, yq_core::transport::RelayOpt::Default);
 }
 
-fn expect_controlled(command: Command) -> yq_app_desktop::ControlledArgs {
-    let Command::Controlled(args) = command else {
+#[test]
+fn the_prompt_is_on_by_default() {
+    let args = expect_controlled(Cli::try_parse_from(["yq-app-desktop", "controlled"]).unwrap());
+    let opts = yq_app_desktop::ControlledOpts::try_from(args).unwrap();
+    assert_eq!(opts.auto_accept, yq_app_desktop::AutoAccept::Off);
+}
+
+#[test]
+fn auto_accept_takes_view_or_control() {
+    for (value, expected) in [
+        ("view", yq_app_desktop::AutoAccept::View),
+        ("control", yq_app_desktop::AutoAccept::Control),
+    ] {
+        let args = expect_controlled(
+            Cli::try_parse_from(["yq-app-desktop", "controlled", "--auto-accept", value]).unwrap(),
+        );
+        assert_eq!(
+            yq_app_desktop::ControlledOpts::try_from(args)
+                .unwrap()
+                .auto_accept,
+            expected
+        );
+    }
+}
+
+#[test]
+fn an_unknown_auto_accept_value_is_rejected_with_an_explanation() {
+    let args = expect_controlled(
+        Cli::try_parse_from(["yq-app-desktop", "controlled", "--auto-accept", "yes"]).unwrap(),
+    );
+    let err = yq_app_desktop::ControlledOpts::try_from(args)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("--auto-accept") && err.contains("off"),
+        "{err}"
+    );
+}
+
+fn expect_controlled(cli: Cli) -> yq_app_desktop::ControlledArgs {
+    let Command::Controlled(args) = cli.command else {
         panic!("expected the controlled subcommand");
     };
     args

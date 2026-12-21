@@ -55,6 +55,16 @@ impl MainWindowHandle {
         self.dispatch(move |window| window.set_detail(value.into()));
     }
 
+    /// 显示/收起授权提示面板（为真时窗口换成提示，票据组隐藏）。
+    pub fn set_prompting(&self, value: bool) {
+        self.dispatch(move |window| window.set_prompting(value));
+    }
+
+    /// 设置授权提示的正文（谁在连、要什么权限）。
+    pub fn set_prompt_text(&self, value: String) {
+        self.dispatch(move |window| window.set_prompt_text(value.into()));
+    }
+
     /// 注册“复制”按钮回调。在界面线程上调用。
     pub fn on_copy_ticket(&self, callback: impl Fn() + 'static) {
         self.register(move |window| window.on_copy_ticket(callback));
@@ -68,6 +78,21 @@ impl MainWindowHandle {
     /// 注册“断开”按钮回调。在界面线程上调用。
     pub fn on_disconnect(&self, callback: impl Fn() + 'static) {
         self.register(move |window| window.on_disconnect(callback));
+    }
+
+    /// 注册“允许控制”按钮回调。在界面线程上调用。
+    pub fn on_allow_control(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_allow_control(callback));
+    }
+
+    /// 注册“仅允许观看”按钮回调。在界面线程上调用。
+    pub fn on_allow_view(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_allow_view(callback));
+    }
+
+    /// 注册“拒绝”按钮回调。在界面线程上调用。
+    pub fn on_reject(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_reject(callback));
     }
 
     /// 显示窗口。窗口已被丢弃时返回错误。

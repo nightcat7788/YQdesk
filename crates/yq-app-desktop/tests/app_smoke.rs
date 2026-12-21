@@ -207,14 +207,18 @@ fn wait_for_connected(controller: &mut KillOnDrop) {
     }
 }
 
-/// 拉起被控端：`--relay disabled --width 1280 --height 720`；标准输出接
-/// 管道（协议行在这里），标准错误继承，失败时日志可见。
+/// 拉起被控端：`--relay disabled --auto-accept control --width 1280
+/// --height 720`（`--auto-accept control`：被控端不能一直等人点按钮，冒烟
+/// 测试要等的是 `TICKET` 之后的连接）；标准输出接管道（协议行在这里），
+/// 标准错误继承，失败时日志可见。
 fn start_controlled(exe: &str) -> KillOnDrop {
     match Command::new(exe)
         .args([
             "controlled",
             "--relay",
             "disabled",
+            "--auto-accept",
+            "control",
             "--width",
             "1280",
             "--height",
