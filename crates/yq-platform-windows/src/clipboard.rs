@@ -57,10 +57,12 @@ fn open_clipboard() -> Result<ClipboardOpen, PlatformError> {
             }
         }
     }
-    Err(PlatformError::Other(format!(
-        "剪贴板被别的程序占用（试了 {OPEN_ATTEMPTS} 次）：{}",
-        last.unwrap()
-    )))
+    Err(PlatformError::Other(match last {
+        Some(error) => format!("剪贴板被别的程序占用（试了 {OPEN_ATTEMPTS} 次）：{error}"),
+        // The loop only reaches this line after every attempt failed, so
+        // this arm is the safety net, not a behaviour change.
+        None => format!("剪贴板被别的程序占用（试了 {OPEN_ATTEMPTS} 次，没有记录到错误）"),
+    }))
 }
 
 /// Reads the NUL-terminated UTF-16 text in a locked block of `bytes` bytes.
