@@ -462,8 +462,11 @@ async fn stream(
     )
     .map_err(|e| AppError::Startup(format!("发送管线：{e}")))?;
 
-    // 输入与剪贴板的接收循环（Task 14）随会话起、随会话收。
-    let mut incoming = tokio::spawn(incoming_loop(Arc::clone(&session)));
+    // 输入与剪贴板的接收循环（Task 14）随会话起、随会话收。控制广播在
+    // spawn 之前订阅、接收端随参数进去：spawn 之后再订阅会输给最早的一条
+    // `SetClipboardSync`（主控端会话一建立就可能发它），开关就再也不动。
+    let control = session.subscribe_control();
+    let mut incoming = tokio::spawn(incoming_loop(Arc::clone(&session), control));
 
     let mut snapshot = sender.snapshot.clone();
     let end = tokio::select! {
@@ -495,10 +498,11 @@ async fn stream(
         tracing::warn!("会话没有在 {} s 内关闭", PIPELINE_JOIN_BOUND.as_secs());
     }
     // 接收循环限时：连接已关，它正常情况下早就退出（next_incoming 给出
-    // None）；到时没停才中止它。只中止 incoming_loop 本身——它里面起的
-    // run_input 任务（Task 3）不是取消安全的，中止会跳过 release_all，让
-    // 还按着的键卡住，所以那个句柄从不被碰。（借 `&mut` 等待，句柄留在
-    // 手里，超时分支才中止得动。）
+    // None）；到时没停才中止它。只中止 incoming_loop 本身——它里面 spawn
+    // 的 run_input 任务（Task 3）仍然不被特意中止：核心的 run_input 如今在
+    // 每条结束路径上都松开一切，future 被丢弃（取消）也在 Drop 里
+    // release_all，让它跑到自己的收尾只为留下通道统计。（借 `&mut` 等待，
+    // 句柄留在手里，超时分支才中止得动。）
     match tokio::time::timeout(PIPELINE_JOIN_BOUND, &mut incoming).await {
         Ok(Ok(())) => {}
         Ok(Err(reason)) => tracing::warn!(reason = %reason, "接收循环任务以错误结束"),
@@ -514,51 +518,65 @@ async fn stream(
 const CLIPBOARD_QUEUE: usize = 16;
 
 /// 被控端会话期间输入与剪贴板的接收循环：唯一调
-/// [`ControlledSession::next_incoming`] 的地方。先建剪贴板同步的三件套
-/// （[`WinClipboard`]、两条消息通道、默认关着的开关——开关由主控端的
-/// [`ControlMessage::SetClipboardSync`] 经 [`ControlledSession::subscribe_control`]
-/// 搬动），再把流交出去：输入流给 [`run_input`]（只读会话在核心里就领不到
-/// 输入流，Task 3，所以这里不用再判权限；[`SendInputInjector`] 的第一次真
-/// 注入就发生在这条路上），剪贴板流给 [`read_clipboard_stream`]。连接结束
-/// （`next_incoming` 给出 `None` 或出错）循环就结束；spawn 出去的任务各自
-/// 随通道/连接的关闭收尾，[`run_input`] 退出时自己 `release_all`。
-async fn incoming_loop(session: Arc<ControlledSession>) {
-    let (sync_tx, sync_rx) = watch::channel(false);
-    let (outgoing_tx, outgoing_rx) = mpsc::channel(CLIPBOARD_QUEUE);
-    let (incoming_tx, incoming_rx) = mpsc::channel(CLIPBOARD_QUEUE);
-    tokio::spawn(run_clipboard_sync(
-        Box::new(WinClipboard::new()),
-        outgoing_tx,
-        incoming_rx,
-        sync_rx,
-    ));
-    tokio::spawn(send_controlled_clipboard(outgoing_rx, Arc::clone(&session)));
-    // 开关跟随者：SetClipboardSync 之外的广播消息忽略；广播通道滞后只记
-    // 一句继续（开关短暂落后，下一条 SetClipboardSync 会纠正）；发送端没了
-    // （会话结束）任务退出。
-    tokio::spawn({
-        let mut control = session.subscribe_control();
-        let sync_tx = sync_tx.clone();
-        async move {
-            loop {
-                match control.recv().await {
-                    Ok(ControlMessage::SetClipboardSync { enabled }) => {
-                        let _ = sync_tx.send(enabled);
+/// [`ControlledSession::next_incoming`] 的地方。可控制会话先建剪贴板同步的
+/// 三件套（[`WinClipboard`]、两条消息通道、默认关着的开关——开关由主控端的
+/// [`ControlMessage::SetClipboardSync`] 经预先订阅好的广播接收端搬动）与开
+/// 关跟随者；只读会话两者都不建：控制器能从通用控制路径发来一条
+/// `SetClipboardSync`，不能让任何这样的消息让这台机器开始读自己的剪贴板
+/// （核心那边 [`ControlledSession::send_clipboard`] 的拒绝不受影响）。再把
+/// 流交出去：输入流给 [`run_input`]（只读会话在核心里就领不到输入流，
+/// Task 3，所以这里不用再判权限；[`SendInputInjector`] 的第一次真注入就
+/// 发生在这条路上），剪贴板流给 [`read_clipboard_stream`]（同样只有可控制
+/// 会话领得到）。连接结束（`next_incoming` 给出 `None` 或出错）循环就结束；
+/// spawn 出去的任务各自随通道/连接的关闭收尾，[`run_input`] 退出时自己
+/// `release_all`。
+async fn incoming_loop(
+    session: Arc<ControlledSession>,
+    control: tokio::sync::broadcast::Receiver<ControlMessage>,
+) {
+    let incoming_tx = if session.granted() == permission::CONTROL {
+        let (sync_tx, sync_rx) = watch::channel(false);
+        let (outgoing_tx, outgoing_rx) = mpsc::channel(CLIPBOARD_QUEUE);
+        let (incoming_tx, incoming_rx) = mpsc::channel(CLIPBOARD_QUEUE);
+        tokio::spawn(run_clipboard_sync(
+            Box::new(WinClipboard::new()),
+            outgoing_tx,
+            incoming_rx,
+            sync_rx,
+        ));
+        tokio::spawn(send_controlled_clipboard(outgoing_rx, Arc::clone(&session)));
+        // 开关跟随者：SetClipboardSync 之外的广播消息忽略；广播通道滞后只记
+        // 一句继续（开关短暂落后，下一条 SetClipboardSync 会纠正）；发送端没
+        // 了（会话结束）任务退出。
+        tokio::spawn({
+            let mut control = control;
+            let sync_tx = sync_tx.clone();
+            async move {
+                loop {
+                    match control.recv().await {
+                        Ok(ControlMessage::SetClipboardSync { enabled }) => {
+                            let _ = sync_tx.send(enabled);
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "控制消息落后了，剪贴板开关可能不是最新值");
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        tracing::warn!(skipped, "控制消息落后了，剪贴板开关可能不是最新值");
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
-        }
-    });
+        });
+        Some(incoming_tx)
+    } else {
+        // 只读会话：三件套与跟随者都不建；订阅来的广播接收端就地丢弃。
+        drop(control);
+        None
+    };
     loop {
         match session.next_incoming().await {
             Ok(Some(Incoming::Input(recv))) => {
-                // run_input 不是取消安全的（Task 3：它的退出路径上才有
-                // release_all），所以这里只 spawn、不记句柄，让它跑到自己的收尾。
+                // run_input 在每条结束路径上都 release_all——包括 future 被
+                // 丢弃——所以这里只 spawn、不记句柄，让它跑到自己的收尾。
                 let session = Arc::clone(&session);
                 tokio::spawn(async move {
                     match run_input(session, recv, Box::new(SendInputInjector::new())).await {
@@ -573,7 +591,10 @@ async fn incoming_loop(session: Arc<ControlledSession>) {
                 });
             }
             Ok(Some(Incoming::Clipboard(recv))) => {
-                tokio::spawn(read_clipboard_stream(recv, incoming_tx.clone()));
+                // 只读会话在核心里就领不到剪贴板流；这个分支只为类型完整兜底。
+                if let Some(incoming_tx) = &incoming_tx {
+                    tokio::spawn(read_clipboard_stream(recv, incoming_tx.clone()));
+                }
             }
             // 连接结束：一条流都不会再来了。
             Ok(None) => break,

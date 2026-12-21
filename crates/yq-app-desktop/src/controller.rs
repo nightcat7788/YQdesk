@@ -30,6 +30,7 @@ use std::cell::RefCell;
 use std::io::Write as _;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use slint::ComponentHandle as _;
@@ -373,12 +374,16 @@ async fn flow(
     // 会话在下面把开关打开。`input` 与 `session` 交给闭包的都是克隆的那份。
     let (disconnect_tx, disconnect) = tokio::sync::mpsc::unbounded_channel::<()>();
     let (clipboard_tx, clipboard_rx) = tokio::sync::watch::channel(false);
+    // 断开按钮按下过的标志：按下后提示条归按钮所有，统计 tick 不再碰它
+    //（见 [`drive_receiver`] 与 [`set_notice_unless_disconnecting`]）。
+    let disconnecting = Arc::new(AtomicBool::new(false));
     let runtime = tokio::runtime::Handle::current();
     let sink = input
         .clone()
         .map(|input| Arc::new(input) as Arc<dyn InputSink>);
     let ui_session = Arc::clone(&session);
     let ui_clipboard_tx = clipboard_tx.clone();
+    let ui_disconnecting = Arc::clone(&disconnecting);
     window.with_component(move |ui| {
         ui.set_input_enabled(control);
         ui.set_read_only(!control);
@@ -392,6 +397,10 @@ async fn flow(
             ui,
             Rc::new(RefCell::new(PanelState {
                 control,
+                // 开关的初始值就是会话的真相：可控制会话的同步随连随开，
+                // 只读会话的按钮老实读“关”（attach_panel 把这份状态推给
+                // 窗口，按钮从接线起就说真话）。
+                clipboard_on: control,
                 ..PanelState::default()
             })),
             Rc::new(move |on: bool| {
@@ -405,13 +414,17 @@ async fn flow(
             Rc::new(RefCell::new(move |effect: Effect| match effect {
                 Effect::Fullscreen(_) | Effect::SendText(_) => {}
                 Effect::ClipboardSync(on) => {
-                    let _ = ui_clipboard_tx.send(on);
-                    let remote = remote.clone();
-                    runtime.spawn(async move {
-                        if let Err(error) = remote.set_clipboard_sync(on).await {
-                            tracing::warn!(error = %error, "剪贴板开关没有送到被控端");
-                        }
-                    });
+                    // 只读会话在这里也拦一道：开关的保证不只靠
+                    // yq_core::panel::apply 的闸门（那道闸仍在）。
+                    if control {
+                        let _ = ui_clipboard_tx.send(on);
+                        let remote = remote.clone();
+                        runtime.spawn(async move {
+                            if let Err(error) = remote.set_clipboard_sync(on).await {
+                                tracing::warn!(error = %error, "剪贴板开关没有送到被控端");
+                            }
+                        });
+                    }
                 }
             })),
         );
@@ -420,6 +433,7 @@ async fn flow(
             if let Some(ui) = weak.upgrade() {
                 ui.set_notice("正在断开…".into());
             }
+            ui_disconnecting.store(true, Ordering::Relaxed);
             let _ = disconnect_tx.send(());
         });
     });
@@ -451,7 +465,11 @@ async fn flow(
 
     // 驱动接收管线直到离开；join 的结果在这里决定退出码。
     let mut gone = host.gone();
-    let mut wiring = Control { input, disconnect };
+    let mut wiring = Control {
+        input,
+        disconnect,
+        disconnecting,
+    };
     let end = drive_receiver(
         &session,
         receiver,
@@ -499,6 +517,8 @@ struct Control {
     input: Option<InputSender>,
     /// 工具栏的“断开”按钮。
     disconnect: tokio::sync::mpsc::UnboundedReceiver<()>,
+    /// 断开按钮按下过的标志（按下后统计 tick 不再碰提示条）。
+    disconnecting: Arc<AtomicBool>,
 }
 
 /// 接收管线的五种结束方式。
@@ -567,11 +587,16 @@ async fn drive_receiver(
                     &snap,
                     &session.connection_info(),
                 )));
-                window.set_notice(if snap.awaiting_keyframe {
-                    "画面中断，等待恢复…".into()
-                } else {
-                    String::new()
-                });
+                // 断开按钮按下后提示条是“正在断开…”：tick 不再覆盖它。
+                set_notice_unless_disconnecting(
+                    window,
+                    &control.disconnecting,
+                    if snap.awaiting_keyframe {
+                        "画面中断，等待恢复…".into()
+                    } else {
+                        String::new()
+                    },
+                );
                 if !receiver.running() {
                     break Leaving::ReceiverStopped;
                 }
@@ -616,6 +641,26 @@ async fn drive_receiver(
         Leaving::UiGone => ReceiverEnd::UiGone,
         Leaving::UserDisconnect => ReceiverEnd::Disconnected,
         Leaving::ConnectionClosed | Leaving::ReceiverStopped => ReceiverEnd::ConnectionEnded,
+    }
+}
+
+/// 提示条的统计 tick 写入：断开按钮按下过（`disconnecting`）就不再写——
+/// 按钮在界面线程上写了“正在断开…”，这条写从运行时线程派发过去，与按钮
+/// 的写入之间没有先后保证，所以标志在界面线程上、写入之前查：事件按入队
+/// 顺序处理，按钮先写就轮不到这条把它清掉。事件循环不在跑时与句柄的
+/// `set_notice` 一样记一句日志。
+fn set_notice_unless_disconnecting(
+    window: &StreamWindowHandle,
+    disconnecting: &Arc<AtomicBool>,
+    text: String,
+) {
+    let disconnecting = Arc::clone(disconnecting);
+    if let Err(error) = window.component().upgrade_in_event_loop(move |ui| {
+        if !disconnecting.load(Ordering::Relaxed) {
+            ui.set_notice(text.into());
+        }
+    }) {
+        tracing::warn!(error = %error, "UI update dropped: the event loop is not running");
     }
 }
 

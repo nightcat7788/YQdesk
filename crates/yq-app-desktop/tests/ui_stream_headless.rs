@@ -305,6 +305,44 @@ fn a_passing_touch_of_the_top_edge_does_not_raise_the_toolbar() {
     });
 }
 
+/// The dwell's timer callback stays silent while a modal covers the
+/// window, and raises the toolbar again once it is gone.
+#[test]
+fn the_dwell_does_not_raise_the_toolbar_while_a_modal_is_open() {
+    on_ui_thread(|| {
+        let (ui, _recorder, _capture) = capturing();
+        let seen = Arc::new(Seen::default());
+        with_panel(&ui, PanelState::default(), None, &seen);
+        // Resting on the top edge when the About panel opens: the callback
+        // finds the modal and stays silent.
+        move_to(&ui, point(960.0, 1.0));
+        ui.set_about_shown(true);
+        wait_for_timers(TOOLBAR_DWELL);
+        assert!(
+            !ui.get_toolbar_shown(),
+            "the toolbar rose under the About panel"
+        );
+        // Gone again: leaving the edge and resting there once more raises it.
+        ui.set_about_shown(false);
+        move_to(&ui, point(960.0, 540.0));
+        move_to(&ui, point(960.0, 1.0));
+        wait_for_timers(TOOLBAR_DWELL);
+        assert!(
+            ui.get_toolbar_shown(),
+            "the toolbar never rose once the About panel was gone"
+        );
+        // The pin alert is the other modal: the same silence.
+        move_to(&ui, point(960.0, 540.0));
+        move_to(&ui, point(960.0, 1.0));
+        ui.set_pin_alert_text("被控端的身份变了".into());
+        wait_for_timers(TOOLBAR_DWELL);
+        assert!(
+            !ui.get_toolbar_shown(),
+            "the toolbar rose under the pin alert"
+        );
+    });
+}
+
 #[test]
 fn clicks_on_the_top_edge_reach_the_capture_too() {
     on_ui_thread(|| {
@@ -375,6 +413,63 @@ fn a_view_only_session_ignores_the_clipboard_switch() {
         ui.invoke_toggle_clipboard();
         assert!(ui.get_clipboard_on());
         assert!(seen.effects.lock().unwrap().is_empty());
+    });
+}
+
+/// The controller wires the panel the way a session starts: a controllable
+/// session with the switch on (sync is turned on right after wiring), a
+/// read-only one with it off.
+#[test]
+fn the_clipboard_switch_shows_the_truth_from_the_wiring_on() {
+    on_ui_thread(|| {
+        let ui = window();
+        let seen = Arc::new(Seen::default());
+        with_panel(
+            &ui,
+            PanelState {
+                control: true,
+                clipboard_on: true,
+                ..PanelState::default()
+            },
+            None,
+            &seen,
+        );
+        assert!(
+            ui.get_clipboard_on(),
+            "the switch read 关 while sync was live"
+        );
+        // The first toggle turns sync off, visibly.
+        ui.invoke_toggle_clipboard();
+        assert!(
+            !ui.get_clipboard_on(),
+            "the first toggle did not turn the switch off"
+        );
+        assert_eq!(
+            *seen.effects.lock().unwrap(),
+            [Effect::ClipboardSync(false)]
+        );
+    });
+}
+
+#[test]
+fn a_read_only_session_wires_the_clipboard_switch_off() {
+    on_ui_thread(|| {
+        let ui = window();
+        let seen = Arc::new(Seen::default());
+        with_panel(
+            &ui,
+            PanelState {
+                control: false,
+                clipboard_on: false,
+                ..PanelState::default()
+            },
+            None,
+            &seen,
+        );
+        assert!(
+            !ui.get_clipboard_on(),
+            "a read-only session's switch must read 关"
+        );
     });
 }
 

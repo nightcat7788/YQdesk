@@ -89,6 +89,12 @@
 //!   method's text stays local.
 //! - `focus_lost` sends `ReleaseAll` and clears the held keys, buttons, the
 //!   input-method state, `typing`, the wheel remainder and the echo records.
+//! - While the About panel is open, keys are suspended: the first key or
+//!   input-method event the winit hook sees while it is shown lifts what is
+//!   held on the controlled side (`about_opened`) and nothing key-like goes
+//!   out until it closes (`about_closed`); the first event after that is
+//!   handled normally. The hook only reads the window's `about-shown`; the
+//!   modal's own pointer events never reach the capture anyway.
 //! - In relative mode clicks and wheel events go out exactly as in absolute
 //!   mode, position included: the controlled side does not use that
 //!   position while the mode is on.
@@ -350,6 +356,11 @@ pub struct Capture {
     /// The toolbar's text entry has the focus: keys and input-method text
     /// belong to it, not to the controlled side.
     typing: bool,
+    /// The About panel is open over the session: keys are suspended until
+    /// it closes. The winit hook drives the two transitions (reading the
+    /// window's `about-shown` property); [`Capture::about_opened`] and
+    /// [`Capture::about_closed`].
+    about: bool,
     wheel: WheelAccumulator,
     echo: EchoGuard,
     stats: CaptureStats,
@@ -371,6 +382,7 @@ impl Capture {
             buttons_down: 0,
             composing: false,
             typing: false,
+            about: false,
             wheel: WheelAccumulator::default(),
             echo: EchoGuard::default(),
             stats: CaptureStats::default(),
@@ -546,6 +558,11 @@ impl Capture {
 
     /// A wheel event of `(delta_x, delta_y)` logical pixels at `(px, py)`.
     pub fn scroll(&mut self, delta: (f32, f32), at: PointerAt, now: u64) {
+        // A wheel delta that is not finite is ignored before it reaches the
+        // accumulator.
+        if !delta.0.is_finite() || !delta.1.is_finite() {
+            return;
+        }
         let Some((dx, dy)) = self.wheel.push(delta.0, delta.1) else {
             return;
         };
@@ -553,9 +570,33 @@ impl Capture {
         self.emit(InputKind::Wheel { dx, dy, x, y }, now);
     }
 
+    /// The About panel is open and the winit hook saw the first key or
+    /// input-method event while it is: whatever is held on the controlled
+    /// side is lifted there (a `ReleaseAll`) and keys are suspended until
+    /// [`Capture::about_closed`]. Idempotent: further events while it stays
+    /// open change nothing. Deliberately not routed through
+    /// [`Capture::focus_lost`], which would end relative mode and clear the
+    /// typing state — neither of which the About panel touches.
+    pub fn about_opened(&mut self, now: u64) {
+        if self.about {
+            return;
+        }
+        self.about = true;
+        self.keys_down.clear();
+        self.buttons_down = 0;
+        self.emit(InputKind::ReleaseAll, now);
+    }
+
+    /// The About panel has closed again (the hook saw the first key or
+    /// input-method event after it): keys are handled normally from this
+    /// event on, so this very event goes through.
+    pub fn about_closed(&mut self) {
+        self.about = false;
+    }
+
     /// A key event with winit's 16-bit scancode.
     pub fn key(&mut self, scan: u32, down: bool, now: u64) {
-        if self.typing || self.composing {
+        if self.typing || self.composing || self.about {
             return;
         }
         let (code, extended) = split_scancode(scan);
@@ -595,6 +636,9 @@ impl Capture {
     /// Whether an input method is composing (its keys go to the composition,
     /// not to the controlled side).
     pub fn composition(&mut self, active: bool) {
+        if self.about {
+            return;
+        }
         if !self.typing {
             self.composing = active;
         }
@@ -602,7 +646,7 @@ impl Capture {
 
     /// Text an input method committed.
     pub fn commit_text(&mut self, text: &str, now: u64) {
-        if self.typing {
+        if self.typing || self.about {
             return;
         }
         self.composing = false;
@@ -756,6 +800,12 @@ pub fn attach(ui: &StreamWindow, capture: SharedCapture) {
         let (capture, weak) = (Rc::clone(&capture), ui.as_weak());
         // The hook is one slot per window: this is the only registration.
         window.on_winit_window_event(move |_window, event: &WinitWindowEvent| {
+            // The About panel is a modal: keys and input-method events must
+            // not drive the remote machine while it is open. The hook only
+            // reads the window's property here; the state and its two
+            // transitions live on the capture, and `key`, `composition` and
+            // `commit_text` swallow everything while it is suspended.
+            let about_shown = weak.upgrade().is_some_and(|ui| ui.get_about_shown());
             let mut capture = capture.borrow_mut();
             let now = yq_core::clock::monotonic_ns();
             match event {
@@ -767,6 +817,11 @@ pub fn attach(ui: &StreamWindow, capture: SharedCapture) {
                     // winit 合成的按下/抬起（窗口得到或失去焦点时）不转发：失焦由下面的事件统一处理。
                     if !*is_synthetic && let Some(scan) = event.physical_key.to_scancode() {
                         let pressed = event.state == ElementState::Pressed;
+                        if about_shown {
+                            capture.about_opened(now);
+                        } else {
+                            capture.about_closed();
+                        }
                         // Ctrl+Alt+Shift+R 开关相对鼠标模式：R 自己不发出去。
                         if pressed && capture.toggles_relative(scan) {
                             drop(capture);
@@ -781,9 +836,21 @@ pub fn attach(ui: &StreamWindow, capture: SharedCapture) {
                     }
                 }
                 WinitWindowEvent::Ime(Ime::Preedit(text, _)) => {
+                    if about_shown {
+                        capture.about_opened(now);
+                    } else {
+                        capture.about_closed();
+                    }
                     capture.composition(!text.is_empty())
                 }
-                WinitWindowEvent::Ime(Ime::Commit(text)) => capture.commit_text(text, now),
+                WinitWindowEvent::Ime(Ime::Commit(text)) => {
+                    if about_shown {
+                        capture.about_opened(now);
+                    } else {
+                        capture.about_closed();
+                    }
+                    capture.commit_text(text, now)
+                }
                 WinitWindowEvent::Focused(false) => {
                     capture.focus_lost(now);
                     // 光标得在别的程序里露面：相对模式随焦点一起结束。
@@ -1091,6 +1158,28 @@ mod tests {
         let mut r = rig();
         r.capture.scroll((0.0, 60.0), at(960.0, 0.0), r.now);
         r.capture.scroll((0.0, 0.0), at(960.0, 0.0), r.now);
+        assert_eq!(
+            r.kinds(),
+            [InputKind::Wheel {
+                dx: 0,
+                dy: 120,
+                x: 32768,
+                y: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn a_wheel_delta_that_is_not_finite_is_ignored() {
+        let mut r = rig();
+        r.capture.scroll((f32::NAN, 60.0), at(960.0, 0.0), r.now);
+        r.capture
+            .scroll((0.0, f32::INFINITY), at(960.0, 0.0), r.now);
+        r.capture
+            .scroll((f32::NEG_INFINITY, 0.0), at(960.0, 0.0), r.now);
+        assert!(r.kinds().is_empty(), "{:?}", r.kinds());
+        // Nothing was kept: the next real delta comes out whole.
+        r.capture.scroll((0.0, 60.0), at(960.0, 0.0), r.now);
         assert_eq!(
             r.kinds(),
             [InputKind::Wheel {
@@ -1504,5 +1593,42 @@ mod tests {
         // The right-hand modifiers count too.
         r.key(0x36, true);
         assert!(r.capture.toggles_relative(0x13));
+    }
+
+    #[test]
+    fn the_about_modal_releases_what_is_held_and_suspends_keys_until_it_closes() {
+        let mut r = rig();
+        r.key(0x1E, true); // held when About opens
+        r.key(0x1D, true);
+        assert_eq!(r.kinds().len(), 2);
+        // The winit hook reads about-shown on the first key event it sees:
+        // what is held on the controlled side is lifted there, keys are
+        // suspended. (Not routed through focus_lost: relative mode and the
+        // typing state stay as they are.)
+        r.capture.about_opened(r.now);
+        assert_eq!(
+            r.kinds()[2..],
+            [InputKind::ReleaseAll],
+            "the key held when About opened was not released"
+        );
+        // While it is open no key, composition or commit goes out.
+        r.key(0x1E, false);
+        r.key(0x23, true);
+        r.capture.composition(true);
+        r.capture.commit_text("你好", r.now);
+        assert_eq!(r.kinds().len(), 3, "{:?}", r.kinds());
+        // Opening it again while it is open changes nothing.
+        r.capture.about_opened(r.now);
+        assert_eq!(r.kinds().len(), 3);
+        // About closed: the first key after is handled normally.
+        r.capture.about_closed();
+        r.key(0x1C, true);
+        assert_eq!(
+            r.kinds()[3..],
+            [InputKind::KeyDown {
+                scan: 0x1C,
+                extended: false
+            }]
+        );
     }
 }

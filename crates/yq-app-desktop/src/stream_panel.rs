@@ -86,10 +86,14 @@ pub fn attach_panel(
             } else if !was {
                 let (at_edge, weak) = (Rc::clone(&at_edge), weak.clone());
                 dwell.start(slint::TimerMode::SingleShot, TOOLBAR_DWELL, move || {
-                    // Still at the edge, and not up already.
+                    // Still at the edge, and not up already. A modal on top
+                    // wins: no toolbar under the About panel or the pin alert
+                    // (the next rest on the edge, after it is gone, raises it).
                     if at_edge.get()
                         && let Some(ui) = weak.upgrade()
                         && !ui.get_toolbar_shown()
+                        && !ui.get_about_shown()
+                        && ui.get_pin_alert_text().is_empty()
                     {
                         ui.set_toolbar_shown(true);
                     }
@@ -144,4 +148,10 @@ pub fn attach_panel(
             )
         });
     }
+    // The window's properties start at the .slint defaults, which need not
+    // agree with the state it is wired to (a controllable session starts
+    // with the clipboard switch on, because sync is turned on right after
+    // wiring): push the state once here, so no future caller can leave the
+    // button reading the opposite of the truth until its first click.
+    show(ui, &panel.borrow());
 }
