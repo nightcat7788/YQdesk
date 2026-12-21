@@ -65,6 +65,39 @@ fn encoder() -> FakeEncoder {
     }
 }
 
+/// 推一帧、读到这一帧（有界等待）：一帧一读，读端不落后，容量 1 的槽就
+/// 挤不掉帧，序号级的断言才立得住——数帧数的断言在负载下会误报（见
+/// `read_up_to` 的注释）。标记沿同一条规则严格递增。
+async fn push_read_one(
+    control: &FakeCaptureControl,
+    session: &yq_core::transport::controller::ControllerSession,
+    frames: &mut Vec<(u64, u8)>,
+    last_marker: &mut u64,
+) {
+    control.push_frame();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let Ok(Ok(Some(stream))) = tokio::time::timeout_at(deadline, session.next_frame_stream()).await
+    else {
+        panic!(
+            "the pushed frame did not arrive within 3s ({} frames so far)",
+            frames.len()
+        );
+    };
+    let (header, data) = read_frame(stream).await;
+    let marker = marker_of(&data);
+    assert!(
+        marker > *last_marker,
+        "marker went backwards: {marker} after {last_marker}"
+    );
+    assert!(
+        marker > header.seq,
+        "marker {marker} behind seq {}: frames were reordered",
+        header.seq
+    );
+    *last_marker = marker;
+    frames.push((header.seq, header.flags));
+}
+
 /// 测试用包装：被包装的对象被丢弃（单元线程退出并释放它）时置位共享标志。
 struct Tracked<T> {
     inner: T,
@@ -270,9 +303,21 @@ async fn slow_reader_drops_the_oldest_unsent() {
         control.push_frame();
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    tokio::time::sleep(Duration::from_millis(2000)).await;
-    let dropped = sender.snapshot.borrow().stats.dropped_unsent;
-    assert!(dropped >= 1, "dropped_unsent = {dropped}");
+    // 写端停在流控上、丢帧判定随之出现，都要等传输走完；机器慢时来得晚，
+    // 固定睡 2 秒在负载下会误报。有界地等条件本身：等满 5 秒还没丢就带着
+    // 计数失败——丢帧逻辑坏了这条测试照样红，只是不再看墙钟脸色。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let dropped = sender.snapshot.borrow().stats.dropped_unsent;
+        if dropped >= 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "dropped_unsent stayed {dropped} within 5s"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     // 只 stop、不 join：写任务卡在流控上，等测试运行时结束随连接一起消失
     sender.stop();
 }
@@ -285,51 +330,56 @@ async fn keyframe_request_forces_the_next_frame_key() {
         remote,
         capture,
         encoder(),
-        // 间隔 10：强制窗口清除后，能观察到周期关键帧在序号 10 恢复
+        // 间隔 10：强制窗口清除后，能观察到周期关键帧在下一个整十序号恢复
         SenderConfig {
             keyframe_interval: 10,
             ..SenderConfig::default()
         },
     )
     .unwrap();
+    let mut frames: Vec<(u64, u8)> = Vec::new();
+    let mut last_marker = 0u64;
     for _ in 0..6 {
-        control.push_frame();
-        tokio::time::sleep(Duration::from_millis(16)).await;
+        push_read_one(&control, &session, &mut frames, &mut last_marker).await;
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    let first = read_up_to(&session, 6, deadline).await;
-    assert_eq!(first.len(), 6, "only {} frames arrived", first.len());
+    // 请求锚在读到的最后一个序号上，不数帧数：负载下数帧数的断言会误报
+    // （见 read_up_to 的注释），一帧一读之下序号才是靠得住的锚点。
+    let anchor = frames.last().expect("frames arrived").0;
     session
-        .send_control(ControlMessage::KeyframeRequest { after_seq: 5 })
+        .send_control(ControlMessage::KeyframeRequest { after_seq: anchor })
         .await
         .unwrap();
+    // 请求要走控制流到发送端，先让路一下，下一帧才落在强制窗口里。
     tokio::time::sleep(Duration::from_millis(100)).await;
-    // 一路推到序号 10：6 是强制关键帧，7 不带（窗口只覆盖一帧），
-    // 下一个关键帧是周期性的 10——证明 force_key_from 已被清除
-    for _ in 0..5 {
-        control.push_frame();
-        tokio::time::sleep(Duration::from_millis(16)).await;
+    // 请求后的第一帧是强制关键帧；中间的帧都不带（窗口只覆盖一帧）；
+    // forced 之后的下一个整十序号上，周期关键帧恢复——force_key_from 已清除。
+    let forced = anchor + 1;
+    let periodic = (forced / 10 + 1) * 10;
+    while frames.last().expect("frames arrived").0 < periodic {
+        push_read_one(&control, &session, &mut frames, &mut last_marker).await;
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    let rest = read_up_to(&session, 5, deadline).await;
-    assert_eq!(rest.len(), 5, "only {} frames arrived", rest.len());
     let flags = |seq: u64| {
-        rest.iter()
+        frames
+            .iter()
             .find(|(s, _)| *s == seq)
             .unwrap_or_else(|| panic!("frame {seq} arrived"))
             .1
     };
     assert!(
-        flags(6) & FLAG_KEYFRAME != 0,
-        "frame 6 must carry FLAG_KEYFRAME"
+        flags(forced) & FLAG_KEYFRAME != 0,
+        "frame {forced}, the first after the request, must carry FLAG_KEYFRAME"
     );
+    for (seq, f) in &frames {
+        if *seq > forced && *seq < periodic {
+            assert!(
+                f & FLAG_KEYFRAME == 0,
+                "frame {seq} must not be a keyframe: the forced window covers one frame"
+            );
+        }
+    }
     assert!(
-        flags(7) & FLAG_KEYFRAME == 0,
-        "frame 7 must not be a keyframe"
-    );
-    assert!(
-        flags(10) & FLAG_KEYFRAME != 0,
-        "frame 10 must be the periodic keyframe"
+        flags(periodic) & FLAG_KEYFRAME != 0,
+        "frame {periodic} must be the periodic keyframe"
     );
     sender.stop();
     sender.join().await.unwrap();
