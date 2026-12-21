@@ -284,6 +284,16 @@ pub fn run_sender<C: Capture + 'static, E: Encoder + 'static>(
     if tokio::runtime::Handle::try_current().is_err() {
         return Err(NoRuntime);
     }
+    // With adapt on, every receiver report rewrites the fps cap (including
+    // back to 0), so a configured max_fps is lost until the first cut. No
+    // caller combines them today; warn once at pipeline start and change
+    // nothing.
+    if cfg.adapt && cfg.max_fps != 0 {
+        warn!(
+            max_fps = cfg.max_fps,
+            "SenderConfig sets max_fps together with adapt; the adaptation controller owns the fps cap and overrides max_fps"
+        );
+    }
     let captured = Arc::new(LatestSlot::new(1));
     let encoded = Arc::new(LatestSlot::new(1));
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -678,10 +688,11 @@ fn encode_loop<E: Encoder>(
 
 /// The encode thread's share of the adaptation: serves the rebuild and the
 /// bitrate request the adapt task left, before `seq` is encoded. A rebuild
-/// makes that frame a keyframe — `Encoder::rebuild_at` promises as much, and
-/// the header then says so whatever the encoder does — so the receiver
-/// resynchronizes on it. A request the encoder refuses is not retried: the
-/// pipeline goes on at the bitrate it has.
+/// makes that frame a keyframe: `Encoder::rebuild_at` promises as much (the
+/// GPU test pins it), and the header's flag faithfully reports the encoder's
+/// own answer (`bytes.keyframe`) — so the receiver resynchronizes on it. A
+/// request the encoder refuses is not retried: the pipeline goes on at the
+/// bitrate it has.
 fn apply_encoder_requests<E: Encoder>(encoder: &mut E, pipeline: &Pipeline, seq: u64) {
     let rebuild = lock_shared(&pipeline.rebuild_request).take();
     let bitrate = lock_shared(&pipeline.bitrate_request).take();
