@@ -714,3 +714,85 @@ async fn the_announced_features_reach_the_bare_peer() {
     .await
     .expect("the features test did not finish within 5s");
 }
+
+#[tokio::test]
+async fn an_unknown_permission_byte_with_a_proof_is_view_only() {
+    tokio::time::timeout(TEST_BOUND, async {
+        let (controlled, peer) = build_ends().await;
+        let peer_id = peer.addr.id;
+        let hooks = AuthHooks {
+            trusted: never_trusted(),
+            password: Some(Arc::new(TestVerifier {
+                salt: SALT,
+                code: CODE,
+                controlled: controlled.addr.id,
+                locked: None,
+            })),
+            prompt: None,
+        };
+        let accept = spawn_accept(&controlled, TicketTokens::default(), hooks, 0);
+        let (_conn, mut send, mut recv) = dial_and_open(&controlled, &peer).await;
+        // Byte 200 is no permission the protocol defines. A correct proof
+        // must still only ever grant through the clamp: view-only, never
+        // whatever the raw Hello byte min()s to.
+        say_hello(&mut send, ZERO_TOKEN, 200).await;
+        let ControlMessage::PasswordChallenge { salt, nonce } = read_msg(&mut recv).await else {
+            panic!("expected a PasswordChallenge")
+        };
+        answer_proof(&mut send, salt, nonce, &peer_id, &controlled.addr.id).await;
+        assert_eq!(
+            read_msg(&mut recv).await,
+            welcome(permission::VIEW),
+            "an unknown permission byte must stay view-only even with a correct proof"
+        );
+        let outcome = accept
+            .await
+            .expect("test: the accept task panicked")
+            .expect("test: the accept failed");
+        let AcceptOutcome::Session(session) = outcome else {
+            panic!("expected a session")
+        };
+        // The request is kept as asked; only the grant is clamped.
+        assert_eq!(session.permission(), 200);
+        assert_eq!(session.granted(), permission::VIEW);
+    })
+    .await
+    .expect("the byte-200 test did not finish within 5s");
+}
+
+#[tokio::test]
+async fn an_empty_composition_is_refused_not_auto_granted() {
+    tokio::time::timeout(TEST_BOUND, async {
+        // The mistake S1 guards: the trusted list admits nobody, no
+        // verifier, no prompt — the ladder must refuse the peer, never
+        // grant it what it asks (the plain entry's auto-accept keeps its
+        // ticket requirement; the ladder entry has none).
+        let hooks = AuthHooks {
+            trusted: never_trusted(),
+            password: None,
+            prompt: None,
+        };
+        let (controlled, peer) = build_ends().await;
+        let accept = spawn_accept(&controlled, TicketTokens::default(), hooks, 0);
+        let (_conn, mut send, mut recv) = dial_and_open(&controlled, &peer).await;
+        say_hello(&mut send, ZERO_TOKEN, permission::CONTROL).await;
+        let reply = read_msg(&mut recv).await;
+        assert_eq!(
+            reply,
+            ControlMessage::Reject {
+                reason: RejectReason::Unauthorized
+            },
+            "an empty ladder composition must refuse, not auto-grant"
+        );
+        let outcome = accept
+            .await
+            .expect("test: the accept task panicked")
+            .expect("test: the accept failed");
+        assert!(matches!(
+            outcome,
+            AcceptOutcome::Rejected(RejectReason::Unauthorized)
+        ));
+    })
+    .await
+    .expect("the empty-composition test did not finish within 5s");
+}

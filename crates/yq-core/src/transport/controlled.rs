@@ -112,12 +112,25 @@ pub struct TicketTokens {
 }
 
 impl TicketTokens {
-    /// Records one issued token with its expiry (unix ms).
+    /// Records one issued token with its expiry (unix ms). Expired entries
+    /// are pruned on every insert — the R-2A-12 shape — so a process that
+    /// rotates tickets without ever accepting a ladder connection cannot
+    /// grow the table without bound.
     pub fn insert(&self, token: [u8; 32], expires_unix_ms: u64) {
-        self.inner
+        let now_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|since| since.as_millis() as u64)
+            // A clock before the epoch cannot vouch for any token.
+            .unwrap_or(u64::MAX);
+        let mut entries = self
+            .inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((token, expires_unix_ms));
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries.push((token, expires_unix_ms));
+        // Expired = the clock is strictly past the expiry instant, the
+        // mirror of `Ticket::is_expired` — the same predicate `valid`
+        // prunes with; a token inserted already expired drops at once.
+        entries.retain(|&(_, expires)| now_unix_ms <= expires);
     }
 
     /// Whether `token` is one of this process's unexpired tokens. Expired
@@ -183,6 +196,11 @@ pub trait PasswordVerifier: Send + Sync {
 }
 
 /// The three authorization hooks the ladder consults, in its rung order.
+/// The app assembly (plan Task 9) must configure at least one admitting
+/// rung: with both `password` and `prompt` `None`, a peer the trusted list
+/// does not stop finds nothing ahead of it — the ladder then refuses it
+/// with `Unauthorized` and logs a warning rather than granting what it
+/// asked (review round 1, S1).
 pub struct AuthHooks {
     /// The trusted list with the session grace the caller composed into
     /// it: `Some(permission)` admits the peer without a prompt. The wish
@@ -539,6 +557,10 @@ async fn accept_inner(
         Some(auth) => auth.announce_features,
         None => announce_features,
     };
+    // Whether a ladder ran at all — the bundle itself is consumed by the
+    // handshake below (review round 1, S1's empty-composition check reads
+    // this).
+    let has_auth = auth.is_some();
     let handshake = async {
         let conn = accepting
             .await
@@ -590,6 +612,20 @@ async fn accept_inner(
         // decision is final, so no `Authorizing` goes out and the prompt is
         // never asked.
         granted
+    } else if has_auth && authorizer.is_none() {
+        // The ladder reached the prompt rung with no prompt configured: no
+        // hook admits this peer beyond its trusted list, and auto-granting
+        // (the plain entry's behaviour for `authorizer: None`) would open
+        // the machine to whoever the trusted list missed. Fail closed with
+        // a warning naming the missing hooks — a release build must catch
+        // the composition mistake too, so this is not a debug_assert
+        // (review round 1, S1).
+        warn!(
+            "the authorization ladder has no admitting hook: AuthHooks.password is None \
+             and AuthHooks.prompt is None; refusing the peer"
+        );
+        reply_and_close(&conn, &mut send, &rejected(RejectReason::Unauthorized)).await;
+        return Ok(AcceptOutcome::Rejected(RejectReason::Unauthorized));
     } else {
         // `Authorizing` goes out before every prompted `Welcome`, so both
         // accept paths (auto accept and user prompt) show the controller
@@ -855,9 +891,12 @@ async fn auth_ladder(
             attempts += 1;
             match password.verify(&remote, &nonce, &client_nonce, &proof) {
                 Ok(()) => {
-                    // A proof grants at most control; a view request stays
-                    // a view grant.
-                    let granted = requested.min(permission::CONTROL);
+                    // A proof grants at most control, through the same clamp
+                    // every granting path shares: a view request stays a
+                    // view grant, and an unknown permission byte counts as
+                    // view-only (review round 1, Required 1 — the plan's
+                    // `min(requested, CONTROL)` shorthand meant this clamp).
+                    let granted = clamp_grant(permission::CONTROL, requested);
                     return Verdict::Granted(capabilities, requested, granted);
                 }
                 Err(PasswordAttemptError::Locked(_)) => {
@@ -875,7 +914,9 @@ async fn auth_ladder(
         }
     }
 
-    // Rung 4: the prompt (the existing path after the verdict).
+    // Rung 4: the prompt (the existing path after the verdict). With no
+    // prompt configured the composition is empty — accept_inner refuses
+    // such a peer instead of auto-granting (review round 1, S1).
     Verdict::Accept(capabilities, requested)
 }
 
@@ -1417,5 +1458,32 @@ mod tests {
             "the empty stream blocked the real one: {incoming:?}"
         );
         assert_eq!(session.refused_streams(), 0);
+    }
+
+    /// 评审第一轮 S2：insert 也要剪过期项——一个只轮换票据、从不走阶梯
+    /// 接受连接的进程，它的令牌表不得无界增长（R-2A-12 的形状）。
+    #[test]
+    fn expired_tickets_are_pruned_on_insert() {
+        let tokens = TicketTokens::default();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("test: the clock is before the epoch")
+            .as_millis() as u64;
+        // 插入即过期的令牌当次就被剪掉，不再等到下一次 valid。
+        tokens.insert([1u8; 32], now.saturating_sub(1_000));
+        tokens.insert([2u8; 32], now.saturating_sub(1));
+        tokens.insert([3u8; 32], now + 60_000);
+        tokens.insert([4u8; 32], now + 60_000);
+        let entries = tokens
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(entries.len(), 2, "expired tickets must not accumulate");
+        assert!(entries.iter().any(|&(token, _)| token == [3u8; 32]));
+        assert!(entries.iter().any(|&(token, _)| token == [4u8; 32]));
+        drop(entries);
+        // 未过期的令牌照常有效，过期的查不到。
+        assert!(tokens.valid(&[3u8; 32], now));
+        assert!(!tokens.valid(&[1u8; 32], now));
     }
 }
