@@ -53,11 +53,19 @@
 //! [`PlatformError::Other`]. Reaching those windows would take a system
 //! service (design 3.1); callers just count the failures.
 //!
-//! Absolute coordinates map to the primary monitor only
-//! (`MOUSEEVENTF_ABSOLUTE` without `MOUSEEVENTF_VIRTUALDESK`): where
-//! events land when the controlled side captures a non-primary display is
-//! not guaranteed. Multi-display input is the design's step-2 work
-//! (section 8), not done here.
+//! Absolute coordinates are wire-normalized: 0..65535 over the captured
+//! picture. An injector built with a display rectangle
+//! ([`SendInputInjector::with_display`]) maps them in two pure steps —
+//! [`map_absolute`] onto the chosen display's physical rectangle, then
+//! [`normalize_desktop`] over the whole virtual desktop — and flags the
+//! move `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`. Scaling never
+//! takes part: virtual-desktop coordinates are physical pixels, so mixed
+//! DPI is right by construction (the process is PER_MONITOR_AWARE_V2,
+//! `dpi.rs` sets it at startup). An injector built without a rectangle
+//! behaves exactly as before: `MOUSEEVENTF_ABSOLUTE` alone, over the
+//! primary monitor. The rectangle lives in a [`DisplayMap`] the switch
+//! path shares with the injector, so a display switch moves the mapping
+//! without replacing the injector.
 //!
 //! [`InjectedInputFilter`] is the controller side of the tag. On a
 //! same-machine session the controlled machine is this one, and an
@@ -86,6 +94,7 @@
 //! a different `dwExtraInfo` and reaches the window as usual.
 
 use std::mem::size_of;
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -93,8 +102,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
-    SendInput, VIRTUAL_KEY,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
+    MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -183,6 +192,70 @@ pub fn is_injected(extra_info: usize) -> bool {
 
 pub fn is_input_message(msg: u32) -> bool {
     INPUT_MESSAGES.contains(&msg)
+}
+
+/// One display's rectangle in the virtual desktop's physical pixels:
+/// `x`/`y` is the top-left corner, `width`/`height` the current mode's
+/// size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// Step one of the mapping, pure and headless-testable: the wire's
+/// picture-normalized (0..65535)² onto the chosen display's rectangle, in
+/// virtual-desktop pixel coordinates. 0 is the rectangle's top-left corner
+/// and 65535 its bottom-right pixel, inclusive — never past the
+/// rectangle. Scaling never takes part (virtual-desktop coordinates are
+/// physical pixels, so mixed DPI is right by construction); a rectangle
+/// with no extent has no pixel to land on, so the result clamps to
+/// `(x, y)`.
+pub fn map_absolute(nx: u16, ny: u16, display: DisplayRect) -> (i32, i32) {
+    if display.width <= 0 || display.height <= 0 {
+        return (display.x, display.y);
+    }
+    let vx = map_axis(u32::from(nx), display.width, display.x);
+    let vy = map_axis(u32::from(ny), display.height, display.y);
+    (vx, vy)
+}
+
+/// One axis of [`map_absolute`]: `n` of 0..65535 onto
+/// `origin..origin + span - 1`, rounded to the nearest pixel. The corner
+/// values are exact: 0 keeps the origin, 65535 lands on the last pixel.
+fn map_axis(n: u32, span: i32, origin: i32) -> i32 {
+    debug_assert!(span > 0);
+    let span = u64::from(span as u32);
+    origin + ((u64::from(n) * (span - 1) + 32_768) / 65_535) as i32
+}
+
+/// Step two of the mapping, pure: virtual-desktop pixels onto the
+/// desktop-normalized (u16, u16) that `MOUSEEVENTF_VIRTUALDESK`'s
+/// coordinates mean. The inverse of [`map_absolute`] over the desktop's
+/// own rectangle. Pixels outside the desktop clamp into 0..65535; a
+/// desktop with no extent returns (0, 0).
+pub fn normalize_desktop(vx: i32, vy: i32, desktop: DisplayRect) -> (u16, u16) {
+    if desktop.width <= 0 || desktop.height <= 0 {
+        return (0, 0);
+    }
+    let nx = normalize_axis(i64::from(vx), desktop.width, desktop.x);
+    let ny = normalize_axis(i64::from(vy), desktop.height, desktop.y);
+    (nx, ny)
+}
+
+/// One axis of [`normalize_desktop`]: the pixel `p = v - origin`, clamped
+/// into `0..span - 1`, scaled to 0..65535, rounded to the nearest value.
+/// A one-pixel (or degenerate) axis has only its pixel 0, so it reads 0.
+fn normalize_axis(v: i64, span: i32, origin: i32) -> u16 {
+    debug_assert!(span > 0);
+    let span = i64::from(span);
+    if span <= 1 {
+        return 0;
+    }
+    let p = (v - i64::from(origin)).clamp(0, span - 1);
+    ((p * 65_535 + (span - 1) / 2) / (span - 1)) as u16
 }
 
 /// What the injector remembers as held down.
@@ -277,6 +350,36 @@ fn mouse_event(x: u16, y: u16, flags: MOUSE_EVENT_FLAGS, data: u32) -> INPUT {
     }
 }
 
+/// One positional absolute event. Without a mapping (`None`) this is
+/// exactly the pre-multi-display byte: the wire's raw coordinates with
+/// `MOUSEEVENTF_ABSOLUTE` alone, which Windows normalizes over the primary
+/// monitor. With a mapping the wire's picture-normalized coordinates map
+/// onto the chosen display's rectangle ([`map_absolute`]), then onto the
+/// desktop-normalized pair `MOUSEEVENTF_VIRTUALDESK` means
+/// ([`normalize_desktop`]) — scaling never takes part, so mixed DPI is
+/// right by construction.
+fn absolute_move(
+    x: u16,
+    y: u16,
+    extra: MOUSE_EVENT_FLAGS,
+    data: u32,
+    display: Option<(DisplayRect, DisplayRect)>,
+) -> INPUT {
+    match display {
+        None => mouse_event(x, y, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | extra, data),
+        Some((rect, desktop)) => {
+            let (vx, vy) = map_absolute(x, y, rect);
+            let (nx, ny) = normalize_desktop(vx, vy, desktop);
+            mouse_event(
+                nx,
+                ny,
+                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | extra,
+                data,
+            )
+        }
+    }
+}
+
 fn button_event(button: MouseButton, down: bool) -> INPUT {
     let (flag, data) = match (button, down) {
         (MouseButton::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
@@ -295,8 +398,14 @@ fn button_event(button: MouseButton, down: bool) -> INPUT {
 
 /// The events one input event turns into, each with the step that says
 /// what inserting it does to the held record. Pure: `pressed` is only
-/// read; [`held_after`] applies the steps.
-fn plan(event: &InputKind, pressed: &Pressed) -> Vec<(INPUT, Applied)> {
+/// read; [`held_after`] applies the steps. `display` is the injector's
+/// absolute-coordinate mapping (`None` = today's primary-monitor bytes);
+/// only the three positional absolute events consult it.
+fn plan(
+    event: &InputKind,
+    pressed: &Pressed,
+    display: Option<(DisplayRect, DisplayRect)>,
+) -> Vec<(INPUT, Applied)> {
     match event {
         InputKind::KeyDown { scan, extended } => {
             vec![(
@@ -312,7 +421,7 @@ fn plan(event: &InputKind, pressed: &Pressed) -> Vec<(INPUT, Applied)> {
         }
         InputKind::MouseMove { x, y } => {
             vec![(
-                mouse_event(*x, *y, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0),
+                absolute_move(*x, *y, MOUSE_EVENT_FLAGS(0), 0, display),
                 Applied::None,
             )]
         }
@@ -330,7 +439,7 @@ fn plan(event: &InputKind, pressed: &Pressed) -> Vec<(INPUT, Applied)> {
                 (MouseButton::Middle, false) => (MOUSEEVENTF_MIDDLEUP, 0),
             };
             vec![(
-                mouse_event(*x, *y, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | flag, data),
+                absolute_move(*x, *y, flag, data, display),
                 Applied::Button {
                     button: *button,
                     down: *down,
@@ -339,7 +448,7 @@ fn plan(event: &InputKind, pressed: &Pressed) -> Vec<(INPUT, Applied)> {
         }
         InputKind::Wheel { dx, dy, x, y } => {
             let mut out = vec![(
-                mouse_event(*x, *y, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0),
+                absolute_move(*x, *y, MOUSE_EVENT_FLAGS(0), 0, display),
                 Applied::None,
             )];
             if *dy != 0 {
@@ -539,9 +648,41 @@ fn send_all(inputs: &[INPUT]) -> Result<usize, (usize, PlatformError)> {
     Ok(inserted)
 }
 
+/// The mapping the absolute-coordinate steps need, shared between the
+/// injector and the display-switch path: inside is the chosen display's
+/// rectangle and the whole virtual desktop's bounding rectangle, both
+/// from [`enumerate_displays`](crate::media::enumerate_displays). Empty =
+/// the injector works exactly as before, over the primary monitor. A
+/// display switch replaces the contents, and the next absolute event uses
+/// the new rectangle — the injector itself never changes.
+#[derive(Clone, Default)]
+pub struct DisplayMap(Arc<Mutex<Option<(DisplayRect, DisplayRect)>>>);
+
+impl DisplayMap {
+    /// Replaces the contents on a display switch.
+    pub fn set(&self, display: DisplayRect, desktop: DisplayRect) {
+        let mut slot = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some((display, desktop));
+    }
+
+    /// The current mapping, if one was set.
+    fn current(&self) -> Option<(DisplayRect, DisplayRect)> {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 /// Turns `InputKind` values into real keyboard and mouse input.
 pub struct SendInputInjector {
     pressed: Pressed,
+    /// The absolute-coordinate mapping; empty = today's primary-monitor
+    /// behavior, byte for byte.
+    display: DisplayMap,
 }
 
 impl Default for SendInputInjector {
@@ -554,6 +695,31 @@ impl SendInputInjector {
     pub fn new() -> Self {
         Self {
             pressed: Pressed::default(),
+            display: DisplayMap::default(),
+        }
+    }
+
+    /// The rectangle arm: absolute events map through [`map_absolute`] and
+    /// [`normalize_desktop`] and flag the move `MOUSEEVENTF_ABSOLUTE |
+    /// MOUSEEVENTF_VIRTUALDESK`. An injector built without a rectangle
+    /// (`new`) is today's primary-monitor behavior, byte for byte.
+    pub fn with_display(display: DisplayRect, desktop: DisplayRect) -> Self {
+        let map = DisplayMap::default();
+        map.set(display, desktop);
+        Self {
+            pressed: Pressed::default(),
+            display: map,
+        }
+    }
+
+    /// Builds the injector on a mapping cell the caller keeps: the app's
+    /// display-switch path holds the same cell and replaces its contents
+    /// on a switch, so the mapping follows the chosen display without
+    /// replacing the injector.
+    pub fn from_map(display: DisplayMap) -> Self {
+        Self {
+            pressed: Pressed::default(),
+            display,
         }
     }
 
@@ -587,7 +753,7 @@ impl InputInjector for SendInputInjector {
         {
             return self.apply(planned);
         }
-        let planned = plan(event, &self.pressed);
+        let planned = plan(event, &self.pressed, self.display.current());
         self.apply(planned)
     }
 
@@ -690,9 +856,10 @@ mod tests {
         (mi.dx, mi.dy, mi.dwFlags.0, mi.mouseData, mi.dwExtraInfo)
     }
 
-    /// The events one input event turns into, without their record steps.
+    /// The events one input event turns into, without their record steps
+    /// (the default arm: no display mapping).
     fn plan(event: &InputKind, held: &Pressed) -> Vec<INPUT> {
-        super::plan(event, held)
+        super::plan(event, held, None)
             .into_iter()
             .map(|(input, _)| input)
             .collect()
@@ -700,7 +867,7 @@ mod tests {
 
     /// The record as if every event `event` plans for had been inserted.
     fn sent(event: &InputKind, held: &Pressed) -> Pressed {
-        let planned = super::plan(event, held);
+        let planned = super::plan(event, held, None);
         held_after(held, &planned, planned.len())
     }
 
@@ -885,7 +1052,7 @@ mod tests {
     fn a_text_batch_cut_mid_pair_leaves_the_unit_pending_and_release_all_lifts_it() {
         let held0 = Pressed::default();
         // 中 is one UTF-16 unit: one down/up pair.
-        let planned = super::plan(&InputKind::Text("中".into()), &held0);
+        let planned = super::plan(&InputKind::Text("中".into()), &held0, None);
         assert_eq!(planned.len(), 2);
         // The down was inserted, the up was not: the unit stays recorded,
         // or nothing could ever lift it again.
@@ -921,11 +1088,11 @@ mod tests {
     #[test]
     fn a_text_planned_over_a_pending_unit_lifts_it_first() {
         let held0 = Pressed::default();
-        let planned = super::plan(&InputKind::Text("中".into()), &held0);
+        let planned = super::plan(&InputKind::Text("中".into()), &held0, None);
         // The send stopped between the down and the up: 中 stays pending.
         let held = held_after(&held0, &planned, 1);
         // The next Text plans the pending unit's lift before its own pair.
-        let next = super::plan(&InputKind::Text("a".into()), &held);
+        let next = super::plan(&InputKind::Text("a".into()), &held, None);
         assert_eq!(next.len(), 3);
         let (scan, flags, _) = keyboard(&next[0].0);
         assert_eq!(scan, '中' as u16);
@@ -938,7 +1105,7 @@ mod tests {
         // The new send stops after the lift and its own down: the slot then
         // holds the new unit alone.
         let held = held_after(&held0, &planned, 1);
-        let next = super::plan(&InputKind::Text("a".into()), &held);
+        let next = super::plan(&InputKind::Text("a".into()), &held, None);
         let held = held_after(&held, &next, 2);
         assert_eq!(held.unicode_down, Some('a' as u16));
     }
@@ -1103,6 +1270,7 @@ mod tests {
                 extended: false,
             },
             &held0,
+            None,
         );
         assert!(held_after(&held0, &planned, 0).keys.is_empty());
         let held = held_after(&held0, &planned, 1);
@@ -1115,6 +1283,7 @@ mod tests {
                 extended: false,
             },
             &held,
+            None,
         );
         assert_eq!(held_after(&held, &planned, 0).keys, [(0x1E, false)]);
         assert!(held_after(&held, &planned, 1).keys.is_empty());
@@ -1126,7 +1295,7 @@ mod tests {
             x: 0,
             y: 0,
         };
-        let planned = super::plan(&down, &held0);
+        let planned = super::plan(&down, &held0, None);
         assert_eq!(held_after(&held0, &planned, 0).buttons, 0);
         assert_eq!(held_after(&held0, &planned, 1).buttons, 1);
         let held = held_after(&held0, &planned, 1);
@@ -1136,7 +1305,7 @@ mod tests {
             x: 0,
             y: 0,
         };
-        let planned = super::plan(&up, &held);
+        let planned = super::plan(&up, &held, None);
         assert_eq!(held_after(&held, &planned, 0).buttons, 1);
         assert_eq!(held_after(&held, &planned, 1).buttons, 0);
     }
@@ -1182,5 +1351,157 @@ mod tests {
         assert!(relative_plan(&InputKind::MouseMove { x: 1, y: 1 }).is_empty());
         assert!(plan(&InputKind::PointerMode { relative: false }, &held0).is_empty());
         assert!(plan(&InputKind::MouseRel { dx: 1, dy: 1 }, &held0).is_empty());
+    }
+
+    /// The brief's synthetic geometry: the primary 3072×1920 at 150 % on
+    /// (0,0), the secondary 1920×1080 at 100 % on (3072,0), the desktop
+    /// 4992×1920. Scaling never takes part — virtual-desktop coordinates
+    /// are physical pixels, so mixed DPI is right by construction.
+    #[test]
+    fn mixed_dpi_geometry_maps_onto_the_chosen_rectangle() {
+        let secondary = DisplayRect {
+            x: 3072,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        // The picture's origin is the secondary's top-left corner.
+        assert_eq!(map_absolute(0, 0, secondary), (3072, 0));
+        // 65535 is the secondary's bottom-right pixel, inclusive — never
+        // past the rectangle.
+        assert_eq!(map_absolute(65535, 65535, secondary), (4991, 1079));
+        // A middle value lands inside the rectangle.
+        let (vx, vy) = map_absolute(32767, 16383, secondary);
+        assert!(
+            (3072..=4991).contains(&vx) && (0..=1079).contains(&vy),
+            "({vx}, {vy}) landed outside the secondary's rectangle"
+        );
+    }
+
+    /// The desktop's normalization and [`map_absolute`] are exact inverses:
+    /// the secondary's bottom-right corner sits on the desktop's right
+    /// edge, so its x normalizes to the top of the range, and feeding the
+    /// normalized pair back through `map_absolute` over the desktop
+    /// recovers the corner pixel.
+    #[test]
+    fn normalize_desktop_round_trips_the_display_corner() {
+        let desktop = DisplayRect {
+            x: 0,
+            y: 0,
+            width: 4992,
+            height: 1920,
+        };
+        let (nx, ny) = normalize_desktop(4991, 1079, desktop);
+        assert!(
+            u32::from(nx) * 10 > 9 * 65535,
+            "the desktop's right edge must normalize near the top of the range, got {nx}"
+        );
+        assert!(ny > 0, "the corner's y must stay inside 0..65535, got {ny}");
+        assert_eq!(map_absolute(nx, ny, desktop), (4991, 1079));
+    }
+
+    /// Degenerate rectangles clamp (`map_absolute` to the rect's origin,
+    /// `normalize_desktop` to (0, 0)); desktop pixels outside the desktop
+    /// clamp into 0..65535; the rect's own corner never overflows.
+    #[test]
+    fn coordinates_clamp_inside_the_rect() {
+        // A rect with no extent has no pixel to land on: the origin.
+        let degenerate = DisplayRect {
+            x: 40,
+            y: 60,
+            width: 0,
+            height: 0,
+        };
+        assert_eq!(map_absolute(65535, 65535, degenerate), (40, 60));
+        assert_eq!(map_absolute(0, 0, degenerate), (40, 60));
+        let degenerate_w = DisplayRect {
+            x: 40,
+            y: 60,
+            width: -5,
+            height: 800,
+        };
+        assert_eq!(map_absolute(12345, 4321, degenerate_w), (40, 60));
+        // The desktop's own corner: 65535 lands on the last pixel,
+        // inclusive, never past it.
+        let desktop = DisplayRect {
+            x: 0,
+            y: 0,
+            width: 4992,
+            height: 1920,
+        };
+        assert_eq!(map_absolute(65535, 65535, desktop), (4991, 1919));
+        // Desktop pixels outside the desktop clamp into 0..65535.
+        assert_eq!(normalize_desktop(-5, 4992, desktop), (0, 65535));
+        assert_eq!(normalize_desktop(0, 0, desktop), (0, 0));
+        // A desktop with no extent normalizes to (0, 0).
+        let no_desktop = DisplayRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+        assert_eq!(normalize_desktop(100, 100, no_desktop), (0, 0));
+    }
+
+    /// The default arm's existence test: constructing it touches no system
+    /// call (a build only records an empty record and an empty mapping),
+    /// and its absolute moves are exactly today's bytes — the raw wire
+    /// coordinates, no `MOUSEEVENTF_VIRTUALDESK`.
+    #[test]
+    fn no_display_set_keeps_today_behavior() {
+        let injector = SendInputInjector::new();
+        assert!(injector.display.current().is_none());
+        let events = plan(
+            &InputKind::MouseMove { x: 1000, y: 60000 },
+            &Pressed::default(),
+        );
+        assert_eq!(
+            mouse(&events[0]),
+            (
+                1000,
+                60000,
+                MOUSEEVENTF_MOVE.0 | MOUSEEVENTF_ABSOLUTE.0,
+                0,
+                YQ_INJECT_TAG
+            )
+        );
+    }
+
+    /// An injector planned with a display rectangle maps the absolute
+    /// event through both steps and flags the move
+    /// `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` (the Produces
+    /// block's rectangle arm, pinned at the pure plan layer — nothing is
+    /// sent).
+    #[test]
+    fn a_display_set_plans_virtualdesk_moves() {
+        let secondary = DisplayRect {
+            x: 3072,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let desktop = DisplayRect {
+            x: 0,
+            y: 0,
+            width: 4992,
+            height: 1920,
+        };
+        let events = super::plan(
+            &InputKind::MouseMove { x: 65535, y: 65535 },
+            &Pressed::default(),
+            Some((secondary, desktop)),
+        );
+        // (65535, 65535) → the secondary's bottom-right corner (4991,
+        // 1079), then normalized over the desktop.
+        assert_eq!(
+            mouse(&events[0].0),
+            (
+                65535,
+                36848,
+                MOUSEEVENTF_MOVE.0 | MOUSEEVENTF_ABSOLUTE.0 | MOUSEEVENTF_VIRTUALDESK.0,
+                0,
+                YQ_INJECT_TAG
+            )
+        );
     }
 }

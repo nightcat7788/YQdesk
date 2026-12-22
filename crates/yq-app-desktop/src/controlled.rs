@@ -17,7 +17,7 @@
 //! **视频**发送管线（有界 join；音频管线与显示器无关，不动）→
 //! `controlled_media` 重建捕获与编码器 → `run_sender` 重来（序号从 0、
 //! 第 0 帧关键帧）→ 回 `DisplaySwitched{d, w, h}`。特性闸：对端（主控端）
-//! 没宣布 `FEATURE_MULTI_DISPLAY` 一律拒绝（置位在 Task 10）。
+//! 没宣布 `FEATURE_MULTI_DISPLAY` 一律拒绝（本端在 Task 10 置位并宣布）。
 
 use std::io::Write as _;
 use std::sync::Arc;
@@ -56,7 +56,7 @@ use yq_platform_windows::audio_mute::EndpointMute;
 use yq_platform_windows::clipboard::WinClipboard;
 use yq_platform_windows::dpapi::DpapiFileStore;
 use yq_platform_windows::gpu::{Gpu, pick_render_gpu};
-use yq_platform_windows::input::SendInputInjector;
+use yq_platform_windows::input::{DisplayMap, DisplayRect, SendInputInjector};
 use yq_platform_windows::media::{ControlledMedia, controlled_media, enumerate_displays};
 use yq_platform_windows::slint_ui::{UiGlobals, UiHandle, UiThread, spawn_ui_thread};
 
@@ -604,7 +604,15 @@ async fn stream(
     // spawn 之前订阅、接收端随参数进去：spawn 之后再订阅会输给最早的一条
     // `SetClipboardSync`（主控端会话一建立就可能发它），开关就再也不动。
     let control = session.subscribe_control();
-    let mut incoming = tokio::spawn(incoming_loop(Arc::clone(&session), control));
+    // 注入器的映射单元（Task 10）：这里建好、随参数进 incoming_loop，注入
+    // 器与切换路径共享同一份；清单枚举完成后填入初始所选的矩形，切换成功
+    // 后换内容。枚举失败单元留空——注入器按今天的主屏行为逐字节工作。
+    let display_map = DisplayMap::default();
+    let mut incoming = tokio::spawn(incoming_loop(
+        Arc::clone(&session),
+        control,
+        display_map.clone(),
+    ));
 
     // ===== 2C：音频发送生命周期与静音恢复 =====
     // 控制广播的第二份订阅：AudioRequest 启停音频发送端，SetSpeakerMute 走
@@ -624,6 +632,15 @@ async fn stream(
     // 专门接 SelectDisplay。
     let displays = display_inventory(&media.gpu).await;
     let entries: Vec<DisplayEntry> = displays.iter().map(|d| d.entry.clone()).collect();
+    // 初始所选显示器的矩形 + 整个桌面的包围矩形填进注入器的映射单元
+    // （Task 10）：输入流可能先于枚举到达——单元为空时注入器按今天的
+    // 行为工作，填入后的下一个绝对事件就走映射。
+    if let (Some(rect), Some(desktop)) = (
+        display_rect(opts.display, &entries),
+        desktop_bounds(&entries),
+    ) {
+        display_map.set(rect, desktop);
+    }
     if let Err(error) = session
         .send_control(ControlMessage::DisplayList {
             displays: entries.clone(),
@@ -651,8 +668,16 @@ async fn stream(
                 // 切换目标：整条 R-2C-5 重建路径在 switch_display 里（有界），
                 // 完成后回到同一组等待。重建把 sender 换成新的。
                 Ok(ControlMessage::SelectDisplay { display_id }) => {
-                    switch_display(&session, &mut sender, &mut snapshot, &opts, &entries, display_id)
-                        .await;
+                    switch_display(
+                        &session,
+                        &mut sender,
+                        &mut snapshot,
+                        &opts,
+                        &entries,
+                        &display_map,
+                        display_id,
+                    )
+                    .await;
                     continue;
                 }
                 // 会话的广播关了 = 会话结束。
@@ -735,6 +760,7 @@ const CLIPBOARD_QUEUE: usize = 16;
 async fn incoming_loop(
     session: Arc<ControlledSession>,
     control: tokio::sync::broadcast::Receiver<ControlMessage>,
+    display_map: DisplayMap,
 ) {
     let incoming_tx = if session.granted() == permission::CONTROL {
         let (sync_tx, sync_rx) = watch::channel(false);
@@ -780,8 +806,18 @@ async fn incoming_loop(
                 // run_input 在每条结束路径上都 release_all——包括 future 被
                 // 丢弃——所以这里只 spawn、不记句柄，让它跑到自己的收尾。
                 let session = Arc::clone(&session);
+                // 注入器建在共享的映射单元上（Task 10）：切换路径换单元的
+                // 内容，注入器不动；单元为空时就是今天的主屏行为。单元按
+                // 条克隆——下一条输入流还有它自己的份额。
+                let display_map = display_map.clone();
                 tokio::spawn(async move {
-                    match run_input(session, recv, Box::new(SendInputInjector::new())).await {
+                    match run_input(
+                        session,
+                        recv,
+                        Box::new(SendInputInjector::from_map(display_map)),
+                    )
+                    .await
+                    {
                         Ok(stats) => tracing::info!(
                             injected = stats.injected,
                             skipped_stale = stats.skipped_stale,
@@ -1172,8 +1208,46 @@ fn switch_target(display_id: u8, displays: &[DisplayEntry]) -> Result<(u8, u16, 
     }
 }
 
+/// 清单里所选显示器的物理矩形（Task 10）：角落是 `entry.x/y`，尺寸是
+/// `info.width/height`——注入器 [`map_absolute`] 的第一步要的形状。
+fn display_rect(display_id: u8, displays: &[DisplayEntry]) -> Option<DisplayRect> {
+    displays
+        .iter()
+        .find(|display| display.info.display_id == display_id)
+        .map(|display| DisplayRect {
+            x: display.x,
+            y: display.y,
+            width: i32::from(display.info.width),
+            height: i32::from(display.info.height),
+        })
+}
+
+/// 整个虚拟桌面的包围矩形（Task 10）：清单里所有显示器的外接矩形——
+/// `MOUSEEVENTF_VIRTUALDESK` 的归一化范围。空清单没有。
+fn desktop_bounds(displays: &[DisplayEntry]) -> Option<DisplayRect> {
+    let first = displays.first()?;
+    let mut left = first.x;
+    let mut top = first.y;
+    let mut right = first.x + i32::from(first.info.width);
+    let mut bottom = first.y + i32::from(first.info.height);
+    for display in displays.iter().skip(1) {
+        let width = i32::from(display.info.width);
+        let height = i32::from(display.info.height);
+        left = left.min(display.x);
+        top = top.min(display.y);
+        right = right.max(display.x + width);
+        bottom = bottom.max(display.y + height);
+    }
+    Some(DisplayRect {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+    })
+}
+
 /// 一条 `SelectDisplay` 的全重建路径（R-2C-5）：对端没宣布
-/// `FEATURE_MULTI_DISPLAY` 一律拒绝（置位在 Task 10）；id 校验过清单后，
+/// `FEATURE_MULTI_DISPLAY` 一律拒绝（本端在 Task 10 置位并宣布）；id 校验过清单后，
 /// 停旧**视频**发送管线（stop + 有界 join；音频管线与显示器无关，不动）→
 /// `controlled_media` 重建捕获与编码器 → `run_sender` 重来——序号从 0、
 /// 第 0 帧关键帧是 `run_sender` 的既有起步语义，接收端因此从起步态等
@@ -1188,6 +1262,7 @@ async fn switch_display(
     snapshot: &mut watch::Receiver<SenderSnapshot>,
     opts: &ControlledOpts,
     displays: &[DisplayEntry],
+    display_map: &DisplayMap,
     display_id: u8,
 ) {
     if !session.peer_features().has(FEATURE_MULTI_DISPLAY) {
@@ -1276,6 +1351,13 @@ async fn switch_display(
     };
     *snapshot = new_sender.snapshot.clone();
     *sender = Some(new_sender);
+    // 注入器的映射跟着换（Task 10）：新所选显示器的矩形 + 桌面包围矩形，
+    // 之后的绝对事件就落在新显示器上。清单里的数据足够时才换；换不成
+    // （理论上有：清单被换掉）注入器保持旧映射并记一句。
+    match (display_rect(target, displays), desktop_bounds(displays)) {
+        (Some(rect), Some(desktop)) => display_map.set(rect, desktop),
+        _ => tracing::warn!(display = target, "切换后的注入器映射没有换成：清单缺数据"),
+    }
     tracing::info!(display = target, width, height, "已切换到所选显示器");
 
     if let Err(error) = session
