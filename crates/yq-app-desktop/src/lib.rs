@@ -5,6 +5,7 @@
 
 pub mod controlled;
 pub mod controller;
+pub mod file_transfer;
 pub mod paths;
 pub mod stream_input;
 pub mod stream_panel;
