@@ -22,6 +22,21 @@
 //! and it is capped at `late_grace_ms − margin_ms` so the lag always stays
 //! inside M10's bound.
 //!
+//! Each frame's schedule is frozen when it is offered: the slot keeps the
+//! target it was offered with, and its play point and expiry are computed
+//! from that, never from the current target. A beat that lowers the video
+//! latency therefore applies only to frames offered after it — the buffer
+//! drains at the old, safe schedule while fresh frames take the new,
+//! tighter one. This is what keeps M10 true against the *physical* picture
+//! when the estimate steps down fast: frames captured in the transition
+//! band have pictures whose actual glass-to-glass is still between the old
+//! and the new value, and no estimate fed after the fact may pull their
+//! sound ahead of those pictures (the `ahead_frames` tripwire and the
+//! bench are both computed from the fed estimate and cannot see it). A
+//! rising beat correspondingly leaves in-flight frames on their old — and
+//! for their own, still-fast pictures correct — schedule instead of adding
+//! lag.
+//!
 //! The consumer contract: the receiver calls [`AudioPlayout::due`] on a
 //! steady cadence (2 ms in the product). The buffer's bounds assume that
 //! cadence — frames already past their deadline are dropped at the next
@@ -40,7 +55,14 @@ const UNDERFLOW_COOLDOWN_NS: u64 = 5_000_000_000;
 
 /// The baseline target before the first video-latency beat arrives: 60 ms,
 /// the plan's startup value that keeps the first second of audio from
-/// running ahead of a picture whose latency is not known yet.
+/// running ahead of a picture whose latency is not known yet. It guards
+/// glass-to-glass up to 45 ms only (60 minus the 15 ms margin): a link
+/// already slower than that leads its picture, with `g2g_ns` still `None`
+/// so the `ahead_frames` tripwire cannot see it. The receiver therefore
+/// must feed the video-latency watch's *current* value once before the
+/// first offer and on every change thereafter — the watch's "on change"
+/// notification alone does not cover the value the link already has when
+/// the session starts.
 const STARTUP_TARGET_NS: u64 = 60_000_000;
 
 /// Absolute ring occupancy bound in frames. Honest traffic holds about
@@ -59,6 +81,18 @@ const BEHIND_SAMPLE_CAP: usize = 128;
 /// PLC (`Missing`) emissions per `due()` call before the play frontier jumps
 /// to what the buffer actually holds: bounds one call's output when the
 /// clock jumps or a long starvation is caught up in a single step.
+///
+/// The wait that precedes each emission: a missing slot turns to `Missing`
+/// only after its full deadline (`capture + target + late_grace`), which is
+/// what lets a late datagram or the redundancy copy rescue the slot first.
+/// The cost: on a true double loss the concealed frame plays up to
+/// `margin + boost + late_grace` (≈ 55–80 ms with the default config)
+/// behind its picture, and `behind_ms_p50` never sees that lag — it
+/// samples played frames only. This is the plan's deliberate trade (the
+/// plan does not pin the wait), but the concealment lag is unaudited;
+/// whether a shorter wait (`play + frame_ms`, enough for the redundancy
+/// copy) beats the full-grace wait is decided by the formal-measurement
+/// runs on a real link, not retuned here.
 const MISSING_RESYNC_CAP: u32 = 250;
 
 const NS_PER_MS: u64 = 1_000_000;
@@ -120,11 +154,19 @@ pub enum PlayoutItem {
     Missing { seq: u32, t_ns: u64 },
 }
 
-/// One ring slot: the decoded frame plus its converted capture time (the
-/// controller-timeline value every deadline is computed from).
+/// One ring slot: the decoded frame, its converted capture time (the
+/// controller-timeline value every deadline is computed from), and the
+/// target delay frozen when the frame was offered.
 struct Slot {
     frame: AudioFrame,
     t_ns: u64,
+    /// The target this slot was scheduled with at its offer. Its play point
+    /// and expiry are computed from this, never from the current target: a
+    /// beat fed after the frame is buffered must not re-schedule it, because
+    /// the offer-time estimate is the best knowledge of the latency this
+    /// frame's own picture will have — and M10 binds against that physical
+    /// picture, not against the estimate that happens to be current later.
+    target_ns: u64,
 }
 
 /// The jitter buffer and the sync policy. All state is private; every
@@ -153,9 +195,14 @@ pub struct AudioPlayout {
     decay_anchor_ns: Option<u64>,
     // The buffer: slots ordered by seq; `next_seq`/`next_t_ns` is the play
     // frontier (the slot due next and its predicted capture time).
+    // `frontier_target_ns` is the target the frontier's own schedule uses
+    // while its slot is absent — the offer-time target of whatever last
+    // advanced the frontier — so a step cannot pull a Missing prediction
+    // earlier than the stream around it either.
     ring: VecDeque<Slot>,
     next_seq: u32,
     next_t_ns: u64,
+    frontier_target_ns: u64,
     anchored: bool,
     // Stats.
     played: u64,
@@ -189,6 +236,7 @@ impl AudioPlayout {
             ring: VecDeque::new(),
             next_seq: 0,
             next_t_ns: 0,
+            frontier_target_ns: STARTUP_TARGET_NS,
             anchored: false,
             played: 0,
             concealed_dup: 0,
@@ -212,7 +260,10 @@ impl AudioPlayout {
 
     /// Feeds one video glass-to-glass beat (ns). Recomputes the baseline
     /// target from the plan's formula; the underflow boost is untouched —
-    /// recomputing only changes the baseline, never clears the boost.
+    /// recomputing only changes the baseline, never clears the boost. The
+    /// new baseline applies to frames offered after this call: frames
+    /// already in the buffer keep the target they were frozen with (see
+    /// [`Slot::target_ns`]).
     pub fn set_video_latency_ns(&mut self, glass_to_glass_ns: u64) {
         self.g2g_ns = Some(glass_to_glass_ns);
         self.recompute_base();
@@ -221,12 +272,13 @@ impl AudioPlayout {
     pub fn offer(&mut self, frame: AudioFrame, now_ns: u64) {
         self.apply_decay(now_ns);
         let t_ns = self.convert(frame.t_ns);
+        // The frame freezes the current target: the arrival deadline below
+        // and the slot's later play point in `due` are the same schedule.
+        let target_ns = self.target_ns();
         // Past its play deadline on arrival (`capture + D + late_grace`
         // already behind us): dropped, never queued — whatever its sequence
         // position, this counts as a late drop.
-        let deadline = t_ns
-            .saturating_add(self.target_ns())
-            .saturating_add(self.grace_ns);
+        let deadline = t_ns.saturating_add(target_ns).saturating_add(self.grace_ns);
         if now_ns > deadline {
             self.dropped_late += 1;
             return;
@@ -254,7 +306,11 @@ impl AudioPlayout {
         // An arrival below the ring's newest seq is out of order. Under the
         // redundancy rule (every datagram repeats the previous frame) the
         // only such frames are the prev copies that fill a would-be loss:
-        // count the concealment and slot it in sequence order.
+        // count the concealment and slot it in sequence order. Pure
+        // datagram reordering (n+1 arriving before n, nothing lost) is
+        // indistinguishable from a prev-copy reconstruction here and is
+        // counted as concealment too, so `concealed_dup` reads slightly
+        // high on a reordering link — never low.
         let backfill = self.anchored
             && self
                 .ring
@@ -264,6 +320,7 @@ impl AudioPlayout {
             // The first frame ever (or a resync) anchors the play frontier.
             self.next_seq = frame.seq;
             self.next_t_ns = t_ns;
+            self.frontier_target_ns = target_ns;
             self.anchored = true;
         }
         if backfill {
@@ -275,14 +332,25 @@ impl AudioPlayout {
             while idx > 0 && seq_before(frame.seq, self.ring[idx - 1].frame.seq) {
                 idx -= 1;
             }
-            self.ring.insert(idx, Slot { frame, t_ns });
+            self.ring.insert(
+                idx,
+                Slot {
+                    frame,
+                    t_ns,
+                    target_ns,
+                },
+            );
         } else {
             if frame.seq == self.next_seq {
                 // The frontier's own frame arrived: its stamp is
                 // authoritative over the predicted one.
                 self.next_t_ns = t_ns;
             }
-            self.ring.push_back(Slot { frame, t_ns });
+            self.ring.push_back(Slot {
+                frame,
+                t_ns,
+                target_ns,
+            });
         }
         // Occupancy bound: one insert per offer, so one pop restores the cap.
         if self.ring.len() > RING_FRAME_CAP {
@@ -296,13 +364,16 @@ impl AudioPlayout {
         if !self.anchored {
             return items; // nothing is due before the first frame ever
         }
-        let target = self.target_ns();
         let mut missing = 0u32;
         loop {
             // A resident past its deadline is dropped, never played late: a
             // stall between offer and due must not turn into a lag spike.
+            // The deadline uses the slot's own frozen target.
             let expired = self.ring.front().is_some_and(|f| {
-                now_ns > f.t_ns.saturating_add(target).saturating_add(self.grace_ns)
+                now_ns
+                    > f.t_ns
+                        .saturating_add(f.target_ns)
+                        .saturating_add(self.grace_ns)
             });
             if expired {
                 self.pop_front_late();
@@ -312,7 +383,7 @@ impl AudioPlayout {
             if let Some(front) = self.ring.front()
                 && front.frame.seq == self.next_seq
             {
-                let play_ns = front.t_ns.saturating_add(target);
+                let play_ns = front.t_ns.saturating_add(front.target_ns);
                 let t_ns = front.t_ns;
                 if now_ns < play_ns {
                     break; // nothing due yet, and nothing behind it either
@@ -328,6 +399,7 @@ impl AudioPlayout {
                     self.played += 1;
                     self.next_seq = slot.frame.seq.wrapping_add(1);
                     self.next_t_ns = t_ns.saturating_add(self.frame_ns);
+                    self.frontier_target_ns = slot.target_ns;
                     items.push(PlayoutItem::Frame(slot.frame));
                 }
                 continue;
@@ -337,9 +409,12 @@ impl AudioPlayout {
             // (`capture + D + late_grace`) has passed. Until then a late
             // datagram or the redundancy copy may still fill the slot, so
             // the buffer waits out the whole late window before concealing.
+            // The window is predicted with the frontier's frozen target, so
+            // a falling beat cannot pull the concealment earlier than the
+            // stream around it either.
             let play_ns = self
                 .next_t_ns
-                .saturating_add(target)
+                .saturating_add(self.frontier_target_ns)
                 .saturating_add(self.grace_ns);
             if now_ns <= play_ns {
                 break;
@@ -351,6 +426,7 @@ impl AudioPlayout {
                 if let Some(front) = self.ring.front() {
                     self.next_seq = front.frame.seq;
                     self.next_t_ns = front.t_ns;
+                    self.frontier_target_ns = front.target_ns;
                 }
                 break;
             }
@@ -486,6 +562,7 @@ impl AudioPlayout {
             if slot.frame.seq == self.next_seq {
                 self.next_seq = slot.frame.seq.wrapping_add(1);
                 self.next_t_ns = slot.t_ns.saturating_add(self.frame_ns);
+                self.frontier_target_ns = slot.target_ns;
             }
         }
     }
@@ -641,6 +718,40 @@ mod tests {
             );
         }
         assert_eq!(p.stats().ahead_frames, 0);
+    }
+
+    #[test]
+    fn a_falling_step_does_not_reschedule_buffered_frames() {
+        let mut p = AudioPlayout::new(PlayoutConfig::default(), format());
+        // Glass-to-glass 150 ms: D = 165. Five frames are buffered while the
+        // schedule is slow; their play points are 165..245 ms.
+        p.set_video_latency_ns(ms(150));
+        for k in 0..5u32 {
+            p.offer(frame(k, u64::from(k) * 20), ms(u64::from(k) * 20 + 5));
+        }
+        assert!(p.due(ms(100)).is_empty(), "nothing is due before the step");
+        // The estimate steps down fast (a cleared congestion moves the video
+        // p50 in one beat). The buffered frames' *physical* pictures are
+        // still up to 150 ms in flight: each must play at the schedule it
+        // was buffered with, never at the new, earlier one.
+        p.set_video_latency_ns(ms(20));
+        assert_eq!(p.target_delay_ns(), ms(40), "the current target did fall");
+        let played = drain(&mut p, 100, 400);
+        for (now_ms, seq, t_ms) in &played {
+            assert!(
+                now_ms >= &(t_ms + 165),
+                "seq {} captured at {} ms played at {} ms, earlier than the play point {} ms it was buffered with",
+                seq,
+                t_ms,
+                now_ms,
+                t_ms + 165
+            );
+        }
+        assert_eq!(played.len(), 5, "every buffered frame still comes out");
+        let s = p.stats();
+        assert_eq!(s.played, 5);
+        assert_eq!(s.dropped_late, 0, "no buffered frame was lost to the step");
+        assert_eq!(s.ahead_frames, 0);
     }
 
     #[test]
