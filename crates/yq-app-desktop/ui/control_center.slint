@@ -1,0 +1,411 @@
+// 控制中心（Task S2，参考 §4 的菜单）：列表由 Rust 供（controller.rs 的
+// center_items，2B/2C 往同一张表和同一个 id→动作的 match 里加行），这里只
+// 管画与点。白底圆角面板带阴影；一级行是图标加文字，有子项的行右侧是 ›，
+// 悬停或点击在左侧展开第二列（菜单贴着窗口右缘，参考里子列也开在左边）；
+// 勾选的叶有主色勾，说明是标签下的灰色小字，禁用灰、危险红。菜单（含子
+// 列）开着时，落在它上面的指针与滚轮都到不了采集面：接住层就地吃掉，点
+// 在菜单之外才收。
+import { Theme } from "theme.slint";
+
+// 一级行里的一列子项。checked 画主色勾；note 是标签下的灰色小字（空串不
+// 画）；enabled 为假灰字不可点；shortcut 在行尾灰字（空串不画）。
+export struct CenterLeaf {
+    id: string,
+    label: string,
+    enabled: bool,
+    checked: bool,
+    shortcut: string,
+    note: string,
+}
+
+// 一级行。icon 是画好的记号名（见 CenterIcon）；danger 用危险红；children
+// 非空才有 › 与子列。
+export struct CenterItem {
+    id: string,
+    icon: string, // "display" | "quality" | "window" | "sound" | "security" | "peripherals" | "more" | "fullscreen" | "exit" | ""
+    label: string,
+    enabled: bool,
+    danger: bool,
+    shortcut: string,
+    children: [CenterLeaf],
+}
+
+// 控制中心的行图标：20×20，全部用基本图形画（参考 §1：不复制它的图）。
+// tint 跟行走：普通行主文字色、危险行危险红、禁用行占位灰；空串不画。
+export component CenterIcon inherits Rectangle {
+    in property <string> kind;
+    in property <color> tint: Theme.text-main;
+    width: 20px;
+    height: 20px;
+    background: transparent;
+
+    // 显示屏：显示器加支架。
+    if root.kind == "display": Path {
+        width: 20px;
+        height: 20px;
+        viewbox-width: 20;
+        viewbox-height: 20;
+        commands: "M 3.5 4.5 L 16.5 4.5 L 16.5 13 L 3.5 13 Z M 10 13 L 10 16 M 7 16 L 13 16";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.5px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+    }
+    // 画质：相框里的山与太阳。
+    if root.kind == "quality": Rectangle {
+        width: 20px;
+        height: 20px;
+        background: transparent;
+        Path {
+            width: 20px;
+            height: 20px;
+            viewbox-width: 20;
+            viewbox-height: 20;
+            commands: "M 3.5 4.5 L 16.5 4.5 L 16.5 15.5 L 3.5 15.5 Z M 4.5 12.5 L 8.5 8.5 L 12 12";
+            fill: transparent;
+            stroke: root.tint;
+            stroke-width: 1.5px;
+            stroke-line-cap: round;
+            stroke-line-join: round;
+        }
+        Rectangle {
+            x: 13px;
+            y: 6.5px;
+            width: 2.5px;
+            height: 2.5px;
+            border-radius: 1.25px;
+            background: root.tint;
+        }
+    }
+    // 窗口：一个方框。
+    if root.kind == "window": Path {
+        width: 20px;
+        height: 20px;
+        viewbox-width: 20;
+        viewbox-height: 20;
+        commands: "M 4.5 4.5 L 15.5 4.5 L 15.5 15.5 L 4.5 15.5 Z";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.5px;
+        stroke-line-join: round;
+    }
+    // 声音：喇叭加一条声波。
+    if root.kind == "sound": Rectangle {
+        width: 20px;
+        height: 20px;
+        background: transparent;
+        Path {
+            width: 20px;
+            height: 20px;
+            viewbox-width: 20;
+            viewbox-height: 20;
+            commands: "M 4 8 L 7 8 L 10.5 4.8 L 10.5 15.2 L 7 12 L 4 12 Z";
+            fill: root.tint;
+        }
+        Path {
+            width: 20px;
+            height: 20px;
+            viewbox-width: 20;
+            viewbox-height: 20;
+            commands: "M 13.5 7.5 A 4.2 4.2 0 0 1 13.5 12.5";
+            fill: transparent;
+            stroke: root.tint;
+            stroke-width: 1.5px;
+            stroke-line-cap: round;
+        }
+    }
+    // 安全：盾牌。
+    if root.kind == "security": Path {
+        width: 20px;
+        height: 20px;
+        viewbox-width: 20;
+        viewbox-height: 20;
+        commands: "M 10 3 L 16 5.4 L 16 9.6 C 16 13.6 13.4 16.2 10 17.2 C 6.6 16.2 4 13.6 4 9.6 L 4 5.4 Z";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.5px;
+        stroke-line-join: round;
+    }
+    // 外设：游戏手柄（两个圆头加两只键）。
+    if root.kind == "peripherals": Rectangle {
+        width: 20px;
+        height: 20px;
+        background: transparent;
+        Path {
+            width: 20px;
+            height: 20px;
+            viewbox-width: 20;
+            viewbox-height: 20;
+            commands: "M 6.5 6 L 13.5 6 C 15.5 6 17 7.8 16.6 9.8 L 15.8 13.2 C 15.5 14.6 13.8 15 12.9 13.9 L 11.5 12.2 L 8.5 12.2 L 7.1 13.9 C 6.2 15 4.5 14.6 4.2 13.2 L 3.4 9.8 C 3 7.8 4.5 6 6.5 6 Z";
+            fill: transparent;
+            stroke: root.tint;
+            stroke-width: 1.5px;
+            stroke-line-join: round;
+        }
+        Rectangle { x: 5.5px; y: 8px; width: 2px; height: 2px; border-radius: 1px; background: root.tint; }
+        Rectangle { x: 12.5px; y: 8px; width: 2px; height: 2px; border-radius: 1px; background: root.tint; }
+    }
+    // 更多：四颗点的方格。
+    if root.kind == "more": Rectangle {
+        width: 20px;
+        height: 20px;
+        background: transparent;
+        Rectangle { x: 3px; y: 3px; width: 6px; height: 6px; border-radius: 1.5px; background: root.tint; }
+        Rectangle { x: 11px; y: 3px; width: 6px; height: 6px; border-radius: 1.5px; background: root.tint; }
+        Rectangle { x: 3px; y: 11px; width: 6px; height: 6px; border-radius: 1.5px; background: root.tint; }
+        Rectangle { x: 11px; y: 11px; width: 6px; height: 6px; border-radius: 1.5px; background: root.tint; }
+    }
+    // 全屏：四角的括号。
+    if root.kind == "fullscreen": Path {
+        width: 20px;
+        height: 20px;
+        viewbox-width: 20;
+        viewbox-height: 20;
+        commands: "M 7 4 L 4 4 L 4 7 M 13 4 L 16 4 L 16 7 M 16 13 L 16 16 L 13 16 M 7 16 L 4 16 L 4 13";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.5px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+    }
+    // 退出：门框加向外的箭头。
+    if root.kind == "exit": Path {
+        width: 20px;
+        height: 20px;
+        viewbox-width: 20;
+        viewbox-height: 20;
+        commands: "M 9 3.5 L 4.5 3.5 L 4.5 16.5 L 9 16.5 M 8 10 L 16 10 M 13.2 7.2 L 16 10 L 13.2 12.8";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 1.5px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+    }
+}
+
+// 控制中心的整层：全窗口的透明层（接住层在最底），面板在胶囊下方，子列
+// 开在主列左侧。几何与 headless 测试对齐（tests/ui_stream_headless.rs 的
+// 常量）：主列宽 240、右缘 12、行高 44、面板顶 = 标题条 + 4、面板上下
+// 内边距各 4；子列宽 280、与主列间距 8、顶边对齐展开的行（本表的展开行
+// 都在分组线之上，行的顶边 = 面板顶 + 4 + 行序 × 44；往下越过分组线的行
+// 要 2B/2C 自己复核这个近似）。
+export component CenterMenu inherits Rectangle {
+    in property <[CenterItem]> items;
+    in-out property <string> open-id; // 展开子列的一级行 id；"" 全收起
+    callback action(string, string);  // (行 id, 叶 id 或 "")
+    callback close-requested();       // 点在菜单与子列之外
+
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    // 接住层：菜单之外的指针归它，点了就收；滚轮就地吃掉——漏给采集面
+    // 的话，翻菜单的滚轮会滚到远端。
+    TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.close-requested(); }
+        scroll-event => { return accept; }
+    }
+
+    // 主列。
+    panel := Rectangle {
+        x: parent.width - self.width - 12px;
+        y: Theme.stream-strip-height + 4px;
+        width: 240px;
+        height: panel-col.preferred-height + 8px;
+        background: Theme.card-bg;
+        border-radius: Theme.card-radius;
+        clip: true;
+        drop-shadow-blur: 12px;
+        drop-shadow-color: rgba(31, 35, 41, 0.18);
+        drop-shadow-offset-y: 2px;
+
+        // 行间的滚轮挡板：行的 TouchArea 不收滚轮，拒到这里就地吃掉。
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            scroll-event => { return accept; }
+        }
+
+        panel-col := VerticalLayout {
+            y: 4px;
+            width: 100%;
+
+            for item[index] in root.items: VerticalLayout {
+                // 全屏行与退出行上面有一条分组线（参考截图的分组：普通行、
+                // 全屏、退出各一组）。
+                if item.id == "fullscreen" || item.id == "exit": Rectangle {
+                    height: 1px;
+                    background: Theme.card-border;
+                }
+
+                Rectangle {
+                    height: 44px;
+                    background: item.enabled && row-touch.has-hover ? Theme.hover-bg : transparent;
+
+                    row-touch := TouchArea {
+                        enabled: item.enabled;
+                        mouse-cursor: item.enabled ? pointer : default;
+                        clicked => {
+                            if (item.children.length > 0) {
+                                root.open-id = item.id;
+                            } else {
+                                root.action(item.id, "");
+                            }
+                        }
+                        // 悬停展开子列；悬到没有子项的行上把开着的子列收了
+                        // （一次只开一个）。移开不收：指针去子列的路上有条
+                        // 缝，收了就永远走不到子列里。
+                        changed has-hover => {
+                            if (self.has-hover) {
+                                root.open-id = item.children.length > 0 ? item.id : "";
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 10px;
+                        spacing: 10px;
+                        Rectangle {
+                            width: 20px;
+                            height: parent.height;
+                            CenterIcon {
+                                width: 20px;
+                                height: 20px;
+                                y: (parent.height - self.height) / 2;
+                                kind: item.icon;
+                                tint: !item.enabled ? Theme.text-placeholder
+                                    : item.danger ? Theme.danger : Theme.text-main;
+                            }
+                        }
+                        Text {
+                            text: item.label;
+                            color: !item.enabled ? Theme.text-placeholder
+                                : item.danger ? Theme.danger : Theme.text-main;
+                            font-size: 16px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        if item.shortcut != "": Text {
+                            text: item.shortcut;
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                        if item.children.length > 0: Path {
+                            width: 12px;
+                            height: 12px;
+                            y: (parent.height - self.height) / 2;
+                            viewbox-width: 12;
+                            viewbox-height: 12;
+                            commands: "M 4.5 2.5 L 9 6 L 4.5 9.5";
+                            fill: transparent;
+                            stroke: item.enabled ? Theme.text-secondary : Theme.text-placeholder;
+                            stroke-width: 1.6px;
+                            stroke-line-cap: round;
+                            stroke-line-join: round;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 子列：open-id 指向的行的第二列，开在主列左侧、行顶对齐；窗口底部放
+    // 不下就整体上移（贴底 8px）。for 的身子里不能直接是 if，包一层透明
+    // Rectangle（不接事件，挡不住底下的接住层）。
+    for item[index] in root.items: Rectangle {
+        background: transparent;
+
+        if item.id == root.open-id && item.enabled && item.children.length > 0: Rectangle {
+            x: panel.x - self.width - 8px;
+            y: max(Theme.stream-strip-height + 4px,
+                min(Theme.stream-strip-height + 4px + index * 44px, parent.height - self.height - 8px));
+            width: 280px;
+            height: sub-col.preferred-height + 8px;
+            background: Theme.card-bg;
+            border-radius: Theme.card-radius;
+            clip: true;
+            drop-shadow-blur: 12px;
+            drop-shadow-color: rgba(31, 35, 41, 0.18);
+            drop-shadow-offset-y: 2px;
+
+            TouchArea {
+                width: 100%;
+                height: 100%;
+                scroll-event => { return accept; }
+            }
+
+            sub-col := VerticalLayout {
+                y: 4px;
+                width: 100%;
+
+                for leaf in item.children: Rectangle {
+                    // 行高固定：没说明的叶保持参考的 44px；带说明的叶按两行
+                    // 说明留高（本表的叶都没有 note，带说明的行是 2A 的，折
+                    // 行更多时要再来定）。行高不能去问布局的高（那是环）。
+                    height: leaf.note == "" ? 44px : 72px;
+                    background: leaf.enabled && leaf-touch.has-hover ? Theme.hover-bg : transparent;
+
+                    leaf-touch := TouchArea {
+                        enabled: leaf.enabled;
+                        mouse-cursor: leaf.enabled ? pointer : default;
+                        clicked => { root.action(item.id, leaf.id); }
+                    }
+
+                    leaf-col := HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 10px;
+                        spacing: 10px;
+                        // 勾选列：有勾画主色勾，没勾留空位（参考里勾与首行
+                        // 文字对齐；说明折行的行 2A 再细调）。
+                        Rectangle {
+                            width: 16px;
+                            height: parent.height;
+                            if leaf.checked: Path {
+                                width: 14px;
+                                height: 14px;
+                                x: 0;
+                                y: (parent.height - self.height) / 2;
+                                viewbox-width: 14;
+                                viewbox-height: 14;
+                                commands: "M 2.5 7.5 L 6 11 L 11.5 3.5";
+                                fill: transparent;
+                                stroke: Theme.primary;
+                                stroke-width: 1.8px;
+                                stroke-line-cap: round;
+                                stroke-line-join: round;
+                            }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            Text {
+                                text: leaf.label;
+                                color: leaf.enabled ? Theme.text-main : Theme.text-placeholder;
+                                font-size: 16px;
+                                overflow: elide;
+                            }
+                            if leaf.note != "": Text {
+                                text: leaf.note;
+                                color: Theme.text-secondary;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                        }
+                        if leaf.shortcut != "": Text {
+                            text: leaf.shortcut;
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -5,11 +5,14 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, Once, OnceLock};
 
 use slint::ComponentHandle as _;
+use slint::Model as _;
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, PlatformError, WindowAdapter};
-use yq_app_desktop::stream_input::{Capture, InputSink, SharedCapture, attach};
+use yq_app_desktop::controller::center_items;
+use yq_app_desktop::stream_input::{Capture, InputSink, SharedCapture, attach, normalize};
 use yq_app_desktop::stream_panel::{TOOLBAR_DWELL, attach_panel};
-use yq_app_desktop::ui::StreamWindow;
+// 标题条高度只有一个真值：Rust 的常量（Theme 的 token 由下面的测试钉住）。
+use yq_app_desktop::ui::{CenterItem, STREAM_STRIP_HEIGHT_LOGICAL as STRIP_H, StreamWindow};
 use yq_core::panel::{Effect, PanelState};
 use yq_core::protocol::{InputEvent, InputKind, MouseButton};
 
@@ -108,8 +111,18 @@ fn send(ui: &StreamWindow, event: slint::platform::WindowEvent) {
     ui.window().dispatch_event(event);
 }
 
+/// Slint 1.19 把一次按下扣住 100 ms（Flickable/TouchArea 的
+/// `DelayForwarding`），扣住期间的移动也排进延迟队列；无头环境没有事件
+/// 循环，只有 `update_timers_and_animations` 能把队列放行（真实的事件循
+/// 环在每轮顶上做同一件事）。事件一步一放行，断言看到的才是这一步。
+fn flush(ui: &StreamWindow) {
+    let _ = ui;
+    slint::platform::update_timers_and_animations();
+}
+
 fn move_to(ui: &StreamWindow, position: slint::LogicalPosition) {
     send(ui, slint::platform::WindowEvent::PointerMoved { position });
+    flush(ui);
 }
 
 /// A press or release at `position`. Slint hands a press to the element
@@ -129,13 +142,80 @@ fn button(
             slint::platform::WindowEvent::PointerReleased { position, button }
         },
     );
+    if pressed {
+        // Slint 把按下扣住 100 ms（拖拽识别，Flickable::FORWARD_DELAY），
+        // 扣住期间的移动也一并扣住，松开时才一起放行。真实循环里定时器在
+        // 按住期间就到点放行（人手一按就是上百毫秒），按住期间的移动当场
+        // 就投递；这里等过这个窗口再放行，否则扣住的移动会在菜单收起之后
+        // 才重放，落到画面上——那是时序假象，不是产品行为。
+        std::thread::sleep(std::time::Duration::from_millis(110));
+    }
+    // 松开触发 clicked，而 clicked 要等扣住的按下放行之后才算数。
+    flush(ui);
+}
+
+fn wheel(ui: &StreamWindow, position: slint::LogicalPosition) {
+    send(
+        ui,
+        slint::platform::WindowEvent::PointerScrolled {
+            position,
+            delta_x: 0.0,
+            delta_y: 60.0,
+        },
+    );
+    flush(ui);
+}
+
+// —— 控制中心的几何（control_center.slint 的常量，测试按它点行）——
+// 标题条高 40、菜单面板顶 44（条 + 4）、主列宽 240、右缘 12、行高 44；
+// 子列宽 280、与主列间距 8，顶边对齐展开的行（本表的行都在分隔线之上）。
+// STRIP_H 来自 ui.rs 的常量（见文件头部的 use）——不再有第三个 40。
+const MENU_Y: f32 = 44.0;
+const ROW_H: f32 = 44.0;
+const PANEL_W: f32 = 240.0;
+const SUB_W: f32 = 280.0;
+const WINDOW_W: f32 = 1920.0;
+
+fn panel_x(width: f32) -> f32 {
+    width - PANEL_W - 12.0
+}
+
+fn sub_x(width: f32) -> f32 {
+    panel_x(width) - SUB_W - 8.0
+}
+
+/// 主列第 `index` 行的中心。
+fn row_centre(index: usize) -> slint::LogicalPosition {
+    point(
+        panel_x(WINDOW_W) + PANEL_W / 2.0,
+        MENU_Y + 4.0 + index as f32 * ROW_H + ROW_H / 2.0,
+    )
+}
+
+/// 子列里第 `leaf` 叶的中心（子列顶边 = 第 `row` 行的顶边）。
+fn leaf_centre(row: usize, leaf: usize) -> slint::LogicalPosition {
+    point(
+        sub_x(WINDOW_W) + SUB_W / 2.0,
+        MENU_Y + 4.0 + row as f32 * ROW_H + 4.0 + leaf as f32 * ROW_H + ROW_H / 2.0,
+    )
+}
+
+/// 把 Rust 这边的列表装进窗口（控制中心是数据驱动的：接线在产品里做，
+/// 测试直接喂同一份构造函数的产物）。
+fn set_items(ui: &StreamWindow) {
+    let items: Vec<CenterItem> = center_items(ui);
+    ui.set_center_items(slint::ModelRc::from(std::rc::Rc::new(
+        slint::VecModel::from(items),
+    )));
 }
 
 #[test]
 fn pointer_and_wheel_events_become_input_events() {
     on_ui_thread(|| {
         let (ui, recorder, _capture) = capturing();
+        // 窗口化：标题条占了顶部 40px，采集面是条下面的 1920x1040。
         let centre = point(960.0, 540.0);
+        let (x, y) = (normalize(960.0, 1920.0), normalize(540.0 - STRIP_H, 1040.0));
         move_to(&ui, centre);
         button(&ui, centre, slint::language::PointerEventButton::Left, true);
         button(
@@ -144,37 +224,30 @@ fn pointer_and_wheel_events_become_input_events() {
             slint::language::PointerEventButton::Left,
             false,
         );
-        send(
-            &ui,
-            slint::platform::WindowEvent::PointerScrolled {
-                position: centre,
-                delta_x: 0.0,
-                delta_y: 60.0,
-            },
-        );
+        wheel(&ui, centre);
         assert_eq!(
             recorder.kinds(),
             [
                 // The moves each button event is preceded by repeat the last
                 // position; the capture drops those.
-                InputKind::MouseMove { x: 32768, y: 32768 },
+                InputKind::MouseMove { x, y },
                 InputKind::MouseButton {
                     button: MouseButton::Left,
                     down: true,
-                    x: 32768,
-                    y: 32768,
+                    x,
+                    y,
                 },
                 InputKind::MouseButton {
                     button: MouseButton::Left,
                     down: false,
-                    x: 32768,
-                    y: 32768,
+                    x,
+                    y,
                 },
                 InputKind::Wheel {
                     dx: 0,
                     dy: 120,
-                    x: 32768,
-                    y: 32768
+                    x,
+                    y
                 },
             ]
         );
@@ -251,12 +324,15 @@ fn with_panel(
     );
 }
 
+/// 顶边触发条只在全屏里有意义（窗口化时标题条常驻、画面不顶到窗口顶），
+/// 这一组顶边行为的测试都在全屏下跑：条藏起来，画面占满窗口。
 #[test]
-fn the_toolbar_comes_up_after_a_rest_on_the_top_edge_and_leaves_with_the_pointer() {
+fn the_strip_comes_up_after_a_rest_on_the_top_edge_and_leaves_with_the_pointer() {
     on_ui_thread(|| {
         let (ui, recorder, capture) = capturing();
         let seen = Arc::new(Seen::default());
         with_panel(&ui, PanelState::default(), Some(capture), &seen);
+        ui.set_fullscreen(true);
         assert!(!ui.get_toolbar_shown());
         move_to(&ui, point(960.0, 1.0));
         // At the edge the picture still gets its events: the remote cursor
@@ -264,18 +340,18 @@ fn the_toolbar_comes_up_after_a_rest_on_the_top_edge_and_leaves_with_the_pointer
         assert_eq!(recorder.kinds(), [InputKind::MouseMove { x: 32768, y: 61 }]);
         assert!(
             !ui.get_toolbar_shown(),
-            "the toolbar came up before the pointer had rested"
+            "the strip came up before the pointer had rested"
         );
         wait_for_timers(TOOLBAR_DWELL);
         assert!(
             ui.get_toolbar_shown(),
-            "resting on the top edge did not show the toolbar"
+            "resting on the top edge did not show the strip"
         );
-        // Over the toolbar itself the picture gets no events, so it stays.
+        // Over the strip itself the picture gets no events, so it stays.
         move_to(&ui, point(960.0, 14.0));
         assert!(
             ui.get_toolbar_shown(),
-            "the toolbar hid while the pointer was on it"
+            "the strip hid while the pointer was on it"
         );
         move_to(&ui, point(960.0, 540.0));
         assert!(
@@ -290,29 +366,31 @@ fn the_toolbar_comes_up_after_a_rest_on_the_top_edge_and_leaves_with_the_pointer
 }
 
 #[test]
-fn a_passing_touch_of_the_top_edge_does_not_raise_the_toolbar() {
+fn a_passing_touch_of_the_top_edge_does_not_raise_the_strip() {
     on_ui_thread(|| {
         let (ui, _recorder, capture) = capturing();
         let seen = Arc::new(Seen::default());
         with_panel(&ui, PanelState::default(), Some(capture), &seen);
+        ui.set_fullscreen(true);
         move_to(&ui, point(960.0, 1.0));
         move_to(&ui, point(960.0, 60.0));
         wait_for_timers(TOOLBAR_DWELL);
         assert!(
             !ui.get_toolbar_shown(),
-            "the toolbar came up after the pointer had left the edge"
+            "the strip came up after the pointer had left the edge"
         );
     });
 }
 
 /// The dwell's timer callback stays silent while a modal covers the
-/// window, and raises the toolbar again once it is gone.
+/// window, and raises the strip again once it is gone.
 #[test]
-fn the_dwell_does_not_raise_the_toolbar_while_a_modal_is_open() {
+fn the_dwell_does_not_raise_the_strip_while_a_modal_is_open() {
     on_ui_thread(|| {
         let (ui, _recorder, _capture) = capturing();
         let seen = Arc::new(Seen::default());
         with_panel(&ui, PanelState::default(), None, &seen);
+        ui.set_fullscreen(true);
         // Resting on the top edge when the About panel opens: the callback
         // finds the modal and stays silent.
         move_to(&ui, point(960.0, 1.0));
@@ -320,7 +398,7 @@ fn the_dwell_does_not_raise_the_toolbar_while_a_modal_is_open() {
         wait_for_timers(TOOLBAR_DWELL);
         assert!(
             !ui.get_toolbar_shown(),
-            "the toolbar rose under the About panel"
+            "the strip rose under the About panel"
         );
         // Gone again: leaving the edge and resting there once more raises it.
         ui.set_about_shown(false);
@@ -329,7 +407,7 @@ fn the_dwell_does_not_raise_the_toolbar_while_a_modal_is_open() {
         wait_for_timers(TOOLBAR_DWELL);
         assert!(
             ui.get_toolbar_shown(),
-            "the toolbar never rose once the About panel was gone"
+            "the strip never rose once the About panel was gone"
         );
         // The pin alert is the other modal: the same silence.
         move_to(&ui, point(960.0, 540.0));
@@ -338,7 +416,7 @@ fn the_dwell_does_not_raise_the_toolbar_while_a_modal_is_open() {
         wait_for_timers(TOOLBAR_DWELL);
         assert!(
             !ui.get_toolbar_shown(),
-            "the toolbar rose under the pin alert"
+            "the strip rose under the pin alert"
         );
     });
 }
@@ -347,6 +425,7 @@ fn the_dwell_does_not_raise_the_toolbar_while_a_modal_is_open() {
 fn clicks_on_the_top_edge_reach_the_capture_too() {
     on_ui_thread(|| {
         let (ui, recorder, _capture) = capturing();
+        ui.set_fullscreen(true);
         let edge = point(480.0, 1.0);
         button(&ui, edge, slint::language::PointerEventButton::Left, true);
         button(&ui, edge, slint::language::PointerEventButton::Left, false);
@@ -491,8 +570,15 @@ fn the_about_dialog_stops_clicks_on_the_picture() {
             "a click went through the About dialog"
         );
         ui.set_about_shown(false);
-        move_to(&ui, point(10.0, 10.0));
-        assert_eq!(recorder.kinds(), [InputKind::MouseMove { x: 341, y: 607 }]);
+        // 窗口化时 y=10 在标题条里，采集面从条下面开始：挪到画面上。
+        move_to(&ui, point(10.0, 100.0));
+        assert_eq!(
+            recorder.kinds(),
+            [InputKind::MouseMove {
+                x: normalize(10.0, 1920.0),
+                y: normalize(60.0, 1040.0),
+            }]
+        );
     });
 }
 
@@ -510,6 +596,8 @@ fn the_pin_alert_stops_clicks_on_the_picture() {
     });
 }
 
+/// 发送文字的浮条（旧工具栏的文字框搬进了浮条）：send-text 叶子把它叫出
+/// 来，输入框拿到焦点、回车把文字交给采集并把浮条收起来。
 #[test]
 fn the_text_entry_takes_the_focus_and_its_text_goes_to_the_capture() {
     on_ui_thread(|| {
@@ -525,62 +613,37 @@ fn the_text_entry_takes_the_focus_and_its_text_goes_to_the_capture() {
             &seen,
         );
         assert!(!ui.get_typing());
-        move_to(&ui, point(960.0, 1.0));
-        wait_for_timers(TOOLBAR_DWELL);
-        assert!(ui.get_toolbar_shown());
-        // The entry sits in the toolbar after three buttons, whose widths
-        // depend on the fonts: click along the toolbar's row until the entry
-        // has the focus. The row is walked from well inside the toolbar: a
-        // step outside it would land on the picture and hide the toolbar.
-        // The buttons on the way are toggled by those clicks; this test
-        // does not look at the panel state, and the scan stops before the
-        // two buttons that follow the entry.
-        for x in (760..1150).step_by(4) {
-            button(
-                &ui,
-                point(x as f32, 14.0),
-                slint::language::PointerEventButton::Left,
-                true,
-            );
-            button(
-                &ui,
-                point(x as f32, 14.0),
-                slint::language::PointerEventButton::Left,
-                false,
-            );
-            if ui.get_typing() {
-                break;
-            }
-        }
+        // 控制中心的 send-text 叶子把浮条叫出来（产品路径走 center-action，
+        // 这里直接置位同一属性）。
+        ui.set_text_shown(true);
+        assert!(ui.get_text_shown());
+        // 浮条贴着窗口底边居中（宽 360、高 36、底边距 24）：点进输入框。
+        // 移到浮条上的事件到不了采集面（浮条接住了），所以事件只有聚焦
+        // 告诉采集的那一条。
+        let entry = point(960.0, 1080.0 - 24.0 - 18.0);
+        button(&ui, entry, slint::language::PointerEventButton::Left, true);
+        button(&ui, entry, slint::language::PointerEventButton::Left, false);
         assert!(ui.get_typing(), "the text entry never got the focus");
         // Taking the focus tells the capture, which lifts what the controlled
         // side was holding.
-        assert_eq!(
-            recorder.kinds(),
-            [
-                InputKind::MouseMove { x: 32768, y: 61 },
-                InputKind::ReleaseAll
-            ]
-        );
+        assert_eq!(recorder.kinds(), [InputKind::ReleaseAll]);
         for text in ["你", "好"] {
             key(&ui, true, text);
             key(&ui, false, text);
         }
         key(&ui, true, slint::platform::Key::Return);
         key(&ui, false, slint::platform::Key::Return);
-        // Enter hands the text to the toolbar, which gives it to the
+        // Enter hands the text to the entry, which gives it to the
         // capture although the entry still has the focus at that moment,
-        // and then gives up the focus. The keys typed before it stayed
-        // local.
+        // and then gives up the focus and hides the bar. The keys typed
+        // before it stayed local, and the move onto the bar never reached
+        // the picture.
         assert_eq!(
             recorder.kinds(),
-            [
-                InputKind::MouseMove { x: 32768, y: 61 },
-                InputKind::ReleaseAll,
-                InputKind::Text("你好".into()),
-            ]
+            [InputKind::ReleaseAll, InputKind::Text("你好".into()),]
         );
         assert!(!ui.get_typing());
+        assert!(!ui.get_text_shown(), "sending did not hide the text bar");
         assert!(
             !seen
                 .effects
@@ -590,34 +653,52 @@ fn the_text_entry_takes_the_focus_and_its_text_goes_to_the_capture() {
                 .any(|effect| matches!(effect, Effect::SendText(_))),
             "the text went to the effect sink instead of the capture"
         );
-        // With the focus gone the pointer's next move over the picture
-        // hides the toolbar again.
-        move_to(&ui, point(960.0, 540.0));
-        assert!(!ui.get_toolbar_shown());
     });
 }
 
+/// 指针回到画面上，浮条跟着收起（与旧工具栏同一规矩：正在输入时不收，
+/// 收了焦点就没了——那半边与旧工具栏一样不单测）。
 #[test]
-fn the_toolbar_leaves_with_the_pointer_in_a_read_only_session_too() {
+fn the_text_bar_hides_when_the_pointer_returns_to_the_picture() {
     on_ui_thread(|| {
         let (ui, recorder, capture) = capturing();
         let seen = Arc::new(Seen::default());
         with_panel(&ui, PanelState::default(), Some(capture), &seen);
+        ui.set_text_shown(true);
+        move_to(&ui, point(960.0, 540.0));
+        assert!(!ui.get_text_shown(), "the text bar stayed over the picture");
+        assert_eq!(
+            recorder.kinds(),
+            [InputKind::MouseMove {
+                x: normalize(960.0, 1920.0),
+                y: normalize(500.0, 1040.0),
+            }]
+        );
+    });
+}
+
+#[test]
+fn the_strip_leaves_with_the_pointer_in_a_read_only_session_too() {
+    on_ui_thread(|| {
+        let (ui, recorder, capture) = capturing();
+        let seen = Arc::new(Seen::default());
+        with_panel(&ui, PanelState::default(), Some(capture), &seen);
+        ui.set_fullscreen(true);
         ui.set_input_enabled(false);
         // The raise was never gated on the capture: the strip still calls
-        // `top-edge(true)`, and after the dwell the toolbar is up.
+        // `top-edge(true)`, and after the dwell the strip is up.
         move_to(&ui, point(960.0, 1.0));
         wait_for_timers(TOOLBAR_DWELL);
         assert!(
             ui.get_toolbar_shown(),
-            "the toolbar never rose in a read-only session"
+            "the strip never rose in a read-only session"
         );
         // The fold is not the capture's business either: back on the picture
         // it must go, although nothing here is forwarded.
         move_to(&ui, point(960.0, 540.0));
         assert!(
             !ui.get_toolbar_shown(),
-            "the toolbar stayed over the picture in a read-only session"
+            "the strip stayed over the picture in a read-only session"
         );
         assert!(
             recorder.kinds().is_empty(),
@@ -633,7 +714,7 @@ fn relative_mode_sends_deltas_and_the_switch_respects_a_read_only_session() {
         ui.invoke_toggle_relative();
         assert!(ui.get_relative());
         // The controlled side is told about the switch, and the first move
-        // is only the reference.
+        // is only the reference.（窗口化：采集面是条下面的 1920x1040。）
         move_to(&ui, point(960.0, 540.0));
         move_to(&ui, point(970.0, 530.0));
         assert_eq!(
@@ -671,5 +752,476 @@ fn relative_mode_sends_deltas_and_the_switch_respects_a_read_only_session() {
         );
         move_to(&ui, point(100.0, 100.0));
         assert!(matches!(recorder.kinds()[3], InputKind::MouseMove { .. }));
+    });
+}
+
+/// 标题条画在窗口化模式（顶部点击到不了采集面），全屏下藏起来直到顶边
+/// 停留（toolbar-shown），再盖回画面上——条的画与藏用「它挡不挡事件」来
+/// 断言（PNG 的样子由快照测试盯着）。
+#[test]
+fn the_strip_is_drawn_windowed_and_hidden_until_a_top_edge_rest_in_fullscreen() {
+    on_ui_thread(|| {
+        let (ui, recorder, _capture) = capturing();
+        // 窗口化：条占顶部，条上的按下与滚轮都到不了采集。
+        button(
+            &ui,
+            point(100.0, 20.0),
+            slint::language::PointerEventButton::Left,
+            true,
+        );
+        button(
+            &ui,
+            point(100.0, 20.0),
+            slint::language::PointerEventButton::Left,
+            false,
+        );
+        wheel(&ui, point(100.0, 20.0));
+        assert!(
+            recorder.kinds().is_empty(),
+            "a windowed click or wheel went through the strip"
+        );
+        // 条下面就是画面：第一行点得到。
+        button(
+            &ui,
+            point(100.0, 41.0),
+            slint::language::PointerEventButton::Left,
+            true,
+        );
+        button(
+            &ui,
+            point(100.0, 41.0),
+            slint::language::PointerEventButton::Left,
+            false,
+        );
+        let (x, y) = (normalize(100.0, 1920.0), normalize(1.0, 1040.0));
+        assert_eq!(
+            recorder.kinds(),
+            [
+                InputKind::MouseMove { x, y },
+                InputKind::MouseButton {
+                    button: MouseButton::Left,
+                    down: true,
+                    x,
+                    y
+                },
+                InputKind::MouseButton {
+                    button: MouseButton::Left,
+                    down: false,
+                    x,
+                    y
+                },
+            ]
+        );
+        // 全屏且条收起：画面占满窗口，同一位置落到画面上。（两轮点击之间
+        // 隔过回声窗：上一轮刚发过同键的 down/up，25 ms 内再来会被回声
+        // 卫兵当回声丢掉。）
+        ui.set_fullscreen(true);
+        move_to(&ui, point(960.0, 540.0)); // 先把指针挪离，别停在顶边触发条上
+        recorder.0.lock().unwrap().clear();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let (fx, fy) = (normalize(100.0, 1920.0), normalize(20.0, 1080.0));
+        button(
+            &ui,
+            point(100.0, 20.0),
+            slint::language::PointerEventButton::Left,
+            true,
+        );
+        button(
+            &ui,
+            point(100.0, 20.0),
+            slint::language::PointerEventButton::Left,
+            false,
+        );
+        assert_eq!(
+            recorder.kinds(),
+            [
+                InputKind::MouseMove { x: fx, y: fy },
+                InputKind::MouseButton {
+                    button: MouseButton::Left,
+                    down: true,
+                    x: fx,
+                    y: fy
+                },
+                InputKind::MouseButton {
+                    button: MouseButton::Left,
+                    down: false,
+                    x: fx,
+                    y: fy
+                },
+            ]
+        );
+        // 全屏且条盖回来（顶边停留之后的状态）：又挡住了。
+        ui.set_toolbar_shown(true);
+        button(
+            &ui,
+            point(100.0, 20.0),
+            slint::language::PointerEventButton::Left,
+            true,
+        );
+        button(
+            &ui,
+            point(100.0, 20.0),
+            slint::language::PointerEventButton::Left,
+            false,
+        );
+        wheel(&ui, point(100.0, 20.0));
+        assert_eq!(
+            recorder.kinds(),
+            [
+                InputKind::MouseMove { x: fx, y: fy },
+                InputKind::MouseButton {
+                    button: MouseButton::Left,
+                    down: true,
+                    x: fx,
+                    y: fy
+                },
+                InputKind::MouseButton {
+                    button: MouseButton::Left,
+                    down: false,
+                    x: fx,
+                    y: fy
+                },
+            ],
+            "the fullscreen strip let events through"
+        );
+    });
+}
+
+/// 画面区域 = 窗口 − 标题条：窗口化时画面底行（窗口最后一行）的归一化坐
+/// 标按 1040 算，不是按窗口高算——画面保得住自己的尺寸。
+#[test]
+fn the_picture_area_is_the_window_minus_the_strip() {
+    on_ui_thread(|| {
+        let (ui, recorder, _capture) = capturing();
+        move_to(&ui, point(960.0, 1079.0));
+        assert_eq!(
+            recorder.kinds(),
+            [InputKind::MouseMove {
+                x: normalize(960.0, 1920.0),
+                y: normalize(1079.0 - STRIP_H, 1080.0 - STRIP_H),
+            }],
+            "the capture area did not shrink by the strip's height"
+        );
+    });
+}
+
+/// 控制中心：点胶囊开、点外面收；收的动作本身也不能落到采集面。
+#[test]
+fn the_center_opens_on_the_pill_and_closes_on_an_outside_click() {
+    on_ui_thread(|| {
+        let (ui, recorder, _capture) = capturing();
+        set_items(&ui);
+        assert!(!ui.get_center_shown());
+        // 沿标题条从右往左扫到胶囊（按钮宽度随字体走，扫描最稳）。
+        for x in (1600..1790).rev().step_by(5) {
+            button(
+                &ui,
+                point(x as f32, 20.0),
+                slint::language::PointerEventButton::Left,
+                true,
+            );
+            button(
+                &ui,
+                point(x as f32, 20.0),
+                slint::language::PointerEventButton::Left,
+                false,
+            );
+            if ui.get_center_shown() {
+                break;
+            }
+        }
+        assert!(ui.get_center_shown(), "the pill never opened the center");
+        // 条件元素（整层菜单）的重建要过一遍事件处理；真实的事件循环每轮
+        // 都做，这里手动做一次（与 move_to 里的放行同一件事）。
+        flush(&ui);
+        // 点在菜单外面：收起，而且这一下点击不落到画面上。Slint 在松开一
+        // 个抓取的按下之后会补一个合成移动（悬停态刷新）；菜单已经收起，
+        // 这一条落在画面上是平台行为——除它之外不许有别的事件漏过去。
+        button(
+            &ui,
+            point(300.0, 500.0),
+            slint::language::PointerEventButton::Left,
+            true,
+        );
+        button(
+            &ui,
+            point(300.0, 500.0),
+            slint::language::PointerEventButton::Left,
+            false,
+        );
+        assert!(
+            !ui.get_center_shown(),
+            "an outside click did not close the center"
+        );
+        assert_eq!(
+            recorder.kinds(),
+            [InputKind::MouseMove {
+                x: normalize(300.0, 1920.0),
+                y: normalize(500.0 - STRIP_H, 1080.0 - STRIP_H),
+            }],
+            "菜单开着时漏了按下或滚轮（只允许收起后那一条合成悬停移动）"
+        );
+        // 收起时一并收子列。
+        assert_eq!(ui.get_center_open_id().as_str(), "");
+    });
+}
+
+/// 有子项的行带 ›、点它展开子列（一次只开一个），子列的叶把行 id 和叶 id
+/// 都交给 center-action；子列没收起来时，叶的位置上只是接住层。
+#[test]
+fn a_row_with_children_expands_and_center_action_carries_row_and_leaf_ids() {
+    on_ui_thread(|| {
+        let (ui, recorder, _capture) = capturing();
+        set_items(&ui);
+        let actions: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let actions = Arc::clone(&actions);
+            ui.on_center_action(move |row: slint::SharedString, leaf: slint::SharedString| {
+                actions
+                    .lock()
+                    .unwrap()
+                    .push((row.to_string(), leaf.to_string()));
+            });
+        }
+        ui.set_center_shown(true);
+        // 条件元素的重建要过一遍事件处理（真实循环每轮都做）。
+        flush(&ui);
+        // 子列该在的位置上现在是接住层：点它只会收菜单，不发动作。（收起
+        // 之后 Slint 补的合成悬停移动落到画面上，见最后的断言。）
+        button(
+            &ui,
+            leaf_centre(1, 0),
+            slint::language::PointerEventButton::Left,
+            true,
+        );
+        button(
+            &ui,
+            leaf_centre(1, 0),
+            slint::language::PointerEventButton::Left,
+            false,
+        );
+        assert!(
+            !ui.get_center_shown(),
+            "the backdrop did not close the menu"
+        );
+        assert!(actions.lock().unwrap().is_empty());
+
+        // 重开、点「窗口」行（index 1）展开子列。
+        ui.set_center_shown(true);
+        flush(&ui);
+        button(
+            &ui,
+            row_centre(1),
+            slint::language::PointerEventButton::Left,
+            true,
+        );
+        button(
+            &ui,
+            row_centre(1),
+            slint::language::PointerEventButton::Left,
+            false,
+        );
+        assert_eq!(
+            ui.get_center_open_id().as_str(),
+            "window",
+            "clicking the window row did not expand its column"
+        );
+        // 子列第 0 叶（全屏）：center-action 收到行与叶的 id。
+        button(
+            &ui,
+            leaf_centre(1, 0),
+            slint::language::PointerEventButton::Left,
+            true,
+        );
+        button(
+            &ui,
+            leaf_centre(1, 0),
+            slint::language::PointerEventButton::Left,
+            false,
+        );
+        assert_eq!(
+            *actions.lock().unwrap(),
+            vec![("window".to_string(), "fullscreen".to_string())],
+        );
+        // 悬到没有子项的行（全屏行，index 3）上把子列收了：一次只开一个。
+        move_to(&ui, row_centre(3));
+        slint::platform::update_timers_and_animations();
+        assert_eq!(ui.get_center_open_id().as_str(), "");
+        // 无子项的行直接发 (行 id, "")。
+        button(
+            &ui,
+            row_centre(3),
+            slint::language::PointerEventButton::Left,
+            true,
+        );
+        button(
+            &ui,
+            row_centre(3),
+            slint::language::PointerEventButton::Left,
+            false,
+        );
+        assert_eq!(
+            *actions.lock().unwrap(),
+            vec![
+                ("window".to_string(), "fullscreen".to_string()),
+                ("fullscreen".to_string(), String::new()),
+            ],
+        );
+        assert!(
+            recorder.kinds()
+                == [InputKind::MouseMove {
+                    x: normalize(1520.0, 1920.0),
+                    y: normalize(118.0 - STRIP_H, 1080.0 - STRIP_H),
+                }],
+            "菜单开着时漏了按下或滚轮（只允许收起后那一条合成悬停移动）: {:?}",
+            recorder.kinds()
+        );
+    });
+}
+
+/// 菜开着的时候，落在面板、子列和接住层上的移动、按下与滚轮都到不了采集
+/// 面——这是正确性要求，不只是体验。
+#[test]
+fn pointer_and_wheel_over_the_open_menu_do_not_reach_the_capture() {
+    on_ui_thread(|| {
+        let (ui, recorder, _capture) = capturing();
+        set_items(&ui);
+        ui.set_center_shown(true);
+        ui.set_center_open_id("more".into());
+        // 条件元素的重建要过一遍事件处理（真实循环每轮都做）。
+        flush(&ui);
+        // 主列上（更多行）：移动、按下、滚轮。
+        let on_panel = row_centre(2);
+        move_to(&ui, on_panel);
+        button(
+            &ui,
+            on_panel,
+            slint::language::PointerEventButton::Left,
+            true,
+        );
+        button(
+            &ui,
+            on_panel,
+            slint::language::PointerEventButton::Left,
+            false,
+        );
+        wheel(&ui, on_panel);
+        assert!(ui.get_center_shown());
+        // 接住层上（画面区域）：滚轮就地吃掉，按下收菜单但不落到画面。
+        let on_backdrop = point(300.0, 500.0);
+        move_to(&ui, on_backdrop);
+        wheel(&ui, on_backdrop);
+        assert!(
+            ui.get_center_shown(),
+            "a wheel over the backdrop closed the menu"
+        );
+        button(
+            &ui,
+            on_backdrop,
+            slint::language::PointerEventButton::Left,
+            true,
+        );
+        button(
+            &ui,
+            on_backdrop,
+            slint::language::PointerEventButton::Left,
+            false,
+        );
+        assert!(!ui.get_center_shown());
+        // 松开抓取的按下后 Slint 补的那条合成悬停移动（收起后落到画面上）
+        // 是唯一允许到达采集面的事件；按下面板/子列/接住层的移动、按下、
+        // 滚轮一条都不许漏。
+        assert_eq!(
+            recorder.kinds(),
+            [InputKind::MouseMove {
+                x: normalize(300.0, 1920.0),
+                y: normalize(500.0 - STRIP_H, 1080.0 - STRIP_H),
+            }],
+            "an event over the open menu reached the capture: {:?}",
+            recorder.kinds()
+        );
+    });
+}
+
+/// Rust 这边的列表：id、次序、禁用与危险位、快捷键，勾选位跟着会话状态
+/// 走（列表每次状态变化后重建）。
+#[test]
+fn center_items_follow_the_session_state() {
+    on_ui_thread(|| {
+        let ui = window();
+        ui.set_fullscreen(false);
+        ui.set_clipboard_on(true);
+        ui.set_stats_shown(false);
+        ui.set_relative(false);
+        let ids: Vec<String> = center_items(&ui)
+            .into_iter()
+            .map(|item| item.id.to_string())
+            .collect();
+        assert_eq!(ids, ["display", "window", "more", "fullscreen", "exit"]);
+
+        let items = center_items(&ui);
+        assert!(
+            !items[0].enabled,
+            "the display row is 2C's business: disabled in the shell"
+        );
+        assert_eq!(items[0].label.as_str(), "显示屏 1");
+        let window_leaf = &items[1].children;
+        assert_eq!(window_leaf.row_count(), 1);
+        let leaf = window_leaf.row_data(0).unwrap();
+        assert_eq!(leaf.label.as_str(), "全屏");
+        assert_eq!(leaf.shortcut.as_str(), "Ctrl+Alt+F");
+        let more = &items[2].children;
+        let checks: Vec<(String, bool)> = (0..more.row_count())
+            .map(|index| {
+                let leaf = more.row_data(index).unwrap();
+                (leaf.id.to_string(), leaf.checked)
+            })
+            .collect();
+        assert_eq!(
+            checks,
+            [
+                ("clipboard-sync".to_string(), true),
+                ("stats-panel".to_string(), false),
+                ("relative-mouse".to_string(), false),
+                ("send-text".to_string(), false),
+                ("about".to_string(), false),
+            ]
+        );
+        assert_eq!(items[3].shortcut.as_str(), "Ctrl+Alt+F");
+        assert!(items[4].danger, "退出远控 is the danger row");
+        assert_eq!(items[4].label.as_str(), "退出远控");
+
+        // 状态变，列表跟着变：全屏叶的文案翻转、勾选位翻转。
+        ui.set_fullscreen(true);
+        ui.set_clipboard_on(false);
+        ui.set_stats_shown(true);
+        ui.set_relative(true);
+        let items = center_items(&ui);
+        assert_eq!(
+            items[1].children.row_data(0).unwrap().label.as_str(),
+            "退出全屏"
+        );
+        let checks: Vec<bool> = (0..items[2].children.row_count())
+            .map(|index| items[2].children.row_data(index).unwrap().checked)
+            .collect();
+        assert_eq!(checks, [false, true, true, false, false]);
+    });
+}
+
+/// 标题条的高度有两处真值：Theme 的 token（.slint，画条用）和 ui.rs 的
+/// 常量（set_physical_size 给窗口加高用）。改了任何一处而忘了另一处，画
+/// 面就保不住自己的尺寸，而几何测试全都还在用常量、照样绿——所以这里
+/// 读回编译后的 token 钉住两者相等。
+#[test]
+fn the_strip_height_constant_is_the_theme_token() {
+    on_ui_thread(|| {
+        let ui = window();
+        let token = ui.global::<yq_app_desktop::ui::Theme>();
+        assert_eq!(
+            token.get_stream_strip_height(),
+            STRIP_H,
+            "标题条高度的两处真值分叉了：Theme.stream-strip-height 与 \
+             ui.rs 的 STREAM_STRIP_HEIGHT_LOGICAL 要一起改"
+        );
     });
 }

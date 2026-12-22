@@ -1,0 +1,23 @@
+// 设置 › 网络：占位卡片。后面的计划在这里补中继选择等（设计文档 7.6）。
+import { Theme } from "theme.slint";
+import { Card } from "widgets.slint";
+
+export component SettingsNetwork inherits Rectangle {
+    background: transparent;
+    VerticalLayout {
+        padding: 24px;
+        Card {
+            vertical-stretch: 0;
+            VerticalLayout {
+                padding: Theme.card-pad;
+                alignment: center;
+                Text {
+                    text: "此分区在后续步骤补全";
+                    color: Theme.text-secondary;
+                    font-size: Theme.body-size;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+    }
+}
