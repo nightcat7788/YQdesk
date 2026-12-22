@@ -160,7 +160,12 @@ where
 /// 的，安全页的三档开关、换新三选、访问密码与可信名单的移除走 settings_ui
 /// 的装配。保存失败只记日志：页面上显示的就是已保存的值，失败时下次启动
 /// 回到旧值（访问密码的失败走它自己的状态行，见 change-password）。
-pub(crate) fn register_settings_callbacks(window: &MainWindowHandle) {
+///
+/// `#[doc(hidden)] pub` 是测试缝（本 crate 对测试缝的既有形状）：无头测
+/// 试驱动真注册路径，不另造一条平行装配。`runtime` 只为「修改」的派生
+/// （评审 S-T11-1）：Argon2id 不在界面线程上跑。
+#[doc(hidden)]
+pub fn register_settings_callbacks(window: &MainWindowHandle, runtime: &tokio::runtime::Handle) {
     let alias_window = window.clone();
     window.on_save_alias(move || {
         if let Some(ui) = alias_window.component().upgrade() {
@@ -242,6 +247,7 @@ pub(crate) fn register_settings_callbacks(window: &MainWindowHandle) {
         save_security_from_window(&refresh_window);
     });
     let password_window = window.clone();
+    let password_runtime = runtime.clone();
     window.on_change_password(move || {
         if let Some(ui) = password_window.component().upgrade() {
             let first = ui.get_new_password().to_string();
@@ -254,26 +260,37 @@ pub(crate) fn register_settings_callbacks(window: &MainWindowHandle) {
                 ui.set_password_status("两遍输入不一致".into());
                 return;
             }
-            match crate::paths::data_dir() {
+            // Argon2id 的派生不上界面线程（评审 S-T11-1）：一次派生在慢机
+            // 器的 debug 构建要上秒，点一下「修改」不能冻住整个窗口。空与
+            // 两遍一致的检查留在回调里（纯读属性），整条落盘（含 data_dir
+            // 的解析）进 spawn_blocking；结果经句柄回投——set_password_status
+            // 与清输入都派发回界面线程。
+            let status_window = password_window.clone();
+            password_runtime.spawn_blocking(move || match crate::paths::data_dir() {
                 Ok(dir) => match settings_ui::set_fixed_password(&dir, &first) {
                     Ok(()) => {
                         // 修改成功：清输入，状态行说明（限流的成功记录此刻
                         // 无从谈起——成功一直整条移除；失败计数刻意不动，
-                        // 改密码不解救锁定中的来源）。
-                        ui.set_password_status("访问密码已更新".into());
-                        ui.set_new_password(String::new().into());
-                        ui.set_new_password_again(String::new().into());
+                        // 改密码不解救锁定中的来源）。状态行走句柄的派发，
+                        // 清输入走一次显式派发（两条都回界面线程）。
+                        status_window.set_password_status("访问密码已更新".into());
+                        status_window.dispatch(move |ui| {
+                            ui.set_new_password(String::new().into());
+                            ui.set_new_password_again(String::new().into());
+                        });
                     }
                     Err(error) => match settings_ui::password_error_hint(&error) {
                         // TooShort 翻成那行说明（R-2A-6 的界面半边）。
-                        Some(hint) => ui.set_password_status(hint.into()),
-                        None => ui.set_password_status(format!("访问密码没有更新：{error}").into()),
+                        Some(hint) => status_window.set_password_status(hint.into()),
+                        None => {
+                            status_window.set_password_status(format!("访问密码没有更新：{error}"))
+                        }
                     },
                 },
                 Err(error) => {
-                    ui.set_password_status(format!("数据目录不可用：{error}").into());
+                    status_window.set_password_status(format!("数据目录不可用：{error}"));
                 }
-            }
+            });
         }
     });
     let generate_window = window.clone();

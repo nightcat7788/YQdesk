@@ -1675,8 +1675,9 @@ fn build_ui(
 
     // Task 11 的设置页回调住在 `security_ui`（评审 R-T11-1 的搬家）：
     // 别名/网络/局域网发现三行与安全页的三档开关、换新三选、访问密码、
-    // 可信名单移除的注册都在那里。
-    security_ui::register_settings_callbacks(&window);
+    // 可信名单移除的注册都在那里；运行时句柄给「修改」的派生用（评审
+    // S-T11-1：Argon2id 不在界面线程上）。
+    security_ui::register_settings_callbacks(&window, &runtime);
 
     // 眼睛图标：翻验证码的显隐。状态是界面线程自己的（Cell 就地翻）。
     let visible = std::cell::Cell::new(false);

@@ -958,7 +958,10 @@ pub async fn controller_flow(
         });
         // 安全行（Task 11）：勾选态喂进去，信任开关就地切换——名单的读写
         // 走 settings_ui（信任按节点公钥记，存的是「可通过设备列表远控」
-        // 的控制权限），落盘后就地重排菜单。
+        // 的控制权限），落盘后就地重排菜单。勾选态只在会话开始时喂这一次
+        // （评审 N-T11-4）：会话中途在设置 › 安全 里把这台设备移出名单，
+        // 「已信任此设备」不会自己跟上，要等重连；中途同步需要一条从设置
+        // 页到活会话窗口的通路，超出本次修复的几行，留作后续。
         ui.set_security_trusted(security_trusted);
         ui.set_security_note(security_note_text.into());
         let toggle_weak = ui.as_weak();
@@ -980,7 +983,16 @@ pub async fn controller_flow(
                     &crate::controlled::short_id(&toggle_peer),
                 )
             } else {
-                let key = serde_json::to_string(&toggle_peer).unwrap_or_default();
+                // 名单的键是节点 id 的 JSON 串（核心 revoke 的键形状）：序
+                // 列化失败就警告并返回，不拿空键去删——空键的删除是无声的
+                // 空操作，失败必须响（评审 N-T11-3）。
+                let key = match serde_json::to_string(&toggle_peer) {
+                    Ok(key) => key,
+                    Err(error) => {
+                        tracing::warn!(error = %error, "信任开关：节点 id 没有序列化出来，名单没有改");
+                        return;
+                    }
+                };
                 crate::settings_ui::untrust(&dir, &key)
             };
             if let Err(error) = result {

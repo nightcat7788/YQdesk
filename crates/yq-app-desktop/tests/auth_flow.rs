@@ -1716,3 +1716,70 @@ fn the_generated_password_is_sixteen_strong_characters() {
         "生成的密码必须达到固定密码的长度门槛"
     );
 }
+
+// ===========================================================================
+// 访问密码的「修改」不在界面线程上派生（Task 11 评审 S-T11-1）。窗口装配
+// 走 `security_ui::register_settings_callbacks`（评审 R-T11-1 搬出来的那一
+// 段），平台用 `common/snapshots.rs` 的无头软件平台（与 ui_snapshots 同一
+// 个专用界面线程；本测试是该二进制里唯一用它的）。
+// ===========================================================================
+
+// 本二进制只用 `on_ui_thread`（界面线程 + 无头软件平台）；渲染与像素的
+// 帮手归 ui_snapshots，在这里没用到，压掉 dead_code。
+#[allow(dead_code)]
+#[path = "common/snapshots.rs"]
+mod snapshots;
+
+use yq_app_desktop::security_ui;
+use yq_app_desktop::ui::MainWindowHandle;
+
+/// 「修改」一点，回调就返回：Argon2id 的派生不在回调里同步跑（跑完状态
+/// 行才会回投），点按钮不冻住窗口。派生本身照样发生：有界等待记录落盘。
+#[test]
+fn the_password_change_returns_without_deriving() {
+    let dir = tempdir().unwrap();
+    let dir_path = dir.path().to_path_buf();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let handle = runtime.handle().clone();
+    snapshots::on_ui_thread(move || {
+        // 数据目录指到临时目录：这个测试不许碰用户的 %LOCALAPPDATA%（环境
+        // 变量在记录落盘之后才撤，见下面的等待循环之后）。本二进制的其他
+        // 测试不读这个变量，set_var 的并发顾虑不适用。
+        // SAFETY: edition 2024 把进程环境的修改标成 unsafe；这里没有别的
+        // 线程在读它（见上）。
+        unsafe { std::env::set_var("YQDESK_DATA_DIR", &dir_path) };
+        let window = MainWindowHandle::new().unwrap();
+        let ui = window.component().upgrade().unwrap();
+        let candidate = "a-long-enough-passphrase";
+        ui.set_new_password(candidate.into());
+        ui.set_new_password_again(candidate.into());
+        security_ui::register_settings_callbacks(&window, &handle);
+        ui.invoke_change_password();
+        // 回调一返回就读状态行：派生不在回调里时它还是空的（结果要等阻塞
+        // 任务完成才回投）；派生若还在回调里同步跑，读到的已经是
+        // 「访问密码已更新」——这就是这条测试要钉住的旧形状。
+        assert_eq!(
+            ui.get_password_status(),
+            "",
+            "「修改」回调返回时状态行已被写：派生还在界面线程上同步跑"
+        );
+    });
+    // 派生确实发生了（只是不在界面线程上）：有界等待访问密码的记录落盘
+    // （ARGON_BOUND 防挂起，不当速度断言）。记录存在即阻塞任务已经调过
+    // data_dir()——此刻撤掉环境变量是安全的。
+    let deadline = std::time::Instant::now() + ARGON_BOUND;
+    let store = PasswordStoreFile::open(dir.path()).unwrap();
+    while store.load().unwrap().fixed.is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "访问密码的记录没有在 {ARGON_BOUND:?} 内落盘：派生没有发生"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // SAFETY: 同上，本二进制没有别的读者。
+    unsafe { std::env::remove_var("YQDESK_DATA_DIR") };
+    runtime.shutdown_timeout(Duration::from_secs(5));
+}
