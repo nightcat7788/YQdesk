@@ -180,6 +180,16 @@ impl FromRequest<ApiState> for Signed {
         let Ok((public, headers)) = parse_signed_headers(&parts) else {
             return Err(unauthorized());
         };
+        // An unknown key is refused before the nonce cache is ever
+        // consulted: a flood of unregistered keys must not grow it, and the
+        // answer is the same constant 401 a bad signature would give (no
+        // existence oracle — telling registered from unregistered needs the
+        // private key).
+        let device = match state.db.device_by_key(public.as_bytes()) {
+            Ok(Some(device)) => device,
+            Ok(None) => return Err(unauthorized()),
+            Err(_) => return Err(internal()),
+        };
         if verify_headers(
             &public,
             &headers,
@@ -193,14 +203,6 @@ impl FromRequest<ApiState> for Signed {
         {
             return Err(unauthorized());
         }
-        let device = state
-            .db
-            .device_by_key(public.as_bytes())
-            .map_err(|_| internal())?;
-        let Some(device) = device else {
-            // A valid signature from an unregistered key is still a 401.
-            return Err(unauthorized());
-        };
         Ok(Signed {
             device,
             body: bytes,

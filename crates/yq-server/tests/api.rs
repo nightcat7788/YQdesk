@@ -106,6 +106,15 @@ async fn get_signed(client: &Client, url: &str, signed: &SignedHeaders) -> reqwe
         .expect("signed get")
 }
 
+/// A raw client with the same 10 s timeout `HttpDirectory` uses, so a hung
+/// handler fails the request instead of parking the whole test.
+fn raw_client() -> Client {
+    Client::builder()
+        .timeout(TEST_TIMEOUT)
+        .build()
+        .expect("raw client")
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn register_then_lookup_round_trips() {
     in_timeout(async {
@@ -149,7 +158,7 @@ async fn register_is_idempotent() {
 async fn a_wrong_code_and_an_unknown_key_fail_identically() {
     in_timeout(async {
         let (server, base, _dir) = started(CODE).await;
-        let client = Client::new();
+        let client = raw_client();
         let url = format!("{base}{API_PREFIX}/devices/challenge");
         let first = challenge_attempt(
             &client,
@@ -185,7 +194,7 @@ async fn a_wrong_code_and_an_unknown_key_fail_identically() {
 async fn too_many_wrong_codes_locks_the_source() {
     in_timeout(async {
         let (server, base, _dir) = started(CODE).await;
-        let client = Client::new();
+        let client = raw_client();
         let url = format!("{base}{API_PREFIX}/devices/challenge");
         let key = SecretKey::generate().public().to_string();
         for _ in 0..11 {
@@ -227,7 +236,7 @@ async fn a_bad_signature_is_unauthorized() {
         let last = signature.len() - 1;
         signature[last] ^= 0x01;
         signed.signature_b64 = STANDARD.encode(&signature);
-        let response = get_signed(&Client::new(), &format!("{base}{path}"), &signed).await;
+        let response = get_signed(&raw_client(), &format!("{base}{path}"), &signed).await;
         assert_eq!(response.status().as_u16(), 401);
         server.shutdown().await;
     })
@@ -241,7 +250,7 @@ async fn a_stale_timestamp_is_unauthorized() {
         let path = format!("{API_PREFIX}/devices");
         let stale = unix_ms().saturating_sub(5 * 60 * 1000);
         let signed = sign_headers(&SecretKey::generate(), "GET", &path, b"", stale, &[2u8; 16]);
-        let response = get_signed(&Client::new(), &format!("{base}{path}"), &signed).await;
+        let response = get_signed(&raw_client(), &format!("{base}{path}"), &signed).await;
         assert_eq!(response.status().as_u16(), 401);
         server.shutdown().await;
     })
@@ -259,12 +268,36 @@ async fn a_replayed_nonce_is_unauthorized() {
         registered(&directory, &secret).await;
         let path = format!("{API_PREFIX}/devices");
         let signed = sign_headers(&secret, "GET", &path, b"", unix_ms(), &[3u8; 16]);
-        let client = Client::new();
+        let client = raw_client();
         let url = format!("{base}{path}");
         let first = get_signed(&client, &url, &signed).await;
         assert_eq!(first.status().as_u16(), 200);
         let replay = get_signed(&client, &url, &signed).await;
         assert_eq!(replay.status().as_u16(), 401);
+        server.shutdown().await;
+    })
+    .await;
+}
+
+/// SF-3 / Review Focus 7: a valid signature from a key that never
+/// registered is the same constant 401 — telling registered from
+/// unregistered needs the private key, and the review's fix makes such a
+/// request fail before it can touch the nonce cache at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unregistered_keys_valid_signature_is_unauthorized() {
+    in_timeout(async {
+        let (server, base, _dir) = started(CODE).await;
+        let path = format!("{API_PREFIX}/devices");
+        let signed = sign_headers(
+            &SecretKey::generate(),
+            "GET",
+            &path,
+            b"",
+            unix_ms(),
+            &[4u8; 16],
+        );
+        let response = get_signed(&raw_client(), &format!("{base}{path}"), &signed).await;
+        assert_eq!(response.status().as_u16(), 401);
         server.shutdown().await;
     })
     .await;

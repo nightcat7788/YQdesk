@@ -10,7 +10,7 @@
 //! point: the time window, the one-time nonces and the signature itself are
 //! all checked there.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -158,40 +158,170 @@ pub enum VerifyError {
     Signature(String),
 }
 
-/// One-time nonces per signer id, with a time-to-live. The server owns one;
-/// every accepted request records its nonce here and a replayed one is
-/// rejected while its entry lives.
+/// Nonces remembered for one signer id at most: above this, the signer's
+/// oldest live entry is dropped.
+pub const NONCE_CAP_PER_SIGNER: usize = 32;
+/// Nonces remembered over all signers at most: above this, the oldest live
+/// entry overall is dropped.
+pub const NONCE_CAP_TOTAL: usize = 65_536;
+
+/// One-time nonces per signer id, with a time-to-live and size caps: the TTL
+/// bounds how long an entry lives, [`NONCE_CAP_PER_SIGNER`] and
+/// [`NONCE_CAP_TOTAL`] bound how many are kept. The server owns one; every
+/// accepted request records its nonce here and a replayed one is rejected
+/// while its entry lives.
+///
+/// The caps trade completeness for memory: when a cap is reached the oldest
+/// live entry is dropped, so under pressure a recorded nonce can come back
+/// and be replayed within its remaining TTL. That is why a caller that can
+/// should refuse an unknown signer before consulting the cache at all (the
+/// server does): a flood of unauthenticated requests then never grows it.
 #[derive(Debug)]
 pub struct NonceCache {
     ttl: Duration,
-    entries: Mutex<HashMap<String, Vec<(String, Instant)>>>,
+    per_signer: usize,
+    total: usize,
+    entries: Mutex<CacheEntries>,
+}
+
+/// The cache's mutable state. Two views over the same live entries:
+/// `per_signer` answers "has this signer used this nonce?" and keeps each
+/// signer's entries in arrival order; `order` keeps every entry in arrival
+/// order across signers so the total cap can drop the oldest. Entries
+/// evicted by the per-signer cap are only dropped from `order` lazily, when
+/// they reach its front — so `order` may briefly hold already-evicted
+/// entries and `live` counts only what `per_signer` holds.
+#[derive(Debug, Default)]
+struct CacheEntries {
+    per_signer: HashMap<String, VecDeque<(String, Instant)>>,
+    order: VecDeque<(String, String, Instant)>,
+    live: usize,
 }
 
 impl NonceCache {
     pub fn new(ttl: Duration) -> Self {
         Self {
             ttl,
-            entries: Mutex::new(HashMap::new()),
+            per_signer: NONCE_CAP_PER_SIGNER,
+            total: NONCE_CAP_TOTAL,
+            entries: Mutex::new(CacheEntries::default()),
+        }
+    }
+
+    /// The caps are fixed constants for production; tests build tiny tables
+    /// through this constructor.
+    #[cfg(test)]
+    fn with_caps(ttl: Duration, per_signer: usize, total: usize) -> Self {
+        Self {
+            ttl,
+            per_signer,
+            total,
+            entries: Mutex::new(CacheEntries::default()),
         }
     }
 
     /// Records `nonce_b64` for `id` and reports whether it is fresh
-    /// (`true` = first use, `false` = already seen inside the TTL).
-    /// Expired entries are pruned on the way in.
+    /// (`true` = first use, `false` = already seen inside the TTL). Expired
+    /// entries are pruned on the way in; the caps drop the oldest live
+    /// entries when reached.
     pub fn insert_and_check(&self, id: &str, nonce_b64: &str) -> bool {
         let now = Instant::now();
-        let mut entries = self
+        let mut cache = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let seen = entries.entry(id.to_string()).or_default();
+        // Split the guard's fields apart: borrows through a mutex guard do
+        // not nest, but disjoint fields do.
+        let CacheEntries {
+            per_signer,
+            order,
+            live,
+        } = &mut *cache;
+
+        // Drop arrival-order front entries that are expired, or already
+        // evicted from their signer (lazy deletion, see `CacheEntries`).
+        // This keeps the front the genuine oldest entry, so the caps below
+        // drop the oldest, and drains expired entries no signer revisits.
+        while let Some((entry_id, entry_nonce, stamped)) = order.front().cloned() {
+            if now.duration_since(stamped) < self.ttl
+                && signer_holds(per_signer, &entry_id, &entry_nonce)
+            {
+                break;
+            }
+            order.pop_front();
+            if now.duration_since(stamped) >= self.ttl
+                && remove_signer_nonce(per_signer, &entry_id, &entry_nonce)
+            {
+                *live -= 1;
+            }
+        }
+
+        // The signer's own prune and membership check.
+        let seen = per_signer.entry(id.to_string()).or_default();
+        let held = seen.len();
         seen.retain(|(_, stamped)| now.duration_since(*stamped) < self.ttl);
+        *live -= held - seen.len();
         if seen.iter().any(|(nonce, _)| nonce == nonce_b64) {
             return false;
         }
-        seen.push((nonce_b64.to_string(), now));
+        seen.push_back((nonce_b64.to_string(), now));
+        order.push_back((id.to_string(), nonce_b64.to_string(), now));
+        *live += 1;
+
+        // The per-signer cap: drop this signer's oldest live entries. Their
+        // copies in `order` go lazily when they reach the front.
+        while seen.len() > self.per_signer {
+            seen.pop_front();
+            *live -= 1;
+        }
+
+        // The total cap: drop arrival-order fronts — stale ones first, they
+        // cost nothing — until the oldest live entry has gone with them.
+        if *live > self.total {
+            let mut dropped_live = false;
+            while !dropped_live {
+                let Some((entry_id, entry_nonce, _)) = order.pop_front() else {
+                    break;
+                };
+                if remove_signer_nonce(per_signer, &entry_id, &entry_nonce) {
+                    *live -= 1;
+                    dropped_live = true;
+                }
+            }
+        }
         true
     }
+}
+
+/// Whether the signer still holds this nonce (a lazy-deletion check).
+fn signer_holds(
+    per_signer: &HashMap<String, VecDeque<(String, Instant)>>,
+    id: &str,
+    nonce: &str,
+) -> bool {
+    per_signer
+        .get(id)
+        .is_some_and(|seen| seen.iter().any(|(held, _)| held == nonce))
+}
+
+/// Removes the nonce from its signer's entries; `true` = it was still held
+/// (and the cache's live count drops by one with it).
+fn remove_signer_nonce(
+    per_signer: &mut HashMap<String, VecDeque<(String, Instant)>>,
+    id: &str,
+    nonce: &str,
+) -> bool {
+    let Some(seen) = per_signer.get_mut(id) else {
+        return false;
+    };
+    let Some(position) = seen.iter().position(|(held, _)| held == nonce) else {
+        return false;
+    };
+    seen.remove(position);
+    if seen.is_empty() {
+        per_signer.remove(id);
+    }
+    true
 }
 
 /// The server's three checks in one call: the timestamp sits inside the ±30 s
@@ -222,4 +352,107 @@ pub fn verify_headers(
         .verify(&input, &signature)
         .map_err(|e| VerifyError::Signature(e.to_string()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A replayed nonce is rejected while it lives; a second nonce from the
+    /// same signer is fine.
+    #[test]
+    fn a_nonce_replays_are_rejected_inside_the_ttl() {
+        let cache = NonceCache::new(Duration::from_secs(60));
+        assert!(cache.insert_and_check("key", "n1"));
+        assert!(
+            !cache.insert_and_check("key", "n1"),
+            "the same nonce twice is a replay"
+        );
+        assert!(cache.insert_and_check("key", "n2"));
+    }
+
+    /// The TTL prune: an entry that has expired leaves the cache, so its
+    /// nonce is fresh again.
+    #[test]
+    fn an_expired_nonce_is_pruned_on_insert() {
+        let cache = NonceCache::with_caps(
+            Duration::from_millis(20),
+            NONCE_CAP_PER_SIGNER,
+            NONCE_CAP_TOTAL,
+        );
+        assert!(cache.insert_and_check("key", "n1"));
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            cache.insert_and_check("key", "n1"),
+            "the expired entry was pruned, the nonce is fresh again"
+        );
+    }
+
+    /// The per-signer cap drops the signer's oldest live entry: the dropped
+    /// nonce is acceptable again (the documented trade-off), the two still
+    /// held stay rejected.
+    #[test]
+    fn the_per_signer_cap_drops_the_oldest_live_nonce() {
+        let cache = NonceCache::with_caps(Duration::from_secs(60), 2, 100);
+        assert!(cache.insert_and_check("key", "n1"));
+        assert!(cache.insert_and_check("key", "n2"));
+        assert!(
+            cache.insert_and_check("key", "n3"),
+            "the third entry evicts the first"
+        );
+        assert!(!cache.insert_and_check("key", "n2"));
+        assert!(!cache.insert_and_check("key", "n3"));
+        assert!(
+            cache.insert_and_check("key", "n1"),
+            "n1 was evicted and is acceptable again"
+        );
+    }
+
+    /// The total cap drops the oldest live entry across signers: signer "a"
+    /// holds one nonce, three signers fill the table, the fourth signer's
+    /// entry evicts the oldest ("a1") — not one of the newer ones.
+    #[test]
+    fn the_total_cap_drops_the_oldest_live_entry_across_signers() {
+        let cache = NonceCache::with_caps(Duration::from_secs(60), 8, 3);
+        assert!(cache.insert_and_check("a", "a1"));
+        assert!(cache.insert_and_check("b", "b1"));
+        assert!(cache.insert_and_check("c", "c1"));
+        assert!(
+            cache.insert_and_check("d", "d1"),
+            "the table evicts a1 to make room"
+        );
+        assert!(!cache.insert_and_check("b", "b1"));
+        assert!(!cache.insert_and_check("c", "c1"));
+        assert!(!cache.insert_and_check("d", "d1"));
+        assert!(
+            cache.insert_and_check("a", "a1"),
+            "a1 was evicted and is acceptable again"
+        );
+    }
+
+    /// Entries evicted by the per-signer cap sit stale in the arrival order
+    /// until they reach its front; the total cap must skip them and drop
+    /// the oldest live entry instead.
+    #[test]
+    fn per_signer_evictions_do_not_confuse_the_total_cap() {
+        let cache = NonceCache::with_caps(Duration::from_secs(60), 1, 2);
+        assert!(cache.insert_and_check("a", "a1"));
+        assert!(
+            cache.insert_and_check("a", "a2"),
+            "a1 is evicted by the signer cap"
+        );
+        assert!(cache.insert_and_check("b", "b1"));
+        assert!(
+            cache.insert_and_check("c", "c1"),
+            "the stale a1 is skipped; the oldest live entry (a2) is dropped"
+        );
+        assert!(
+            !cache.insert_and_check("b", "b1"),
+            "b1 survives the eviction"
+        );
+        assert!(
+            cache.insert_and_check("a", "a2"),
+            "a2 was evicted and is acceptable again"
+        );
+    }
 }
