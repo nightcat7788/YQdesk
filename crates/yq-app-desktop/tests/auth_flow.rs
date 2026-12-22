@@ -401,6 +401,74 @@ async fn trusted_closure_prefers_the_persistent_list() {
     assert_eq!(closure(&test_id(11)), None);
 }
 
+/// R2（Task 9 评审）：限流表是 std 的阻塞锁之后，毒化也夺不走它的语义——
+/// 持锁方 panic 毒化了锁，后续的验证照常：一次对答通过、五次错答计数到
+/// Locked（旧字段类型 tokio::sync::Mutex 毒不了，本测试对它连编译都过不
+/// 去——这正是 R2 的红）。
+#[test]
+fn a_poisoned_limiter_still_verifies_and_counts() {
+    let dir = tempdir().expect("测试：临时目录");
+    let (code, record) = auth_ui::generate_temp_code().expect("测试：生成临时验证码");
+    let auth = Arc::new(auth_ui::AuthState::new(
+        record,
+        code,
+        empty_limiter(),
+        test_id(12),
+        now_unix_ms(),
+    ));
+    // 持锁时 panic，把锁毒化。
+    let for_poison = Arc::clone(&auth);
+    let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = for_poison.limiter.lock().expect("测试：先拿到锁");
+        panic!("测试：故意毒化限流表");
+    }));
+    assert!(poisoned.is_err(), "毒化必须真的发生");
+
+    // 之后：一次对答照常通过（锁取回内部值，不吞对答）。
+    let verifier = verifier_for(&auth, None, dir.path());
+    let remote = test_id(13);
+    let salt = read_salt(&auth);
+    let plain = read_temp_code(&auth);
+    let good = proof_for(
+        plain.as_str(),
+        salt,
+        [1u8; 32],
+        [2u8; 16],
+        &remote,
+        &auth.controlled,
+    );
+    assert!(
+        verifier
+            .verify(&remote, &[1u8; 32], &[2u8; 16], &good)
+            .is_ok(),
+        "毒化后的锁必须取回内部值：对答照常通过"
+    );
+    // 五次错答照常计数到 Locked（与既有节奏一致：第五次锁定）。
+    for attempt in 0..5u32 {
+        let wrong = proof_for(
+            "not-the-code",
+            salt,
+            [3u8; 32],
+            [4u8; 16],
+            &remote,
+            &auth.controlled,
+        );
+        let result = verifier.verify(&remote, &[3u8; 32], &[4u8; 16], &wrong);
+        if attempt < 4 {
+            assert!(
+                matches!(result, Err(PasswordAttemptError::Wrong)),
+                "第 {} 次错答应报 Wrong",
+                attempt + 1
+            );
+        } else {
+            assert!(
+                matches!(result, Err(PasswordAttemptError::Locked(_))),
+                "第五次错答必须触发锁定"
+            );
+        }
+    }
+}
+
 // ===========================================================================
 // F1/R1（Task 9 评审）：自动接受（--auto-accept view|control）必须仍然要求
 // 票据令牌——持本机签发的有效票据的控制器拿到自动权限；错令牌与全零令牌

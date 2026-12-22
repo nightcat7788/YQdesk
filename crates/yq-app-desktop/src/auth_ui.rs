@@ -41,7 +41,11 @@ pub struct AuthState {
     pub temp: RwLock<PasswordRecord>,
     /// 临时验证码的明文只活在内存（卡片要显示它）。永不写盘、永不日志。
     pub temp_code: RwLock<PasswordInput>,
-    pub limiter: tokio::sync::Mutex<RateLimiterState>,
+    /// 失败限流表。std 的阻塞锁（评审 R2）：临界区是纯内存的表操作、验证
+    /// 器的特性方法都是同步的、任何 await 都不持锁，`auth_state.json` 的
+    /// 落盘也在锁释放之后——阻塞锁把 `try_lock` 的两个坏失败方向
+    /// （locked() 的 fail-open、verify() 的烧机会）连根去掉。
+    pub limiter: std::sync::Mutex<RateLimiterState>,
     /// 本机自己的节点 id：证明的转录绑定两端身份（核心 Task 2 的
     /// `verify_proof`），缺了哪一端都验不过。装配时从端点带来。
     pub controlled: EndpointId,
@@ -62,7 +66,7 @@ impl AuthState {
         Self {
             temp: RwLock::new(temp),
             temp_code: RwLock::new(temp_code),
-            limiter: tokio::sync::Mutex::new(limiter),
+            limiter: std::sync::Mutex::new(limiter),
             controlled,
             rotation_unix_ms: AtomicU64::new(now_unix_ms),
         }
@@ -150,6 +154,17 @@ fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     lock.write().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// 限流表的阻塞锁（评审 R2）：毒化时取回内部值（与本文件的
+/// read_lock/write_lock 同一处理）。临界区是纯内存的表操作，特性方法都
+/// 是同步的，任何 await 都不持锁，落盘在锁释放之后——阻塞等待没有失败
+/// 方向，`try_lock` 的「占用」两个映射（locked 的「没锁」、verify 的烧
+/// 机会）就都不存在了。
+fn limiter_lock(
+    limiter: &std::sync::Mutex<RateLimiterState>,
+) -> std::sync::MutexGuard<'_, RateLimiterState> {
+    limiter.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl PasswordVerifier for AssembledVerifier {
     fn challenge_salt(&self) -> Option<[u8; 16]> {
         let index = self.challenge_index.fetch_add(1, Ordering::Relaxed);
@@ -162,10 +177,10 @@ impl PasswordVerifier for AssembledVerifier {
     }
 
     fn locked(&self, remote: &EndpointId) -> Option<u64> {
-        // 只读检查，不计数（裁决 R-2A-14）。拿不到锁按「没锁」处理——
-        // 产品里同一时刻只有接受回合在碰限流表，verify 那侧还会兜住。
+        // 只读检查，不计数（裁决 R-2A-14）。阻塞锁：拿不到就是等，没有
+        // 「按没锁处理」的失败分支（评审 R2）。
         let key = remote_key(remote)?;
-        let limiter = self.state.limiter.try_lock().ok()?;
+        let limiter = limiter_lock(&self.state.limiter);
         limiter.check(&key, unix_ms()).err()
     }
 
@@ -206,12 +221,9 @@ impl PasswordVerifier for AssembledVerifier {
 
         // 限流：成功清掉该来源的计数（核心的既定语义），失败记一次并拿
         // 新触发的锁定毫秒。锁定中的来源本不该走到这（locked 在写出挑战
-        // 前已拒）；真走到也不再计数，按锁定期拒绝。
-        let mut limiter = self
-            .state
-            .limiter
-            .try_lock()
-            .map_err(|_| PasswordAttemptError::Internal("限流表被占用".into()))?;
+        // 前已拒）；真走到也不再计数，按锁定期拒绝。阻塞锁：没有
+        // 「表被占用就报 Internal 烧掉一次机会」的分支（评审 R2）。
+        let mut limiter = limiter_lock(&self.state.limiter);
         if let Err(remaining) = limiter.check(&key, unix_ms()) {
             return Err(PasswordAttemptError::Locked(remaining));
         }
