@@ -260,7 +260,8 @@ fn compositor_unpaced(report: &Report) -> Option<String> {
 /// looks for a note beginning with
 /// [`crate::capture_exclude::NOT_CLOAKED_NOTE`] and passes a report that
 /// carries none — including a run started with `--no-window-exclusion`,
-/// which says so in another note, and a report written before the cloak
+/// which says so in another note and fails on that one
+/// ([`window_exclusion_skipped`]), and a report written before the cloak
 /// existed. Such runs stay subject to [`display_not_held`],
 /// [`compositor_unpaced`] and the stage thresholds. Why the note is a
 /// miss: that window's presents reach the compositor, so on a same-machine
@@ -277,14 +278,31 @@ fn window_not_cloaked(report: &Report) -> Option<String> {
     ))
 }
 
+/// The miss for a run started with `--no-window-exclusion`. That flag exists
+/// for looking at the picture; such a run is never a measurement, so this
+/// fails it on its note alone, whatever its stages say and whether or not
+/// the loop ran fast enough to show in the compositor's count (which it
+/// does not on a display that refreshes faster than the loop).
+fn window_exclusion_skipped(report: &Report) -> Option<String> {
+    let note = report
+        .notes
+        .iter()
+        .find(|note| note.starts_with(crate::controller::EXCLUSION_SKIPPED_NOTE))?;
+    Some(format!(
+        "this run was started with --no-window-exclusion and is for looking only, never a \
+         measurement ({note})"
+    ))
+}
+
 /// Checks a stream report against `t`: the glass-to-glass median must not
 /// exceed `glass_to_glass_p50_ms`, the glass-to-glass 99th percentile must
 /// not exceed `glass_to_glass_p99_ms`, and the frame rate implied by the
 /// `frame_interval_ms` median (1000 / median) must reach `min_fps`.
 /// Every missed threshold yields one explanatory line; a missing stage
 /// counts as a miss too, and so does a run the report says was measured
-/// without the display held on, with nothing pacing the compositor, or
-/// without the controller's window cloaked.
+/// without the display held on, with nothing pacing the compositor,
+/// without the controller's window cloaked, or started with
+/// `--no-window-exclusion`.
 pub fn check_stream(report: &Report, t: &BenchThresholds) -> Result<(), Vec<String>> {
     let mut misses = Vec::new();
 
@@ -331,6 +349,7 @@ pub fn check_stream(report: &Report, t: &BenchThresholds) -> Result<(), Vec<Stri
     misses.extend(display_not_held(report));
     misses.extend(compositor_unpaced(report));
     misses.extend(window_not_cloaked(report));
+    misses.extend(window_exclusion_skipped(report));
 
     if misses.is_empty() {
         Ok(())

@@ -305,10 +305,10 @@ async fn connect_and_measure(
         // 的帧喂给抓屏）。查找有 2 s 的等待余量：HWND 是事件循环起来之后的
         // 一轮才真正创建的（见 capture_exclude 的模块注释）。
         let exclusion_note = if args.no_window_exclusion {
-            "controller window excluded from capture: skipped (--no-window-exclusion); not \
-             cloaked either — the window's own frames reach the compositor and can feed the \
-             capture"
-                .to_string()
+            format!(
+                "{EXCLUSION_SKIPPED_NOTE}; not cloaked either — the window's own frames reach the \
+                 compositor and can feed the capture"
+            )
         } else {
             crate::capture_exclude::isolate_window("YQbench controller", Duration::from_secs(2))
                 .unwrap_or_else(|failure| failure)
@@ -1028,6 +1028,14 @@ pub(crate) const COMPOSITOR_NOTE_PREFIX: &str = "compositor: ";
 
 /// The `compositor:` line for a run in which nothing paced the compositor.
 pub(crate) const UNPACED_NOTE: &str = "compositor: UNPACED";
+
+/// The start of the window note of a run started with `--no-window-exclusion`
+/// (`stream --no-window-exclusion`, for looking at the picture): its
+/// controller window was neither excluded from the capture nor cloaked, so
+/// its own frames reach the compositor and can feed the capture. A report
+/// carrying this note fails `--check` on that note alone.
+pub(crate) const EXCLUSION_SKIPPED_NOTE: &str =
+    "controller window excluded from capture: skipped (--no-window-exclusion)";
 
 /// How many compositions over the display's refresh rate one second may
 /// hold before the compositor counts as unpaced: the compositor's stamps

@@ -20,6 +20,7 @@ fn short_stream_run_produces_a_report() {
         adapt: false,
         rc: yq_bench::RateMode::Cbr,
         seed: 7,
+        no_window_exclusion: false, // 测量恒为假：只看画面走 CLI 的 --no-window-exclusion
         out: dir.path().join("r.json"),
         check: false,
         skip_quiet_window: true, // 在 cargo test 里跑，cargo.exe 自己就在任务列表里，等不到安静窗口

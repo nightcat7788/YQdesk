@@ -66,6 +66,11 @@ pub(crate) fn default_bitrate_for(opts_impaired: ImpairedProfile, source: Source
 /// both child builders - would spread across the files plan B's Task 16 is
 /// editing, for a knob whose effect lives on the impaired path. There the
 /// scenario runs in-process and takes `--cc` directly.
+///
+/// `--no-window-exclusion` with `--impaired` is rejected too: the impaired
+/// scenarios run in-process and present into a fake presenter, so there is
+/// no controller window to leave visible — the flag would be silently inert
+/// on a path whose help text promises its report fails `--check`.
 pub fn validate_stream(opts: &StreamOpts) -> Result<(), String> {
     if opts.impaired == ImpairedProfile::None && opts.cc != Cc::Cubic {
         return Err(format!(
@@ -74,6 +79,18 @@ pub fn validate_stream(opts: &StreamOpts) -> Result<(), String> {
              scenarios run in-process and take --cc directly",
             opts.cc.as_label()
         ));
+    }
+    // The flag's help promises that a look run's report fails `--check`; on
+    // the impaired path that promise could not be kept (the run is
+    // dispatched to the weak-net scenario, which has no window and reads no
+    // notes), so the flag would be silently inert there.
+    if opts.impaired != ImpairedProfile::None && opts.no_window_exclusion {
+        return Err(
+            "--no-window-exclusion has nothing to skip on an --impaired run: \
+             the impaired scenarios run in-process and present into a fake \
+             presenter, with no controller window to leave visible"
+                .to_string(),
+        );
     }
     // The cap4 gate judges the steady state after the 10 s settle window;
     // a run shorter than that window plus another window of it has nothing
@@ -168,6 +185,15 @@ pub struct StreamArgs {
     /// The impaired link's seed (the same seed makes the same decisions).
     #[arg(long, default_value_t = 7)]
     pub seed: u64,
+    /// Look only: leave the controller's window visible on the desktop
+    /// instead of excluding it from the capture and cloaking it, so a
+    /// person can watch the stream (plan C Task 13's manual acceptance:
+    /// look at the 4K synthetic source and the 30 fps cap and say how it
+    /// looks). Such a run is never a measurement — the visible window can
+    /// feed the capture with its own frames — and its report fails
+    /// `--check`.
+    #[arg(long)]
+    pub no_window_exclusion: bool,
     /// Report file; defaults to docs/bench/reports/stream-<w>x<h>-<source>
     /// [-<impaired>].json.
     #[arg(long)]
@@ -202,6 +228,7 @@ impl From<StreamArgs> for StreamOpts {
             adapt: args.adapt,
             rc: args.rc,
             seed: args.seed,
+            no_window_exclusion: args.no_window_exclusion,
             out: args.out.unwrap_or_else(|| match impaired {
                 ImpairedProfile::None => PathBuf::from(format!(
                     "docs/bench/reports/stream-{width}x{height}-{}.json",

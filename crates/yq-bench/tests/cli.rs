@@ -130,6 +130,43 @@ fn hidden_child_roles_parse_but_are_not_listed() {
     assert!(args.no_window_exclusion);
 }
 
+/// `stream --no-window-exclusion` parses with the flag on, and a plain
+/// `stream` run leaves it off: the flag exists only for looking at the
+/// picture (plan C Task 13's manual acceptance), the default keeps the
+/// window excluded from the capture and cloaked as every measurement
+/// needs.
+#[test]
+fn stream_parses_the_no_window_exclusion_flag() {
+    let cli = Cli::parse_from([
+        "yq-bench",
+        "stream",
+        "--no-window-exclusion",
+        "--seconds",
+        "5",
+    ]);
+    let Command::Stream(args) = cli.command else {
+        panic!("the stream subcommand should parse into Command::Stream");
+    };
+    assert!(
+        args.no_window_exclusion,
+        "--no-window-exclusion must parse into the stream args"
+    );
+    let opts = StreamOpts::from(args);
+    assert!(
+        opts.no_window_exclusion,
+        "the flag must carry into the stream opts"
+    );
+
+    let cli = Cli::parse_from(["yq-bench", "stream", "--seconds", "5"]);
+    let Command::Stream(args) = cli.command else {
+        panic!("the stream subcommand should parse into Command::Stream");
+    };
+    assert!(
+        !args.no_window_exclusion,
+        "without the flag the run stays a measurement: the window stays excluded"
+    );
+}
+
 /// The fps cap reaches the controlled side (`stream --fps-cap` passes the
 /// value to the `_controlled` child): the child parses it, and its own
 /// default stays uncapped.
@@ -403,6 +440,34 @@ fn the_cap4_gate_needs_at_least_twenty_seconds() {
         "30",
         "--check",
     ]);
+    let Command::Stream(args) = cli.command else {
+        panic!("the stream subcommand should parse into Command::Stream");
+    };
+    assert!(yq_bench::validate_stream(&StreamOpts::from(args)).is_ok());
+}
+
+/// `--no-window-exclusion` with `--impaired` is rejected with the reason;
+/// the clean two-process combination is accepted.
+#[test]
+fn no_window_exclusion_with_impaired_is_rejected() {
+    let cli = Cli::parse_from([
+        "yq-bench",
+        "stream",
+        "--impaired",
+        "loss2",
+        "--no-window-exclusion",
+    ]);
+    let Command::Stream(args) = cli.command else {
+        panic!("the stream subcommand should parse into Command::Stream");
+    };
+    let opts = StreamOpts::from(args);
+    let err = yq_bench::validate_stream(&opts).unwrap_err();
+    assert!(
+        err.contains("--no-window-exclusion") && err.contains("--impaired"),
+        "the rejection names both flags and the reason: {err}"
+    );
+
+    let cli = Cli::parse_from(["yq-bench", "stream", "--no-window-exclusion"]);
     let Command::Stream(args) = cli.command else {
         panic!("the stream subcommand should parse into Command::Stream");
     };
