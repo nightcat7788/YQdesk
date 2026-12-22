@@ -19,7 +19,7 @@
 //! with `try_send` only — a full channel drops the update, never the
 //! caller.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -257,6 +257,19 @@ enum PendingKind {
     Pull,
 }
 
+/// The engine's outbound send slot and the offers waiting for it: at most
+/// one offer is on the wire per direction, and the rest wait here in offer
+/// order (the brief's one-`Transferring`-per-direction rule). The waiting
+/// records sit in the map as `Waiting`; the slot decides who has actually
+/// sent.
+#[derive(Default)]
+struct OutboundQueue {
+    /// The transfer whose offer is out and has not ended yet.
+    active: Option<TransferId>,
+    /// Offers waiting for the active transfer to end, in offer order.
+    waiting: VecDeque<TransferId>,
+}
+
 /// The engine: one per session side, built by the application once the
 /// session is up. All bookkeeping sits behind plain `Mutex`es that are
 /// never held across an await.
@@ -267,6 +280,9 @@ pub struct FileEngine {
     events: mpsc::Sender<FileEvent>,
     out: Mutex<HashMap<TransferId, Outbound>>,
     inc: Mutex<HashMap<TransferId, Inbound>>,
+    /// The outbound offer queue: one offer on the wire at a time, the rest
+    /// in offer order. Lock order is `queue` then `out`, never the reverse.
+    queue: Mutex<OutboundQueue>,
     pending: Arc<Mutex<HashMap<u32, PendingKind>>>,
     next_request_id: AtomicU32,
     seq: AtomicU64,
@@ -289,6 +305,7 @@ impl FileEngine {
             events,
             out: Mutex::new(HashMap::new()),
             inc: Mutex::new(HashMap::new()),
+            queue: Mutex::new(OutboundQueue::default()),
             pending: Arc::new(Mutex::new(HashMap::new())),
             next_request_id: AtomicU32::new(0),
             seq: AtomicU64::new(0),
@@ -300,7 +317,11 @@ impl FileEngine {
 
     /// Offers one local file: hash it, register the transfer, send the
     /// `FileOffer`. The feature gate comes first — a peer that never
-    /// announced the bit gets nothing, not even a read of the file.
+    /// announced the bit gets nothing, not even a read of the file. One
+    /// outbound offer is on the wire at a time: when another transfer of
+    /// this direction is still moving, the offer waits in the queue and
+    /// goes out as the ones before it end (the waiting record shows as
+    /// `Waiting` in the transfer list).
     pub async fn offer(&self, path: PathBuf) -> Result<TransferId, FileError> {
         if !self.peer.has(FEATURE_FILE_TRANSFER) {
             debug!("offer refused: the peer has not announced the file-transfer feature");
@@ -338,8 +359,21 @@ impl FileEngine {
             chunk_len: meta.chunk_len,
             streams: meta.streams,
         };
-        if self.transport.send_control(msg).await.is_err() {
+        // Take the send slot or queue behind whoever holds it.
+        let goes_now = {
+            let mut queue = self.lock_queue();
+            if queue.active.is_none() {
+                queue.active = Some(id);
+                true
+            } else {
+                queue.waiting.push_back(id);
+                debug!(name = %meta.name, "offer queued behind the active outbound transfer");
+                false
+            }
+        };
+        if goes_now && self.transport.send_control(msg).await.is_err() {
             self.lock_out().remove(&id);
+            self.release_send_slot(id);
             return Err(FileError::Closed);
         }
         self.emit(FileEvent::Update(view));
@@ -439,6 +473,7 @@ impl FileEngine {
                 record.done_notify.notify_one();
                 drop(out);
                 self.emit(FileEvent::Update(view));
+                self.release_send_slot(*transfer_id);
             }
             ControlMessage::FileError {
                 transfer_id,
@@ -521,6 +556,9 @@ impl FileEngine {
                 self.emit(FileEvent::Update(out_view(record)));
             }
         }
+        // The outbound arm may just have ended the active transfer; the
+        // queue moves on (a no-op unless `id` held the send slot).
+        self.release_send_slot(id);
         {
             let mut inc = self.lock_inc();
             if let Some(record) = inc.get_mut(&id).filter(|r| !terminal(r.state)) {
@@ -602,6 +640,50 @@ impl FileEngine {
 
     fn lock_inc(&self) -> MutexGuard<'_, HashMap<TransferId, Inbound>> {
         self.inc.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_queue(&self) -> MutexGuard<'_, OutboundQueue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Releases the outbound send slot held by `id`, if it still holds it,
+    /// and sends the next queued offer if one waits. Entries that ended or
+    /// were cleared while they waited are skipped. Called after every
+    /// outbound transfer reaches a terminal state; the queue never stalls
+    /// behind a finished transfer.
+    fn release_send_slot(&self, id: TransferId) {
+        let mut queue = self.lock_queue();
+        if queue.active.as_ref() != Some(&id) {
+            // A queued (never-sent) or already-released transfer ending
+            // frees nothing.
+            return;
+        }
+        queue.active = None;
+        let next = loop {
+            let Some(candidate) = queue.waiting.pop_front() else {
+                break None;
+            };
+            match self.lock_out().get(&candidate) {
+                Some(record) if !terminal(record.state) => {
+                    break Some((candidate, record.meta.clone()));
+                }
+                // Ended or cleared while it waited: skip to the next.
+                _ => continue,
+            }
+        };
+        if let Some((next_id, meta)) = next {
+            queue.active = Some(next_id);
+            drop(queue);
+            debug!(name = %meta.name, "sending the next queued offer");
+            self.send_now(ControlMessage::FileOffer {
+                transfer_id: next_id,
+                name: meta.name.clone(),
+                size: meta.size,
+                sha256: meta.sha256,
+                chunk_len: meta.chunk_len,
+                streams: meta.streams,
+            });
+        }
     }
 
     fn lock_pending(&self) -> MutexGuard<'_, HashMap<u32, PendingKind>> {
@@ -837,6 +919,9 @@ impl FileEngine {
             let view = out_view(record);
             drop(out);
             self.emit(FileEvent::Update(view));
+            // The peer's cancel just ended the active transfer; the queue
+            // moves on (a no-op unless `id` held the send slot).
+            self.release_send_slot(id);
             return;
         }
         drop(out);
@@ -965,7 +1050,8 @@ impl FileEngine {
 
     /// Records `state` on the outbound transfer unless it already ended;
     /// every later finisher (the supervisor's timeout, a racing cancel)
-    /// loses to the first.
+    /// loses to the first. A real transition also frees the outbound send
+    /// slot, so the next queued offer goes out.
     fn finish_out(&self, id: TransferId, state: TransferState, error: Option<String>) {
         let mut out = self.lock_out();
         let Some(record) = out.get_mut(&id) else {
@@ -981,6 +1067,7 @@ impl FileEngine {
         let view = out_view(record);
         drop(out);
         self.emit(FileEvent::Update(view));
+        self.release_send_slot(id);
     }
 
     /// Records `state` on the inbound transfer unless it already ended. The
