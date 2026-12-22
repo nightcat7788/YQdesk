@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use iroh::Watcher as _;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -294,7 +295,43 @@ fn dispatch_connect(
             }
         }
         crate::controller::TargetKind::LanAddress => {
-            window.set_assist_hint("未找到局域网设备：局域网直连在后面的步骤提供".into());
+            // Task 12：局域网直连的分发半边。浏览在运行时任务里跑（2 s 的
+            // 窗口不能占界面线程）：输入命中本机浏览缓存 → 回界面线程起进
+            // 程内流程（裁决 R-2A-8，直拨的验证阶梯照旧：可信/验证码/弹窗，
+            // 伙伴验证码非空就随目标带上）；未命中写 brief 的提示。流程里
+            // 还会再浏览一次，缓存刚变的窗口期靠那一次兜住。
+            let shared = Arc::clone(shared);
+            let spawn_runtime = shared.runtime.clone();
+            let shared_for_launch = Arc::clone(&shared);
+            let input = partner_id.trim().to_owned();
+            let hint_window = window.clone();
+            spawn_runtime.spawn(async move {
+                let resolved =
+                    match yq_core::discovery::browse(crate::controller::LAN_BROWSE_WINDOW) {
+                        Ok(found) => yq_core::discovery::resolve_input(&input, &found),
+                        Err(error) => {
+                            tracing::warn!(error = %error, "局域网浏览没有成功");
+                            hint_window.set_assist_hint(format!("局域网浏览失败：{error}"));
+                            return;
+                        }
+                    };
+                let Some(device) = resolved else {
+                    hint_window.set_assist_hint(crate::controller::LAN_NOT_FOUND_HINT.into());
+                    return;
+                };
+                let launch_window = hint_window.clone();
+                hint_window.dispatch(move |ui| {
+                    let _ = ui;
+                    start_controller_flow(
+                        &launch_window,
+                        crate::controller::ConnectTarget::Lan {
+                            addr: device.addr.ip().to_string(),
+                            code,
+                        },
+                        &shared_for_launch,
+                    );
+                });
+            });
         }
         crate::controller::TargetKind::Invalid => {
             window.set_assist_hint(
@@ -666,6 +703,9 @@ async fn flow(
     // 口——Registered 回喂本设备卡片、Devices 刷侧栏设备列表、Refused 写
     // 合并文案（Review Focus 7 的客户端面）。
     let (presence_shutdown_tx, presence_shutdown_rx) = tokio::sync::watch::channel(false);
+    // 宣告任务（Task 12）与 presence 共用同一条 shutdown：接收端先克隆一
+    // 份（presence 的 Some 分支会把原值 move 进 run_presence）。
+    let announce_shutdown = presence_shutdown_rx.clone();
     let presence_task =
         match settings_ui::DirectoryHandle::from_settings(&settings_file, node_key.key.clone()) {
             Some(handle) => {
@@ -723,6 +763,24 @@ async fn flow(
                 None
             }
         };
+
+    // Task 12：局域网宣告任务（`lan_discovery` 开关控制宣告，关掉即
+    // unregister）。与 presence 共用同一条 shutdown（flow 的每条出口一起
+    // 收尾）；存储打不开就不宣告（安全方向），只记一条日志。宣告状态回
+    // 喂设置 › 网络 的状态行。
+    let announce_task = match SettingsStore::open(&data_dir) {
+        Ok(store) => Some(tokio::spawn(run_lan_announcer(
+            node.endpoint.clone(),
+            node.addr.id,
+            store,
+            announce_shutdown,
+            window.clone(),
+        ))),
+        Err(error) => {
+            tracing::warn!(error = %error, "设置存储打不开，局域网宣告不启动");
+            None
+        }
+    };
 
     window.set_status("等待主控端连接".into());
     window.set_detail(waiting_detail(identity_changed));
@@ -939,7 +997,137 @@ async fn flow(
     if let Some(task) = presence_task {
         let _ = tokio::time::timeout(PIPELINE_JOIN_BOUND, task).await;
     }
+    if let Some(task) = announce_task {
+        let _ = tokio::time::timeout(PIPELINE_JOIN_BOUND, task).await;
+    }
     outcome
+}
+
+/// 局域网宣告的开关轮询周期（Task 12）：settings.json 是几百字节的小文
+/// 件，2 s 读一次换「关掉即 unregister」的即时性，价格可以忽略。
+const ANNOUNCE_POLL: Duration = Duration::from_secs(2);
+
+/// 宣告任务（Task 12，设计 7.2 的局域网直连被控半边）：settings.json 的
+/// `lan_discovery` 开着时，端点的首个带端口直连地址出现即宣告
+/// `_yqdesk._udp.local.`（TXT 带节点公钥，[`yq_core::discovery`]），地址
+/// 变化 stop + 重宣告，开关翻关立即 unregister。开关与短 ID（instance 名
+/// 的来源）每次醒来现读存储——设置里翻开关、注册拿到短 ID，都不用重启。
+/// `shutdown` 翻真或存储打不开（按关处理）时收尾注销。宣告状态回喂设置
+/// › 网络 的状态行。
+async fn run_lan_announcer(
+    endpoint: iroh::Endpoint,
+    id: iroh::EndpointId,
+    settings: SettingsStore,
+    mut shutdown: watch::Receiver<bool>,
+    window: MainWindowHandle,
+) {
+    let mut watcher = endpoint.watch_addr();
+    let mut announcer: Option<yq_core::discovery::Announcer> = None;
+    let mut announced: Option<std::net::SocketAddr> = None;
+    let mut status = String::new();
+    // interval 的首拍立即到期：循环首轮就按当前状态处理，不必再等。
+    let mut ticker = tokio::time::interval(ANNOUNCE_POLL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            changed = watcher.updated() => {
+                // 地址变了：立即重宣告（首值也算一次——端点刚上线时地址
+                // 从无到有，与 presence 的循环同一处理）。
+                let _ = changed;
+            }
+            _ = shutdown.changed() => break,
+        }
+        // 开关现读；读失败按关处理——宣告不出来比多宣告出去安全。
+        let file = settings.load().unwrap_or_default();
+        let enabled = file.lan_discovery;
+        // 首个带端口的直连地址；SERVICE_PORT_FALLBACK（0）是「没有端口」，
+        // 拿不到端口就不宣告。
+        let direct = watcher
+            .get()
+            .ip_addrs()
+            .copied()
+            .find(|addr| addr.port() != yq_core::discovery::SERVICE_PORT_FALLBACK);
+        match (enabled, direct) {
+            (true, Some(direct)) => {
+                if announced.as_ref() != Some(&direct) {
+                    // 地址变了（或还没有宣告）：先停旧的再重宣告。
+                    stop_announcer(&mut announcer, &mut announced);
+                    let instance = lan_instance_name(&file, &id);
+                    match yq_core::discovery::Announcer::announce(&instance, &id, direct) {
+                        Ok(new) => {
+                            announcer = Some(new);
+                            announced = Some(direct);
+                            set_status(
+                                &window,
+                                &mut status,
+                                "局域网发现开启中：本机正在局域网里宣告，其他设备输入 IP 就能直连"
+                                    .into(),
+                            );
+                        }
+                        Err(error) => {
+                            set_status(
+                                &window,
+                                &mut status,
+                                format!(
+                                    "局域网发现开启中，但宣告没有成功：{error}（稍后自动重试）"
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {
+                // 开关关了 / 没有带端口的地址：不宣告，已有的注销。
+                if stop_announcer(&mut announcer, &mut announced) {
+                    set_status(
+                        &window,
+                        &mut status,
+                        if enabled {
+                            "局域网发现开启中：还没有可宣告的直连地址，出现后自动开始宣告".into()
+                        } else {
+                            "局域网发现已关闭".into()
+                        },
+                    );
+                }
+            }
+        }
+    }
+    // 收尾：注销还挂着的宣告（Announcer 的 Drop 兜底，这里显式等确认）。
+    stop_announcer(&mut announcer, &mut announced);
+}
+
+/// 停掉还挂着的宣告，返回是否真的停了一个（状态行只在状态真的变化时更新）。
+fn stop_announcer(
+    announcer: &mut Option<yq_core::discovery::Announcer>,
+    announced: &mut Option<std::net::SocketAddr>,
+) -> bool {
+    let Some(old) = announcer.take() else {
+        *announced = None;
+        return false;
+    };
+    *announced = None;
+    if let Err(error) = old.stop() {
+        tracing::warn!(error = %error, "局域网宣告没有注销干净");
+    }
+    true
+}
+
+/// 宣告的 instance 名（brief：「YQdesk-<短 ID 或 id 前 6 位>」）：注册缓
+/// 存里有 9 位短 ID 就用它，没有用节点公钥 hex 的前 6 位。
+fn lan_instance_name(file: &yq_core::settings::SettingsFile, id: &iroh::EndpointId) -> String {
+    match file.short_id.as_deref() {
+        Some(short_id) if !short_id.trim().is_empty() => format!("YQdesk-{short_id}"),
+        _ => format!("YQdesk-{}", &id.to_string()[..6]),
+    }
+}
+
+/// 状态行只在内容变化时喂（每 2 s 一次轮询，别把同一句话连发到界面线程）。
+fn set_status(window: &MainWindowHandle, current: &mut String, next: String) {
+    if *current != next {
+        *current = next.clone();
+        window.set_discovery_status(next);
+    }
 }
 
 /// 接受回合的阶梯依赖（Task 9 装配的产物）：票据令牌的账本（换票时也
@@ -986,8 +1174,9 @@ where
         let store_dir = store_dir.clone();
         let trust_checked = Arc::clone(&trust_checked);
         // 落盘要的两样先抄出来：request 随原闭包走（信任按节点公钥记，
-        // permission 存实际授予的——核心 clamp_grant 同一把钳）。
-        let remote = request.remote.clone();
+        // permission 存实际授予的——核心 clamp_grant 同一把钳）。EndpointId
+        // 是 Copy，抄出来就是一次位拷贝。
+        let remote = request.remote;
         let requested = request.requested;
         Box::pin(async move {
             let decision = prompt(request).await;
@@ -1481,6 +1670,9 @@ fn build_ui(
     window.set_product_version(env!("CARGO_PKG_VERSION").into());
     window.set_device_name(local_host_name());
     window.set_devices(vec![local_device()]);
+    // 局域网发现的默认开（Task 12，与 SettingsFile::default 同值）：存储
+    // 读不出来时页面显示默认值，读出来了由上面的装配覆盖。
+    window.set_lan_discovery(true);
 
     // Task 11：设置页的初始数据（数据目录的存储现读；读失败只记日志，页
     // 面显示默认值，保存时再报）。本机信息/网络两行是 Task 10 的装配。
@@ -1494,6 +1686,9 @@ fn build_ui(
                     window.set_machine_alias(file.device_alias);
                     window.set_server_url(file.server_url);
                     window.set_registration_code(file.registration_code);
+                    // Task 12：局域网发现的初始开关（SettingsFile::default
+                    // 也是 true；宣告状态行由 flow 的宣告任务喂）。
+                    window.set_lan_discovery(file.lan_discovery);
                 }
                 Err(error) => {
                     tracing::warn!(error = %error, "settings.json 没有读出来，设置页显示默认值")
@@ -1651,6 +1846,32 @@ fn build_ui(
     });
     let mode_window = window.clone();
     window.on_security_mode_changed(move || save_security_from_window(&mode_window));
+    // Task 12：局域网发现开关——落盘 settings.json 的 lan_discovery。宣告
+    // 任务每次醒来现读这个值（2 s 轮询）：开着即宣告，关掉即 unregister；
+    // 状态行也由宣告任务喂（那里知道宣告是否真的成功）。保存失败只记日志：
+    // 页面显示的是已保存的值，失败时下次启动回到旧值（与 Task 11 的语义
+    // 同一口径）。
+    let lan_window = window.clone();
+    window.on_lan_discovery_changed(move || {
+        if let Some(ui) = lan_window.component().upgrade() {
+            let enabled = ui.get_lan_discovery();
+            match crate::paths::data_dir() {
+                Ok(dir) => match SettingsStore::open(&dir) {
+                    Ok(store) => {
+                        if let Err(error) = settings_ui::save_lan_discovery(&store, enabled) {
+                            tracing::warn!(error = %error, "局域网发现开关没有保存");
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, "设置存储打不开，局域网发现开关没有保存")
+                    }
+                },
+                Err(error) => {
+                    tracing::warn!(error = %error, "数据目录不可用，局域网发现开关没有保存")
+                }
+            }
+        }
+    });
     let refresh_window = window.clone();
     window.on_security_refresh_selected(move |index: i32| {
         if let Some(ui) = refresh_window.component().upgrade() {

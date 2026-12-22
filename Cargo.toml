@@ -36,6 +36,7 @@ sha2 = "0.11"
 # 票据行的二维码（计划 Task 9）：yq-app-desktop 渲染，yq-core 不碰。
 qrcodegen = "1.8"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+mdns-sd = "0.23"
 axum = "0.8"
 rusqlite = { version = "0.44", features = ["bundled"] }
 # Only the `server` feature's `Server`/`ServerConfig` are non-default; Task 8

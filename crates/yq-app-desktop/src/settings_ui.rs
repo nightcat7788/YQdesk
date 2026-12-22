@@ -279,6 +279,18 @@ pub fn save_network(
     store.save(&loaded)
 }
 
+/// 设置 › 网络 的局域网发现开关落盘（settings.json 的 `lan_discovery`）：
+/// 读改写，其余字段原样保留。宣告任务每次醒来现读这个值（2 s 轮询）——
+/// 开着即宣告，关掉即 unregister（Task 12）。
+pub fn save_lan_discovery(
+    store: &SettingsStore,
+    enabled: bool,
+) -> Result<(), yq_core::settings::SettingsError> {
+    let mut loaded = store.load()?;
+    loaded.lan_discovery = enabled;
+    store.save(&loaded)
+}
+
 // ===========================================================================
 // 设置 › 安全（计划 Task 11）：验证方式的三档开关（auth_mode：验证码连接
 // / 免密连接 / 双重验证）、验证码换新策略、访问密码（Argon2id 记录落盘）

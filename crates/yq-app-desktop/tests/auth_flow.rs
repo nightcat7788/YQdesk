@@ -29,7 +29,7 @@ use yq_core::settings::{
 use yq_core::ticket::new_ticket;
 use yq_core::transport::controlled::PasswordAttemptError;
 use yq_core::transport::controlled::{
-    AcceptOutcome, AuthHooks, ConnectRequest, Decision, TicketTokens, VideoOffer,
+    AcceptOutcome, ConnectRequest, Decision, TicketTokens, VideoOffer,
     accept_controller_auth_within,
 };
 use yq_core::transport::controller::{

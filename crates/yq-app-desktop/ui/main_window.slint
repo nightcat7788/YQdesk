@@ -71,6 +71,8 @@ export component MainWindow inherits Window {
     in-out property <string> machine-alias;      // "" = 用主机名
     in-out property <string> server-url;         // "" = 未配置（裁决 R-2A-2）
     in-out property <string> registration-code;  // 自托管服务器的注册码
+    in-out property <bool> lan-discovery;        // 局域网发现开关（2A Task 12）
+    in property <string> discovery-status;       // 宣告状态的一行说明（空串不显示）
     in-out property <bool> security-auth-code;    // 验证码连接（auth_mode）
     in-out property <bool> security-auth-prompt;  // 免密连接（auth_mode）
     in-out property <bool> security-auth-dual;    // 双重验证（auth_mode）
@@ -104,6 +106,7 @@ export component MainWindow inherits Window {
     // —— 设置页的保存与安全操作（Task 11）——
     callback save-alias();
     callback save-network();
+    callback lan-discovery-changed();
     callback security-mode-changed();
     callback security-refresh-selected(int);
     callback change-password();
@@ -842,10 +845,14 @@ export component MainWindow inherits Window {
                                 untrust-device(key) => { root.untrust-device(key); }
                             }
                             if root.settings-section == "network": SettingsNetwork {
-                                // 网络两行（Task 10 的组件，Task 11 接进落盘）。
+                                // 网络两行（Task 10 的组件，Task 11 接进落盘）；
+                                // 局域网发现开关与状态行（2A Task 12）。
                                 server-url <=> root.server-url;
                                 registration-code <=> root.registration-code;
                                 save-network() => { root.save-network(); }
+                                lan-discovery <=> root.lan-discovery;
+                                discovery-status: root.discovery-status;
+                                lan-discovery-changed() => { root.lan-discovery-changed(); }
                             }
                             if root.settings-section == "about": SettingsAbout {
                                 product-name: "YQdesk";

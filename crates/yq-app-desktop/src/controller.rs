@@ -38,6 +38,7 @@ use slint::ComponentHandle as _;
 use slint::wgpu_30::wgpu;
 use tokio::sync::watch;
 use yq_core::clock::monotonic_ns;
+use yq_core::discovery;
 use yq_core::media::recv::{ReceiverConfig, ReceiverHandle, ReceiverSnapshot, run_receiver};
 use yq_core::panel::{Action, Effect, PanelNumbers, PanelState, format_panel};
 use yq_core::pin::{PinCheck, PinStore};
@@ -409,7 +410,9 @@ pub fn relay_mode_for(ticket: &Ticket) -> RelayOpt {
 
 /// 连接目标（Task 10）：`ControllerOpts` 的目标从单一票据文本换成这个枚举
 /// （`classify_target` 的结果）。`Directory` 携带的注册码非空时随
-/// `PasswordInput` 走（被控端挑战时作答）。
+/// `PasswordInput` 走（被控端挑战时作答）。`Lan` 同理带伙伴验证码（Task
+/// 12）：局域网对端走与其他对端同一架验证阶梯，挑战要能应答就得把验证
+/// 码带到 `connect_controller_addr`。
 ///
 /// `Debug` 手写（评审 N-T10-1）：`Ticket(..)` 与 `code` 带着票据文本和伙
 /// 伴验证码的明文——机密不进任何日志或断言消息，与 `PasswordInput` 的手
@@ -423,6 +426,7 @@ pub enum ConnectTarget {
     },
     Lan {
         addr: String,
+        code: Option<String>,
     },
 }
 
@@ -433,7 +437,7 @@ impl std::fmt::Debug for ConnectTarget {
             Self::Directory { short_id, .. } => {
                 write!(f, "Directory {{ short_id: {short_id}, code: <redacted> }}")
             }
-            Self::Lan { addr } => write!(f, "Lan {{ addr: {addr} }}"),
+            Self::Lan { addr, .. } => write!(f, "Lan {{ addr: {addr}, code: <redacted> }}"),
         }
     }
 }
@@ -466,6 +470,12 @@ pub fn classify_target(partner_id: &str) -> TargetKind {
         TargetKind::Invalid
     }
 }
+
+/// 局域网浏览的窗口期（Task 12 的 brief：`browse(Duration::from_secs(2))`）。
+pub const LAN_BROWSE_WINDOW: Duration = Duration::from_secs(2);
+
+/// 输入没有命中浏览缓存时 assist-hint 的文案（brief 的「未找到局域网设备」）。
+pub const LAN_NOT_FOUND_HINT: &str = "未找到局域网设备";
 
 /// 主流程的依赖（Task 10）：节点密钥、设置、目录句柄（没配置服务器 =
 /// `None`，裁决 R-2A-2）、pin 库。pin 标签按目标算（票据 = 被控端公钥的
@@ -652,7 +662,8 @@ pub async fn controller_flow(
     // 1. 目标解析（票据解码错误走 AppError::Connect(Ticket(..))；票据文本
     //    常从聊天窗口粘贴而来，先 trim 再解码，评审 A-M5）。目录目标在这
     //    里再 lookup 一次（主窗口分发已把离线/未知挡在前面——人手快过目录
-    //    的窗口期里对端可能刚掉线）；局域网目标在本计划里到不了这里。
+    //    的窗口期里对端可能刚掉线）；局域网目标在这里再浏览一次（Task
+    //    12），同一道理。
     let (relay, dial) = match &opts.target {
         ConnectTarget::Ticket(text) => {
             let ticket = Ticket::decode_from_string(text.trim())
@@ -684,11 +695,24 @@ pub async fn controller_flow(
             let password = code.clone().filter(|code| !code.trim().is_empty());
             (RelayOpt::Default, Dial::Addr(addr, password))
         }
-        ConnectTarget::Lan { .. } => {
-            window.set_status("局域网直连是后面的功能".into());
-            return Err(AppError::Startup(
-                "局域网直连在本计划未接（Task 12）".into(),
-            ));
+        ConnectTarget::Lan { addr, code } => {
+            // Task 12：局域网直连（设计 7.2）。浏览一个窗口期 → 输入命中
+            // 本机浏览缓存 → 缓存里的节点 id + 地址组装 EndpointAddr 直拨。
+            // 不经服务器、无中继（目标在本地网段：中继关着，直连不成就是
+            // 不成，不悄悄绕公共中继）。主窗口分发半边已用同一缓存挡过一
+            // 次「未找到局域网设备」；这里再浏览一次——两次之间缓存可能刚
+            // 变，与目录目标「再 lookup 一次」同一道理。
+            let found = discovery::browse(LAN_BROWSE_WINDOW)
+                .map_err(|error| AppError::Startup(format!("局域网浏览失败：{error}")))?;
+            let Some(device) = discovery::resolve_input(addr.trim(), &found) else {
+                window.set_status(LAN_NOT_FOUND_HINT.into());
+                return Err(AppError::Startup(LAN_NOT_FOUND_HINT.into()));
+            };
+            let dial_addr = discovery::lan_endpoint_addr(&device)
+                .map_err(|error| AppError::Startup(format!("局域网地址没有组装出来：{error}")))?;
+            // partner-code 非空 → 随目标带给流程（拨号时现包 PasswordInput）。
+            let password = code.clone().filter(|code| !code.trim().is_empty());
+            (RelayOpt::Disabled, Dial::Addr(dial_addr, password))
         }
     };
     // pin 标签按目标算：票据 = 被控端公钥的 JSON（既有形式）；目录 =

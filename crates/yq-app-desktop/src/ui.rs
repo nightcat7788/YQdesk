@@ -167,6 +167,17 @@ impl MainWindowHandle {
         self.dispatch(move |window| window.set_registration_code(value.into()));
     }
 
+    /// 设置局域网发现开关（设置 › 网络，双向；Task 12）。
+    pub fn set_lan_discovery(&self, value: bool) {
+        self.dispatch(move |window| window.set_lan_discovery(value));
+    }
+
+    /// 设置局域网发现的宣告状态行（设置 › 网络；空串不显示）。宣告任务
+    /// 每次状态变化时喂（Task 12）。
+    pub fn set_discovery_status(&self, value: String) {
+        self.dispatch(move |window| window.set_discovery_status(value.into()));
+    }
+
     /// 设置安全页的三档验证方式（验证码连接 / 免密连接 / 双重验证）。
     pub fn set_security_mode(&self, code: bool, prompt: bool, dual: bool) {
         self.dispatch(move |window| {
@@ -333,6 +344,11 @@ impl MainWindowHandle {
     /// 注册网络分区「保存」按钮的回调（Task 11）。在界面线程上调用。
     pub fn on_save_network(&self, callback: impl Fn() + 'static) {
         self.register(move |window| window.on_save_network(callback));
+    }
+
+    /// 注册局域网发现开关变化的回调（Task 12）。在界面线程上调用。
+    pub fn on_lan_discovery_changed(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_lan_discovery_changed(callback));
     }
 
     /// 注册安全页三档开关变化的回调（Task 11）。在界面线程上调用。
