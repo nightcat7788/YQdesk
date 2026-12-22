@@ -1,0 +1,88 @@
+//! Contract tests for the `Directory` trait over `FakeDirectory`.
+//!
+//! No network: everything runs against the in-memory fake. HTTP-specific
+//! behaviour (status codes, header names) is Task 7's server tests.
+
+use iroh::{EndpointAddr, SecretKey, TransportAddr};
+use yq_core::directory::{Directory, DirectoryError, FakeDirectory};
+
+/// A plausible published address for the device behind `secret`.
+fn sample_addr(secret: &SecretKey) -> EndpointAddr {
+    EndpointAddr::from_parts(
+        secret.public(),
+        [TransportAddr::Ip("127.0.0.1:8720".parse().unwrap())],
+    )
+}
+
+/// Registers one device and returns its short ID.
+async fn registered_short_id(dir: &FakeDirectory, secret: &SecretKey) -> String {
+    dir.register(secret, "desk", "windows", "registration-code")
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn register_is_idempotent_per_key() {
+    let dir = FakeDirectory::new();
+    let secret = SecretKey::generate();
+    let first = registered_short_id(&dir, &secret).await;
+    let second = registered_short_id(&dir, &secret).await;
+    assert_eq!(first, second, "the same key must keep its short ID");
+    assert_eq!(first.len(), 9, "the short ID must be nine digits");
+    assert!(
+        first.bytes().all(|b| b.is_ascii_digit()),
+        "the short ID `{first}` must be digits only"
+    );
+}
+
+#[tokio::test]
+async fn publish_then_lookup_returns_the_address_and_online() {
+    let dir = FakeDirectory::new();
+    let secret = SecretKey::generate();
+    let short_id = registered_short_id(&dir, &secret).await;
+    let addr = sample_addr(&secret);
+    dir.publish(&secret, &addr).await.unwrap();
+    let reply = dir.lookup(&secret, &short_id).await.unwrap();
+    assert_eq!(reply.public_key, secret.public().to_string());
+    assert_eq!(reply.short_id, short_id);
+    assert_eq!(reply.name, "desk");
+    assert!(reply.online);
+    assert_eq!(reply.endpoint_addr.as_ref(), Some(&addr));
+    assert!(reply.last_seen_unix_ms.is_some());
+}
+
+#[tokio::test]
+async fn lookup_of_an_unknown_short_id_is_an_error() {
+    let dir = FakeDirectory::new();
+    let secret = SecretKey::generate();
+    registered_short_id(&dir, &secret).await;
+    let err = dir.lookup(&secret, "987654321").await.unwrap_err();
+    assert!(
+        matches!(err, DirectoryError::Status(404)),
+        "an unknown short ID must read as a 404, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn stale_presence_reads_offline() {
+    let dir = FakeDirectory::new();
+    let secret = SecretKey::generate();
+    let short_id = registered_short_id(&dir, &secret).await;
+    dir.publish(&secret, &sample_addr(&secret)).await.unwrap();
+    dir.set_offline(&secret);
+    let reply = dir.lookup(&secret, &short_id).await.unwrap();
+    assert!(!reply.online);
+    assert_eq!(reply.endpoint_addr, None);
+}
+
+#[tokio::test]
+async fn relay_url_round_trips() {
+    let dir = FakeDirectory::new().with_relay("https://127.0.0.1:8711");
+    let secret = SecretKey::generate();
+    assert_eq!(
+        dir.relay(&secret).await.unwrap(),
+        Some("https://127.0.0.1:8711".to_string())
+    );
+    // Without a configured relay the reply is `None` (as before Task 8).
+    assert_eq!(FakeDirectory::new().relay(&secret).await.unwrap(), None);
+}

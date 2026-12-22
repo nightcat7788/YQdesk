@@ -2,6 +2,7 @@
 
 pub mod clipboard;
 pub mod clock;
+pub mod directory;
 pub mod input;
 pub mod media;
 pub mod panel;
