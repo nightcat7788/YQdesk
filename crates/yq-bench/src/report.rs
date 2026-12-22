@@ -171,7 +171,9 @@ fn reg_query_raw(subkey: PCWSTR, value: PCWSTR, data: *mut u8, cap: u32) -> Opti
 
 /// Pass/fail thresholds for a measurement run. `Default` carries the
 /// values this plan agreed on: 20 ms glass-to-glass median, 58 fps floor,
-/// 150 ms first-frame median, 40 ms click-to-glass median.
+/// 150 ms first-frame median, 40 ms click-to-glass median (calibrated
+/// under `Immediate` presents — since fix F4 the click number carries the
+/// vertical-blank wait, see [`BenchThresholds::click_p50_ms`]).
 /// [`BenchThresholds::synth_4k`] carries the synthetic 4K source's gate
 /// (plan C Task 9).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -183,6 +185,17 @@ pub struct BenchThresholds {
     pub glass_to_glass_p99_ms: f64,
     pub min_fps: f64,
     pub first_frame_p50_ms: f64,
+    /// The click-to-glass median gate (M9's number). Since fix F4 the
+    /// click scenario's controller window presents paced (`AutoVsync`/
+    /// FIFO) — an unpaced window on the captured desktop feeds the
+    /// compositor past the refresh rate and voids the run (the
+    /// `compositor: UNPACED` note) — and a paced `render_done_ns` waits
+    /// for the vertical blank, so `click_to_glass_ms` includes that wait
+    /// (~15 ms p50 on the reference machine, provenance
+    /// `vendor/i-slint-renderer-femtovg/YQDESK-PATCH.md`). The 40 ms gate
+    /// was set before that, on numbers measured under `Immediate`:
+    /// measurements from before and after the pacing are not comparable,
+    /// and the gate must be re-derived at the next measurement.
     pub click_p50_ms: f64,
 }
 
@@ -428,10 +441,12 @@ fn impossible_click_split(report: &Report) -> Option<String> {
 /// Checks a click report against `t`: the `click_to_glass_ms` median must
 /// not exceed `click_p50_ms` (a missing stage counts as a miss), and the
 /// report must say that every click it sent landed on the pad — one click
-/// the pad never stamped is a miss, however good the median. The report
-/// must also carry the click note at all (`landed_from_notes` finds
-/// nothing otherwise). Like the other checks it is voided by the display,
-/// compositor, cloak and user-input notes.
+/// the pad never stamped is a miss, however good the median. The
+/// `click_to_pad_ms` median must be physically possible too — below 0 or
+/// above [`CLICK_TO_PAD_MAX_MS`] is a miss (`impossible_click_split`).
+/// The report must also carry the click note at all (`landed_from_notes`
+/// finds nothing otherwise). Like the other checks it is voided by the
+/// display, compositor, cloak and user-input notes.
 pub fn check_click(report: &Report, t: &BenchThresholds) -> Result<(), Vec<String>> {
     let mut misses = Vec::new();
 

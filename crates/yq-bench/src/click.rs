@@ -9,6 +9,14 @@
 //! the pad's repaint stamp is the first one that shows the click, and its
 //! present time minus the send time is `click_to_glass_ms`.
 //!
+//! Since fix F4 this scenario's controller window presents paced
+//! (`AutoVsync`/FIFO — the stream and first-frame scenarios' window keeps
+//! `Immediate`): an unpaced window on the captured desktop feeds the
+//! compositor past the refresh rate and voids the run, and pacing puts the
+//! wait for the vertical blank into `render_done_ns`, so into
+//! `click_to_glass_ms`. The 40 ms M9 gate was set before that (see
+//! `report::BenchThresholds`).
+//!
 //! Why timestamps and not a pixel read-back: timestamps. The pad stamps
 //! after its synchronous repaint (`UpdateWindow` returned), and a frame's
 //! `capture_ns` is the compositor's present time for that frame, so a frame
@@ -302,10 +310,16 @@ pub fn click_target(
     (axis(x + w / 2, screen_w), axis(y + h / 2, screen_h))
 }
 
-/// The controller child's clicks as the JSON its report's `extra` carries.
-pub fn clicks_to_json(records: &[ClickRecord]) -> serde_json::Value {
+/// The controller child's clicks as the JSON its report's `extra` carries,
+/// with the session's clock offset (controlled − controller, ns;
+/// `yq_core::clock`) beside them — the number the parent converts the pad's
+/// stamps with (see `measure`, `clock_offset_from_extra`). `None`
+/// serializes as `null` (no pong established an estimate), which the
+/// parent's parse refuses.
+pub fn clicks_to_json(records: &[ClickRecord], clock_offset_ns: Option<i64>) -> serde_json::Value {
     serde_json::json!({
         "click": {
+            "clock_offset_ns": clock_offset_ns,
             "clicks": records.iter().map(|record| serde_json::json!({
                 "index": record.index,
                 "sent_ns": record.sent_ns,
@@ -367,19 +381,21 @@ pub fn landed_from_notes(notes: &[String]) -> Option<(u32, u32)> {
 }
 
 /// The session's clock offset (controlled − controller, in nanoseconds)
-/// out of the controller child's report notes (the
-/// [`crate::controller::CLOCK_OFFSET_NOTE`] line). `None` when the report
-/// carries none: no pong established an estimate, and the pad's stamps
-/// cannot be joined to the click's send times (see `measure`).
-pub fn clock_offset_from_notes(notes: &[String]) -> Option<i64> {
-    let note = notes
-        .iter()
-        .find(|note| note.starts_with(crate::controller::CLOCK_OFFSET_NOTE))?;
-    note[crate::controller::CLOCK_OFFSET_NOTE.len()..]
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()
+/// out of the controller child's report `extra` (the typed
+/// `click.clock_offset_ns` field `clicks_to_json` writes beside the click
+/// records). Loud on both failure modes: a report without the field (and
+/// one where no pong established an estimate — `null`) is a `no clock
+/// offset` error, a value that is not a number its own error — the split
+/// must never quietly fall back to the offset-less wrong subtraction (see
+/// `measure`).
+pub fn clock_offset_from_extra(extra: &serde_json::Value) -> Result<i64, String> {
+    let value = extra.pointer("/click/clock_offset_ns").ok_or(
+        "the controller's report carries no clock offset in its extra \
+         (extra.click.clock_offset_ns)",
+    )?;
+    value.as_i64().ok_or_else(|| {
+        "the controller's clock offset is not a number (extra.click.clock_offset_ns)".to_string()
+    })
 }
 
 /// The start of the note a click report carries when the watch saw a
@@ -753,13 +769,13 @@ pub fn run_click(opts: ClickOpts) -> Result<Report, String> {
     let painted = read_painted_ns(&click_log)?;
 
     let records = records_from_extra(&child["extra"])?;
-    let notes = child_notes(&child)?;
     // 点击板的戳在被控子进程的钟上，三个数字里有两个要跨进程相减：取会话
     // 的时钟偏移（controlled − controller，见 measure）把两条时间线接起来。
+    // 偏移是子报告 extra 里带类型的数字（clicks_to_json 写在点击记录旁边），
+    // 缺了或不是数字都按运行失败处理——绝不悄悄回到没有偏移的错误拆分上。
     // 没有 pong 就没有偏移——那样的报告连 glass_to_glass 都没有，上面已经
-    // 拦下了；这里只是把缺失说清楚。
-    let clock_offset = clock_offset_from_notes(&notes)
-        .ok_or("the controller's report carries no clock offset note")?;
+    // 拦下了；这里的错误只是把缺失说清楚。
+    let clock_offset = clock_offset_from_extra(&child["extra"])?;
     let (samples, missed) = measure(&records, &painted, clock_offset);
     let landed = opts.clicks.saturating_sub(missed);
     let mut stages = click_stages(&samples);
@@ -767,7 +783,7 @@ pub fn run_click(opts: ClickOpts) -> Result<Report, String> {
         &child,
         &["glass_to_glass_ms", "frame_interval_ms"],
     )?);
-    let mut notes = notes;
+    let mut notes = child_notes(&child)?;
     notes.push(click_note(landed, opts.clicks));
 
     let report = Report {
@@ -1086,8 +1102,28 @@ mod tests {
             record(1, 50, vec![(60, Some(75)), (80, None)]),
             record(2, 100, vec![]),
         ];
-        let extra = clicks_to_json(&clicks);
+        let extra = clicks_to_json(&clicks, Some(-744_433_000));
         assert_eq!(records_from_extra(&extra).unwrap(), clicks);
+        // The offset rides beside the records as a typed number (review of
+        // fix F1): the parent's parse round-trips it, and a report without
+        // the field or with a non-number there fails loudly — never a
+        // silent return to the offset-less wrong split.
+        assert_eq!(clock_offset_from_extra(&extra), Ok(-744_433_000));
+        assert_eq!(
+            clock_offset_from_extra(&clicks_to_json(&clicks, None)),
+            Err("the controller's clock offset is not a number \
+                 (extra.click.clock_offset_ns)"
+                .to_string()),
+            "no pong serializes as null, which parses as nothing usable"
+        );
+        assert_eq!(
+            clock_offset_from_extra(&serde_json::json!({})),
+            Err(
+                "the controller's report carries no clock offset in its extra \
+                 (extra.click.clock_offset_ns)"
+                    .to_string()
+            ),
+        );
         assert!(records_from_extra(&serde_json::json!({})).is_err());
         let broken = serde_json::json!({"click": {"clicks": [{"index": 1}]}});
         assert!(records_from_extra(&broken).is_err());

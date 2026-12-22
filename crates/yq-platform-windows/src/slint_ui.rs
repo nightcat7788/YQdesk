@@ -40,53 +40,72 @@ pub struct UiGlobals {
 /// The present mode the process's windows present with.
 ///
 /// `Immediate` (unless `YQ_STREAM_PRESENT_MODE=vsync`, see
-/// [`requested_present_mode`]) — except in a process whose window is a
-/// **measurement** window (the bench's controller window), which asks for
-/// the paced mode (see [`present_mode_for`]). With Slint's own `AutoVsync`
-/// the wgpu backend takes Fifo on the reference machine, and there a
-/// 1920x1080 window presenting 60 frames a second blocks in `present()`
-/// for a whole refresh on every frame (15.1 ms p50 with a bare wgpu
-/// window; 0.4 ms with `Immediate`). A stream's frames arrive already
+/// [`requested_present_mode`]) — except the bench's click-scenario window,
+/// which asks for the paced mode (see [`present_mode_for`]). With Slint's
+/// own `AutoVsync` the wgpu backend takes Fifo on the reference machine,
+/// and there a 1920x1080 window presenting 60 frames a second blocks in
+/// `present()` for a whole refresh on every frame (15.1 ms p50 with a bare
+/// wgpu window; 0.4 ms with `Immediate`). A stream's frames arrive already
 /// paced by their source, so that wait only costs a frame of latency
 /// (`render_ms` 15-20 instead of 2-3). `Immediate` does not wait for the
 /// vertical blank: a window the display scans out directly can tear, one
 /// the desktop compositor composes cannot.
 ///
-/// It is what the product's process asked for, except on a surface that
-/// does not support `Immediate`: wgpu rejects a present mode the adapter
-/// does not list (a driver without the tearing feature lists none), so the
-/// renderer stays with `AutoVsync` there. That is settled when the first
-/// surface is configured; until then this reports the request.
+/// It is what every window but the click scenario's asked for, except on a
+/// surface that does not support `Immediate`: wgpu rejects a present mode
+/// the adapter does not list (a driver without the tearing feature lists
+/// none), so the renderer stays with `AutoVsync` there. That is settled
+/// when the first surface is configured; until then this reports the
+/// request.
 pub fn stream_present_mode() -> wgpu::PresentMode {
     i_slint_renderer_femtovg::wgpu::present_mode()
 }
 
-/// The mode the product's process asks the renderer for:
+/// Which window of which process asks for its present mode. The bench's
+/// controller window serves the stream, first-frame and click scenarios
+/// with one role and one window, so the choice is per scenario, not per
+/// process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowRole {
+    /// The product's stream window (`yq-app-desktop`): its frames arrive
+    /// already paced by their source.
+    ProductStream,
+    /// The bench controller's window in the stream and first-frame
+    /// scenarios: its runs are measured under `Immediate` (the baselines
+    /// and the gates were taken there) and the compositor note guards them.
+    BenchStream,
+    /// The bench controller's window in the click scenario: on that
+    /// scenario's otherwise quiet desktop the window's own presents are the
+    /// only unpaced thing (see [`present_mode_for`]).
+    BenchClick,
+}
+
+/// The mode the product's stream window asks the renderer for:
 /// `YQ_STREAM_PRESENT_MODE=vsync` keeps Slint's mode - a measurement aid,
 /// to compare the two with one binary; anything else asks for `Immediate`.
 fn requested_present_mode() -> wgpu::PresentMode {
     present_mode_for(
-        false,
+        WindowRole::ProductStream,
         std::env::var("YQ_STREAM_PRESENT_MODE").ok().as_deref(),
     )
 }
 
-/// Pure decision for a window's present mode from the
-/// `YQ_STREAM_PRESENT_MODE` setting. A **measurement** window — the bench's
-/// controller window, which presents the captured desktop's frames back
-/// onto that desktop — always asks for `AutoVsync`, whatever the setting
-/// says: `Immediate` is not paced by the vertical blank, so its presents
-/// can feed the compositor past the refresh rate and void the run (the
-/// click bench's first desktop run: 67 compositions in one second on a
-/// 60 Hz display, the `compositor: UNPACED` note). The product's windows
-/// keep the setting's decision — `Immediate` unless `vsync` — unchanged:
-/// a stream's frames arrive already paced by their source (see
-/// [`stream_present_mode`]).
-fn present_mode_for(measurement_window: bool, setting: Option<&str>) -> wgpu::PresentMode {
-    if measurement_window {
-        wgpu::PresentMode::AutoVsync
-    } else {
-        present_mode_from_setting(setting)
+/// Pure decision for a window's present mode from its [`WindowRole`] and
+/// the `YQ_STREAM_PRESENT_MODE` setting. The click scenario's window always
+/// asks for `AutoVsync`, whatever the setting says: that scenario's desktop
+/// is otherwise quiet (the pad repaints ~2 times a second), so the window's
+/// own `Immediate` presents can feed the compositor past the refresh rate
+/// and void the run (the first click run: 67 compositions in one second on
+/// a 60 Hz display, the `compositor: UNPACED` note). Every other window —
+/// the product's stream window and the bench's stream and first-frame
+/// windows — keeps the setting's decision, `Immediate` unless `vsync`,
+/// unchanged: their runs are measured under `Immediate` (the baselines and
+/// gates were taken there) and their compositor note guards them too (a
+/// loop that outruns the refresh voids those runs equally).
+fn present_mode_for(role: WindowRole, setting: Option<&str>) -> wgpu::PresentMode {
+    match role {
+        WindowRole::BenchClick => wgpu::PresentMode::AutoVsync,
+        WindowRole::BenchStream | WindowRole::ProductStream => present_mode_from_setting(setting),
     }
 }
 
@@ -114,8 +133,8 @@ pub fn create_wgpu_manual(gpu: &Gpu) -> Result<UiGlobals, PlatformError> {
 }
 
 /// [`create_wgpu_manual`] with the present-mode request named instead of
-/// read from the setting: the bench's measurement window asks for the paced
-/// one (see [`present_mode_for`]).
+/// read from the setting: the bench's click-scenario window asks for the
+/// paced one (see [`present_mode_for`]).
 fn create_wgpu_manual_with_present_mode(
     gpu: &Gpu,
     present_mode: wgpu::PresentMode,
@@ -323,16 +342,26 @@ where
     spawn_ui_thread_with_present_mode(gpu, requested_present_mode(), build)
 }
 
-/// [`spawn_ui_thread`] for the bench's measurement window: the process's
-/// surfaces are configured with the paced present mode (see
-/// [`present_mode_for`]) — an `Immediate` present from the window that
-/// shows the captured desktop back onto it feeds the compositor past the
-/// refresh rate and voids the run.
-pub fn spawn_ui_thread_paced<F>(gpu: &Gpu, build: F) -> Result<UiThread, String>
+/// [`spawn_ui_thread`] with the window's role named (see [`WindowRole`]):
+/// the bench's controller role serves the stream, first-frame and click
+/// scenarios with one window, and only the click scenario's window presents
+/// paced — see [`present_mode_for`].
+pub fn spawn_ui_thread_with_role<F>(
+    gpu: &Gpu,
+    role: WindowRole,
+    build: F,
+) -> Result<UiThread, String>
 where
     F: FnOnce(&UiGlobals) -> Result<Box<dyn UiHandle>, String> + Send + 'static,
 {
-    spawn_ui_thread_with_present_mode(gpu, present_mode_for(true, None), build)
+    spawn_ui_thread_with_present_mode(
+        gpu,
+        present_mode_for(
+            role,
+            std::env::var("YQ_STREAM_PRESENT_MODE").ok().as_deref(),
+        ),
+        build,
+    )
 }
 
 /// Both spawners' body; only the present-mode request differs.
@@ -616,7 +645,7 @@ impl VideoBridge for VideoView {
 
 #[cfg(test)]
 mod tests {
-    use super::{present_mode_for, present_mode_from_setting, wgpu::PresentMode};
+    use super::{WindowRole, present_mode_for, present_mode_from_setting, wgpu::PresentMode};
 
     /// Only the `vsync` setting asks for Slint's own mode: no setting, an
     /// empty one and any other word ask for `Immediate`.
@@ -640,35 +669,53 @@ mod tests {
         ));
     }
 
-    /// Fix F4: a measurement window (the bench's controller window) asks
-    /// for the paced mode whatever the setting says — its `Immediate`
-    /// presents fed the compositor past the refresh rate and voided the
-    /// first click run — while the product's windows keep the setting's
-    /// decision unchanged.
+    /// Per scenario (review of fix F4): the click scenario's window
+    /// presents paced whatever the setting says — an unpaced window on the
+    /// captured desktop fed the compositor past the refresh rate and
+    /// voided the first click run. The stream and first-frame scenarios'
+    /// window and the product's stream window keep the setting's decision:
+    /// their runs are measured under `Immediate` (the baselines and gates
+    /// assume it) and their compositor note guards them.
     #[test]
-    fn the_bench_window_presents_paced_and_the_product_keeps_its_setting() {
+    fn the_click_window_presents_paced_and_every_other_window_keeps_its_setting() {
+        // The click scenario: paced, whatever the setting says.
         assert!(matches!(
-            present_mode_for(true, None),
+            present_mode_for(WindowRole::BenchClick, None),
             PresentMode::AutoVsync
         ));
         assert!(matches!(
-            present_mode_for(true, Some("vsync")),
+            present_mode_for(WindowRole::BenchClick, Some("vsync")),
             PresentMode::AutoVsync
         ));
         assert!(matches!(
-            present_mode_for(true, Some("immediate")),
+            present_mode_for(WindowRole::BenchClick, Some("immediate")),
             PresentMode::AutoVsync
         ));
+        // The bench's stream and first-frame scenarios: the setting's
+        // decision — `Immediate` unless `vsync`.
         assert!(matches!(
-            present_mode_for(false, None),
+            present_mode_for(WindowRole::BenchStream, None),
             PresentMode::Immediate
         ));
         assert!(matches!(
-            present_mode_for(false, Some("vsync")),
+            present_mode_for(WindowRole::BenchStream, Some("vsync")),
+            PresentMode::AutoVsync
+        ));
+        // The product's stream window: unchanged.
+        assert!(matches!(
+            present_mode_for(WindowRole::ProductStream, None),
+            PresentMode::Immediate
+        ));
+        assert!(matches!(
+            present_mode_for(WindowRole::ProductStream, Some("vsync")),
             PresentMode::AutoVsync
         ));
         assert!(matches!(
-            present_mode_for(false, Some("")),
+            present_mode_for(WindowRole::ProductStream, Some("")),
+            PresentMode::Immediate
+        ));
+        assert!(matches!(
+            present_mode_for(WindowRole::ProductStream, Some("fifo")),
             PresentMode::Immediate
         ));
     }

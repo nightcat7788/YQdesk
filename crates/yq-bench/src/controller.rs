@@ -61,7 +61,8 @@ use yq_platform_windows::media::{
 };
 use yq_platform_windows::present::{ImportRoute, SlintPresenter};
 use yq_platform_windows::slint_ui::{
-    UiGlobals, UiHandle, UiThread, VideoView, request_redraw_now, spawn_ui_thread_paced,
+    UiGlobals, UiHandle, UiThread, VideoView, WindowRole, request_redraw_now,
+    spawn_ui_thread_with_role,
 };
 
 use crate::click::{ClickRecord, Clicker, clicks_to_json};
@@ -265,11 +266,19 @@ async fn connect_and_measure(
     // UI products travel from the event-loop thread through this cell.
     let products: Arc<Mutex<Option<UiProducts>>> = Arc::new(Mutex::new(None));
     let products_for_build = Arc::clone(&products);
-    // 测量窗口按垂直空白呈现（AutoVsync/FIFO，fix F4）：Immediate 不等垂
-    // 直空白，被控端拍的又是这块桌面——主控窗口的呈现会把合成器喂过刷新
-    // 率（compositor: UNPACED），整轮作废。产品的流窗口保持 Immediate 不变
-    // （见 slint_ui::present_mode_for）。
-    let ui = spawn_ui_thread_paced(&gpu, move |globals: &UiGlobals| {
+    // 窗口的呈现模式按场景挑（fix F4，评审后收窄到点击场景）：点击场景的
+    // 桌面本来安静，窗口自己的 Immediate 呈现会把合成器喂过刷新率
+    // （compositor: UNPACED），整轮作废——它的窗口按垂直空白呈现，代价是
+    // render_done（click_to_glass_ms）带上等垂直空白的时间（门槛的备注见
+    // report::BenchThresholds）。流与首帧场景的窗口保持 Immediate：基线与
+    // 门槛都是在 Immediate 下定的，跑批由 compositor 备注把关（见
+    // slint_ui::present_mode_for）。
+    let role = if args.click.is_some() {
+        WindowRole::BenchClick
+    } else {
+        WindowRole::BenchStream
+    };
+    let ui = spawn_ui_thread_with_role(&gpu, role, move |globals: &UiGlobals| {
         build_window(globals, products_for_build)
     })?;
 
@@ -870,7 +879,6 @@ fn build_report(input: ReportInput<'_>) -> Report {
             Some(ms) => format!("clock rtt p50: {ms:.2} ms"),
             None => "clock rtt p50: n/a (no pong)".to_string(),
         },
-        clock_offset_note(input.offset_ns),
         format!(
             "receiver report: received={} decoded={} dropped_stale={} late={}",
             input.receiver_report.received,
@@ -999,29 +1007,15 @@ fn build_report(input: ReportInput<'_>) -> Report {
         network_label: NETWORK_LABEL.to_string(),
         stages,
         notes,
-        // --click 的子报告用 extra 把点击记录带给父进程；没有点击记录的
-        // 运行整个省去这个字段（父进程读到 None，计划 A 的读者不受影响）。
+        // --click 的子报告用 extra 把点击记录带给父进程，旁边带上会话的
+        // 时钟偏移（controlled − controller，ns；crate::click::measure 用它
+        // 把点击板的戳换算到主控端的钟上）；没有点击记录的运行整个省去这
+        // 个字段（父进程读到 None，计划 A 的读者不受影响）。
         extra: if input.clicks.is_empty() {
             None
         } else {
-            Some(clicks_to_json(input.clicks))
+            Some(clicks_to_json(input.clicks, input.offset_ns))
         },
-    }
-}
-
-/// The start of the report's clock-offset line: the session's estimate in
-/// nanoseconds, `controlled − controller` (`yq_core::clock`) — the number
-/// every cross-process subtraction needs, and the one the click scenario's
-/// parent converts the pad's stamps with
-/// (`crate::click::clock_offset_from_notes`, `crate::click::measure`).
-pub(crate) const CLOCK_OFFSET_NOTE: &str = "clock offset: ";
-
-/// The report's clock-offset line (pure): the last offset the session saw,
-/// or `n/a` when no pong established one.
-fn clock_offset_note(offset_ns: Option<i64>) -> String {
-    match offset_ns {
-        Some(offset) => format!("{CLOCK_OFFSET_NOTE}{offset} ns (controlled − controller)"),
-        None => format!("{CLOCK_OFFSET_NOTE}n/a (no pong)"),
     }
 }
 
@@ -1193,8 +1187,8 @@ fn shutdown_ui(ui: UiThread) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CLOCK_OFFSET_NOTE, FrameTrace, UNPACED_NOTE, breakdown_tiling_gap, busiest_second,
-        busiest_second_of, clock_offset_note, compositor_note,
+        FrameTrace, UNPACED_NOTE, breakdown_tiling_gap, busiest_second, busiest_second_of,
+        compositor_note,
     };
 
     #[test]
@@ -1289,30 +1283,5 @@ mod tests {
             compositor_note(None, Some(60)),
             "compositor: n/a (no compositor stamps)"
         );
-    }
-
-    /// The clock-offset line carries the ns number the click scenario's
-    /// parent parses (`crate::click::clock_offset_from_notes`), names its
-    /// sign convention, and says n/a without a pong — a line the parse
-    /// must not mistake for an estimate.
-    #[test]
-    fn the_clock_offset_line_carries_the_number_the_parent_parses() {
-        assert_eq!(
-            clock_offset_note(Some(-744_433_000)),
-            "clock offset: -744433000 ns (controlled − controller)"
-        );
-        assert_eq!(
-            crate::click::clock_offset_from_notes(&[clock_offset_note(Some(-744_433_000))]),
-            Some(-744_433_000)
-        );
-        assert_eq!(
-            crate::click::clock_offset_from_notes(&[clock_offset_note(None)]),
-            None
-        );
-        assert_eq!(
-            crate::click::clock_offset_from_notes(&["clock rtt p50: 0.22 ms".to_string()]),
-            None
-        );
-        assert!(CLOCK_OFFSET_NOTE.starts_with("clock offset: "));
     }
 }
