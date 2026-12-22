@@ -63,9 +63,9 @@ fn a_directory_is_refused_not_sent() {
 
 #[tokio::test]
 async fn each_stream_sends_its_own_stride() {
-    // 4 条流 × 1 MiB 文件 × 256 KiB 块：每条流单独跑 send_stream_into，
-    // 收集 (offset, bytes)，按偏移拼回原文件必须逐字节相等；
-    // cancelled 置真时下一条流立刻回错。
+    // 4 条流 × 1 MiB 文件 × 256 KiB 块：每条流单独跑 send_stream_into
+    // （start_offset = 0，即普通游走本身），收集 (offset, bytes)，按偏移
+    // 拼回原文件必须逐字节相等；cancelled 置真时下一条流立刻回错。
     let dir = tempdir().unwrap();
     let path = dir.path().join("f.bin");
     let data: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
@@ -81,6 +81,7 @@ async fn each_stream_sends_its_own_stride() {
             &path,
             &m,
             stream_index,
+            0,
             paused_rx.clone(),
             cancelled_rx.clone(),
             async |offset: u64, bytes: &[u8]| {
@@ -108,7 +109,7 @@ async fn each_stream_sends_its_own_stride() {
     // cancelled 置真：下一条流在开文件与读盘之前立刻回错。
     cancelled_tx.send_modify(|v| *v = true);
     let started = std::time::Instant::now();
-    let err = send_stream(&path, &m, 0, paused_rx, cancelled_rx)
+    let err = send_stream(&path, &m, 0, 0, paused_rx, cancelled_rx)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("cancelled"), "{err}");
@@ -116,6 +117,107 @@ async fn each_stream_sends_its_own_stride() {
         started.elapsed() < Duration::from_secs(2),
         "cancel must take effect immediately"
     );
+}
+
+#[tokio::test]
+async fn a_resume_emits_from_the_stride_boundary_below_the_offset() {
+    // start_offset 落在 s1 的块 [256K, 512K) 内部：完全低于它的块
+    // （s0 的 [0,256K)）整块跳过，跨越 start_offset 的块从它的边界
+    // （下取整到步长网格，绝不在块中段发明新边界）整块重发；
+    // 返回值只数真正发出的字节。
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("r.bin");
+    let total = 1024 * 1024 + 137; // s0 有两个块，其余各一个
+    let data: Vec<u8> = (0..total).map(|i| (i % 199) as u8).collect();
+    std::fs::write(&path, &data).unwrap();
+    let m = source_meta(total as u64);
+    let (_paused_tx, paused_rx) = watch::channel(false);
+    let (_cancelled_tx, cancelled_rx) = watch::channel(false);
+
+    let start = 400 * 1024;
+    let mut pieces: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut sent_total = 0u64;
+    for stream_index in 0..FILE_STREAMS {
+        let mut collected: Vec<(u64, Vec<u8>)> = Vec::new();
+        let sent = send_stream_into(
+            &path,
+            &m,
+            stream_index,
+            start,
+            paused_rx.clone(),
+            cancelled_rx.clone(),
+            async |offset: u64, bytes: &[u8]| {
+                collected.push((offset, bytes.to_vec()));
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sent as usize,
+            collected.iter().map(|(_, b)| b.len()).sum::<usize>(),
+            "the returned count is the emitted bytes"
+        );
+        pieces.extend(collected);
+        sent_total += sent;
+    }
+
+    // 每条流的 (offset, 长度)：s0 只剩第二个块，s1 从它的边界 256K
+    // 整块重发，s2、s3 原样。
+    let lens: Vec<(u64, usize)> = pieces.iter().map(|(o, b)| (*o, b.len())).collect();
+    assert_eq!(
+        lens,
+        vec![
+            (1024 * 1024, 137),
+            (256 * 1024, 256 * 1024),
+            (512 * 1024, 256 * 1024),
+            (768 * 1024, 256 * 1024),
+        ]
+    );
+    assert_eq!(sent_total as usize, total - 256 * 1024);
+
+    let mut rebuilt = vec![0u8; total];
+    for (offset, bytes) in &pieces {
+        let at = *offset as usize;
+        rebuilt[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+    assert_eq!(&rebuilt[256 * 1024..], &data[256 * 1024..]);
+}
+
+#[tokio::test]
+async fn a_resume_at_the_size_emits_nothing_and_above_is_an_error() {
+    // start_offset == size：合法，什么都不发，Ok(0)；start_offset > size：
+    // 类型化 InvalidData，绝不回绕。
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("edge.bin");
+    let data = vec![5u8; 4096];
+    std::fs::write(&path, &data).unwrap();
+    let m = source_meta(data.len() as u64);
+    let (_paused_tx, paused_rx) = watch::channel(false);
+    let (_cancelled_tx, cancelled_rx) = watch::channel(false);
+
+    let mut nothing: Vec<(u64, Vec<u8>)> = Vec::new();
+    let sent = send_stream_into(
+        &path,
+        &m,
+        0,
+        data.len() as u64,
+        paused_rx.clone(),
+        cancelled_rx.clone(),
+        async |offset: u64, bytes: &[u8]| {
+            nothing.push((offset, bytes.to_vec()));
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent, 0);
+    assert!(nothing.is_empty(), "nothing is emitted at the size");
+
+    let err = send_stream(&path, &m, 0, data.len() as u64 + 1, paused_rx, cancelled_rx)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
 }
 
 #[tokio::test]
@@ -132,7 +234,7 @@ async fn pause_holds_the_stream_until_resumed() {
     let (done_tx, mut done_rx) = tokio::sync::mpsc::channel(1);
 
     tokio::spawn(async move {
-        let sent = send_stream(&path, &m, 0, paused_rx, cancelled_rx).await;
+        let sent = send_stream(&path, &m, 0, 0, paused_rx, cancelled_rx).await;
         let _ = done_tx.send(sent).await;
     });
     let held = tokio::time::timeout(Duration::from_secs(2), done_rx.recv()).await;

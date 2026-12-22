@@ -116,16 +116,29 @@ fn refuse_over_cap(size: u64) -> io::Result<()> {
 /// Walks one stream's stride of the file and emits each chunk as
 /// `(offset, bytes)` through `emit` — the caller puts the chunk frame on
 /// its own wire. Offsets are `stream_index*chunk_len` first, then every
-/// `streams*chunk_len` after, up to the offered size. Before every chunk
-/// the walk honors cancellation (a fixed-message io error, immediately)
-/// and pausing (it waits for the release, cancellation included).
+/// `streams*chunk_len` after, up to the offered size. Before every emitted
+/// chunk the walk honors cancellation (a fixed-message io error,
+/// immediately) and pausing (it waits for the release, cancellation
+/// included).
+///
+/// `start_offset` resumes: chunks lying entirely inside the part the
+/// receiver already has (its covered prefix) are skipped without being
+/// read or emitted. The first emitted chunk is the stream's own stride
+/// boundary at or below `start_offset` — the offset is rounded DOWN onto
+/// the existing stride grid, and a boundary inside a chunk is never
+/// invented — so the chunk straddling `start_offset` is re-sent whole and
+/// the receiver's in-place sink dedupes the overlap. A `start_offset` at
+/// the offered size emits nothing and returns `Ok(0)`; one above it is an
+/// `InvalidData` error. The count returned still counts only the emitted
+/// bytes.
 ///
 /// Every bound is checked before the file is opened or the chunk buffer
 /// is allocated: an offer whose `chunk_len` is zero or above
-/// [`FILE_CHUNK_MAX_LEN`], or a `stream_index` outside `0..streams`, is
-/// rejected up front. `read_exact` turns a file that shrank, vanished or
-/// is unreadable into an error — a short read is never mistaken for a
-/// complete chunk.
+/// [`FILE_CHUNK_MAX_LEN`], whose size is above [`FILE_MAX_SIZE`], a
+/// `stream_index` outside `0..streams`, or a `start_offset` above the
+/// offered size, is rejected up front. `read_exact` turns a file that
+/// shrank, vanished or is unreadable into an error — a short read is
+/// never mistaken for a complete chunk.
 ///
 /// This form is the plan's sending primitive; the count-only
 /// [`send_stream`] is its shape as written in the plan.
@@ -133,6 +146,7 @@ pub async fn send_stream_into<E>(
     path: &Path,
     meta: &OfferMeta,
     stream_index: u8,
+    start_offset: u64,
     mut paused: watch::Receiver<bool>,
     cancelled: watch::Receiver<bool>,
     mut emit: E,
@@ -155,6 +169,24 @@ where
             format!("stream_index {stream_index} is outside 0..{}", meta.streams),
         ));
     }
+    if meta.size > FILE_MAX_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "offer size {} is above FILE_MAX_SIZE ({FILE_MAX_SIZE})",
+                meta.size
+            ),
+        ));
+    }
+    if start_offset > meta.size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "start_offset {start_offset} is above the offered size {}",
+                meta.size
+            ),
+        ));
+    }
     if is_cancelled(&cancelled) {
         return Err(cancelled_error());
     }
@@ -166,8 +198,15 @@ where
     let mut sent = 0u64;
     let mut offset = u64::from(stream_index) * u64::from(meta.chunk_len);
     while offset < meta.size {
+        let len = (meta.size - offset).min(u64::from(meta.chunk_len));
+        if offset + len <= start_offset {
+            // Entirely inside the part the receiver already has: skip
+            // without reading or emitting.
+            offset += stride;
+            continue;
+        }
         wait_while_paused(&mut paused, &cancelled).await?;
-        let want = (meta.size - offset).min(u64::from(meta.chunk_len)) as usize;
+        let want = len as usize;
         file.seek(SeekFrom::Start(offset)).await?;
         file.read_exact(&mut buf[..want]).await?;
         emit(offset, &buf[..want]).await?;
@@ -178,19 +217,26 @@ where
 }
 
 /// The plan's counting form of [`send_stream_into`]: the same bounded,
-/// pause- and cancellation-aware walk, with the chunk bytes discarded —
-/// useful to validate that a file is readable end to end. The engine
-/// emits onto the wire through [`send_stream_into`].
+/// pause- and cancellation-aware walk from `start_offset`, with the chunk
+/// bytes discarded — useful to validate that a file is readable end to
+/// end. The engine emits onto the wire through [`send_stream_into`].
 pub async fn send_stream(
     path: &Path,
     meta: &OfferMeta,
     stream_index: u8,
+    start_offset: u64,
     paused: watch::Receiver<bool>,
     cancelled: watch::Receiver<bool>,
 ) -> io::Result<u64> {
-    send_stream_into(path, meta, stream_index, paused, cancelled, async |_, _| {
-        Ok(())
-    })
+    send_stream_into(
+        path,
+        meta,
+        stream_index,
+        start_offset,
+        paused,
+        cancelled,
+        async |_, _| Ok(()),
+    )
     .await
 }
 
@@ -243,10 +289,12 @@ mod tests {
 
     #[tokio::test]
     async fn send_stream_rejects_a_bad_offer_before_any_io() {
-        // A chunk_len above the cap, a zero chunk_len and an out-of-range
-        // stream index are refused before the file is opened or the chunk
-        // buffer is allocated — the path below does not exist, so any
-        // other behavior would surface as `NotFound` instead.
+        // A chunk_len above the cap, a zero chunk_len, an out-of-range
+        // stream index, an offer size above FILE_MAX_SIZE and a
+        // start_offset above the offered size are refused before the file
+        // is opened or the chunk buffer is allocated — the path below does
+        // not exist, so any other behavior would surface as `NotFound`
+        // instead.
         let path = Path::new("Z:\\definitely\\missing");
         let (_paused_tx, paused) = watch::channel(false);
         let (_cancelled_tx, cancelled) = watch::channel(false);
@@ -258,7 +306,7 @@ mod tests {
             chunk_len: FILE_CHUNK_MAX_LEN + 1,
             streams: FILE_STREAMS,
         };
-        let err = send_stream(path, &over, 0, paused.clone(), cancelled.clone())
+        let err = send_stream(path, &over, 0, 0, paused.clone(), cancelled.clone())
             .await
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidData);
@@ -267,7 +315,7 @@ mod tests {
             chunk_len: 0,
             ..over
         };
-        let err = send_stream(path, &zero, 0, paused.clone(), cancelled.clone())
+        let err = send_stream(path, &zero, 0, 0, paused.clone(), cancelled.clone())
             .await
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidData);
@@ -279,7 +327,28 @@ mod tests {
             streams: 1,
             ..zero
         };
-        let err = send_stream(path, &bad_index, 1, paused, cancelled)
+        let err = send_stream(path, &bad_index, 1, 0, paused.clone(), cancelled.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+
+        // The offer's size itself above the protocol cap (SF-3).
+        let oversize = OfferMeta {
+            size: FILE_MAX_SIZE + 1,
+            ..bad_index
+        };
+        let err = send_stream(path, &oversize, 0, 0, paused.clone(), cancelled.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+
+        // A start_offset above the offered size would wrap the stride
+        // arithmetic into garbage; it is a typed error instead.
+        let ok = OfferMeta {
+            size: 0,
+            ..oversize
+        };
+        let err = send_stream(path, &ok, 0, 1, paused, cancelled)
             .await
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidData);
