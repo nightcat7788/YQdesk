@@ -8,21 +8,26 @@
 //! 等待放在专用的看护线程上，从不占用运行时的异步线程；所有收尾等待都有界。
 
 use std::io::Write as _;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use iroh::endpoint::RecvStream;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use yq_core::clipboard::{read_clipboard_stream, run_clipboard_sync, send_controlled_clipboard};
+use yq_core::file::{Direction, FileEngine, FileEngineConfig, FileEvent};
 use yq_core::input::run_input;
 use yq_core::media::send::{SenderConfig, SenderSnapshot, run_sender};
 use yq_core::platform::Clipboard as _;
 use yq_core::platform::PlatformError;
-use yq_core::protocol::{Codec, ControlMessage, DisplayInfo, RejectReason, permission};
+use yq_core::protocol::{
+    Codec, ControlMessage, DisplayInfo, FEATURE_FILE_TRANSFER, RejectReason, permission,
+};
 use yq_core::ticket::{TICKET_TTL, Ticket, generate_token, new_ticket};
 use yq_core::transport::Incoming;
 use yq_core::transport::controlled::{
@@ -630,6 +635,22 @@ async fn stream(
 /// 剪贴板消息通道的容量：消息小而稀少，16 够缓冲一轮开关。
 const CLIPBOARD_QUEUE: usize = 16;
 
+/// 等对端特性宣告的上界。宣告由握手送上线路、读任务异步记账，这里短轮询
+/// 等它；时值远大于一次往返，特性位开着的会话毫秒级就位。旧构建的对端什
+/// 么也不会宣告，等满上界就照常收场——没有引擎，也没有任何文件答复。
+const FEATURES_WAIT: Duration = Duration::from_secs(5);
+
+/// 特性宣告的轮询周期。
+const FEATURES_POLL: Duration = Duration::from_millis(20);
+
+/// 被控端 File 流交接队列的容量：与核心 uni dispatcher 的 file 队列同款，
+/// 满了就地停流（入站循环的臂负责），不阻塞分派。
+const FILE_STREAM_QUEUE: usize = 16;
+
+/// 引擎事件通道的容量：与引擎测试同款；日志任务随取随走，装满了引擎只丢
+/// 事件不阻塞。
+const FILE_EVENTS_QUEUE: usize = 64;
+
 /// 被控端会话期间输入与剪贴板的接收循环：唯一调
 /// [`ControlledSession::next_incoming`] 的地方。可控制会话先建剪贴板同步的
 /// 三件套（[`WinClipboard`]、两条消息通道、默认关着的开关——开关由主控端的
@@ -685,6 +706,10 @@ async fn incoming_loop(
         drop(control);
         None
     };
+    // 文件传输的三重角色（收文件、答浏览、供文件）都活在这条装配任务里：
+    // 起不起引擎由它按授权与特性宣告决定（[`attach_controlled_files`]）。
+    let (file_streams_tx, file_streams_rx) = mpsc::channel::<RecvStream>(FILE_STREAM_QUEUE);
+    let file_task = tokio::spawn(run_controlled_files(Arc::clone(&session), file_streams_rx));
     loop {
         match session.next_incoming().await {
             Ok(Some(Incoming::Input(recv))) => {
@@ -710,10 +735,13 @@ async fn incoming_loop(
                 }
             }
             Ok(Some(Incoming::File(recv))) => {
-                // 文件流的钩子是 Task 11 的引擎（engine.on_stream(recv)）；在它
-                // 接线前（特性位也还没打开）先就地丢弃：掉落未读完的
-                // RecvStream 即向对端发 STOP，与"未知 kind 停掉"同效。
-                drop(recv);
+                // 流交给文件装配任务（引擎起好后喂 on_stream）。任务已收场
+                // （会话结束/只读会话）或交接队列满时就地停流（STOP）——与
+                // “未知 kind 停掉”同效，绝不阻塞入站循环。
+                if let Err(e) = file_streams_tx.try_send(recv) {
+                    let mut recv = e.into_inner();
+                    let _ = recv.stop(0u32.into());
+                }
             }
             // 连接结束：一条流都不会再来了。
             Ok(None) => break,
@@ -723,6 +751,153 @@ async fn incoming_loop(
             }
         }
     }
+    // 会话收尾：中止文件装配任务，引擎随它丢弃（事件日志任务随通道关闭自
+    // 止）——与剪贴板三件套“随会话收”同一道闸。即便本循环从外面被中止
+    // （收尾超时的兜底），装配任务也会因流通道的发送端随之丢弃而自行退出。
+    file_task.abort();
+}
+
+/// 被控端的文件装配任务：等对端宣告特性位（有界轮询），到位才装配引擎，
+/// 之后一条任务里并跑两路泵——控制订阅 → `on_control`，交接来的 File 流 →
+/// `on_stream`。两条出口都让引擎随任务丢弃：会话收场（入站循环把流通道的
+/// 发送端丢弃、或本任务从外面被中止）与控制广播关闭。
+async fn run_controlled_files(
+    session: Arc<ControlledSession>,
+    mut stream_rx: mpsc::Receiver<RecvStream>,
+) {
+    // 只读会话连答复都不回：这台机器没有授予对方控制权，也就没有授予“动
+    // 文件”的权限；起引擎去拒绝，等于向对方确认授权边界就在这里。与“只
+    // 读会话不开剪贴板”同一语义——什么都不给（核心那边本来也不会给只读
+    // 会话交文件流）。
+    if session.granted() != permission::CONTROL {
+        return;
+    }
+    // 控制订阅先拿（引擎要等宣告，订阅不等）：装配之前到达的文件控制消息
+    // 由广播缓冲着，起好引擎后再喂。
+    let mut control = session.subscribe_control();
+    // 等宣告：有界轮询；等待期间入站循环收场（流通道发送端丢弃）就退出。
+    // 宣告前就到的流先收着（交接队列有界），装配后补喂引擎。
+    let deadline = Instant::now() + FEATURES_WAIT;
+    let mut early = Vec::new();
+    loop {
+        if session.peer_features().has(FEATURE_FILE_TRANSFER) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            tracing::debug!("对端没有宣告文件传输特性位，本会话不起文件引擎");
+            return;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(FEATURES_POLL) => {}
+            recv = stream_rx.recv() => match recv {
+                Some(recv) => early.push(recv),
+                // 入站循环已收场：会话都结束了，不再装配。
+                None => return,
+            },
+        }
+    }
+    // 引擎装配：接收目录按 `file_transfer::receive_dir` 建（通常
+    // %USERPROFILE%\Downloads\YQdesk），浏览根是用户主目录。
+    let cfg = match controlled_file_config() {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            tracing::warn!(error = %error, "接收目录不可用，本会话不起文件引擎");
+            return;
+        }
+    };
+    let Some(engine) = attach_controlled_files(&session, session.granted(), cfg) else {
+        return;
+    };
+    for recv in early {
+        engine.on_stream(recv);
+    }
+    tracing::info!("文件引擎已就绪：收文件、答浏览、供文件");
+    loop {
+        tokio::select! {
+            msg = control.recv() => match msg {
+                Ok(msg) => engine.on_control(&msg),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "控制消息落后了，文件引擎可能错过一条");
+                }
+                Err(_) => break,
+            },
+            recv = stream_rx.recv() => match recv {
+                Some(recv) => engine.on_stream(recv),
+                // 入站循环已收场：引擎随任务丢弃。
+                None => break,
+            },
+        }
+    }
+}
+
+/// 被控端文件引擎的配置：接收目录（Task 10 的 [`crate::file_transfer::
+/// receive_dir`]，不存在就建）、浏览根（用户主目录——对端可以按绝对路径
+/// 点名这台机器上的任何文件，空路径即浏览根，裁决 R-2B-9）。授予位由
+/// [`attach_controlled_files`] 按会话的实际授予填写，这里不预填。
+fn controlled_file_config() -> std::io::Result<FileEngineConfig> {
+    let home = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "%USERPROFILE% 未设置"))?;
+    Ok(FileEngineConfig {
+        receive_dir: crate::file_transfer::receive_dir()?,
+        browse_root: home,
+        granted_control: false,
+    })
+}
+
+/// 被控端文件引擎的最小纯装配——授权边界在这一道（裁决 R-2B-4）：会话没
+/// 有授予 CONTROL（只读会话），或对端没有宣告 `FEATURE_FILE_TRANSFER`（旧
+/// 构建），就压根不起引擎。收文件、答浏览、供文件三重角色都不存在，对端
+/// 发来的文件控制消息没有任何消费者，一个答复都不会有。引擎自己的构造闸
+/// （[`FileEngine::new`] 认配置里的授予位）再挡一遍：绕开装配、直接构造的
+/// 调用方（今日之外的接线）也起不出 lesser 会话的引擎。
+///
+/// “纯”指它自己不做文件系统与网络动作：接收目录与浏览根由调用方配好（产
+/// 品走 [`controlled_file_config`]）。装配顺带起一条事件日志任务——被控端
+/// 没有界面，引擎的事件就地记进 tracing（只记文件名与传输状态，从不记本
+/// 机绝对路径）；引擎丢弃（会话结束）后发送端关闭，任务自止。要在运行时
+/// 上下文里调用（内部 `tokio::spawn`）。
+pub fn attach_controlled_files(
+    session: &Arc<ControlledSession>,
+    granted: u8,
+    mut cfg: FileEngineConfig,
+) -> Option<Arc<FileEngine>> {
+    cfg.granted_control = granted == permission::CONTROL;
+    if !cfg.granted_control || !session.peer_features().has(FEATURE_FILE_TRANSFER) {
+        return None;
+    }
+    let (events_tx, mut events_rx) = mpsc::channel(FILE_EVENTS_QUEUE);
+    // FileTransport 实现在 `Arc<ControlledSession>` 上（不是会话本身），所以
+    // 这里同引擎测试一样再包一层 Arc 交出去。
+    let engine = match FileEngine::new(
+        Arc::new(Arc::clone(session)),
+        session.peer_features(),
+        cfg,
+        events_tx,
+    ) {
+        Ok(engine) => engine,
+        Err(error) => {
+            tracing::warn!(error = %error, "文件引擎没有起来");
+            return None;
+        }
+    };
+    tokio::spawn(async move {
+        while let Some(event) = events_rx.recv().await {
+            match event {
+                FileEvent::Update(view) => {
+                    if view.dir == Direction::Recv {
+                        tracing::info!(name = %view.name, state = ?view.state, "收到的文件");
+                    } else {
+                        tracing::debug!(name = %view.name, state = ?view.state, "发出的文件");
+                    }
+                }
+                FileEvent::Listing(_) => tracing::debug!("目录列表已答复"),
+                FileEvent::OpResult { .. } => tracing::debug!("文件操作已答复"),
+                FileEvent::Notice(_) => tracing::debug!("文件传输提示"),
+            }
+        }
+    });
+    Some(engine)
 }
 
 /// 挂起直到发送管线的 `running` 翻成 false（管线放弃或已停止）。

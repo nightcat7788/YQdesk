@@ -183,8 +183,10 @@ fn attach_controller(session: &Arc<ControllerSession>, receive_dir: PathBuf) -> 
     let cfg = FileEngineConfig {
         receive_dir: receive_dir.clone(),
         browse_root: receive_dir,
+        granted_control: true,
     };
-    let engine = FileEngine::new(Arc::new(Arc::clone(session)), peer, cfg, events_tx);
+    let engine = FileEngine::new(Arc::new(Arc::clone(session)), peer, cfg, events_tx)
+        .expect("引擎在 CONTROL 授予下必须启动");
     let seen = Arc::new(Mutex::new(Vec::new()));
     let mut pumps = Vec::new();
     // 控制泵：订阅到的每条消息先记账再喂引擎。
@@ -225,8 +227,10 @@ fn attach_controlled(session: &Arc<ControlledSession>, receive_dir: PathBuf) -> 
     let cfg = FileEngineConfig {
         receive_dir: receive_dir.clone(),
         browse_root: receive_dir,
+        granted_control: true,
     };
-    let engine = FileEngine::new(Arc::new(Arc::clone(session)), peer, cfg, events_tx);
+    let engine = FileEngine::new(Arc::new(Arc::clone(session)), peer, cfg, events_tx)
+        .expect("引擎在 CONTROL 授予下必须启动");
     let seen = Arc::new(Mutex::new(Vec::new()));
     let mut pumps = Vec::new();
     // 控制泵：订阅到的每条消息先记账再喂引擎。
@@ -377,9 +381,13 @@ async fn an_offer_without_the_feature_is_refused_locally() {
         FileEngineConfig {
             receive_dir: scratch.path().to_path_buf(),
             browse_root: scratch.path().to_path_buf(),
+            // 本测试隔离的是对端特性位这道闸；授予闸按 CONTROL 配置让引擎
+            // 起得来，两者互不掺和。
+            granted_control: true,
         },
         events_tx,
-    );
+    )
+    .expect("引擎在 CONTROL 授予下必须启动");
     let mut sub = controlled.subscribe_control();
     let res = tokio::time::timeout(Duration::from_secs(2), engine.offer(path))
         .await

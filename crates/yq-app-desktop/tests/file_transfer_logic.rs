@@ -27,3 +27,368 @@ fn the_receive_dir_follows_the_override() {
         None
     );
 }
+
+// ===== Task 11：被控端装配（attach_controlled_files）=====
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tempfile::tempdir;
+use tokio::sync::mpsc;
+use yq_app_desktop::controlled::attach_controlled_files;
+use yq_core::file::{FileEngine, FileEngineConfig, FileEvent, TransferState};
+use yq_core::protocol::{ControlMessage, FEATURE_FILE_TRANSFER, permission};
+use yq_core::testutil::connected_pair_with_permission;
+use yq_core::transport::Incoming;
+use yq_core::transport::controlled::ControlledSession;
+use yq_core::transport::controller::ControllerSession;
+
+/// 被控端装配测试里引擎的配置：接收目录与浏览根都落在调用方给的目录
+/// （临时目录）里，绝不碰真实的 Downloads 与用户主目录；授予位由装配函数
+/// 按传入的授予填写。
+fn test_cfg(dir: &std::path::Path) -> FileEngineConfig {
+    FileEngineConfig {
+        receive_dir: dir.to_path_buf(),
+        browse_root: dir.to_path_buf(),
+        granted_control: false,
+    }
+}
+
+/// 双方手工宣告特性位并轮询等两端都记到账：`Features` 由会话的读任务记账、
+/// 不进订阅广播（yq-core 引擎测试的 feature_pair 同款做法）。
+async fn announce_file_feature(
+    controlled: &Arc<ControlledSession>,
+    controller: &Arc<ControllerSession>,
+) {
+    ControllerSession::send_control(
+        controller,
+        ControlMessage::Features {
+            flags: FEATURE_FILE_TRANSFER,
+        },
+    )
+    .await
+    .unwrap();
+    ControlledSession::send_control(
+        controlled,
+        ControlMessage::Features {
+            flags: FEATURE_FILE_TRANSFER,
+        },
+    )
+    .await
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let both = controlled.peer_features().has(FEATURE_FILE_TRANSFER)
+            && controller.peer_features().has(FEATURE_FILE_TRANSFER);
+        if both {
+            break;
+        }
+        assert!(Instant::now() < deadline, "特性宣告没有在两端记到账");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// 主控端一侧装配的返回：引擎、途经消息记录、事件流与两个泵任务的句柄。
+type ControllerAttached = (
+    Arc<FileEngine>,
+    Arc<Mutex<Vec<ControlMessage>>>,
+    mpsc::Receiver<FileEvent>,
+    Vec<tokio::task::JoinHandle<()>>,
+);
+
+/// 主控端一侧的引擎装配（与 yq-core 引擎测试的 attach_controller 同形）：
+/// 控制订阅泵 → `on_control`（途经消息记入 seen）、`next_file_stream` →
+/// `on_stream`。返回引擎、途经消息记录、事件流与泵句柄。
+fn attach_controller_files(
+    session: &Arc<ControllerSession>,
+    receive_dir: &std::path::Path,
+) -> ControllerAttached {
+    let (events_tx, events_rx) = mpsc::channel(64);
+    let cfg = FileEngineConfig {
+        receive_dir: receive_dir.to_path_buf(),
+        browse_root: receive_dir.to_path_buf(),
+        granted_control: true,
+    };
+    let engine = FileEngine::new(
+        Arc::new(Arc::clone(session)),
+        session.peer_features(),
+        cfg,
+        events_tx,
+    )
+    .expect("主控端引擎在 CONTROL 授予下必须启动");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut pumps = Vec::new();
+    // 控制泵：订阅到的每条消息先记账再喂引擎。
+    let mut sub = session.subscribe_control();
+    let pump_engine = Arc::clone(&engine);
+    let pump_seen = Arc::clone(&seen);
+    pumps.push(tokio::spawn(async move {
+        loop {
+            match sub.recv().await {
+                Ok(msg) => {
+                    pump_seen.lock().unwrap().push(msg.clone());
+                    pump_engine.on_control(&msg);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            }
+        }
+    }));
+    // 流泵：钩子交来的每条 File 流喂引擎。
+    let stream_session = Arc::clone(session);
+    let stream_engine = Arc::clone(&engine);
+    pumps.push(tokio::spawn(async move {
+        while let Ok(Some(recv)) =
+            tokio::time::timeout(Duration::from_secs(30), stream_session.next_file_stream()).await
+        {
+            stream_engine.on_stream(recv);
+        }
+    }));
+    (engine, seen, events_rx, pumps)
+}
+
+/// 被控端的两条接线泵（与 controlled.rs 的接线臂同形）：控制订阅 →
+/// `on_control`、`next_incoming` 的 `Incoming::File` 臂 → `on_stream`。
+/// 返回泵句柄（测试收尾时中止——它们握着会话的 Arc）。
+fn spawn_controlled_pumps(
+    session: &Arc<ControlledSession>,
+    engine: &Arc<FileEngine>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut pumps = Vec::new();
+    let mut sub = session.subscribe_control();
+    let pump_engine = Arc::clone(engine);
+    pumps.push(tokio::spawn(async move {
+        loop {
+            match sub.recv().await {
+                Ok(msg) => pump_engine.on_control(&msg),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            }
+        }
+    }));
+    let stream_session = Arc::clone(session);
+    let stream_engine = Arc::clone(engine);
+    pumps.push(tokio::spawn(async move {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(30), stream_session.next_incoming())
+                .await
+            {
+                Ok(Ok(Some(Incoming::File(recv)))) => stream_engine.on_stream(recv),
+                Ok(Ok(Some(_))) => continue,
+                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
+            }
+        }
+    }));
+    pumps
+}
+
+/// 等事件流里谓词命中的事件（整体限时）。
+async fn wait_event(
+    events: &mut mpsc::Receiver<FileEvent>,
+    secs: u64,
+    what: &str,
+    pred: impl Fn(&FileEvent) -> bool,
+) -> FileEvent {
+    tokio::time::timeout(Duration::from_secs(secs), async {
+        loop {
+            let event = events.recv().await.expect("事件通道在等待中关闭");
+            if pred(&event) {
+                return event;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("等{what}超时"))
+}
+
+/// 轮询途经消息记录，直到谓词命中（整体限时）；返回命中的克隆。
+async fn wait_seen(
+    seen: &Arc<Mutex<Vec<ControlMessage>>>,
+    secs: u64,
+    pred: impl Fn(&ControlMessage) -> bool,
+) -> ControlMessage {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        {
+            let guard = seen.lock().unwrap();
+            if let Some(msg) = guard.iter().find(|m| pred(m)) {
+                return msg.clone();
+            }
+        }
+        assert!(Instant::now() < deadline, "等对端消息超时");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// 轮询一侧 snapshot，直到名字为 `name` 的传输到达 `state`（整体限时）。
+async fn wait_named_state(engine: &Arc<FileEngine>, name: &str, state: TransferState, secs: u64) {
+    tokio::time::timeout(Duration::from_secs(secs), async {
+        loop {
+            let hit = engine
+                .snapshot()
+                .iter()
+                .any(|v| v.name == name && v.state == state);
+            if hit {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("等{name}到 {state:?} 超时"));
+}
+
+/// 限时订阅：`secs` 内一条消息都不该来（来了就把它的原文摆进失败信息）。
+async fn assert_quiet(
+    sub: &mut tokio::sync::broadcast::Receiver<ControlMessage>,
+    secs: u64,
+    what: &str,
+) {
+    if let Ok(msg) = tokio::time::timeout(Duration::from_secs(secs), sub.recv()).await {
+        panic!("{what}: 收到了 {msg:?}");
+    }
+}
+
+/// granted == CONTROL、双方宣告特性位：controller 引擎 browse(tempdir 里的
+/// 路径) → 收到 FileListing；pull(该文件) → 收到 FileOffer → 传输完成，文
+/// 件落地。
+#[tokio::test]
+async fn a_controlled_session_answers_browse_and_pull() {
+    let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
+    announce_file_feature(&controlled, &controller).await;
+
+    // 被控端供文件与浏览的根（临时目录）；主控端的接收目录另用一间。
+    let served = tempdir().unwrap();
+    let recv = tempdir().unwrap();
+    let docs = served.path().join("docs");
+    std::fs::create_dir(&docs).unwrap();
+    let src = b"hello from the controlled side";
+    std::fs::write(docs.join("hello.txt"), src).unwrap();
+
+    // 装配（纯函数，真会话）：CONTROL + 特性位 → 引擎在。
+    let engine = attach_controlled_files(&controlled, permission::CONTROL, test_cfg(served.path()))
+        .expect("granted CONTROL 且对端宣告了特性位，必须起引擎");
+    let pumps = spawn_controlled_pumps(&controlled, &engine);
+    let (c_engine, c_seen, mut c_events, c_pumps) =
+        attach_controller_files(&controller, recv.path());
+
+    // browse：临时目录里的路径 → FileListing，条目里有 hello.txt。
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        c_engine.browse(docs.to_string_lossy().to_string()),
+    )
+    .await
+    .expect("browse 超时")
+    .unwrap();
+    let listing = wait_event(&mut c_events, 5, "FileListing", |event| {
+        matches!(event, FileEvent::Listing(_))
+    })
+    .await;
+    let FileEvent::Listing(listing) = listing else {
+        panic!("等来的是别的");
+    };
+    assert!(
+        listing
+            .entries
+            .iter()
+            .any(|entry| entry.name == "hello.txt"),
+        "目录列表里没有 hello.txt：{:?}",
+        listing.entries
+    );
+
+    // pull：收到 FileOffer，传输完成，文件落地且逐字节相等。
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        c_engine.pull(docs.join("hello.txt").to_string_lossy().to_string()),
+    )
+    .await
+    .expect("pull 超时")
+    .unwrap();
+    wait_seen(
+        &c_seen,
+        5,
+        |m| matches!(m, ControlMessage::FileOffer { name, .. } if name.as_str() == "hello.txt"),
+    )
+    .await;
+    wait_named_state(&c_engine, "hello.txt", TransferState::Done, 15).await;
+    wait_named_state(&engine, "hello.txt", TransferState::Done, 15).await;
+    assert_eq!(std::fs::read(recv.path().join("hello.txt")).unwrap(), src);
+
+    for pump in pumps.iter().chain(c_pumps.iter()) {
+        pump.abort();
+    }
+}
+
+/// granted == VIEW 的对：同样的 pull 请求没有任何答复（1 s 内订阅不到
+/// FileOffer/FileOpResult），接收目录无新文件。
+#[tokio::test]
+async fn a_view_only_session_starts_no_engine() {
+    let (controlled, controller) = connected_pair_with_permission(permission::VIEW).await;
+    announce_file_feature(&controlled, &controller).await;
+
+    let served = tempdir().unwrap();
+    let recv = tempdir().unwrap();
+    std::fs::write(served.path().join("hello.txt"), b"hello").unwrap();
+
+    // 只读会话：装配返回 None——引擎不存在，自然没有任何答复。
+    assert!(
+        attach_controlled_files(&controlled, permission::VIEW, test_cfg(served.path())).is_none(),
+        "只读会话不能起文件引擎"
+    );
+
+    // 主控端发同样的 pull 请求；被控端静默。
+    let (c_engine, _c_seen, _c_events, c_pumps) = attach_controller_files(&controller, recv.path());
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        c_engine.pull(
+            served
+                .path()
+                .join("hello.txt")
+                .to_string_lossy()
+                .to_string(),
+        ),
+    )
+    .await
+    .expect("pull 超时")
+    .unwrap();
+    let mut sub = controller.subscribe_control();
+    assert_quiet(&mut sub, 1, "只读会话答了文件请求").await;
+    // 接收目录无新文件。
+    assert_eq!(
+        recv.path().read_dir().unwrap().count(),
+        0,
+        "只读会话的 pull 让接收目录多了文件"
+    );
+
+    for pump in c_pumps.iter() {
+        pump.abort();
+    }
+}
+
+/// 不宣告特性位的 CONTROL 对：FileBrowse 无答复。
+#[tokio::test]
+async fn a_session_without_the_feature_starts_no_engine() {
+    let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
+    // 不发 Features。
+
+    let served = tempdir().unwrap();
+    assert!(
+        attach_controlled_files(&controlled, permission::CONTROL, test_cfg(served.path()))
+            .is_none(),
+        "对端没宣告特性位也不能起文件引擎"
+    );
+
+    // 主控端直接发一条 FileBrowse（引擎自己的特性闸会就地拒发，所以要绕过
+    // 引擎、走会话的显式固有路径）。
+    ControllerSession::send_control(
+        &controller,
+        ControlMessage::FileBrowse {
+            request_id: 7,
+            path: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut sub = controller.subscribe_control();
+    assert_quiet(&mut sub, 1, "没宣告特性位的被控端答了浏览").await;
+}

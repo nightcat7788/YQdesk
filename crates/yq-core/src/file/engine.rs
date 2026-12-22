@@ -190,14 +190,24 @@ pub enum FileEvent {
 pub struct FileEngineConfig {
     pub receive_dir: PathBuf,
     pub browse_root: PathBuf,
+    /// The authorization gate made structural (ruling R-2B-4): whether this
+    /// end's session carries the CONTROL grant. The engine refuses to start
+    /// without it — `FileEngine::new` answers [`FileError::GrantDenied`] —
+    /// so a lesser session cannot construct a working engine at all. (The
+    /// peer's feature bit stays the per-path gate; the grant is the
+    /// constructor's.)
+    pub granted_control: bool,
 }
 
 /// Why an engine call failed locally: the feature is off on the peer, the
-/// connection is gone, the disk refused, or the peer refused the transfer.
+/// grant is missing, the connection is gone, the disk refused, or the peer
+/// refused the transfer.
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {
     #[error("the peer has not announced the file-transfer feature")]
     FeatureOff,
+    #[error("this session was not granted CONTROL; the file engine refuses to start")]
+    GrantDenied,
     #[error("the connection is closed")]
     Closed,
     #[error(transparent)]
@@ -292,12 +302,19 @@ pub struct FileEngine {
 }
 
 impl FileEngine {
+    /// Builds the engine. R-2B-4's grant gate lives here: a config without
+    /// the CONTROL grant refuses construction, so no wiring — today's or a
+    /// future one — can start an engine for a lesser session.
     pub fn new(
         transport: Arc<dyn FileTransport>,
         peer: PeerFeatures,
         cfg: FileEngineConfig,
         events: mpsc::Sender<FileEvent>,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, FileError> {
+        if !cfg.granted_control {
+            debug!("no file engine: this session was not granted CONTROL");
+            return Err(FileError::GrantDenied);
+        }
         let engine = Arc::new(Self {
             transport,
             peer,
@@ -312,7 +329,7 @@ impl FileEngine {
             self_weak: OnceLock::new(),
         });
         let _ = engine.self_weak.set(Arc::downgrade(&engine));
-        engine
+        Ok(engine)
     }
 
     /// Offers one local file: hash it, register the transfer, send the
