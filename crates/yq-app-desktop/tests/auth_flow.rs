@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::PoisonError;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use iroh::{EndpointAddr, SecretKey};
@@ -15,6 +16,7 @@ use tempfile::tempdir;
 use tokio::time::timeout;
 
 use yq_app_desktop::auth_ui;
+use yq_app_desktop::controlled;
 use yq_app_desktop::controller::{TargetKind, classify_target};
 use yq_app_desktop::settings_ui;
 use yq_app_desktop::settings_ui::{DirectoryHandle, PresenceEvent};
@@ -27,9 +29,12 @@ use yq_core::settings::{
 use yq_core::ticket::new_ticket;
 use yq_core::transport::controlled::PasswordAttemptError;
 use yq_core::transport::controlled::{
-    AcceptOutcome, TicketTokens, VideoOffer, accept_controller_auth_within,
+    AcceptOutcome, AuthHooks, ConnectRequest, Decision, TicketTokens, VideoOffer,
+    accept_controller_auth_within,
 };
-use yq_core::transport::controller::{ConnectError, connect_controller_within};
+use yq_core::transport::controller::{
+    ConnectError, PasswordInput, connect_controller_addr, connect_controller_within,
+};
 use yq_core::transport::{EndpointConfig, build_endpoint};
 
 /// 证明应答测试的 30 s 外界（`auth_handshake` 的 ARGON_BOUND 同值）：debug
@@ -77,13 +82,14 @@ fn empty_limiter() -> RateLimiterState {
     RateLimiterState::default()
 }
 
-/// 装一个验证器：临时码 + 可选固定密码 + 限流落盘到给定目录。
+/// 装一个验证器：临时码 + 可选固定密码 + 限流落盘到给定目录（既有测试的
+/// 装配都是单步模式：证明过即授予，不要求弹窗——Task 11 的 dual 参数）。
 fn verifier_for(
     auth: &Arc<auth_ui::AuthState>,
     fixed: Option<PasswordRecord>,
     dir: &Path,
 ) -> Arc<dyn yq_core::transport::controlled::PasswordVerifier> {
-    auth_ui::password_verifier(Arc::clone(auth), fixed, dir.to_path_buf())
+    auth_ui::password_verifier(Arc::clone(auth), fixed, dir.to_path_buf(), false)
 }
 
 /// 按核心 Task 2 的构造算一份证明（controller = 主控端，controlled = 本机）。
@@ -934,4 +940,779 @@ async fn auto_accept_grants_only_with_a_ticket() {
     })
     .await
     .expect("F1 回归测试没有在外界内完成");
+}
+
+// ===========================================================================
+// Task 11：设置 › 安全（auth_mode 三布尔 + 换新策略）、访问密码的记录落盘、
+// 可信设备名单与提示的信任复选框、双重验证的装配。全部无头：临时目录、
+// 回环端点、假目录、每个 await 有界。
+// ===========================================================================
+
+/// 安全设置的三档模式与换新策略存/读（settings.json + password.json 同
+/// Task 10 的服务器地址与注册码走同一个 store）：默认值、存读一致、
+/// save_security 不动同 store 里的网络字段，也不丢已设的访问密码记录。
+#[test]
+fn security_settings_round_trip() {
+    let dir = tempdir().expect("测试：临时目录");
+    let settings = SettingsStore::open(dir.path()).expect("测试：打开设置存储");
+    let passwords = PasswordStoreFile::open(dir.path()).expect("测试：打开 password 存储");
+
+    // 全新存储的默认：验证码连接与免密连接开着、双重验证关着、每次被控后
+    // 换新（serde 默认与 SettingsFile::default 同值——旧 settings.json 没
+    // 有这些字段，读出来就是今天的装配行为）。
+    let defaults = settings_ui::load_security(&settings, &passwords);
+    assert!(defaults.code, "默认：验证码连接开着");
+    assert!(defaults.prompt, "默认：免密连接开着");
+    assert!(!defaults.dual, "默认：双重验证关着");
+    assert_eq!(defaults.refresh, CodeRefresh::AfterSession);
+
+    // Task 10 的设置 › 网络：同一个 store 先存服务器地址与注册码。
+    settings_ui::save_network(&settings, "http://192.168.1.10:8710", "reg-code-9")
+        .expect("测试：保存网络设置");
+    // 已设的访问密码记录（save_security 之后必须原样保留）。
+    let fixed = PasswordRecord::new_fixed(FIXED_CODE).expect("测试：固定密码记录");
+    let fixed_salt = fixed.salt;
+    PasswordStoreFile::open(dir.path())
+        .expect("测试：打开 password 存储")
+        .save(&PasswordFile {
+            fixed: Some(fixed),
+            refresh: Some(CodeRefresh::Never),
+        })
+        .expect("测试：保存 password 存储");
+
+    // 安全设置存/读一致。
+    let saved = settings_ui::SecuritySettings {
+        code: false,
+        prompt: true,
+        dual: true,
+        refresh: CodeRefresh::Daily,
+    };
+    settings_ui::save_security(&settings, &passwords, saved.clone()).expect("测试：保存安全设置");
+    let loaded = settings_ui::load_security(&settings, &passwords);
+    assert_eq!(loaded, saved, "安全设置必须原样读回");
+    assert_eq!(
+        PasswordStoreFile::open(dir.path())
+            .expect("测试：重开 password 存储")
+            .load()
+            .expect("测试：读回 password.json")
+            .refresh,
+        Some(CodeRefresh::Daily),
+        "换新策略的单一事实源在 password.json"
+    );
+
+    // 同一个 store 里的网络字段原样（读回）。
+    let file = settings.load().expect("测试：读回 settings.json");
+    assert_eq!(file.server_url, "http://192.168.1.10:8710");
+    assert_eq!(file.registration_code, "reg-code-9");
+
+    // 已设的访问密码记录在 save_security 之后原样（按公开的盐比，不比 `==`）。
+    let kept = PasswordStoreFile::open(dir.path())
+        .expect("测试：重开 password 存储")
+        .load()
+        .expect("测试：读回 password.json")
+        .fixed
+        .expect("访问密码记录不得被 save_security 丢掉");
+    assert_eq!(kept.salt, fixed_salt, "记录被换新了：save_security 越权");
+}
+
+/// 双重验证（dual）：答对验证码的连接仍收到 `Authorizing`——提示回调被调，
+/// 同意才 `Welcome`；提示拒绝则整条连接按拒绝收场（两步缺一不可）。
+#[tokio::test]
+async fn dual_mode_requires_both_steps() {
+    timeout(ARGON_BOUND, async {
+        let dir = tempdir().expect("测试：临时目录");
+        // 一对回环端点跑两轮：验证器转录绑定的是这头被控端的真 id
+        // （`controlled.addr.id`，产品装配喂的就是它）。
+        let (controlled, peer) = f1_ends().await;
+        let (code, record) = auth_ui::generate_temp_code().expect("测试：生成临时验证码");
+        let auth = Arc::new(auth_ui::AuthState::new(
+            record,
+            code,
+            empty_limiter(),
+            controlled.addr.id,
+            now_unix_ms(),
+        ));
+        // 明文只进拨号载体（PasswordInput 的 Debug 打 <redacted>），不进消息。
+        let temp_plain = read_temp_code(&auth);
+        let verifier =
+            auth_ui::password_verifier(Arc::clone(&auth), None, dir.path().to_path_buf(), true);
+        let trusted = Arc::new(TrustedDevices::open(dir.path()).expect("测试：可信名单"));
+        let grace = Arc::new(GraceTrust::new());
+        let security = settings_ui::SecuritySettings {
+            code: true,
+            prompt: true,
+            dual: true,
+            refresh: CodeRefresh::AfterSession,
+        };
+        let trust_flag = Arc::new(AtomicBool::new(false));
+        let caps = Capabilities {
+            codecs: vec![Codec::H264.as_u8()],
+            max_width: 3840,
+            max_height: 2160,
+        };
+        let prompts = Arc::new(AtomicUsize::new(0));
+
+        // —— 第一轮：验证码答对 + 提示同意 → 会话，控制器看到 Authorizing ——
+        {
+            let prompts_round = Arc::clone(&prompts);
+            let consents = Arc::new(AtomicBool::new(true));
+            let hooks = controlled::build_security_hooks(
+                &security,
+                auth_ui::trusted_closure(Arc::clone(&trusted), Arc::clone(&grace)),
+                Some(Arc::clone(&verifier)),
+                dir.path().to_path_buf(),
+                Arc::clone(&trust_flag),
+                move |_request: ConnectRequest| {
+                    prompts_round.fetch_add(1, Ordering::Relaxed);
+                    let consent = consents.load(Ordering::Relaxed);
+                    Box::pin(async move {
+                        if consent {
+                            Decision::Allow(permission::CONTROL)
+                        } else {
+                            Decision::Reject(RejectReason::Unauthorized)
+                        }
+                    })
+                        as std::pin::Pin<Box<dyn std::future::Future<Output = Decision> + Send>>
+                },
+            );
+            let tokens = TicketTokens::default();
+            let accept = {
+                let controlled = controlled.clone();
+                tokio::spawn(async move {
+                    accept_controller_auth_within(
+                        &controlled,
+                        f1_offer(),
+                        false,
+                        tokens,
+                        hooks,
+                        LADDER_BOUND,
+                        LADDER_BOUND,
+                        our_features(),
+                    )
+                    .await
+                })
+            };
+            let authorizing = Arc::new(AtomicUsize::new(0));
+            let auth_count = Arc::clone(&authorizing);
+            let password = PasswordInput::new(temp_plain.clone());
+            let session = timeout(
+                DIAL_BOUND,
+                connect_controller_addr(
+                    &peer,
+                    &controlled.addr,
+                    caps.clone(),
+                    permission::CONTROL,
+                    None,
+                    Some(&password),
+                    move || {
+                        auth_count.fetch_add(1, Ordering::Relaxed);
+                    },
+                    our_features(),
+                ),
+            )
+            .await
+            .expect("拨号没有在界内完成")
+            .expect("测试：双重验证（同意）的连接失败");
+            assert_eq!(
+                session.permission(),
+                permission::CONTROL,
+                "同意后的会话授予所请求的权限"
+            );
+            let outcome = accept
+                .await
+                .expect("测试：接受任务 panic 了")
+                .expect("测试：接受回合失败");
+            assert!(
+                matches!(outcome, AcceptOutcome::Session(_)),
+                "双重验证（同意）必须给出会话，实际 {outcome:?}"
+            );
+            assert_eq!(
+                prompts.load(Ordering::Relaxed),
+                1,
+                "dual 必须在验证码答对之后仍调用提示回调"
+            );
+            assert!(
+                authorizing.load(Ordering::Relaxed) >= 1,
+                "控制器必须看到 Authorizing（验证码答对也要先过弹窗）"
+            );
+        }
+
+        // —— 第二轮：验证码答对 + 提示拒绝 → 整条连接按拒绝收场 ——
+        {
+            let prompts_round = Arc::clone(&prompts);
+            let consents = Arc::new(AtomicBool::new(false));
+            let hooks = controlled::build_security_hooks(
+                &security,
+                auth_ui::trusted_closure(Arc::clone(&trusted), Arc::clone(&grace)),
+                Some(Arc::clone(&verifier)),
+                dir.path().to_path_buf(),
+                Arc::clone(&trust_flag),
+                move |_request: ConnectRequest| {
+                    prompts_round.fetch_add(1, Ordering::Relaxed);
+                    let consent = consents.load(Ordering::Relaxed);
+                    Box::pin(async move {
+                        if consent {
+                            Decision::Allow(permission::CONTROL)
+                        } else {
+                            Decision::Reject(RejectReason::Unauthorized)
+                        }
+                    })
+                        as std::pin::Pin<Box<dyn std::future::Future<Output = Decision> + Send>>
+                },
+            );
+            let tokens = TicketTokens::default();
+            let accept = {
+                let controlled = controlled.clone();
+                tokio::spawn(async move {
+                    accept_controller_auth_within(
+                        &controlled,
+                        f1_offer(),
+                        false,
+                        tokens,
+                        hooks,
+                        LADDER_BOUND,
+                        LADDER_BOUND,
+                        our_features(),
+                    )
+                    .await
+                })
+            };
+            let password = PasswordInput::new(temp_plain.clone());
+            let dial = timeout(
+                DIAL_BOUND,
+                connect_controller_addr(
+                    &peer,
+                    &controlled.addr,
+                    caps.clone(),
+                    permission::CONTROL,
+                    None,
+                    Some(&password),
+                    || {},
+                    our_features(),
+                ),
+            )
+            .await
+            .expect("拨号没有在界内完成");
+            assert!(
+                matches!(
+                    dial,
+                    Err(ConnectError::Rejected(RejectReason::Unauthorized))
+                ),
+                "验证码答对、提示拒绝：整条连接必须按拒绝收场，实际 {dial:?}"
+            );
+            let outcome = accept
+                .await
+                .expect("测试：接受任务 panic 了")
+                .expect("测试：接受回合失败");
+            assert!(
+                matches!(outcome, AcceptOutcome::Rejected(RejectReason::Unauthorized)),
+                "被控端必须按拒绝收尾，实际 {outcome:?}"
+            );
+        }
+        assert_eq!(
+            prompts.load(Ordering::Relaxed),
+            2,
+            "两轮各调一次提示回调，一次都不能少"
+        );
+    })
+    .await
+    .expect("双重验证的两轮没有在外界内完成");
+}
+
+/// 提示同意 + 勾选信任 → 名单多一条、permission = 实际授予的（请求控制、
+/// 仅答观看 → 存的是钳制后的 VIEW）；不勾 → 不进名单。
+#[tokio::test]
+async fn trust_checkbox_adds_the_peer() {
+    // 免密连接开着、验证码连接关着：陌生对端直达提示档（有码时错码的对端
+    // 在挑战档就被拒，到不了提示——那是 Task 4 的既有行为）。
+    let dir = tempdir().expect("测试：临时目录");
+    let trusted = Arc::new(TrustedDevices::open(dir.path()).expect("测试：可信名单"));
+    let grace = Arc::new(GraceTrust::new());
+    let security = settings_ui::SecuritySettings {
+        code: false,
+        prompt: true,
+        dual: false,
+        refresh: CodeRefresh::AfterSession,
+    };
+    let trust_flag = Arc::new(AtomicBool::new(false));
+    let caps = Capabilities {
+        codecs: vec![Codec::H264.as_u8()],
+        max_width: 3840,
+        max_height: 2160,
+    };
+
+    // 一轮：对端拨号（无票据无码），提示按勾选与答案作答，返回（会话，
+    // 拨号端的节点 id——信任按它记；会话的 remote_id 是被控端那一头）。
+    async fn prompt_round(
+        security: &settings_ui::SecuritySettings,
+        trusted: &Arc<TrustedDevices>,
+        grace: &Arc<GraceTrust>,
+        store_dir: PathBuf,
+        trust_flag: &Arc<AtomicBool>,
+        caps: &Capabilities,
+        answer: Decision,
+    ) -> (
+        yq_core::transport::controller::ControllerSession,
+        iroh::EndpointId,
+    ) {
+        let (controlled, peer) = f1_ends().await;
+        let dialer = peer.addr.id;
+        let trust = Arc::clone(trust_flag);
+        let answer = answer.clone();
+        let hooks = controlled::build_security_hooks(
+            security,
+            auth_ui::trusted_closure(Arc::clone(trusted), Arc::clone(grace)),
+            None,
+            store_dir,
+            Arc::clone(&trust),
+            move |_request: ConnectRequest| {
+                // 复选框先勾上（on_trust_changed 的镜像），再答。
+                trust.store(true, Ordering::Relaxed);
+                let answer = answer.clone();
+                Box::pin(async move { answer })
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = Decision> + Send>>
+            },
+        );
+        let tokens = TicketTokens::default();
+        let accept = {
+            let controlled = controlled.clone();
+            tokio::spawn(async move {
+                accept_controller_auth_within(
+                    &controlled,
+                    f1_offer(),
+                    false,
+                    tokens,
+                    hooks,
+                    LADDER_BOUND,
+                    LADDER_BOUND,
+                    our_features(),
+                )
+                .await
+            })
+        };
+        let session = timeout(
+            DIAL_BOUND,
+            connect_controller_addr(
+                &peer,
+                &controlled.addr,
+                caps.clone(),
+                permission::CONTROL,
+                None,
+                None,
+                || {},
+                our_features(),
+            ),
+        )
+        .await
+        .expect("拨号没有在界内完成")
+        .expect("测试：提示同意后的连接失败");
+        let _ = accept.await.expect("测试：接受任务 panic 了");
+        (session, dialer)
+    }
+
+    // 对端 A：勾选 + 允许控制 → 存 CONTROL（= 实际授予的）。
+    {
+        let (session, dialer) = prompt_round(
+            &security,
+            &trusted,
+            &grace,
+            dir.path().to_path_buf(),
+            &trust_flag,
+            &caps,
+            Decision::Allow(permission::CONTROL),
+        )
+        .await;
+        assert_eq!(
+            session.permission(),
+            permission::CONTROL,
+            "实际授予的必须就是存的"
+        );
+        let list = trusted.list().expect("测试：读名单");
+        assert_eq!(list.len(), 1, "勾选 + 同意必须把对端加进名单");
+        let key_json = serde_json::to_string(&dialer).expect("测试：序列化对端 id");
+        assert_eq!(list[0].0, key_json, "名单必须按节点公钥记");
+        assert_eq!(list[0].1.permission, permission::CONTROL);
+    }
+    // 对端 B：勾选 + 仅允许观看（对端请求的是控制）→ 实际授予 VIEW，存 VIEW。
+    {
+        let (session, dialer) = prompt_round(
+            &security,
+            &trusted,
+            &grace,
+            dir.path().to_path_buf(),
+            &trust_flag,
+            &caps,
+            Decision::Allow(permission::VIEW),
+        )
+        .await;
+        assert_eq!(
+            session.permission(),
+            permission::VIEW,
+            "请求控制只答观看：授予被钳到 VIEW"
+        );
+        let permission_stored = trusted.permission_of(&dialer).expect("测试：读名单");
+        assert_eq!(
+            permission_stored,
+            Some(permission::VIEW),
+            "存的必须是实际授予的（钳制后），不是对端要的"
+        );
+        let list = trusted.list().expect("测试：读名单");
+        assert_eq!(list.len(), 2, "勾选的两个对端都在名单里");
+        let key_json = serde_json::to_string(&dialer).expect("测试：序列化对端 id");
+        assert!(
+            list.iter().any(|(key, _)| key == &key_json),
+            "对端 B 必须按自己的节点公钥记"
+        );
+    }
+    // 对端 C：不勾选 → 不进名单。
+    {
+        trust_flag.store(false, Ordering::Relaxed);
+        let (controlled, peer) = f1_ends().await;
+        let hooks = controlled::build_security_hooks(
+            &security,
+            auth_ui::trusted_closure(Arc::clone(&trusted), Arc::clone(&grace)),
+            None,
+            dir.path().to_path_buf(),
+            Arc::clone(&trust_flag),
+            move |_request: ConnectRequest| {
+                Box::pin(async { Decision::Allow(permission::CONTROL) })
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = Decision> + Send>>
+            },
+        );
+        let tokens = TicketTokens::default();
+        let accept = {
+            let controlled = controlled.clone();
+            tokio::spawn(async move {
+                accept_controller_auth_within(
+                    &controlled,
+                    f1_offer(),
+                    false,
+                    tokens,
+                    hooks,
+                    LADDER_BOUND,
+                    LADDER_BOUND,
+                    our_features(),
+                )
+                .await
+            })
+        };
+        timeout(
+            DIAL_BOUND,
+            connect_controller_addr(
+                &peer,
+                &controlled.addr,
+                caps.clone(),
+                permission::CONTROL,
+                None,
+                None,
+                || {},
+                our_features(),
+            ),
+        )
+        .await
+        .expect("拨号没有在界内完成")
+        .expect("测试：未勾选的对端照样能被同意");
+        let _ = accept.await.expect("测试：接受任务 panic 了");
+        assert_eq!(
+            trusted.list().expect("测试：读名单").len(),
+            2,
+            "没勾选的对端不得进名单"
+        );
+    }
+}
+
+/// 信任按节点公钥记，不看短 ID（Review Focus 6）：同一节点重注册换了短 ID
+/// 之后，经目录路径（无票据无码）照样免提示；名单条目的键是节点 id 的
+/// JSON 串，不是任何短 ID；陌生节点照样弹窗（对照组）。
+#[tokio::test]
+async fn trust_follows_the_node_key_not_the_short_id() {
+    let dir = tempdir().expect("测试：临时目录");
+    let peer_secret = SecretKey::generate();
+    let peer_id = peer_secret.public();
+
+    // 同一节点两次注册（两本目录账）：短 ID 换了，节点密钥没换。第二本账
+    // 先注册一台占位设备，让同一密钥拿到不同的短 ID（假件按注册序发号）。
+    let fake_first = FakeDirectory::new();
+    fake_first
+        .register(&peer_secret, "老朋友", "windows", "")
+        .await
+        .expect("测试：第一次注册");
+    let first_short_id = fake_first
+        .short_id_of(&peer_secret)
+        .expect("测试：第一个短 ID");
+    let fake_again = FakeDirectory::new();
+    let filler = SecretKey::generate();
+    fake_again
+        .register(&filler, "别家设备", "windows", "")
+        .await
+        .expect("测试：占位注册");
+    fake_again
+        .register(&peer_secret, "老朋友", "windows", "")
+        .await
+        .expect("测试：重注册");
+    let second_short_id = fake_again.short_id_of(&peer_secret).expect("测试：新短 ID");
+    assert_ne!(
+        first_short_id, second_short_id,
+        "重注册必须换短 ID，否则这个测试什么都没钉"
+    );
+
+    // 信任经 trust_current 落盘：键是节点 id 的 JSON 串。
+    settings_ui::trust_current(dir.path(), &peer_id, permission::CONTROL, "老朋友")
+        .expect("测试：写信任名单");
+    let trusted = Arc::new(TrustedDevices::open(dir.path()).expect("测试：可信名单"));
+    let list = trusted.list().expect("测试：读名单");
+    assert_eq!(list.len(), 1, "信任必须进名单");
+    let key_json = serde_json::to_string(&peer_id).expect("测试：序列化节点 id");
+    assert_eq!(list[0].0, key_json, "名单的键必须是节点公钥的 JSON 串");
+    assert!(
+        !list[0].0.contains(&first_short_id) && !list[0].0.contains(&second_short_id),
+        "名单的键不得引用任何短 ID"
+    );
+
+    // 换了短 ID 的同一节点，经目录路径（无票据、无码）来：免提示放行。
+    // 拨号端就用这个节点密钥（它的端点 id = peer_id，名单记的正是它）。
+    let grace = Arc::new(GraceTrust::new());
+    let security = settings_ui::SecuritySettings {
+        code: false,
+        prompt: true,
+        dual: false,
+        refresh: CodeRefresh::AfterSession,
+    };
+    let trust_flag = Arc::new(AtomicBool::new(false));
+    let caps = Capabilities {
+        codecs: vec![Codec::H264.as_u8()],
+        max_width: 3840,
+        max_height: 2160,
+    };
+    let prompts = Arc::new(AtomicUsize::new(0));
+    {
+        let (controlled, _unused_peer) = f1_ends().await;
+        let peer = build_endpoint(&EndpointConfig {
+            bind: Some("127.0.0.1:0".parse().expect("测试：解析回环地址")),
+            secret_key: Some(peer_secret.clone()),
+            ..Default::default()
+        })
+        .await
+        .expect("测试：绑定主控端（用受信的节点密钥）");
+        let prompts_round = Arc::clone(&prompts);
+        let hooks = controlled::build_security_hooks(
+            &security,
+            auth_ui::trusted_closure(Arc::clone(&trusted), Arc::clone(&grace)),
+            None,
+            dir.path().to_path_buf(),
+            Arc::clone(&trust_flag),
+            move |_request: ConnectRequest| {
+                prompts_round.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { Decision::Reject(RejectReason::Unauthorized) })
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = Decision> + Send>>
+            },
+        );
+        let tokens = TicketTokens::default();
+        let accept = {
+            let controlled = controlled.clone();
+            tokio::spawn(async move {
+                accept_controller_auth_within(
+                    &controlled,
+                    f1_offer(),
+                    false,
+                    tokens,
+                    hooks,
+                    LADDER_BOUND,
+                    LADDER_BOUND,
+                    our_features(),
+                )
+                .await
+            })
+        };
+        let session = timeout(
+            DIAL_BOUND,
+            connect_controller_addr(
+                &peer,
+                &controlled.addr,
+                caps.clone(),
+                permission::CONTROL,
+                None,
+                None,
+                || {},
+                our_features(),
+            ),
+        )
+        .await
+        .expect("拨号没有在界内完成")
+        .expect("测试：名单里的对端必须免提示放行");
+        assert_eq!(session.permission(), permission::CONTROL);
+        let outcome = accept
+            .await
+            .expect("测试：接受任务 panic 了")
+            .expect("测试：接受回合失败");
+        assert!(matches!(outcome, AcceptOutcome::Session(_)));
+        assert_eq!(
+            prompts.load(Ordering::Relaxed),
+            0,
+            "名单按节点公钥记：换了短 ID 的同一节点不得弹窗"
+        );
+    }
+    // 对照组：陌生的节点走同一条路要弹窗（拒绝收场也算弹过）。
+    {
+        let (controlled, peer) = f1_ends().await;
+        let prompts_round = Arc::clone(&prompts);
+        let hooks = controlled::build_security_hooks(
+            &security,
+            auth_ui::trusted_closure(Arc::clone(&trusted), Arc::clone(&grace)),
+            None,
+            dir.path().to_path_buf(),
+            Arc::clone(&trust_flag),
+            move |_request: ConnectRequest| {
+                prompts_round.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { Decision::Reject(RejectReason::Unauthorized) })
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = Decision> + Send>>
+            },
+        );
+        let tokens = TicketTokens::default();
+        let accept = {
+            let controlled = controlled.clone();
+            tokio::spawn(async move {
+                accept_controller_auth_within(
+                    &controlled,
+                    f1_offer(),
+                    false,
+                    tokens,
+                    hooks,
+                    LADDER_BOUND,
+                    LADDER_BOUND,
+                    our_features(),
+                )
+                .await
+            })
+        };
+        let dial = timeout(
+            DIAL_BOUND,
+            connect_controller_addr(
+                &peer,
+                &controlled.addr,
+                caps.clone(),
+                permission::CONTROL,
+                None,
+                None,
+                || {},
+                our_features(),
+            ),
+        )
+        .await
+        .expect("拨号没有在界内完成");
+        assert!(
+            matches!(
+                dial,
+                Err(ConnectError::Rejected(RejectReason::Unauthorized))
+            ),
+            "陌生节点的提示拒绝必须按拒绝收场，实际 {dial:?}"
+        );
+        let _ = accept.await.expect("测试：接受任务 panic 了");
+        assert_eq!(
+            prompts.load(Ordering::Relaxed),
+            1,
+            "不在名单的节点必须弹窗（提示档）"
+        );
+    }
+}
+
+/// 访问密码只以 Argon2id 记录落盘：password.json 的字节不含明文；换新策略
+/// 原样保留；清除后记录没了、策略还在。
+#[test]
+fn a_fixed_password_is_stored_only_as_a_record() {
+    let dir = tempdir().expect("测试：临时目录");
+    // 先存一个换新策略：set_fixed_password 必须原样保留它。
+    PasswordStoreFile::open(dir.path())
+        .expect("测试：打开 password 存储")
+        .save(&PasswordFile {
+            fixed: None,
+            refresh: Some(CodeRefresh::Never),
+        })
+        .expect("测试：保存换新策略");
+
+    settings_ui::set_fixed_password(dir.path(), FIXED_CODE).expect("测试：设置访问密码");
+
+    // password.json 的字节不含明文。
+    let bytes = std::fs::read(dir.path().join("password.json")).expect("测试：读 password.json");
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        !text.contains(FIXED_CODE),
+        "访问密码的明文落进了 password.json"
+    );
+    // 记录在，且确实验得住那个密码（本地的自检，核心的 verify）。
+    let stored = PasswordStoreFile::open(dir.path())
+        .expect("测试：重开 password 存储")
+        .load()
+        .expect("测试：读回 password.json");
+    let record = stored.fixed.expect("访问密码记录必须落盘");
+    assert!(record.verify(FIXED_CODE), "落盘的记录验不住原密码");
+    assert_eq!(
+        stored.refresh,
+        Some(CodeRefresh::Never),
+        "换新策略被 set_fixed_password 动了"
+    );
+
+    // 清除：记录没了，策略还在。
+    settings_ui::clear_fixed_password(dir.path()).expect("测试：清除访问密码");
+    let cleared = PasswordStoreFile::open(dir.path())
+        .expect("测试：重开 password 存储")
+        .load()
+        .expect("测试：读回 password.json");
+    assert!(cleared.fixed.is_none(), "清除后记录必须没了");
+    assert_eq!(cleared.refresh, Some(CodeRefresh::Never));
+}
+
+/// 11 个字符的固定密码被核心拒绝（R-2A-6），界面把它翻成那行说明文案；
+/// 拒绝时盘上不留任何记录。
+#[test]
+fn a_short_fixed_password_is_refused_with_the_explainer() {
+    let dir = tempdir().expect("测试：临时目录");
+    let short = "abcdefghijk"; // 恰好 11 个字符
+    assert_eq!(short.chars().count(), 11);
+
+    let error = settings_ui::set_fixed_password(dir.path(), short).expect_err("11 个字符必须被拒");
+    assert!(
+        matches!(
+            error,
+            yq_app_desktop::AppError::Password(yq_core::auth::AuthError::TooShort)
+        ),
+        "必须是核心的 TooShort，实际 {error:?}"
+    );
+    // 界面的翻译：那行说明文案常量，一字不差。
+    assert_eq!(
+        settings_ui::password_error_hint(&error),
+        Some(settings_ui::PASSWORD_TOO_SHORT_HINT),
+        "TooShort 必须翻成界面的一行说明"
+    );
+    assert_eq!(
+        settings_ui::PASSWORD_TOO_SHORT_HINT,
+        "至少 12 个字符：短密码会在冒充的机器上被离线猜出来"
+    );
+    // 拒绝时盘上什么都不留。
+    let stored = PasswordStoreFile::open(dir.path())
+        .expect("测试：打开 password 存储")
+        .load()
+        .expect("测试：读回 password.json");
+    assert!(stored.fixed.is_none(), "被拒的密码不得留下记录");
+}
+
+/// 一键生成的访问密码：16 个字符、只含 31 字符无易混字符表、
+/// `PasswordRecord::new_fixed` 接受（达到 R-2A-6 的门槛）。
+#[test]
+fn the_generated_password_is_sixteen_strong_characters() {
+    let generated = settings_ui::generate_fixed_password().expect("测试：生成访问密码");
+    assert_eq!(
+        generated.chars().count(),
+        16,
+        "一键生成的访问密码必须 16 个字符"
+    );
+    let alphabet: Vec<char> = auth_ui::CODE_ALPHABET.iter().map(|&b| b as char).collect();
+    assert!(
+        generated.chars().all(|ch| alphabet.contains(&ch)),
+        "生成的密码只能含 31 字符无易混字符表"
+    );
+    assert!(
+        PasswordRecord::new_fixed(&generated).is_ok(),
+        "生成的密码必须达到固定密码的长度门槛"
+    );
 }

@@ -214,6 +214,10 @@ pub enum AppError {
     Connect(#[from] yq_core::transport::controller::ConnectError),
     #[error(transparent)]
     Platform(#[from] yq_core::platform::PlatformError),
+    /// 访问密码的门槛（R-2A-6：不足 [`yq_core::auth::FIXED_PASSWORD_MIN_LEN`]
+    /// 的 `TooShort` 等）——界面把它翻成那行说明文案（Task 11）。
+    #[error("password: {0}")]
+    Password(#[from] yq_core::auth::AuthError),
     #[error("stream ended: {0}")]
     Stream(String),
 }

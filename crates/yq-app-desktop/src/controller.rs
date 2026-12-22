@@ -40,7 +40,7 @@ use tokio::sync::watch;
 use yq_core::clock::monotonic_ns;
 use yq_core::media::recv::{ReceiverConfig, ReceiverHandle, ReceiverSnapshot, run_receiver};
 use yq_core::panel::{Action, Effect, PanelNumbers, PanelState, format_panel};
-use yq_core::pin::PinStore;
+use yq_core::pin::{PinCheck, PinStore};
 use yq_core::platform::PlatformError;
 use yq_core::protocol::{Capabilities, Codec, InputEvent, InputKind, our_features, permission};
 use yq_core::settings::{SettingsFile, SettingsStore};
@@ -78,6 +78,8 @@ pub(crate) enum CenterAction {
     Panel(Action),
     ToggleRelative,
     TextBar,
+    /// 安全行的信任开关（Task 11）：切换对端在可信名单里的在否。
+    ToggleTrusted,
     Disconnect,
 }
 
@@ -94,16 +96,20 @@ pub(crate) fn center_action(row: &str, leaf: &str) -> Option<CenterAction> {
         ("more", "relative-mouse") => Some(CenterAction::ToggleRelative),
         ("more", "send-text") => Some(CenterAction::TextBar),
         ("more", "about") => Some(CenterAction::Panel(Action::ShowAbout)),
+        // 安全行（Task 11）：信任开关点一下切换；身份注记只读（禁用叶，
+        // 点不到），不用登记。
+        ("security", "security-trusted") => Some(CenterAction::ToggleTrusted),
         ("exit", "") => Some(CenterAction::Disconnect),
         _ => None,
     }
 }
 
 /// 控制中心的列表（brief 定的：菜单由 Rust 供）。外壳的行：显示屏（2C
-/// 才做多显示器切换，标签带显示器序号）、窗口（全屏叶）、更多（剪贴板
-/// 同步、统计面板、相对鼠标模式、发送文字、关于）、全屏、退出远控。在界
-/// 面线程上调用（读窗口属性、建模型）；重排的时机在 stream_panel.rs 的
-/// 状态出口（show → refresh_center）与相对模式的开关处。
+/// 才做多显示器切换，标签带显示器序号）、窗口（全屏叶）、安全（Task 11：
+/// 已信任此设备、被控端身份）、更多（剪贴板同步、统计面板、相对鼠标模式、
+/// 发送文字、关于）、全屏、退出远控。在界面线程上调用（读窗口属性、建模
+/// 型）；重排的时机在 stream_panel.rs 的状态出口（show → refresh_center）、
+/// 相对模式的开关处与安全行信任开关的切换处。
 pub fn center_items(ui: &StreamWindow) -> Vec<CenterItem> {
     fn leaves(items: Vec<CenterLeaf>) -> slint::ModelRc<CenterLeaf> {
         slint::ModelRc::from(Rc::new(slint::VecModel::from(items)))
@@ -144,6 +150,36 @@ pub fn center_items(ui: &StreamWindow) -> Vec<CenterItem> {
             danger: false,
             shortcut: no_shortcut.clone(),
             children: leaves(vec![fullscreen_leaf]),
+        },
+        // 安全行（Task 11）：「已信任此设备」的勾选态 = 对端在可信名单里
+        // （点击切换，落盘在 controller_flow 的接线）；「被控端身份」只读
+        // （note = 对端节点 id 缩写 + pin 状态）。
+        CenterItem {
+            id: "security".into(),
+            icon: "security".into(),
+            label: "安全".into(),
+            enabled: true,
+            danger: false,
+            shortcut: no_shortcut.clone(),
+            children: leaves(vec![
+                CenterLeaf {
+                    id: "security-trusted".into(),
+                    label: "已信任此设备".into(),
+                    enabled: true,
+                    checked: ui.get_security_trusted(),
+                    shortcut: no_shortcut.clone(),
+                    note: no_note.clone(),
+                },
+                CenterLeaf {
+                    id: "security-identity".into(),
+                    label: "被控端身份".into(),
+                    // 只读：身份是对方出示的，这里不能改。
+                    enabled: false,
+                    checked: false,
+                    shortcut: no_shortcut.clone(),
+                    note: ui.get_security_note(),
+                },
+            ]),
         },
         CenterItem {
             id: "more".into(),
@@ -241,6 +277,21 @@ fn format_elapsed(start_ns: u64, now_ns: u64) -> String {
         (secs / 60) % 60,
         secs % 60
     )
+}
+
+/// 安全行的身份注记（Task 11）：对端节点 id 的缩写 + pin 状态（已固定 /
+/// 首连已记 / 已变更；`--no-pin` 直说未启用）。只读叶子，一屏说完。
+fn security_note(pins: Option<&PinStore>, label: &str, peer: &iroh::EndpointId) -> String {
+    let pin_state = match pins {
+        None => "未启用身份固定",
+        Some(store) => match store.check(label, peer) {
+            Ok(PinCheck::Known) => "身份已固定",
+            Ok(PinCheck::New) => "首连，身份已记录",
+            Ok(PinCheck::Changed) => "身份已变更",
+            Err(_) => "身份状态未知",
+        },
+    };
+    format!("{} · {pin_state}", crate::controlled::short_id(peer))
 }
 
 /// 等界面线程起好、等句柄交回的上界（与被控端一致）。
@@ -812,6 +863,16 @@ pub async fn controller_flow(
     let close_weak = window.component();
     let close_tx = disconnect_tx.clone();
     let close_disconnecting = Arc::clone(&disconnecting);
+    // 安全行（Task 11）的数据：对端在名单里吗、身份注记（节点 id 缩写 +
+    // pin 状态）。名单与 pin 库在这里读一次（会话建立时的事实）。
+    let security_peer = session.remote_id();
+    let security_trusted = crate::paths::data_dir()
+        .ok()
+        .and_then(|dir| yq_core::settings::TrustedDevices::open(&dir).ok())
+        .and_then(|trusted| trusted.permission_of(&security_peer).ok())
+        .flatten()
+        .is_some();
+    let security_note_text = security_note(deps.pins.as_ref(), &label, &security_peer);
     window.with_component(move |ui| {
         ui.set_input_enabled(control);
         ui.set_read_only(!control);
@@ -870,6 +931,40 @@ pub async fn controller_flow(
             {
                 tracing::warn!(error = %error, "串流窗口藏不起来：关闭按钮没有生效");
             }
+        });
+        // 安全行（Task 11）：勾选态喂进去，信任开关就地切换——名单的读写
+        // 走 settings_ui（信任按节点公钥记，存的是「可通过设备列表远控」
+        // 的控制权限），落盘后就地重排菜单。
+        ui.set_security_trusted(security_trusted);
+        ui.set_security_note(security_note_text.into());
+        let toggle_weak = ui.as_weak();
+        let toggle_peer = security_peer;
+        ui.on_toggle_security_trusted(move || {
+            let Some(ui) = toggle_weak.upgrade() else {
+                return;
+            };
+            let next = !ui.get_security_trusted();
+            let Ok(dir) = crate::paths::data_dir() else {
+                tracing::warn!("数据目录不可用，信任开关没有写进名单");
+                return;
+            };
+            let result = if next {
+                crate::settings_ui::trust_current(
+                    &dir,
+                    &toggle_peer,
+                    permission::CONTROL,
+                    &crate::controlled::short_id(&toggle_peer),
+                )
+            } else {
+                let key = serde_json::to_string(&toggle_peer).unwrap_or_default();
+                crate::settings_ui::untrust(&dir, &key)
+            };
+            if let Err(error) = result {
+                tracing::warn!(error = %error, "信任开关没有写进名单");
+                return;
+            }
+            ui.set_security_trusted(next);
+            crate::stream_panel::refresh_center(&ui);
         });
         let weak = ui.as_weak();
         ui.on_disconnect(move || {

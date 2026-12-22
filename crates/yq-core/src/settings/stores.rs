@@ -43,6 +43,13 @@ pub enum CodeRefresh {
     AfterSession,
 }
 
+/// serde 默认的验证方式开关（Task 11 的 auth_mode；[`SettingsFile::default`]
+/// 同值）：旧 settings.json 里没有这些字段——读出来按今天的装配行为（挑
+/// 战档与弹窗档都开、双重验证关），不是把老用户锁在门外。
+fn default_auth_on() -> bool {
+    true
+}
+
 /// `settings.json`: the network registration and this machine's identity.
 /// The defaults honour ruling R-2A-2 — a fresh install has no server
 /// address (ticket and LAN operation work without one).
@@ -60,6 +67,15 @@ pub struct SettingsFile {
     /// The 9-digit short id, cached once registration succeeded.
     pub short_id: Option<String>,
     pub lan_discovery: bool,
+    /// 验证码连接（auth_mode，Task 11）：临时验证码/访问密码的挑战档。
+    #[serde(default = "default_auth_on")]
+    pub auth_code: bool,
+    /// 免密连接（auth_mode）：可信名单没接住时弹窗问人。
+    #[serde(default = "default_auth_on")]
+    pub auth_prompt: bool,
+    /// 双重验证（auth_mode）：挑战过后再弹窗，同意才 `Welcome`。
+    #[serde(default)]
+    pub auth_dual: bool,
 }
 
 impl Default for SettingsFile {
@@ -70,6 +86,9 @@ impl Default for SettingsFile {
             device_alias: String::new(),
             short_id: None,
             lan_discovery: true,
+            auth_code: true,
+            auth_prompt: true,
+            auth_dual: false,
         }
     }
 }
@@ -310,6 +329,9 @@ mod tests {
             device_alias: "desk-one".to_string(),
             short_id: Some("293874622".to_string()),
             lan_discovery: false,
+            auth_code: false,
+            auth_prompt: true,
+            auth_dual: true,
         };
         settings.save(&file)?;
         assert_eq!(settings.load()?, file);

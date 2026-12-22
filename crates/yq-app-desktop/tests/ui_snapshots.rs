@@ -132,21 +132,20 @@ fn the_selected_sidebar_row_draws_its_blue_bar() {
             row_bg >= 90,
             "票据行的二维码方块不该默认画出（中心 10×10 里行底色 {row_bg} 个）"
         );
-        // 「允许他人远程协助」的开关本计划禁用（2A 才接允许被控的逻辑），
-        // 但禁用不许说谎：被控端今天恒为允许（喂进来的 true），轨道就是
-        // 主色蓝，不是灰的「关」。
+        // 「允许他人远程协助」的开关（Task 11 起可点）不许说谎：被控端今天
+        // 恒为允许（喂进来的 true），轨道就是主色蓝，不是灰的「关」。
         let toggle_on = count_color_in(&image, TOGGLE_REGION, PRIMARY, 2);
         assert!(
             toggle_on > 100,
             "开关没有显示喂进来的允许状态（区域里主色只有 {toggle_on} 个）"
         );
-        // 「复制并分享」同样禁用（2A 才有 ID/验证码可复制）：按钮底是禁用灰
-        // （#E5E6EB），不再是可用按钮的白底。容差 0：把可用的白底边线
-        // （#E5E7EB）排除在外。
-        let share = count_color_in(&image, SHARE_REGION, (0xE5, 0xE6, 0xEB), 0);
+        // 「复制并分享」（Task 11 起可点：ID 与验证码已是本任务的数据）：
+        // 按钮呈现可用态的白底（#FFFFFF），不再是禁用灰。容差 2：按钮文字
+        // 与边线（#E5E7EB）不算白。
+        let share = count_color_in(&image, SHARE_REGION, (255, 255, 255), 2);
         assert!(
             share > 1000,
-            "复制并分享没有呈现禁用态（区域里禁用灰只有 {share} 个）"
+            "复制并分享没有呈现可用态（区域里按钮白只有 {share} 个）"
         );
         // 同一个禁用的开关，值翻成假也要跟着灰——两个方向都 pin 住。轨道
         // 的换色有 120ms 的动画：等它走完再渲染（无头环境要手动跑定时器）。
@@ -487,6 +486,9 @@ fn the_stream_strip_is_drawn_windowed_and_overlays_fullscreen() {
 
 /// 控制中心开着（更多已展开）：白色圆角面板在胶囊下方，子列在主列左侧，
 /// 勾选的叶有主色勾（剪贴板同步默认开）；收起后画面回到没有菜单的样子。
+/// Task 11 在「窗口」与「更多」之间加了「安全」行：更多从第 2 行挪到第
+/// 3 行（行序 × 44px），子列与勾的断言区域随之整体下移 44px——本测试的
+/// 既有断言原样保留，只有区域坐标随这一行列变化有意的挪动。
 #[test]
 fn the_center_menu_opens_under_the_pill_with_a_check() {
     on_ui_thread(|| {
@@ -495,18 +497,20 @@ fn the_center_menu_opens_under_the_pill_with_a_check() {
         ui.set_center_open_id("more".into());
         let image = render(&window);
         save("stream-menu-open.png", &image);
-        // 主列（宽 240，右缘 12 → x 748..988，高约 230 → y 44..274）：白底成片。
+        // 主列（宽 240，右缘 12 → x 748..988，六行高约 274 → y 44..318）：
+        // 白底成片。
         let panel = count_color_in(&image, (752, 984, 48, 270), (255, 255, 255), 2);
         assert!(
             panel > 15000,
             "控制中心主列没有画在胶囊下方（面板白 {panel} 个）"
         );
-        // 子列（宽 280，主列左 8 → x 460..740，更多行顶边对齐 → y 136..364）。
-        let sub = count_color_in(&image, (464, 736, 140, 360), (255, 255, 255), 2);
+        // 子列（宽 280，主列左 8 → x 460..740，更多行（第 3 行）顶边对齐
+        // → y 180..408）。
+        let sub = count_color_in(&image, (464, 736, 184, 404), (255, 255, 255), 2);
         assert!(sub > 15000, "更多子列没有展开（子列白 {sub} 个）");
         // 第 0 叶（剪贴板同步，勾选）左边的勾是主色蓝：x 472..490、叶内
-        // y 140..184 的勾在中心线附近。
-        let check = count_color_in(&image, (470, 492, 150, 176), PRIMARY, 2);
+        // y 194..220 的勾在中心线附近。
+        let check = count_color_in(&image, (470, 492, 194, 220), PRIMARY, 2);
         assert!(check > 8, "勾选叶没有画主色勾（蓝 {check} 个）");
         // 收起：画面与没开菜单时不同。
         ui.set_center_shown(false);

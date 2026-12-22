@@ -10,15 +10,22 @@
 //! 注释里的「回调交 UI」：presence 的事件经 [`run_presence`] 的回调交出，
 //! 调用方（`controlled.rs`）再派发到主窗口——这个模块不碰任何 UI 类型。
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use iroh::{Endpoint, EndpointAddr, SecretKey, Watcher};
+use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, Watcher};
 use tokio::sync::watch;
 
+use yq_core::auth::PasswordRecord;
 use yq_core::directory::{Directory, DirectoryError, HttpDirectory, LookupReply};
-use yq_core::settings::{SettingsFile, SettingsStore};
+use yq_core::settings::{
+    CodeRefresh, PasswordStoreFile, SettingsError, SettingsFile, SettingsStore, TrustedDevices,
+};
 use yq_core::transport::controller::PasswordInput;
+
+use crate::AppError;
+use crate::auth_ui;
 
 /// 在线心跳的周期（设计 7.10：每 30 s 一次 publish 顺带刷新在线状态）。
 pub const HEARTBEAT: Duration = Duration::from_secs(30);
@@ -105,10 +112,6 @@ pub async fn run_presence_with_period(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut watcher = endpoint.watch_addr();
     let mut registered: Option<String> = None;
-    let alias = {
-        let loaded = settings.load().unwrap_or_default();
-        loaded.device_alias
-    };
     loop {
         // 一轮 = 注册（如未注册）→ 发布（地址变了或心跳到点）→ 设备列表。
         // 三步都吃 shutdown：循环里每步之间查一次。
@@ -128,11 +131,15 @@ pub async fn run_presence_with_period(
             break;
         }
         if registered.is_none() {
+            // 别名现读现用（Task 11）：注册（或注册重试）那一刻才读
+            // settings.json——设置里改了别名，下一次注册重试就带上新别名，
+            // 不用重启应用。注册码同一口读（Task 10 的语义不变）。
+            let snapshot = settings.load().unwrap_or_default();
             match register_self(
                 handle.dir.as_ref(),
                 &handle.secret,
-                &alias,
-                &settings.load().unwrap_or_default().registration_code,
+                &snapshot.device_alias,
+                &snapshot.registration_code,
                 &settings,
                 on_event.as_ref(),
             )
@@ -270,4 +277,139 @@ pub fn save_network(
     loaded.server_url = server_url.trim().to_string();
     loaded.registration_code = registration_code.to_string();
     store.save(&loaded)
+}
+
+// ===========================================================================
+// 设置 › 安全（计划 Task 11）：验证方式的三档开关（auth_mode：验证码连接
+// / 免密连接 / 双重验证）、验证码换新策略、访问密码（Argon2id 记录落盘）
+// 与可信设备名单的读写装配。纪律（R-2A-6 / R-2A-3）：访问密码的长度门槛
+// 在核心（`PasswordRecord::new_fixed`，不足 12 字符 `TooShort`），明文只
+// 在设置的那一刻经内存进记录，盘上只有记录；换新策略的单一事实源在
+// password.json，三档开关在 settings.json——读/写要两个存储。
+// ===========================================================================
+
+/// 设置 › 安全的界面状态（auth_mode 三布尔 + 换新策略）。`code` = 验证码
+/// 连接（临时验证码/访问密码的挑战档）、`prompt` = 免密连接（弹窗档）、
+/// `dual` = 双重验证（挑战过后再弹窗，同意才 Welcome）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecuritySettings {
+    pub code: bool,
+    pub prompt: bool,
+    pub dual: bool,
+    pub refresh: CodeRefresh,
+}
+
+/// 11 不足 12 个字符时界面的一行说明（裁决 R-2A-6 的客户端面）：拒绝原因
+/// 讲明白，短密码会怎么被猜出来。
+pub const PASSWORD_TOO_SHORT_HINT: &str = "至少 12 个字符：短密码会在冒充的机器上被离线猜出来";
+
+/// 把访问密码的错误翻成界面的一行说明（[`PASSWORD_TOO_SHORT_HINT`]）；
+/// 其他错误不是「密码太短」，不翻。
+pub fn password_error_hint(error: &AppError) -> Option<&'static str> {
+    match error {
+        AppError::Password(yq_core::auth::AuthError::TooShort) => Some(PASSWORD_TOO_SHORT_HINT),
+        _ => None,
+    }
+}
+
+/// 一键生成的访问密码位数（R-2A-6：「或生成」——生成的不设长度门槛）。
+pub const GENERATED_PASSWORD_LEN: usize = 16;
+
+/// 存储层错误 → 应用错误的统一翻译（文本只带路径与原因，不带任何内容）。
+fn settings_error(error: SettingsError) -> AppError {
+    AppError::Startup(format!("设置存储：{error}"))
+}
+
+/// 读出设置 › 安全的当前值：三档开关来自 settings.json（缺字段按 serde 默
+/// 认 = 今天的装配行为：挑战档与弹窗档都开、双重关），换新策略来自
+/// password.json（未写按默认的每次被控后）。
+pub fn load_security(settings: &SettingsStore, passwords: &PasswordStoreFile) -> SecuritySettings {
+    let file = settings.load().unwrap_or_default();
+    let refresh = passwords
+        .load()
+        .ok()
+        .and_then(|password_file| password_file.refresh)
+        .unwrap_or_default();
+    SecuritySettings {
+        code: file.auth_code,
+        prompt: file.auth_prompt,
+        dual: file.auth_dual,
+        refresh,
+    }
+}
+
+/// 三档开关与换新策略落盘：settings.json 读改写（服务器地址、注册码、别
+/// 名等字段原样保留），password.json 读改写（访问密码的记录原样保留）。
+/// 双重验证以弹窗为前提：dual 勾上时 prompt 一并置真（装配的弹窗档按
+/// `prompt || dual` 挂，这里把不变量钉在存储里）。
+pub fn save_security(
+    settings: &SettingsStore,
+    passwords: &PasswordStoreFile,
+    s: SecuritySettings,
+) -> Result<(), AppError> {
+    let mut loaded = settings.load().map_err(settings_error)?;
+    loaded.auth_code = s.code;
+    loaded.auth_prompt = s.prompt || s.dual;
+    loaded.auth_dual = s.dual;
+    settings.save(&loaded).map_err(settings_error)?;
+    let mut file = passwords.load().map_err(settings_error)?;
+    file.refresh = Some(s.refresh);
+    passwords.save(&file).map_err(settings_error)?;
+    Ok(())
+}
+
+/// 访问密码落盘（设置 › 安全 的「修改」）：长度门槛在核心
+/// [`PasswordRecord::new_fixed`]——不足 [`yq_core::auth::FIXED_PASSWORD_MIN_LEN`]
+/// 字符返回 `AuthError::TooShort`（经 [`AppError::Password`] 交给界面，翻
+/// 成 [`PASSWORD_TOO_SHORT_HINT`]）。记录整体替换 password.json 的 `fixed`；
+/// 换新策略等其余字段原样保留。限流表此刻没有「成功记录」可清——验证通
+/// 过一直整条移除限流条目（核心 Task 2 的语义），表里只有失败计数，而失
+/// 败计数刻意不动：改密码不解救正在锁定期里的来源。
+pub fn set_fixed_password(store_dir: &Path, code: &str) -> Result<(), AppError> {
+    let record = PasswordRecord::new_fixed(code)?;
+    let store = PasswordStoreFile::open(store_dir).map_err(settings_error)?;
+    let mut file = store.load().map_err(settings_error)?;
+    file.fixed = Some(record);
+    store.save(&file).map_err(settings_error)?;
+    Ok(())
+}
+
+/// 清除访问密码（设置 › 安全）：记录置无，其余字段原样保留。
+pub fn clear_fixed_password(store_dir: &Path) -> Result<(), AppError> {
+    let store = PasswordStoreFile::open(store_dir).map_err(settings_error)?;
+    let mut file = store.load().map_err(settings_error)?;
+    file.fixed = None;
+    store.save(&file).map_err(settings_error)?;
+    Ok(())
+}
+
+/// 一键生成 16 字符访问密码（R-2A-6「或生成」）：与临时验证码同一张 31
+/// 字符无易混字符表（getrandom + 拒绝采样）。
+pub fn generate_fixed_password() -> Result<String, AppError> {
+    auth_ui::random_code(GENERATED_PASSWORD_LEN)
+}
+
+/// 把「信任此设备」写进持久名单（提示的信任复选框、控制中心的「已信任此
+/// 设备」）：按对端的节点公钥记（Review Focus 6——短 ID 会因重注册改变，
+/// 公钥不会），permission 存实际授予的那一档，name 是名单里显示的名字。
+pub fn trust_current(
+    store_dir: &Path,
+    remote: &EndpointId,
+    permission: u8,
+    name: &str,
+) -> Result<(), AppError> {
+    TrustedDevices::open(store_dir)
+        .map_err(settings_error)?
+        .grant(remote, permission, name)
+        .map_err(settings_error)
+}
+
+/// 把一台设备移出持久名单（可信设备列表的每行移除）。`remote_json` 是名
+/// 单的键（节点 id 的 JSON 串）；移除不存在的键是无害的空操作（核心的
+/// `revoke` 语义）。
+pub fn untrust(store_dir: &Path, remote_json: &str) -> Result<(), AppError> {
+    TrustedDevices::open(store_dir)
+        .map_err(settings_error)?
+        .revoke(remote_json)
+        .map_err(settings_error)
 }

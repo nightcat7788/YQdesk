@@ -190,6 +190,12 @@ pub fn attach_panel(
                 Some(crate::controller::CenterAction::ToggleRelative) => {
                     ui.invoke_toggle_relative();
                 }
+                // 安全行的信任开关（Task 11）：走窗口自己的接线（
+                // controller_flow 注册的 toggle-security-trusted），名单的
+                // 读写与菜单重排都在那边。
+                Some(crate::controller::CenterAction::ToggleTrusted) => {
+                    ui.invoke_toggle_security_trusted();
+                }
                 // 发送文字的浮条：显示与收起是窗口自己的状态。
                 Some(crate::controller::CenterAction::TextBar) => ui.set_text_shown(true),
                 // 退出远控走窗口的 disconnect 回调（controller.rs 接线）。

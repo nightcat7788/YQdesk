@@ -28,7 +28,11 @@
 //! fresh salt and nonce each, and a proof grants at most
 //! [`permission::CONTROL`]; whatever is still unanswered goes to the
 //! prompt. A locked-out source is refused before any challenge is written.
-//! The handshake — the peer's QUIC connect (`Incoming::accept`) through the
+//! Plan 2A's dual mode rides the verifier: a verifier whose
+//! [`PasswordVerifier::prompt_after_proof`] is true sends a correct proof to
+//! the prompt as well — the code answered, and only the human's consent
+//! yields the `Welcome`. The handshake — the peer's QUIC connect
+//! (`Incoming::accept`) through the
 //! `hello_verdict` result — runs under one [`HANDSHAKE_TIMEOUT`] bound, so a
 //! peer that connects and then sends nothing (or a partial frame) cannot
 //! park the accept loop forever; the bound is injectable through
@@ -193,6 +197,16 @@ pub trait PasswordVerifier: Send + Sync {
         client_nonce: &[u8; 16],
         proof: &[u8; 32],
     ) -> Result<(), PasswordAttemptError>;
+
+    /// Whether the composition wants the human's consent *after* a correct
+    /// proof too (plan 2A's dual mode: the code answered, and the prompt
+    /// still runs — only its consent yields the `Welcome`). The default is
+    /// false: a proof grants directly, as it always has. The flag rides the
+    /// verifier — a flag beside the verifier — so the ladder itself stays
+    /// policy-free and every existing verifier keeps today's behaviour.
+    fn prompt_after_proof(&self) -> bool {
+        false
+    }
 }
 
 /// The three authorization hooks the ladder consults, in its rung order.
@@ -602,8 +616,8 @@ async fn accept_inner(
         };
 
     let (capabilities, requested, ticket_ok, ladder_grant, ladder_features) = match verdict {
-        Verdict::Accept(capabilities, permission, ticket_ok) => {
-            (capabilities, permission, ticket_ok, None, None)
+        Verdict::Accept(capabilities, permission, ticket_ok, consumed_features) => {
+            (capabilities, permission, ticket_ok, None, consumed_features)
         }
         Verdict::Granted(capabilities, permission, granted, features) => {
             (capabilities, permission, false, Some(granted), features)
@@ -739,11 +753,17 @@ enum Verdict {
     /// as-is). The bool — `ticket_ok` — says whether the `Hello`'s token was
     /// one of this process's issued tickets: `true` from the ticket rung
     /// (and from the plain entry, whose exact-token check already passed),
-    /// `false` from the rung-4 fall-through (nothing proved the pairing).
-    /// It rides into [`ConnectRequest`] so a prompt can hold the line
-    /// "a ticket token is required" (plan 2A's auto-accept, review R1)
-    /// without the ladder itself having to know any policy.
-    Accept(Capabilities, u8, bool),
+    /// `false` from the rung-4 fall-through and from the dual-mode path (a
+    /// correct proof under plan 2A's dual setting also goes to the prompt —
+    /// no ticket vouched there, the code did). It rides into
+    /// [`ConnectRequest`] so a prompt can hold the line "a ticket token is
+    /// required" (plan 2A's auto-accept, review R1) without the ladder
+    /// itself having to know any policy. The optional flags are the peer's
+    /// `Features` announcement the proof loop consumed on the way here
+    /// (`None` on every other construction site) — the same thread-out
+    /// ruling R-2A-16 gives `Granted`, so the accepted session still sees
+    /// what the peer speaks when dual mode routes through the prompt.
+    Accept(Capabilities, u8, bool, Option<u64>),
     /// The ladder itself granted (the trusted list or a correct proof):
     /// `Welcome` goes out directly, with this grant and no `Authorizing`
     /// before it. Carries (capabilities, requested, granted, and the peer's
@@ -822,7 +842,7 @@ async fn hello_verdict(
     match auth {
         // The plain entry: the exact-token check above already passed, so
         // the pairing is proven — `ticket_ok` is true.
-        None => Verdict::Accept(capabilities, permission, true),
+        None => Verdict::Accept(capabilities, permission, true, None),
         Some(auth) => {
             auth_ladder(
                 conn,
@@ -881,7 +901,7 @@ async fn auth_ladder(
         // A clock before the epoch cannot vouch for any token.
         .unwrap_or(u64::MAX);
     if tokens.valid(hello_token, now_ms) {
-        return Verdict::Accept(capabilities, requested, true);
+        return Verdict::Accept(capabilities, requested, true, None);
     }
 
     // Rung 3: the password challenge, this same stream, bounded rounds.
@@ -921,6 +941,16 @@ async fn auth_ladder(
             attempts += 1;
             match password.verify(&remote, &nonce, &client_nonce, &proof) {
                 Ok(()) => {
+                    // Plan 2A's dual mode: the composition asked for the
+                    // prompt after the proof — fall to the prompt rung, so
+                    // `Authorizing` goes out and only the human's consent
+                    // yields the `Welcome`. `ticket_ok` stays false (no
+                    // ticket vouched here; the code did), and the
+                    // announcement this loop consumed is threaded out so
+                    // the accepted session still sees it (ruling R-2A-16).
+                    if password.prompt_after_proof() {
+                        return Verdict::Accept(capabilities, requested, false, announced);
+                    }
                     // A proof grants at most control, through the same clamp
                     // every granting path shares: a view request stays a
                     // view grant, and an unknown permission byte counts as
@@ -944,12 +974,14 @@ async fn auth_ladder(
         }
     }
 
-    // Rung 4: the prompt (the existing path after the verdict). With no
-    // prompt configured the composition is empty — accept_inner refuses
+    // Rung 4: the prompt (the existing path after the verdict; plan 2A's
+    // dual mode reaches the same machinery from the proof rung above, which
+    // returns its own `Accept` carrying the announcement it consumed). With
+    // no prompt configured the composition is empty — accept_inner refuses
     // such a peer instead of auto-granting (review round 1, S1). Nothing
     // above admitted this peer, so `ticket_ok` is false: the prompt is
     // told no ticket vouched for it (review R1).
-    Verdict::Accept(capabilities, requested, false)
+    Verdict::Accept(capabilities, requested, false, None)
 }
 
 /// Reads messages until a `PasswordProof` arrives. Non-proof messages are
@@ -996,8 +1028,10 @@ async fn read_password_proof(
 
 /// The grant clamp every granting path shares: control only to a session
 /// that asked for control; a view-only request can never become
-/// controllable, and unknown permission bytes count as view-only.
-fn clamp_grant(wish: u8, requested: u8) -> u8 {
+/// controllable, and unknown permission bytes count as view-only. Public so
+/// the app's prompt (plan Task 11's trust write) stores the same clamped
+/// permission the ladder will grant — one clamp, one source of truth.
+pub fn clamp_grant(wish: u8, requested: u8) -> u8 {
     if requested == permission::CONTROL && wish == permission::CONTROL {
         permission::CONTROL
     } else {

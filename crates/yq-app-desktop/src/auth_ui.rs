@@ -27,8 +27,9 @@ use yq_core::transport::controller::PasswordInput;
 
 use crate::AppError;
 
-/// 8 位临时验证码的字符集：没有 0/O、1/I/L 这类易混字符（口头转述不歧义）。
-const TEMP_CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+/// 随机码的字符集（Task 11 起公开）：31 个字符，没有 0/O、1/I/L 这类易混
+/// 字符（口头转述不歧义）。临时验证码与一键生成的访问密码共用。
+pub const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 
 /// 临时验证码的位数。
 const TEMP_CODE_LEN: usize = 8;
@@ -73,21 +74,27 @@ impl AuthState {
     }
 }
 
+/// 从 [`CODE_ALPHABET`] 生成 `len` 位随机串：getrandom 取随机、拒绝采样
+/// （字母表 31 个字符不整除一个字节，丢掉 248..256 的读数，每个字符严格
+/// 等概率）。临时验证码（8 位）与一键生成的访问密码（16 位，Task 11）共用。
+pub fn random_code(len: usize) -> Result<String, AppError> {
+    let top = 256 - 256 % CODE_ALPHABET.len();
+    let mut code = String::with_capacity(len);
+    let mut byte = [0u8; 1];
+    while code.chars().count() < len {
+        getrandom::getrandom(&mut byte)
+            .map_err(|e| AppError::Startup(format!("生成随机码：{e}")))?;
+        if (byte[0] as usize) < top {
+            code.push(CODE_ALPHABET[byte[0] as usize % CODE_ALPHABET.len()] as char);
+        }
+    }
+    Ok(code)
+}
+
 /// 生成 8 位临时验证码：getrandom 取随机、字符集无易混字符，并对明文现做
 /// 一条 Argon2id 记录。明文只出现在返回值里（卡片显示、主控端作答用）。
 pub fn generate_temp_code() -> Result<(PasswordInput, PasswordRecord), AppError> {
-    // 字母表 31 个字符不整除一个字节：丢掉 248..256 的读数（拒绝采样），
-    // 剩下的每个字符严格等概率。
-    let top = 256 - 256 % TEMP_CODE_ALPHABET.len();
-    let mut code = String::with_capacity(TEMP_CODE_LEN);
-    let mut byte = [0u8; 1];
-    while code.chars().count() < TEMP_CODE_LEN {
-        getrandom::getrandom(&mut byte)
-            .map_err(|e| AppError::Startup(format!("生成临时验证码：{e}")))?;
-        if (byte[0] as usize) < top {
-            code.push(TEMP_CODE_ALPHABET[byte[0] as usize % TEMP_CODE_ALPHABET.len()] as char);
-        }
-    }
+    let code = random_code(TEMP_CODE_LEN)?;
     let record = PasswordRecord::new(&code)
         .map_err(|e| AppError::Startup(format!("生成临时验证码记录：{e}")))?;
     Ok((PasswordInput::new(code), record))
@@ -108,11 +115,13 @@ pub fn password_verifier(
     state: Arc<AuthState>,
     fixed: Option<PasswordRecord>,
     store_dir: PathBuf,
+    prompt_after_proof: bool,
 ) -> Arc<dyn PasswordVerifier> {
     Arc::new(AssembledVerifier {
         state,
         fixed,
         store_dir,
+        prompt_after_proof,
         challenge_index: AtomicUsize::new(0),
     })
 }
@@ -125,6 +134,10 @@ struct AssembledVerifier {
     fixed: Option<PasswordRecord>,
     /// auth_state.json 的落盘目录（应用数据目录根）。
     store_dir: PathBuf,
+    /// 双重验证（Task 11）：真值时核心的阶梯把答对的证明送进提示档——验
+    /// 证码答对之后仍要弹窗，同意才 Welcome（核心 `PasswordVerifier::
+    /// prompt_after_proof` 的默认是假，既有装配不变）。
+    prompt_after_proof: bool,
     /// 挑战盐的交替计数：偶数次取 temp.salt，奇数次取 fixed.salt。计数在
     /// 验证器（即所有对端）之间共享（评审 N3）：交错握手会 skew「3 次挑
     /// 战覆盖两把盐」的可用性，但无害于安全——`verify` 对两份记录都验，
@@ -192,6 +205,11 @@ impl PasswordVerifier for AssembledVerifier {
         let key = remote_key(remote)?;
         let limiter = limiter_lock(&self.state.limiter);
         limiter.check(&key, unix_ms()).err()
+    }
+
+    fn prompt_after_proof(&self) -> bool {
+        // 双重验证（Task 11）：装配按 auth_mode 的 dual 勾选喂进来。
+        self.prompt_after_proof
     }
 
     fn verify(

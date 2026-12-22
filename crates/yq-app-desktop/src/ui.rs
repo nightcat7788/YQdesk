@@ -5,6 +5,8 @@
 use std::cell::RefCell;
 use std::thread::ThreadId;
 
+use yq_core::settings::CodeRefresh;
+
 // build.rs 分别编译两个 .slint 文件；`slint::include_modules!()` 只包含
 // 最后一次 compile 的输出（`SLINT_INCLUDE_GENERATED` 只有一份），所以按
 // 文件名逐个包含生成的代码。
@@ -149,6 +151,60 @@ impl MainWindowHandle {
         self.dispatch(move |window| window.set_product_version(value.into()));
     }
 
+    /// 设置本机别名（设置 › 本机信息 的可编辑行，双向；空 = 用主机名）。
+    pub fn set_machine_alias(&self, value: String) {
+        self.dispatch(move |window| window.set_machine_alias(value.into()));
+    }
+
+    /// 设置自托管服务器的地址（设置 › 网络；空 = 未配置）。
+    pub fn set_server_url(&self, value: String) {
+        self.dispatch(move |window| window.set_server_url(value.into()));
+    }
+
+    /// 设置自托管服务器的注册码（设置 › 网络；低值机密，裁决 R-2A-4——
+    /// 只进这行输入框与 settings.json，不进日志）。
+    pub fn set_registration_code(&self, value: String) {
+        self.dispatch(move |window| window.set_registration_code(value.into()));
+    }
+
+    /// 设置安全页的三档验证方式（验证码连接 / 免密连接 / 双重验证）。
+    pub fn set_security_mode(&self, code: bool, prompt: bool, dual: bool) {
+        self.dispatch(move |window| {
+            window.set_security_auth_code(code);
+            window.set_security_auth_prompt(prompt);
+            window.set_security_auth_dual(dual);
+        });
+    }
+
+    /// 设置安全页的验证码换新三选（永不 / 每日 / 每次被控后，互斥）。
+    pub fn set_security_refresh(&self, value: CodeRefresh) {
+        self.dispatch(move |window| {
+            let (never, daily, after) = match value {
+                CodeRefresh::Never => (true, false, false),
+                CodeRefresh::Daily => (false, true, false),
+                CodeRefresh::AfterSession => (false, false, true),
+            };
+            window.set_security_refresh_never(never);
+            window.set_security_refresh_daily(daily);
+            window.set_security_refresh_after(after);
+        });
+    }
+
+    /// 设置访问密码卡片的状态行（修改结果 / 拒绝原因的说明）；空串不显示。
+    pub fn set_password_status(&self, value: String) {
+        self.dispatch(move |window| window.set_password_status(value.into()));
+    }
+
+    /// 设置可信设备名单（设置 › 安全 的列表）。收 `Vec` 而不是 `ModelRc`：
+    /// 模型在界面线程上现建（`set_devices` 的同一处理）。
+    pub fn set_trusted_devices(&self, value: Vec<TrustedDeviceItem>) {
+        self.dispatch(move |window| {
+            window.set_trusted_devices(slint::ModelRc::from(std::rc::Rc::new(
+                slint::VecModel::from(value),
+            )));
+        });
+    }
+
     /// 设置设置的分区："machine" | "general" | "security" | "network" | "about"。
     pub fn set_settings_section(&self, value: String) {
         self.dispatch(move |window| window.set_settings_section(value.into()));
@@ -267,6 +323,43 @@ impl MainWindowHandle {
     /// 注册「信任此设备」复选框变化的回调（2A）。在界面线程上调用。
     pub fn on_trust_changed(&self, callback: impl Fn(bool) + 'static) {
         self.register(move |window| window.on_trust_changed(callback));
+    }
+
+    /// 注册本机别名「保存」按钮的回调（Task 11）。在界面线程上调用。
+    pub fn on_save_alias(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_save_alias(callback));
+    }
+
+    /// 注册网络分区「保存」按钮的回调（Task 11）。在界面线程上调用。
+    pub fn on_save_network(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_save_network(callback));
+    }
+
+    /// 注册安全页三档开关变化的回调（Task 11）。在界面线程上调用。
+    pub fn on_security_mode_changed(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_security_mode_changed(callback));
+    }
+
+    /// 注册安全页换新三选的回调（参数是被选的格：0 永不 / 1 每日 /
+    /// 2 每次被控后；Task 11）。在界面线程上调用。
+    pub fn on_security_refresh_selected(&self, callback: impl Fn(i32) + 'static) {
+        self.register(move |window| window.on_security_refresh_selected(callback));
+    }
+
+    /// 注册访问密码「修改」按钮的回调（Task 11）。在界面线程上调用。
+    pub fn on_change_password(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_change_password(callback));
+    }
+
+    /// 注册访问密码「生成」按钮的回调（Task 11）。在界面线程上调用。
+    pub fn on_generate_password(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_generate_password(callback));
+    }
+
+    /// 注册可信设备「移除」按钮的回调（参数是名单的键：节点 id 的 JSON 串；
+    /// Task 11）。在界面线程上调用。
+    pub fn on_untrust_device(&self, callback: impl Fn(slint::SharedString) + 'static) {
+        self.register(move |window| window.on_untrust_device(callback));
     }
 
     /// 注册标题栏「最小化」按钮的回调。在界面线程上调用。
