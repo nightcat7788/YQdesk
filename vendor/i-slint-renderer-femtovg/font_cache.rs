@@ -31,6 +31,7 @@ impl FontCache {
         *self
             .fonts
             .entry((font.data.clone().into(), font.index))
+            // YQdesk patch: the load goes through the `load_font` wrapper below.
             .or_insert_with(move || load_font(&text_context, font))
     }
 }

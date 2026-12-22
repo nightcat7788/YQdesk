@@ -4,8 +4,9 @@ A copy of the crates.io package `i-slint-renderer-femtovg` 1.19.1 (Slint's
 FemtoVG renderer). What differs from the published package:
 
 - the lines marked `// YQdesk patch:` in `wgpu.rs` (described below), in
-  `font_cache.rs` (the `load_font` wrapper and the `text_timing` switch) and
-  in `lib.rs` (the `RenderTiming` guard; both described under
+  `font_cache.rs` (the `or_insert_with` call site, the `load_font` wrapper
+  and the `text_timing` switch) and
+  in `lib.rs` (the `RenderTiming` guard; each described under
   `YQ_TEXT_TIMING` below);
 - the layout of the sources: this repository's `cargo fmt --all` formats its
   path dependencies too, so the six `.rs` files carry this toolchain's
@@ -15,7 +16,7 @@ FemtoVG renderer). What differs from the published package:
   else — check it with:
 
   ```sh
-  t=$(mktemp -d) && cp -r "$(cygpath -u "$USERPROFILE")/.cargo/registry/src/index.crates.io-*/i-slint-renderer-femtovg-1.19.1/." "$t/" \
+  t=$(mktemp -d) && cp -r "$(cygpath -u "$USERPROFILE")/.cargo/registry/src/"index.crates.io-*/i-slint-renderer-femtovg-1.19.1/. "$t/" \
       && (cd "$t" && cargo fmt) && diff -r "$t" vendor/i-slint-renderer-femtovg
   ```
 
@@ -23,7 +24,7 @@ FemtoVG renderer). What differs from the published package:
   the missing `tests/`, a `Cargo.lock` that formatting a package on its own
   creates, the registry's bookkeeping files that came with the copy
   (`.cargo-ok`, `.cargo_vcs_info.json`, `Cargo.toml.orig`), and the marked
-  lines of `wgpu.rs`, `font_cache.rs` and `lib.rs` (last run on 2026-12-21:
+  lines of `wgpu.rs`, `font_cache.rs` and `lib.rs` (last run on 2026-12-22:
   three hunks in `wgpu.rs`, two in `font_cache.rs`, two in `lib.rs`, two in
   `Cargo.toml`, nothing else);
 - in `Cargo.toml`: no `[[test]]` for `image_source` (the published manifest
@@ -76,8 +77,11 @@ load took (`yq text timing: font load (B bytes, index I): X ms`): the
 `load_font` wrapper and the `text_timing` check in `font_cache.rs`, and the
 `RenderTiming` guard at the top of `internal_render_transformed` in `lib.rs`
 — a guard because that function returns early in several places, and each
-of them must print its line. Without the variable the code path is exactly
-what it was before the patch, plus one `std::env::var_os` call per render.
+of them must print its line. Without the variable the code path is what it
+was before the patch, except for the counting: every render makes two
+thread-local accesses, and on each thread's first eight renders one
+`std::env::var_os` call (after the eighth the guard short-circuits and stops
+asking); every font load makes one such call.
 It stays in this copy because the question comes back: the next Slint
 upgrade or a change of render path (plan C's startup work) needs the same
 measurement, and it must run on a real desktop with real fonts.
