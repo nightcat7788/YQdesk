@@ -1,0 +1,12 @@
+exit: 0
+command: yq-bench stream --source synth --impaired cap4 --rc uvbr --seconds 30 --out docs/bench/reports/phase1c-cap4-uvbr.json
+started: 2026-12-21 15:50:24  finished: 2026-12-21 15:51:56  head: 0aca7a2
+stream 1920x1080 synth in-process cap4 cc cubic 30 s
+stage                    count       p50       p95       p99      mean       max
+present_gap_ms             118     43.89    705.10    747.86    246.51   1752.53
+capture_to_present_ms      119    574.63   1144.08   1603.28    609.04   1718.75
+first_present_ms             1    153.03    153.03    153.03    153.03    153.03
+note: load: quiet window since unix_ms 1797897024547
+note: presented_by: fake-presenter — in-process run: glass-to-glass ends at decode → presenter, no window, no vsync; the clean two-process numbers stay the latency reference
+note: first present is anchored at the pipelines' start (both handles in hand), not at the process start
+note: bitrate: 8000 kbps (constructed; this MFT reads it once, as a padding budget)
