@@ -52,7 +52,7 @@ fn control_messages_match_their_snapshots() {
         width: 1920,
         height: 1080,
     };
-    let cases: [(&str, ControlMessage); 7] = [
+    let cases: [(&str, ControlMessage); 9] = [
         // 版本 1 的 Hello 留着：它钉住"版本 1 的对端被拒绝"的测试用的就是这些字节。
         (
             "hello_v1.bin",
@@ -103,6 +103,21 @@ fn control_messages_match_their_snapshots() {
             "features_v1.bin",
             ControlMessage::Features {
                 flags: FEATURE_FILE_TRANSFER | FEATURE_AUDIO | FEATURE_MULTI_DISPLAY,
+            },
+        ),
+        // 变体的字节随追加次序而定：合并后以第一次快照运行为准，此后冻结。
+        (
+            "password_challenge_v1.bin",
+            ControlMessage::PasswordChallenge {
+                salt: [1; 16],
+                nonce: [2; 32],
+            },
+        ),
+        (
+            "password_proof_v1.bin",
+            ControlMessage::PasswordProof {
+                client_nonce: [3; 16],
+                proof: [4; 32],
             },
         ),
     ];

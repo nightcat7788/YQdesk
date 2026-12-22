@@ -94,6 +94,43 @@ fn a_decoder_that_knows_only_the_prefix_skips_features_as_unknown() {
     );
 }
 
+/// 只认识前 11 个变体的解码器同样把本计划追加的两个变体按 `Unknown` 跳过：
+/// 线上变体号 12 与 13 钉死在这里（永远不许移动），真正的线上字节在旧解码
+/// 器下解不开，而新构建自己能解回来。
+#[test]
+fn a_decoder_that_knows_only_the_prefix_skips_the_password_frames_as_unknown() {
+    let challenge = ControlMessage::PasswordChallenge {
+        salt: [1; 16],
+        nonce: [2; 32],
+    };
+    let proof = ControlMessage::PasswordProof {
+        client_nonce: [3; 16],
+        proof: [4; 32],
+    };
+    let challenge_frame = encode_control(&challenge).unwrap();
+    let proof_frame = encode_control(&proof).unwrap();
+    // 第 13、14 个变体：线上变体号 12 与 13。
+    assert_eq!(&challenge_frame[4..8], &12u32.to_le_bytes());
+    assert_eq!(&proof_frame[4..8], &13u32.to_le_bytes());
+    assert!(
+        matches!(
+            prefix_decode_control(&challenge_frame),
+            Err(ControlReadError::Unknown)
+        ),
+        "a prefix-only decoder must report Unknown for a PasswordChallenge frame"
+    );
+    assert!(
+        matches!(
+            prefix_decode_control(&proof_frame),
+            Err(ControlReadError::Unknown)
+        ),
+        "a prefix-only decoder must report Unknown for a PasswordProof frame"
+    );
+    // 新构建自己照常解回。
+    assert_eq!(decode_control(&challenge_frame).unwrap(), challenge);
+    assert_eq!(decode_control(&proof_frame).unwrap(), proof);
+}
+
 #[test]
 fn control_frame_length_is_bounded() {
     let frame = ((CONTROL_MAX_LEN + 1) as u32).to_le_bytes();

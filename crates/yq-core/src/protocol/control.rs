@@ -109,6 +109,18 @@ pub enum ControlMessage {
     Features {
         flags: u64,
     },
+    /// The controlled side challenges a password: `salt` is the stored
+    /// Argon2id record's salt and `nonce` is fresh for this single challenge.
+    PasswordChallenge {
+        salt: [u8; 16],
+        nonce: [u8; 32],
+    },
+    /// The controller answers a challenge: the proof binds both ends'
+    /// identities.
+    PasswordProof {
+        client_nonce: [u8; 16],
+        proof: [u8; 32],
+    },
 }
 
 /// Hand-written `Debug`: the derived one prints `Hello`'s 32-byte token — a
@@ -167,6 +179,19 @@ impl std::fmt::Debug for ControlMessage {
                 .field("enabled", enabled)
                 .finish(),
             Self::Features { flags } => f.debug_struct("Features").field("flags", flags).finish(),
+            Self::PasswordChallenge { salt, nonce } => f
+                .debug_struct("PasswordChallenge")
+                .field("salt", salt)
+                .field("nonce", nonce)
+                .finish(),
+            Self::PasswordProof {
+                client_nonce,
+                proof,
+            } => f
+                .debug_struct("PasswordProof")
+                .field("client_nonce", client_nonce)
+                .field("proof", proof)
+                .finish(),
         }
     }
 }
