@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
 use yq_core::protocol::{
-    Capabilities, ControlMessage, DisplayInfo, FLAG_KEYFRAME, FrameHeader, PROTOCOL_VERSION,
-    ReceiverReport, encode_control, permission,
+    Capabilities, ControlMessage, DisplayInfo, FEATURE_AUDIO, FEATURE_FILE_TRANSFER,
+    FEATURE_MULTI_DISPLAY, FLAG_KEYFRAME, FrameHeader, PROTOCOL_VERSION, ReceiverReport,
+    encode_control, permission,
 };
 
 #[test]
@@ -51,7 +52,7 @@ fn control_messages_match_their_snapshots() {
         width: 1920,
         height: 1080,
     };
-    let cases: [(&str, ControlMessage); 6] = [
+    let cases: [(&str, ControlMessage); 7] = [
         // 版本 1 的 Hello 留着：它钉住"版本 1 的对端被拒绝"的测试用的就是这些字节。
         (
             "hello_v1.bin",
@@ -96,6 +97,13 @@ fn control_messages_match_their_snapshots() {
         (
             "set_clipboard_sync_v1.bin",
             ControlMessage::SetClipboardSync { enabled: true },
+        ),
+        // 特性协商：三个已命名的位一起钉住 u64 字段的宽度与字节序。
+        (
+            "features_v1.bin",
+            ControlMessage::Features {
+                flags: FEATURE_FILE_TRANSFER | FEATURE_AUDIO | FEATURE_MULTI_DISPLAY,
+            },
         ),
     ];
     for (name, msg) in &cases {

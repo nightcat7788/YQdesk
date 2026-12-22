@@ -457,6 +457,7 @@ async fn authorizing_extends_the_wait_and_ends_in_a_result() {
         Duration::from_millis(300),
         Duration::from_secs(5),
         move || flag.store(true, Ordering::SeqCst),
+        our_features(),
     )
     .await
     .unwrap();
@@ -507,6 +508,7 @@ async fn a_prompt_that_never_ends_times_out() {
             Duration::from_secs(5),
             Duration::from_secs(10), // 被控端自己还没放弃
             |_| std::future::pending::<Decision>(),
+            our_features(),
         )
         .await
     });
@@ -520,6 +522,7 @@ async fn a_prompt_that_never_ends_times_out() {
         Duration::from_millis(300),
         Duration::from_millis(400),
         || {},
+        our_features(),
     )
     .await
     .unwrap_err();

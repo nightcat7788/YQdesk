@@ -12,17 +12,22 @@
 //! are answered before the user is ever asked. Nobody answering within
 //! [`AUTHORIZE_TIMEOUT`] counts as a refusal. What was granted is written
 //! into `Welcome`'s `granted` and never exceeds what the controller asked
-//! for ([`Decision::Allow`] is clamped to the request). The handshake — the
-//! peer's QUIC connect (`Incoming::accept`) through the `hello_verdict`
-//! result — runs under one [`HANDSHAKE_TIMEOUT`] bound, so a peer that
-//! connects and then sends nothing (or a partial frame) cannot park the
-//! accept loop forever; the bound is injectable through
+//! for ([`Decision::Allow`] is clamped to the request). Right after the
+//! `Welcome` — never after a `Busy` or a `Reject`, which end the handshake —
+//! the controlled side announces the optional features it speaks
+//! ([`ControlMessage::Features`]), and records the controller's announcement
+//! when it arrives, read through [`ControlledSession::peer_features`]. The
+//! handshake — the peer's QUIC connect (`Incoming::accept`) through the
+//! `hello_verdict` result — runs under one [`HANDSHAKE_TIMEOUT`] bound, so a
+//! peer that connects and then sends nothing (or a partial frame) cannot
+//! park the accept loop forever; the bound is injectable through
 //! [`accept_controller_within`]. On success it returns a
 //! [`ControlledSession`] that owns the control streams: a background task
-//! answers `Ping` with `Pong` for clock sync and fans every other incoming
-//! message out to subscribers, another drains outgoing messages onto the
-//! wire. Video frames go out as one unidirectional stream per frame, handed
-//! out via [`ControlledSession::open_video`].
+//! answers `Ping` with `Pong` for clock sync, records the peer's
+//! `Features` announcement and fans every other incoming message out to
+//! subscribers, another drains outgoing messages onto the wire. Video frames
+//! go out as one unidirectional stream per frame, handed out via
+//! [`ControlledSession::open_video`].
 
 use std::future::Future;
 use std::pin::Pin;
@@ -39,8 +44,8 @@ use tracing::{debug, warn};
 use crate::clock::monotonic_ns;
 use crate::protocol::{
     Capabilities, ClipboardMessage, Codec, ControlMessage, ControlReadError, DisplayInfo,
-    FrameHeader, PROTOCOL_VERSION, RejectReason, StreamKind, permission, read_control,
-    write_clipboard, write_control,
+    FrameHeader, PROTOCOL_VERSION, PeerFeatures, RejectReason, StreamKind, our_features,
+    permission, read_control, write_clipboard, write_control,
 };
 use crate::transport::NodeEndpoint;
 use crate::transport::priority;
@@ -182,14 +187,17 @@ pub async fn accept_controller(
     offer: VideoOffer,
     busy: bool,
 ) -> Result<AcceptOutcome, AcceptError> {
-    accept_controller_within(node, token, offer, busy, HANDSHAKE_TIMEOUT).await
+    accept_controller_within(node, token, offer, busy, HANDSHAKE_TIMEOUT, our_features()).await
 }
 
-/// [`accept_controller`] with an injectable handshake bound (tests use a
-/// short one). One timeout covers everything from the peer's QUIC connect
-/// (`Incoming::accept`) through the `hello_verdict` result; the existing
-/// inner bounds and their more specific messages stay as they are. On
-/// expiry the connection — once it exists — is closed the same way the
+/// [`accept_controller`] with the knobs tests inject: the handshake bound
+/// (tests use a short one) and `announce_features`, the flags this side
+/// sends in its `ControlMessage::Features` — the product entry points pass
+/// [`our_features`], tests pass chosen flags to see what each end makes of
+/// the other's announcement. One timeout covers everything from the peer's
+/// QUIC connect (`Incoming::accept`) through the `hello_verdict` result; the
+/// existing inner bounds and their more specific messages stay as they are.
+/// On expiry the connection — once it exists — is closed the same way the
 /// other handshake paths close it, and [`AcceptError::Transport`] names the
 /// bound. Like [`accept_controller`], it announces `Authorizing` before the
 /// `Welcome` and grants exactly the requested permission immediately.
@@ -199,6 +207,7 @@ pub async fn accept_controller_within(
     offer: VideoOffer,
     busy: bool,
     handshake_timeout: Duration,
+    announce_features: u64,
 ) -> Result<AcceptOutcome, AcceptError> {
     accept_inner(
         node,
@@ -208,6 +217,7 @@ pub async fn accept_controller_within(
         handshake_timeout,
         AUTHORIZE_TIMEOUT,
         None,
+        announce_features,
     )
     .await
 }
@@ -241,15 +251,20 @@ where
         HANDSHAKE_TIMEOUT,
         AUTHORIZE_TIMEOUT,
         authorizer,
+        our_features(),
     )
     .await
 }
 
-/// [`accept_controller_with`] with both bounds injectable (tests use short
-/// ones): `handshake_timeout` covers the peer's QUIC connect through the
-/// `hello_verdict` result as before, `authorize_timeout` covers the user's
-/// answer after `Authorizing` has gone out. `F` and `Fut` are `'static`
-/// because the answer travels through `accept_inner`'s boxed callback.
+/// [`accept_controller_with`] with the knobs tests inject:
+/// `handshake_timeout` covers the peer's QUIC connect through the
+/// `hello_verdict` result, `authorize_timeout` covers the user's answer
+/// after `Authorizing` has gone out (tests use short ones), and
+/// `announce_features` is the flags this side sends in its
+/// `ControlMessage::Features` — the product entry points pass
+/// [`our_features`]. `F` and `Fut` are `'static` because the answer travels
+/// through `accept_inner`'s boxed callback.
+#[allow(clippy::too_many_arguments)]
 pub async fn accept_controller_with_within<F, Fut>(
     node: &NodeEndpoint,
     token: [u8; 32],
@@ -258,6 +273,7 @@ pub async fn accept_controller_with_within<F, Fut>(
     handshake_timeout: Duration,
     authorize_timeout: Duration,
     authorizer: F,
+    announce_features: u64,
 ) -> Result<AcceptOutcome, AcceptError>
 where
     F: FnOnce(ConnectRequest) -> Fut + Send + 'static,
@@ -271,6 +287,7 @@ where
         handshake_timeout,
         authorize_timeout,
         Some(Box::new(move |request| Box::pin(authorizer(request)))),
+        announce_features,
     )
     .await
 }
@@ -282,6 +299,7 @@ type Authorizer =
 /// The one accept path behind every public `accept_controller*`: the
 /// without-authorizer entry points pass `None` and grant exactly the
 /// requested permission, the `_with` entry points pass the user's callback.
+#[allow(clippy::too_many_arguments)]
 async fn accept_inner(
     node: &NodeEndpoint,
     token: [u8; 32],
@@ -290,6 +308,7 @@ async fn accept_inner(
     handshake_timeout: Duration,
     authorize_timeout: Duration,
     authorizer: Option<Authorizer>,
+    announce_features: u64,
 ) -> Result<AcceptOutcome, AcceptError> {
     let incoming = match tokio::time::timeout(ACCEPT_TIMEOUT, node.endpoint.accept()).await {
         Ok(Some(incoming)) => incoming,
@@ -403,15 +422,30 @@ async fn accept_inner(
         AcceptError::Transport(e.to_string())
     })?;
 
+    // Feature negotiation goes out right after the Welcome — never after a
+    // `Busy` or a `Reject`, which end the handshake above: an older
+    // controller skips the unknown message through its unknown-variant path
+    // and loses nothing, and by the time the session exists this end's view
+    // of the peer is already on the wire.
+    let features = ControlMessage::Features {
+        flags: announce_features,
+    };
+    write_control(&mut send, &features).await.map_err(|e| {
+        conn.close(0u32.into(), b"bye");
+        AcceptError::Transport(e.to_string())
+    })?;
+
     let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE);
     let (broadcast_tx, _) = broadcast::channel(CONTROL_QUEUE);
     let refused = Arc::new(AtomicU64::new(0));
+    let peer_features = Arc::new(AtomicU64::new(0));
     tokio::spawn(read_task(
         recv,
         control_tx.clone(),
         broadcast_tx.clone(),
         granted,
         Arc::clone(&refused),
+        Arc::clone(&peer_features),
     ));
     tokio::spawn(write_task(control_rx, send));
 
@@ -426,6 +460,7 @@ async fn accept_inner(
         control_tx,
         broadcast_tx,
         refused,
+        peer_features,
     }))
 }
 
@@ -528,8 +563,9 @@ fn tokens_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
     diff == 0
 }
 
-/// Control receive loop: answers `Ping` immediately and fans everything else
-/// out to subscribers. A session whose grant is not
+/// Control receive loop: answers `Ping` immediately, records the peer's
+/// `Features` announcement for [`ControlledSession::peer_features`], and
+/// fans everything else out to subscribers. A session whose grant is not
 /// [`permission::CONTROL`] does not broadcast `SetClipboardSync` — the
 /// generic control path must not become the way around the core's
 /// view-only refusals — and counts the message with the refused streams.
@@ -540,6 +576,7 @@ async fn read_task(
     broadcast_tx: broadcast::Sender<ControlMessage>,
     granted: u8,
     refused: Arc<AtomicU64>,
+    peer_features: Arc<AtomicU64>,
 ) {
     loop {
         match read_control(&mut recv).await {
@@ -554,6 +591,12 @@ async fn read_task(
                     debug!("control writer is gone; ending the read task");
                     break;
                 }
+            }
+            // The peer's feature announcement: negotiation is the core's
+            // business, so record it instead of fanning it out — consumers
+            // read it through `peer_features`.
+            Ok(ControlMessage::Features { flags }) => {
+                peer_features.store(flags, Ordering::Relaxed);
             }
             // Send errors only mean nobody subscribed; keep reading.
             Ok(msg) => {
@@ -614,6 +657,10 @@ pub struct ControlledSession {
     /// plus the `SetClipboardSync` messages the read task refuses for a
     /// view-only session. Shared with the read task behind an `Arc`.
     refused: Arc<AtomicU64>,
+    /// The bits the controller announced in its `Features` message; zero
+    /// until one arrives (an older build announces none). Shared with the
+    /// read task behind an `Arc`.
+    peer_features: Arc<AtomicU64>,
 }
 
 impl ControlledSession {
@@ -649,6 +696,13 @@ impl ControlledSession {
     /// user downgraded the prompt.
     pub fn granted(&self) -> u8 {
         self.granted
+    }
+
+    /// The optional features the controller announced it speaks
+    /// ([`ControlMessage::Features`]). A peer that never announced one — an
+    /// older build — reads as empty, and every optional feature stays off.
+    pub fn peer_features(&self) -> PeerFeatures {
+        PeerFeatures::from_bits(self.peer_features.load(Ordering::Relaxed))
     }
 
     /// Queues a control message for the controller.
@@ -904,6 +958,7 @@ mod tests {
             control_tx,
             broadcast_tx,
             refused: Arc::new(AtomicU64::new(0)),
+            peer_features: Arc::new(AtomicU64::new(0)),
         }
     }
 

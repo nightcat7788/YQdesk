@@ -4,6 +4,7 @@
 //! constants and variant numbers are append-only, layouts are frozen.
 
 pub mod control;
+pub mod features;
 pub mod frame;
 pub mod input;
 pub mod stream;
@@ -12,6 +13,9 @@ pub mod wire;
 pub use control::{
     CONTROL_MAX_LEN, Capabilities, ControlMessage, ControlReadError, DisplayInfo, ReceiverReport,
     RejectReason, SenderStats, decode_control, encode_control, read_control, write_control,
+};
+pub use features::{
+    FEATURE_AUDIO, FEATURE_FILE_TRANSFER, FEATURE_MULTI_DISPLAY, PeerFeatures, our_features,
 };
 pub use frame::{FLAG_KEYFRAME, FRAME_HEADER_LEN, FrameHeader};
 pub use input::{

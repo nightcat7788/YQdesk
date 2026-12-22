@@ -6,6 +6,10 @@
 //! checks the pinned public key, and performs the `Hello` exchange: only a
 //! `Welcome` with the current protocol version starts a session; `Busy`,
 //! `Reject` and everything else close the connection and come back as errors.
+//! Right after its `Hello` the controller announces the optional features it
+//! speaks ([`ControlMessage::Features`]), and records the controlled side's
+//! announcement — read through [`ControllerSession::peer_features`] — when
+//! it arrives.
 //! The controlled side asks its user before answering, so the first reply
 //! may be `Authorizing` instead: the controller reports that through
 //! [`connect_controller_report`]'s callback and keeps waiting — the final
@@ -30,7 +34,7 @@
 //! [`ControllerSession::send_clipboard`] pushes one clipboard message per
 //! [`priority::LOW`] stream.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -45,8 +49,8 @@ use crate::pin::{PinCheck, PinError, PinStore};
 use crate::protocol::{
     ALPN, Capabilities, ClipboardMessage, Codec, ControlMessage, ControlReadError, DisplayInfo,
     FRAME_HEADER_LEN, FrameHeader, InputEvent, InputKind, MOVE_DATAGRAM_LEN, PROTOCOL_VERSION,
-    RejectReason, StreamKind, encode_move_datagram, permission, read_clipboard, read_control,
-    write_clipboard, write_control, write_input,
+    PeerFeatures, RejectReason, StreamKind, encode_move_datagram, our_features, permission,
+    read_clipboard, read_control, write_clipboard, write_control, write_input,
 };
 use crate::ticket::{Ticket, TicketError};
 use crate::transport::NodeEndpoint;
@@ -198,6 +202,7 @@ pub async fn connect_controller(
         CONNECT_TIMEOUT,
         AUTHORIZE_WAIT,
         || {},
+        our_features(),
     )
     .await
 }
@@ -222,19 +227,24 @@ pub async fn connect_controller_report(
         CONNECT_TIMEOUT,
         AUTHORIZE_WAIT,
         on_authorizing,
+        our_features(),
     )
     .await
 }
 
-/// [`connect_controller`] with both bounds injectable (tests use short
-/// ones). `connect_timeout` covers the dial, opening the control stream,
-/// sending the `Hello` and reading the **first** reply — dial plus handshake
-/// together, as before. If that first reply is `Authorizing`,
-/// `on_authorizing` runs once and `authorize_wait` bounds the wait for the
-/// second reply; its expiry closes the connection and comes back as
-/// [`ConnectError::AuthorizeTimeout`].
+/// [`connect_controller`] with the knobs tests inject: both bounds (tests
+/// use short ones) and `announce_features`, the flags this side sends in its
+/// `ControlMessage::Features` — the product entry points pass
+/// [`our_features`], tests pass chosen flags to see what each end makes of
+/// the other's announcement. `connect_timeout` covers the dial, opening the
+/// control stream, sending the `Hello` and reading the **first** reply —
+/// dial plus handshake together, as before. If that first reply is
+/// `Authorizing`, `on_authorizing` runs once and `authorize_wait` bounds the
+/// wait for the second reply; its expiry closes the connection and comes
+/// back as [`ConnectError::AuthorizeTimeout`].
 // The signature is the plan's: node, ticket, caps, permission, pins and the
-// two bounds plus the callback — one over clippy's default count.
+// two bounds plus the callback and the announced features — over clippy's
+// default count.
 #[allow(clippy::too_many_arguments)]
 pub async fn connect_controller_within(
     node: &NodeEndpoint,
@@ -245,6 +255,7 @@ pub async fn connect_controller_within(
     connect_timeout: Duration,
     authorize_wait: Duration,
     on_authorizing: impl FnOnce() + Send,
+    announce_features: u64,
 ) -> Result<ControllerSession, ConnectError> {
     // Expiry is checked before any network activity: an expired ticket never
     // dials.
@@ -264,13 +275,15 @@ pub async fn connect_controller_within(
         connect_timeout,
         authorize_wait,
         on_authorizing,
+        announce_features,
     )
     .await
 }
 
-/// The dial, identity check and `Hello` exchange. The dial through the first
-/// reply share one deadline, taken before dialing; waiting out the remote's
-/// user prompt is bounded by `authorize_wait` on its own.
+/// The dial, identity check, `Hello` exchange and the feature announcement
+/// that follows the `Hello`. The dial through the first reply share one
+/// deadline, taken before dialing; waiting out the remote's user prompt is
+/// bounded by `authorize_wait` on its own.
 #[allow(clippy::too_many_arguments)]
 async fn dial_and_handshake(
     node: &NodeEndpoint,
@@ -281,6 +294,7 @@ async fn dial_and_handshake(
     connect_timeout: Duration,
     authorize_wait: Duration,
     on_authorizing: impl FnOnce() + Send,
+    announce_features: u64,
 ) -> Result<ControllerSession, ConnectError> {
     let deadline = tokio::time::Instant::now() + connect_timeout;
     let first = tokio::time::timeout_at(deadline, async {
@@ -318,6 +332,18 @@ async fn dial_and_handshake(
             permission,
         };
         if let Err(e) = write_control(&mut send, &hello).await {
+            conn.close(0u32.into(), b"");
+            return Err(ConnectError::Transport(e.to_string()));
+        }
+
+        // Feature negotiation goes out right after the Hello: an older peer
+        // skips the unknown message through its unknown-variant path and
+        // loses nothing, and by the time the session exists the peer's view
+        // of this end is already on the wire.
+        let features = ControlMessage::Features {
+            flags: announce_features,
+        };
+        if let Err(e) = write_control(&mut send, &features).await {
             conn.close(0u32.into(), b"");
             return Err(ConnectError::Transport(e.to_string()));
         }
@@ -408,7 +434,13 @@ async fn dial_and_handshake(
     let (frame_tx, frame_rx) = mpsc::channel(FRAME_QUEUE);
     let (clipboard_tx, clipboard_rx) = mpsc::channel(CLIPBOARD_QUEUE);
     let clock = Arc::new(Mutex::new(ClockSync::default()));
-    tokio::spawn(read_task(recv, clock.clone(), broadcast_tx.clone()));
+    let peer_features = Arc::new(AtomicU64::new(0));
+    tokio::spawn(read_task(
+        recv,
+        clock.clone(),
+        broadcast_tx.clone(),
+        Arc::clone(&peer_features),
+    ));
     tokio::spawn(write_task(control_rx, send));
     tokio::spawn(clock_task(control_tx.clone()));
     tokio::spawn(uni_dispatcher(conn.clone(), frame_tx, clipboard_tx));
@@ -429,6 +461,7 @@ async fn dial_and_handshake(
         control_tx,
         broadcast_tx,
         clock,
+        peer_features,
         frame_rx: tokio::sync::Mutex::new(frame_rx),
         clipboard_rx: tokio::sync::Mutex::new(clipboard_rx),
         input_open: AtomicBool::new(false),
@@ -460,13 +493,15 @@ fn key_string(id: &EndpointId) -> String {
     serde_json::to_string(id).unwrap_or_default()
 }
 
-/// Control receive loop: measures every `Pong` into the clock filter and fans
-/// everything else out to subscribers. Ends with a log line on any stream
-/// error.
+/// Control receive loop: measures every `Pong` into the clock filter,
+/// records the peer's `Features` announcement for
+/// [`ControllerSession::peer_features`], and fans everything else out to
+/// subscribers. Ends with a log line on any stream error.
 async fn read_task(
     mut recv: RecvStream,
     clock: Arc<Mutex<ClockSync>>,
     broadcast_tx: broadcast::Sender<ControlMessage>,
+    peer_features: Arc<AtomicU64>,
 ) {
     loop {
         match read_control(&mut recv).await {
@@ -475,6 +510,12 @@ async fn read_task(
                     let mut sync = clock.lock().unwrap_or_else(PoisonError::into_inner);
                     sync.update(sample);
                 }
+            }
+            // The peer's feature announcement: negotiation is the core's
+            // business, so record it instead of fanning it out — consumers
+            // read it through `peer_features`.
+            Ok(ControlMessage::Features { flags }) => {
+                peer_features.store(flags, Ordering::Relaxed);
             }
             // Send errors only mean nobody subscribed; keep reading.
             Ok(msg) => {
@@ -895,6 +936,10 @@ pub struct ControllerSession {
     /// Fan-out of incoming control messages, filled by the reader task.
     broadcast_tx: broadcast::Sender<ControlMessage>,
     clock: Arc<Mutex<ClockSync>>,
+    /// The bits the controlled machine announced in its `Features` message;
+    /// zero until one arrives (an older build announces none). Shared with
+    /// the reader task behind an `Arc`.
+    peer_features: Arc<AtomicU64>,
     /// Video streams queued by the uni dispatcher, taken one at a time by
     /// [`next_frame_stream`](Self::next_frame_stream).
     frame_rx: tokio::sync::Mutex<mpsc::Receiver<FrameStream>>,
@@ -923,6 +968,13 @@ impl ControllerSession {
     /// prompt (a control request can come back view-only).
     pub fn permission(&self) -> u8 {
         self.welcome.granted
+    }
+
+    /// The optional features the controlled machine announced it speaks
+    /// ([`ControlMessage::Features`]). A peer that never announced one — an
+    /// older build — reads as empty, and every optional feature stays off.
+    pub fn peer_features(&self) -> PeerFeatures {
+        PeerFeatures::from_bits(self.peer_features.load(Ordering::Relaxed))
     }
 
     /// Queues a control message for the controlled machine.

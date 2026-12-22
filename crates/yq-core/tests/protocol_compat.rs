@@ -1,3 +1,4 @@
+use serde::Deserialize;
 use yq_core::protocol::*;
 
 #[test]
@@ -9,6 +10,88 @@ fn unknown_control_message_is_skipped() {
         decode_control(&frame),
         Err(ControlReadError::Unknown)
     ));
+}
+
+/// 旧构建认识的 `ControlMessage`：恰为前11个变体。本地照抄一份，为的是让
+/// 下面的证明跑在真正的线上字节上——旧对端收到新构建的 `Features` 帧时，
+/// 解码就是在这里失败的（变体号越界，根本走不到任何字段，所以字段全是
+/// 死代码）。
+#[derive(Deserialize)]
+#[allow(dead_code)]
+enum PrefixOnlyControl {
+    Hello {
+        version: u16,
+        token: [u8; 32],
+        capabilities: Capabilities,
+        permission: u8,
+    },
+    Welcome {
+        version: u16,
+        display: DisplayInfo,
+        codec: u8,
+        width: u16,
+        height: u16,
+        granted: u8,
+    },
+    Busy,
+    Reject {
+        reason: RejectReason,
+    },
+    Ping {
+        t1: u64,
+    },
+    Pong {
+        t1: u64,
+        t2: u64,
+        t3: u64,
+    },
+    KeyframeRequest {
+        after_seq: u64,
+    },
+    ReceiverReport(ReceiverReport),
+    SenderStats(SenderStats),
+    Authorizing,
+    SetClipboardSync {
+        enabled: bool,
+    },
+}
+
+/// 旧构建的 `decode_control`：除枚举类型外与 `protocol::control` 里的实现
+/// 逐字相同——失败即 `Unknown`，读方跳过这一帧继续读。
+fn prefix_decode_control(frame: &[u8]) -> Result<PrefixOnlyControl, ControlReadError> {
+    let Some((len_bytes, body)) = frame.split_first_chunk::<4>() else {
+        return Err(ControlReadError::Closed);
+    };
+    let len = u32::from_le_bytes(*len_bytes) as usize;
+    if len > CONTROL_MAX_LEN {
+        return Err(ControlReadError::TooLarge);
+    }
+    if body.len() != len {
+        return Err(ControlReadError::Closed);
+    }
+    decode::<CONTROL_MAX_LEN, PrefixOnlyControl>(body).map_err(|_| ControlReadError::Unknown)
+}
+
+/// 只认识前 11 个变体的解码器把 `Features` 按 `Unknown` 跳过：变体号 11
+/// 钉死在这里（永远不许移动），真正的线上字节在旧解码器下解不开，而新
+/// 构建自己能解回来。
+#[test]
+fn a_decoder_that_knows_only_the_prefix_skips_features_as_unknown() {
+    let frame = encode_control(&ControlMessage::Features { flags: u64::MAX }).unwrap();
+    // 第 12 个变体：线上变体号 11。
+    assert_eq!(&frame[4..8], &11u32.to_le_bytes());
+    assert!(
+        matches!(
+            prefix_decode_control(&frame),
+            Err(ControlReadError::Unknown)
+        ),
+        "a prefix-only decoder must report Unknown for a Features frame"
+    );
+    // 新构建自己照常解回。
+    assert_eq!(
+        decode_control(&frame).unwrap(),
+        ControlMessage::Features { flags: u64::MAX }
+    );
 }
 
 #[test]
