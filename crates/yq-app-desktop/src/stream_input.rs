@@ -27,19 +27,20 @@
 //! While a composition is active (`Ime::Preedit`), keys are not forwarded —
 //! otherwise every letter of "nihao" would go to the controlled side as a
 //! key press once each. This part's real behaviour is only verifiable on a
-//! desktop, so Task 11's toolbar has a text entry as the fallback path that
-//! does not rely on the input-method hook.
+//! desktop, so there is a send-text bar (Task 11's toolbar entry, moved to
+//! its own floating bar by the shell) as the fallback path that does not
+//! rely on the input-method hook.
 //!
 //! # The text entry's focus
 //!
 //! Keys come from the winit hook, not through Slint's focus, so a focused
-//! toolbar text entry still sees every key first. [`Capture::typing`] is the
+//! send-text entry still sees every key first. [`Capture::typing`] is the
 //! gate: while it is on, keys, preedit and input-method commits belong to
 //! the entry and stay local. Entering typing sends `ReleaseAll` first — a
 //! modifier held from before (say, Ctrl kept pressed while clicking into the
 //! entry) would otherwise stay stuck on the controlled side, because the key
-//! up that ends the typing is the entry's too. Task 11 wires the `.slint`
-//! focus into this.
+//! up that ends the typing is the entry's too. The `.slint` binds the
+//! entry's focus into the window's `typing` property.
 //!
 //! # The echo guard
 //!
@@ -61,7 +62,7 @@
 //! of two neighbouring pointer reports, in window logical pixels, and the
 //! glue hides the OS cursor and puts it back at the window's centre
 //! whenever it comes within [`RECENTER_MARGIN`] of an edge. It is switched
-//! from the toolbar and from the Ctrl+Alt+Shift+R chord (the winit hook
+//! from the control center and from the Ctrl+Alt+Shift+R chord (the winit hook
 //! asks [`Capture::toggles_relative`] before forwarding the key, so the
 //! key itself stays here), and losing the window's focus ends it. Every
 //! change of the mode is told to the controlled side as a `PointerMode`
@@ -81,12 +82,12 @@
 //! - `typing(true)` sends `ReleaseAll` and forgets the held keys and
 //!   buttons; afterwards `key`, `composition` and `commit_text` do nothing.
 //!   `typing(false)` only clears the composition state.
-//! - `send_text` is not subject to that gate: the toolbar hands the text
-//!   over on `accepted` while the entry still has the focus (the `.slint`
-//!   calls `send-text` first and clears the focus after), and this is text
-//!   the user explicitly sent. `commit_text` is the input method's path and
-//!   sits behind the gate — while the entry has the focus, the input
-//!   method's text stays local.
+//! - `send_text` is not subject to that gate: the send-text bar hands the
+//!   text over on `accepted` while the entry still has the focus (the
+//!   `.slint` calls `send-text` first and clears the focus after), and this
+//!   is text the user explicitly sent. `commit_text` is the input method's
+//!   path and sits behind the gate — while the entry has the focus, the
+//!   input method's text stays local.
 //! - `focus_lost` sends `ReleaseAll` and clears the held keys, buttons, the
 //!   input-method state, `typing`, the wheel remainder and the echo records.
 //! - While the About panel is open, keys are suspended: the first key or
@@ -353,7 +354,7 @@ pub struct Capture {
     keys_down: Vec<(u16, bool)>,
     buttons_down: u8,
     composing: bool,
-    /// The toolbar's text entry has the focus: keys and input-method text
+    /// The send-text bar's entry has the focus: keys and input-method text
     /// belong to it, not to the controlled side.
     typing: bool,
     /// The About panel is open over the session: keys are suspended until
@@ -653,9 +654,9 @@ impl Capture {
         self.push_text(text, now);
     }
 
-    /// Text the user typed into the toolbar's text entry and sent. This is a
-    /// deliberate send: it goes out even though the entry still has the
-    /// focus (the toolbar hands the text over on `accepted` and clears the
+    /// Text the user typed into the send-text bar's entry and sent. This is
+    /// a deliberate send: it goes out even though the entry still has the
+    /// focus (the bar hands the text over on `accepted` and clears the
     /// focus right after). Keys and input-method text stay local as before.
     pub fn send_text(&mut self, text: &str, now: u64) {
         let was_typing = self.typing;
@@ -686,7 +687,7 @@ impl Capture {
         self.emit(InputKind::ReleaseAll, now);
     }
 
-    /// The toolbar's text entry gained or lost the focus. Whatever was held
+    /// The send-text bar's entry gained or lost the focus. Whatever was held
     /// on the controlled side is lifted when typing starts: a modifier held
     /// from before would stay stuck there, since every key up that ends the
     /// typing is the text entry's.
@@ -882,6 +883,9 @@ pub fn attach(ui: &StreamWindow, capture: SharedCapture) {
                 && ui.get_input_enabled()
             {
                 ui.set_relative(!ui.get_relative());
+                // 菜单开着时勾选位要马上跟上：属性变了就重排控制中心的列表
+                // （列表从窗口属性读真值）。
+                crate::stream_panel::refresh_center(&ui);
             }
         });
     }
@@ -903,6 +907,9 @@ pub fn attach(ui: &StreamWindow, capture: SharedCapture) {
                     }
                 },
             );
+            // 相对模式的开关不止控制中心一条路（Ctrl+Alt+Shift+R、窗口失
+            // 焦都会结束它）：菜单开着时勾选位在这里兜底跟上。
+            crate::stream_panel::refresh_center(&ui);
         });
     }
     {
@@ -1414,10 +1421,10 @@ mod tests {
     }
 
     #[test]
-    fn text_from_the_toolbar_goes_out_while_the_entry_still_has_the_focus() {
+    fn text_from_the_send_text_bar_goes_out_while_the_entry_still_has_the_focus() {
         let mut r = rig();
         r.typing(true);
-        // The toolbar hands the text over on `accepted` and clears the focus
+        // The send-text bar hands the text over on `accepted` and clears the focus
         // right after: at this moment the entry still has it.
         r.capture.send_text("你好", r.now);
         assert_eq!(r.kinds()[1..], [InputKind::Text("你好".into())]);

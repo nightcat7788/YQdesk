@@ -157,10 +157,18 @@ pub(crate) fn run(args: ControlledArgs) -> Result<(), String> {
 }
 
 /// Spawns the thread that owns the click pad window: it creates the pad
-/// over the given screen rectangle, then pumps its messages every 10 ms
+/// over the given screen rectangle, then pumps its messages every 1 ms
 /// until `stop` is set (only the creating thread may drive the window).
 /// The creation result travels back through `created`; the stamps land in
 /// `painted_ns` (which the caller keeps a clone of for the log).
+///
+/// The 1 ms poll (was 10 ms): the button-down waits on this loop, so the
+/// sleep sits whole on every click's input path (`click_to_pad_ms`). A
+/// blocking `GetMessageW` would be lower-latency still, but the loop must
+/// keep seeing `stop` without a message arriving — idle at the run's tail
+/// it would block past the 2 s join and the thread would be abandoned; the
+/// poll cannot hang and keeps the pad's behaviour unchanged (one repaint
+/// per landed click, the stamp taken after `UpdateWindow` returns).
 fn spawn_click_pad_thread(
     stop: Arc<AtomicBool>,
     rect: (i32, i32, i32, i32),
@@ -182,7 +190,7 @@ fn spawn_click_pad_thread(
                             );
                             return;
                         }
-                        std::thread::sleep(Duration::from_millis(10));
+                        std::thread::sleep(Duration::from_millis(1));
                     }
                     // `pad` 在此 drop：销毁窗口（`ClickPad` 的 Drop）。
                 }

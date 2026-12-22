@@ -25,6 +25,8 @@ slint-build.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# 主窗口截图（ui_snapshots）把渲染结果写成 PNG。
+png = "0.18"
 # 无窗口的界面测试用软件渲染器顶替窗口系统；特性只在测试构建里合并，
 # 产品二进制不带它。
 slint = { workspace = true, features = ["renderer-software"] }

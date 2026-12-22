@@ -55,6 +55,48 @@ fn missing_stage_counts_as_a_miss() {
     assert!(misses[0].contains("fps"));
 }
 
+/// A click report with the given stages and a `100 of 100 landed` note: the
+/// click check needs the note to pass at all.
+fn click_report_with(stages: &[(&str, f64)]) -> Report {
+    let mut r = report_with(stages);
+    r.notes
+        .push("click: 100 of 100 landed on the pad".to_string());
+    r
+}
+
+/// The input path's split must be physically possible (fix F5): a
+/// `click_to_pad_ms` median below 0 — the first desktop run measured a
+/// constant −744 ms, which was the two children's clock-origin gap, not a
+/// latency — or above 200 ms, which nothing on the input path takes, means
+/// the split subtracted clocks the session never joined. Such a run is a
+/// miss however good the glass time looks.
+#[test]
+fn a_click_run_with_an_impossible_click_to_pad_median_is_a_miss() {
+    let t = BenchThresholds::default();
+    let ok = click_report_with(&[("click_to_glass_ms", 30.0), ("click_to_pad_ms", 6.0)]);
+    assert_eq!(check_click(&ok, &t), Ok(()));
+
+    // The band's edges pass: zero is a landed-and-answered-in-0ms click,
+    // and 200 ms is the band's own limit.
+    let edges = click_report_with(&[("click_to_glass_ms", 30.0), ("click_to_pad_ms", 0.0)]);
+    assert_eq!(check_click(&edges, &t), Ok(()));
+    let edge_hi = click_report_with(&[("click_to_glass_ms", 30.0), ("click_to_pad_ms", 200.0)]);
+    assert_eq!(check_click(&edge_hi, &t), Ok(()));
+
+    // Below 0 the pad answered before the click was sent.
+    let before = click_report_with(&[("click_to_glass_ms", 30.0), ("click_to_pad_ms", -744.0)]);
+    let misses = check_click(&before, &t).unwrap_err();
+    assert_eq!(misses.len(), 1, "{misses:?}");
+    assert!(misses[0].contains("click_to_pad_ms"), "{misses:?}");
+    assert!(misses[0].contains("impossible"), "{misses:?}");
+
+    // Above 200 ms is just as impossible on the input path.
+    let late = click_report_with(&[("click_to_glass_ms", 30.0), ("click_to_pad_ms", 200.1)]);
+    let misses = check_click(&late, &t).unwrap_err();
+    assert_eq!(misses.len(), 1, "{misses:?}");
+    assert!(misses[0].contains("click_to_pad_ms"), "{misses:?}");
+}
+
 /// A run whose display the bench could not keep on is not a pass, whatever
 /// its stages say: with the display off the desktop does not follow its
 /// refresh, so the numbers describe a screen that may have been dark. A run

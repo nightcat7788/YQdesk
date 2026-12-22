@@ -9,12 +9,22 @@
 //! the pad's repaint stamp is the first one that shows the click, and its
 //! present time minus the send time is `click_to_glass_ms`.
 //!
-//! Why timestamps and not a pixel read-back: same machine, one monotonic
-//! clock. The pad stamps after its synchronous repaint (`UpdateWindow`
-//! returned), and a frame's `capture_ns` is the compositor's present time
-//! for that frame, so a frame captured at or after the stamp carries the
-//! repainted pad. Reading pixels would hook the present path and slow down
-//! what is being measured; the results document states this reading.
+//! Since fix F4 this scenario's controller window presents paced
+//! (`AutoVsync`/FIFO — the stream and first-frame scenarios' window keeps
+//! `Immediate`): an unpaced window on the captured desktop feeds the
+//! compositor past the refresh rate and voids the run, and pacing puts the
+//! wait for the vertical blank into `render_done_ns`, so into
+//! `click_to_glass_ms`. The 40 ms M9 gate was set before that (see
+//! `report::BenchThresholds`).
+//!
+//! Why timestamps and not a pixel read-back: timestamps. The pad stamps
+//! after its synchronous repaint (`UpdateWindow` returned), and a frame's
+//! `capture_ns` is the compositor's present time for that frame, so a frame
+//! captured at or after the stamp carries the repainted pad. The two
+//! children are separate processes whose `monotonic_ns()` clocks each
+//! anchor at their own first read; the session's clock-sync offset joins
+//! them (`measure`). Reading pixels would hook the present path and slow
+//! down what is being measured; the results document states this reading.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -60,7 +70,7 @@ pub struct ClickRecord {
     pub index: u32,
     pub sent_ns: u64,
     /// `(capture_ns, render_done_ns)` of every frame captured after the
-    /// click was sent, in capture order.
+    /// click was sent — the hold included — in capture order.
     pub frames: Vec<(u64, Option<u64>)>,
 }
 
@@ -137,7 +147,11 @@ impl<'a> Clicker<'a> {
     /// Feeds the frames drained since the last call — `(seq, capture_ns,
     /// render_done_ns)` — and moves the machine on to `now`.
     pub fn advance(&mut self, now: u64, frames: impl IntoIterator<Item = (u64, u64, Option<u64>)>) {
-        if self.phase == Phase::Settling {
+        // 从按下那一刻起就收帧（hold 也在内）：点击后 pad 重画之前捕获的帧
+        // 本来就不该算（帧匹配器会跳过它们），但按下到 pad 重画之间捕获的
+        // 帧必须留着——最早能带着这次点击的帧完全可能落在 hold 里；从
+        // Settling 才开始收帧会把这条边界推迟整整一个 hold + 一拍。
+        if matches!(self.phase, Phase::Held | Phase::Settling) {
             self.current.frames.extend(
                 frames
                     .into_iter()
@@ -212,11 +226,24 @@ impl<'a> Clicker<'a> {
 /// Joins the controller's clicks with the pad's paint stamps. Returns one
 /// sample per click and how many clicks did not land on the pad.
 ///
-/// Same machine, one clock: the pad stamps the moment its repaint is done,
-/// and a frame's `capture_ns` is the compositor's present time, so the first
-/// frame captured at or after the stamp is the first one that shows the
-/// repaint.
-pub fn measure(records: &[ClickRecord], painted_ns: &[u64]) -> (Vec<ClickSample>, u32) {
+/// The pad stamps the moment its repaint is done, and a frame's
+/// `capture_ns` is the compositor's present time, so the first frame
+/// captured at or after the stamp is the first one that shows the repaint.
+///
+/// Two processes, two clocks: each child's `monotonic_ns()` anchors at its
+/// own first read, so the pad's stamp cannot be subtracted from the send
+/// time directly. `clock_offset_ns` is the session's estimate,
+/// **controlled − controller** (`yq_core::clock`), the same number
+/// `ClockSync::glass_to_glass_ns` adds to `render_done − capture`: a
+/// controlled-axis instant `t` reads `t − clock_offset_ns` on the
+/// controller's axis. The pad's stamp and `capture_ns` are both
+/// controlled-axis (the frame match stays on that axis); `sent_ns` and
+/// `render_done_ns` are controller-axis.
+pub fn measure(
+    records: &[ClickRecord],
+    painted_ns: &[u64],
+    clock_offset_ns: i64,
+) -> (Vec<ClickSample>, u32) {
     let mut missed = painted_ns.len().saturating_sub(records.len()) as u32;
     let samples = records
         .iter()
@@ -231,6 +258,8 @@ pub fn measure(records: &[ClickRecord], painted_ns: &[u64]) -> (Vec<ClickSample>
                 missed += 1;
                 return none;
             };
+            // The pad's stamp onto the controller's axis (see above).
+            let painted_controller_ns = *painted as i128 - clock_offset_ns as i128;
             let shown = record
                 .frames
                 .iter()
@@ -239,9 +268,10 @@ pub fn measure(records: &[ClickRecord], painted_ns: &[u64]) -> (Vec<ClickSample>
                 })
                 .and_then(|(_, render_done_ns)| *render_done_ns);
             ClickSample {
-                to_pad_ms: Some((*painted as f64 - record.sent_ns as f64) / 1e6),
+                to_pad_ms: Some((painted_controller_ns - record.sent_ns as i128) as f64 / 1e6),
                 to_glass_ms: shown.map(|render| (render as f64 - record.sent_ns as f64) / 1e6),
-                pad_to_glass_ms: shown.map(|render| (render as f64 - *painted as f64) / 1e6),
+                pad_to_glass_ms: shown
+                    .map(|render| (render as i128 - painted_controller_ns) as f64 / 1e6),
             }
         })
         .collect();
@@ -280,10 +310,16 @@ pub fn click_target(
     (axis(x + w / 2, screen_w), axis(y + h / 2, screen_h))
 }
 
-/// The controller child's clicks as the JSON its report's `extra` carries.
-pub fn clicks_to_json(records: &[ClickRecord]) -> serde_json::Value {
+/// The controller child's clicks as the JSON its report's `extra` carries,
+/// with the session's clock offset (controlled − controller, ns;
+/// `yq_core::clock`) beside them — the number the parent converts the pad's
+/// stamps with (see `measure`, `clock_offset_from_extra`). `None`
+/// serializes as `null` (no pong established an estimate), which the
+/// parent's parse refuses.
+pub fn clicks_to_json(records: &[ClickRecord], clock_offset_ns: Option<i64>) -> serde_json::Value {
     serde_json::json!({
         "click": {
+            "clock_offset_ns": clock_offset_ns,
             "clicks": records.iter().map(|record| serde_json::json!({
                 "index": record.index,
                 "sent_ns": record.sent_ns,
@@ -342,6 +378,24 @@ pub fn landed_from_notes(notes: &[String]) -> Option<(u32, u32)> {
     let landed = words.next()?.parse().ok()?;
     let total = words.nth(1)?.parse().ok()?;
     Some((landed, total))
+}
+
+/// The session's clock offset (controlled − controller, in nanoseconds)
+/// out of the controller child's report `extra` (the typed
+/// `click.clock_offset_ns` field `clicks_to_json` writes beside the click
+/// records). Loud on both failure modes: a report without the field (and
+/// one where no pong established an estimate — `null`) is a `no clock
+/// offset` error, a value that is not a number its own error — the split
+/// must never quietly fall back to the offset-less wrong subtraction (see
+/// `measure`).
+pub fn clock_offset_from_extra(extra: &serde_json::Value) -> Result<i64, String> {
+    let value = extra.pointer("/click/clock_offset_ns").ok_or(
+        "the controller's report carries no clock offset in its extra \
+         (extra.click.clock_offset_ns)",
+    )?;
+    value.as_i64().ok_or_else(|| {
+        "the controller's clock offset is not a number (extra.click.clock_offset_ns)".to_string()
+    })
 }
 
 /// The start of the note a click report carries when the watch saw a
@@ -715,7 +769,14 @@ pub fn run_click(opts: ClickOpts) -> Result<Report, String> {
     let painted = read_painted_ns(&click_log)?;
 
     let records = records_from_extra(&child["extra"])?;
-    let (samples, missed) = measure(&records, &painted);
+    // 点击板的戳在被控子进程的钟上，三个数字里有两个要跨进程相减：取会话
+    // 的时钟偏移（controlled − controller，见 measure）把两条时间线接起来。
+    // 偏移是子报告 extra 里带类型的数字（clicks_to_json 写在点击记录旁边），
+    // 缺了或不是数字都按运行失败处理——绝不悄悄回到没有偏移的错误拆分上。
+    // 没有 pong 就没有偏移——那样的报告连 glass_to_glass 都没有，上面已经
+    // 拦下了；这里的错误只是把缺失说清楚。
+    let clock_offset = clock_offset_from_extra(&child["extra"])?;
+    let (samples, missed) = measure(&records, &painted, clock_offset);
     let landed = opts.clicks.saturating_sub(missed);
     let mut stages = click_stages(&samples);
     stages.extend(keep_stages(
@@ -878,8 +939,12 @@ mod tests {
         assert_eq!(r.downs(), 2);
     }
 
+    /// Fix F2: frames are collected from the button-down on — the first
+    /// frame at or after the pad's stamp may be captured while the button is
+    /// still held, and dropping the hold's frames put that boundary up to a
+    /// hold + tick late. The frame fed during the hold must be kept.
     #[test]
-    fn frames_captured_after_a_click_are_kept_with_that_click() {
+    fn frames_captured_from_the_button_down_are_kept_with_that_click() {
         let mut r = rig(1);
         r.tick(WARM_UP_NS / MS);
         let sent_ns = WARM_UP_NS;
@@ -903,6 +968,7 @@ mod tests {
         assert_eq!(
             records[0].frames,
             [
+                (sent_ns + 1, Some(sent_ns + 2)),
                 (sent_ns + 3, Some(sent_ns + 9)),
                 (sent_ns + 20, None),
                 (sent_ns + 35, Some(sent_ns + 40)),
@@ -948,11 +1014,44 @@ mod tests {
                 (painted, Some(sent + 20 * MS)),
             ],
         )];
-        let (samples, missed) = measure(&clicks, &[painted]);
+        // Both timelines on one axis (offset 0): the single-clock case.
+        let (samples, missed) = measure(&clicks, &[painted], 0);
         assert_eq!(missed, 0);
         assert_eq!(samples[0].to_pad_ms, Some(3.0));
         assert_eq!(samples[0].to_glass_ms, Some(20.0));
         assert_eq!(samples[0].pad_to_glass_ms, Some(17.0));
+    }
+
+    /// Fix F1, on two timelines: the click's records are stamped on the
+    /// controller child's clock, the pad's stamp and the frames' capture on
+    /// the controlled child's clock, whose origin sat 750 ms later — the
+    /// session's offset (controlled − controller, `yq_core::clock`) is
+    /// therefore −750 ms. The first desktop run subtracted the raw stamps
+    /// and measured a constant −744 ms "latency". The splits must come out
+    /// small and positive and must still add up to `click_to_glass_ms`.
+    #[test]
+    fn two_childrens_clocks_join_through_the_session_offset() {
+        let offset_ns: i64 = -750 * (MS as i64);
+        // Controller axis: sent at 10 s, the pad repainted 3 ms later, the
+        // first frame that shows the repaint rendered 20 ms after the send.
+        let sent = 10_000_000_000;
+        // Controlled axis: the same instants read 750 ms less.
+        let painted = sent + 3 * MS - 750 * MS;
+        let clicks = [record(1, sent, vec![(painted + MS, Some(sent + 20 * MS))])];
+        let (samples, missed) = measure(&clicks, &[painted], offset_ns);
+        assert_eq!(missed, 0);
+        assert_eq!(
+            samples[0].to_pad_ms,
+            Some(3.0),
+            "the input path, joined through the offset"
+        );
+        assert_eq!(samples[0].to_glass_ms, Some(20.0), "one process, unchanged");
+        assert_eq!(samples[0].pad_to_glass_ms, Some(17.0));
+        let sum = samples[0].to_pad_ms.unwrap() + samples[0].pad_to_glass_ms.unwrap();
+        assert!(
+            (sum - samples[0].to_glass_ms.unwrap()).abs() < 1e-9,
+            "the two splits tile click_to_glass_ms"
+        );
     }
 
     #[test]
@@ -969,7 +1068,7 @@ mod tests {
                 (6 * MS, Some(13 * MS)),
             ],
         )];
-        let (samples, _) = measure(&clicks, &[5 * MS]);
+        let (samples, _) = measure(&clicks, &[5 * MS], 0);
         assert_eq!(samples[0].to_glass_ms, Some(12.0));
         assert_eq!(samples[0].pad_to_glass_ms, Some(7.0));
     }
@@ -977,23 +1076,23 @@ mod tests {
     #[test]
     fn a_frame_that_never_rendered_is_skipped() {
         let clicks = [record(1, 0, vec![(5 * MS, None), (6 * MS, Some(14 * MS))])];
-        let (samples, _) = measure(&clicks, &[5 * MS]);
+        let (samples, _) = measure(&clicks, &[5 * MS], 0);
         assert_eq!(samples[0].to_glass_ms, Some(14.0));
         // Nothing after the repaint rendered: the click has no glass time.
         let clicks = [record(1, 0, vec![(5 * MS, None)])];
-        let (samples, _) = measure(&clicks, &[5 * MS]);
+        let (samples, _) = measure(&clicks, &[5 * MS], 0);
         assert_eq!(samples[0].to_glass_ms, None);
         assert_eq!(samples[0].to_pad_ms, Some(5.0));
     }
 
     #[test]
     fn clicks_that_did_not_land_on_the_pad_are_counted_as_missed() {
-        let (samples, missed) = measure(&[record(1, 0, vec![]), record(2, 0, vec![])], &[10]);
+        let (samples, missed) = measure(&[record(1, 0, vec![]), record(2, 0, vec![])], &[10], 0);
         assert_eq!(missed, 1);
         assert_eq!(samples[1].to_pad_ms, None);
         // More pad stamps than clicks (a stray click reached the pad) counts
         // as a miss too: then something other than the bench clicked.
-        let (_, missed) = measure(&[record(1, 0, vec![])], &[10, 20]);
+        let (_, missed) = measure(&[record(1, 0, vec![])], &[10, 20], 0);
         assert_eq!(missed, 1);
     }
 
@@ -1003,8 +1102,28 @@ mod tests {
             record(1, 50, vec![(60, Some(75)), (80, None)]),
             record(2, 100, vec![]),
         ];
-        let extra = clicks_to_json(&clicks);
+        let extra = clicks_to_json(&clicks, Some(-744_433_000));
         assert_eq!(records_from_extra(&extra).unwrap(), clicks);
+        // The offset rides beside the records as a typed number (review of
+        // fix F1): the parent's parse round-trips it, and a report without
+        // the field or with a non-number there fails loudly — never a
+        // silent return to the offset-less wrong split.
+        assert_eq!(clock_offset_from_extra(&extra), Ok(-744_433_000));
+        assert_eq!(
+            clock_offset_from_extra(&clicks_to_json(&clicks, None)),
+            Err("the controller's clock offset is not a number \
+                 (extra.click.clock_offset_ns)"
+                .to_string()),
+            "no pong serializes as null, which parses as nothing usable"
+        );
+        assert_eq!(
+            clock_offset_from_extra(&serde_json::json!({})),
+            Err(
+                "the controller's report carries no clock offset in its extra \
+                 (extra.click.clock_offset_ns)"
+                    .to_string()
+            ),
+        );
         assert!(records_from_extra(&serde_json::json!({})).is_err());
         let broken = serde_json::json!({"click": {"clicks": [{"index": 1}]}});
         assert!(records_from_extra(&broken).is_err());
