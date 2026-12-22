@@ -1296,6 +1296,21 @@ async fn pause_all_holds_the_active_and_the_queued_one() {
     // a 在接受之前就冻住：握住发送槽，绝不跑完。
     c_engine.set_paused(Some(id_a), true);
     wait_accepted(&r_engine, id_a).await;
+    // FileAnswer → start_outbound 这条链没人 await：接受回执出现时，发送端
+    // 的记录可能还是 Waiting（Task 7 复审指出的竞态）。等它翻成 Transferring
+    // 再全体暂停，暂停才命中 (true, Transferring) 分支、翻得出 Paused 事件；
+    // 暂停 watch 早已武装，翻成 Transferring 不等于跑字节。
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !c_engine
+            .snapshot()
+            .iter()
+            .any(|v| v.id == id_a && v.state == TransferState::Transferring)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a 没有进入传输中");
     let id_b = tokio::time::timeout(Duration::from_secs(2), c_engine.offer(path_b.clone()))
         .await
         .expect("offer b 超时")
