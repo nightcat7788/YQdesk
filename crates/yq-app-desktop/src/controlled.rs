@@ -709,6 +709,12 @@ async fn incoming_loop(
                     tokio::spawn(read_clipboard_stream(recv, incoming_tx.clone()));
                 }
             }
+            Ok(Some(Incoming::File(recv))) => {
+                // 文件流的钩子是 Task 11 的引擎（engine.on_stream(recv)）；在它
+                // 接线前（特性位也还没打开）先就地丢弃：掉落未读完的
+                // RecvStream 即向对端发 STOP，与"未知 kind 停掉"同效。
+                drop(recv);
+            }
             // 连接结束：一条流都不会再来了。
             Ok(None) => break,
             Err(error) => {
