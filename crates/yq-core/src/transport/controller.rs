@@ -991,6 +991,13 @@ impl ControllerSession {
         self.broadcast_tx.subscribe()
     }
 
+    /// The underlying connection — for callers that read its datagrams (the
+    /// audio receiver). `pub(crate)`: an implementation detail of this
+    /// crate, not part of the session's API.
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
     /// Opens a raw unidirectional stream whose first byte is `kind`. The
     /// bare test-and-diagnostic path, mirroring the controlled side's
     /// `open_raw_uni`; the product input stream (Task 4's `open_input`) goes

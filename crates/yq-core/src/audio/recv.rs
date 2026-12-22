@@ -1,0 +1,571 @@
+//! The controller side's audio receive path: datagrams in, decoded frames
+//! into the playout buffer, the buffer's schedule out to the sink.
+//!
+//! Two tasks cooperate. The datagram task owns the connection and the codec:
+//! it reads audio datagrams off the session's connection (a datagram whose
+//! bytes are not an audio datagram is dropped, the same discipline as the
+//! input side), keeps the sequence bookkeeping, and turns payloads into
+//! decoded [`AudioFrame`]s. The codec sits between the wire and the playout
+//! buffer (the buffer holds decoded frames, so a lost frame is reconstructed
+//! by decoding *before* its due time): each datagram's previous payload is
+//! decoded before its main payload, and a gap in the sequence numbers is
+//! walked with empty-payload decodes (PLC) before the next real decode, so
+//! the codec's view of the stream stays sequential whatever the wire did.
+//! Those PLC decodes keep the codec's state moving; their samples are
+//! dropped — the gap's slots are the playout buffer's business, and it turns
+//! them into `Missing` items at their deadlines, for which the playout task
+//! writes silence to the sink. Offers go out main-frame-first, then the
+//! previous frame, and only when the previous frame is a reconstruction (its
+//! own datagram was lost): an offer below the ring's newest sequence is
+//! exactly what a reconstruction looks like, which is the order under which
+//! the buffer's `concealed_dup` count is right — a normal duplicate
+//! deduplicates silently before that check, so it must not be offered as if
+//! it were one.
+//!
+//! Loss is decided by sequence number alone (R-2C-8): a datagram without a
+//! previous payload is not a loss, a time gap is not a loss, and a sender
+//! restart is invisible — its first datagram carries no duplicate and `seq`
+//! keeps running. Only `seq > last + 1` conceals. A datagram whose sequence
+//! is not after the last processed one is a stale duplicate (its frame
+//! already arrived as a main or came back as a prev copy): dropped without
+//! touching the decoder. The decoder is never reset.
+//!
+//! The playout task owns the [`AudioPlayout`] buffer and the sink. It offers
+//! what the datagram task decoded (a capacity-256 channel; a full channel
+//! drops the frame — audio catches up by dropping, the read loop never waits
+//! on the buffer), and on a 2 ms cadence it feeds the session clock into the
+//! buffer (`set_offset_ns` every round), feeds the video latency watch into
+//! it on every change — the watch's *current* value is fed once at the start
+//! of the path, before the first offer, per the buffer's discipline, since
+//! the "on change" notification alone does not cover the latency the link
+//! already has — then drains `due()` to the sink: a `Frame` is written as
+//! decoded, a `Missing` slot gets one silent frame (the codec is not on this
+//! side of the buffer), and when the sink is due for a frame and `due()` had
+//! nothing, `on_underflow` supplies the silent frame and the buffer's
+//! underflow bookkeeping. While the `enabled` watch is low the cadence keeps
+//! running so the buffer stays bounded, but nothing is written.
+//!
+//! The feature gate sits at the start, mirroring the sender: a peer that did
+//! not announce [`FEATURE_AUDIO`] gets no audio path at all —
+//! [`run_audio_receiver`] refuses before any task exists (an older build
+//! would not know what to do with the datagrams). The plan's signature
+//! carries a single error type, `NoRuntime`, so the refusal returns that;
+//! the real reason is on the log.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use iroh::endpoint::Connection;
+use tokio::sync::{mpsc, watch};
+use tracing::{debug, warn};
+
+use crate::audio::AudioFrame;
+use crate::audio::codec::AudioCodec;
+use crate::audio::playout::{AudioPlayout, AudioStats, PlayoutConfig, PlayoutItem};
+use crate::media::recv::NoRuntime;
+use crate::platform::AudioSink;
+use crate::protocol::{AudioDatagram, AudioFormat, FEATURE_AUDIO, decode_audio_datagram};
+use crate::transport::controller::ControllerSession;
+
+/// Decoded frames waiting between the datagram task and the playout task.
+/// The datagram side never blocks on it (a full channel drops the frame —
+/// audio catches up by dropping), and the playout side sees the end when the
+/// read side is gone.
+const OFFER_CHANNEL_CAP: usize = 256;
+
+/// The playout task's cadence, the plan's 2 ms: `due()` runs this often, so
+/// a frame plays within a couple of milliseconds of its play point and the
+/// buffer's bounds (which assume the cadence) hold.
+const PLAY_TICK: Duration = Duration::from_millis(2);
+
+/// The most empty-payload (PLC) state decodes one datagram may ask for.
+/// Mirrors the playout buffer's own resync cap: a sequence jump past this is
+/// a broken or hostile peer, not a loss to conceal — the remaining gap is
+/// left to the buffer, which re-anchors instead of filling thousands of
+/// slots.
+const GAP_PLC_CAP: u32 = 250;
+
+const NS_PER_MS: u64 = 1_000_000;
+
+/// The handle [`run_audio_receiver`] returns: stop the path, read its
+/// counters, await its tasks.
+pub struct AudioReceiverHandle {
+    /// Snapshot of [`AudioStats`]; `borrow()` for the current numbers.
+    pub stats: watch::Receiver<AudioStats>,
+    stop_tx: watch::Sender<bool>,
+    /// The spawned units; `None` once [`AudioReceiverHandle::join`] has
+    /// taken them — a `Drop` impl cannot move fields out (E0509). Dropping
+    /// the handle un-joined only re-signals stop, which is idempotent.
+    tasks: Option<Tasks>,
+}
+
+struct Tasks {
+    reader: tokio::task::JoinHandle<()>,
+    player: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for AudioReceiverHandle {
+    fn drop(&mut self) {
+        // Signal only: a dropped handle (a cancelled future, a panic) must
+        // leave every unit stopping, but drop never blocks. `join` is what
+        // awaits the tasks.
+        let _ = self.stop_tx.send(true);
+    }
+}
+
+impl AudioReceiverHandle {
+    /// Asks the receiver to stop. Returns at once; the tasks wind down at
+    /// their next turn and [`AudioReceiverHandle::join`] awaits them.
+    pub fn stop(&self) {
+        let _ = self.stop_tx.send(true);
+    }
+
+    /// Waits for the datagram task and the playout task to end and returns
+    /// the final stats. `Err` names a task that panicked. Call
+    /// [`AudioReceiverHandle::stop`] first — or let the session end —
+    /// otherwise this waits until one of those happens.
+    pub async fn join(mut self) -> Result<AudioStats, String> {
+        let Some(tasks) = self.tasks.take() else {
+            return Ok(*self.stats.borrow());
+        };
+        let _ = self.stop_tx.send(true);
+        tasks
+            .player
+            .await
+            .map_err(|e| format!("the audio playout task panicked: {e}"))?;
+        tasks
+            .reader
+            .await
+            .map_err(|e| format!("the audio datagram task panicked: {e}"))?;
+        Ok(*self.stats.borrow())
+    }
+}
+
+/// Starts the audio receive path: a datagram task on the session's
+/// connection and a playout task on the sink. Must be called inside a Tokio
+/// runtime; refuses a peer that did not announce [`FEATURE_AUDIO`] (an older
+/// build) before any task exists. Stop with [`AudioReceiverHandle::stop`],
+/// await with [`AudioReceiverHandle::join`]; the session's end stops it on
+/// its own.
+///
+/// `video_latency` carries the video glass-to-glass p50 in ns; while it is
+/// `None` the buffer holds its startup target (60 ms), so the start of the
+/// path feeds the watch's current value as soon as it holds one.
+pub fn run_audio_receiver<K: AudioCodec + 'static>(
+    session: Arc<ControllerSession>,
+    codec: K,
+    sink: Box<dyn AudioSink>,
+    enabled: watch::Receiver<bool>,
+    video_latency: watch::Receiver<Option<u64>>,
+    now_ns: impl Fn() -> u64 + Send + Sync + 'static,
+) -> Result<AudioReceiverHandle, NoRuntime> {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return Err(NoRuntime);
+    }
+    if !session.peer_features().has(FEATURE_AUDIO) {
+        // The plan's signature carries a single error type; the reason is on
+        // the log either way, and the app answers AudioRefused for both.
+        warn!("the peer did not announce FEATURE_AUDIO; not starting the audio receiver");
+        return Err(NoRuntime);
+    }
+    let format = codec.format();
+    let mut playout = AudioPlayout::new(PlayoutConfig::default(), format);
+    // The buffer's discipline: the watch's current value once before the
+    // first offer, then every change (done in the playout task's loop).
+    if let Some(g2g) = *video_latency.borrow() {
+        playout.set_video_latency_ns(g2g);
+    }
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (stats_tx, stats_rx) = watch::channel(AudioStats::default());
+    let (offer_tx, offer_rx) = mpsc::channel(OFFER_CHANNEL_CAP);
+    let conn = session.connection().clone();
+    let reader = tokio::spawn(read_loop(conn, codec, format, offer_tx, stop_rx.clone()));
+    let player = tokio::spawn(playout_loop(
+        session,
+        sink,
+        playout,
+        format,
+        offer_rx,
+        enabled,
+        video_latency,
+        stop_rx,
+        stop_tx.clone(),
+        stats_tx,
+        now_ns,
+    ));
+    Ok(AudioReceiverHandle {
+        stats: stats_rx,
+        stop_tx,
+        tasks: Some(Tasks { reader, player }),
+    })
+}
+
+/// Sequence bookkeeping and the wire-to-buffer decode for one datagram:
+/// which `seq` was processed last (loss is `seq` arithmetic alone), the gap
+/// walk's PLC state decodes, and the decoded frames onto the offer channel
+/// in the buffer's order.
+struct Ingest {
+    offers: mpsc::Sender<AudioFrame>,
+    last_seq: Option<u32>,
+}
+
+impl Ingest {
+    fn ingest<K: AudioCodec>(&mut self, codec: &mut K, format: &AudioFormat, dg: AudioDatagram) {
+        let frame_ns = u64::from(format.frame_ms) * NS_PER_MS;
+        if let Some(last) = self.last_seq
+            && !seq_after(dg.seq, last)
+        {
+            // The stream already covered this frame (its own datagram came
+            // earlier, or the frame came back as a prev copy). Decoding it
+            // would push the codec's state past the frames around it: drop
+            // it untouched.
+            debug!(seq = dg.seq, last, "a stale audio datagram; dropping it");
+            return;
+        }
+        let expected = self.last_seq.map_or(dg.seq, |l| l.wrapping_add(1));
+        let gap = if self.last_seq.is_none() {
+            0
+        } else {
+            dg.seq.wrapping_sub(expected)
+        };
+        // The gap's slots the prev copy cannot cover: empty-payload decodes
+        // (PLC) before the next real decode, so the codec's frame sequence
+        // stays whole. Their samples are dropped — the buffer plays these
+        // slots as `Missing` (silence) at their deadlines.
+        let plc = gap.saturating_sub(u32::from(dg.prev.is_some()));
+        for _ in 0..plc.min(GAP_PLC_CAP) {
+            if let Err(e) = codec.decode(&[]) {
+                debug!(error = %e, "the codec refused a loss-concealment decode");
+            }
+        }
+        // The previous payload first (it names seq − 1, the frame before the
+        // main one), then the main payload: the codec sees the stream in
+        // order whatever the wire did.
+        let prev_frame = dg.prev.as_ref().and_then(|payload| {
+            match codec.decode(payload) {
+                Ok(pcm) => Some(AudioFrame {
+                    seq: dg.seq.wrapping_sub(1),
+                    t_ns: dg.t_ns.saturating_sub(frame_ns),
+                    pcm,
+                }),
+                Err(e) => {
+                    debug!(seq = dg.seq, error = %e, "the codec refused the previous frame's payload");
+                    None
+                }
+            }
+        });
+        let main_frame = match codec.decode(&dg.payload) {
+            Ok(pcm) => AudioFrame {
+                seq: dg.seq,
+                t_ns: dg.t_ns,
+                pcm,
+            },
+            Err(e) => {
+                debug!(seq = dg.seq, error = %e, "the codec refused an audio frame; dropping it");
+                self.last_seq = Some(dg.seq);
+                return;
+            }
+        };
+        // Offers: the main frame first, then the prev copy only when it is a
+        // reconstruction (its own datagram was lost). A normal duplicate was
+        // already offered with its own datagram; the decode above was for the
+        // codec's state, not for the buffer.
+        offer(&self.offers, main_frame);
+        if gap >= 1
+            && let Some(frame) = prev_frame
+        {
+            offer(&self.offers, frame);
+        }
+        self.last_seq = Some(dg.seq);
+    }
+}
+
+/// Hands one decoded frame to the playout task. A full channel drops the
+/// frame: the buffer's own deadlines catch up by dropping, and the read
+/// loop never waits on the buffer side.
+fn offer(offers: &mpsc::Sender<AudioFrame>, frame: AudioFrame) {
+    if offers.try_send(frame).is_err() {
+        debug!("the audio offer channel is full; dropping a frame");
+    }
+}
+
+/// Sequence order over a wrapping u32: is `a` strictly after `b`?
+fn seq_after(a: u32, b: u32) -> bool {
+    a != b && (a.wrapping_sub(b) as i32) > 0
+}
+
+/// The datagram task: reads audio datagrams off the connection until it is
+/// stopped or the connection ends. Anything that is not an audio datagram
+/// (the wrong marker, a lying length) is dropped — never a connection error,
+/// the same discipline as the input side's datagram reader.
+async fn read_loop<K: AudioCodec>(
+    conn: Connection,
+    mut codec: K,
+    format: AudioFormat,
+    offers: mpsc::Sender<AudioFrame>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut ingest = Ingest {
+        offers,
+        last_seq: None,
+    };
+    loop {
+        if *stop.borrow() {
+            return;
+        }
+        tokio::select! {
+            bytes = conn.read_datagram() => match bytes {
+                Ok(bytes) => {
+                    if let Some(dg) = decode_audio_datagram(&bytes) {
+                        ingest.ingest(&mut codec, &format, dg);
+                    }
+                }
+                // The connection is finished: no more datagrams will come.
+                Err(_) => return,
+            },
+            _ = stop.changed() => return,
+        }
+    }
+}
+
+/// The playout task: offers what the datagram task decoded, and on the 2 ms
+/// cadence feeds the buffer its two inputs (the session clock, the video
+/// latency watch), drains `due()` to the sink, and runs the underflow
+/// bookkeeping when the sink is due for a frame and `due()` had nothing.
+#[allow(clippy::too_many_arguments)]
+async fn playout_loop(
+    session: Arc<ControllerSession>,
+    mut sink: Box<dyn AudioSink>,
+    mut playout: AudioPlayout,
+    format: AudioFormat,
+    mut offers: mpsc::Receiver<AudioFrame>,
+    enabled: watch::Receiver<bool>,
+    mut video_latency: watch::Receiver<Option<u64>>,
+    mut stop: watch::Receiver<bool>,
+    stop_tx: watch::Sender<bool>,
+    stats_tx: watch::Sender<AudioStats>,
+    now_ns: impl Fn() -> u64,
+) {
+    let frame_ns = u64::from(format.frame_ms) * NS_PER_MS;
+    let silent_frame = vec![0i16; format.samples_per_frame() * usize::from(format.channels.max(1))];
+    // The video-latency watch's sender lives with the app's wiring; if it is
+    // ever dropped, no change will ever come again and the arm retires (a
+    // resolved-Err select arm would otherwise spin).
+    let mut listen_video = true;
+    // When the sink was last fed (any write): the underflow detector's
+    // "the sink is due for its next frame" test runs against it.
+    let mut last_write: Option<u64> = None;
+    let mut warned_sink = false;
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.changed() => {
+                if *stop.borrow() {
+                    break;
+                }
+            }
+            _ = session.wait_closed() => break,
+            frame = offers.recv() => match frame {
+                Some(frame) => playout.offer(frame, now_ns()),
+                // The datagram side is gone: the path is over.
+                None => break,
+            },
+            res = video_latency.changed(), if listen_video => {
+                match res {
+                    Ok(()) => {
+                        if let Some(g2g) = *video_latency.borrow() {
+                            playout.set_video_latency_ns(g2g);
+                        }
+                    }
+                    Err(_) => listen_video = false,
+                }
+            }
+            _ = tokio::time::sleep(PLAY_TICK) => {
+                let now = now_ns();
+                // Every round: the session clock's latest view.
+                let clock = session.clock();
+                playout.set_offset_ns(clock.offset_ns, clock.rtt_ns);
+                let on = *enabled.borrow();
+                let mut wrote = false;
+                for item in playout.due(now) {
+                    match item {
+                        PlayoutItem::Frame(frame) => {
+                            if on && write(&mut sink, &frame.pcm, format, &mut warned_sink) {
+                                wrote = true;
+                            }
+                        }
+                        // A slot nothing filled (a gap the wire never
+                        // covered, silence the sender did not send, the
+                        // stream's end): one silent frame.
+                        PlayoutItem::Missing { .. } => {
+                            if on && write(&mut sink, &silent_frame, format, &mut warned_sink) {
+                                wrote = true;
+                            }
+                        }
+                    }
+                }
+                if wrote {
+                    last_write = Some(now);
+                }
+                // The sink consumed the last frame's worth of time and this
+                // round had nothing for it: an underflow — the buffer counts
+                // it and may deepen its target; the sink gets its silence.
+                if on
+                    && !wrote
+                    && last_write.is_some_and(|at| now >= at.saturating_add(frame_ns))
+                {
+                    let (samples, _) = playout.on_underflow(now);
+                    let frame = vec![0i16; samples];
+                    if write(&mut sink, &frame, format, &mut warned_sink) {
+                        last_write = Some(now);
+                    }
+                }
+                stats_tx.send_replace(playout.stats());
+            }
+        }
+        if *stop.borrow() {
+            break;
+        }
+    }
+    stats_tx.send_replace(playout.stats());
+    // Wake the other unit from its wait, whatever ended this loop.
+    let _ = stop_tx.send(true);
+}
+
+/// One sink write; a failure is logged loudly once and quietly after that —
+/// audio degrades to no audio, the path carries on.
+fn write(
+    sink: &mut Box<dyn AudioSink>,
+    samples: &[i16],
+    format: AudioFormat,
+    warned: &mut bool,
+) -> bool {
+    match sink.write(samples, format) {
+        Ok(()) => true,
+        Err(e) => {
+            if *warned {
+                debug!(error = %e, "the audio sink refused a frame");
+            } else {
+                *warned = true;
+                warn!(error = %e, "the audio sink failed; playing silence instead");
+            }
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::codec::AudioError;
+    use crate::protocol::AUDIO_CODEC_OPUS;
+
+    const FORMAT: AudioFormat = AudioFormat {
+        sample_rate: 48_000,
+        channels: 2,
+        frame_ms: 20,
+        codec: AUDIO_CODEC_OPUS,
+    };
+
+    /// A codec that records every decode call in order, so the test can pin
+    /// the decoder's view of the stream: the PLC walk, prev before main, and
+    /// nothing on a stale datagram.
+    #[derive(Default)]
+    struct RecordingCodec {
+        calls: Vec<Vec<u8>>,
+    }
+
+    impl AudioCodec for RecordingCodec {
+        fn encode(&mut self, _pcm: &[i16]) -> Result<Vec<u8>, AudioError> {
+            Ok(Vec::new())
+        }
+
+        fn decode(&mut self, payload: &[u8]) -> Result<Vec<i16>, AudioError> {
+            self.calls.push(payload.to_vec());
+            Ok(vec![0i16; 1920])
+        }
+
+        fn format(&self) -> AudioFormat {
+            FORMAT
+        }
+    }
+
+    fn datagram(seq: u32, payload: &[u8], prev: Option<&[u8]>) -> AudioDatagram {
+        use crate::protocol::AudioDatagram;
+        AudioDatagram {
+            seq,
+            t_ns: u64::from(seq) * 20_000_000,
+            payload: payload.to_vec(),
+            prev: prev.map(|p| p.to_vec()),
+        }
+    }
+
+    /// The heart of R-2C-7 and R-2C-8: datagrams 1 and 2 are lost, datagram
+    /// 3 arrives carrying payload 2 as its prev. The gap's uncovered slot
+    /// (seq 1) is walked with an empty-payload decode BEFORE the real
+    /// decodes, the prev payload is decoded before the main one, the offers
+    /// go out main-first then the reconstruction, and the slot the prev
+    /// could not cover is offered to nobody — the buffer plays it as
+    /// `Missing`. A stale datagram afterwards touches neither the decoder
+    /// nor the channel.
+    #[test]
+    fn a_gap_conceals_in_seq_order_and_the_decoder_stays_sequential() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut codec = RecordingCodec::default();
+        let mut ingest = Ingest {
+            offers: tx,
+            last_seq: None,
+        };
+        // The first datagram: no gap, nothing before it on this wire.
+        ingest.ingest(&mut codec, &FORMAT, datagram(0, b"p0", None));
+        assert_eq!(codec.calls, vec![b"p0".to_vec()], "just the main decode");
+        // Two datagrams lost; this one carries the prev of seq 2.
+        ingest.ingest(&mut codec, &FORMAT, datagram(3, b"p3", Some(b"p2")));
+        assert_eq!(
+            codec.calls,
+            vec![
+                b"p0".to_vec(),
+                vec![],         // the gap's uncovered slot (seq 1): PLC first
+                b"p2".to_vec(), // then the prev payload
+                b"p3".to_vec(), // then the main payload
+            ],
+            "the decoder's frames stay sequential across the gap"
+        );
+        let offered_seq = |rx: &mut mpsc::Receiver<AudioFrame>| {
+            let mut seqs = Vec::new();
+            while let Ok(frame) = rx.try_recv() {
+                seqs.push(frame.seq);
+            }
+            seqs
+        };
+        assert_eq!(
+            offered_seq(&mut rx),
+            vec![0u32, 3, 2],
+            "main first, then the reconstruction; the uncovered slot is not offered"
+        );
+        // A stale duplicate (datagram 2 arriving late, or a transport-level
+        // copy): dropped without a decode and without an offer.
+        ingest.ingest(&mut codec, &FORMAT, datagram(2, b"p2", Some(b"p1")));
+        assert_eq!(
+            codec.calls.len(),
+            4,
+            "a stale datagram never reaches the decoder"
+        );
+        assert_eq!(offered_seq(&mut rx), Vec::<u32>::new(), "and never offers");
+        // A datagram without a prev is not a loss by itself: seq 4 follows
+        // 3, so there is no gap, no PLC, and only the main decode.
+        ingest.ingest(&mut codec, &FORMAT, datagram(4, b"p4", None));
+        assert_eq!(
+            codec.calls,
+            vec![
+                b"p0".to_vec(),
+                vec![],
+                b"p2".to_vec(),
+                b"p3".to_vec(),
+                b"p4".to_vec(),
+            ],
+            "a missing duplicate is not a loss"
+        );
+        assert_eq!(offered_seq(&mut rx), vec![4]);
+    }
+}
