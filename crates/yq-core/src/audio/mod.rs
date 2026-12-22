@@ -24,6 +24,7 @@ pub mod fakes;
 #[cfg(feature = "opus")]
 pub mod opus;
 pub mod playout;
+pub mod sender;
 
 /// One linear-PCM audio frame: interleaved samples, the frame's sequence
 /// number, and its capture timestamp on the controlled side's
