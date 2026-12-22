@@ -669,6 +669,7 @@ pub fn run_click(opts: ClickOpts) -> Result<Report, String> {
                 bitrate_kbps: Some(CLICK_BITRATE_KBPS),
                 source: Source::Desktop,
                 detail: Detail::Rich,
+                fps_cap: 0,
                 runs: 1,
                 click_pad: true,
                 click_rect: Some(click_rect),

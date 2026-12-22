@@ -308,6 +308,10 @@ pub struct ControlledArgs {
     /// sources).
     #[arg(long, value_enum, default_value_t = Detail::Rich)]
     pub detail: Detail,
+    /// Upper bound on the frames the capture hands over, fps; 0 (the
+    /// default) is no cap.
+    #[arg(long, default_value_t = 0)]
+    pub fps_cap: u32,
     /// Hidden: how many sequential controller connections to accept (the
     /// first-frame scenario reuses one process for all its runs).
     #[arg(long, hide = true, default_value_t = 1)]

@@ -130,6 +130,34 @@ fn hidden_child_roles_parse_but_are_not_listed() {
     assert!(args.no_window_exclusion);
 }
 
+/// The fps cap reaches the controlled side (`stream --fps-cap` passes the
+/// value to the `_controlled` child): the child parses it, and its own
+/// default stays uncapped.
+#[test]
+fn the_controlled_side_parses_the_fps_cap() {
+    let cli = Cli::parse_from([
+        "yq-bench",
+        "_controlled",
+        "--ticket-file",
+        "t.txt",
+        "--fps-cap",
+        "30",
+    ]);
+    let Command::Controlled(args) = cli.command else {
+        panic!("the _controlled subcommand should parse into Command::Controlled");
+    };
+    assert_eq!(args.fps_cap, 30, "the parent's cap carries onto the child");
+
+    let cli = Cli::parse_from(["yq-bench", "_controlled", "--ticket-file", "t.txt"]);
+    let Command::Controlled(args) = cli.command else {
+        panic!("the _controlled subcommand should parse into Command::Controlled");
+    };
+    assert_eq!(
+        args.fps_cap, 0,
+        "the controlled side is uncapped by default"
+    );
+}
+
 #[test]
 fn the_child_roles_are_hidden_from_the_help() {
     let mut cmd = Cli::command();

@@ -18,6 +18,7 @@
 //! A controller that nonetheless reads a stale ticket would be rejected
 //! with `BadToken` — a clean, visible failure, never a hang.
 
+use std::path::Path;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -51,6 +52,26 @@ const FIRST_FRAME_HEIGHT: u16 = 720;
 const FIRST_FRAME_BITRATE_KBPS: u32 = 4000;
 const FIRST_FRAME_SECONDS: u64 = 2;
 
+/// 被控端子进程的参数：固定尺寸与码率的场景窗口、`runs` 轮连接；帧率
+/// 不设上限（`FirstFrameOpts` 没有 `--fps-cap` 这个旋钮，恒为 0）。
+/// `pub(crate)`：stream.rs 的单元测试也从这里取“首帧场景的被控端参数”。
+pub(crate) fn controlled_args(ticket: &Path, runs: u32) -> ControlledArgs {
+    ControlledArgs {
+        ticket_file: ticket.to_path_buf(),
+        seconds: FIRST_FRAME_SECONDS,
+        width: FIRST_FRAME_WIDTH,
+        height: FIRST_FRAME_HEIGHT,
+        bitrate_kbps: Some(FIRST_FRAME_BITRATE_KBPS),
+        source: Source::Scene,
+        detail: Detail::Rich,
+        fps_cap: 0,
+        runs,
+        click_pad: false,
+        click_rect: None,
+        click_log: None,
+    }
+}
+
 /// Runs the whole first-frame scenario. No printing (the caller owns the
 /// table).
 pub fn run_first_frame(opts: FirstFrameOpts) -> Result<Report, String> {
@@ -68,25 +89,10 @@ pub fn run_first_frame(opts: FirstFrameOpts) -> Result<Report, String> {
 
     let mut children = ChildGuard::default();
     children.spawn(
-        controlled_command(
-            &bench_exe,
-            &ControlledArgs {
-                ticket_file: ticket.clone(),
-                seconds: FIRST_FRAME_SECONDS,
-                width: FIRST_FRAME_WIDTH,
-                height: FIRST_FRAME_HEIGHT,
-                bitrate_kbps: Some(FIRST_FRAME_BITRATE_KBPS),
-                source: Source::Scene,
-                detail: Detail::Rich,
-                runs: opts.runs,
-                click_pad: false,
-                click_rect: None,
-                click_log: None,
-            },
-        )?
-        .env("YQ_BENCH_LOAD_NOTE", &load)
-        .env("YQ_BENCH_DISPLAY_NOTE", &display_note)
-        .env("YQ_BENCH_SOURCE", Source::Scene.as_label()),
+        controlled_command(&bench_exe, &controlled_args(&ticket, opts.runs))?
+            .env("YQ_BENCH_LOAD_NOTE", &load)
+            .env("YQ_BENCH_DISPLAY_NOTE", &display_note)
+            .env("YQ_BENCH_SOURCE", Source::Scene.as_label()),
     )?;
     std::thread::sleep(crate::stream::CHILD_GRACE);
 

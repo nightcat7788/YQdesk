@@ -144,6 +144,7 @@ pub fn run_stream(opts: StreamOpts) -> Result<Report, String> {
                 bitrate_kbps: Some(opts.bitrate_kbps),
                 source: opts.source,
                 detail: opts.detail,
+                fps_cap: opts.fps_cap,
                 runs: 1,
                 click_pad: false,
                 click_rect: None,
@@ -274,7 +275,12 @@ fn is_bench_exe(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ensure_stage_measured, resolve_bench_exe};
+    use std::path::Path;
+
+    use super::{
+        ControlledArgs, Detail, Source, controlled_command, ensure_stage_measured,
+        resolve_bench_exe,
+    };
     use serde_json::json;
 
     /// A frameless child report must fail the scenario (review A1): the
@@ -330,6 +336,73 @@ mod tests {
         assert!(guard.wait_last(std::time::Duration::ZERO, "x").is_err());
         assert!(guard.wait_taken(std::time::Duration::ZERO, "x").is_err());
         assert!(guard.wait_first(std::time::Duration::ZERO, "x").is_err());
+    }
+
+    /// The `_controlled` command line as plain strings, to assert on.
+    fn controlled_command_line(args: &ControlledArgs) -> Vec<String> {
+        controlled_command(Path::new("yq-bench.exe"), args)
+            .expect("building the _controlled command never fails")
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// The value that follows `flag` on a command line built here.
+    fn value_after<'a>(line: &'a [String], flag: &str) -> &'a str {
+        let at = line
+            .iter()
+            .position(|arg| arg == flag)
+            .unwrap_or_else(|| panic!("{flag} must be on the _controlled command line"));
+        line.get(at + 1).map(String::as_str).unwrap_or_else(|| {
+            panic!("{flag} must be followed by a value on the _controlled command line")
+        })
+    }
+
+    /// `controlled_command` carries `--fps-cap` with the struct's value,
+    /// always (the default included, like `--bitrate-kbps`): the
+    /// two-process scenario must apply the parent's cap on the controlled
+    /// side the way the in-process one does. Red until the flag reaches
+    /// the child — the 2026-12-22 acceptance run measured `stream
+    /// --fps-cap 30` presenting at 58 fps, no cap at all.
+    #[test]
+    fn the_controlled_command_line_carries_the_fps_cap() {
+        let base = ControlledArgs {
+            ticket_file: "ticket.txt".into(),
+            seconds: 5,
+            width: 1280,
+            height: 720,
+            bitrate_kbps: Some(4000),
+            source: Source::Scene,
+            detail: Detail::Rich,
+            fps_cap: 30,
+            runs: 1,
+            click_pad: false,
+            click_rect: None,
+            click_log: None,
+        };
+        let capped = controlled_command_line(&base);
+        assert_eq!(
+            value_after(&capped, "--fps-cap"),
+            "30",
+            "--fps-cap must carry the struct's value"
+        );
+        // An uncapped struct still names the flag (0 = no cap), so a
+        // hand-built args struct round-trips exactly like it does with
+        // `--bitrate-kbps`.
+        let uncapped = controlled_command_line(&ControlledArgs { fps_cap: 0, ..base });
+        assert_eq!(value_after(&uncapped, "--fps-cap"), "0");
+    }
+
+    /// The first-frame scenario builds its `_controlled` args without a
+    /// cap of its own (`FirstFrameOpts` carries no fps knob): the struct
+    /// stays at 0 and its command line carries `--fps-cap 0`.
+    #[test]
+    fn the_first_frame_scenario_builds_uncapped_args() {
+        let args = crate::first_frame::controlled_args(Path::new("ticket.txt"), 3);
+        assert_eq!(args.fps_cap, 0, "first-frame has no cap of its own");
+        assert_eq!(args.runs, 3, "the helper carries the run count");
+        let line = controlled_command_line(&args);
+        assert_eq!(value_after(&line, "--fps-cap"), "0");
     }
 }
 
@@ -396,6 +469,7 @@ pub(crate) fn controlled_command(
         .args(["--bitrate-kbps", &bitrate_kbps.to_string()])
         .args(["--source", args.source.as_label()])
         .args(["--detail", args.detail.as_label()])
+        .args(["--fps-cap", &args.fps_cap.to_string()])
         .args(["--runs", &args.runs.to_string()])
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
