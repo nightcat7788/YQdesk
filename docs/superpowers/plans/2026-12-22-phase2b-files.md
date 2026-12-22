@@ -17,7 +17,7 @@
 - **协议版本不变，仍是 2。** `ControlMessage` 只在末尾追加本计划"文件结构"列出的 10 个变体（合并时接在 2A 的变体之后）；`stream.rs` 只加 `StreamKind::File = 4`，其余一字不动（`StreamKind::Audio = 5` 是 2C 的）。旧对端靠既有的 `Unknown` 跳过与"停掉未知 kind 的流"保持兼容。
 - **写边界是安全边界。** 对端给的文件名只当单个路径成分接受（无分隔符、无 `..`、无盘符、无 Windows 保留设备名、无结尾点/空格、无控制字符、≤ 255 字节），违规一律 `FileReject::NameRejected` 拒绝，绝不静默改写；收到的文件永远不被执行；接收目录之外的任何写入都是缺陷。
 - **日志只记用户在界面上选择展示的名字**（文件名与传输状态），不记本机绝对路径；传输列表的路径列是界面显示，不是日志。Debug 输出不含本机绝对路径。
-- **上限纪律**：块长上界 `FILE_CHUNK_MAX_LEN`（= `FILE_CHUNK_LEN`）、文件上界 `FILE_MAX_SIZE = 16 GiB`、列表条目上界 `FILE_LIST_MAX_ENTRIES = 224`（233 × 255 字节名实测 65,269 B 是 64 KiB 框内的上限；224 给非空 `path`/`error` 留余量）、块偏移上界（`offset + len` 不得超过 offer 的 `size`）、名字上界 255 字节。每个解析入口先查上限再分配（共享 `decode` 的 `Limit` 或手写帧的显式检查）。
+- **上限纪律**：块长上界 `FILE_CHUNK_MAX_LEN`（= `FILE_CHUNK_LEN`）、文件上界 `FILE_MAX_SIZE = 16 GiB`、列表条目上界 `FILE_LIST_MAX_ENTRIES = 224`（实测每个条目 280 B，29 + 233 × 280 = 65,269 B 是 64 KiB 框内的上限；224 给非空 `path`/`error` 留余量）、块偏移上界（`offset + len` 不得超过 offer 的 `size`）、名字上界 255 字节。每个解析入口先查上限再分配（共享 `decode` 的 `Limit` 或手写帧的显式检查）。
 - **外壳先行**：应用任务建立在 UI 外壳（`.worktrees/p2ui`，Task S1 已合、S2 按 brief 的属性/回调名）与特性协商地基任务（`Features { flags }`、`protocol/features.rs`、两侧 `peer_features()`）之后的树上。应用任务只往外壳的位子里填东西；S2 未合入时，控制中心的行按 brief 的名字写。
 - **特性门**：`FEATURE_FILE_TRANSFER` 的流与消息只对宣告了该位的对端开启（引擎与钩子都查 `peer_features`）；对端什么都没宣告（旧构建）时功能在本端就地拒绝，不开流。本计划在 **Task 8** 把该位加进 `our_features()`——唯一的开关动作，在那之前所有端到端测试都用手工宣告的对端。
 - **验证全部无头**：每条测试 `tokio::time::timeout` 兜底；数值门槛区分 debug/release 地板的写明；需要第二台机器、真实路由器或换网操作的一律 `#[ignore]` 并入"留给正式测量的清单"。
@@ -214,7 +214,7 @@ fn a_chunk_header_above_the_cap_is_rejected() {
 
 #[test]
 fn a_full_listing_stays_inside_one_control_frame() {
-    // 233 是 64 KiB 框内的实测上限（233 × 255 字节名 = 65,269 B；234 起超界）；
+    // 233 是 64 KiB 框内的实测上限（每个条目 280 B，29 + 233 × 280 = 65,269 B；234 起 65,549 B 超界）；
     // 常量取 224 留非空 path/error 的余量。
     let entries: Vec<FileEntry> = (0..FILE_LIST_MAX_ENTRIES)
         .map(|i| FileEntry { name: "n".repeat(FILE_NAME_MAX), is_dir: false, size: 1, modified_ms: 0 })
