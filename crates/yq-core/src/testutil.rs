@@ -412,11 +412,33 @@ pub async fn connected_pair_on(
 }
 
 /// [`connected_pair_on`] 带拥塞控制的选择：两端用同一个控制器，其余与
-/// [`connected_pair_on`] 逐字节相同。
+/// [`connected_pair_on`] 逐字节相同。主控端以 VIEW 请求（不需要授权的
+/// 损伤链路用例的默认）；要真实授权的用例走
+/// [`connected_pair_on_with_grant`]。
 #[cfg(feature = "testutil")]
 pub async fn connected_pair_on_with(
     profile: Profile,
     cc: CongestionControl,
+) -> (
+    Arc<ControlledSession>,
+    Arc<ControllerSession>,
+    Arc<ImpairNetwork>,
+) {
+    connected_pair_on_with_grant(profile, cc, permission::VIEW).await
+}
+
+/// [`connected_pair_on_with`] 带授权的选择：主控端以 `permission` 请求，
+/// 被控端照单全收（granted == 请求值，与回环的
+/// [`connected_pair_with_permission`] 同一约定），其余逐字节相同。文件等
+/// 要真实授权的用例在它上面测：`FileEngineConfig.granted_control` 由用例
+/// 镜像会话的真实授予，与产品的推导
+/// （`cfg.granted_control = granted == CONTROL`）一致，而不是把 VIEW 会话
+/// 强行开门。
+#[cfg(feature = "testutil")]
+pub async fn connected_pair_on_with_grant(
+    profile: Profile,
+    cc: CongestionControl,
+    permission: u8,
 ) -> (
     Arc<ControlledSession>,
     Arc<ControllerSession>,
@@ -435,7 +457,7 @@ pub async fn connected_pair_on_with(
         }
     });
     let ticket = new_ticket(addr, PAIR_TOKEN, TICKET_TTL).expect("testutil: creating the ticket");
-    let session = connect_controller(&controller, &ticket, pair_caps(), permission::VIEW, None)
+    let session = connect_controller(&controller, &ticket, pair_caps(), permission, None)
         .await
         .expect("testutil: the connect on the link failed");
     let remote = accept

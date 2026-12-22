@@ -15,10 +15,15 @@
 //! 若 release 档过不了：停下报告数字——不自动加暂停（看门狗是 notes
 //! 决定 11 的备用方案，等控制者立项），不放宽门槛。
 //!
-//! 量到的进程内数字（notes 引用）：release 档 fps_without 61.7、fps_with
-//! 62.9、比值 1.019，传输 9.6 s，传输期间最长上屏间隔 48 ms；debug 档
-//! fps_without 62.4、fps_with 62.3、比值 0.999，传输 9.7 s，最长间隔
-//! 63 ms——文件只拿剩下的带宽，视频的节拍与不传文件时几乎一样。
+//! 量到的进程内数字（notes 引用）：CONTROL 授权的对上，release 档
+//! fps_without 62.0、fps_with 59.4、比值 0.958，传输 9.6 s，传输期间最长
+//! 上屏间隔 212 ms；debug 档 fps_without 61.9、fps_with 61.0、比值 0.986，
+//! 传输 9.7 s，最长间隔 151 ms——视频的节拍与不传文件时几乎一样。
+//! 主张的范围：不饿死。这个需求水平上（视频 ~2.08 Mbps、文件想要剩余的
+//! ~1.9 Mbps）分不开严格优先级与 CC 公平——公平分也会给视频 ~2.0 Mbps
+//! （比值 ~0.96，仍过 0.9 门槛）；数字里唯一的优先级信号（文件实际
+//! ~1.75 Mbps < 公平份 ~2.0）没有被断言。notes 引用时按“不饿死”主张，
+//! 不按带宽分配主张。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,10 +35,10 @@ use yq_core::clock::monotonic_ns;
 use yq_core::file::{Direction, FileEngine, FileEngineConfig, FileEvent, TransferState};
 use yq_core::media::recv::{FrameTrace, ReceiverConfig, run_receiver};
 use yq_core::media::send::{SenderConfig, run_sender};
-use yq_core::protocol::{ControlMessage, FEATURE_FILE_TRANSFER};
+use yq_core::protocol::{ControlMessage, FEATURE_FILE_TRANSFER, permission};
 use yq_core::testutil::{
     FakeCapture, FakeCaptureControl, FakeDecoder, FakeEncoder, FakePresenter,
-    connected_pair_on_with,
+    connected_pair_on_with_grant,
 };
 use yq_core::transport::CongestionControl;
 use yq_core::transport::Incoming;
@@ -41,7 +46,8 @@ use yq_core::transport::controlled::ControlledSession;
 use yq_core::transport::controller::ControllerSession;
 use yq_core::transport::impair::{ImpairNetwork, Profile};
 
-/// 一帧的假编码字节数：60 fps 节拍下约 2.0 Mbps，占 4 Mbps 链路的一半。
+/// 一帧的假编码字节数：16 ms 槽位的 62.5 fps 节拍下视频需求约
+/// 4167 × 62.5 × 8 ≈ 2.08 Mbps，占 4 Mbps 链路的一半。
 const FRAME_BYTES: usize = 4167;
 
 /// 传输的文件大小：链路剩下的 ~2 Mbps 上要爬 ~9 s，门槛窗口足够长。
@@ -66,9 +72,13 @@ const OUTER_BOUND: Duration = Duration::from_secs(150);
 /// 传输结束后让在途帧上屏的收尾窗口。
 const SETTLE: Duration = Duration::from_millis(500);
 
-/// 一条跑在损伤链路上的特性对：`connected_pair_on_with` 连一对会话（VIEW
-/// 授权足够——pull 方向里被控端只发送，`answer_pull` 只查对端的特性位，
-/// 主控端收流的 `next_file_stream` 没有授权闸），双方手工宣告
+/// 一条跑在损伤链路上的特性对，授权 CONTROL：`connected_pair_on_with_grant`
+/// 连一对会话，主控端以 CONTROL 请求、被控端照单全收（granted == 请求值）。
+/// 两个引擎配置里的 `granted_control: true` 因此是会话真实授予的镜像
+/// （产品从 `granted == permission::CONTROL` 推导同一个值），而不是给
+/// VIEW 会话强行开门。生效的闸有两道：引擎构造的结构性授予闸（R-2B-4）
+/// 与对端宣告的特性位（pull 的 `answer_pull` 与主控端收流的
+/// `next_file_stream` 都查对端宣告）。双方手工宣告
 /// `FEATURE_FILE_TRANSFER`（模式同 Task 4 的 `feature_pair`），轮询到两端
 /// `peer_features` 都记账为止——Features 由会话的读取任务记账、不进广播。
 async fn feature_pair_on(
@@ -79,7 +89,8 @@ async fn feature_pair_on(
     Arc<ImpairNetwork>,
 ) {
     let (controlled, controller, network) =
-        connected_pair_on_with(profile, CongestionControl::default()).await;
+        connected_pair_on_with_grant(profile, CongestionControl::default(), permission::CONTROL)
+            .await;
     ControlledSession::send_control(
         &controlled,
         ControlMessage::Features {
@@ -201,8 +212,8 @@ fn attach_controlled(session: &Arc<ControlledSession>, receive_dir: PathBuf) -> 
 }
 
 /// 以绝对 16 ms 槽位连发帧（`impaired_stream` 的同款节拍：普通 sleep 每帧
-/// 晚一个系统滴答，对齐绝对槽位后平均仍有 60 fps），推到任务被中止为止。
-async fn push_frames_at_60_fps(control: FakeCaptureControl, start: tokio::time::Instant) {
+/// 晚一个系统滴答，对齐绝对槽位后平均 62.5 fps），推到任务被中止为止。
+async fn push_frames_on_absolute_slots(control: FakeCaptureControl, start: tokio::time::Instant) {
     let mut i: u32 = 0;
     loop {
         control.push_frame();
@@ -283,7 +294,7 @@ async fn video_keeps_its_cadence_while_a_file_crawls() {
 
         // 推帧任务：从管线起步一直推到测量收尾。
         let push_start = tokio::time::Instant::now();
-        let pusher = tokio::spawn(push_frames_at_60_fps(control, push_start));
+        let pusher = tokio::spawn(push_frames_on_absolute_slots(control, push_start));
         let t0_ns = monotonic_ns();
 
         // 第一段：只开视频管线。
@@ -291,30 +302,34 @@ async fn video_keeps_its_cadence_while_a_file_crawls() {
         let t_pull_ns = monotonic_ns();
 
         // 第二段：pull 方向的传输。被控端 answer_pull 哈希后发 offer，主控
-        // 端的引擎接下（本次唯一的传输），四条 LOW 流开始爬。
-        tokio::time::timeout(
-            TRANSFER_BOUND,
-            c_engine.pull(src_path.to_string_lossy().into_owned()),
-        )
-        .await
-        .expect("pull 发起超时")
-        .expect("pull 发起被拒");
-        let done = tokio::time::timeout(TRANSFER_BOUND, async {
-            loop {
-                if let Some(view) = c_engine
-                    .snapshot()
-                    .into_iter()
-                    .find(|v| v.state == TransferState::Done)
-                {
-                    break view;
+        // 端的引擎接下（本次唯一的传输），四条 LOW 流开始爬。发起与完成
+        // 共用同一个上界：从发起那一刻（t_pull_ns）起算的 120 s，不让
+        // “发起之后才算”把完成时钟偷偷后移。
+        let done = tokio::time::timeout(
+            TRANSFER_BOUND.saturating_sub(Duration::from_nanos(
+                monotonic_ns().saturating_sub(t_pull_ns),
+            )),
+            async {
+                c_engine
+                    .pull(src_path.to_string_lossy().into_owned())
+                    .await
+                    .expect("pull 发起被拒");
+                loop {
+                    if let Some(view) = c_engine
+                        .snapshot()
+                        .into_iter()
+                        .find(|v| v.state == TransferState::Done)
+                    {
+                        break view;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
+            },
+        )
         .await
         .unwrap_or_else(|_| {
             panic!(
-                "传输没有在 {TRANSFER_BOUND:?} 内完成：{:?}",
+                "传输没有在自发起起算的 {TRANSFER_BOUND:?} 内完成：{:?}",
                 c_engine.snapshot()
             )
         });
@@ -336,16 +351,19 @@ async fn video_keeps_its_cadence_while_a_file_crawls() {
         assert_eq!(got, src, "落盘文件与源文件不一致");
 
         // 数字：两段的 fps（掐头 1 s 预热）、比值、传输期间的最长上屏空洞。
+        // fps_with 量到传输结束（t_done_ns）为止——0.5 s 的收尾冲刷是
+        // 传输之后的时间，不进“传输中”的窗口；空洞窗口含收尾（多看的
+        // 帧只会更保守）。
         let fps_without = fps_in_window(&traces, t0_ns + WARMUP_NS, t_pull_ns);
-        let fps_with = fps_in_window(&traces, t_pull_ns + WARMUP_NS, t_end_ns);
+        let fps_with = fps_in_window(&traces, t_pull_ns + WARMUP_NS, t_done_ns);
+        let longest = longest_gap_in_window(&traces, t_pull_ns + WARMUP_NS, t_end_ns);
+        let transfer_secs = t_done_ns.saturating_sub(t_pull_ns) as f64 / 1e9;
+        let floor = if cfg!(debug_assertions) { 0.5 } else { 0.9 };
         let ratio = if fps_without > 0.0 {
             fps_with / fps_without
         } else {
             0.0
         };
-        let longest = longest_gap_in_window(&traces, t_pull_ns + WARMUP_NS, t_end_ns);
-        let transfer_secs = t_done_ns.saturating_sub(t_pull_ns) as f64 / 1e9;
-        let floor = if cfg!(debug_assertions) { 0.5 } else { 0.9 };
         println!(
             "file_priority: fps_without {fps_without:.1}, fps_with {fps_with:.1}, \
              ratio {ratio:.3} (floor {floor}), transfer {transfer_secs:.1} s, \
@@ -353,19 +371,27 @@ async fn video_keeps_its_cadence_while_a_file_crawls() {
             longest.map(|g| g / 1_000_000).unwrap_or(0),
             traces
                 .iter()
-                .filter(|t| t.submitted_ns >= t_pull_ns + WARMUP_NS)
+                .filter(|t| t.submitted_ns >= t_pull_ns + WARMUP_NS && t.submitted_ns < t_done_ns)
                 .count(),
         );
 
-        // 不分档：传输期间相邻两次上屏的间隔没有超过 5 s 的空洞。
-        if let Some(gap) = longest {
-            assert!(
-                gap < GAP_BOUND_NS,
-                "传输期间出现 {} ms 的上屏空洞（上界 {} ms）",
-                gap / 1_000_000,
-                GAP_BOUND_NS / 1_000_000,
-            );
-        }
+        // 不分档：基线必须活着。窗口 A 受推帧节拍约束，30 fps 的地板在
+        // 满载机器上也安全；没有它，fps_without = 0 会让比值门槛空过
+        // （fps_with >= 0.9 × 0 恒真），死掉的管线也能印着 "ratio 0.000"
+        // 变绿。
+        assert!(
+            fps_without >= 30.0,
+            "基线只有 {fps_without:.1} fps：视频管线没有活起来，比值门槛将空过"
+        );
+
+        // 不分档：传输窗口里必须有相邻的上屏可量，5 s 空洞断言不得静默跳过。
+        let longest = longest.expect("传输窗口里不足两次上屏：视频管线在传输期间死了");
+        assert!(
+            longest < GAP_BOUND_NS,
+            "传输期间出现 {} ms 的上屏空洞（上界 {} ms）",
+            longest / 1_000_000,
+            GAP_BOUND_NS / 1_000_000,
+        );
 
         // 门槛（比值，不写死绝对数）：release 0.9×，debug 0.5×。
         assert!(
