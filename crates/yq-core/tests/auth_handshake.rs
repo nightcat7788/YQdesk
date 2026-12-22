@@ -1,4 +1,5 @@
-//! The controlled side's authorization ladder (plan 2A Task 4).
+//! The controlled side's authorization ladder (plan 2A Task 4) and the
+//! controller that drives it by address (plan 2A Task 5).
 //!
 //! A bare peer hand-speaks the handshake over a loopback pair — the style
 //! of `controller.rs`'s `loopback_pair` and `tests/common`'s `raw_hello` —
@@ -10,6 +11,14 @@
 //! a fresh salt and nonce, so a recorded proof never replays), then the
 //! interactive prompt. The old `accept_controller*` entries keep their
 //! byte-for-byte behavior — `controlled_session.rs` pins that.
+//!
+//! Task 5's half runs the real controller entry `connect_controller_addr`
+//! against the same ladder: a supplied code is proven round by round, a
+//! missing code ends in `ConnectError::PasswordRequired`, a wrong code in
+//! `Rejected(Unauthorized)`, and the address path inherits the ticket
+//! path's pin protection untouched (TOFU on the first visit, refused with
+//! `IdentityChanged` when the key changed — a directory pointing at the
+//! wrong machine is stopped before anything is sent).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -17,10 +26,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use iroh::EndpointAddr;
 use iroh::EndpointId;
+use iroh::SecretKey;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 
-use yq_core::auth::{compute_proof, proof_key, verify_proof};
+use yq_core::auth::{PasswordRecord, compute_proof, proof_key, verify_proof};
+use yq_core::pin::{PinCheck, PinStore};
 use yq_core::protocol::{
     ALPN, Capabilities, Codec, ControlMessage, DisplayInfo, PROTOCOL_VERSION, RejectReason,
     permission, read_control, write_control,
@@ -29,6 +41,10 @@ use yq_core::transport::controlled::{
     AcceptError, AcceptOutcome, AuthHooks, AuthorizerBoxed, ConnectRequest, Decision,
     MAX_PASSWORD_ATTEMPTS, PasswordAttemptError, PasswordVerifier, TicketTokens, VideoOffer,
     ZERO_TOKEN, accept_controller_auth, accept_controller_auth_within,
+};
+use yq_core::transport::controller::{
+    ConnectError, ControllerSession, PASSWORD_ATTEMPTS, PasswordInput,
+    connect_controller_addr_within,
 };
 use yq_core::transport::{EndpointConfig, NodeEndpoint, build_endpoint};
 
@@ -39,6 +55,13 @@ const CODE: &str = "82531496";
 
 /// Everything gets a hard bound: a handshake test that hangs dies here.
 const TEST_BOUND: Duration = Duration::from_secs(5);
+
+/// The password tests' wider bound. Two to four Argon2id derivations
+/// (19 MiB, t = 2) ride in one of these tests — about a second each in a
+/// debug build on a loaded machine — so the 5 s bound would trip without
+/// any hang. The bound only has to catch a hang: the connect's own 4 s
+/// bounds end every stuck exchange long before it fires.
+const ARGON_BOUND: Duration = Duration::from_secs(30);
 
 /// A verifier over one fixed record: `challenge_salt` always hands out the
 /// record's salt and `verify` recomputes the expected proof with Task 2's
@@ -795,4 +818,402 @@ async fn an_empty_composition_is_refused_not_auto_granted() {
     })
     .await
     .expect("the empty-composition test did not finish within 5s");
+}
+
+// ---------------------------------------------------------------------------
+// Task 5: the controller side, by address, through the same ladder.
+// ---------------------------------------------------------------------------
+
+/// A verifier over one stored record — the product assembly's shape: the
+/// record's hash *is* the proof key (Argon2id of the code under the
+/// record's salt), so `verify` derives nothing at attempt time.
+struct RecordVerifier {
+    record: PasswordRecord,
+    /// The controlled side's id: the proof binds both ends.
+    controlled: EndpointId,
+}
+
+impl PasswordVerifier for RecordVerifier {
+    fn challenge_salt(&self) -> Option<[u8; 16]> {
+        Some(self.record.salt)
+    }
+
+    fn verify(
+        &self,
+        remote: &EndpointId,
+        server_nonce: &[u8; 32],
+        client_nonce: &[u8; 16],
+        proof: &[u8; 32],
+    ) -> Result<(), PasswordAttemptError> {
+        if verify_proof(
+            &self.record.hash,
+            &self.record.salt,
+            server_nonce,
+            client_nonce,
+            remote,
+            &self.controlled,
+            proof,
+        ) {
+            Ok(())
+        } else {
+            Err(PasswordAttemptError::Wrong)
+        }
+    }
+}
+
+/// A verifier configured from `PasswordRecord::new(code)` — the salt is the
+/// record's fresh random one.
+fn record_verifier(code: &str, controlled: &EndpointId) -> Arc<dyn PasswordVerifier> {
+    let record = PasswordRecord::new(code).expect("test: building the password record failed");
+    Arc::new(RecordVerifier {
+        record,
+        controlled: *controlled,
+    })
+}
+
+/// The capabilities the controller entry sends in its `Hello`.
+fn controller_caps() -> Capabilities {
+    Capabilities {
+        codecs: vec![Codec::H264.as_u8()],
+        max_width: 3840,
+        max_height: 2160,
+    }
+}
+
+/// The flags the controller announces in its `Features` message.
+const CONTROLLER_FLAGS: u64 = 0xa5a5_0000_0000_0042;
+/// The flags the controlled side announces after its `Welcome`.
+const CONTROLLED_FLAGS: u64 = 0x1234_5678_9abc_def0;
+
+/// The real controller entry with the knobs the tests choose: both bounds
+/// explicit, the requested permission always CONTROL. Every caller already
+/// runs under the file's hard `TEST_BOUND`.
+async fn connect_addr(
+    peer: &NodeEndpoint,
+    addr: &EndpointAddr,
+    pins: Option<(&PinStore, &str)>,
+    password: Option<&PasswordInput>,
+    on_authorizing: impl FnOnce() + Send,
+    announce_features: u64,
+) -> Result<ControllerSession, ConnectError> {
+    connect_controller_addr_within(
+        peer,
+        addr,
+        controller_caps(),
+        permission::CONTROL,
+        pins,
+        password,
+        on_authorizing,
+        Duration::from_secs(4),
+        Duration::from_secs(4),
+        announce_features,
+    )
+    .await
+}
+
+/// Hooks whose only admitting rung is the record verifier.
+fn code_hooks(verifier: Arc<dyn PasswordVerifier>) -> AuthHooks {
+    AuthHooks {
+        trusted: never_trusted(),
+        password: Some(verifier),
+        prompt: None,
+    }
+}
+
+/// Polls until the peer's announced flags arrive or fails the test: each
+/// side stores the announcement in its reader task, which races the
+/// session's return from the handshake.
+async fn announced(bits: impl Fn() -> u64, want: u64) {
+    for _ in 0..100 {
+        if bits() == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the peer's feature announcement never arrived (wanted {want:#x})");
+}
+
+#[tokio::test]
+async fn a_password_connect_through_the_ladder_grants_control() {
+    tokio::time::timeout(ARGON_BOUND, async {
+        let (controlled, peer) = build_ends().await;
+        let prompted = Arc::new(AtomicBool::new(false));
+        let hooks = AuthHooks {
+            trusted: never_trusted(),
+            password: Some(record_verifier(CODE, &controlled.addr.id)),
+            // Configured on purpose: the proof rung must decide before the
+            // prompt is ever asked.
+            prompt: Some(prompt_flag(&prompted, permission::CONTROL)),
+        };
+        let accept = spawn_accept(
+            &controlled,
+            TicketTokens::default(),
+            hooks,
+            CONTROLLED_FLAGS,
+        );
+        let authorizing_called = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&authorizing_called);
+        let session = connect_addr(
+            &peer,
+            &controlled.addr,
+            None,
+            Some(&PasswordInput::new(CODE.into())),
+            move || flag.store(true, Ordering::SeqCst),
+            CONTROLLER_FLAGS,
+        )
+        .await
+        .expect("test: the address connect with the right code failed");
+
+        // The grant is CONTROL (the request was CONTROL; a proof clamps to
+        // it, never past it), and no prompt ran on either side.
+        assert_eq!(session.permission(), permission::CONTROL);
+        assert!(
+            !authorizing_called.load(Ordering::SeqCst),
+            "the challenge path must not announce Authorizing"
+        );
+        assert!(
+            !prompted.load(Ordering::SeqCst),
+            "the prompt must not be asked when the proof passed"
+        );
+        // The controller reads the controlled side's announcement through
+        // its session — the announce_features parameter is wired through.
+        announced(|| session.peer_features().bits(), CONTROLLED_FLAGS).await;
+        let outcome = accept
+            .await
+            .expect("test: the accept task panicked")
+            .expect("test: the accept failed");
+        let AcceptOutcome::Session(accepted) = outcome else {
+            panic!("expected a session")
+        };
+        assert_eq!(accepted.granted(), permission::CONTROL);
+        // The controller's own announcement is deliberately not asserted on
+        // the accepted session: the ladder's proof-reading loop consumes the
+        // in-flight `Features` as a skipped message (documented in
+        // `read_password_proof`), so it never reaches the controlled
+        // session's reader on the challenge path. The announcement plumbing
+        // itself is pinned by the controller-side assertion above and by
+        // Task 4's bare-peer test.
+    })
+    .await
+    .expect("the password-connect test did not finish within its bound");
+}
+
+#[tokio::test]
+async fn a_missing_password_ends_in_password_required() {
+    tokio::time::timeout(ARGON_BOUND, async {
+        let (controlled, peer) = build_ends().await;
+        let hooks = code_hooks(record_verifier(CODE, &controlled.addr.id));
+        let accept = spawn_accept(&controlled, TicketTokens::default(), hooks, 0);
+        let err = connect_addr(&peer, &controlled.addr, None, None, || {}, 0)
+            .await
+            .expect_err("a connect without a code must end in PasswordRequired, not a session");
+        assert!(
+            matches!(err, ConnectError::PasswordRequired),
+            "expected PasswordRequired, got {err:?}"
+        );
+
+        // The controller closed the connection actively: the controlled
+        // side, still waiting for a proof, reads the stream end and its
+        // accept finishes — nothing is left hanging.
+        let outcome = tokio::time::timeout(Duration::from_secs(2), accept)
+            .await
+            .expect("the accept did not see the closed connection within 2s")
+            .expect("test: the accept task panicked");
+        assert!(outcome.is_err(), "the accept must end, not wait forever");
+    })
+    .await
+    .expect("the missing-password test did not finish within its bound");
+}
+
+#[tokio::test]
+async fn a_wrong_password_is_rejected_as_unauthorized() {
+    tokio::time::timeout(ARGON_BOUND, async {
+        let (controlled, peer) = build_ends().await;
+        let hooks = code_hooks(record_verifier(CODE, &controlled.addr.id));
+        let accept = spawn_accept(&controlled, TicketTokens::default(), hooks, 0);
+        // A supplied but wrong code: three challenge rounds come back with
+        // proofs, then the ladder's Reject reaches the caller typed.
+        let wrong = PasswordInput::new("00000000".into());
+        let err = connect_addr(&peer, &controlled.addr, None, Some(&wrong), || {}, 0)
+            .await
+            .expect_err("a wrong code must be rejected, not admitted");
+        assert!(
+            matches!(err, ConnectError::Rejected(RejectReason::Unauthorized)),
+            "expected Rejected(Unauthorized), got {err:?}"
+        );
+        // The controller's round bound mirrors the ladder's exactly.
+        assert_eq!(PASSWORD_ATTEMPTS, MAX_PASSWORD_ATTEMPTS);
+        assert_eq!(PASSWORD_ATTEMPTS, 3);
+        let outcome = accept
+            .await
+            .expect("test: the accept task panicked")
+            .expect("test: the accept failed");
+        assert!(matches!(
+            outcome,
+            AcceptOutcome::Rejected(RejectReason::Unauthorized)
+        ));
+    })
+    .await
+    .expect("the wrong-password test did not finish within its bound");
+}
+
+#[tokio::test]
+async fn a_changed_key_through_the_directory_still_trips_the_pin_alert() {
+    tokio::time::timeout(ARGON_BOUND, async {
+        let dir = tempfile::tempdir().expect("test: temp dir");
+        let store = PinStore::open(dir.path()).expect("test: opening the pin store failed");
+        let label = "directory-node";
+        let peer = build_endpoint(&EndpointConfig {
+            bind: Some("127.0.0.1:0".parse().unwrap()),
+            ..Default::default()
+        })
+        .await
+        .expect("test: binding the controller endpoint");
+
+        // First visit: the machine behind the directory entry, the pin
+        // records its key (TOFU).
+        let first = build_endpoint(&EndpointConfig {
+            bind: Some("127.0.0.1:0".parse().unwrap()),
+            accept: true,
+            secret_key: Some(SecretKey::from([1u8; 32])),
+            ..Default::default()
+        })
+        .await
+        .expect("test: binding the first controlled endpoint");
+        let hooks = code_hooks(record_verifier(CODE, &first.addr.id));
+        let accept = spawn_accept(&first, TicketTokens::default(), hooks, 0);
+        let _session = connect_addr(
+            &peer,
+            &first.addr,
+            Some((&store, label)),
+            Some(&PasswordInput::new(CODE.into())),
+            || {},
+            0,
+        )
+        .await
+        .expect("test: the first visit must connect");
+        assert!(matches!(accept.await, Ok(Ok(AcceptOutcome::Session(_)))));
+        assert_eq!(
+            store.check(label, &first.addr.id).expect("test: pin check"),
+            PinCheck::Known,
+            "the first visit must have pinned the key"
+        );
+
+        // The directory now points at a different machine (a fresh key
+        // rebuilt the endpoint). The pin must stop the connect before any
+        // Hello — and so before any proof — is sent.
+        let impostor = build_endpoint(&EndpointConfig {
+            bind: Some("127.0.0.1:0".parse().unwrap()),
+            accept: true,
+            secret_key: Some(SecretKey::from([2u8; 32])),
+            ..Default::default()
+        })
+        .await
+        .expect("test: binding the impostor endpoint");
+        // A raw acceptor: drives the QUIC handshake (iroh only advances an
+        // inbound handshake while a task polls accept) and then watches that
+        // no control stream — no Hello — is ever opened.
+        let watcher = tokio::spawn({
+            let impostor = impostor.clone();
+            async move {
+                let incoming = impostor.endpoint.accept().await.expect("test: incoming");
+                let conn = incoming
+                    .accept()
+                    .expect("test: accepting")
+                    .await
+                    .expect("test: the QUIC handshake failed");
+                let opened =
+                    tokio::time::timeout(Duration::from_millis(700), conn.accept_bi()).await;
+                matches!(opened, Ok(Ok(_)))
+            }
+        });
+        let (pinned, presented) = match connect_addr(
+            &peer,
+            &impostor.addr,
+            Some((&store, label)),
+            Some(&PasswordInput::new(CODE.into())),
+            || {},
+            0,
+        )
+        .await
+        .expect_err("a changed key must stop the connect")
+        {
+            ConnectError::IdentityChanged { pinned, presented } => (pinned, presented),
+            other => panic!("expected IdentityChanged, got {other:?}"),
+        };
+        assert_eq!(
+            pinned,
+            serde_json::to_string(&first.addr.id).unwrap(),
+            "the error must name the pinned key"
+        );
+        assert_eq!(
+            presented,
+            serde_json::to_string(&impostor.addr.id).unwrap(),
+            "the error must name the key that was presented"
+        );
+        // No Hello was written on the impostor's connection.
+        assert!(
+            !watcher.await.expect("test: the watcher task panicked"),
+            "the controller must not open its control stream to a changed key"
+        );
+
+        // The pin store was not rewritten: it still holds the first visit's
+        // key and still reports the impostor as changed.
+        assert_eq!(
+            store.check(label, &first.addr.id).expect("test: pin check"),
+            PinCheck::Known,
+            "the pin store must not be rewritten by a refused visit"
+        );
+        assert_eq!(
+            store
+                .check(label, &impostor.addr.id)
+                .expect("test: pin check"),
+            PinCheck::Changed
+        );
+    })
+    .await
+    .expect("the changed-key test did not finish within its bound");
+}
+
+#[tokio::test]
+async fn a_first_visit_is_pinned_tofu() {
+    tokio::time::timeout(ARGON_BOUND, async {
+        let dir = tempfile::tempdir().expect("test: temp dir");
+        let store = PinStore::open(dir.path()).expect("test: opening the pin store failed");
+        let label = "directory-node";
+        let (controlled, peer) = build_ends().await;
+        let hooks = code_hooks(record_verifier(CODE, &controlled.addr.id));
+        let accept = spawn_accept(&controlled, TicketTokens::default(), hooks, 0);
+        let _session = connect_addr(
+            &peer,
+            &controlled.addr,
+            Some((&store, label)),
+            Some(&PasswordInput::new(CODE.into())),
+            || {},
+            0,
+        )
+        .await
+        .expect("test: the first visit must connect");
+        assert!(matches!(accept.await, Ok(Ok(AcceptOutcome::Session(_)))));
+        assert_eq!(
+            store
+                .check(label, &controlled.addr.id)
+                .expect("test: pin check"),
+            PinCheck::Known,
+            "a first visit must be remembered (TOFU)"
+        );
+    })
+    .await
+    .expect("the TOFU test did not finish within its bound");
+}
+
+#[test]
+fn the_password_input_debug_redacts() {
+    let input = PasswordInput::new(CODE.into());
+    let text = format!("{input:?}");
+    assert!(
+        !text.contains(CODE),
+        "the code leaked into Debug output: {text}"
+    );
+    assert!(text.contains("<redacted>"), "Debug must redact: {text}");
 }

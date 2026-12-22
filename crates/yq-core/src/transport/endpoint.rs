@@ -4,7 +4,7 @@ use std::{net::SocketAddr, str::FromStr, sync::Arc, time::Duration};
 
 use noq_proto::congestion::{Bbr3Config, ControllerFactory, CubicConfig};
 
-use iroh::endpoint::{IdleTimeout, QuicTransportConfig, presets};
+use iroh::endpoint::{Builder, IdleTimeout, QuicTransportConfig, presets};
 use iroh::{Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey};
 
 use crate::protocol::ALPN;
@@ -106,17 +106,7 @@ pub async fn build_endpoint(cfg: &EndpointConfig) -> Result<NodeEndpoint, Transp
         builder = builder.secret_key(key.clone());
     }
 
-    builder = match &cfg.relay {
-        RelayOpt::Default => builder,
-        RelayOpt::Custom(url) => {
-            let url =
-                RelayUrl::from_str(url).map_err(|e| TransportError::RelayUrl(e.to_string()))?;
-            builder.relay_mode(RelayMode::custom([url]))
-        }
-        RelayOpt::Disabled => builder
-            .relay_mode(RelayMode::Disabled)
-            .clear_address_lookup(),
-    };
+    builder = configure_relay(builder, &cfg.relay)?;
     if cfg.accept {
         builder = builder.alpns(vec![ALPN.to_vec()]);
     }
@@ -136,6 +126,29 @@ pub async fn build_endpoint(cfg: &EndpointConfig) -> Result<NodeEndpoint, Transp
     Ok(NodeEndpoint { endpoint, addr })
 }
 
+/// Applies `relay`'s relay-map and address-lookup choice to the builder —
+/// the branch `build_endpoint` runs. `Custom` gets exactly the given relay
+/// and *no* address lookup (ruling R-2A-7): a self-hosted deployment's
+/// addresses only ever enter its own directory, never n0's pkarr/DNS.
+/// `Default` keeps the N0 preset untouched — the public relays and their
+/// lookups, the ticket flow's behaviour unchanged. `Disabled` has neither a
+/// relay nor a lookup: direct connections only, the loopback-test shape.
+fn configure_relay(builder: Builder, relay: &RelayOpt) -> Result<Builder, TransportError> {
+    Ok(match relay {
+        RelayOpt::Default => builder,
+        RelayOpt::Custom(url) => {
+            let url =
+                RelayUrl::from_str(url).map_err(|e| TransportError::RelayUrl(e.to_string()))?;
+            builder
+                .relay_mode(RelayMode::custom([url]))
+                .clear_address_lookup()
+        }
+        RelayOpt::Disabled => builder
+            .relay_mode(RelayMode::Disabled)
+            .clear_address_lookup(),
+    })
+}
+
 /// The transport settings of every endpoint the product builds: iroh's
 /// defaults, the two values of design 7.2, and the configured congestion
 /// controller. `yq_core::testutil` builds the endpoints of an impaired
@@ -150,4 +163,37 @@ pub(crate) fn transport_config(
         .max_idle_timeout(Some(idle))
         .congestion_controller_factory(cfg.cc.factory())
         .build())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `RelayOpt::Custom` clears the N0 address lookup (ruling R-2A-7):
+    /// after `EndpointConfig` goes through the relay branch
+    /// `build_endpoint` runs, the bound endpoint's lookup set is empty —
+    /// a self-hosted deployment's addresses only ever enter its own
+    /// directory, never n0's pkarr/DNS. The relay URL stays on loopback
+    /// (a port nothing listens on), so the background relay attempts
+    /// never leave the machine; no `online()` wait is involved.
+    #[tokio::test]
+    async fn a_custom_relay_clears_the_n0_lookup() {
+        let builder = Endpoint::builder(presets::N0)
+            .bind_addr(
+                "127.0.0.1:0"
+                    .parse::<std::net::SocketAddr>()
+                    .expect("test: bind addr"),
+            )
+            .expect("test: bind_addr failed");
+        let builder = configure_relay(builder, &RelayOpt::Custom("https://127.0.0.1:1".into()))
+            .expect("test: configuring the custom relay failed");
+        let endpoint = builder.bind().await.expect("test: binding failed");
+        let lookups = endpoint
+            .address_lookup()
+            .expect("test: the endpoint closed early");
+        assert!(
+            lookups.is_empty(),
+            "a custom relay must clear the N0 address lookup"
+        );
+    }
 }
