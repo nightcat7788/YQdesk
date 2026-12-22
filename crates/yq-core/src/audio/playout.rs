@@ -35,7 +35,10 @@
 //! bench are both computed from the fed estimate and cannot see it). A
 //! rising beat correspondingly leaves in-flight frames on their old — and
 //! for their own, still-fast pictures correct — schedule instead of adding
-//! lag.
+//! lag. The one exception is recovery: if the frontier frame itself is
+//! lost after such a step, the concealment window releases no later than
+//! the first resident's play point, so the stream re-joins the fresh
+//! schedule instead of pacing at the stale one forever.
 //!
 //! The consumer contract: the receiver calls [`AudioPlayout::due`] on a
 //! steady cadence (2 ms in the product). The buffer's bounds assume that
@@ -55,14 +58,16 @@ const UNDERFLOW_COOLDOWN_NS: u64 = 5_000_000_000;
 
 /// The baseline target before the first video-latency beat arrives: 60 ms,
 /// the plan's startup value that keeps the first second of audio from
-/// running ahead of a picture whose latency is not known yet. It guards
-/// glass-to-glass up to 45 ms only (60 minus the 15 ms margin): a link
-/// already slower than that leads its picture, with `g2g_ns` still `None`
-/// so the `ahead_frames` tripwire cannot see it. The receiver therefore
-/// must feed the video-latency watch's *current* value once before the
-/// first offer and on every change thereafter — the watch's "on change"
-/// notification alone does not cover the value the link already has when
-/// the session starts.
+/// running ahead of a picture whose latency is not known yet. It holds any
+/// glass-to-glass up to 60 ms outright; between 45 ms (60 minus the 15 ms
+/// margin) and 60 ms the audio sits closer to the picture than the margin
+/// wants — lagging by less than the margin, never leading — and above
+/// 60 ms a link already that slow leads its picture, with `g2g_ns` still
+/// `None` so the `ahead_frames` tripwire cannot see it. The receiver
+/// therefore must feed the video-latency watch's *current* value once
+/// before the first offer and on every change thereafter — the watch's
+/// "on change" notification alone does not cover the value the link
+/// already has when the session starts.
 const STARTUP_TARGET_NS: u64 = 60_000_000;
 
 /// Absolute ring occupancy bound in frames. Honest traffic holds about
@@ -83,8 +88,12 @@ const BEHIND_SAMPLE_CAP: usize = 128;
 /// clock jumps or a long starvation is caught up in a single step.
 ///
 /// The wait that precedes each emission: a missing slot turns to `Missing`
-/// only after its full deadline (`capture + target + late_grace`), which is
-/// what lets a late datagram or the redundancy copy rescue the slot first.
+/// only after its full deadline (`capture + target + late_grace`) — or,
+/// when the ring already holds a resident, no later than that resident's
+/// own play point, whichever comes first. The wait lets a late datagram or
+/// the redundancy copy rescue the slot first; the resident bound keeps a
+/// stale-high frontier target (a fast down-step with the frontier frame
+/// itself lost) from holding the stream past its residents' own schedule.
 /// The cost: on a true double loss the concealed frame plays up to
 /// `margin + boost + late_grace` (≈ 55–80 ms with the default config)
 /// behind its picture, and `behind_ms_p50` never sees that lag — it
@@ -198,7 +207,9 @@ pub struct AudioPlayout {
     // `frontier_target_ns` is the target the frontier's own schedule uses
     // while its slot is absent — the offer-time target of whatever last
     // advanced the frontier — so a step cannot pull a Missing prediction
-    // earlier than the stream around it either.
+    // earlier than the stream around it either. A stale-high value (a
+    // down-step with the frontier frame itself lost) is bounded in `due` by
+    // the first resident's play point, so "later" cannot wedge the stream.
     ring: VecDeque<Slot>,
     next_seq: u32,
     next_t_ns: u64,
@@ -411,11 +422,25 @@ impl AudioPlayout {
             // the buffer waits out the whole late window before concealing.
             // The window is predicted with the frontier's frozen target, so
             // a falling beat cannot pull the concealment earlier than the
-            // stream around it either.
-            let play_ns = self
+            // stream around it either — and it is capped by the first
+            // resident's own play point: after a down-step with the
+            // frontier frame itself lost, a stale-high frontier target must
+            // not hold the stream past its residents. They expire on their
+            // own frozen schedule behind the gap, and PLCs pace at the
+            // stream's own rate — an unbounded stale window would conceal
+            // the stream forever against pictures that have long moved on.
+            // When the residents are of the frontier's own epoch (frozen at
+            // or above the frontier target), the cap never fires before
+            // them: the window releases no earlier than the first
+            // resident's play point, so the no-early-concealment guarantee
+            // stands exactly where it matters.
+            let mut play_ns = self
                 .next_t_ns
                 .saturating_add(self.frontier_target_ns)
                 .saturating_add(self.grace_ns);
+            if let Some(front) = self.ring.front() {
+                play_ns = play_ns.min(front.t_ns.saturating_add(front.target_ns));
+            }
             if now_ns <= play_ns {
                 break;
             }
@@ -752,6 +777,146 @@ mod tests {
         assert_eq!(s.played, 5);
         assert_eq!(s.dropped_late, 0, "no buffered frame was lost to the step");
         assert_eq!(s.ahead_frames, 0);
+    }
+
+    #[test]
+    fn a_down_step_with_the_frontier_frame_lost_recovers_at_the_residents() {
+        let mut p = AudioPlayout::new(PlayoutConfig::default(), format());
+        // Old epoch: g2g 150 (D = 165). Five frames flow and drain; after
+        // the last one plays (at 245 ms) the frontier is seq 5, predicted
+        // capture 100 ms, frontier target still the stale 165.
+        p.set_video_latency_ns(ms(150));
+        for k in 0..5u32 {
+            p.offer(frame(k, u64::from(k) * 20), ms(u64::from(k) * 20 + 5));
+        }
+        assert_eq!(drain(&mut p, 0, 250).len(), 5);
+        // The estimate steps down (D 165 -> 40) and frame 5 — the first
+        // fresh-epoch frame — is lost on the wire. Frames 6..16 arrive,
+        // frozen at the new tight schedule; each one's own expiry deadline
+        // is capture + 80.
+        p.set_video_latency_ns(ms(20));
+        for k in 6..=16u32 {
+            let t = u64::from(k) * 20;
+            p.offer(frame(k, t), ms(t + 5));
+        }
+        // The lost frontier frame must be concealed, and the stream must
+        // rejoin the fresh schedule: real frames play inside their own
+        // deadlines and the frontier re-freezes to the fresh epoch. Without
+        // a bound on the Missing window, the stale 100 + 165 + 40 = 305 ms
+        // window outlives every resident (frame 6 expires at 200) and the
+        // PLCs pace at the stream's own rate forever — permanent
+        // concealment, nothing ever plays.
+        let mut played_after_gap = Vec::new();
+        let mut missing = Vec::new();
+        for step in 50..81u64 {
+            let now_ms = step * 5;
+            for item in p.due(ms(now_ms)) {
+                match item {
+                    PlayoutItem::Frame(f) => {
+                        played_after_gap.push((now_ms, f.seq, f.t_ns / 1_000_000));
+                    }
+                    PlayoutItem::Missing { seq, .. } => missing.push((now_ms, seq)),
+                }
+            }
+        }
+        assert!(!missing.is_empty(), "the lost frontier frame is concealed");
+        assert!(
+            !played_after_gap.is_empty(),
+            "real frames must play after the gap; the stream must not descend into permanent PLC"
+        );
+        assert_eq!(
+            missing[0].1, 5,
+            "the lost frontier frame is the first concealment"
+        );
+        assert!(
+            missing.iter().all(|&(_, seq)| seq < 9),
+            "concealment covers only the gap: {missing:?}"
+        );
+        for &(now_ms, seq, t_ms) in &played_after_gap {
+            assert!(
+                now_ms <= t_ms + 80,
+                "seq {} captured at {} ms played at {} ms, past its own expiry deadline {} ms",
+                seq,
+                t_ms,
+                now_ms,
+                t_ms + 80
+            );
+        }
+        let last = played_after_gap.last().expect("frames played");
+        assert_eq!(
+            last.0,
+            last.2 + 40,
+            "the schedule re-froze to the fresh epoch (play point t + 40)"
+        );
+        let s = p.stats();
+        assert_eq!(s.played, 13, "the five old-epoch frames plus eight fresh");
+        assert_eq!(
+            s.dropped_late, 3,
+            "only the residents that expired behind the stale gap are lost"
+        );
+        assert_eq!(s.ahead_frames, 0);
+    }
+
+    #[test]
+    fn the_resident_cap_never_conceals_earlier_than_the_residents() {
+        let mut p = AudioPlayout::new(PlayoutConfig::default(), format());
+        // Steady state, no steps: g2g 20 (D = 40). Frames 0..3 drain; the
+        // frontier is seq 4 (capture 80 ms, frontier target 40). Frame 4 is
+        // lost; frames 5..7 are the old-epoch residents around the gap, all
+        // frozen at the same target 40. First resident's play point:
+        // 100 + 40 = 140. Lost frame's own frozen play point: 80 + 40 = 120.
+        p.set_video_latency_ns(ms(20));
+        for k in 0..4u32 {
+            p.offer(frame(k, u64::from(k) * 20), ms(u64::from(k) * 20 + 5));
+        }
+        assert_eq!(drain(&mut p, 0, 100).len(), 4);
+        for k in 5..8u32 {
+            let t = u64::from(k) * 20;
+            p.offer(frame(k, t), ms(t + 5));
+        }
+        // Whatever bounds the Missing window (the full deadline, the first
+        // resident's play point, or anything in between), concealment must
+        // never fire before the residents around it are due — and every
+        // resident must still play, at or after its own frozen play point,
+        // in order, behind the gap's concealment.
+        let mut events = Vec::new();
+        for step in 21..45u64 {
+            let now_ms = step * 5;
+            for item in p.due(ms(now_ms)) {
+                events.push((now_ms, item));
+            }
+        }
+        let mut seen_missing = false;
+        let mut played_seqs = Vec::new();
+        for (now_ms, item) in &events {
+            match item {
+                PlayoutItem::Missing { seq, .. } => {
+                    seen_missing = true;
+                    assert!(
+                        *seq == 4 && now_ms >= &140,
+                        "concealment for seq {} fired at {} ms, before the residents' play point 140 ms",
+                        seq,
+                        now_ms
+                    );
+                }
+                PlayoutItem::Frame(f) => {
+                    played_seqs.push(f.seq);
+                    assert!(
+                        now_ms >= &(f.t_ns / 1_000_000 + 40),
+                        "seq {} played at {} ms, before its own frozen play point",
+                        f.seq,
+                        now_ms
+                    );
+                }
+            }
+        }
+        assert!(seen_missing, "the lost frame is concealed");
+        assert_eq!(
+            played_seqs,
+            vec![5, 6, 7],
+            "every resident plays, in order, behind the concealment"
+        );
+        assert_eq!(p.stats().dropped_late, 0, "no resident is lost");
     }
 
     #[test]
