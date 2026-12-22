@@ -1,0 +1,91 @@
+// 设置 › 本机信息：设备名称、设备 ID、版本和今天的状态、明细行。
+// 数据由 MainWindow 的属性接进来（controlled.rs 现在就喂名称/状态/明细；
+// ID 与版本以后由 2A/打包时给）。
+import { Theme } from "theme.slint";
+import { Card } from "widgets.slint";
+
+export component SettingsMachine inherits Rectangle {
+    in property <string> machine-name;
+    in property <string> machine-id;
+    in property <string> version;
+    in property <string> status;
+    in property <string> detail;
+
+    background: transparent;
+    VerticalLayout {
+        padding: 24px;
+        Card {
+            vertical-stretch: 0;
+            VerticalLayout {
+                padding: Theme.card-pad;
+                spacing: 14px;
+                VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "设备名称";
+                        color: Theme.text-label;
+                        font-size: Theme.body-size;
+                    }
+                    Text {
+                        text: root.machine-name == "" ? "—" : root.machine-name;
+                        color: Theme.text-main;
+                        font-size: Theme.body-size;
+                    }
+                }
+                VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "设备ID";
+                        color: Theme.text-label;
+                        font-size: Theme.body-size;
+                    }
+                    Text {
+                        text: root.machine-id == "" ? "—" : root.machine-id;
+                        color: Theme.text-main;
+                        font-size: Theme.body-size;
+                    }
+                }
+                VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "版本";
+                        color: Theme.text-label;
+                        font-size: Theme.body-size;
+                    }
+                    Text {
+                        text: root.version == "" ? "—" : root.version;
+                        color: Theme.text-main;
+                        font-size: Theme.body-size;
+                    }
+                }
+                if root.status != "": VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "状态";
+                        color: Theme.text-label;
+                        font-size: Theme.body-size;
+                    }
+                    Text {
+                        text: root.status;
+                        color: Theme.text-main;
+                        font-size: Theme.body-size;
+                    }
+                }
+                if root.detail != "": VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "明细";
+                        color: Theme.text-label;
+                        font-size: Theme.body-size;
+                    }
+                    Text {
+                        text: root.detail;
+                        color: Theme.text-secondary;
+                        font-size: Theme.small-size;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+}

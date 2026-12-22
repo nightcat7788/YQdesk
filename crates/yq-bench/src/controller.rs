@@ -61,7 +61,8 @@ use yq_platform_windows::media::{
 };
 use yq_platform_windows::present::{ImportRoute, SlintPresenter};
 use yq_platform_windows::slint_ui::{
-    UiGlobals, UiHandle, UiThread, VideoView, request_redraw_now, spawn_ui_thread,
+    UiGlobals, UiHandle, UiThread, VideoView, WindowRole, request_redraw_now,
+    spawn_ui_thread_with_role,
 };
 
 use crate::click::{ClickRecord, Clicker, clicks_to_json};
@@ -265,7 +266,19 @@ async fn connect_and_measure(
     // UI products travel from the event-loop thread through this cell.
     let products: Arc<Mutex<Option<UiProducts>>> = Arc::new(Mutex::new(None));
     let products_for_build = Arc::clone(&products);
-    let ui = spawn_ui_thread(&gpu, move |globals: &UiGlobals| {
+    // 窗口的呈现模式按场景挑（fix F4，评审后收窄到点击场景）：点击场景的
+    // 桌面本来安静，窗口自己的 Immediate 呈现会把合成器喂过刷新率
+    // （compositor: UNPACED），整轮作废——它的窗口按垂直空白呈现，代价是
+    // render_done（click_to_glass_ms）带上等垂直空白的时间（门槛的备注见
+    // report::BenchThresholds）。流与首帧场景的窗口保持 Immediate：基线与
+    // 门槛都是在 Immediate 下定的，跑批由 compositor 备注把关（见
+    // slint_ui::present_mode_for）。
+    let role = if args.click.is_some() {
+        WindowRole::BenchClick
+    } else {
+        WindowRole::BenchStream
+    };
+    let ui = spawn_ui_thread_with_role(&gpu, role, move |globals: &UiGlobals| {
         build_window(globals, products_for_build)
     })?;
 
@@ -994,12 +1007,14 @@ fn build_report(input: ReportInput<'_>) -> Report {
         network_label: NETWORK_LABEL.to_string(),
         stages,
         notes,
-        // --click 的子报告用 extra 把点击记录带给父进程；没有点击记录的
-        // 运行整个省去这个字段（父进程读到 None，计划 A 的读者不受影响）。
+        // --click 的子报告用 extra 把点击记录带给父进程，旁边带上会话的
+        // 时钟偏移（controlled − controller，ns；crate::click::measure 用它
+        // 把点击板的戳换算到主控端的钟上）；没有点击记录的运行整个省去这
+        // 个字段（父进程读到 None，计划 A 的读者不受影响）。
         extra: if input.clicks.is_empty() {
             None
         } else {
-            Some(clicks_to_json(input.clicks))
+            Some(clicks_to_json(input.clicks, input.offset_ns))
         },
     }
 }

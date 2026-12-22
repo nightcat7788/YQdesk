@@ -8243,6 +8243,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "iroh",
+ "png",
  "serde_json",
  "slint",
  "slint-build",

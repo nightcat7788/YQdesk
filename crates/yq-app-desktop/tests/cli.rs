@@ -42,20 +42,35 @@ fn controlled_accepts_explicit_values() {
 }
 
 #[test]
-fn controller_requires_a_ticket() {
-    let missing = Cli::try_parse_from(["yq-app-desktop", "controller"]);
-    assert!(
-        missing.is_err(),
-        "controller without a ticket must fail to parse"
-    );
-
+fn controller_takes_the_ticket_positionally_and_requires_exactly_one_source() {
+    // 位置参数（今天的命令行用法）照常工作。
     let cli = Cli::parse_from(["yq-app-desktop", "controller", "TICKET some-base64"]);
-    let Command::Controller(args) = cli.command else {
+    let Command::Controller(ref args) = cli.command else {
         panic!("expected the controller subcommand");
     };
-    assert_eq!(args.ticket, "TICKET some-base64");
+    assert_eq!(args.ticket.as_deref(), Some("TICKET some-base64"));
     assert!(!args.no_pin);
     assert!(!args.exit_after_first_frame);
+    assert!(!args.ticket_stdin);
+    let opts = ControllerOpts::try_from(expect_controller(cli.command)).unwrap();
+    assert_eq!(opts.ticket, "TICKET some-base64");
+
+    // --ticket-stdin 时省略位置参数（转换层去读标准输入，这里不测读取本身，
+    // 只测两头的校验）。都不给：转换层拒绝。
+    let cli = Cli::try_parse_from(["yq-app-desktop", "controller"]).unwrap();
+    let err = ControllerOpts::try_from(expect_controller(cli.command)).unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.contains("位置参数") && message.contains("--ticket-stdin"),
+        "error must name both sources, got: {message}"
+    );
+    assert!(matches!(err, AppError::Startup(_)));
+
+    // 都给：同样拒绝。
+    let cli = Cli::try_parse_from(["yq-app-desktop", "controller", "TICKET x", "--ticket-stdin"])
+        .unwrap();
+    let err = ControllerOpts::try_from(expect_controller(cli.command)).unwrap_err();
+    assert!(matches!(err, AppError::Startup(_)));
 }
 
 #[test]
@@ -67,10 +82,7 @@ fn controller_flags_set_to_true_and_convert() {
         "--no-pin",
         "--exit-after-first-frame",
     ]);
-    let Command::Controller(args) = cli.command else {
-        panic!("expected the controller subcommand");
-    };
-    let opts = yq_app_desktop::ControllerOpts::from(args);
+    let opts = ControllerOpts::try_from(expect_controller(cli.command)).unwrap();
     assert_eq!(opts.ticket, "TICKET x");
     assert!(opts.no_pin);
     assert!(opts.exit_after_first_frame);
@@ -137,7 +149,7 @@ fn an_unknown_auto_accept_value_is_rejected_with_an_explanation() {
 #[test]
 fn the_controller_asks_for_control_by_default_and_view_is_an_option() {
     let cli = Cli::parse_from(["yq-app-desktop", "controller", "TICKET some-base64"]);
-    let opts = ControllerOpts::from(expect_controller(cli.command));
+    let opts = ControllerOpts::try_from(expect_controller(cli.command)).unwrap();
     assert_eq!(opts.permission, yq_core::protocol::permission::CONTROL);
 
     let cli = Cli::parse_from([
@@ -147,7 +159,7 @@ fn the_controller_asks_for_control_by_default_and_view_is_an_option() {
         "view",
         "TICKET some-base64",
     ]);
-    let opts = ControllerOpts::from(expect_controller(cli.command));
+    let opts = ControllerOpts::try_from(expect_controller(cli.command)).unwrap();
     assert_eq!(opts.permission, yq_core::protocol::permission::VIEW);
 
     let odd = Cli::try_parse_from(["yq-app-desktop", "controller", "--permission", "root", "T"]);
