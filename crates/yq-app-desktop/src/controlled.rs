@@ -395,11 +395,24 @@ async fn flow(
     // 在途媒体构建：等待连接期间就把捕获和编码器建好（见
     // [`PendingBuild::start`]），任何退出路径由它的 Drop 中止。
     let mut build = PendingBuild(None);
+    // 本机要串流的画面（两处接受回合共用同一份）。
+    let offer = VideoOffer {
+        display: DisplayInfo {
+            display_id: opts.display,
+            width: opts.width,
+            height: opts.height,
+        },
+        codec: Codec::H264,
+        width: opts.width,
+        height: opts.height,
+    };
     loop {
-        // 接受门（Task 9）：「允许他人远程协助」关着时循环等待、不接受。
-        // 等开关翻回、界面退出或按钮请求；「重新生成」关着也照换（票据行
-        // 是本机随时可看的，令牌照记账），「断开」无会话可断。媒体构建在
-        // 门后起步：关着的机器不白占一路采集。
+        // 接受门（Task 9）：「允许他人远程协助」关着时不跑真正的阶梯，但
+        // 接受回合照跑、带着 busy = true（评审 S1）：quinn 会把没人 accept
+        // 的连接排队，开关一开最老的那条还悄悄跑一遍阶梯——关着的门要把
+        // 进来的每个对端当场答掉（Busy）并收线，阶梯与提示都不跑。「重新
+        // 生成」关着也照换（票据行是本机随时可看的，令牌照记账），「断
+        // 开」无会话可断。媒体构建仍在门后起步：关着的机器不白占一路采集。
         if !*allow_rx.borrow_and_update() {
             tokio::select! {
                 _ = gone.changed() => return Ok(()),
@@ -413,6 +426,21 @@ async fn flow(
                     None => return Ok(()),
                 },
                 _ = allow_rx.changed() => {}
+                // 关门期间的接受回合：核心在 Hello 之后立刻回 Busy 并收
+                // 线；回合出错只记日志，循环继续等。
+                result = accept_round(
+                    &opts,
+                    &node,
+                    offer.clone(),
+                    &window,
+                    &prompt_rx,
+                    &ladder,
+                    true,
+                ) => {
+                    if let Err(reason) = result {
+                        tracing::warn!(reason = %reason, "关门期间的接受回合出错，继续等待");
+                    }
+                }
             }
             continue;
         }
@@ -437,16 +465,6 @@ async fn flow(
         };
 
         // 接受一轮回合：永远停在 accept_round 里或会话等待里，绝不空转。
-        let offer = VideoOffer {
-            display: DisplayInfo {
-                display_id: opts.display,
-                width: opts.width,
-                height: opts.height,
-            },
-            codec: Codec::H264,
-            width: opts.width,
-            height: opts.height,
-        };
         let outcome = tokio::select! {
             _ = gone.changed() => return Ok(()),
             request = requests_rx.recv() => match request {
@@ -460,7 +478,15 @@ async fn flow(
                 // 请求通道关了 = 界面线程没了；gone 分支随后也会触发。
                 None => return Ok(()),
             },
-            result = accept_round(&opts, &node, offer, &window, &prompt_rx, &ladder) => result,
+            result = accept_round(
+                &opts,
+                &node,
+                offer.clone(),
+                &window,
+                &prompt_rx,
+                &ladder,
+                false,
+            ) => result,
         };
         // 授权回合结束（任何结果）都把提示收起来：set_prompting 走 dispatch，
         // 在运行时线程上调没问题。
@@ -569,7 +595,9 @@ struct LadderDeps {
 /// 一轮接受连接（Task 9 起走核心的授权阶梯）：默认装配把三源钩子交给
 /// 阶梯——可信名单/会话宽限先放，验证码挑战次之，都没命中才弹窗；基准
 /// 与测试的 `auto_accept` 用「票据档 + 恒答提示档」表达（评审 F1：令牌
-/// 仍是硬条件，见 `auth_ui::auto_accept_hooks`）。`announce_features` 传
+/// 仍是硬条件，见 `auth_ui::auto_accept_hooks`）。`busy` 为真时核心在
+/// Hello 之后立刻回 Busy 并收线（接受门关着时的应客回合，评审 S1——
+/// 阶梯与提示都不跑，钩子只是形参）。`announce_features` 传
 /// [`our_features`]——计划 2A 不加特性位，恒为 0。
 async fn accept_round(
     opts: &ControlledOpts,
@@ -578,6 +606,7 @@ async fn accept_round(
     window: &MainWindowHandle,
     prompt_rx: &PromptAnswers,
     ladder: &LadderDeps,
+    busy: bool,
 ) -> Result<AcceptOutcome, AcceptError> {
     let hooks = match opts.auto_accept {
         // 基准与测试：自动允许所请求的权限（装配在 auth_ui::auto_accept_hooks）。
@@ -600,7 +629,7 @@ async fn accept_round(
     accept_controller_auth(
         node,
         offer,
-        false,
+        busy,
         ladder.tokens.clone(),
         hooks,
         our_features(),
