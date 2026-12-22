@@ -300,8 +300,9 @@ fn window_exclusion_skipped(report: &Report) -> Option<String> {
 /// `frame_interval_ms` median (1000 / median) must reach `min_fps`.
 /// Every missed threshold yields one explanatory line; a missing stage
 /// counts as a miss too, and so does a run the report says was measured
-/// without the display held on, with nothing pacing the compositor, or
-/// without the controller's window cloaked.
+/// without the display held on, with nothing pacing the compositor,
+/// without the controller's window cloaked, or started with
+/// `--no-window-exclusion`.
 pub fn check_stream(report: &Report, t: &BenchThresholds) -> Result<(), Vec<String>> {
     let mut misses = Vec::new();
 

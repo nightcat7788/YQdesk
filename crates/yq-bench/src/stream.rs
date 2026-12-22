@@ -116,7 +116,8 @@ pub struct StreamOpts {
     pub skip_quiet_window: bool,
 }
 
-/// Runs one `stream` measurement: waits for the quiet window unless
+/// Runs one `stream` measurement — or, with `no_window_exclusion`, a look
+/// run that is never a measurement: waits for the quiet window unless
 /// skipped, spawns the two child roles, waits for both under a hard cap,
 /// reassembles the controller's report into the final stream report and
 /// writes it to `opts.out`. No printing (the caller owns the table).

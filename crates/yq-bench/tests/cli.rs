@@ -445,3 +445,31 @@ fn the_cap4_gate_needs_at_least_twenty_seconds() {
     };
     assert!(yq_bench::validate_stream(&StreamOpts::from(args)).is_ok());
 }
+
+/// `--no-window-exclusion` with `--impaired` is rejected with the reason;
+/// the clean two-process combination is accepted.
+#[test]
+fn no_window_exclusion_with_impaired_is_rejected() {
+    let cli = Cli::parse_from([
+        "yq-bench",
+        "stream",
+        "--impaired",
+        "loss2",
+        "--no-window-exclusion",
+    ]);
+    let Command::Stream(args) = cli.command else {
+        panic!("the stream subcommand should parse into Command::Stream");
+    };
+    let opts = StreamOpts::from(args);
+    let err = yq_bench::validate_stream(&opts).unwrap_err();
+    assert!(
+        err.contains("--no-window-exclusion") && err.contains("--impaired"),
+        "the rejection names both flags and the reason: {err}"
+    );
+
+    let cli = Cli::parse_from(["yq-bench", "stream", "--no-window-exclusion"]);
+    let Command::Stream(args) = cli.command else {
+        panic!("the stream subcommand should parse into Command::Stream");
+    };
+    assert!(yq_bench::validate_stream(&StreamOpts::from(args)).is_ok());
+}
