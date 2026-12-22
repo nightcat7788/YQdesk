@@ -21,9 +21,11 @@
 //! More than two channels are downmixed by averaging the channel pairs
 //! (even channels left, odd channels right), mono is duplicated to stereo,
 //! float32 converts to s16, and a mix rate other than 48 kHz is resampled
-//! linearly - the same conversion discipline the receiver side uses - so
-//! every chunk leaves this module at 48 kHz stereo, the chain's operating
-//! format.
+//! linearly - statefully across packets, so a device period whose sample
+//! count does not divide into whole chunks carries its sub-frame remainder
+//! into the next packet instead of truncating it (which would compress
+//! time cumulatively). Every chunk leaves this module at 48 kHz stereo,
+//! the chain's operating format.
 //!
 //! Threading: WASAPI's event wait and buffer calls block, so they live on a
 //! dedicated worker thread; `next_chunk` only receives from a bounded
@@ -42,7 +44,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, IAudioCaptureClient,
@@ -107,6 +109,80 @@ pub(crate) fn wasapi_error(context: &str, err: windows::core::Error) -> Platform
         PlatformError::DeviceLost(format!("{context}: {err}"))
     } else {
         PlatformError::Other(format!("{context}: {err}"))
+    }
+}
+
+/// An auto-reset event the audio clients wait on, closed on drop: a capture
+/// rebuild makes a new one per cycle and a sink per construction, so the
+/// kernel handle must not outlive its owner.
+pub(crate) struct EventHandle(HANDLE);
+
+impl EventHandle {
+    /// Creates the auto-reset event: one wait-release per signal.
+    pub(crate) fn new_auto_reset() -> windows::core::Result<Self> {
+        // SAFETY: plain event creation, no pointers in.
+        Ok(Self(unsafe { CreateEventW(None, false, false, None)? }))
+    }
+
+    /// The raw handle for the client's `SetEventHandle`.
+    pub(crate) fn raw(&self) -> HANDLE {
+        self.0
+    }
+
+    /// Waits up to `ms`; both the signal and the timeout continue into the
+    /// caller's pump, so the wake reason is ignored.
+    pub(crate) fn wait(&self, ms: u32) {
+        // SAFETY: a plain wait on the auto-reset event this type owns.
+        unsafe {
+            WaitForSingleObject(self.0, ms);
+        }
+    }
+}
+
+impl Drop for EventHandle {
+    fn drop(&mut self) {
+        // Best effort: a once-closed handle has nothing left to close.
+        // SAFETY: closes the event this type created and owns, once.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// A mix format WASAPI allocated with `GetMixFormat`, freed with
+/// `CoTaskMemFree` on drop: the setup calls after it
+/// (`SetEventHandle`/`Initialize`/`GetService`/...) have their own failure
+/// paths, and a leak there would repeat once per rebuild under the device
+/// backoff.
+pub(crate) struct MixFormat(*mut WAVEFORMATEX);
+
+impl MixFormat {
+    /// Wraps the pointer `GetMixFormat` handed over.
+    pub(crate) fn new(fmt: *mut WAVEFORMATEX) -> Self {
+        Self(fmt)
+    }
+
+    /// The mix format's rate and channel count, or `None` when it is not
+    /// IEEE float32 (see [`mix_format_info`]).
+    pub(crate) fn info(&self) -> Option<(u32, usize)> {
+        mix_format_info(self.0)
+    }
+
+    /// The raw pointer for the client's `Initialize` (it copies what it
+    /// needs; the allocation stays owned here and is freed when the guard
+    /// leaves scope).
+    pub(crate) fn as_ptr(&self) -> *mut WAVEFORMATEX {
+        self.0
+    }
+}
+
+impl Drop for MixFormat {
+    fn drop(&mut self) {
+        // SAFETY: frees the CoTaskMem allocation `GetMixFormat` handed
+        // over, exactly once.
+        unsafe {
+            CoTaskMemFree(Some(self.0.cast()));
+        }
     }
 }
 
@@ -237,7 +313,7 @@ struct CaptureEngine {
     enumerator: windows::Win32::Media::Audio::IMMDeviceEnumerator,
     client: IAudioClient,
     capture: IAudioCaptureClient,
-    event: HANDLE,
+    event: EventHandle,
     /// The mix format's rate and channel count the engine was built on.
     mix_rate: u32,
     mix_channels: usize,
@@ -285,19 +361,21 @@ impl CaptureEngine {
                 .map_err(|err| wasapi_error("loopback capture default endpoint", err))?
         };
         // SAFETY: a read on the device; the id string is a CoTaskMem
-        // allocation freed right below.
+        // allocation freed right below - on the UTF-16 failure path too,
+        // so a rebuild loop cannot leak it.
         let id = unsafe {
             device
                 .GetId()
                 .map_err(|err| wasapi_error("loopback capture device id", err))?
         };
         // SAFETY: reads the NUL-terminated wide id WASAPI just handed over.
-        let device_id = unsafe { id.to_string() }
-            .map_err(|err| PlatformError::Other(format!("loopback capture device id: {err}")))?;
+        let id_string = unsafe { id.to_string() };
         // SAFETY: frees the same CoTaskMem allocation.
         unsafe {
             CoTaskMemFree(Some(id.0.cast()));
         }
+        let device_id = id_string
+            .map_err(|err| PlatformError::Other(format!("loopback capture device id: {err}")))?;
         // SAFETY: activates the client interface on the device; the
         // activation parameters are null (defaults).
         let client: IAudioClient = unsafe {
@@ -305,36 +383,30 @@ impl CaptureEngine {
                 .Activate(CLSCTX_ALL, Some(ptr::null()))
                 .map_err(|err| wasapi_error("loopback capture activate", err))?
         };
-        // SAFETY: a read on the client; the format is a CoTaskMem
-        // allocation freed on every return path below.
-        let fmt = unsafe {
+        // The guard frees the format on every path below - the setup calls'
+        // failure modes would otherwise leak it once per rebuild.
+        let fmt = MixFormat::new(unsafe {
             client
                 .GetMixFormat()
                 .map_err(|err| wasapi_error("loopback capture mix format", err))?
-        };
-        let Some((mix_rate, mix_channels)) = mix_format_info(fmt) else {
-            // SAFETY: frees the format allocation read above.
-            unsafe {
-                CoTaskMemFree(Some(fmt.cast()));
-            }
+        });
+        let Some((mix_rate, mix_channels)) = fmt.info() else {
             return Err(PlatformError::Unsupported(
                 "loopback capture: the mix format is not IEEE float32".into(),
             ));
         };
-        // SAFETY: creates the auto-reset event the client waits on: one
-        // pump per signal.
-        let event = unsafe {
-            CreateEventW(None, false, false, None)
-                .map_err(|err| wasapi_error("loopback capture event", err))?
-        };
+        // Auto-reset event: one pump per signal (owned, closed on drop).
+        let event = EventHandle::new_auto_reset()
+            .map_err(|err| wasapi_error("loopback capture event", err))?;
         // SAFETY: EVENTCALLBACK demands the handle before Initialize.
         unsafe {
             client
-                .SetEventHandle(event)
+                .SetEventHandle(event.raw())
                 .map_err(|err| wasapi_error("loopback capture event handle", err))?;
         }
         // SAFETY: configures the shared-mode loopback client with the mix
-        // format WASAPI itself handed over (still owned, freed below).
+        // format WASAPI itself handed over (owned by the guard until the
+        // guard's scope ends).
         unsafe {
             client
                 .Initialize(
@@ -342,7 +414,7 @@ impl CaptureEngine {
                     AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                     CAPTURE_BUFFER_HNS,
                     0,
-                    fmt,
+                    fmt.as_ptr(),
                     None,
                 )
                 .map_err(|err| wasapi_error("loopback capture initialize", err))?;
@@ -354,11 +426,6 @@ impl CaptureEngine {
                 .GetService()
                 .map_err(|err| wasapi_error("loopback capture client service", err))?
         };
-        // SAFETY: frees the format allocation; Initialize has copied what
-        // it needs.
-        unsafe {
-            CoTaskMemFree(Some(fmt.cast()));
-        }
         // SAFETY: starts the initialized loopback client.
         unsafe {
             client
@@ -380,8 +447,9 @@ impl CaptureEngine {
     /// built (a cheap two-call poll, run once per pump iteration).
     fn default_device_changed(&self) -> Result<bool, PlatformError> {
         // SAFETY: reads on the enumerator; the id string is a CoTaskMem
-        // allocation freed right below (`PWSTR::to_string` is itself
-        // unsafe, but the nested call needs no extra block here).
+        // allocation freed right below - on the UTF-16 failure path too
+        // (`PWSTR::to_string` is itself unsafe, but the nested call needs
+        // no extra block here).
         unsafe {
             let device = self
                 .enumerator
@@ -390,10 +458,11 @@ impl CaptureEngine {
             let id = device
                 .GetId()
                 .map_err(|err| wasapi_error("loopback capture device poll", err))?;
-            let current = id.to_string().map_err(|err| {
+            let id_string = id.to_string();
+            CoTaskMemFree(Some(id.0.cast()));
+            let current = id_string.map_err(|err| {
                 PlatformError::Other(format!("loopback capture device poll: {err}"))
             })?;
-            CoTaskMemFree(Some(id.0.cast()));
             Ok(current != self.device_id)
         }
     }
@@ -443,15 +512,9 @@ impl CaptureEngine {
             unsafe {
                 self.capture.ReleaseBuffer(frames)?;
             }
-            let mut s16: Vec<i16> = stereo.iter().map(|&f| float_to_s16(f)).collect();
-            if self.mix_rate != TARGET_SAMPLE_RATE {
-                s16 = resample_linear(
-                    &s16,
-                    TARGET_CHANNELS as usize,
-                    self.mix_rate,
-                    TARGET_SAMPLE_RATE,
-                );
-            }
+            // The packet arrives at the mix rate; the accumulator resamples
+            // across packets so a sub-frame remainder is never lost.
+            let s16: Vec<i16> = stereo.iter().map(|&f| float_to_s16(f)).collect();
             acc.offer(&s16, silent_packet, packet_stamp);
             while let Some(chunk) = acc.take_frame(packet_stamp) {
                 match tx.try_send(chunk) {
@@ -469,33 +532,95 @@ impl CaptureEngine {
     }
 }
 
-/// Collects converted samples into exact [`FRAME_SAMPLES`] chunks. Each
-/// chunk is stamped with the `GetBuffer` moment of the packet that carried
-/// its first sample; its `silent` flag is the AND of every packet that
-/// contributed (one audible packet makes the chunk audible).
-#[derive(Default)]
+/// Collects converted stereo s16 samples at the mix rate and turns them
+/// into exact [`FRAME_SAMPLES`] chunks at 48 kHz. Each chunk is stamped
+/// with the `GetBuffer` moment of the packet that carried its first
+/// sample; its `silent` flag is the AND of every packet that contributed,
+/// starting from set (only silence heard so far means a silent chunk) -
+/// one audible packet makes the chunk audible.
+///
+/// The resampler is stateful across packets: output frame `out_index`
+/// sits at global input position `out_index * mix_rate / 48_000`, with the
+/// integer part picking buffered neighbours and the remainder (kept
+/// before the division) as the interpolation fraction. A device period
+/// whose sample count does not divide into whole 20 ms chunks therefore
+/// carries its sub-frame remainder into the next packet instead of being
+/// truncated per packet - which would compress time cumulatively on a
+/// non-48 kHz device. Consumed input frames are trimmed behind the next
+/// output's position, so the buffer stays bounded at a few hundred
+/// samples.
 struct FrameAccumulator {
-    pending: Vec<i16>,
+    mix_rate: u32,
+    /// Stereo s16 samples at the mix rate, oldest first.
+    pending_mix: Vec<i16>,
+    /// The global input frame index of `pending_mix[0]`.
+    base_in: u64,
+    /// The global output frame index (at 48 kHz) of the next sample.
+    out_index: u64,
+    /// Stereo s16 samples at 48 kHz, awaiting a full chunk.
+    pending_48k: Vec<i16>,
     stamp_ns: Option<u64>,
     silent: bool,
 }
 
 impl FrameAccumulator {
+    fn new(mix_rate: u32) -> Self {
+        Self {
+            mix_rate: mix_rate.max(1),
+            pending_mix: Vec::new(),
+            base_in: 0,
+            out_index: 0,
+            pending_48k: Vec::new(),
+            stamp_ns: None,
+            silent: true,
+        }
+    }
+
     fn offer(&mut self, samples: &[i16], silent_packet: bool, packet_stamp: u64) {
         if self.stamp_ns.is_none() {
             self.stamp_ns = Some(packet_stamp);
         }
         self.silent &= silent_packet;
-        self.pending.extend_from_slice(samples);
+        self.pending_mix.extend_from_slice(samples);
+        // Drain while both neighbours of the next output position are
+        // buffered; the tail frame stays for the next packet.
+        let in_frames = (self.pending_mix.len() / 2) as u64;
+        loop {
+            let num = self.out_index * u64::from(self.mix_rate);
+            let k = num / u64::from(TARGET_SAMPLE_RATE);
+            if k - self.base_in + 1 >= in_frames {
+                break;
+            }
+            let frac =
+                (num % u64::from(TARGET_SAMPLE_RATE)) as f32 / u64::from(TARGET_SAMPLE_RATE) as f32;
+            for c in 0..2 {
+                let x0 = f32::from(self.pending_mix[(k - self.base_in) as usize * 2 + c]);
+                let x1 = f32::from(self.pending_mix[(k - self.base_in + 1) as usize * 2 + c]);
+                self.pending_48k
+                    .push((x0 + (x1 - x0) * frac).round() as i16);
+            }
+            self.out_index += 1;
+        }
+        // Trim consumed input: frames strictly before the next output's
+        // position can never be read again (clamped to what is buffered,
+        // so the `as usize` casts below are always in range).
+        let next_pos = self.out_index * u64::from(self.mix_rate) / u64::from(TARGET_SAMPLE_RATE);
+        let keep_frames =
+            (next_pos - self.base_in).min((self.pending_mix.len() / 2) as u64) as usize;
+        self.pending_mix.drain(..keep_frames * 2);
+        self.base_in += keep_frames as u64;
     }
 
     /// The next complete chunk, or `None` while less than one chunk is
     /// pending. A partial chunk left over at shutdown is dropped.
     fn take_frame(&mut self, fallback_stamp: u64) -> Option<AudioChunk> {
-        if self.pending.len() < FRAME_SAMPLES {
+        if self.pending_48k.len() < FRAME_SAMPLES {
             return None;
         }
-        let samples = self.pending.drain(..FRAME_SAMPLES).collect::<Vec<i16>>();
+        let samples = self
+            .pending_48k
+            .drain(..FRAME_SAMPLES)
+            .collect::<Vec<i16>>();
         let t_ns = self.stamp_ns.take().unwrap_or(fallback_stamp);
         let silent = std::mem::replace(&mut self.silent, true);
         Some(AudioChunk {
@@ -563,14 +688,18 @@ fn worker_loop(
     warned_full: Arc<AtomicBool>,
 ) {
     crate::encoder::ensure_mta();
-    let mut acc = FrameAccumulator::default();
     let mut engine = Some(initial);
+    // Built from the engine's mix rate; rebuilt with every engine so a
+    // device change re-rates the resampler (a partial chunk from the old
+    // device is dropped with it).
+    let mut acc = FrameAccumulator::new(engine.as_ref().map_or(TARGET_SAMPLE_RATE, |e| e.mix_rate));
     let mut next_retry: Option<Instant> = None;
     while !stop.load(Ordering::Relaxed) {
         if engine.is_none() {
             if next_retry.is_none_or(|t| Instant::now() >= t) {
                 match CaptureEngine::build() {
                     Ok(built) => {
+                        acc = FrameAccumulator::new(built.mix_rate);
                         engine = Some(built);
                         next_retry = None;
                     }
@@ -591,10 +720,7 @@ fn worker_loop(
         // The event fires per device period while audio plays; on a silent
         // machine the timeout is the fallback poll that also serves as the
         // stop check's cadence. Either wake continues into the pump.
-        // SAFETY: a plain wait on the auto-reset event the client owns.
-        unsafe {
-            WaitForSingleObject(current.event, EVENT_WAIT_MS);
-        }
+        current.event.wait(EVENT_WAIT_MS);
         match current.default_device_changed() {
             Ok(true) => {
                 // The whole COM set is rebuilt before the next packet.
@@ -761,5 +887,78 @@ mod tests {
         // Identity: 48k -> 48k returns the input untouched.
         let same = resample_linear(&input, 2, 48_000, 48_000);
         assert_eq!(same, input);
+    }
+
+    #[test]
+    fn the_accumulator_resampler_carries_the_remainder_without_drift() {
+        // A 44.1 kHz device feeding 10 ms periods (441 frames per packet):
+        // per-packet truncation would lose a growing fraction of every
+        // packet (up to a whole frame per packet - cumulative time
+        // compression). The stateful resampler instead carries the
+        // remainder, so the deficit against the exact output count stays
+        // at exactly ONE output frame forever - linear interpolation needs
+        // the frame after the last captured one, a constant one-frame
+        // lookahead that never accumulates - and a strictly increasing
+        // ramp stays a strictly increasing ramp across packet boundaries.
+        let mut acc = FrameAccumulator::new(44_100);
+        let packets = 10;
+        let frames_per_packet = 441u64;
+        let mut taken: Vec<i16> = Vec::new();
+        for p in 0..packets {
+            let mut packet = Vec::with_capacity((frames_per_packet * 2) as usize);
+            for j in 0..frames_per_packet {
+                let s = ((p * frames_per_packet + j) * 7) as i16; // in range
+                packet.push(s);
+                packet.push(s);
+            }
+            acc.offer(&packet, false, p + 1);
+            while let Some(chunk) = acc.take_frame(0) {
+                taken.extend_from_slice(&chunk.samples);
+            }
+            let produced = taken.len() / 2 + acc.pending_48k.len() / 2;
+            assert_eq!(
+                produced as u64,
+                480 * (p + 1) - 1,
+                "one output frame of lookahead at any boundary, never cumulative drift"
+            );
+        }
+        // 10 * 441 = 4410 frames in: 4800 frames' worth of time, minus the
+        // constant one-frame lookahead tail that shutdown drops.
+        assert_eq!(
+            taken.len() / 2 + acc.pending_48k.len() / 2,
+            4799,
+            "the shortfall stays at one frame across the whole stream"
+        );
+        for i in 1..taken.len() / 2 {
+            assert!(
+                taken[2 * i] > taken[2 * i - 2],
+                "the left channel stays strictly monotonic across packets"
+            );
+        }
+    }
+
+    #[test]
+    fn the_first_chunk_reports_silence_when_only_silence_arrived() {
+        // The AND-accumulation starts from set: a capture that has only
+        // heard silence reports its first chunk silent (the sender can
+        // then skip the datagram instead of sending zeros).
+        let mut acc = FrameAccumulator::new(48_000);
+        acc.offer(&vec![0i16; 2 * 960 + 4], true, 1);
+        let chunk = acc
+            .take_frame(0)
+            .expect("a full chunk after one silent packet");
+        assert!(chunk.silent, "silence accumulates from a set start");
+        assert!(
+            chunk.samples.iter().all(|&s| s == 0),
+            "the samples are zeros"
+        );
+        // One audible packet makes every chunk it contributed audible.
+        acc.offer(&vec![5_000i16; 2 * 960], false, 2);
+        let mut audible_chunks = 0;
+        while let Some(chunk) = acc.take_frame(0) {
+            assert!(!chunk.silent, "an audible packet makes its chunk audible");
+            audible_chunks += 1;
+        }
+        assert!(audible_chunks >= 1, "the audible packet produced a chunk");
     }
 }

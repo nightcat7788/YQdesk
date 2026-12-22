@@ -14,9 +14,10 @@
 //! accepted within one second is a typed error, never an unbounded wait
 //! (audio never stalls the pipeline it feeds). The client's buffer holds
 //! two 20 ms cycles so a scheduling hiccup between writes never underflows
-//! the device, while the depth actually buffered stays at one cycle -
-//! [`AudioSink::latency_ns`] reports that real padding, not the nominal
-//! buffer size.
+//! the device; the depth actually buffered oscillates between one and two
+//! cycles as each write lands and the device drains it, so
+//! [`AudioSink::latency_ns`] - which reads the real `GetCurrentPadding`
+//! depth, not the nominal buffer size - reports roughly 20 to 40 ms.
 //!
 //! Threading: the `write` calls block on the device's beat by contract
 //! (about one frame per call); the caller runs the sink on its own thread
@@ -27,17 +28,15 @@
 use std::ptr;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, IAudioClient, IAudioRenderClient,
     IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
 };
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use yq_core::platform::{AudioSink, PlatformError};
 use yq_core::protocol::AudioFormat;
 
-use crate::audio_capture::{mix_format_info, mix_to_stereo, resample_linear, wasapi_error};
+use crate::audio_capture::{EventHandle, MixFormat, mix_to_stereo, resample_linear, wasapi_error};
 
 /// The render client's buffer, in hundred-nanosecond units (the i64
 /// `REFERENCE_TIME` `Initialize` takes): two 20 ms cycles, so a scheduling
@@ -106,7 +105,7 @@ fn convert_channels(input: &[f32], in_channels: usize, out_channels: usize) -> V
 pub struct WasapiSink {
     client: IAudioClient,
     render: IAudioRenderClient,
-    event: HANDLE,
+    event: EventHandle,
     /// The mix format's rate and channel count every write converts into.
     mix_rate: u32,
     mix_channels: usize,
@@ -129,8 +128,9 @@ impl WasapiSink {
         crate::encoder::ensure_mta();
         // SAFETY: plain COM construction and allocation handoffs; every
         // HRESULT is checked and mapped onto a typed error, the format
-        // allocation is freed before return, and the interfaces are
-        // released by their RAII wrappers on drop.
+        // allocation is freed on every path by its guard, the event handle
+        // by its owner type, and the interfaces are released by their RAII
+        // wrappers on drop.
         unsafe {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
@@ -141,21 +141,24 @@ impl WasapiSink {
             let client: IAudioClient = device
                 .Activate(CLSCTX_ALL, Some(ptr::null()))
                 .map_err(|err| wasapi_error("sink activate", err))?;
-            let fmt = client
-                .GetMixFormat()
-                .map_err(|err| wasapi_error("sink mix format", err))?;
-            let Some((mix_rate, mix_channels)) = mix_format_info(fmt) else {
-                CoTaskMemFree(Some(fmt.cast()));
+            // The guard frees the format on every path below - the setup
+            // calls' failure modes would otherwise leak it.
+            let fmt = MixFormat::new(
+                client
+                    .GetMixFormat()
+                    .map_err(|err| wasapi_error("sink mix format", err))?,
+            );
+            let Some((mix_rate, mix_channels)) = fmt.info() else {
                 return Err(PlatformError::Unsupported(
                     "sink: the mix format is not IEEE float32".into(),
                 ));
             };
-            // Auto-reset event: one beat per signal.
-            let event = CreateEventW(None, false, false, None)
-                .map_err(|err| wasapi_error("sink event", err))?;
+            // Auto-reset event: one beat per signal (owned, closed on drop).
+            let event =
+                EventHandle::new_auto_reset().map_err(|err| wasapi_error("sink event", err))?;
             // EVENTCALLBACK demands the handle before Initialize.
             client
-                .SetEventHandle(event)
+                .SetEventHandle(event.raw())
                 .map_err(|err| wasapi_error("sink event handle", err))?;
             client
                 .Initialize(
@@ -163,14 +166,13 @@ impl WasapiSink {
                     AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                     SINK_BUFFER_HNS,
                     0,
-                    fmt,
+                    fmt.as_ptr(),
                     None,
                 )
                 .map_err(|err| wasapi_error("sink initialize", err))?;
             let render: IAudioRenderClient = client
                 .GetService()
                 .map_err(|err| wasapi_error("sink render service", err))?;
-            CoTaskMemFree(Some(fmt.cast()));
             let buffer_frames = client
                 .GetBufferSize()
                 .map_err(|err| wasapi_error("sink buffer size", err))?;
@@ -253,16 +255,15 @@ impl AudioSink for WasapiSink {
             // The device event fires per period while the buffer drains;
             // the 20 ms timeout keeps the deadline check honest even when
             // it does not.
-            // SAFETY: a plain wait on the auto-reset event the client owns.
-            unsafe {
-                WaitForSingleObject(self.event, EVENT_WAIT_MS);
-            }
+            self.event.wait(EVENT_WAIT_MS);
         }
     }
 
     /// The sink's real buffered depth, ns: what the device still holds to
-    /// play, read from `GetCurrentPadding` (the nominal buffer size is
-    /// twice this in the steady state - one cycle plays, one cycle ready).
+    /// play, read from `GetCurrentPadding`. The depth oscillates between
+    /// one and two 20 ms cycles as each write lands and the device drains
+    /// it, so expect roughly 20 to 40 ms here; the nominal buffer size is
+    /// two cycles.
     fn latency_ns(&mut self) -> u64 {
         crate::encoder::ensure_mta();
         match unsafe { self.client.GetCurrentPadding() } {
