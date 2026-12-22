@@ -293,10 +293,14 @@ pub enum Incoming {
 }
 
 /// What the controlled side shows its user when a controller knocks:
-/// who is connecting and which permission they asked for.
+/// who is connecting and which permission they asked for. `ticket_ok`
+/// says whether the `Hello` carried one of this process's issued ticket
+/// tokens (the ladder's ticket rung, or the plain entry's exact-token
+/// check) — an in-process fact for the prompt's policy, not wire data.
 pub struct ConnectRequest {
     pub remote: EndpointId,
     pub requested: u8,
+    pub ticket_ok: bool,
 }
 
 /// The local user's answer to a [`ConnectRequest`].
@@ -597,10 +601,12 @@ async fn accept_inner(
             }
         };
 
-    let (capabilities, requested, ladder_grant, ladder_features) = match verdict {
-        Verdict::Accept(capabilities, permission) => (capabilities, permission, None, None),
+    let (capabilities, requested, ticket_ok, ladder_grant, ladder_features) = match verdict {
+        Verdict::Accept(capabilities, permission, ticket_ok) => {
+            (capabilities, permission, ticket_ok, None, None)
+        }
         Verdict::Granted(capabilities, permission, granted, features) => {
-            (capabilities, permission, Some(granted), features)
+            (capabilities, permission, false, Some(granted), features)
         }
         Verdict::Reject(reason) => return Ok(AcceptOutcome::Rejected(reason)),
         Verdict::Busy => return Ok(AcceptOutcome::Busy),
@@ -646,6 +652,7 @@ async fn accept_inner(
                 let request = ConnectRequest {
                     remote: conn.remote_id(),
                     requested,
+                    ticket_ok,
                 };
                 let decision =
                     match tokio::time::timeout(authorize_timeout, authorizer(request)).await {
@@ -729,8 +736,14 @@ async fn accept_inner(
 enum Verdict {
     /// Accept; what happens next is the `Authorizing` + prompt machinery of
     /// `accept_inner` (or, without an authorizer, the requested permission
-    /// as-is).
-    Accept(Capabilities, u8),
+    /// as-is). The bool — `ticket_ok` — says whether the `Hello`'s token was
+    /// one of this process's issued tickets: `true` from the ticket rung
+    /// (and from the plain entry, whose exact-token check already passed),
+    /// `false` from the rung-4 fall-through (nothing proved the pairing).
+    /// It rides into [`ConnectRequest`] so a prompt can hold the line
+    /// "a ticket token is required" (plan 2A's auto-accept, review R1)
+    /// without the ladder itself having to know any policy.
+    Accept(Capabilities, u8, bool),
     /// The ladder itself granted (the trusted list or a correct proof):
     /// `Welcome` goes out directly, with this grant and no `Authorizing`
     /// before it. Carries (capabilities, requested, granted, and the peer's
@@ -807,7 +820,9 @@ async fn hello_verdict(
         return Verdict::Reject(RejectReason::NoCommonCodec);
     }
     match auth {
-        None => Verdict::Accept(capabilities, permission),
+        // The plain entry: the exact-token check above already passed, so
+        // the pairing is proven — `ticket_ok` is true.
+        None => Verdict::Accept(capabilities, permission, true),
         Some(auth) => {
             auth_ladder(
                 conn,
@@ -866,7 +881,7 @@ async fn auth_ladder(
         // A clock before the epoch cannot vouch for any token.
         .unwrap_or(u64::MAX);
     if tokens.valid(hello_token, now_ms) {
-        return Verdict::Accept(capabilities, requested);
+        return Verdict::Accept(capabilities, requested, true);
     }
 
     // Rung 3: the password challenge, this same stream, bounded rounds.
@@ -931,8 +946,10 @@ async fn auth_ladder(
 
     // Rung 4: the prompt (the existing path after the verdict). With no
     // prompt configured the composition is empty — accept_inner refuses
-    // such a peer instead of auto-granting (review round 1, S1).
-    Verdict::Accept(capabilities, requested)
+    // such a peer instead of auto-granting (review round 1, S1). Nothing
+    // above admitted this peer, so `ticket_ok` is false: the prompt is
+    // told no ticket vouched for it (review R1).
+    Verdict::Accept(capabilities, requested, false)
 }
 
 /// Reads messages until a `PasswordProof` arrives. Non-proof messages are

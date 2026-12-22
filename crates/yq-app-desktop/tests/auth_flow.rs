@@ -9,17 +9,23 @@ use std::sync::Arc;
 use std::sync::PoisonError;
 use std::time::Duration;
 
-use iroh::SecretKey;
+use iroh::{EndpointAddr, SecretKey};
 use tempfile::tempdir;
 use tokio::time::timeout;
 
 use yq_app_desktop::auth_ui;
 use yq_core::auth::{GraceTrust, PasswordRecord, RateLimiterState, compute_proof, proof_key};
-use yq_core::protocol::permission;
+use yq_core::protocol::{Capabilities, Codec, RejectReason, our_features, permission};
 use yq_core::settings::{
     AuthStateFile, CodeRefresh, PasswordFile, PasswordStoreFile, TrustedDevices,
 };
+use yq_core::ticket::new_ticket;
 use yq_core::transport::controlled::PasswordAttemptError;
+use yq_core::transport::controlled::{
+    AcceptOutcome, TicketTokens, VideoOffer, accept_controller_auth_within,
+};
+use yq_core::transport::controller::{ConnectError, connect_controller_within};
+use yq_core::transport::{EndpointConfig, build_endpoint};
 
 /// 证明应答测试的 30 s 外界（`auth_handshake` 的 ARGON_BOUND 同值）：debug
 /// 构建的 Argon2id 在忙机器上一次要上秒，这个界只防挂起，不当速度断言。
@@ -393,4 +399,231 @@ async fn trusted_closure_prefers_the_persistent_list() {
     assert_eq!(closure(&reconnecting), Some(permission::CONTROL));
     // 谁都不在：None（去弹窗）。
     assert_eq!(closure(&test_id(11)), None);
+}
+
+// ===========================================================================
+// F1/R1（Task 9 评审）：自动接受（--auto-accept view|control）必须仍然要求
+// 票据令牌——持本机签发的有效票据的控制器拿到自动权限；错令牌与全零令牌
+// （无票）的控制器按 BadToken 拒绝——旧路径 hello_verdict 的可观察行为。
+// ===========================================================================
+
+/// 阶梯回合的外界：只防挂起，不当速度断言。
+const LADDER_BOUND: Duration = Duration::from_secs(15);
+/// 拨号的外界。
+const DIAL_BOUND: Duration = Duration::from_secs(10);
+/// 整条测试的外界。
+const F1_BOUND: Duration = Duration::from_secs(40);
+/// 账本里那张票的有效期。
+const TOKEN_TTL_MS: u64 = 60_000;
+
+/// 被控端要串流的画面（尺寸任意：握手只对编解码器）。
+fn f1_offer() -> VideoOffer {
+    VideoOffer {
+        display: yq_core::protocol::DisplayInfo {
+            display_id: 0,
+            width: 640,
+            height: 480,
+        },
+        codec: Codec::H264,
+        width: 640,
+        height: 480,
+    }
+}
+
+/// 一对回环端点（127.0.0.1:0）：被控端接受、主控端拨号。两个句柄都要活到
+/// 测试结束——最后一个句柄 dropping 会关掉端点和它上面的每条连接。
+async fn f1_ends() -> (
+    yq_core::transport::NodeEndpoint,
+    yq_core::transport::NodeEndpoint,
+) {
+    let controlled = build_endpoint(&EndpointConfig {
+        bind: Some("127.0.0.1:0".parse().expect("测试：解析回环地址")),
+        accept: true,
+        ..Default::default()
+    })
+    .await
+    .expect("测试：绑定被控端");
+    let peer = build_endpoint(&EndpointConfig {
+        bind: Some("127.0.0.1:0".parse().expect("测试：解析回环地址")),
+        ..Default::default()
+    })
+    .await
+    .expect("测试：绑定主控端");
+    (controlled, peer)
+}
+
+/// 自动接受装配的接受回合（注入短外界）。
+async fn f1_accept(
+    controlled: &yq_core::transport::NodeEndpoint,
+    tokens: TicketTokens,
+    wish: u8,
+) -> Result<AcceptOutcome, yq_core::transport::controlled::AcceptError> {
+    accept_controller_auth_within(
+        controlled,
+        f1_offer(),
+        false,
+        tokens,
+        auth_ui::auto_accept_hooks(wish),
+        LADDER_BOUND,
+        LADDER_BOUND,
+        our_features(),
+    )
+    .await
+}
+
+/// 票据路径的拨号（注入短外界）。
+async fn f1_dial_ticket(
+    peer: &yq_core::transport::NodeEndpoint,
+    controlled_addr: EndpointAddr,
+    token: [u8; 32],
+    caps: &Capabilities,
+) -> Result<yq_core::transport::controller::ControllerSession, ConnectError> {
+    let ticket = new_ticket(controlled_addr, token, Duration::from_millis(TOKEN_TTL_MS))
+        .expect("测试：造票据");
+    timeout(
+        DIAL_BOUND,
+        connect_controller_within(
+            peer,
+            &ticket,
+            caps.clone(),
+            permission::CONTROL,
+            None,
+            DIAL_BOUND,
+            DIAL_BOUND,
+            || {},
+            our_features(),
+        ),
+    )
+    .await
+    .expect("票据拨号没有在外界内完成")
+}
+
+/// 无票路径的拨号（`connect_controller_addr` 的 Hello 令牌是全零）。
+async fn f1_dial_addr(
+    peer: &yq_core::transport::NodeEndpoint,
+    controlled_addr: EndpointAddr,
+    caps: &Capabilities,
+) -> Result<yq_core::transport::controller::ControllerSession, ConnectError> {
+    timeout(
+        DIAL_BOUND,
+        yq_core::transport::controller::connect_controller_addr(
+            peer,
+            &controlled_addr,
+            caps.clone(),
+            permission::CONTROL,
+            None,
+            None,
+            || {},
+            our_features(),
+        ),
+    )
+    .await
+    .expect("无票拨号没有在外界内完成")
+}
+
+/// 自动接受只认票据（评审 F1/R1）：Control 档给持有效票据的对端 CONTROL、
+/// View 档给 VIEW；错令牌与全零令牌（无票的地址路径）一律按 BadToken
+/// 拒绝——被控端的接受回合同样按拒绝收尾。
+#[tokio::test]
+async fn auto_accept_grants_only_with_a_ticket() {
+    tokio::time::timeout(F1_BOUND, async {
+        let (controlled, peer) = f1_ends().await;
+        let caps = Capabilities {
+            codecs: vec![Codec::H264.as_u8()],
+            max_width: 3840,
+            max_height: 2160,
+        };
+        // 本机签发过的令牌：账本里只有它；「错令牌」是另一个谁都没签过的。
+        let valid_token = [7u8; 32];
+        let wrong_token = [9u8; 32];
+        let tokens = TicketTokens::default();
+        tokens.insert(valid_token, now_unix_ms() + TOKEN_TTL_MS);
+
+        // —— 一、Control 档：有效票据 → CONTROL。——
+        let accept = {
+            let controlled = controlled.clone();
+            let tokens = tokens.clone();
+            tokio::spawn(async move { f1_accept(&controlled, tokens, permission::CONTROL).await })
+        };
+        let session = f1_dial_ticket(&peer, controlled.addr.clone(), valid_token, &caps)
+            .await
+            .expect("测试：有效票据的连接失败");
+        assert_eq!(
+            session.permission(),
+            permission::CONTROL,
+            "自动接受必须给持有效票据的对端 CONTROL"
+        );
+        let outcome = accept
+            .await
+            .expect("测试：接受任务panic了")
+            .expect("测试：接受回合失败");
+        assert!(
+            matches!(outcome, AcceptOutcome::Session(_)),
+            "有效票据的接受必须是会话，实际 {outcome:?}"
+        );
+
+        // —— 二、View 档：有效票据 → VIEW（镜像）。——
+        let accept = {
+            let controlled = controlled.clone();
+            let tokens = tokens.clone();
+            tokio::spawn(async move { f1_accept(&controlled, tokens, permission::VIEW).await })
+        };
+        let session = f1_dial_ticket(&peer, controlled.addr.clone(), valid_token, &caps)
+            .await
+            .expect("测试：有效票据的连接失败");
+        assert_eq!(
+            session.permission(),
+            permission::VIEW,
+            "View 档的自动接受必须只给 VIEW"
+        );
+        let outcome = accept
+            .await
+            .expect("测试：接受任务panic了")
+            .expect("测试：接受回合失败");
+        assert!(
+            matches!(outcome, AcceptOutcome::Session(_)),
+            "有效票据的接受必须是会话，实际 {outcome:?}"
+        );
+
+        // —— 三、错令牌：BadToken 拒绝。——
+        let accept = {
+            let controlled = controlled.clone();
+            let tokens = tokens.clone();
+            tokio::spawn(async move { f1_accept(&controlled, tokens, permission::CONTROL).await })
+        };
+        let dial = f1_dial_ticket(&peer, controlled.addr.clone(), wrong_token, &caps).await;
+        assert!(
+            matches!(dial, Err(ConnectError::Rejected(RejectReason::BadToken))),
+            "错令牌的控制器必须按 BadToken 被拒，实际 {dial:?}"
+        );
+        let outcome = accept
+            .await
+            .expect("测试：接受任务panic了")
+            .expect("测试：接受回合失败");
+        assert!(
+            matches!(outcome, AcceptOutcome::Rejected(RejectReason::BadToken)),
+            "被控端对错令牌的接受必须按 BadToken 拒绝收尾，实际 {outcome:?}"
+        );
+
+        // —— 四、全零令牌（无票的地址路径）：BadToken 拒绝。——
+        let accept = {
+            let controlled = controlled.clone();
+            tokio::spawn(async move { f1_accept(&controlled, tokens, permission::CONTROL).await })
+        };
+        let dial = f1_dial_addr(&peer, controlled.addr.clone(), &caps).await;
+        assert!(
+            matches!(dial, Err(ConnectError::Rejected(RejectReason::BadToken))),
+            "无票的控制器必须按 BadToken 被拒，实际 {dial:?}"
+        );
+        let outcome = accept
+            .await
+            .expect("测试：接受任务panic了")
+            .expect("测试：接受回合失败");
+        assert!(
+            matches!(outcome, AcceptOutcome::Rejected(RejectReason::BadToken)),
+            "被控端对无票对端的接受必须按 BadToken 拒绝收尾，实际 {outcome:?}"
+        );
+    })
+    .await
+    .expect("F1 回归测试没有在外界内完成");
 }

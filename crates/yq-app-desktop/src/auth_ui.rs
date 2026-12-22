@@ -18,8 +18,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use iroh::EndpointId;
 
 use yq_core::auth::{GraceTrust, PasswordRecord, RateLimiterState, verify_proof};
+use yq_core::protocol::RejectReason;
 use yq_core::settings::{AuthStateFile, CodeRefresh, TrustedDevices};
-use yq_core::transport::controlled::{PasswordAttemptError, PasswordVerifier};
+use yq_core::transport::controlled::{
+    AuthHooks, ConnectRequest, Decision, PasswordAttemptError, PasswordVerifier,
+};
 use yq_core::transport::controller::PasswordInput;
 
 use crate::AppError;
@@ -280,5 +283,38 @@ pub fn rotate_temp_code(
             state.rotation_unix_ms.store(now_unix_ms, Ordering::Relaxed);
             Ok(())
         }
+    }
+}
+
+/// 阶梯钩子三件里 trusted 闭包的类型（核心 `AuthHooks::trusted` 同型）。
+#[allow(clippy::type_complexity)]
+type TrustedFn = Arc<dyn Fn(&EndpointId) -> Option<u8> + Send + Sync>;
+
+/// 自动接受模式（`--auto-accept view|control`）的阶梯钩子装配（Task 9
+/// 评审 F1/R1）：一张本机签发的有效票据仍是硬条件——
+///
+/// - 第一档恒不认人：自动接受不认身份，谁都不直接放行；
+/// - 第三档不设（`password: None`）：令牌不是验证码，不给任何挑战；
+/// - 提示档恒答（核心把「票据档是否接住」随 `ConnectRequest::ticket_ok`
+///   递给提示）：持本机未过期令牌的对端按 `wish` 拿自动权限（授予仍经
+///   核心的 `clamp_grant`，与旧的 `Decision::Allow` 同一钳制）；没带着
+///   （或带着错的、全零的）令牌的对端按 `BadToken` 拒绝——旧
+///   `accept_controller_with` 路径 hello_verdict 的可观察行为原样。
+///
+/// 敢走进 `--auto-accept` 的机器本来就是无人值守的：它的唯一凭据就是那张
+/// 挂出去的票。
+pub fn auto_accept_hooks(wish: u8) -> AuthHooks {
+    AuthHooks {
+        trusted: Arc::new(|_: &EndpointId| None) as TrustedFn,
+        password: None,
+        prompt: Some(Box::new(move |request: ConnectRequest| {
+            Box::pin(async move {
+                if request.ticket_ok {
+                    Decision::Allow(wish)
+                } else {
+                    Decision::Reject(RejectReason::BadToken)
+                }
+            }) as std::pin::Pin<Box<dyn std::future::Future<Output = Decision> + Send>>
+        })),
     }
 }

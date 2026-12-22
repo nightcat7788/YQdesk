@@ -568,8 +568,8 @@ struct LadderDeps {
 
 /// 一轮接受连接（Task 9 起走核心的授权阶梯）：默认装配把三源钩子交给
 /// 阶梯——可信名单/会话宽限先放，验证码挑战次之，都没命中才弹窗；基准
-/// 与测试的 `auto_accept` 用「恒信任」的第一档表达（授予的权限与旧的
-/// `Decision::Allow` 同一钳制）。`announce_features` 传
+/// 与测试的 `auto_accept` 用「票据档 + 恒答提示档」表达（评审 F1：令牌
+/// 仍是硬条件，见 `auth_ui::auto_accept_hooks`）。`announce_features` 传
 /// [`our_features`]——计划 2A 不加特性位，恒为 0。
 async fn accept_round(
     opts: &ControlledOpts,
@@ -580,19 +580,10 @@ async fn accept_round(
     ladder: &LadderDeps,
 ) -> Result<AcceptOutcome, AcceptError> {
     let hooks = match opts.auto_accept {
-        // 基准与测试：自动允许所请求的权限（第一档钳到请求，与旧的
-        // Allow(requested) 一致；trusted 命中后其余档位都走不到，空着）。
-        AutoAccept::Control => AuthHooks {
-            trusted: Arc::new(|_: &iroh::EndpointId| Some(permission::CONTROL)) as TrustedFn,
-            password: None,
-            prompt: None,
-        },
+        // 基准与测试：自动允许所请求的权限（装配在 auth_ui::auto_accept_hooks）。
+        AutoAccept::Control => auth_ui::auto_accept_hooks(permission::CONTROL),
         // 基准与测试：自动只允许观看。
-        AutoAccept::View => AuthHooks {
-            trusted: Arc::new(|_: &iroh::EndpointId| Some(permission::VIEW)) as TrustedFn,
-            password: None,
-            prompt: None,
-        },
+        AutoAccept::View => auth_ui::auto_accept_hooks(permission::VIEW),
         // 默认：三源全接。回调要求 'static，窗口句柄和接收端都按值搬进去。
         AutoAccept::Off => {
             let window = window.clone();
