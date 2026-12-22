@@ -3,6 +3,7 @@
 //! Everything in here is the wire format. Changes are protocol changes:
 //! constants and variant numbers are append-only, layouts are frozen.
 
+pub mod audio;
 pub mod control;
 pub mod features;
 pub mod frame;
@@ -10,6 +11,7 @@ pub mod input;
 pub mod stream;
 pub mod wire;
 
+pub use audio::{AUDIO_CODEC_OPUS, AudioFormat};
 pub use control::{
     CONTROL_MAX_LEN, Capabilities, ControlMessage, ControlReadError, DisplayInfo, ReceiverReport,
     RejectReason, SenderStats, decode_control, encode_control, read_control, write_control,
