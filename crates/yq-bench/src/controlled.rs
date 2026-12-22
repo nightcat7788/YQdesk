@@ -408,7 +408,10 @@ async fn run_rounds(node: &NodeEndpoint, args: &ControlledArgs) -> Result<(), St
                 codec: Codec::H264,
                 bitrate_kbps,
                 keyframe_interval: 120,
-                max_fps: 0,
+                // `--fps-cap`：与进程内损伤路径同一处生效——经
+                // SenderConfig.max_fps 交给采集线程的节拍器；媒体构建
+                // 不设帧率。0 是不设限（两进程场景的默认）。
+                max_fps: args.fps_cap,
                 adapt: false,
                 rebuild_shrinks_frames: true,
             },
