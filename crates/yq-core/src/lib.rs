@@ -1,5 +1,6 @@
 //! YQdesk core: wire protocol, tickets, and session state shared by every crate.
 
+pub mod audio;
 pub mod clipboard;
 pub mod clock;
 pub mod input;
