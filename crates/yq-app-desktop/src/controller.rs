@@ -948,7 +948,11 @@ fn build_ui(
     let weak = window.component();
     window.on_close_window(move || {
         if let Some(ui) = weak.upgrade() {
-            let _ = ui.hide();
+            // 藏不起来就是用户点了 ✕ 没有任何反应：记一句（与 show 的失败
+            // 同款），不致命——收尾路径自己还会再藏一次。
+            if let Err(error) = ui.hide() {
+                tracing::warn!(error = %error, "串流窗口藏不起来：关闭按钮没有生效");
+            }
         }
     });
 

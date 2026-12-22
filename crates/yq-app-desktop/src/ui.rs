@@ -334,8 +334,10 @@ pub struct StreamWindowHandle {
 }
 
 /// 串流窗口标题条的逻辑高度（`Theme.stream-strip-height` 的 40px；.slint
-/// 那边同值，两处要保持一致）。`set_physical_size` 用它在窗口化模式下把
-/// 窗口加高一条，画面才保得住自己的尺寸。
+/// 那边同值，两处要保持一致——stream_window.slint 把 Theme 导出进了生成
+/// API，`tests/ui_stream_headless.rs` 读回编译后的 token 钉住这一条）。
+/// `set_physical_size` 用它在窗口化模式下把窗口加高一条，画面才保得住
+/// 自己的尺寸。
 pub const STREAM_STRIP_HEIGHT_LOGICAL: f32 = 40.0;
 
 impl StreamWindowHandle {

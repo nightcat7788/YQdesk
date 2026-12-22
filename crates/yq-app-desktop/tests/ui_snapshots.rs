@@ -17,12 +17,17 @@ use std::rc::Rc;
 use slint::{ComponentHandle as _, platform::software_renderer::MinimalSoftwareWindow};
 
 use yq_app_desktop::controller::center_items;
-use yq_app_desktop::ui::{DeviceItem, MainWindowHandle, StreamWindow};
+// 标题条高度的断言区域取 ui.rs 的常量（与 Theme 的 token 由一条测试钉住），
+// 不再有第三处 40。
+use yq_app_desktop::ui::{DeviceItem, MainWindowHandle, STREAM_STRIP_HEIGHT_LOGICAL, StreamWindow};
 
 use snapshots::{
     HEIGHT, WIDTH, buffers_equal, count_color, count_color_in, last_window, on_ui_thread, render,
     save_png, snapshot_dir,
 };
+
+/// 标题条高度的整型形式（断言区域的像素界）。
+const STRIP_H: u32 = STREAM_STRIP_HEIGHT_LOGICAL as u32;
 
 /// 主题里的主色蓝（#3370FF）、窗口底色（#F5F6F8）、提示条底（#E8F3FF），
 /// 断言直接引用同一组值。
@@ -449,17 +454,17 @@ fn the_stream_strip_is_drawn_windowed_and_overlays_fullscreen() {
         let image = render(&window);
         save("stream-windowed.png", &image);
         // 顶部 40px 是标题条：条底色成片；信号格是绿的；胶囊在按钮左边。
-        let strip = count_color_in(&image, (0, WIDTH, 0, 40), STRIP_BG, 2);
+        let strip = count_color_in(&image, (0, WIDTH, 0, STRIP_H), STRIP_BG, 2);
         assert!(
             strip > (WIDTH * 30) as usize,
             "窗口化没有画出标题条（顶部条底色 {strip} 个）"
         );
-        let bars = count_color_in(&image, (0, 80, 0, 40), ONLINE, 2);
+        let bars = count_color_in(&image, (0, 80, 0, STRIP_H), ONLINE, 2);
         assert!(bars > 20, "信号格没有画出来（绿像素 {bars} 个）");
-        let pill = count_color_in(&image, (550, WIDTH, 0, 40), PILL_BG, 2);
+        let pill = count_color_in(&image, (550, WIDTH, 0, STRIP_H), PILL_BG, 2);
         assert!(pill > 500, "控制中心胶囊没有画出（胶囊底色 {pill} 个）");
         // 条下面是画面（没有帧时是黑底）：按 40px 分界，画面区域成片黑。
-        let picture = count_color_in(&image, (0, WIDTH, 41, HEIGHT), (0, 0, 0), 2);
+        let picture = count_color_in(&image, (0, WIDTH, STRIP_H + 1, HEIGHT), (0, 0, 0), 2);
         assert!(
             picture > (WIDTH * 600) as usize,
             "画面区域没有占到条以下的部分（黑像素 {picture} 个）"
@@ -468,7 +473,7 @@ fn the_stream_strip_is_drawn_windowed_and_overlays_fullscreen() {
         // 全屏且条收起：顶部没有条底色——画面顶到窗口顶。
         ui.set_fullscreen(true);
         let hidden = render(&window);
-        let gone = count_color_in(&hidden, (0, WIDTH, 0, 40), STRIP_BG, 2);
+        let gone = count_color_in(&hidden, (0, WIDTH, 0, STRIP_H), STRIP_BG, 2);
         assert!(
             gone < 100,
             "全屏下标题条没有随 toolbar-shown 收起（条底色 {gone} 个）"
@@ -477,7 +482,7 @@ fn the_stream_strip_is_drawn_windowed_and_overlays_fullscreen() {
         ui.set_toolbar_shown(true);
         let shown = render(&window);
         save("stream-fullscreen-strip.png", &shown);
-        let back = count_color_in(&shown, (0, WIDTH, 0, 40), STRIP_BG, 2);
+        let back = count_color_in(&shown, (0, WIDTH, 0, STRIP_H), STRIP_BG, 2);
         assert!(
             back > (WIDTH * 30) as usize,
             "全屏下条没有盖回来（顶部条底色 {back} 个）"

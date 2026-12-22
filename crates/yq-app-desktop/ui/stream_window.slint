@@ -10,6 +10,11 @@ import { Button } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { TitleBarButton, SignalMark } from "widgets.slint";
 import { CenterItem, CenterMenu } from "control_center.slint";
+// 把 Theme 再导出进本文件的生成 API：标题条的高度在 Rust 那边有一个常量
+// （ui.rs 的 STREAM_STRIP_HEIGHT_LOGICAL，set_physical_size 要用它给窗口
+// 加高一条），测试靠读回编译后的 token 钉住两处一致。只从本文件导出——
+// 主窗口的生成代码与它一起 include 进 src/ui.rs，两边都导出会撞名。
+export { Theme }
 
 export component StreamWindow inherits Window {
     title: "YQdesk";

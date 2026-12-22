@@ -11,7 +11,8 @@ use slint::platform::{Platform, PlatformError, WindowAdapter};
 use yq_app_desktop::controller::center_items;
 use yq_app_desktop::stream_input::{Capture, InputSink, SharedCapture, attach, normalize};
 use yq_app_desktop::stream_panel::{TOOLBAR_DWELL, attach_panel};
-use yq_app_desktop::ui::{CenterItem, StreamWindow};
+// 标题条高度只有一个真值：Rust 的常量（Theme 的 token 由下面的测试钉住）。
+use yq_app_desktop::ui::{CenterItem, STREAM_STRIP_HEIGHT_LOGICAL as STRIP_H, StreamWindow};
 use yq_core::panel::{Effect, PanelState};
 use yq_core::protocol::{InputEvent, InputKind, MouseButton};
 
@@ -168,7 +169,7 @@ fn wheel(ui: &StreamWindow, position: slint::LogicalPosition) {
 // —— 控制中心的几何（control_center.slint 的常量，测试按它点行）——
 // 标题条高 40、菜单面板顶 44（条 + 4）、主列宽 240、右缘 12、行高 44；
 // 子列宽 280、与主列间距 8，顶边对齐展开的行（本表的行都在分隔线之上）。
-const STRIP_H: f32 = 40.0;
+// STRIP_H 来自 ui.rs 的常量（见文件头部的 use）——不再有第三个 40。
 const MENU_Y: f32 = 44.0;
 const ROW_H: f32 = 44.0;
 const PANEL_W: f32 = 240.0;
@@ -1204,5 +1205,23 @@ fn center_items_follow_the_session_state() {
             .map(|index| items[2].children.row_data(index).unwrap().checked)
             .collect();
         assert_eq!(checks, [false, true, true, false, false]);
+    });
+}
+
+/// 标题条的高度有两处真值：Theme 的 token（.slint，画条用）和 ui.rs 的
+/// 常量（set_physical_size 给窗口加高用）。改了任何一处而忘了另一处，画
+/// 面就保不住自己的尺寸，而几何测试全都还在用常量、照样绿——所以这里
+/// 读回编译后的 token 钉住两者相等。
+#[test]
+fn the_strip_height_constant_is_the_theme_token() {
+    on_ui_thread(|| {
+        let ui = window();
+        let token = ui.global::<yq_app_desktop::ui::Theme>();
+        assert_eq!(
+            token.get_stream_strip_height(),
+            STRIP_H,
+            "标题条高度的两处真值分叉了：Theme.stream-strip-height 与 \
+             ui.rs 的 STREAM_STRIP_HEIGHT_LOGICAL 要一起改"
+        );
     });
 }
