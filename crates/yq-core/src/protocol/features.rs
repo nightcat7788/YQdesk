@@ -1,0 +1,87 @@
+//! Feature negotiation: the flags a side announces in
+//! [`ControlMessage::Features`](super::ControlMessage::Features), and the
+//! read-only view the other side keeps of them.
+//!
+//! One bit per optional feature. Both sides of a session send one
+//! `Features` message right after the Hello/Welcome exchange, before any
+//! feature's stream opens. A feature's streams never open unless the peer
+//! announced the flag, and a peer that never sends `Features` at all is an
+//! older build: its view reads empty and every optional feature stays off
+//! on both sides.
+
+/// This build can transfer files.
+pub const FEATURE_FILE_TRANSFER: u64 = 1 << 0;
+/// This build can carry audio in a session.
+pub const FEATURE_AUDIO: u64 = 1 << 1;
+/// This build can share and switch between several displays.
+pub const FEATURE_MULTI_DISPLAY: u64 = 1 << 2;
+
+/// The features this build speaks. Every bit stays off until its own feature
+/// plan turns it on — and a plan does so only once its feature works end to
+/// end, never before.
+pub fn our_features() -> u64 {
+    0
+}
+
+/// Read-only view of the flags a peer announced in its `Features` message;
+/// empty for a peer that sent none (an older build).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerFeatures(u64);
+
+impl PeerFeatures {
+    /// Wraps the bits a peer announced. Crate-internal: a caller outside
+    /// reads a peer's announcement through a session's `peer_features`.
+    pub(crate) fn from_bits(bits: u64) -> Self {
+        Self(bits)
+    }
+
+    /// Whether the peer announced every bit of `flag` — a single `FEATURE_*`
+    /// bit, or several ORed together.
+    pub fn has(&self, flag: u64) -> bool {
+        self.0 & flag == flag
+    }
+
+    /// Whether the peer announced nothing at all — an older build, or one
+    /// that speaks no optional feature. Every optional feature stays off.
+    pub fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+
+    /// The raw announced bits, for logs and diagnostics.
+    pub fn bits(&self) -> u64 {
+        self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_reads_single_bits_and_combinations() {
+        let peer = PeerFeatures::from_bits(FEATURE_FILE_TRANSFER | FEATURE_MULTI_DISPLAY);
+        assert!(peer.has(FEATURE_FILE_TRANSFER));
+        assert!(peer.has(FEATURE_MULTI_DISPLAY));
+        assert!(!peer.has(FEATURE_AUDIO));
+        assert!(peer.has(FEATURE_FILE_TRANSFER | FEATURE_MULTI_DISPLAY));
+        assert!(!peer.has(FEATURE_FILE_TRANSFER | FEATURE_AUDIO));
+        // The zero flag is trivially present: it asks for nothing.
+        assert!(peer.has(0));
+    }
+
+    #[test]
+    fn empty_reads_only_the_all_zero_view() {
+        assert!(PeerFeatures::from_bits(0).is_empty());
+        assert!(!PeerFeatures::from_bits(FEATURE_AUDIO).is_empty());
+    }
+
+    #[test]
+    fn bits_round_trip_and_the_view_is_value_semantics() {
+        let peer = PeerFeatures::from_bits(u64::MAX);
+        assert_eq!(peer.bits(), u64::MAX);
+        assert!(peer.has(FEATURE_FILE_TRANSFER | FEATURE_AUDIO | FEATURE_MULTI_DISPLAY));
+        // Copy semantics: a copy keeps the bits.
+        let copy = peer;
+        assert_eq!(copy, peer);
+    }
+}

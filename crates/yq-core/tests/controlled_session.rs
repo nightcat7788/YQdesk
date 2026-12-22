@@ -98,13 +98,18 @@ async fn bad_token_gets_reject() {
             .unwrap()
     });
     let conn = controller.endpoint.connect(addr, ALPN).await.unwrap();
-    let (_, _, reply) = raw_hello(&conn, [7; 32]).await;
+    let (_, mut recv, reply) = raw_hello(&conn, [7; 32]).await;
     assert_eq!(
         reply,
         ControlMessage::Reject {
             reason: RejectReason::BadToken
         }
     );
+    // 拒绝是最后一句话：特性协商只跟在 Welcome 后面，绝不跟在 Reject 后面。
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), read_control(&mut recv)).await,
+        Ok(Err(ControlReadError::Closed))
+    ));
     conn.close(0u32.into(), b"");
     assert!(matches!(
         session.await.unwrap(),
@@ -122,8 +127,13 @@ async fn busy_when_flag_set() {
             .unwrap()
     });
     let conn = controller.endpoint.connect(addr, ALPN).await.unwrap();
-    let (_, _, reply) = raw_hello(&conn, TOKEN).await;
+    let (_, mut recv, reply) = raw_hello(&conn, TOKEN).await;
     assert_eq!(reply, ControlMessage::Busy);
+    // Busy 是最后一句话：特性协商只跟在 Welcome 后面，绝不跟在 Busy 后面。
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), read_control(&mut recv)).await,
+        Ok(Err(ControlReadError::Closed))
+    ));
     conn.close(0u32.into(), b"");
     assert!(matches!(session.await.unwrap(), AcceptOutcome::Busy));
 }
@@ -142,9 +152,18 @@ async fn ping_is_answered_with_pong() {
     write_control(&mut send, &ControlMessage::Ping { t1: 42 })
         .await
         .unwrap();
-    assert!(
-        matches!(read_control(&mut recv).await.unwrap(), ControlMessage::Pong { t1: 42, t2, t3 } if t2 <= t3)
-    );
+    // Welcome 之后跟着一条 Features（特性协商）；读到 Pong 为止。
+    let pong = loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), read_control(&mut recv))
+            .await
+            .expect("the Pong never arrived")
+            .unwrap();
+        if let ControlMessage::Pong { t1: 42, t2, t3 } = msg {
+            assert!(t2 <= t3);
+            break msg;
+        }
+    };
+    assert!(matches!(pong, ControlMessage::Pong { .. }));
     session.await.unwrap();
 }
 
@@ -202,7 +221,10 @@ async fn silent_client_hits_the_handshake_bound_and_the_loop_stays_live() {
     // 裸客户端再连上来：连上 ALPN 后一个字节也不发。
     let accepting = tokio::spawn({
         let controlled = Arc::clone(&controlled);
-        async move { accept_controller_within(&controlled, TOKEN, offer(), false, bound).await }
+        async move {
+            accept_controller_within(&controlled, TOKEN, offer(), false, bound, our_features())
+                .await
+        }
     });
     let started = std::time::Instant::now();
     let _silent = controller
@@ -360,6 +382,7 @@ async fn unanswered_prompt_becomes_a_reject() {
             Duration::from_secs(5),
             Duration::from_millis(300),
             |_| std::future::pending::<Decision>(),
+            our_features(),
         )
         .await
         .unwrap()

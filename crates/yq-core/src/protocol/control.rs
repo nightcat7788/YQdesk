@@ -101,6 +101,14 @@ pub enum ControlMessage {
     SetClipboardSync {
         enabled: bool,
     },
+    /// Which optional features this side speaks. Sent once by each side,
+    /// right after the Hello/Welcome exchange and before any feature's
+    /// stream opens; the bits live in [`super::features`]. A peer that only
+    /// knows a prefix of the variants skips this message as unknown, so an
+    /// older build loses nothing.
+    Features {
+        flags: u64,
+    },
 }
 
 /// Hand-written `Debug`: the derived one prints `Hello`'s 32-byte token — a
@@ -158,6 +166,7 @@ impl std::fmt::Debug for ControlMessage {
                 .debug_struct("SetClipboardSync")
                 .field("enabled", enabled)
                 .finish(),
+            Self::Features { flags } => f.debug_struct("Features").field("flags", flags).finish(),
         }
     }
 }
