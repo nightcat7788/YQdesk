@@ -3,7 +3,8 @@
 //! Every call builds its URL from [`API_PREFIX`], serializes a JSON body,
 //! signs it with a fresh nonce and timestamp ([`sign_headers`]) and sends the
 //! four `X-YQ-*` headers; a non-2xx status maps to
-//! [`DirectoryError::Status`]. No retries: the heartbeat caller retries
+//! [`DirectoryError::Status`]. Register signs the challenge bytes instead of
+//! its own JSON (ruling R-2A-10). No retries: the heartbeat caller retries
 //! naturally every 30 s.
 
 use std::future::Future;
@@ -19,7 +20,8 @@ use serde::de::DeserializeOwned;
 
 use super::proto::{
     ChallengeReply, ChallengeRequest, DeviceRow, DevicesReply, LookupReply, PublishRequest,
-    REGISTRATION_CODE_HEADER, RegisterReply, RegisterRequest, RelayReply, sign_headers,
+    REGISTRATION_CODE_HEADER, RegisterReply, RegisterRequest, RelayReply, SignedHeaders,
+    sign_headers,
 };
 use super::{API_PREFIX, Directory, DirectoryError};
 
@@ -73,6 +75,19 @@ impl HttpDirectory {
     ) -> Result<reqwest::Response, DirectoryError> {
         let nonce = Self::fresh_nonce()?;
         let signed = sign_headers(secret, method, path, &body_bytes, Self::unix_ms(), &nonce);
+        self.send_with_headers(method, path, &signed, body_bytes)
+            .await
+    }
+
+    /// Sends `wire` with the given signature headers (`X-YQ-Id`/`-Ts`/
+    /// `-Nonce`/`-Sig`). Rejects any non-2xx status.
+    async fn send_with_headers(
+        &self,
+        method: &str,
+        path: &str,
+        signed: &SignedHeaders,
+        wire: Vec<u8>,
+    ) -> Result<reqwest::Response, DirectoryError> {
         let url = format!("{}{path}", self.base_url);
         let mut request = if method == "POST" {
             self.client.post(&url)
@@ -84,10 +99,10 @@ impl HttpDirectory {
             .header("X-YQ-Ts", signed.ts_unix_ms.to_string())
             .header("X-YQ-Nonce", &signed.nonce_b64)
             .header("X-YQ-Sig", &signed.signature_b64);
-        if !body_bytes.is_empty() {
+        if !wire.is_empty() {
             request = request
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(body_bytes);
+                .body(wire);
         }
         let response = request
             .send()
@@ -100,26 +115,23 @@ impl HttpDirectory {
         Ok(response)
     }
 
-    /// POSTs `body` as JSON and decodes the JSON reply. `header` carries one
-    /// extra authentication header (the registration code on the challenge).
+    /// POSTs `body` as JSON and decodes the JSON reply; `header` carries the
+    /// registration code (ruling R-2A-4).
     async fn post_json<Body: Serialize, Reply: DeserializeOwned>(
         &self,
         path: &str,
         body: &Body,
-        header: Option<(&'static str, &str)>,
+        header: (&'static str, &str),
     ) -> Result<Reply, DirectoryError> {
         let body_bytes =
             serde_json::to_vec(body).map_err(|e| DirectoryError::Http(e.to_string()))?;
         let url = format!("{}{path}", self.base_url);
-        let mut request = self
+        let response = self
             .client
             .post(&url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body_bytes);
-        if let Some((name, value)) = header {
-            request = request.header(name, value);
-        }
-        let response = request
+            .header(header.0, header.1)
+            .body(body_bytes)
             .send()
             .await
             .map_err(|e| DirectoryError::Http(e.to_string()))?;
@@ -175,14 +187,11 @@ impl Directory for HttpDirectory {
                 &registration_code
             };
             let reply: ChallengeReply = self
-                .post_json(
-                    &challenge_path,
-                    &request,
-                    Some((REGISTRATION_CODE_HEADER, code)),
-                )
+                .post_json(&challenge_path, &request, (REGISTRATION_CODE_HEADER, code))
                 .await?;
-            // Step 2: sign the challenge bytes with the header signature's
-            // shape (`signature_input` over POST + /devices + the bytes).
+            // Step 2 (ruling R-2A-10): the register POST carries the four
+            // signed headers like every other call — the signature covers the
+            // challenge bytes, the body is the JSON enrolment data.
             let register_path = format!("{API_PREFIX}/devices");
             let challenge = STANDARD
                 .decode(&reply.challenge_b64)
@@ -201,9 +210,16 @@ impl Directory for HttpDirectory {
                 name,
                 platform,
                 challenge_b64: reply.challenge_b64,
-                signature_b64: signed.signature_b64,
             };
-            let reply: RegisterReply = self.post_json(&register_path, &request, None).await?;
+            let body =
+                serde_json::to_vec(&request).map_err(|e| DirectoryError::Http(e.to_string()))?;
+            let response = self
+                .send_with_headers("POST", &register_path, &signed, body)
+                .await?;
+            let reply: RegisterReply = response
+                .json()
+                .await
+                .map_err(|e| DirectoryError::Decode(e.to_string()))?;
             Ok(reply.short_id)
         })
     }

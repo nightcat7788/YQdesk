@@ -1,10 +1,17 @@
-//! Contract tests for the `Directory` trait over `FakeDirectory`.
+//! Contract tests for the `Directory` trait over `FakeDirectory`, plus the
+//! register request's signed-header round trip (ruling R-2A-10).
 //!
-//! No network: everything runs against the in-memory fake. HTTP-specific
-//! behaviour (status codes, header names) is Task 7's server tests.
+//! No network: everything runs against the in-memory fake and the in-process
+//! sign/verify pair. HTTP-specific behaviour (status codes, header names on
+//! the wire) is Task 7's server tests.
+
+use std::time::Duration;
 
 use iroh::{EndpointAddr, SecretKey, TransportAddr};
-use yq_core::directory::{Directory, DirectoryError, FakeDirectory};
+use yq_core::directory::{
+    API_PREFIX, Directory, DirectoryError, FakeDirectory, NonceCache, VerifyError, sign_headers,
+    verify_headers,
+};
 
 /// A plausible published address for the device behind `secret`.
 fn sample_addr(secret: &SecretKey) -> EndpointAddr {
@@ -85,4 +92,51 @@ async fn relay_url_round_trips() {
     );
     // Without a configured relay the reply is `None` (as before Task 8).
     assert_eq!(FakeDirectory::new().relay(&secret).await.unwrap(), None);
+}
+
+/// Ruling R-2A-10: the register POST's signed headers are the usual four,
+/// signing the challenge bytes — the server verifies them through the same
+/// `verify_headers` as every other call. Pinned without a server: the exact
+/// bytes the client signs verify, and a different challenge (or tampered
+/// bytes) fails the signature.
+#[test]
+fn register_signed_headers_verify_over_the_challenge_bytes() {
+    let secret = SecretKey::generate();
+    let public = secret.public();
+    let path = format!("{API_PREFIX}/devices");
+    // As decoded from the challenge reply's `challenge_b64`.
+    let challenge = b"32 random challenge bytes go here";
+    let now_unix_ms = 1_000;
+    let nonce = [7u8; 16];
+    let headers = sign_headers(&secret, "POST", &path, challenge, now_unix_ms, &nonce);
+
+    // The same challenge bytes verify (fresh nonce cache: first use).
+    let nonces = NonceCache::new(Duration::from_secs(60));
+    verify_headers(
+        &public,
+        &headers,
+        "POST",
+        &path,
+        challenge,
+        now_unix_ms,
+        &nonces,
+    )
+    .unwrap();
+
+    // A different challenge fails the signature (fresh cache again, so the
+    // failure is `Signature`, not `NonceReplay`).
+    let other = b"a different challenge";
+    let nonces = NonceCache::new(Duration::from_secs(60));
+    assert!(matches!(
+        verify_headers(
+            &public,
+            &headers,
+            "POST",
+            &path,
+            other,
+            now_unix_ms,
+            &nonces
+        ),
+        Err(VerifyError::Signature(_))
+    ));
 }

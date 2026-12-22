@@ -4,10 +4,11 @@
 //! Every authenticated request carries four headers — `X-YQ-Id` (the public
 //! key id string), `X-YQ-Ts` (unix ms), `X-YQ-Nonce` (base64 of 16 bytes) and
 //! `X-YQ-Sig` — over `domain || METHOD || path || sha256(body) || ts ||
-//! nonce`, where the domain is [`SIGN_DOMAIN`]. The registration challenge's
-//! signature has the same shape, with the challenge bytes as the body.
-//! [`verify_headers`] is the server's single entry point: the time window,
-//! the one-time nonces and the signature itself are all checked there.
+//! nonce`, where the domain is [`SIGN_DOMAIN`]. Register is no exception: its
+//! POST carries the same four headers, with the challenge bytes as the signed
+//! body (ruling R-2A-10). [`verify_headers`] is the server's single entry
+//! point: the time window, the one-time nonces and the signature itself are
+//! all checked there.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -41,13 +42,14 @@ pub struct ChallengeReply {
     pub expires_unix_ms: u64,
 }
 
+/// The signature is not here: the register POST carries the four signed
+/// headers (ruling R-2A-10), and the signature covers the challenge bytes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegisterRequest {
     pub public_key: String,
     pub name: String,
     pub platform: String,
     pub challenge_b64: String,
-    pub signature_b64: String,
 }
 
 /// Nine digits, as text.
@@ -101,8 +103,8 @@ pub struct SignedHeaders {
 }
 
 /// `domain || METHOD || path || sha256(body) || ts || nonce` — the bytes one
-/// signature covers. The register challenge's signature has the same shape
-/// (body = the challenge bytes).
+/// signature covers. The register POST signs this same input, with the
+/// challenge bytes as the body.
 pub fn signature_input(
     method: &str,
     path: &str,
