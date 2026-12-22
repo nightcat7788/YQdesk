@@ -745,6 +745,13 @@ async fn flow(
     // 的接收端 run_display 在窗口接线之后才 spawn，用这份提前订阅的）。
     let display_control = session.subscribe_control();
 
+    // 裁决 R34：连接一建立就打印 `CONNECTED` 并立刻刷新（冒烟测试等这一行
+    // 确认建链，不猜固定宽限）；标准输出只承载协议行
+    // （TICKET / CONNECTED / FIRST_FRAME）。它在一切特性等待之前（评审
+    // SF-A）：对端一条可选特性都不宣布时，这行也不能等 2 s。
+    println!("CONNECTED");
+    let _ = std::io::stdout().flush();
+
     // ===== 2C：声音接线 =====
     // 三个 watch 驱动 center_items 的勾选（center_items 经 SOUND_W 读现值），
     // 装在窗口接线之前：attach_panel 的首次重排就要读到正确的行。对端的
@@ -783,12 +790,6 @@ async fn flow(
     if DISPLAY_ACTIONS.set(display_action_tx).is_err() {
         tracing::warn!("切换动作的邮箱已装过（一个进程只有一条主控会话）");
     }
-    // 裁决 R34：连接一建立就打印 `CONNECTED` 并立刻刷新（冒烟测试等这一行
-    // 确认建链，不猜固定宽限）；标准输出只承载协议行
-    // （TICKET / CONNECTED / FIRST_FRAME）。
-    println!("CONNECTED");
-    let _ = std::io::stdout().flush();
-
     // 可控制会话开输入通道（Task 4 的 open_input 在核心里也拒绝只读会话，
     // 这里按 control 判断：只读会话从源头就没有输入流）。`input` 原件留给
     // 下面的 drive_receiver，交给界面线程的那一份在窗口接线里克隆。
@@ -1569,13 +1570,24 @@ async fn sound_on(
         Ok(Ok(AudioReply::Refused(reason))) => {
             let _ = sound_on_tx.send(false);
             refresh_center_rows(window);
+            // 协议只承诺 ≤ 64 字符，线上没人强制：上提示条前自己截
+            // （评审 N-1）。
+            let reason = reason.chars().take(64).collect::<String>();
             sound_notice(window, format!("被控端拒绝开启声音：{reason}"));
         }
         // 广播通道关了：会话已经在收尾的路上。
-        Ok(Err(_)) => {
+        Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
             let _ = sound_on_tx.send(false);
             refresh_center_rows(window);
             sound_notice(window, "会话已结束，声音开不了");
+        }
+        // 广播落后了（2 s 里积压超了容量）：一次停滞，不是会话结束——提示
+        // 重试，别把"会话已结束"说错（评审 N-3）。
+        Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped))) => {
+            tracing::warn!(skipped, "等声音回执时控制广播落后了");
+            let _ = sound_on_tx.send(false);
+            refresh_center_rows(window);
+            sound_notice(window, "声音回执没有等到（控制消息落后了），请重试");
         }
         Err(_) => {
             let _ = sound_on_tx.send(false);

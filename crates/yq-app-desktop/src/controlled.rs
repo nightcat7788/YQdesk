@@ -911,7 +911,8 @@ async fn run_audio_control(
     mut shutdown: watch::Receiver<bool>,
 ) -> u64 {
     let mut control = session.subscribe_control();
-    let mut sender: Option<(AudioSenderHandle, watch::Sender<bool>)> = None;
+    // 元组第三位是线格式：回执丢失后的重试要原样重发（SF-B）。
+    let mut sender: Option<(AudioSenderHandle, watch::Sender<bool>, AudioFormat)> = None;
     let mut refused: u64 = 0;
     // 设备与守卫挂在任务整段生命周期上：会话开始就位（开始时的读数就在
     // 首次静音之前），端点拿不到的机器（没有音频设备的）静音请求逐条拒绝。
@@ -924,6 +925,9 @@ async fn run_audio_control(
         }
     };
     let mut mute_guard: Option<MuteGuard<'_>> = None;
+    // 端点在而原值读不出来与端点不在是两回事（评审 N-2）：装配时就记下是
+    // 哪一种（守卫借住设备，循环里不能再碰 mute_device）。
+    let mute_missing = mute_device.is_none();
     if let Some(device) = mute_device.as_mut() {
         match MuteGuard::arm(device) {
             Ok(guard) => mute_guard = Some(guard),
@@ -938,10 +942,18 @@ async fn run_audio_control(
             _ = shutdown.changed() => break,
             message = control.recv() => match message {
                 Ok(ControlMessage::AudioRequest { on }) => {
-                    if on {
-                        audio_start(&session, &mut sender).await;
-                    } else {
-                        audio_stop(&mut sender).await;
+                    let live = sender.as_ref().map(|(_, _, format)| *format);
+                    match audio_request_decision(live, on) {
+                        AudioDecision::Start => audio_start(&session, &mut sender).await,
+                        // 回执丢了（主控端 2 s 超时回退）后的重试：幂等重发
+                        // `AudioStarted`，主控端拿到回执就能把接收端起起来
+                        // （SF-B：从前的静默忽略让声音再也开不起来）。
+                        AudioDecision::ReAnswer(format) => {
+                            tracing::info!("音频已在放：重发 AudioStarted 回执");
+                            audio_reply(&session, ControlMessage::AudioStarted { format }).await;
+                        }
+                        AudioDecision::Stop => audio_stop(&mut sender).await,
+                        AudioDecision::Ignore => {}
                     }
                 }
                 Ok(ControlMessage::SetSpeakerMute { muted, restore_on_end }) => {
@@ -956,7 +968,17 @@ async fn run_audio_control(
                                 tracing::warn!(error = %error, muted, "静音没有落上");
                             }
                         }
-                        None => tracing::warn!("没有可用的音频端点：静音请求被拒绝"),
+                        None => {
+                            refused += 1;
+                            // 端点在而原值读不出来与端点不在是两回事（评审
+                            // N-2），分开说；这里也计入拒收数。
+                            let why = if mute_missing {
+                                "没有可用的音频端点：静音请求被拒绝"
+                            } else {
+                                "静音原值读不出来：静音请求被拒绝"
+                            };
+                            tracing::warn!(refused, muted, "{why}");
+                        }
                     }
                 }
                 Ok(_) => {}
@@ -978,13 +1000,37 @@ async fn run_audio_control(
     refused
 }
 
+/// `AudioRequest` 的分派决策（纯函数，测试直接打它）：没在放就起；已在放
+/// （回执丢了）重试的 on:true 幂等回 `AudioStarted`（SF-B）；on:false 停掉
+/// 活着的发送端；没在放时的关闭无事可做。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioDecision {
+    /// 起发送端。
+    Start,
+    /// 已在放：回执重发（SF-B）。
+    ReAnswer(AudioFormat),
+    /// 停发送端。
+    Stop,
+    /// 本来就没在放：忽略。
+    Ignore,
+}
+
+fn audio_request_decision(live: Option<AudioFormat>, on: bool) -> AudioDecision {
+    match (live, on) {
+        (None, true) => AudioDecision::Start,
+        (Some(format), true) => AudioDecision::ReAnswer(format),
+        (Some(_), false) => AudioDecision::Stop,
+        (None, false) => AudioDecision::Ignore,
+    }
+}
+
 /// 开启发送端：先查主控端宣布的特性（R-2C-8；核心的 `run_audio_sender` 也
 /// 会拒，但应用先自查就不为一个不会开始的请求碰真设备），再建真采集与编
 /// 解码器（真设备只在产品路径上构造），回 `AudioStarted{format}` 或
 /// `AudioRefused{reason≤64}`。已在放的路上就忽略重复的开启。
 async fn audio_start(
     session: &Arc<ControlledSession>,
-    sender: &mut Option<(AudioSenderHandle, watch::Sender<bool>)>,
+    sender: &mut Option<(AudioSenderHandle, watch::Sender<bool>, AudioFormat)>,
 ) {
     if sender.is_some() {
         tracing::debug!("音频已在放：忽略重复的开启请求");
@@ -1033,7 +1079,7 @@ async fn audio_start(
     let (enabled_tx, enabled_rx) = watch::channel(true);
     match run_audio_sender(Arc::clone(session), capture, codec, enabled_rx) {
         Ok(handle) => {
-            *sender = Some((handle, enabled_tx));
+            *sender = Some((handle, enabled_tx, format));
             tracing::info!(format = ?format, "音频发送端已起");
             audio_reply(session, ControlMessage::AudioStarted { format }).await;
         }
@@ -1050,8 +1096,8 @@ async fn audio_start(
 }
 
 /// 停发送端（有界 join）。join 的 Err 记日志——发送端给收尾让路，会话继续。
-async fn audio_stop(sender: &mut Option<(AudioSenderHandle, watch::Sender<bool>)>) {
-    let Some((handle, _enabled)) = sender.take() else {
+async fn audio_stop(sender: &mut Option<(AudioSenderHandle, watch::Sender<bool>, AudioFormat)>) {
+    let Some((handle, _enabled, _format)) = sender.take() else {
         return;
     };
     handle.stop();
@@ -1570,6 +1616,32 @@ pub(crate) fn lock_shared<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 mod tests {
     use super::*;
     use yq_core::protocol::{DisplayEntry, DisplayInfo};
+
+    /// 开启请求的分派（纯决策，测试直接打它）：没在放就起；已在放（回执
+    /// 丢了）重试的 on:true 幂等回 `AudioStarted`；on:false 停掉活着的发送
+    /// 端；没在放时的关闭无事可做。
+    /// 回执丢失后的恢复（SF-B）：`AudioStarted` 在路上丢了时发送端还在放，
+    /// 重试的 on:true 必须幂等回 `AudioStarted`（从前的静默忽略让声音再也
+    /// 开不起来）；先关再开同样回到起点。
+    #[test]
+    fn sound_recovers_when_the_start_reply_was_lost() {
+        const FORMAT: AudioFormat = AUDIO_WIRE_FORMAT;
+        // 第一次 on:true：起发送端。
+        assert_eq!(audio_request_decision(None, true), AudioDecision::Start);
+        // 回执丢了，发送端活着：重试的 on:true 幂等回 AudioStarted。
+        assert_eq!(
+            audio_request_decision(Some(FORMAT), true),
+            AudioDecision::ReAnswer(FORMAT)
+        );
+        // 用户先关再开：关停掉活着的发送端，再开是重新起。
+        assert_eq!(
+            audio_request_decision(Some(FORMAT), false),
+            AudioDecision::Stop
+        );
+        assert_eq!(audio_request_decision(None, true), AudioDecision::Start);
+        // 没在放时的关闭：无事可做。
+        assert_eq!(audio_request_decision(None, false), AudioDecision::Ignore);
+    }
 
     /// 切换目标的校验（纯函数）：id 在清单内带出重建用的 (id, 宽, 高)，
     /// 清单外 Err。与接收端既有的起步态重同步语义、`#[ignore]` 的真切换
