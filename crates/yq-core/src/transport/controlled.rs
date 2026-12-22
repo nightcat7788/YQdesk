@@ -16,8 +16,19 @@
 //! `Welcome` — never after a `Busy` or a `Reject`, which end the handshake —
 //! the controlled side announces the optional features it speaks
 //! ([`ControlMessage::Features`]), and records the controller's announcement
-//! when it arrives, read through [`ControlledSession::peer_features`]. The
-//! handshake — the peer's QUIC connect (`Incoming::accept`) through the
+//! when it arrives, read through [`ControlledSession::peer_features`].
+//!
+//! The ladder entry [`accept_controller_auth`] replaces the exact-token
+//! check with an authorization ladder ([`auth_ladder`]), still inside the
+//! same handshake bound. The rungs, in order: the trusted list admits
+//! without a prompt or a challenge; a ticket token this process issued
+//! proves the pairing and goes straight to the prompt (a token is never
+//! quizzed with a code); the password challenge runs on the handshake's own
+//! bidirectional stream, at most [`MAX_PASSWORD_ATTEMPTS`] rounds with a
+//! fresh salt and nonce each, and a proof grants at most
+//! [`permission::CONTROL`]; whatever is still unanswered goes to the
+//! prompt. A locked-out source is refused before any challenge is written.
+//! The handshake — the peer's QUIC connect (`Incoming::accept`) through the
 //! `hello_verdict` result — runs under one [`HANDSHAKE_TIMEOUT`] bound, so a
 //! peer that connects and then sends nothing (or a partial frame) cannot
 //! park the accept loop forever; the bound is injectable through
@@ -32,8 +43,8 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use iroh::endpoint::{Connection, RecvStream, SendStream, StoppedError, VarInt, WriteError};
@@ -79,6 +90,114 @@ const REPLY_DRAIN: Duration = Duration::from_secs(2);
 
 /// Unknown control frames skipped while waiting for the `Hello`.
 const MAX_UNKNOWN_HELLOS: u32 = 3;
+
+/// How many challenges the password rung may write for one connection
+/// (three chances cover the temporary code's salt, the fixed password's
+/// salt, and one typo — the app's verifier alternates the two salts).
+pub const MAX_PASSWORD_ATTEMPTS: u32 = 3;
+
+/// The `Hello` token of the directory / LAN / short-id streams: all zeros
+/// means "no ticket". It never validates against [`TicketTokens`].
+pub const ZERO_TOKEN: [u8; 32] = [0u8; 32];
+
+/// The ticket tokens this process issued — one entry per
+/// [`crate::ticket::Ticket`] the app hands out, refreshed on every ticket
+/// rotation, each with its expiry instant. The ladder's ticket rung checks
+/// the `Hello`'s token against them.
+#[derive(Clone, Default)]
+pub struct TicketTokens {
+    // The plan writes this field's type inline; the allow keeps it verbatim.
+    #[allow(clippy::type_complexity)]
+    inner: Arc<Mutex<Vec<([u8; 32], u64)>>>,
+}
+
+impl TicketTokens {
+    /// Records one issued token with its expiry (unix ms).
+    pub fn insert(&self, token: [u8; 32], expires_unix_ms: u64) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((token, expires_unix_ms));
+    }
+
+    /// Whether `token` is one of this process's unexpired tokens. Expired
+    /// entries are pruned along the way, and the all-zero token is always
+    /// false — it means "no ticket" and must never admit anyone.
+    pub fn valid(&self, token: &[u8; 32], now_unix_ms: u64) -> bool {
+        if tokens_equal(token, &ZERO_TOKEN) {
+            return false;
+        }
+        let mut entries = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Expired = the clock is strictly past the expiry instant, the
+        // mirror of `Ticket::is_expired`.
+        entries.retain(|&(_, expires)| now_unix_ms <= expires);
+        entries
+            .iter()
+            .any(|&(issued, _)| tokens_equal(&issued, token))
+    }
+}
+
+/// Why a password attempt failed. `Locked` carries the remaining lockout in
+/// milliseconds; `Internal` carries the verifier's own error text (never
+/// password material) and spends an attempt like a wrong answer.
+#[derive(Debug, thiserror::Error)]
+pub enum PasswordAttemptError {
+    #[error("the password did not match")]
+    Wrong,
+    #[error("the source is locked out for another {0} ms")]
+    Locked(u64),
+    #[error("the verifier failed: {0}")]
+    Internal(String),
+}
+
+/// One password verifier: the salt of the next challenge and the check of
+/// one attempt. The rate limiting and its persistence live in the
+/// implementation (the app's assembly wires the persisted limiter in).
+pub trait PasswordVerifier: Send + Sync {
+    /// The next challenge's salt; `None` = no verification code is
+    /// configured (skip the challenge, go to the prompt).
+    fn challenge_salt(&self) -> Option<[u8; 16]>;
+
+    /// Whether `remote` is locked out right now: `Some(retry_after_ms)`
+    /// while the lockout is in force, `None` when an attempt may be made.
+    /// The ladder consults this before every `PasswordChallenge` it
+    /// writes, so a locked source is refused without ever seeing a
+    /// challenge. The default never locks; the product assembly overrides
+    /// it with its persisted rate limiter's check.
+    fn locked(&self, _remote: &EndpointId) -> Option<u64> {
+        None
+    }
+
+    /// One attempt. A proof is only ever checked against the nonce of the
+    /// challenge that is outstanding, so a recorded proof cannot replay.
+    fn verify(
+        &self,
+        remote: &EndpointId,
+        server_nonce: &[u8; 32],
+        client_nonce: &[u8; 16],
+        proof: &[u8; 32],
+    ) -> Result<(), PasswordAttemptError>;
+}
+
+/// The three authorization hooks the ladder consults, in its rung order.
+pub struct AuthHooks {
+    /// The trusted list with the session grace the caller composed into
+    /// it: `Some(permission)` admits the peer without a prompt. The wish
+    /// is clamped to what the peer requested. The plan writes this field's
+    /// type inline; the allow keeps it verbatim.
+    #[allow(clippy::type_complexity)]
+    pub trusted: Arc<dyn Fn(&EndpointId) -> Option<u8> + Send + Sync>,
+    /// The verification-code / fixed-password verifier; `None`, or a
+    /// `None` salt, skips the challenge rung.
+    pub password: Option<Arc<dyn PasswordVerifier>>,
+    /// The interactive prompt, boxed like the existing authorizer —
+    /// reached last, and also right after a valid ticket token (a token
+    /// proves the pairing; the human still sets the permission).
+    pub prompt: Option<AuthorizerBoxed>,
+}
 
 /// Queue capacity for both control directions (see [`ControlledSession`]).
 const CONTROL_QUEUE: usize = 64;
@@ -218,6 +337,7 @@ pub async fn accept_controller_within(
         AUTHORIZE_TIMEOUT,
         None,
         announce_features,
+        None,
     )
     .await
 }
@@ -288,17 +408,105 @@ where
         authorize_timeout,
         Some(Box::new(move |request| Box::pin(authorizer(request)))),
         announce_features,
+        None,
     )
     .await
 }
 
-/// The user-answer half of the `_with` variants, boxed for `accept_inner`.
-type Authorizer =
+/// The ladder entry: the exact-token check gives way to the authorization
+/// ladder — the trusted list, a ticket token this process issued, the
+/// verification-code challenge, then the prompt — and a peer none of them
+/// admits is rejected. The trusted rung welcomes without a prompt or a
+/// challenge; a valid ticket goes to the prompt without a code; the
+/// challenge and the prompt behave as in [`accept_controller_with`]. The
+/// whole challenge exchange lives inside the handshake's
+/// [`HANDSHAKE_TIMEOUT`] bound; the prompt's answer is bounded by
+/// [`AUTHORIZE_TIMEOUT`] as before. `announce_features` is the flags this
+/// side sends right after its `Welcome` (the product assembly passes
+/// [`our_features`], which plan 2A leaves at zero).
+pub async fn accept_controller_auth(
+    node: &NodeEndpoint,
+    offer: VideoOffer,
+    busy: bool,
+    tokens: TicketTokens,
+    hooks: AuthHooks,
+    announce_features: u64,
+) -> Result<AcceptOutcome, AcceptError> {
+    accept_controller_auth_within(
+        node,
+        offer,
+        busy,
+        tokens,
+        hooks,
+        HANDSHAKE_TIMEOUT,
+        AUTHORIZE_TIMEOUT,
+        announce_features,
+    )
+    .await
+}
+
+/// [`accept_controller_auth`] with the knobs tests inject: both bounds and
+/// the announced features. `handshake_timeout` covers the whole ladder —
+/// every challenge/proof round included; `authorize_timeout` bounds the
+/// prompt's answer on the arms that reach it.
+#[allow(clippy::too_many_arguments)]
+pub async fn accept_controller_auth_within(
+    node: &NodeEndpoint,
+    offer: VideoOffer,
+    busy: bool,
+    tokens: TicketTokens,
+    hooks: AuthHooks,
+    handshake_timeout: Duration,
+    authorize_timeout: Duration,
+    announce_features: u64,
+) -> Result<AcceptOutcome, AcceptError> {
+    let mut hooks = hooks;
+    let prompt = hooks.prompt.take();
+    let auth = AuthCtx {
+        tokens,
+        hooks,
+        announce_features,
+    };
+    accept_inner(
+        node,
+        // The exact-token check is skipped for the ladder; the `Hello`'s
+        // own token travels to the rungs.
+        ZERO_TOKEN,
+        offer,
+        busy,
+        handshake_timeout,
+        authorize_timeout,
+        prompt,
+        announce_features,
+        Some(auth),
+    )
+    .await
+}
+
+/// The ladder context the `accept_controller_auth*` entry points hand down
+/// through `accept_inner`: the ticket tokens this process issued, the three
+/// hooks, and the feature flags announced after `Welcome` (the same value
+/// the entry point passes on, carried here so the ladder path reads one
+/// bundle).
+struct AuthCtx {
+    tokens: TicketTokens,
+    hooks: AuthHooks,
+    announce_features: u64,
+}
+
+/// The user-answer half of the prompt paths — the `_with` entry points'
+/// callback shape, boxed for `accept_inner`; [`AuthHooks::prompt`] carries
+/// the same type.
+pub type AuthorizerBoxed =
     Box<dyn FnOnce(ConnectRequest) -> Pin<Box<dyn Future<Output = Decision> + Send>> + Send>;
 
 /// The one accept path behind every public `accept_controller*`: the
 /// without-authorizer entry points pass `None` and grant exactly the
-/// requested permission, the `_with` entry points pass the user's callback.
+/// requested permission, the `_with` entry points pass the user's callback,
+/// and the ladder entry points pass `auth` — the token check then gives way
+/// to [`auth_ladder`] inside `hello_verdict`. `auth` is owned: the bundle
+/// rides along every await of the accept path, and a `Box<dyn FnOnce>` is
+/// `Send` but not `Sync`, so a shared borrow of it would not be.
 #[allow(clippy::too_many_arguments)]
 async fn accept_inner(
     node: &NodeEndpoint,
@@ -307,8 +515,9 @@ async fn accept_inner(
     busy: bool,
     handshake_timeout: Duration,
     authorize_timeout: Duration,
-    authorizer: Option<Authorizer>,
+    authorizer: Option<AuthorizerBoxed>,
     announce_features: u64,
+    auth: Option<AuthCtx>,
 ) -> Result<AcceptOutcome, AcceptError> {
     let incoming = match tokio::time::timeout(ACCEPT_TIMEOUT, node.endpoint.accept()).await {
         Ok(Some(incoming)) => incoming,
@@ -323,6 +532,13 @@ async fn accept_inner(
     // completes, so the expiry path below can still close it explicitly
     // (dropping the last handle would close ungracefully instead).
     let conn_slot = Arc::new(OnceLock::new());
+    // The announcement after the `Welcome`, picked before the handshake
+    // block consumes the ladder bundle: the bundle carries the same value
+    // its entry point passed on; the old entry points keep their parameter.
+    let announce_features = match auth.as_ref() {
+        Some(auth) => auth.announce_features,
+        None => announce_features,
+    };
     let handshake = async {
         let conn = accepting
             .await
@@ -341,7 +557,7 @@ async fn accept_inner(
                 }
             };
 
-        let verdict = hello_verdict(&conn, &mut send, &mut recv, token, &offer, busy).await;
+        let verdict = hello_verdict(&conn, &mut send, &mut recv, token, &offer, busy, auth).await;
         Ok((verdict, conn, send, recv))
     };
     let (verdict, conn, mut send, recv) =
@@ -359,51 +575,54 @@ async fn accept_inner(
             }
         };
 
-    let (capabilities, requested) = match verdict {
-        Verdict::Accept(capabilities, permission) => (capabilities, permission),
+    let (capabilities, requested, ladder_grant) = match verdict {
+        Verdict::Accept(capabilities, permission) => (capabilities, permission, None),
+        Verdict::Granted(capabilities, permission, granted) => {
+            (capabilities, permission, Some(granted))
+        }
         Verdict::Reject(reason) => return Ok(AcceptOutcome::Rejected(reason)),
         Verdict::Busy => return Ok(AcceptOutcome::Busy),
         Verdict::Broken(e) => return Err(e),
     };
 
-    // `Authorizing` goes out before every `Welcome`, so both accept paths
-    // (auto accept and user prompt) show the controller the same wire order.
-    // `Busy` and the handshake-phase rejects (token, version, codec) are not
-    // behind it: `hello_verdict` answered those before the user was asked.
-    write_control(&mut send, &ControlMessage::Authorizing)
-        .await
-        .map_err(|e| {
-            conn.close(0u32.into(), b"bye");
-            AcceptError::Transport(e.to_string())
-        })?;
+    let granted = if let Some(granted) = ladder_grant {
+        // The ladder's own grant (the trusted list or a correct proof): the
+        // decision is final, so no `Authorizing` goes out and the prompt is
+        // never asked.
+        granted
+    } else {
+        // `Authorizing` goes out before every prompted `Welcome`, so both
+        // accept paths (auto accept and user prompt) show the controller
+        // the same wire order. `Busy` and the handshake-phase rejects
+        // (token, version, codec) are not behind it: `hello_verdict`
+        // answered those before the user was asked.
+        write_control(&mut send, &ControlMessage::Authorizing)
+            .await
+            .map_err(|e| {
+                conn.close(0u32.into(), b"bye");
+                AcceptError::Transport(e.to_string())
+            })?;
 
-    let granted = match authorizer {
-        // Auto accept: grant exactly what was requested.
-        None => requested,
-        Some(authorizer) => {
-            let request = ConnectRequest {
-                remote: conn.remote_id(),
-                requested,
-            };
-            let decision = match tokio::time::timeout(authorize_timeout, authorizer(request)).await
-            {
-                Ok(decision) => decision,
-                // Nobody answered the prompt in time: count it as a refusal.
-                Err(_) => Decision::Reject(RejectReason::Unauthorized),
-            };
-            match decision {
-                Decision::Allow(p) => {
-                    if requested == permission::CONTROL && p == permission::CONTROL {
-                        permission::CONTROL
-                    } else {
-                        // A view-only request can never become controllable;
-                        // unknown permission bytes count as view-only.
-                        permission::VIEW
+        match authorizer {
+            // Auto accept: grant exactly what was requested.
+            None => requested,
+            Some(authorizer) => {
+                let request = ConnectRequest {
+                    remote: conn.remote_id(),
+                    requested,
+                };
+                let decision =
+                    match tokio::time::timeout(authorize_timeout, authorizer(request)).await {
+                        Ok(decision) => decision,
+                        // Nobody answered the prompt in time: count it as a refusal.
+                        Err(_) => Decision::Reject(RejectReason::Unauthorized),
+                    };
+                match decision {
+                    Decision::Allow(p) => clamp_grant(p, requested),
+                    Decision::Reject(reason) => {
+                        reply_and_close(&conn, &mut send, &rejected(reason.clone())).await;
+                        return Ok(AcceptOutcome::Rejected(reason));
                     }
-                }
-                Decision::Reject(reason) => {
-                    reply_and_close(&conn, &mut send, &rejected(reason.clone())).await;
-                    return Ok(AcceptOutcome::Rejected(reason));
                 }
             }
         }
@@ -467,14 +686,24 @@ async fn accept_inner(
 /// What the `Hello` exchange decided. `Reject` and `Busy` have already been
 /// answered and the connection closed by the time they are returned.
 enum Verdict {
+    /// Accept; what happens next is the `Authorizing` + prompt machinery of
+    /// `accept_inner` (or, without an authorizer, the requested permission
+    /// as-is).
     Accept(Capabilities, u8),
+    /// The ladder itself granted (the trusted list or a correct proof):
+    /// `Welcome` goes out directly, with this grant and no `Authorizing`
+    /// before it. Carries (capabilities, requested, granted).
+    Granted(Capabilities, u8, u8),
     Reject(RejectReason),
     Busy,
     Broken(AcceptError),
 }
 
 /// The Hello exchange: version, token, busy flag and codec support, each
-/// checked in order and each failure answered and closed.
+/// checked in order and each failure answered and closed. Without `auth`
+/// the exact-token check stands as it always did; with it the `Hello`'s
+/// token travels to the ladder, which decides after the codec check.
+/// Owned `auth` for the same `Send`-across-await reason as `accept_inner`.
 async fn hello_verdict(
     conn: &Connection,
     send: &mut SendStream,
@@ -482,9 +711,10 @@ async fn hello_verdict(
     token: [u8; 32],
     offer: &VideoOffer,
     busy: bool,
+    auth: Option<AuthCtx>,
 ) -> Verdict {
     let mut unknown = 0u32;
-    let (capabilities, permission) = loop {
+    let (capabilities, permission, hello_token) = loop {
         match read_control(recv).await {
             Ok(ControlMessage::Hello {
                 version,
@@ -496,11 +726,15 @@ async fn hello_verdict(
                     reply_and_close(conn, send, &rejected(RejectReason::Version)).await;
                     return Verdict::Reject(RejectReason::Version);
                 }
-                if !tokens_equal(&got, &token) {
+                // The ladder entry does not reject on the token here: an
+                // unknown token still has the trusted list, the challenge
+                // and the prompt ahead of it. Only the plain entry keeps
+                // the exact-token check.
+                if auth.is_none() && !tokens_equal(&got, &token) {
                     reply_and_close(conn, send, &rejected(RejectReason::BadToken)).await;
                     return Verdict::Reject(RejectReason::BadToken);
                 }
-                break (capabilities, permission);
+                break (capabilities, permission, got);
             }
             // Decodable but not a Hello: the opener speaks another protocol.
             Ok(_) => {
@@ -528,7 +762,163 @@ async fn hello_verdict(
         reply_and_close(conn, send, &rejected(RejectReason::NoCommonCodec)).await;
         return Verdict::Reject(RejectReason::NoCommonCodec);
     }
-    Verdict::Accept(capabilities, permission)
+    match auth {
+        None => Verdict::Accept(capabilities, permission),
+        Some(auth) => {
+            auth_ladder(
+                conn,
+                send,
+                recv,
+                auth,
+                &hello_token,
+                capabilities,
+                permission,
+            )
+            .await
+        }
+    }
+}
+
+/// The authorization ladder, entered after the codec check with the
+/// `Hello`'s token in hand. Rungs in order: the trusted list admits without
+/// a prompt; a ticket token this process issued proves the pairing and goes
+/// straight to the prompt (a token is never quizzed with a code); the
+/// password challenge runs on this same bidirectional stream, at most
+/// [`MAX_PASSWORD_ATTEMPTS`] rounds, each with a fresh salt and nonce; a
+/// peer still unanswered goes to the prompt. Every challenge/proof round
+/// lives inside the caller's handshake bound; the trusted and prompt arms
+/// return along the existing code, where `authorize_timeout` bounds the
+/// user's answer. Owned `auth` — a `Box<dyn FnOnce>` is `Send` but not
+/// `Sync`, so a borrow of the bundle could not cross an await.
+async fn auth_ladder(
+    conn: &Connection,
+    send: &mut SendStream,
+    recv: &mut RecvStream,
+    auth: AuthCtx,
+    hello_token: &[u8; 32],
+    capabilities: Capabilities,
+    requested: u8,
+) -> Verdict {
+    let AuthCtx {
+        tokens,
+        hooks,
+        announce_features: _,
+    } = auth;
+    let remote = conn.remote_id();
+
+    // Rung 1: the trusted list (the caller composes the session grace in).
+    if let Some(wish) = (hooks.trusted)(&remote) {
+        return Verdict::Granted(capabilities, requested, clamp_grant(wish, requested));
+    }
+
+    // Rung 2: a ticket token proves the pairing was once confirmed on this
+    // machine — the human still decides the permission, so straight to the
+    // prompt and never a code challenge.
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_millis() as u64)
+        // A clock before the epoch cannot vouch for any token.
+        .unwrap_or(u64::MAX);
+    if tokens.valid(hello_token, now_ms) {
+        return Verdict::Accept(capabilities, requested);
+    }
+
+    // Rung 3: the password challenge, this same stream, bounded rounds.
+    if let Some(password) = hooks.password.as_ref() {
+        let mut attempts = 0u32;
+        loop {
+            // A locked source is refused before any challenge is written —
+            // and re-checked every round, so a lockout a previous answer
+            // triggered cuts the exchange short.
+            if password.locked(&remote).is_some() {
+                reply_and_close(conn, send, &rejected(RejectReason::Unauthorized)).await;
+                return Verdict::Reject(RejectReason::Unauthorized);
+            }
+            let Some(salt) = password.challenge_salt() else {
+                // No code is configured: the prompt decides.
+                break;
+            };
+            let mut nonce = [0u8; 32];
+            if let Err(e) = getrandom::getrandom(&mut nonce) {
+                return Verdict::Broken(AcceptError::Transport(format!(
+                    "the challenge nonce's random source failed: {e}"
+                )));
+            }
+            let challenge = ControlMessage::PasswordChallenge { salt, nonce };
+            if let Err(e) = write_control(send, &challenge).await {
+                return Verdict::Broken(AcceptError::Transport(e.to_string()));
+            }
+            let (client_nonce, proof) = match read_password_proof(recv).await {
+                Ok(answer) => answer,
+                Err(e) => return Verdict::Broken(e),
+            };
+            attempts += 1;
+            match password.verify(&remote, &nonce, &client_nonce, &proof) {
+                Ok(()) => {
+                    // A proof grants at most control; a view request stays
+                    // a view grant.
+                    let granted = requested.min(permission::CONTROL);
+                    return Verdict::Granted(capabilities, requested, granted);
+                }
+                Err(PasswordAttemptError::Locked(_)) => {
+                    reply_and_close(conn, send, &rejected(RejectReason::Unauthorized)).await;
+                    return Verdict::Reject(RejectReason::Unauthorized);
+                }
+                Err(_) if attempts >= MAX_PASSWORD_ATTEMPTS => {
+                    // Wrong and Internal both spend an attempt.
+                    reply_and_close(conn, send, &rejected(RejectReason::Unauthorized)).await;
+                    return Verdict::Reject(RejectReason::Unauthorized);
+                }
+                // Attempts remain: another round, a fresh salt and nonce.
+                Err(_) => {}
+            }
+        }
+    }
+
+    // Rung 4: the prompt (the existing path after the verdict).
+    Verdict::Accept(capabilities, requested)
+}
+
+/// Reads messages until a `PasswordProof` arrives. Non-proof messages are
+/// skipped — `Unknown` bodies (a newer peer's messages) and decodable ones
+/// this rung does not consume (the controller's `Features` announcement is
+/// already in flight right behind its `Hello`) — up to
+/// [`MAX_UNKNOWN_HELLOS`] in total, the same bound the Hello loop uses.
+async fn read_password_proof(recv: &mut RecvStream) -> Result<([u8; 16], [u8; 32]), AcceptError> {
+    let mut skipped = 0u32;
+    loop {
+        match read_control(recv).await {
+            Ok(ControlMessage::PasswordProof {
+                client_nonce,
+                proof,
+            }) => return Ok((client_nonce, proof)),
+            Ok(_) | Err(ControlReadError::Unknown) => {
+                skipped += 1;
+                if skipped > MAX_UNKNOWN_HELLOS {
+                    return Err(AcceptError::Handshake(format!(
+                        "no password proof after skipping {MAX_UNKNOWN_HELLOS} messages"
+                    )));
+                }
+            }
+            Err(ControlReadError::TooLarge | ControlReadError::Closed) => {
+                return Err(AcceptError::Transport(
+                    "the control stream ended mid-challenge".into(),
+                ));
+            }
+            Err(ControlReadError::Read(e)) => return Err(AcceptError::Transport(e.to_string())),
+        }
+    }
+}
+
+/// The grant clamp every granting path shares: control only to a session
+/// that asked for control; a view-only request can never become
+/// controllable, and unknown permission bytes count as view-only.
+fn clamp_grant(wish: u8, requested: u8) -> u8 {
+    if requested == permission::CONTROL && wish == permission::CONTROL {
+        permission::CONTROL
+    } else {
+        permission::VIEW
+    }
 }
 
 /// Sends `msg` as the final word on the control stream, then closes the
