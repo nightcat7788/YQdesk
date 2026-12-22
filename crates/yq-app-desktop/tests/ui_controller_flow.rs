@@ -16,26 +16,36 @@ use std::time::Duration;
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, PlatformError, WindowAdapter};
 
+use std::sync::Arc as StdArc;
+
 use yq_app_desktop::auth_ui;
 use yq_app_desktop::controller::{
     ConnectTarget, ControllerDeps, ControllerUi, PipelineFactory, UiHandoff, controller_flow,
 };
+use yq_app_desktop::settings_ui::DirectoryHandle;
 use yq_app_desktop::ui::StreamWindowHandle;
 use yq_app_desktop::{AppError, ControllerOpts};
 use yq_core::clock::monotonic_ns;
+use yq_core::directory::{Directory, FakeDirectory};
 use yq_core::media::recv::{ReceiverConfig, ReceiverHandle, run_receiver};
 use yq_core::media::send::{SenderConfig, run_sender};
 use yq_core::platform::{PlatformError as CorePlatformError, Presenter, VideoTexture};
+use yq_core::protocol::RejectReason;
 use yq_core::protocol::{Codec, DisplayInfo, permission};
 use yq_core::settings::SettingsFile;
 use yq_core::testutil::{FakeCapture, FakeDecoder, FakeEncoder};
 use yq_core::ticket::{TICKET_TTL, new_ticket};
-use yq_core::transport::controlled::{TicketTokens, VideoOffer, accept_controller_auth};
+use yq_core::transport::controlled::{
+    AuthHooks, Decision, TicketTokens, VideoOffer, accept_controller_auth,
+};
 use yq_core::transport::keys::NodeKey;
 use yq_core::transport::{EndpointConfig, build_endpoint};
 
 /// 全程外界：一条真会话（握手 + 首帧 + 统计 tick）只防挂起，不当速度断言。
 const TEST_BOUND: Duration = Duration::from_secs(90);
+/// 关窗收场测试的外界（评审 R-T10-1 的红：修正前流程永远收不了场，这条
+/// 外界到点按失败收口，不拖满全程外界）。
+const CLOSE_BOUND_POLL: Duration = Duration::from_secs(15);
 /// 事件循环里单个界面任务的外界。
 const UI_JOB_BOUND: Duration = Duration::from_secs(10);
 /// 票据令牌（测试夹具，不是机密）。
@@ -247,13 +257,15 @@ fn ladder_offer() -> VideoOffer {
     }
 }
 
-/// 主流程（裁决 R-2A-8）：串流窗口在本进程的软件平台上；被控端自动接受
-/// （票据档）+ 假采集/编码发送；主控端 `controller_flow` 用假上屏管线按
-/// 票据拨号。断言：status 从「连接中…」变「已连接…」、首帧把 `frame` 置
-/// 上、全程没有子进程。
+/// 主流程（裁决 R-2A-8）：串流窗口在本进程的软件平台上；被控端的阶梯第
+/// 一档只认测试主控端的密钥（评审 S-T10-2：目录拨号走 trusted 档，不是
+/// 自动接受——提示档恒拒，谁都不该走到它）+ 假采集/编码发送；主控端
+/// `controller_flow` 用假上屏管线按目录短 ID 拨号（brief 的 Directory 目
+/// 标整条链：lookup → Dial::Addr → 进程内窗口里的会话）。断言：status 从
+/// 「连接中…」变「已连接…」、首帧把 `frame` 置上、全程没有子进程。
 #[tokio::test(flavor = "multi_thread")]
 async fn the_stream_window_rides_the_main_process() {
-    // —— 被控端：回环端点 + 自动接受（Task 9 评审 F1/R1 后的装配）——
+    // —— 被控端：回环端点 + 只认测试主控端密钥的 trusted 闭合 ——
     let controlled = build_endpoint(&EndpointConfig {
         bind: Some("127.0.0.1:0".parse().expect("测试：解析回环地址")),
         accept: true,
@@ -262,20 +274,41 @@ async fn the_stream_window_rides_the_main_process() {
     .await
     .expect("测试：绑定被控端");
     let tokens = TicketTokens::default();
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("测试：时钟在 UNIX 纪元之后")
-        .as_millis() as u64;
-    tokens.insert(TOKEN, now_ms + TICKET_TTL.as_millis() as u64);
-    let hooks = auth_ui::auto_accept_hooks(permission::CONTROL);
+    let controller_secret = iroh::SecretKey::generate();
+    // 被控端的阶梯钩子（评审 S-T10-2）：第一档只认本测试主控端的密钥——
+    // 目录拨号走 trusted 档，不是自动接受；提示档恒拒，谁都不该走到它。
+    let allowed = controller_secret.public();
+    // 与 crate 内 trusted_closure / 核心 AuthHooks::trusted 同型（计划把这
+    // 一型写在签名里，allow 保它逐字；PublicKey 是 Copy，直接 move）。
+    #[allow(clippy::type_complexity)]
+    let trusted: StdArc<dyn Fn(&iroh::EndpointId) -> Option<u8> + Send + Sync> = {
+        StdArc::new(move |id: &iroh::EndpointId| (id == &allowed).then_some(permission::CONTROL))
+    };
+    let hooks = AuthHooks {
+        trusted,
+        password: None,
+        prompt: Some(Box::new(|_| {
+            Box::pin(async { Decision::Reject(RejectReason::Unauthorized) })
+                as std::pin::Pin<Box<dyn std::future::Future<Output = Decision> + Send>>
+        })),
+    };
     let accept = tokio::spawn({
         let controlled = controlled.clone();
         async move { accept_controller_auth(&controlled, ladder_offer(), false, tokens, hooks, 0).await }
     });
 
-    // 票据（主控端拨号用）：真实票据、有效令牌——自动接受只认票据。
-    let ticket = new_ticket(controlled.addr.clone(), TOKEN, TICKET_TTL).expect("测试：造票据");
-    let ticket_text = ticket.encode_to_string();
+    // 目录（假件）：被控测试机注册并发布地址；主控端按短 ID 拨号。
+    let controlled_secret = iroh::SecretKey::generate();
+    let fake = StdArc::new(FakeDirectory::new());
+    fake.register(&controlled_secret, "被控测试机", "windows", "")
+        .await
+        .expect("测试：注册进假目录");
+    fake.publish(&controlled_secret, &controlled.addr)
+        .await
+        .expect("测试：发布地址");
+    let short_id = fake
+        .short_id_of(&controlled_secret)
+        .expect("测试：被控端短 ID");
 
     // —— 串流窗口：建在本进程的软件平台上（裁决 R-2A-8：没有子进程）——
     let (window, handoff) = on_ui(|| {
@@ -299,7 +332,10 @@ async fn the_stream_window_rides_the_main_process() {
         answers: tokio::sync::mpsc::unbounded_channel().1,
     };
     let opts = ControllerOpts {
-        target: ConnectTarget::Ticket(ticket_text),
+        target: ConnectTarget::Directory {
+            short_id,
+            code: None,
+        },
         no_pin: true,
         exit_after_first_frame: true,
         permission: permission::CONTROL,
@@ -307,38 +343,18 @@ async fn the_stream_window_rides_the_main_process() {
     };
     let deps = ControllerDeps {
         node_key: NodeKey {
-            key: iroh::SecretKey::generate(),
+            key: controller_secret,
             replaced_unreadable: false,
         },
         pins: None,
-        directory: None,
+        directory: Some(DirectoryHandle {
+            dir: fake,
+            secret: iroh::SecretKey::generate(),
+        }),
         settings: SettingsFile::default(),
     };
-    // 假上屏管线：假解码 + 把帧写进 `frame` 属性的假上屏器（同基准形态，
-    // 不碰真 GPU 渲染）。会话以 Arc 进来（controller_flow 自己还留着一句
-    // 柄）。
-    let pipeline: PipelineFactory = {
-        let window = window.clone();
-        Box::new(move |session, _gpu, _handoff| {
-            let welcome = session.welcome();
-            let presenter = FrameToWindow {
-                window: window.clone(),
-                width: u32::from(welcome.width),
-                height: u32::from(welcome.height),
-                rendered: Mutex::new(VecDeque::new()),
-            };
-            let receiver = run_receiver(
-                session,
-                FakeDecoder {
-                    delay: Duration::ZERO,
-                },
-                presenter,
-                ReceiverConfig::default(),
-            )
-            .map_err(|error| AppError::Startup(format!("接收管线：{error}")))?;
-            Ok::<ReceiverHandle, AppError>(receiver)
-        })
-    };
+    // 假上屏管线：假解码 + 把帧写进 `frame` 属性的假上屏器（两处测试共用）。
+    let pipeline: PipelineFactory = fake_pipeline(&window);
 
     let flow_task = tokio::spawn(controller_flow(ui, opts, deps, pipeline));
 
@@ -412,4 +428,171 @@ async fn timeout_flow(task: tokio::task::JoinHandle<Result<(), AppError>>) {
         .expect("controller_flow 没有在外界内收场")
         .expect("controller_flow 任务 panic 了")
         .expect("controller_flow 以错误收场");
+}
+
+/// 评审 R-T10-1：进程内的 `controller_flow` 在串流窗口的关闭回调被调用时
+/// 收场（✕ = 藏起 + 断开；产品接线在 `controller_flow` 里覆盖注册）。本
+/// 测试的窗口由测试就地建——没有 `open_stream_window` 的第一次注册，关闭
+/// 回调只在 controller_flow 的接线存在时才有：修正前 `invoke_close_window`
+/// 是空操作，流程收不了场，这条外界按失败收口（这就是红）。
+#[tokio::test(flavor = "multi_thread")]
+async fn the_in_process_flow_ends_when_the_stream_window_closes() {
+    // —— 被控端：回环端点 + 自动接受（票据档；本测试只要一场会话挂着）——
+    let controlled = build_endpoint(&EndpointConfig {
+        bind: Some("127.0.0.1:0".parse().expect("测试：解析回环地址")),
+        accept: true,
+        ..Default::default()
+    })
+    .await
+    .expect("测试：绑定被控端");
+    let tokens = TicketTokens::default();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("测试：时钟在 UNIX 纪元之后")
+        .as_millis() as u64;
+    tokens.insert(TOKEN, now_ms + TICKET_TTL.as_millis() as u64);
+    let hooks = auth_ui::auto_accept_hooks(permission::CONTROL);
+    let accept = tokio::spawn({
+        let controlled = controlled.clone();
+        async move { accept_controller_auth(&controlled, ladder_offer(), false, tokens, hooks, 0).await }
+    });
+    let ticket = new_ticket(controlled.addr.clone(), TOKEN, TICKET_TTL).expect("测试：造票据");
+
+    let (window, handoff) = on_ui(|| {
+        let window = StreamWindowHandle::new().expect("测试：创建串流窗口");
+        window.set_status("连接中…".into());
+        let handoff = UiHandoff::headless(window.clone()).expect("测试：无头 handoff");
+        (window, handoff)
+    });
+    let gpu = yq_platform_windows::gpu::pick_render_gpu().expect("测试：枚举渲染 GPU");
+    let ui = ControllerUi {
+        host: yq_app_desktop::controlled::UiHost::detached(),
+        window: window.clone(),
+        handoff,
+        gpu,
+        decoder_build: yq_app_desktop::controller::idle_prebuild().expect("测试：占位预建线程"),
+        answers: tokio::sync::mpsc::unbounded_channel().1,
+    };
+    let opts = ControllerOpts {
+        target: ConnectTarget::Ticket(ticket.encode_to_string()),
+        no_pin: true,
+        // 修正前流程只靠首帧或对端收场：关掉首帧退出，关闭回调是唯一出口。
+        exit_after_first_frame: false,
+        permission: permission::CONTROL,
+        in_process: true,
+    };
+    let deps = ControllerDeps {
+        node_key: NodeKey {
+            key: iroh::SecretKey::generate(),
+            replaced_unreadable: false,
+        },
+        pins: None,
+        directory: None,
+        settings: SettingsFile::default(),
+    };
+    let flow_task = tokio::spawn(controller_flow(ui, opts, deps, fake_pipeline(&window)));
+
+    // 会话建立（自动接受给出会话），被控端持续喂帧——接收管线活着
+    // （running 不掉、连接有流量），「关闭回调」才是流程唯一的出口。
+    let outcome = accept
+        .await
+        .expect("测试：接受任务 panic 了")
+        .expect("测试：接受回合失败");
+    let yq_core::transport::controlled::AcceptOutcome::Session(session) = outcome else {
+        panic!("自动接受必须给出会话")
+    };
+    let session = Arc::new(session);
+    let (capture, capture_control) = yq_core::testutil::FakeCapture::new(640, 480);
+    let sender = run_sender(
+        Arc::clone(&session),
+        capture,
+        FakeEncoder {
+            delay: Duration::ZERO,
+            frame_bytes: 512,
+        },
+        SenderConfig {
+            codec: Codec::H264,
+            bitrate_kbps: 2000,
+            keyframe_interval: 30,
+            max_fps: 0,
+            adapt: false,
+            rebuild_shrinks_frames: true,
+        },
+    )
+    .expect("测试：发送管线");
+    let feeding = tokio::spawn(async move {
+        let bound = tokio::time::Instant::now() + CLOSE_BOUND_POLL;
+        while tokio::time::Instant::now() < bound {
+            capture_control.push_frame();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    });
+
+    // 状态推进到「已连接…」（接线在状态之后一步注册）。
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if read_status(&window).starts_with("已连接") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("状态没有在界内变成「已连接…」");
+
+    // 反复调关闭回调（接线注册完成的时刻不确定，重复调用无害），流程必须
+    // 在外界内收场——修正前它收不了场，到点按失败收口（红）。
+    let deadline = tokio::time::Instant::now() + CLOSE_BOUND_POLL;
+    let mut ended = false;
+    while tokio::time::Instant::now() < deadline {
+        on_ui({
+            let window = window.clone();
+            move || {
+                if let Some(ui) = window.component().upgrade() {
+                    ui.invoke_close_window();
+                }
+            }
+        });
+        if flow_task.is_finished() {
+            ended = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        ended,
+        "关闭串流窗口没有让进程内流程收场（评审 R-T10-1：✕ 必须藏起并断开）"
+    );
+    // 收场本身是干净收尾（流程返回 → start_controller_flow 的收尾任务放行
+    // single-flight；收尾函数对旗与提示的三件事由 ui_snapshots 的既有测试
+    // 钉住）。
+    feeding.abort();
+    sender.stop();
+    timeout_flow(flow_task).await;
+}
+
+/// 假上屏管线（两处测试共用）：假解码 + 把帧写进 `frame` 属性的假上屏器
+/// （同基准形态，不碰真 GPU 渲染）。会话以 Arc 进来（controller_flow 自己
+/// 还留着一句柄）。
+fn fake_pipeline(window: &StreamWindowHandle) -> PipelineFactory {
+    let window = window.clone();
+    Box::new(move |session, _gpu, _handoff| {
+        let welcome = session.welcome();
+        let presenter = FrameToWindow {
+            window: window.clone(),
+            width: u32::from(welcome.width),
+            height: u32::from(welcome.height),
+            rendered: Mutex::new(VecDeque::new()),
+        };
+        let receiver = run_receiver(
+            session,
+            FakeDecoder {
+                delay: Duration::ZERO,
+            },
+            presenter,
+            ReceiverConfig::default(),
+        )
+        .map_err(|error| AppError::Startup(format!("接收管线：{error}")))?;
+        Ok::<ReceiverHandle, AppError>(receiver)
+    })
 }

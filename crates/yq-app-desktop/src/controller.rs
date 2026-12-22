@@ -359,7 +359,11 @@ pub fn relay_mode_for(ticket: &Ticket) -> RelayOpt {
 /// 连接目标（Task 10）：`ControllerOpts` 的目标从单一票据文本换成这个枚举
 /// （`classify_target` 的结果）。`Directory` 携带的注册码非空时随
 /// `PasswordInput` 走（被控端挑战时作答）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` 手写（评审 N-T10-1）：`Ticket(..)` 与 `code` 带着票据文本和伙
+/// 伴验证码的明文——机密不进任何日志或断言消息，与 `PasswordInput` 的手
+/// 写 Debug 同一纪律。`PartialEq` 供 cli.rs 的断言用。
+#[derive(Clone, PartialEq, Eq)]
 pub enum ConnectTarget {
     Ticket(String),
     Directory {
@@ -369,6 +373,18 @@ pub enum ConnectTarget {
     Lan {
         addr: String,
     },
+}
+
+impl std::fmt::Debug for ConnectTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ticket(_) => f.write_str("Ticket(<redacted>)"),
+            Self::Directory { short_id, .. } => {
+                write!(f, "Directory {{ short_id: {short_id}, code: <redacted> }}")
+            }
+            Self::Lan { addr } => write!(f, "Lan {{ addr: {addr} }}"),
+        }
+    }
 }
 
 /// `connect()`/`enter-desktop` 输入的分发结果（Task 10）：`YQ1.` 前缀走
@@ -788,6 +804,14 @@ pub async fn controller_flow(
     let ui_session = Arc::clone(&session);
     let ui_clipboard_tx = clipboard_tx.clone();
     let ui_disconnecting = Arc::clone(&disconnecting);
+    // 评审 R-T10-1：串流窗口的 ✕ = 藏起 + 断开（第二次注册覆盖
+    // open_stream_window 的只藏不断）。子进程路径里隐藏本就结束事件循环，
+    // 这里的断开让收尾更干净（先 ReleaseAll 再停管线）；主进程路径里没有
+    // 这一下，会话会吊在藏起来的窗口后面，single-flight 也不放行。克隆在
+    // 闭包外取好：闭包是 move，receiver 借着 `window`。
+    let close_weak = window.component();
+    let close_tx = disconnect_tx.clone();
+    let close_disconnecting = Arc::clone(&disconnecting);
     window.with_component(move |ui| {
         ui.set_input_enabled(control);
         ui.set_read_only(!control);
@@ -803,8 +827,12 @@ pub async fn controller_flow(
                 control,
                 // 开关的初始值就是会话的真相：可控制会话的同步随连随开，
                 // 只读会话的按钮老实读“关”（attach_panel 把这份状态推给
-                // 窗口，按钮从接线起就说真话）。
-                clipboard_on: control,
+                // 窗口，按钮从接线起就说真话）。主进程路径（in_process）不
+                // 起本机剪贴板三件套（一个进程两套同步会搅了两台机器的剪贴
+                // 板，评审 S-T10-3），初始的远端开关消息也不发——开关老实读
+                // “关”，这就是本计划的边界；主窗口路径的剪贴板同步是后续
+                // 的进程内仲裁设计（评审 Dev 6 判词）。
+                clipboard_on: control && !opts.in_process,
                 ..PanelState::default()
             })),
             Rc::new(move |on: bool| {
@@ -832,6 +860,17 @@ pub async fn controller_flow(
                 }
             })),
         );
+        // 评审 R-T10-1：串流窗口的 ✕ = 藏起 + 断开（第二次注册覆盖
+        // open_stream_window 的只藏不断）。
+        ui.on_close_window(move || {
+            let _ = close_tx.send(());
+            close_disconnecting.store(true, Ordering::Relaxed);
+            if let Some(ui) = close_weak.upgrade()
+                && let Err(error) = ui.hide()
+            {
+                tracing::warn!(error = %error, "串流窗口藏不起来：关闭按钮没有生效");
+            }
+        });
         let weak = ui.as_weak();
         ui.on_disconnect(move || {
             if let Some(ui) = weak.upgrade() {
@@ -843,10 +882,11 @@ pub async fn controller_flow(
     });
 
     // 剪贴板同步，只在可控制会话里（且只在子进程路径）：本机剪贴板 ↔ 会
-    // 话的三件套，然后把开关打开。主进程路径（in_process）不起三件套——
-    // 主进程自己可能正开着被控端的剪贴板同步，一个进程里两套同步会把两台
-    // 机器的剪贴板搅在一起；无头测试也因此不碰本机剪贴板。远端开关的
-    // set_clipboard_sync 照发（那是对方的剪贴板）。
+    // 话的三件套，然后把开关打开（远端的 set_clipboard_sync(true) 也随开
+    // 关一起发）。主进程路径（in_process）两样都不做——主进程自己可能正
+    // 开着被控端的剪贴板同步，一个进程里两套同步会把两台机器的剪贴板搅在
+    // 一起；无头测试也因此不碰本机剪贴板。控制中心的开关按上面 PanelState
+    // 的初始值老实读“关”（评审 S-T10-3）。
     let mut clipboard_tasks = Vec::new();
     if control && !opts.in_process {
         let (outgoing_tx, outgoing_rx) = tokio::sync::mpsc::channel(16);

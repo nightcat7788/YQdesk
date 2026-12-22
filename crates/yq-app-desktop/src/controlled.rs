@@ -33,6 +33,7 @@ use yq_core::transport::controlled::{
     AUTHORIZE_TIMEOUT, AcceptError, AcceptOutcome, AuthHooks, ConnectRequest, ControlledSession,
     Decision, PasswordVerifier, TicketTokens, VideoOffer, accept_controller_auth,
 };
+use yq_core::transport::controller::ConnectError;
 use yq_core::transport::endpoint::{EndpointConfig, NodeEndpoint, build_endpoint};
 use yq_core::transport::keys::{NodeKey, load_or_create};
 
@@ -301,11 +302,53 @@ fn start_controller_flow(
         crate::controller::ConnectTarget::Directory { .. }
     );
     shared.runtime.spawn(async move {
+        // 收尾守卫（评审 N-T10-2）：流程以任何方式离开——正常返回、panic
+        // 展开、任务被中止——Drop 都放行 single-flight 旗、清掉目录会话的
+        // controlled 标记与「已发起」提示。流程 panic 不再把连接永久钉死在
+        // 「已发起」上。
+        let finish = FlightFinish {
+            flight,
+            controlling,
+            window: hint_window.clone(),
+            was_directory,
+        };
         if let Err(error) = crate::controller::controller_flow(ui, opts, deps, pipeline).await {
             tracing::warn!(error = %error, "进程内连接以错误收场");
+            // 连接失败要浮到主窗口的提示条（评审 S-T10-1）：错误只走
+            // Display（文本不含机密），缺验证码按 brief 的文案单独说。
+            let hint = match &error {
+                AppError::Connect(ConnectError::PasswordRequired) => {
+                    PASSWORD_REQUIRED_HINT.to_string()
+                }
+                other => format!("连接失败：{other}"),
+            };
+            finish.window.set_assist_hint(hint);
         }
-        finish_connect_flight(&flight, &controlling, &hint_window, was_directory);
+        // finish 在此 drop：正常路径与 panic 展开走同一条收尾。
     });
+}
+
+/// 连接失败提示里缺验证码的那句（brief 的分发文案三句之一，评审 S-T10-1）。
+pub const PASSWORD_REQUIRED_HINT: &str = "需要对方的验证码：输入对方的验证码后重试";
+
+/// 一次进程内连接的收尾守卫（评审 N-T10-2）：Drop 与
+/// [`finish_connect_flight`] 同一事， panic 展开与任务中止也走得到。
+struct FlightFinish {
+    flight: ConnectFlight,
+    controlling: Arc<Mutex<Option<String>>>,
+    window: MainWindowHandle,
+    was_directory: bool,
+}
+
+impl Drop for FlightFinish {
+    fn drop(&mut self) {
+        finish_connect_flight(
+            &self.flight,
+            &self.controlling,
+            &self.window,
+            self.was_directory,
+        );
+    }
 }
 
 /// 一次进程内连接的收尾（流程返回后，成功与否都走）：放行 single-flight
@@ -1453,6 +1496,14 @@ fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
 pub struct UiHost {
     slot: Arc<Mutex<Option<UiThread>>>,
     gone_rx: watch::Receiver<bool>,
+    /// detached 占位的发送端（评审 R-T10-1 的无头测试修复）：`UiHost::
+    /// detached` 原来把发送端就地丢掉——tokio 的 `watch::Receiver::changed`
+    /// 在「值没变 + 发送端没了」时立刻报 Err，分离宿主的 `gone` 在流程的
+    /// 第一个 select 就触发，与文档承诺的「永不触发」相反。发送端留在字段
+    /// 里（宿主全克隆丢弃时才随之丢弃），`gone` 就真的只是等。字段从不读
+    /// ——它的存在本身就是「发送端还活着」。
+    #[allow(dead_code)]
+    gone_tx: Option<watch::Sender<bool>>,
     /// 看护线程 join 的结果（填一次），配 [`Notify`] 唤醒等待方。
     joined: Arc<Mutex<Option<Result<(), String>>>>,
     joined_ready: Arc<Notify>,
@@ -1464,10 +1515,11 @@ impl UiHost {
     /// gone，从不收宿主。
     #[doc(hidden)]
     pub fn detached() -> Self {
-        let (_, gone_rx) = watch::channel(false);
+        let (gone_tx, gone_rx) = watch::channel(false);
         Self {
             slot: Arc::new(Mutex::new(None)),
             gone_rx,
+            gone_tx: Some(gone_tx),
             joined: Arc::new(Mutex::new(None)),
             joined_ready: Arc::new(Notify::new()),
         }
@@ -1512,6 +1564,9 @@ impl UiHost {
         Ok(Self {
             slot,
             gone_rx,
+            // 真 spawn 的发送端由看护线程攥着（循环终止时 send(true) 后随
+            // 线程结束而丢弃），字段留空。
+            gone_tx: None,
             joined,
             joined_ready,
         })

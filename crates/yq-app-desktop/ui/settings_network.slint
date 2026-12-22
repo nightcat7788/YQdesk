@@ -37,23 +37,26 @@ export component SettingsNetwork inherits Rectangle {
                         }
                     }
                 }
-                VerticalLayout {
-                    spacing: 4px;
-                    Text {
-                        text: "注册码";
-                        color: Theme.text-label;
-                        font-size: Theme.body-size;
-                    }
-                    Rectangle {
-                        height: Theme.control-height;
-                        LineEdit {
-                            width: 100%;
-                            height: 100%;
-                            text <=> root.registration-code;
-                            placeholder-text: "服务器启动时生成的那串";
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text {
+                            text: "注册码";
+                            color: Theme.text-label;
+                            font-size: Theme.body-size;
+                        }
+                        Rectangle {
+                            height: Theme.control-height;
+                            LineEdit {
+                                width: 100%;
+                                height: 100%;
+                                text <=> root.registration-code;
+                                placeholder-text: "服务器启动时生成的那串";
+                                // 注册码是低值机密（裁决 R-2A-4）：输入时打
+                                // 点，不回显明文（评审 N-T10-5）。
+                                input-type: InputType.password;
+                            }
                         }
                     }
-                }
                 SecondaryButton {
                     text: "保存";
                     clicked => { root.save-network(); }
