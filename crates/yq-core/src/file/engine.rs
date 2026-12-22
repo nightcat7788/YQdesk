@@ -360,17 +360,7 @@ impl FileEngine {
             streams: meta.streams,
         };
         // Take the send slot or queue behind whoever holds it.
-        let goes_now = {
-            let mut queue = self.lock_queue();
-            if queue.active.is_none() {
-                queue.active = Some(id);
-                true
-            } else {
-                queue.waiting.push_back(id);
-                debug!(name = %meta.name, "offer queued behind the active outbound transfer");
-                false
-            }
-        };
+        let goes_now = self.take_send_slot(id, &meta.name);
         if goes_now && self.transport.send_control(msg).await.is_err() {
             self.lock_out().remove(&id);
             self.release_send_slot(id);
@@ -644,6 +634,25 @@ impl FileEngine {
 
     fn lock_queue(&self) -> MutexGuard<'_, OutboundQueue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes the outbound send slot for `id`, or queues the transfer behind
+    /// the active one. `true` = the offer goes on the wire now; `false` = the
+    /// record shows `Waiting` and [`Self::release_send_slot`] sends the offer
+    /// when the slot frees. Pulled offers take this same door (Task 6 review
+    /// S-3): the per-direction single-`Transferring` rule holds for the
+    /// engine's answers too, so a second pull served while the first is
+    /// still moving waits instead of racing the peer's inbound Busy gate.
+    fn take_send_slot(&self, id: TransferId, name: &str) -> bool {
+        let mut queue = self.lock_queue();
+        if queue.active.is_none() {
+            queue.active = Some(id);
+            true
+        } else {
+            queue.waiting.push_back(id);
+            debug!(name = %name, "offer queued behind the active outbound transfer");
+            false
+        }
     }
 
     /// Releases the outbound send slot held by `id`, if it still holds it,
@@ -1037,14 +1046,21 @@ impl FileEngine {
             let view = out_view(&record);
             engine.lock_out().insert(id, record);
             engine.emit(FileEvent::Update(view));
-            engine.send_now(ControlMessage::FileOffer {
-                transfer_id: id,
-                name: meta.name.clone(),
-                size: meta.size,
-                sha256: meta.sha256,
-                chunk_len: meta.chunk_len,
-                streams: meta.streams,
-            });
+            // The answer joins the same outbound queue as an ordinary offer
+            // (Task 6 review S-3): while another outbound of this direction
+            // is on the wire the pulled offer waits as `Waiting`, so the
+            // peer's inbound Busy gate never refuses a pull that was merely
+            // racing it.
+            if engine.take_send_slot(id, &meta.name) {
+                engine.send_now(ControlMessage::FileOffer {
+                    transfer_id: id,
+                    name: meta.name.clone(),
+                    size: meta.size,
+                    sha256: meta.sha256,
+                    chunk_len: meta.chunk_len,
+                    streams: meta.streams,
+                });
+            }
         });
     }
 

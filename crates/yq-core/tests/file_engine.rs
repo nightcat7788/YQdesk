@@ -1214,3 +1214,202 @@ async fn a_resumed_transfer_only_fills_the_gaps() {
     assert!(!part.exists(), "完成后 part 文件还在");
     assert!(!sidecar.exists(), "完成后 sidecar 还在");
 }
+
+// ===== Task 6 评审修复：S-1 的钉子与 S-3 的队列化 pull =====
+
+/// 等一侧 snapshot 里出现名字为 `name`、方向为发送的记录，返回它当时的
+/// 状态（pull 供出的传输没有把 id 交回调用方，按名字找）。
+async fn wait_served_record(engine: &Arc<FileEngine>, name: &str, secs: u64) -> TransferState {
+    tokio::time::timeout(Duration::from_secs(secs), async {
+        loop {
+            if let Some(view) = engine
+                .snapshot()
+                .iter()
+                .find(|v| v.dir == Direction::Send && v.name == name)
+            {
+                return view.state;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("供文件的出站记录没有出现")
+}
+
+/// 等一侧 snapshot 里名字为 `name` 的传输到达 Done（整体限时）。
+async fn wait_named_done(engine: &Arc<FileEngine>, name: &str, secs: u64) {
+    tokio::time::timeout(Duration::from_secs(secs), async {
+        loop {
+            if engine
+                .snapshot()
+                .iter()
+                .any(|v| v.name == name && v.state == TransferState::Done)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("等传输完成超时");
+}
+
+/// `set_paused(None, true)` 的钉子（评审 S-1）：暂停全部出站传输时，排在
+/// 队列里的第二条既不上线路（槽位没放），也不能在槽位因第一条被取消而释
+/// 放后偷偷跑字节——武装过的暂停 watch 随记录起效，释放进暂停里的传输是
+/// 冻着的；暂停解除后才按队列次序跑完、逐字节落地。第一条在 offer 之后
+/// 立刻单独冻住（暂停武装在接受之前，Task 6 的暂停测试同款技巧）：它稳
+/// 稳握住发送槽，后面的全体暂停才轮得到它把视图翻成 Paused——第二条 b
+/// 在那次全体暂停之前根本不存在，它的冻结只能来自 `set_paused(None, ..)`。
+#[tokio::test]
+async fn pause_all_holds_the_active_and_the_queued_one() {
+    let (controlled, controller) = feature_pair().await;
+    let src_dir = tempdir().unwrap();
+    let recv_dir = tempdir().unwrap();
+    let scratch = tempdir().unwrap();
+    let path_a = src_dir.path().join("hold.bin");
+    let path_b = src_dir.path().join("queued.bin");
+    let src_a = synthetic_bytes(8 * 1024 * 1024);
+    let src_b = synthetic_bytes(2 * 1024 * 1024);
+    std::fs::write(&path_a, &src_a).unwrap();
+    std::fs::write(&path_b, &src_b).unwrap();
+
+    let (c_engine, _c_seen, mut c_events, _c_pumps) =
+        attach_controller(&controller, scratch.path().to_path_buf());
+    let (r_engine, r_seen, _r_events, _r_pumps) =
+        attach_controlled(&controlled, recv_dir.path().to_path_buf());
+
+    let id_a = tokio::time::timeout(Duration::from_secs(2), c_engine.offer(path_a.clone()))
+        .await
+        .expect("offer a 超时")
+        .unwrap();
+    // a 在接受之前就冻住：握住发送槽，绝不跑完。
+    c_engine.set_paused(Some(id_a), true);
+    wait_accepted(&r_engine, id_a).await;
+    let id_b = tokio::time::timeout(Duration::from_secs(2), c_engine.offer(path_b.clone()))
+        .await
+        .expect("offer b 超时")
+        .unwrap();
+    // b 进队（a 还握着发送槽）。
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !c_engine
+            .snapshot()
+            .iter()
+            .any(|v| v.id == id_b && v.state == TransferState::Waiting)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("b 没有进队");
+
+    // 全体暂停：a 的视图翻成 Paused；b（此前不存在）的暂停 watch 只能从
+    // 这次调用武装。它的 offer 依然不上线。
+    c_engine.set_paused(None, true);
+    wait_update(&mut c_events, id_a, TransferState::Paused, 2).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !c_engine
+            .snapshot()
+            .iter()
+            .any(|v| v.id == id_b && v.state != TransferState::Waiting),
+        "暂停期间 b 不该离开队列：{:?}",
+        c_engine.snapshot()
+    );
+    assert!(
+        !r_seen.lock().unwrap().iter().any(|m| matches!(
+            m,
+            ControlMessage::FileOffer { transfer_id, .. } if *transfer_id == id_b
+        )),
+        "暂停期间 b 的 offer 出现在了线路上"
+    );
+
+    // 取消 a：槽位释放，b 的 offer 上线并被接受，但暂停仍武装——字节一字
+    // 不动。
+    c_engine.cancel(id_a);
+    wait_seen(&r_seen, 2, |m| {
+        matches!(
+            m,
+            ControlMessage::FileCancel { transfer_id } if *transfer_id == id_a
+        )
+    })
+    .await;
+    wait_accepted(&r_engine, id_b).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(done_of(&c_engine, id_b), 0, "释放进暂停里的 b 还在发字节");
+    assert_eq!(done_of(&r_engine, id_b), 0, "释放进暂停里的 b 还在收字节");
+
+    // 解除暂停：b 按队列次序跑完，逐字节落地；a 的半成品已被取消清走。
+    c_engine.set_paused(None, false);
+    wait_update(&mut c_events, id_b, TransferState::Done, 8).await;
+    assert_eq!(
+        std::fs::read(recv_dir.path().join("queued.bin")).unwrap(),
+        src_b
+    );
+    assert!(
+        !recv_dir.path().join("hold.bin").exists(),
+        "取消的 a 不该留下半成品"
+    );
+}
+
+/// 两条 pull 前后脚（评审 S-3 的钉子）：第一条供出并跑着时，第二条的
+/// offer 必须在被控端排进同一条出站队列（Waiting、不上线路），等第一条
+/// 释放槽位后才上线跑完——对端的入站 Busy 闸不再拒它，两条都完整落地。
+#[tokio::test]
+async fn a_second_pull_waits_in_the_queue_instead_of_failing_busy() {
+    let (controlled, controller) = feature_pair().await;
+    let served = tempdir().unwrap();
+    let recv = tempdir().unwrap();
+    let path_a = served.path().join("pull1.bin");
+    let path_b = served.path().join("pull2.bin");
+    let src_a = synthetic_bytes(8 * 1024 * 1024);
+    let src_b = synthetic_bytes(2 * 1024 * 1024);
+    std::fs::write(&path_a, &src_a).unwrap();
+    std::fs::write(&path_b, &src_b).unwrap();
+
+    // 被控端供文件：browse_root 与接收目录同目录（可拉的文件就在它下面）。
+    let (r_engine, _r_seen, _r_events, _r_pumps) =
+        attach_controlled(&controlled, served.path().to_path_buf());
+    let (c_engine, c_seen, _c_events, _c_pumps) =
+        attach_controller(&controller, recv.path().to_path_buf());
+
+    let remote_a = path_a.to_string_lossy().to_string();
+    let remote_b = path_b.to_string_lossy().to_string();
+    tokio::time::timeout(Duration::from_secs(2), c_engine.pull(remote_a.clone()))
+        .await
+        .expect("pull a 超时")
+        .unwrap();
+    // a 的出站记录一出现（哈希任务刚登记）就把全部出站暂停：槽位稳稳握
+    // 在 a 手里，后续第二条的答案只可能排队。
+    wait_served_record(&r_engine, "pull1.bin", 5).await;
+    r_engine.set_paused(None, true);
+
+    tokio::time::timeout(Duration::from_secs(2), c_engine.pull(remote_b.clone()))
+        .await
+        .expect("pull b 超时")
+        .unwrap();
+    // b 的记录出现后，暂停窗口里它必须一直是 Waiting，offer 不上线。
+    wait_served_record(&r_engine, "pull2.bin", 5).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        wait_served_record(&r_engine, "pull2.bin", 1).await,
+        TransferState::Waiting,
+        "第二条 pull 应在出站队列里等，而不是去撞对端的 Busy 闸"
+    );
+    assert!(
+        !c_seen.lock().unwrap().iter().any(|m| matches!(
+            m,
+            ControlMessage::FileOffer { name, .. } if name.as_str() == "pull2.bin"
+        )),
+        "第二条 pull 的 offer 出现在了线路上"
+    );
+
+    // 解除暂停：第一条跑完释放槽位，第二条随后完整落地，两条都 Done。
+    r_engine.set_paused(None, false);
+    wait_named_done(&r_engine, "pull1.bin", 15).await;
+    wait_named_done(&r_engine, "pull2.bin", 15).await;
+    wait_named_done(&c_engine, "pull1.bin", 15).await;
+    wait_named_done(&c_engine, "pull2.bin", 15).await;
+    assert_eq!(std::fs::read(recv.path().join("pull1.bin")).unwrap(), src_a);
+    assert_eq!(std::fs::read(recv.path().join("pull2.bin")).unwrap(), src_b);
+}
