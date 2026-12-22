@@ -15,8 +15,9 @@ import { SettingsNetwork } from "settings_network.slint";
 import { SettingsAbout } from "settings_about.slint";
 
 // 侧边栏「我的设备」里的一行。id 是稳定标识（本计划里本机是 "local"，
-// 9 位短 ID 由 2A 提供）；controlled 表示这台设备是进行中会话的对端——
-// 被控端用它驱动设备页的「被控中」信息条。
+// 9 位短 ID 由 2A 提供）；controlled 表示「这台设备正被本机控制」（本机是
+// 这场会话的主控端）——设备页的「被控中」信息条由选中设备的这个位驱动。
+// 「本机正在被远程控制」是另一个窗口级事实（being-controlled），不是一个位。
 export struct DeviceItem {
     id: string,
     name: string,
@@ -37,6 +38,10 @@ export component MainWindow inherits Window {
     in property <string> page; // "devices" | "assist" | "settings"
     in property <[DeviceItem]> devices;
     in property <string> selected-device; // "" 显示全部设备的空状态
+    // 窗口级：本机正在被远程控制（本机自己的被控会话在进行）。远程协助页
+    // 为它压一条「本机正在被远程控制」的横条；与某台设备的 controlled
+    // （那台设备正被本机控制）是两个事实，别混用。
+    in property <bool> being-controlled;
     in property <string> device-name;
     in property <string> device-id;
     in property <string> device-code;
@@ -84,7 +89,10 @@ export component MainWindow inherits Window {
     callback minimize();
     callback close-window();
 
+    // 内容的根：比这更窄时固定宽度的伙伴字段列会挤出去，给个下限（评审
+    // Minor）。Window 本体不能同时写 width 和 min-width，下限放在这里。
     VerticalLayout {
+        min-width: 880px;
         // ---- 自绘标题栏：左记号加产品名，右刷新 / 最小化 / 关闭 ----
         Rectangle {
             height: 48px;
@@ -196,6 +204,37 @@ export component MainWindow inherits Window {
                             color: Theme.text-main;
                             vertical-stretch: 0;
                         }
+                        // 「本机正在被远程控制」：窗口级的事实（本机自己的被控
+                        // 会话在进行），横条压在本设备卡片上方，动作是现有的
+                        // 「断开所有远控」。设备页的「被控中」是另一个事实
+                        // （选中设备正被本机控制），别混。
+                        if root.being-controlled: Rectangle {
+                            height: 44px;
+                            background: Theme.hint-bg;
+                            border-radius: 6px;
+                            vertical-stretch: 0;
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 8px;
+                                spacing: 12px;
+                                Text {
+                                    text: "本机正在被远程控制";
+                                    font-size: Theme.body-size;
+                                    font-weight: 700;
+                                    color: Theme.text-main;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle { background: transparent; horizontal-stretch: 1; }
+                                VerticalLayout {
+                                    alignment: center;
+                                    SecondaryButton {
+                                        text: "断开所有远控";
+                                        height: 32px;
+                                        clicked => { root.disconnect-all(); }
+                                    }
+                                }
+                            }
+                        }
                         Card {
                             vertical-stretch: 0;
                             VerticalLayout {
@@ -218,6 +257,7 @@ export component MainWindow inherits Window {
                                             text: "开启后，他人可通过【本设备ID】及【本设备验证码】远程控制本设备";
                                             font-size: Theme.body-size;
                                             color: Theme.text-secondary;
+                                            wrap: word-wrap;
                                         }
                                     }
                                     Text {
@@ -226,8 +266,11 @@ export component MainWindow inherits Window {
                                         color: Theme.text-main;
                                         vertical-alignment: center;
                                     }
+                                    // 2A 才接「允许被控」的现成逻辑；在那之前
+                                    // 禁用——不可点，而不是点了弹回来。
                                     ToggleSwitch {
                                         checked: root.allow-remote;
+                                        enabled: false;
                                         toggled(_) => { root.toggle-allow-remote(); }
                                     }
                                 }
@@ -293,8 +336,9 @@ export component MainWindow inherits Window {
                                     }
                                     SecondaryButton {
                                         text: "复制并分享";
-                                        // 2A：把 ID 和验证码复制到剪贴板；
-                                        // 本计划还没有 ID/验证码，点击无操作。
+                                        // 2A：把 ID 和验证码复制到剪贴板。ID 和
+                                        // 验证码都是 2A 的数据，在那之前禁用。
+                                        enabled: false;
                                         clicked => { root.copy-and-share(); }
                                     }
                                 }
@@ -490,48 +534,12 @@ export component MainWindow inherits Window {
                         padding-top: 24px;
                         padding-bottom: 24px;
                         spacing: 16px;
-                        // 顶部：状态胶囊加设备名；被控中时换成信息条加按钮。
+                        // 顶部第一行：状态胶囊加设备名（参考 23c5b2281806）。
                         HorizontalLayout {
                             spacing: 12px;
                             vertical-stretch: 0;
-                            height: device-head.preferred-height;
-                            device-head := Rectangle {
-                                // 信息条只抱住自己的内容（不把设备名挤到右边）；
-                                // 被控中时给里面的说明和按钮留一段空隙。
-                                horizontal-stretch: 0;
-                                background: device.controlled ? Theme.hint-bg : transparent;
-                                border-radius: 22px;
-                                HorizontalLayout {
-                                    padding-left: device.controlled ? 12px : 0px;
-                                    padding-right: device.controlled ? 8px : 0px;
-                                    spacing: 12px;
-                                    if device.controlled: Text {
-                                        text: "被控中";
-                                        font-size: Theme.body-size;
-                                        font-weight: 700;
-                                        color: Theme.text-main;
-                                        vertical-alignment: center;
-                                    }
-                                    if device.controlled: Text {
-                                        text: "本机正在控制此电脑";
-                                        font-size: Theme.body-size;
-                                        color: Theme.primary;
-                                        vertical-alignment: center;
-                                    }
-                                    if !device.controlled: StatusPill {
-                                        online: device.online;
-                                    }
-                                    Rectangle {
-                                        background: transparent;
-                                        horizontal-stretch: 1;
-                                        min-width: device.controlled ? 48px : 0px;
-                                    }
-                                    if device.controlled: SecondaryButton {
-                                        text: "断开所有远控";
-                                        height: 32px;
-                                        clicked => { root.disconnect-all(); }
-                                    }
-                                }
+                            StatusPill {
+                                online: device.online;
                             }
                             Text {
                                 text: device.name;
@@ -541,6 +549,42 @@ export component MainWindow inherits Window {
                                 vertical-alignment: center;
                             }
                             Rectangle { background: transparent; horizontal-stretch: 1; }
+                        }
+                        // 第二行（参考的版式）：这台设备正被本机控制时才是
+                        // 「被控中」——位在选中设备的 controlled 上，与窗口级
+                        // 的「本机正在被远程控制」是两个事实。
+                        if device.controlled: Rectangle {
+                            height: 44px;
+                            background: Theme.hint-bg;
+                            border-radius: 6px;
+                            vertical-stretch: 0;
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 8px;
+                                spacing: 12px;
+                                Text {
+                                    text: "被控中";
+                                    font-size: Theme.body-size;
+                                    font-weight: 700;
+                                    color: Theme.text-main;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: "本机正在控制此电脑";
+                                    font-size: Theme.body-size;
+                                    color: Theme.primary;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle { background: transparent; horizontal-stretch: 1; }
+                                VerticalLayout {
+                                    alignment: center;
+                                    SecondaryButton {
+                                        text: "断开所有远控";
+                                        height: 32px;
+                                        clicked => { root.disconnect-all(); }
+                                    }
+                                }
+                            }
                         }
                         // 大卡片：壁纸的纯色占位（本计划不加载图片），中间
                         // 「进入桌面 →」；被控中时是「已建立远程连接」加按钮。
@@ -591,7 +635,9 @@ export component MainWindow inherits Window {
                                 }
                             }
                         }
-                        // 卡片下面一行：文件传输 | 更多，中间竖分隔线。
+                        // 卡片下面一行：文件传输 | 更多，中间竖分隔线。图形
+                        // 与文字在行内居中：图标格拉满行高、图形在格内自己
+                        // 居中（布局会把固定高度的子元素顶到上沿，不能靠它）。
                         Card {
                             height: 56px;
                             vertical-stretch: 0;
@@ -606,15 +652,34 @@ export component MainWindow inherits Window {
                                         clicked => { root.file-transfer(device.id); }
                                     }
                                     HorizontalLayout {
+                                        height: 24px;
+                                        y: (parent.height - self.height) / 2;
                                         alignment: center;
                                         spacing: 8px;
+                                        // 两页叠着的文件——别画成可勾选的方框。
                                         Rectangle {
                                             width: 16px;
-                                            height: 16px;
                                             background: transparent;
-                                            border-width: 1.5px;
-                                            border-color: transfer-touch.enabled ? Theme.text-main : Theme.text-placeholder;
-                                            border-radius: 2px;
+                                            Rectangle {
+                                                x: 5px;
+                                                y: (parent.height - self.height) / 2 - 1px;
+                                                width: 9px;
+                                                height: 12px;
+                                                background: transparent;
+                                                border-width: 1.5px;
+                                                border-color: transfer-touch.enabled ? Theme.text-main : Theme.text-placeholder;
+                                                border-radius: 2px;
+                                            }
+                                            Rectangle {
+                                                x: 2px;
+                                                y: (parent.height - self.height) / 2 + 1px;
+                                                width: 9px;
+                                                height: 12px;
+                                                background: Theme.card-bg;
+                                                border-width: 1.5px;
+                                                border-color: transfer-touch.enabled ? Theme.text-main : Theme.text-placeholder;
+                                                border-radius: 2px;
+                                            }
                                         }
                                         Text {
                                             text: "文件传输";
@@ -626,8 +691,13 @@ export component MainWindow inherits Window {
                                 }
                                 Rectangle {
                                     width: 1px;
-                                    height: 24px;
-                                    background: Theme.card-border;
+                                    background: transparent;
+                                    Rectangle {
+                                        width: 1px;
+                                        height: 24px;
+                                        y: (parent.height - self.height) / 2;
+                                        background: Theme.card-border;
+                                    }
                                 }
                                 Rectangle {
                                     horizontal-stretch: 1;
@@ -638,17 +708,22 @@ export component MainWindow inherits Window {
                                         clicked => { root.device-more(device.id); }
                                     }
                                     HorizontalLayout {
+                                        height: 24px;
+                                        y: (parent.height - self.height) / 2;
                                         alignment: center;
                                         spacing: 8px;
+                                        // 三个居中的省略点。
                                         Rectangle {
-                                            width: 18px;
-                                            height: 4px;
+                                            width: 13px;
                                             background: transparent;
                                             HorizontalLayout {
-                                                spacing: 3px;
-                                                Rectangle { width: 4px; height: 4px; y: 0px; border-radius: 2px; background: Theme.text-secondary; }
-                                                Rectangle { width: 4px; height: 4px; y: 0px; border-radius: 2px; background: Theme.text-secondary; }
-                                                Rectangle { width: 4px; height: 4px; y: 0px; border-radius: 2px; background: Theme.text-secondary; }
+                                                width: parent.width;
+                                                height: 3px;
+                                                y: (parent.height - self.height) / 2;
+                                                spacing: 2px;
+                                                Rectangle { width: 3px; height: 3px; border-radius: 1.5px; background: Theme.text-secondary; }
+                                                Rectangle { width: 3px; height: 3px; border-radius: 1.5px; background: Theme.text-secondary; }
+                                                Rectangle { width: 3px; height: 3px; border-radius: 1.5px; background: Theme.text-secondary; }
                                             }
                                         }
                                         Text {

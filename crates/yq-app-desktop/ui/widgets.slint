@@ -67,19 +67,22 @@ export component SecondaryButton inherits Rectangle {
     }
 }
 
-// 开关：参考的蓝色胶囊（40×20，开时主色、关时灰），旋钮白色。
+// 开关：参考的蓝色胶囊（40×20，开时主色、关时灰），旋钮白色。禁用时轨道
+// 常灰、不可点（一个还没有后端的开关就该看着不可点，而不是点了弹回来）。
 export component ToggleSwitch inherits Rectangle {
     in property <bool> checked;
+    in property <bool> enabled: true;
     callback toggled(bool);
     width: 40px;
     height: 20px;
     vertical-stretch: 0;
     horizontal-stretch: 0;
     border-radius: 10px;
-    background: root.checked ? Theme.primary : Theme.toggle-off;
+    background: !root.enabled || !root.checked ? Theme.toggle-off : Theme.primary;
     animate background { duration: 120ms; }
     touch := TouchArea {
-        mouse-cursor: pointer;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
         clicked => { root.toggled(!root.checked); }
     }
     Rectangle {
@@ -406,29 +409,31 @@ export component GroupHeader inherits Rectangle {
     }
 }
 
-// 提示条：浅蓝底，一行说明加一个链接文字（参考 §2 提示条）。
+// 提示条：浅蓝底，一行说明加一个链接文字（参考 §2 提示条）。说明放不下
+// 就折行（长句是 brief 指定的原文，不许省略号截断），条随内容长高。
 export component HintBar inherits Rectangle {
     in property <string> text;
     in property <string> link-text;
     callback link-clicked();
-    height: 36px;
+    min-height: 36px;
     border-radius: 4px;
     background: Theme.hint-bg;
     HorizontalLayout {
         padding-left: 12px;
         padding-right: 12px;
+        padding-top: 8px;
+        padding-bottom: 8px;
         spacing: 12px;
         Text {
             text: root.text;
             color: Theme.text-main;
             font-size: Theme.body-size;
+            wrap: word-wrap;
             vertical-alignment: center;
-            overflow: elide;
             horizontal-stretch: 1;
         }
         Rectangle {
             width: link-label.preferred-width;
-            height: parent.height;
             background: transparent;
             link-touch := TouchArea {
                 mouse-cursor: pointer;

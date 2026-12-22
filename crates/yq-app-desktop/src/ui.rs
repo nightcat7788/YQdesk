@@ -67,6 +67,12 @@ impl MainWindowHandle {
         self.dispatch(move |window| window.set_selected_device(value.into()));
     }
 
+    /// 设置窗口级的「本机正在被远程控制」（本机自己的被控会话在进行）。
+    /// 与某台设备的 `controlled`（那台设备正被本机控制）是两个事实。
+    pub fn set_being_controlled(&self, value: bool) {
+        self.dispatch(move |window| window.set_being_controlled(value));
+    }
+
     /// 设置本机名称（侧边栏设备行、设备页与本机信息）。
     pub fn set_device_name(&self, value: String) {
         self.dispatch(move |window| window.set_device_name(value.into()));

@@ -87,22 +87,17 @@ fn local_host_name() -> String {
 }
 
 /// 本机的设备条目。id 固定 "local"（9 位短 ID 是 2A 的；在那之前没有别的
-/// 设备可列）；被控会话进行中时 `controlled` 为真——设备页的「被控中」
-/// 信息条和「断开所有远控」由它驱动。
-fn local_device(controlled: bool) -> DeviceItem {
+/// 设备可列）。`controlled` 是「这台设备正被本机控制」——本机不会控制自己，
+/// 本计划里恒为假；「本机正在被远程控制」是窗口级的另一个事实
+/// （`set_being_controlled`），由被控会话的开始/结束翻动。
+fn local_device() -> DeviceItem {
     DeviceItem {
         id: "local".into(),
         name: local_host_name().into(),
         platform: "windows".into(),
         online: true,
-        controlled,
+        controlled: false,
     }
-}
-
-/// 把「我的设备」列表刷成本机一条、被控状态为 `controlled`。从运行时线程
-/// 调（走句柄的界面线程派发）。
-fn show_being_controlled(window: &MainWindowHandle, controlled: bool) {
-    window.set_devices(vec![local_device(controlled)]);
 }
 
 /// 用对方的连接票据发起今天的连接：与 `main.rs` 的 `controller <票据>` 是
@@ -110,24 +105,19 @@ fn show_being_controlled(window: &MainWindowHandle, controlled: bool) {
 /// 调 `controller::run`：Slint 的平台是进程全局且线程亲和的（见
 /// `ui_handles_cross_thread.rs` 的注释），被控端的界面线程之外再开一个
 /// Slint 事件循环会相撞；子进程里跑的就是今天从命令行连接的完整路径。
+/// 失败要还给调用方摆到界面上（assist-hint）——杀毒软件拦掉 spawn、exe
+/// 找不到，在 Windows 上都是现实情况，用户点了连接不能毫无动静。
 /// 子进程的标准输出接空：协议行（CONNECTED/FIRST_FRAME）不能混进本进程的
 /// 票据协议流；日志照走标准错误与本机的 yqdesk.log。
-fn spawn_controller_with_ticket(ticket: &str) {
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe,
-        Err(error) => {
-            tracing::warn!(error = %error, "无法定位可执行文件，连接没有发起");
-            return;
-        }
-    };
-    let spawned = std::process::Command::new(exe)
+fn spawn_controller_with_ticket(ticket: &str) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|error| format!("无法定位可执行文件：{error}"))?;
+    std::process::Command::new(exe)
         .arg("controller")
         .arg(ticket)
         .stdout(std::process::Stdio::null())
-        .spawn();
-    if let Err(error) = spawned {
-        tracing::warn!(error = %error, "拉起主控端失败");
-    }
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("拉起主控端进程：{error}"))
 }
 
 /// 界面线程发给所有者的按钮请求。
@@ -328,8 +318,8 @@ async fn flow(
             }
             Ok(AcceptOutcome::Session(session)) => {
                 window.set_status("已连接".into());
-                // 本机的设备条目翻成「被控中」：设备页换成被控中的信息条。
-                show_being_controlled(&window, true);
+                // 窗口级的「本机正在被远程控制」翻亮：远程协助页压出横条。
+                window.set_being_controlled(true);
                 // 权限在应用层的体现：非 CONTROL 的会话一律只读（Task 14 据
                 // 此不接输入通道），明细行写明白。
                 let session_kind = if session.granted() == permission::CONTROL {
@@ -362,8 +352,8 @@ async fn flow(
                     Ok(StreamEnd::Continue) => {
                         window.set_status("等待主控端连接".into());
                         window.set_detail(waiting_detail(identity_changed));
-                        // 会话结束：本机的设备条目回到在线未被控。
-                        show_being_controlled(&window, false);
+                        // 会话结束：窗口级的「本机正在被远程控制」熄灭。
+                        window.set_being_controlled(false);
                         // 断开后换新票据（重新打印 TICKET）；下一轮顶部会
                         // 起一轮新的构建。
                         ticket = None;
@@ -732,7 +722,7 @@ fn build_ui(
     window.set_code_visible(false);
     window.set_product_version(env!("CARGO_PKG_VERSION").into());
     window.set_device_name(local_host_name());
-    show_being_controlled(&window, false);
+    window.set_devices(vec![local_device()]);
     let tx = requests_tx.clone();
     window.on_new_ticket(move || {
         let _ = tx.send(Request::NewTicket);
@@ -782,24 +772,41 @@ fn build_ui(
 
     // 「连接」与设备页「进入桌面」：票据（YQ1. 开头）走今天的主控端路径
     // （子进程，见 spawn_controller_with_ticket）；不是票据时提示一句，
-    // 按设备 ID 连接是 2A 的。
+    // 按设备 ID 连接是 2A 的。发起失败摆到提示条上（杀毒拦截、exe 缺失
+    // 都是现实情况），不许点了没动静。
     let connect = window.clone();
+    let connecting = std::rc::Rc::new(std::cell::Cell::new(false));
+    let single = std::rc::Rc::clone(&connecting);
     window.on_connect(move || {
         if let Some(ui) = connect.component().upgrade() {
             let partner = ui.get_partner_id().to_string();
-            if partner.starts_with("YQ1.") {
-                spawn_controller_with_ticket(partner.trim());
-            } else {
+            if !partner.starts_with("YQ1.") {
                 ui.set_assist_hint(
                     "按设备 ID 连接在第 2A 步提供：现在可以把对方的连接票据粘贴到“伙伴的设备ID”里。".into(),
                 );
+            } else if single.get() {
+                // 一次一个连接：子进程的会话状态本计划不追，发起成功就占住
+                // 这个位（连接计划接管后再按会话是否存活放行）。
+                ui.set_assist_hint("已经发起过一个连接；本计划一次只支持一个连接。".into());
+            } else if let Err(error) = spawn_controller_with_ticket(partner.trim()) {
+                ui.set_assist_hint(format!("无法发起连接：{error}").into());
+            } else {
+                single.set(true);
             }
         }
     });
+    let single = std::rc::Rc::clone(&connecting);
+    let enter = window.clone();
     window.on_enter_desktop(move |id| {
         // 本机条目的 id 不是票据：无事可做。2B 的文件传输也从这里分开。
         if id.starts_with("YQ1.") {
-            spawn_controller_with_ticket(id.trim());
+            if single.get() {
+                enter.set_assist_hint("已经发起过一个连接；本计划一次只支持一个连接。".into());
+            } else if let Err(error) = spawn_controller_with_ticket(id.trim()) {
+                enter.set_assist_hint(format!("无法发起连接：{error}"));
+            } else {
+                single.set(true);
+            }
         }
     });
 

@@ -23,15 +23,25 @@ use snapshots::{
     save_png, snapshot_dir,
 };
 
-/// 主题里的主色蓝（#3370FF）与窗口底色（#F5F6F8），断言直接引用同一组值。
+/// 主题里的主色蓝（#3370FF）、窗口底色（#F5F6F8）、提示条底（#E8F3FF），
+/// 断言直接引用同一组值。
 const PRIMARY: (u8, u8, u8) = (0x33, 0x70, 0xFF);
 const WINDOW_BG: (u8, u8, u8) = (0xF5, 0xF6, 0xF8);
+const HINT_BG: (u8, u8, u8) = (0xE8, 0xF3, 0xFF);
 
 /// 票据行里二维码方块（96×96）的中心：方块会插在票据输入框（右缘约 x=717）
 /// 与「复制」按钮（左缘约 x=733）之间、行内垂直居中（行约 y=283..355，中心
 /// y≈319）。本计划从不画它，默认渲染里这 10×10 应全是票据行的底色
 /// （Theme.window-bg，断言依此盯住「默认不画方块」）。
 const QR_CENTRE: (u32, u32) = (725, 319);
+
+/// 「允许他人远程协助」开关在画面上的位置（本设备卡片标题行的右端，
+/// 约 x=908..944、y=161..179）。区域约定同 count_color_in：(x0, x1, y0, y1)。
+const TOGGLE_REGION: (u32, u32, u32, u32) = (860, 968, 140, 200);
+
+/// 「复制并分享」按钮在画面上的位置（本设备卡片正文行的右端，约
+/// x=723..816、y=205..245）。区域约定同 count_color_in：(x0, x1, y0, y1)。
+const SHARE_REGION: (u32, u32, u32, u32) = (700, 830, 195, 260);
 
 /// 一台在线的 Windows 设备（设备页用）。
 fn sample_devices(controlled: bool) -> Vec<DeviceItem> {
@@ -112,6 +122,21 @@ fn the_selected_sidebar_row_draws_its_blue_bar() {
             row_bg >= 90,
             "票据行的二维码方块不该默认画出（中心 10×10 里行底色 {row_bg} 个）"
         );
+        // 「允许他人远程协助」的开关本计划禁用（2A 才接允许被控的逻辑）：
+        // 禁用的轨道不再是主色蓝，一眼看得出不可点。
+        let toggle = count_color_in(&image, TOGGLE_REGION, PRIMARY, 2);
+        assert!(
+            toggle == 0,
+            "允许开关没有呈现禁用态（区域里还有 {toggle} 个主色像素）"
+        );
+        // 「复制并分享」同样禁用（2A 才有 ID/验证码可复制）：按钮底是禁用灰
+        // （#E5E6EB），不再是可用按钮的白底。容差 0：把可用的白底边线
+        // （#E5E7EB）排除在外。
+        let share = count_color_in(&image, SHARE_REGION, (0xE5, 0xE6, 0xEB), 0);
+        assert!(
+            share > 1000,
+            "复制并分享没有呈现禁用态（区域里禁用灰只有 {share} 个）"
+        );
     });
 }
 
@@ -154,6 +179,70 @@ fn the_connect_button_turns_blue_with_a_partner_id() {
         assert!(
             blue > grey + 1000,
             "「连接」按钮没有随伙伴 ID 变主色蓝（空 {grey} 个，填后 {blue} 个）"
+        );
+    });
+}
+
+/// 「本机正在被远程控制」是窗口级的事实（本机自己的被控会话），与设备页
+/// 的「被控中」（选中设备正被本机控制）分开：前者在远程协助页压一条横条，
+/// 后者只在选中设备 controlled 时出现在设备页。两个位各管各的页面。
+#[test]
+fn the_window_being_controlled_bar_is_a_fact_of_its_own() {
+    on_ui_thread(|| {
+        let (handle, window) = assist_window();
+        let plain = render(&window);
+        let plain_bar = count_color(&plain, HINT_BG.0, HINT_BG.1, HINT_BG.2, 2, None);
+        handle.set_being_controlled(true);
+        let controlled = render(&window);
+        save("assist-being-controlled.png", &controlled);
+        // 远程协助页出现「本机正在被远程控制」的横条：提示条底色的像素
+        // 多出一根横条的量（横条约 660×44 ≈ 29000 个）。
+        let bar = count_color(&controlled, HINT_BG.0, HINT_BG.1, HINT_BG.2, 2, None);
+        assert!(
+            bar > plain_bar + 10000,
+            "being-controlled 没有在远程协助页压出横条（前 {plain_bar} 个，后 {bar} 个）"
+        );
+        // 另一个事实不受牵连：选中设备没有被本机控制时，设备页不出现
+        // 「被控中」的信息条——哪怕本机正在被远程控制。
+        handle.set_page("devices".into());
+        handle.set_selected_device("dev-1".into());
+        let device_page = render(&window);
+        let device_bar = count_color(&device_page, HINT_BG.0, HINT_BG.1, HINT_BG.2, 2, None);
+        assert!(
+            device_bar < 1000,
+            "窗口级的被控事实泄漏到了未被控设备的页面（{device_bar} 个提示底像素）"
+        );
+        // 设备自己的 controlled 照旧点亮设备页的信息条。
+        handle.set_devices(sample_devices(true));
+        let device_controlled = render(&window);
+        save("device-controlled.png", &device_controlled);
+        let lit = count_color(&device_controlled, HINT_BG.0, HINT_BG.1, HINT_BG.2, 2, None);
+        assert!(
+            lit > 10000,
+            "选中设备的 controlled 没有点亮设备页的「被控中」信息条（{lit} 个）"
+        );
+    });
+}
+
+/// 提示条要容得下 brief 指定的长句（按设备 ID 连接的说明）：一行放不下
+/// 就折行，不许省略号截断。短提示一行，长提示两行——提示条底色的像素
+/// 量说出条的高度。
+#[test]
+fn the_hint_bar_wraps_the_long_hint() {
+    on_ui_thread(|| {
+        let (handle, window) = assist_window();
+        handle.set_assist_hint("已根据剪贴板自动填入连接票据".into());
+        let short = render(&window);
+        handle.set_assist_hint(
+            "按设备 ID 连接在第 2A 步提供：现在可以把对方的连接票据粘贴到“伙伴的设备ID”里。".into(),
+        );
+        let long = render(&window);
+        save("assist-hint.png", &long);
+        let short_bar = count_color(&short, HINT_BG.0, HINT_BG.1, HINT_BG.2, 2, None);
+        let long_bar = count_color(&long, HINT_BG.0, HINT_BG.1, HINT_BG.2, 2, None);
+        assert!(
+            long_bar > short_bar + 5000,
+            "长提示没有折行（短提示 {short_bar} 个提示底像素，长提示 {long_bar} 个）"
         );
     });
 }
