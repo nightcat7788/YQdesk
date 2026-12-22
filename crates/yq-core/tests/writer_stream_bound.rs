@@ -13,8 +13,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use yq_core::media::send::{SenderConfig, run_sender};
+use yq_core::protocol::{Codec, FrameHeader};
 use yq_core::testutil::{FakeCapture, FakeEncoder, connected_pair_on_with};
 use yq_core::transport::CongestionControl;
+use yq_core::transport::controlled::SessionError;
 use yq_core::transport::impair::Profile;
 
 /// The frame cadence of the fake source: 50 fps, like the bench's synth
@@ -86,5 +88,56 @@ async fn the_writer_does_not_park_when_the_peer_holds_every_stream_slot() {
     assert!(
         joined.is_ok(),
         "the sender pipeline gave up while the peer held the stream slots: {joined:?}"
+    );
+}
+
+/// The receiver's STOP is a deliberate drop, never a transport failure: a
+/// `write_payload` on a stopped stream comes back as the typed
+/// `SessionError::Stopped` (the write's poll reads the stop reason), so the
+/// writer can drop the frame and move on without matching strings. Every
+/// STOP in this codebase is the receiver's own decision — its 60 ms frame
+/// deadline, an abandoned stream, a skip — always with code 0.
+#[tokio::test]
+async fn write_payload_on_a_stopped_stream_types_the_error_as_stopped() {
+    let (controlled, controller, _network) =
+        connected_pair_on_with(Profile::CLEAN, CongestionControl::Cubic).await;
+    let _keep_connection = Arc::clone(&controller);
+
+    // Open the stream by hand (no pipeline runs here), let the peer abandon
+    // it, and give the STOP a moment to arrive: the write then sees the stop
+    // reason on its first poll instead of parking on the stream window.
+    let mut video = controlled
+        .open_video(&FrameHeader {
+            seq: 1,
+            capture_ns: 0,
+            codec: Codec::H264.as_u8(),
+            flags: 0,
+            display_id: 0,
+            width: 64,
+            height: 64,
+            payload_len: 2 * 1024 * 1024,
+        })
+        .await
+        .expect("open_video inside a runtime");
+    let frame_stream = tokio::time::timeout(Duration::from_secs(2), controller.next_frame_stream())
+        .await
+        .expect("the frame stream arrives within 2s")
+        .expect("next_frame_stream does not fail on a live connection")
+        .expect("the controller session is alive");
+    frame_stream.abandon();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // The payload exceeds the per-stream window (1,250,000 B), so on an
+    // unstopped stream this write would park; on a stopped one it must
+    // return at once with the typed error.
+    let written = tokio::time::timeout(
+        Duration::from_secs(2),
+        video.write_payload(&vec![0u8; 2 * 1024 * 1024]),
+    )
+    .await
+    .expect("a stopped write resolves at once; it does not park");
+    assert!(
+        matches!(written, Err(SessionError::Stopped(_))),
+        "a stopped stream must type its write as SessionError::Stopped, got {written:?}"
     );
 }

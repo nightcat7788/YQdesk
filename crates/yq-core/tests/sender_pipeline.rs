@@ -326,6 +326,158 @@ async fn slow_reader_frames_are_dropped_at_the_write_bound() {
     sender.stop();
 }
 
+/// 关键帧的写界限更长（KEYFRAME_STREAM_WRITE_BOUND = 1 s，对齐接收端
+/// `keyframe_deadline` 的"关键帧绝不因为大而被弃"）。没人读流，载荷大于
+/// 每流窗口（1,250,000 B），每次写都会停住直到它的界限到点——界限的
+/// 差别就直接体现在丢帧时刻上：seq 0 恒为关键帧，它的丢必须等过 P 帧
+/// 界限（300 ms 之下绝不丢），而 seq 1 的 P 帧仍在短界限上丢。
+#[tokio::test]
+async fn the_keyframe_write_gets_the_longer_bound() {
+    let (remote, _session) = connected_pair().await;
+    let (capture, control) = FakeCapture::new(1920, 1080);
+    let sender = run_sender(
+        remote,
+        capture,
+        FakeEncoder {
+            delay: Duration::ZERO,
+            frame_bytes: 2 * 1024 * 1024,
+        },
+        // 间隔拉满：除了恒为关键帧的 seq 0，序列里没有别的关键帧。
+        SenderConfig {
+            keyframe_interval: u64::MAX,
+            ..SenderConfig::default()
+        },
+    )
+    .unwrap();
+
+    // seq 0（关键帧）：丢帧必须发生在关键帧界限上。
+    let key_started = std::time::Instant::now();
+    control.push_frame();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if sender.snapshot.borrow().write_bound_drops >= 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the keyframe's write did not resolve within 3s"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let key_elapsed = key_started.elapsed();
+    assert!(
+        key_elapsed > Duration::from_millis(300),
+        "the keyframe dropped after {key_elapsed:?} — that is the P-frame bound; \
+         a keyframe must wait for the keyframe bound (1 s)"
+    );
+    assert!(
+        key_elapsed < Duration::from_millis(2500),
+        "the keyframe dropped after {key_elapsed:?} — past its own bound"
+    );
+
+    // seq 1（P 帧）：仍在短界限上丢。
+    let p_started = std::time::Instant::now();
+    control.push_frame();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if sender.snapshot.borrow().write_bound_drops >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the P frame's write did not resolve within 3s"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let p_elapsed = p_started.elapsed();
+    assert!(
+        p_elapsed < Duration::from_millis(600),
+        "the P frame dropped after {p_elapsed:?} — it must keep the short bound (100 ms)"
+    );
+
+    sender.stop();
+    let joined = tokio::time::timeout(Duration::from_secs(8), sender.join())
+        .await
+        .expect("stop+join land within their bound");
+    joined.expect("the writer did not give up");
+}
+
+/// 接收端的 STOP 是它自己的主动丢帧（帧截止/弃读/跳帧，code 0），不能算
+/// 写单元的连续失败：这里把超过 MAX_CONSECUTIVE_FAILURES（30）的帧逐条
+/// 弃掉——每条流一出现就 abandon——写单元的 join 必须还是 Ok，且每一帧
+/// 都记在某一个"主动丢帧"计数里，没有一个走到 30 连败给停。
+#[tokio::test]
+async fn stopped_frames_never_give_the_writer_up() {
+    let (remote, session) = connected_pair().await;
+    let (capture, control) = FakeCapture::new(1920, 1080);
+    let sender = run_sender(
+        remote,
+        capture,
+        FakeEncoder {
+            delay: Duration::ZERO,
+            // 大于每流窗口：写停在窗口上，STOP 随后到——这条链路上写以
+            // 界限或 Stopped 收场，两种都算主动丢帧。
+            frame_bytes: 2 * 1024 * 1024,
+        },
+        SenderConfig::default(),
+    )
+    .unwrap();
+
+    // 有界地逐条弃流：流一出现就 abandon()（STOP(0)）。每次等待 1 s，
+    // 流源干了（推送停了、积压写完）就收手。
+    let abandoner = tokio::spawn({
+        let session = Arc::clone(&session);
+        async move {
+            let mut abandoned = 0u32;
+            loop {
+                let next =
+                    tokio::time::timeout(Duration::from_secs(1), session.next_frame_stream())
+                        .await
+                        .ok();
+                match next {
+                    Some(Ok(Some(stream))) => {
+                        stream.abandon();
+                        abandoned += 1;
+                    }
+                    _ => break,
+                }
+                if abandoned >= 60 {
+                    break;
+                }
+            }
+            abandoned
+        }
+    });
+
+    // 60 帧、每 120 ms 一帧：慢于写的界限周期，槽不积压，每一帧都成为
+    // 一次写。60 > 2 × 30：就算头一帧恒为关键帧、按关键帧界限走，后面
+    // 的 P 帧也远超 30 连败的红线。
+    for _ in 0..60 {
+        control.push_frame();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    let abandoned = abandoner.await.expect("the abandoner did not panic");
+    assert!(abandoned >= 30, "only {abandoned} frames were abandoned");
+
+    // 句柄随 join 一起 move：计数从克隆出来的 watch 接收端读终值。
+    let snapshot = sender.snapshot.clone();
+    sender.stop();
+    let joined = tokio::time::timeout(Duration::from_secs(10), sender.join())
+        .await
+        .expect("stop+join land within their bound");
+    joined.expect("30+ deliberately dropped frames must not give the writer up");
+
+    // 每一帧都记在某个主动丢帧计数里（STOP 浮出的记 stopped_writes，界限
+    // 到点的记 write_bound_drops），没有一个算成传输失败。
+    let snap = snapshot.borrow().clone();
+    assert!(
+        snap.stopped_writes + snap.write_bound_drops >= 30,
+        "every STOPped frame is a counted deliberate drop: stopped {}, bound {}",
+        snap.stopped_writes,
+        snap.write_bound_drops
+    );
+}
+
 #[tokio::test]
 async fn keyframe_request_forces_the_next_frame_key() {
     let (remote, session) = connected_pair().await;

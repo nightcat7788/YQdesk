@@ -314,6 +314,10 @@ struct SenderFacts {
     /// dropped it instead of parking the writer.
     open_bound_drops: u64,
     write_bound_drops: u64,
+    /// Frames whose write ended at the receiver's STOP — the receiver's own
+    /// deliberate drop (its deadline, an abandoned stream, a skip), counted
+    /// like the bound drops above, never a transport failure.
+    stopped_writes: u64,
     cuts: u32,
     probes: u32,
     rebuilds: u32,
@@ -819,6 +823,7 @@ fn assemble(
             uni_open_waits: sender_final.stats.uni_open_waits,
             open_bound_drops: sender_final.open_bound_drops,
             write_bound_drops: sender_final.write_bound_drops,
+            stopped_writes: sender_final.stopped_writes,
             cuts: sender_final.control.cuts,
             probes: sender_final.control.probes,
             rebuilds: sender_final.control.rebuilds,
@@ -1331,10 +1336,11 @@ mod tests {
         // its 100 ms buffer in whole packets (42 x 1200 B).
         assert_eq!(json["profile"]["rate_mbps"], 4);
         assert_eq!(json["profile"]["buffer_bytes"], 50_400);
-        // The writer's two transport-bound drop counters sit beside the
+        // The writer's transport-bound and STOP drop counters sit beside the
         // other sender totals; zero on a default snapshot.
         assert_eq!(json["sender"]["dropped_unsent"], 0);
         assert_eq!(json["sender"]["open_bound_drops"], 0);
         assert_eq!(json["sender"]["write_bound_drops"], 0);
+        assert_eq!(json["sender"]["stopped_writes"], 0);
     }
 }

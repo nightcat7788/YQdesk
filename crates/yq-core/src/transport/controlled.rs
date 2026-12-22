@@ -125,6 +125,14 @@ pub enum AcceptError {
 pub enum SessionError {
     #[error("the connection is closed")]
     Closed,
+    /// The receiver stopped this stream. In this codebase that is always its
+    /// own deliberate drop — the 60 ms frame deadline, an abandoned stream,
+    /// a skip while awaiting a keyframe — always with code 0, so the frame
+    /// is a drop by policy, not a transport failure.
+    /// [`VideoWriter::write_payload`] carries it typed so the writer can
+    /// treat it like any other undeliverable frame without matching strings.
+    #[error("the receiver stopped this stream (code {0})")]
+    Stopped(VarInt),
     #[error("write failed: {0}")]
     Write(String),
     #[error("opening a stream failed: {0}")]
@@ -834,7 +842,14 @@ pub struct VideoWriter {
 impl VideoWriter {
     /// Writes one chunk of frame payload.
     pub async fn write_payload(&mut self, data: &[u8]) -> Result<(), SessionError> {
-        self.send.write_all(data).await.map_err(write_error)
+        match self.send.write_all(data).await {
+            Ok(()) => Ok(()),
+            // The receiver's STOP is its own deliberate drop (see
+            // [`SessionError::Stopped`]); carry it typed instead of letting
+            // it dissolve into the string of a generic write error.
+            Err(WriteError::Stopped(code)) => Err(SessionError::Stopped(code)),
+            Err(err) => Err(write_error(err)),
+        }
     }
 
     /// Ends the frame: no more payload follows. `finish`'s only error type is
