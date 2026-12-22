@@ -399,6 +399,32 @@ fn user_input_returned(report: &Report) -> Option<String> {
     Some(format!("the user returned during the click run ({note})"))
 }
 
+/// The input path's split cannot be longer than this median (in
+/// milliseconds) either: nothing between the send and the pad's repaint —
+/// the wire, `SendInput`, the pad's pump, its synchronous repaint — takes
+/// that long (see `impossible_click_split`).
+const CLICK_TO_PAD_MAX_MS: f64 = 200.0;
+
+/// The miss for a click run whose input-path split is impossible: a
+/// `click_to_pad_ms` median below 0 (the pad answered before the click was
+/// sent) or above [`CLICK_TO_PAD_MAX_MS`] means the split subtracted stamps
+/// from clocks the session never joined — the first desktop run measured a
+/// constant −744 ms median, which was exactly that, the two children's
+/// clock-origin gap. The run is a miss however good the glass time looks; a
+/// missing stage is not judged here (a run with no input path at all
+/// already fails the landed check or the glass stage check above).
+fn impossible_click_split(report: &Report) -> Option<String> {
+    let p50 = stage_p50(report, "click_to_pad_ms")?;
+    if (0.0..=CLICK_TO_PAD_MAX_MS).contains(&p50) {
+        return None;
+    }
+    Some(format!(
+        "click_to_pad_ms p50 {p50:.1} ms is impossible: a click cannot be answered before \
+         it was sent, nor seconds after it — the split subtracted clocks the session never \
+         joined"
+    ))
+}
+
 /// Checks a click report against `t`: the `click_to_glass_ms` median must
 /// not exceed `click_p50_ms` (a missing stage counts as a miss), and the
 /// report must say that every click it sent landed on the pad — one click
@@ -433,6 +459,7 @@ pub fn check_click(report: &Report, t: &BenchThresholds) -> Result<(), Vec<Strin
         ),
     }
 
+    misses.extend(impossible_click_split(report));
     misses.extend(display_not_held(report));
     misses.extend(compositor_unpaced(report));
     misses.extend(window_not_cloaked(report));

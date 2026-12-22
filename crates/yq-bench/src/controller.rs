@@ -866,6 +866,7 @@ fn build_report(input: ReportInput<'_>) -> Report {
             Some(ms) => format!("clock rtt p50: {ms:.2} ms"),
             None => "clock rtt p50: n/a (no pong)".to_string(),
         },
+        clock_offset_note(input.offset_ns),
         format!(
             "receiver report: received={} decoded={} dropped_stale={} late={}",
             input.receiver_report.received,
@@ -1001,6 +1002,22 @@ fn build_report(input: ReportInput<'_>) -> Report {
         } else {
             Some(clicks_to_json(input.clicks))
         },
+    }
+}
+
+/// The start of the report's clock-offset line: the session's estimate in
+/// nanoseconds, `controlled − controller` (`yq_core::clock`) — the number
+/// every cross-process subtraction needs, and the one the click scenario's
+/// parent converts the pad's stamps with
+/// (`crate::click::clock_offset_from_notes`, `crate::click::measure`).
+pub(crate) const CLOCK_OFFSET_NOTE: &str = "clock offset: ";
+
+/// The report's clock-offset line (pure): the last offset the session saw,
+/// or `n/a` when no pong established one.
+fn clock_offset_note(offset_ns: Option<i64>) -> String {
+    match offset_ns {
+        Some(offset) => format!("{CLOCK_OFFSET_NOTE}{offset} ns (controlled − controller)"),
+        None => format!("{CLOCK_OFFSET_NOTE}n/a (no pong)"),
     }
 }
 
@@ -1172,8 +1189,8 @@ fn shutdown_ui(ui: UiThread) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        FrameTrace, UNPACED_NOTE, breakdown_tiling_gap, busiest_second, busiest_second_of,
-        compositor_note,
+        CLOCK_OFFSET_NOTE, FrameTrace, UNPACED_NOTE, breakdown_tiling_gap, busiest_second,
+        busiest_second_of, clock_offset_note, compositor_note,
     };
 
     #[test]
@@ -1268,5 +1285,30 @@ mod tests {
             compositor_note(None, Some(60)),
             "compositor: n/a (no compositor stamps)"
         );
+    }
+
+    /// The clock-offset line carries the ns number the click scenario's
+    /// parent parses (`crate::click::clock_offset_from_notes`), names its
+    /// sign convention, and says n/a without a pong — a line the parse
+    /// must not mistake for an estimate.
+    #[test]
+    fn the_clock_offset_line_carries_the_number_the_parent_parses() {
+        assert_eq!(
+            clock_offset_note(Some(-744_433_000)),
+            "clock offset: -744433000 ns (controlled − controller)"
+        );
+        assert_eq!(
+            crate::click::clock_offset_from_notes(&[clock_offset_note(Some(-744_433_000))]),
+            Some(-744_433_000)
+        );
+        assert_eq!(
+            crate::click::clock_offset_from_notes(&[clock_offset_note(None)]),
+            None
+        );
+        assert_eq!(
+            crate::click::clock_offset_from_notes(&["clock rtt p50: 0.22 ms".to_string()]),
+            None
+        );
+        assert!(CLOCK_OFFSET_NOTE.starts_with("clock offset: "));
     }
 }
