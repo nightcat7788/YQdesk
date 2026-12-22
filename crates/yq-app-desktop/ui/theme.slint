@@ -1,0 +1,55 @@
+// 视觉变量：UU 远程参考截图的近似值（ui-reference.md §7，实现时定成一组的
+// 全局变量）。颜色、字号、间距都从这里取，改一处全局生效。
+export global Theme {
+    // 底色：窗口和侧栏同色；侧栏右边一条细线；当前导航项浅灰底。
+    out property <color> window-bg: #F5F6F8;
+    out property <color> sidebar-line: #E6E8EB;
+    out property <color> nav-active-bg: #E8EAEE;
+    out property <color> hover-bg: #F2F3F5;
+
+    // 卡片：白底、1px 边线、8px 圆角、20px 内边距。
+    out property <color> card-bg: #FFFFFF;
+    out property <color> card-border: #E5E7EB;
+    out property <length> card-radius: 8px;
+    out property <length> card-pad: 20px;
+
+    // 文字：标题和正文、说明、标签、占位。
+    out property <color> text-main: #1F2329;
+    out property <color> text-secondary: #86909C;
+    out property <color> text-label: #4E5969;
+    out property <color> text-placeholder: #C9CDD4;
+    out property <length> page-title-size: 28px;
+    out property <length> card-title-size: 18px;
+    out property <length> body-size: 14px;
+    out property <length> small-size: 12px;
+    out property <length> id-size: 28px;
+
+    // 主色蓝：主按钮、开关打开时、勾选、当前项竖条、链接文字。
+    out property <color> primary: #3370FF;
+    // 悬停加深一档（参考只给了主色，悬停色是近似值）。
+    out property <color> primary-hover: #2B62E6;
+    out property <color> primary-disabled-bg: #E5E6EB;
+    out property <color> primary-disabled-text: #C9CDD4;
+
+    // 状态色：在线绿、忙碌黄、离线灰、危险红（「退出远控」「拒绝」）。
+    out property <color> online: #34C724;
+    out property <color> busy: #FFB400;
+    out property <color> offline: #C9CDD4;
+    out property <color> danger: #F54A45;
+    out property <color> danger-hover: #D93D38;
+
+    // 输入框：白底、1px 边线、圆角 6px、高 40px；开关关着时的轨道灰。
+    out property <color> input-border: #E5E7EB;
+    out property <length> control-height: 40px;
+    out property <length> control-radius: 6px;
+    out property <color> toggle-off: #C9CDD4;
+
+    // 提示条：浅蓝底，文字主色，链接主色蓝。
+    out property <color> hint-bg: #E8F3FF;
+
+    // 设备页大卡片：壁纸的纯色占位（本计划不加载图片）。
+    out property <color> wallpaper: #4C7BE5;
+
+    // 字体：Windows 上用雅黑。
+    out property <string> font-family: "Microsoft YaHei UI";
+}

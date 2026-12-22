@@ -1,0 +1,24 @@
+// 设置 › 常规：占位卡片。2A 在这个文件里补全自己的分组（开关、单选组），
+// 不必动设置页的其余部分。
+import { Theme } from "theme.slint";
+import { Card } from "widgets.slint";
+
+export component SettingsGeneral inherits Rectangle {
+    background: transparent;
+    VerticalLayout {
+        padding: 24px;
+        Card {
+            vertical-stretch: 0;
+            VerticalLayout {
+                padding: Theme.card-pad;
+                alignment: center;
+                Text {
+                    text: "此分区在后续步骤补全";
+                    color: Theme.text-secondary;
+                    font-size: Theme.body-size;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+    }
+}

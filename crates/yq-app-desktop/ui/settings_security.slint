@@ -1,0 +1,24 @@
+// 设置 › 安全：占位卡片。2A 把参考 §3 的分组搬进来——「无人值守」
+// （加入设备列表、访问密码）与「远程协助本机」（验证方式、验证码更新）。
+import { Theme } from "theme.slint";
+import { Card } from "widgets.slint";
+
+export component SettingsSecurity inherits Rectangle {
+    background: transparent;
+    VerticalLayout {
+        padding: 24px;
+        Card {
+            vertical-stretch: 0;
+            VerticalLayout {
+                padding: Theme.card-pad;
+                alignment: center;
+                Text {
+                    text: "此分区在后续步骤补全";
+                    color: Theme.text-secondary;
+                    font-size: Theme.body-size;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+    }
+}

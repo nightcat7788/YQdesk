@@ -38,7 +38,7 @@ use yq_platform_windows::input::SendInputInjector;
 use yq_platform_windows::media::{ControlledMedia, controlled_media};
 use yq_platform_windows::slint_ui::{UiGlobals, UiHandle, UiThread, spawn_ui_thread};
 
-use crate::ui::MainWindowHandle;
+use crate::ui::{DeviceItem, MainWindowHandle};
 use crate::{AppError, AutoAccept, ControlledOpts};
 
 /// 剩余寿齿低于这个值就换新票据（接受连接的窗口是 30 s，一张临近过期的票
@@ -81,12 +81,61 @@ fn waiting_detail(identity_changed: bool) -> String {
     }
 }
 
+/// 本机在侧边栏「我的设备」里的名称。
+fn local_host_name() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "本机".into())
+}
+
+/// 本机的设备条目。id 固定 "local"（9 位短 ID 是 2A 的；在那之前没有别的
+/// 设备可列）；被控会话进行中时 `controlled` 为真——设备页的「被控中」
+/// 信息条和「断开所有远控」由它驱动。
+fn local_device(controlled: bool) -> DeviceItem {
+    DeviceItem {
+        id: "local".into(),
+        name: local_host_name().into(),
+        platform: "windows".into(),
+        online: true,
+        controlled,
+    }
+}
+
+/// 把「我的设备」列表刷成本机一条、被控状态为 `controlled`。从运行时线程
+/// 调（走句柄的界面线程派发）。
+fn show_being_controlled(window: &MainWindowHandle, controlled: bool) {
+    window.set_devices(vec![local_device(controlled)]);
+}
+
+/// 用对方的连接票据发起今天的连接：与 `main.rs` 的 `controller <票据>` 是
+/// 同一条代码——同一个可执行文件、同一个子命令。开子进程而不在进程内直接
+/// 调 `controller::run`：Slint 的平台是进程全局且线程亲和的（见
+/// `ui_handles_cross_thread.rs` 的注释），被控端的界面线程之外再开一个
+/// Slint 事件循环会相撞；子进程里跑的就是今天从命令行连接的完整路径。
+/// 子进程的标准输出接空：协议行（CONNECTED/FIRST_FRAME）不能混进本进程的
+/// 票据协议流；日志照走标准错误与本机的 yqdesk.log。
+fn spawn_controller_with_ticket(ticket: &str) {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            tracing::warn!(error = %error, "无法定位可执行文件，连接没有发起");
+            return;
+        }
+    };
+    let spawned = std::process::Command::new(exe)
+        .arg("controller")
+        .arg(ticket)
+        .stdout(std::process::Stdio::null())
+        .spawn();
+    if let Err(error) = spawned {
+        tracing::warn!(error = %error, "拉起主控端失败");
+    }
+}
+
 /// 界面线程发给所有者的按钮请求。
 #[derive(Debug)]
 enum Request {
     /// “重新生成”：作废当前票据，换新的。
     NewTicket,
-    /// “断开”：结束当前会话（没有会话时无事可做）。
+    /// “断开所有远控”：结束当前会话（没有会话时无事可做）。
     Disconnect,
 }
 
@@ -279,6 +328,8 @@ async fn flow(
             }
             Ok(AcceptOutcome::Session(session)) => {
                 window.set_status("已连接".into());
+                // 本机的设备条目翻成「被控中」：设备页换成被控中的信息条。
+                show_being_controlled(&window, true);
                 // 权限在应用层的体现：非 CONTROL 的会话一律只读（Task 14 据
                 // 此不接输入通道），明细行写明白。
                 let session_kind = if session.granted() == permission::CONTROL {
@@ -311,6 +362,8 @@ async fn flow(
                     Ok(StreamEnd::Continue) => {
                         window.set_status("等待主控端连接".into());
                         window.set_detail(waiting_detail(identity_changed));
+                        // 会话结束：本机的设备条目回到在线未被控。
+                        show_being_controlled(&window, false);
                         // 断开后换新票据（重新打印 TICKET）；下一轮顶部会
                         // 起一轮新的构建。
                         ticket = None;
@@ -657,8 +710,11 @@ fn ticket_remaining(ticket: &Ticket) -> Duration {
     Duration::from_millis(ticket.expires_unix_ms.saturating_sub(now_ms))
 }
 
-/// 在界面线程上建主窗口：注册按钮回调并显示。按钮只发请求（票据按钮进请
-/// 求通道，提示按钮进提示通道）；复制就地做。
+/// 在界面线程上建主窗口：填本机已知的静态数据、注册回调并显示。按钮只发
+/// 请求（票据按钮进请求通道，提示按钮进提示通道）；复制就地做。页面导航
+/// 与验证码显隐是纯界面状态：回调把新值写回属性就算完成。没接回调的
+/// 控件（复制并分享、铅笔、文件传输、更多、信任复选框、允许开关）是给
+/// 2A/2B 留的位置，界面上各自禁用或原样无操作。
 fn build_ui(
     requests_tx: UnboundedSender<Request>,
     prompt_tx: mpsc::Sender<PromptAnswer>,
@@ -667,12 +723,23 @@ fn build_ui(
 ) -> Result<Box<dyn UiHandle>, std::string::String> {
     let window = MainWindowHandle::new().map_err(|e| format!("创建主窗口失败：{e}"))?;
     window.set_status("启动中".into());
+    // 静态数据：今天就知道的只有本机（名称、在线、允许被控）；ID、验证码
+    // 与「我的设备」的其余条目是 2A 的。默认停在远程协助页——今天的票据
+    // 就在这一页上。
+    window.set_page("assist".into());
+    window.set_settings_section("machine".into());
+    window.set_allow_remote(true);
+    window.set_code_visible(false);
+    window.set_product_version(env!("CARGO_PKG_VERSION").into());
+    window.set_device_name(local_host_name());
+    show_being_controlled(&window, false);
     let tx = requests_tx.clone();
     window.on_new_ticket(move || {
         let _ = tx.send(Request::NewTicket);
     });
+    // 设备页「断开所有远控」= 原来的「断开」。
     let tx = requests_tx.clone();
-    window.on_disconnect(move || {
+    window.on_disconnect_all(move || {
         let _ = tx.send(Request::Disconnect);
     });
     // 提示的三个按钮只把答案投进通道（容量 1，迟到答案由下一次提示排空）。
@@ -690,7 +757,83 @@ fn build_ui(
     let ticket_cell = Arc::clone(&current_ticket);
     let ticket_window = window.clone();
     window.on_copy_ticket(move || copy_ticket(&ticket_cell, &ticket_window));
+
+    // 页面导航：侧边栏项、设备行、设置的第二级导航都把新值写回属性。
+    let nav = window.clone();
+    window.on_select_page(move |page| nav.set_page(page.to_string()));
+    let nav = window.clone();
+    window.on_select_device(move |id| {
+        nav.set_selected_device(id.to_string());
+        nav.set_page("devices".into());
+    });
+    let nav = window.clone();
+    window.on_select_settings(move |section| {
+        nav.set_settings_section(section.to_string());
+        nav.set_page("settings".into());
+    });
+
+    // 眼睛图标：翻验证码的显隐。状态是界面线程自己的（Cell 就地翻）。
+    let visible = std::cell::Cell::new(false);
+    let reveal = window.clone();
+    window.on_reveal_code(move || {
+        visible.set(!visible.get());
+        reveal.set_code_visible(visible.get());
+    });
+
+    // 「连接」与设备页「进入桌面」：票据（YQ1. 开头）走今天的主控端路径
+    // （子进程，见 spawn_controller_with_ticket）；不是票据时提示一句，
+    // 按设备 ID 连接是 2A 的。
+    let connect = window.clone();
+    window.on_connect(move || {
+        if let Some(ui) = connect.component().upgrade() {
+            let partner = ui.get_partner_id().to_string();
+            if partner.starts_with("YQ1.") {
+                spawn_controller_with_ticket(partner.trim());
+            } else {
+                ui.set_assist_hint(
+                    "按设备 ID 连接在第 2A 步提供：现在可以把对方的连接票据粘贴到“伙伴的设备ID”里。".into(),
+                );
+            }
+        }
+    });
+    window.on_enter_desktop(move |id| {
+        // 本机条目的 id 不是票据：无事可做。2B 的文件传输也从这里分开。
+        if id.starts_with("YQ1.") {
+            spawn_controller_with_ticket(id.trim());
+        }
+    });
+
+    // 提示条：关闭链接清空提示，并让本次运行不再自动填入。
+    let autofill_off = std::rc::Rc::new(std::cell::Cell::new(false));
+    let dismiss = window.clone();
+    let off = std::rc::Rc::clone(&autofill_off);
+    window.on_dismiss_hint(move || {
+        off.set(true);
+        dismiss.set_assist_hint(String::new());
+    });
+
+    // 标题栏：最小化与关闭（无边框窗口没有原生按钮）。关闭 = 隐藏窗口，
+    // 与今天原生 X 的效果一致：最后一个窗口隐藏后事件循环结束，flow 随之收尾。
+    let title = window.clone();
+    window.on_minimize(move || title.minimize());
+    let title = window.clone();
+    window.on_close_window(move || {
+        let _ = title.hide();
+    });
+
     window.show().map_err(|e| format!("显示主窗口失败：{e}"))?;
+    // 参考的「已根据剪贴板自动填入设备 ID」：窗口第一次显示时读一次剪贴板，
+    // 像一张连接票据就填进「伙伴的设备ID」并用提示条告知。这是本计划唯一
+    // 一次读剪贴板（发起连接一侧的便利；被控会话的任何路径都不读它）。
+    if !autofill_off.get()
+        && let Ok(Some(text)) = WinClipboard::new().text()
+    {
+        let trimmed = text.trim();
+        if trimmed.starts_with("YQ1.") {
+            window.set_partner_id(trimmed.to_string());
+            window.set_assist_hint("已根据剪贴板自动填入连接票据".into());
+        }
+    }
     // 组件的强引用留在 ui.rs 的线程本地 keep-alive 里；句柄交回所有者线程。
     let _ = window_tx.send(window);
     Ok(Box::new(NoCleanup))

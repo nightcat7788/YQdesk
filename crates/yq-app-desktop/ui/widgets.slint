@@ -1,0 +1,504 @@
+// 主窗口共用的小部件：卡片、按钮、开关、胶囊、导航行、提示条和几个用
+// Slint 基本图形画的图标（ui-reference §1：图标自己画，不复制参考的图）。
+// 尺寸与配色一律取 Theme。
+import { Theme } from "theme.slint";
+
+// 卡片：白底、1px 边线、8px 圆角；内容由用例放进去（@children）。
+export component Card inherits Rectangle {
+    background: Theme.card-bg;
+    border-width: 1px;
+    border-color: Theme.card-border;
+    border-radius: Theme.card-radius;
+}
+
+// 主按钮：主色底、白字、6px 圆角、40px 高；不可用时灰底浅字（§7）。
+export component PrimaryButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback clicked();
+    height: Theme.control-height;
+    min-width: 96px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: Theme.control-radius;
+    background: !root.enabled ? Theme.primary-disabled-bg
+        : touch.has-hover ? Theme.primary-hover : Theme.primary;
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    Text {
+        text: root.text;
+        color: root.enabled ? white : Theme.primary-disabled-text;
+        font-size: Theme.body-size;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+    }
+}
+
+// 次按钮：白底、1px 边线、字色主文；danger 时字用危险红（「拒绝」）。
+export component SecondaryButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> danger: false;
+    callback clicked();
+    height: Theme.control-height;
+    min-width: 96px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: Theme.control-radius;
+    background: !root.enabled ? Theme.primary-disabled-bg
+        : touch.has-hover ? (root.danger ? Theme.danger-hover : Theme.hover-bg) : Theme.card-bg;
+    border-width: 1px;
+    border-color: root.enabled ? Theme.card-border : Theme.primary-disabled-bg;
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    Text {
+        text: root.text;
+        color: !root.enabled ? Theme.primary-disabled-text
+            : root.danger ? Theme.danger : Theme.text-main;
+        font-size: Theme.body-size;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+    }
+}
+
+// 开关：参考的蓝色胶囊（40×20，开时主色、关时灰），旋钮白色。
+export component ToggleSwitch inherits Rectangle {
+    in property <bool> checked;
+    callback toggled(bool);
+    width: 40px;
+    height: 20px;
+    vertical-stretch: 0;
+    horizontal-stretch: 0;
+    border-radius: 10px;
+    background: root.checked ? Theme.primary : Theme.toggle-off;
+    animate background { duration: 120ms; }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggled(!root.checked); }
+    }
+    Rectangle {
+        width: 16px;
+        height: 16px;
+        y: (parent.height - self.height) / 2;
+        x: root.checked ? parent.width - self.width - 2px : 2px;
+        animate x { duration: 120ms; }
+        border-radius: 8px;
+        background: white;
+    }
+}
+
+// 状态胶囊：深色底、绿点加「在线」/灰点加「离线」（参考 §2 设备页）。
+export component StatusPill inherits Rectangle {
+    in property <bool> online;
+    height: 26px;
+    min-width: 64px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 13px;
+    background: Theme.text-main;
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        alignment: center;
+        Rectangle {
+            width: 6px;
+            height: 6px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 3px;
+            background: root.online ? Theme.online : Theme.offline;
+        }
+        Text {
+            text: root.online ? "在线" : "离线";
+            color: white;
+            font-size: Theme.small-size;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// 标题栏的图标按钮：悬停浅灰底；关闭悬停变红。图标是画的（§1）。
+export component TitleBarButton inherits Rectangle {
+    in property <string> icon; // "refresh" | "minimize" | "close"
+    callback clicked();
+    width: 34px;
+    height: 30px;
+    border-radius: 4px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    background: touch.has-hover
+        ? (root.icon == "close" ? Theme.danger-hover : Theme.hover-bg)
+        : transparent;
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    // 刷新：一段圆弧加箭头。
+    if root.icon == "refresh": Path {
+        width: 16px;
+        height: 16px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: "M 12.8 8 A 4.8 4.8 0 1 1 8 3.2 M 8 3.2 L 10.4 1.6 M 8 3.2 L 10.6 4.8";
+        fill: transparent;
+        stroke: Theme.text-main;
+        stroke-width: 1.4px;
+        stroke-line-cap: round;
+    }
+    // 最小化：一条横线。
+    if root.icon == "minimize": Path {
+        width: 16px;
+        height: 16px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: "M 3.5 8 L 12.5 8";
+        fill: transparent;
+        stroke: Theme.text-main;
+        stroke-width: 1.4px;
+        stroke-line-cap: round;
+    }
+    // 关闭：两条对角线。
+    if root.icon == "close": Path {
+        width: 16px;
+        height: 16px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: "M 4 4 L 12 12 M 12 4 L 4 12";
+        fill: transparent;
+        stroke: touch.has-hover ? white : Theme.text-main;
+        stroke-width: 1.4px;
+        stroke-line-cap: round;
+    }
+}
+
+// 平台/栏目的图标记号：用基本图形画。windows 是四块田字；macos 是圆角
+// 方框加一个点；linux 是圆框；其余（assist/settings/all-devices）各自一个
+// 简单记号；空串不画。
+export component PlatformMark inherits Rectangle {
+    in property <string> platform;
+    // windows：四块田字。
+    if root.platform == "windows": Rectangle {
+        width: 16px;
+        height: 16px;
+        y: (parent.height - self.height) / 2;
+        background: transparent;
+        Rectangle { x: 0; y: 0; width: 7px; height: 7px; background: Theme.primary; border-radius: 1px; }
+        Rectangle { x: 9px; y: 0; width: 7px; height: 7px; background: Theme.primary; border-radius: 1px; }
+        Rectangle { x: 0; y: 9px; width: 7px; height: 7px; background: Theme.primary; border-radius: 1px; }
+        Rectangle { x: 9px; y: 9px; width: 7px; height: 7px; background: Theme.primary; border-radius: 1px; }
+    }
+    // macos：圆角方框加一个点。
+    if root.platform == "macos": Rectangle {
+        width: 16px;
+        height: 16px;
+        y: (parent.height - self.height) / 2;
+        background: transparent;
+        Rectangle {
+            width: 14px;
+            height: 14px;
+            x: 1px;
+            y: 1px;
+            border-radius: 4px;
+            border-width: 1.6px;
+            border-color: Theme.primary;
+            background: transparent;
+        }
+        Rectangle { x: 6px; y: 6px; width: 4px; height: 4px; border-radius: 2px; background: Theme.primary; }
+    }
+    // linux：圆框加一个点。
+    if root.platform == "linux": Rectangle {
+        width: 16px;
+        height: 16px;
+        y: (parent.height - self.height) / 2;
+        background: transparent;
+        Rectangle {
+            width: 14px;
+            height: 14px;
+            x: 1px;
+            y: 1px;
+            border-radius: 7px;
+            border-width: 1.6px;
+            border-color: Theme.primary;
+            background: transparent;
+        }
+        Rectangle { x: 6px; y: 6px; width: 4px; height: 4px; border-radius: 2px; background: Theme.primary; }
+    }
+    // 远程协助：两个相向的小方块加一条连线。
+    if root.platform == "assist": Rectangle {
+        width: 16px;
+        height: 16px;
+        y: (parent.height - self.height) / 2;
+        background: transparent;
+        Rectangle { x: 0; y: 5px; width: 6px; height: 6px; border-radius: 1px; border-width: 1.5px; border-color: Theme.text-main; }
+        Rectangle { x: 10px; y: 5px; width: 6px; height: 6px; border-radius: 1px; border-width: 1.5px; border-color: Theme.text-main; }
+        Rectangle { x: 6px; y: 7.5px; width: 4px; height: 1.5px; background: Theme.text-main; }
+    }
+    // 全部设备：四颗点。
+    if root.platform == "all-devices": Rectangle {
+        width: 16px;
+        height: 16px;
+        y: (parent.height - self.height) / 2;
+        background: transparent;
+        Rectangle { x: 0; y: 0; width: 6px; height: 6px; border-radius: 3px; background: Theme.primary; }
+        Rectangle { x: 10px; y: 0; width: 6px; height: 6px; border-radius: 3px; background: Theme.online; }
+        Rectangle { x: 0; y: 10px; width: 6px; height: 6px; border-radius: 3px; background: Theme.busy; }
+        Rectangle { x: 10px; y: 10px; width: 6px; height: 6px; border-radius: 3px; background: Theme.offline; }
+    }
+    // 我的设备（分组标题）：一台显示器。
+    if root.platform == "machine": Rectangle {
+        width: 16px;
+        height: 16px;
+        y: (parent.height - self.height) / 2;
+        background: transparent;
+        Rectangle {
+            x: 0;
+            y: 1px;
+            width: 16px;
+            height: 11px;
+            border-radius: 2px;
+            border-width: 1.5px;
+            border-color: Theme.text-main;
+            background: transparent;
+        }
+        Rectangle { x: 6.5px; y: 12px; width: 3px; height: 3px; background: Theme.text-main; }
+    }
+    // 设置：齿轮简化成一个圆加四个齿。
+    if root.platform == "settings": Rectangle {
+        width: 16px;
+        height: 16px;
+        y: (parent.height - self.height) / 2;
+        background: transparent;
+        Rectangle {
+            x: 3px;
+            y: 3px;
+            width: 10px;
+            height: 10px;
+            border-radius: 5px;
+            border-width: 1.6px;
+            border-color: Theme.text-main;
+            background: transparent;
+        }
+        Rectangle { x: 7px; y: 0; width: 2px; height: 3px; background: Theme.text-main; }
+        Rectangle { x: 7px; y: 13px; width: 2px; height: 3px; background: Theme.text-main; }
+        Rectangle { x: 0; y: 7px; width: 3px; height: 2px; background: Theme.text-main; }
+        Rectangle { x: 13px; y: 7px; width: 3px; height: 2px; background: Theme.text-main; }
+    }
+}
+
+// 侧边栏的一行：左边 3px 的蓝色竖条（当前项）+ 图标 + 文字；设备行前面
+// 是在线圆点。整行可点。
+export component NavRow inherits Rectangle {
+    in property <string> icon; // "assist" | "settings" | "all-devices" | 平台 "windows"/"macos"/"linux" | ""
+    in property <string> label;
+    in property <bool> active;
+    in property <bool> show-dot: false;
+    in property <bool> online: true;
+    in property <bool> indent: false; // 分组内的行缩进
+    callback clicked();
+    height: 40px;
+    border-radius: 4px;
+    background: root.active ? Theme.nav-active-bg
+        : touch.has-hover ? Theme.hover-bg : transparent;
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    // 当前项：左边一条 3px 的蓝色竖条（参考 §7）。
+    Rectangle {
+        visible: root.active;
+        x: 0;
+        y: 8px;
+        width: 3px;
+        height: parent.height - 16px;
+        border-radius: 2px;
+        background: Theme.primary;
+    }
+    HorizontalLayout {
+        x: root.indent ? 24px : 12px;
+        width: parent.width - self.x;
+        height: parent.height;
+        padding-left: 0px;
+        padding-right: 10px;
+        spacing: 8px;
+        if root.show-dot: Rectangle {
+            width: 6px;
+            height: 6px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 3px;
+            background: root.online ? Theme.online : Theme.offline;
+        }
+        Rectangle {
+            width: 18px;
+            height: parent.height;
+            PlatformMark {
+                width: parent.width;
+                height: 18px;
+                y: (parent.height - self.height) / 2;
+                platform: root.icon;
+            }
+        }
+        Text {
+            text: root.label;
+            color: Theme.text-main;
+            font-size: Theme.body-size;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+    }
+}
+
+// 侧边栏的分组标题（「我的设备」）：图标加文字加折叠箭头。第一版不可折叠。
+export component GroupHeader inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    height: 36px;
+    background: transparent;
+    HorizontalLayout {
+        x: 12px;
+        width: parent.width - self.x;
+        height: parent.height;
+        padding-right: 10px;
+        spacing: 8px;
+        Rectangle {
+            width: 18px;
+            height: parent.height;
+            PlatformMark {
+                width: parent.width;
+                height: 18px;
+                y: (parent.height - self.height) / 2;
+                platform: root.icon;
+            }
+        }
+        Text {
+            text: root.label;
+            color: Theme.text-main;
+            font-size: Theme.body-size;
+            font-weight: 500;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        Path {
+            width: 14px;
+            height: 14px;
+            y: (parent.height - self.height) / 2;
+            viewbox-width: 16;
+            viewbox-height: 16;
+            commands: "M 4 10 L 8 6 L 12 10";
+            fill: transparent;
+            stroke: Theme.text-secondary;
+            stroke-width: 1.4px;
+            stroke-line-cap: round;
+            stroke-line-join: round;
+        }
+    }
+}
+
+// 提示条：浅蓝底，一行说明加一个链接文字（参考 §2 提示条）。
+export component HintBar inherits Rectangle {
+    in property <string> text;
+    in property <string> link-text;
+    callback link-clicked();
+    height: 36px;
+    border-radius: 4px;
+    background: Theme.hint-bg;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 12px;
+        Text {
+            text: root.text;
+            color: Theme.text-main;
+            font-size: Theme.body-size;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        Rectangle {
+            width: link-label.preferred-width;
+            height: parent.height;
+            background: transparent;
+            link-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.link-clicked(); }
+            }
+            link-label := Text {
+                text: root.link-text;
+                color: link-touch.has-hover ? Theme.primary-hover : Theme.primary;
+                font-size: Theme.body-size;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+// 眼睛图标（显示/隐藏验证码）：轮廓加瞳孔。
+export component EyeIcon inherits Rectangle {
+    in property <bool> enabled: true;
+    callback clicked();
+    width: 24px;
+    height: 24px;
+    background: transparent;
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+    Path {
+        width: 18px;
+        height: 18px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        viewbox-width: 18;
+        viewbox-height: 18;
+        commands: "M 2 9 C 4.5 4.8 13.5 4.8 16 9 C 13.5 13.2 4.5 13.2 2 9 Z";
+        fill: transparent;
+        stroke: root.enabled ? Theme.text-secondary : Theme.text-placeholder;
+        stroke-width: 1.4px;
+    }
+    Rectangle {
+        width: 5px;
+        height: 5px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: 3px;
+        background: root.enabled ? Theme.text-secondary : Theme.text-placeholder;
+    }
+}
+
+// 铅笔图标（设置固定验证码）；本计划禁用（2A 接「访问密码」）。
+export component PencilIcon inherits Rectangle {
+    in property <bool> enabled: false;
+    callback clicked();
+    width: 24px;
+    height: 24px;
+    background: transparent;
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+    Path {
+        width: 18px;
+        height: 18px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        viewbox-width: 18;
+        viewbox-height: 18;
+        commands: "M 3 15 L 3.8 11.8 L 12 3.6 A 1.6 1.6 0 0 1 14.4 6 L 6.2 14.2 Z";
+        fill: root.enabled ? Theme.text-secondary : Theme.text-placeholder;
+        stroke: transparent;
+    }
+}

@@ -1,0 +1,40 @@
+// 设置 › 关于：产品名、版本、Slint 免版税许可的说明，以及 AboutSlint
+// 组件（许可证要求分发前展示；串流窗口的「关于」里也保留一份，S2 才挪走）。
+import { AboutSlint } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Card } from "widgets.slint";
+
+export component SettingsAbout inherits Rectangle {
+    in property <string> product-name;
+    in property <string> version;
+
+    background: transparent;
+    VerticalLayout {
+        padding: 24px;
+        Card {
+            vertical-stretch: 0;
+            VerticalLayout {
+                padding: Theme.card-pad;
+                spacing: 12px;
+                Text {
+                    text: root.product-name == "" ? "YQdesk" : root.product-name;
+                    color: Theme.text-main;
+                    font-size: 20px;
+                    font-weight: 700;
+                }
+                Text {
+                    text: "版本 " + (root.version == "" ? "—" : root.version);
+                    color: Theme.text-label;
+                    font-size: Theme.body-size;
+                }
+                Text {
+                    text: "本应用使用 Slint 构建；Slint 在其免版税许可（royalty-free licence）下提供。";
+                    color: Theme.text-secondary;
+                    font-size: Theme.body-size;
+                    wrap: word-wrap;
+                }
+                AboutSlint { }
+            }
+        }
+    }
+}

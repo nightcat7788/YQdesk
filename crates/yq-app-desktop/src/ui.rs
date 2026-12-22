@@ -40,9 +40,92 @@ impl MainWindowHandle {
         })
     }
 
+    /// 返回组件的弱引用（与 [`StreamWindowHandle::component`] 同一用途：
+    /// 回调里要读属性时从这里 upgrade）。
+    pub fn component(&self) -> slint::Weak<MainWindow> {
+        self.weak.clone()
+    }
+
+    /// 设置当前页面："devices" | "assist" | "settings"。
+    pub fn set_page(&self, value: String) {
+        self.dispatch(move |window| window.set_page(value.into()));
+    }
+
+    /// 设置侧边栏「我的设备」的设备列表。收 `Vec` 而不是 `ModelRc`：
+    /// `ModelRc` 装着 `Rc`，不能过跨线程的 dispatch（与 `slint::Image`
+    /// 同一限制）；模型在界面线程上现建。
+    pub fn set_devices(&self, value: Vec<DeviceItem>) {
+        self.dispatch(move |window| {
+            window.set_devices(slint::ModelRc::from(std::rc::Rc::new(
+                slint::VecModel::from(value),
+            )));
+        });
+    }
+
+    /// 设置选中的设备 id（空串 = 全部设备的空状态）。
+    pub fn set_selected_device(&self, value: String) {
+        self.dispatch(move |window| window.set_selected_device(value.into()));
+    }
+
+    /// 设置本机名称（侧边栏设备行、设备页与本机信息）。
+    pub fn set_device_name(&self, value: String) {
+        self.dispatch(move |window| window.set_device_name(value.into()));
+    }
+
+    /// 设置本设备的 9 位短 ID。界面按参考每三位隔一个细空格显示；Slint
+    /// 表达式切不了字符串，分组在这里做——恰好 9 位数字才加，别的原样。
+    pub fn set_device_id(&self, value: String) {
+        self.dispatch(move |window| window.set_device_id(group_thin_id(&value).into()));
+    }
+
+    /// 设置本设备验证码（遮盖由界面的 code-visible 决定）。
+    pub fn set_device_code(&self, value: String) {
+        self.dispatch(move |window| window.set_device_code(value.into()));
+    }
+
+    /// 显示/遮盖本设备验证码。
+    pub fn set_code_visible(&self, value: bool) {
+        self.dispatch(move |window| window.set_code_visible(value));
+    }
+
+    /// 设置「允许他人远程协助」开关。
+    pub fn set_allow_remote(&self, value: bool) {
+        self.dispatch(move |window| window.set_allow_remote(value));
+    }
+
     /// 设置票据文本。
     pub fn set_ticket(&self, value: String) {
         self.dispatch(move |window| window.set_ticket(value.into()));
+    }
+
+    /// 设置票据行的二维码图。`slint::Image` 不是 `Send`（文件头注释里的
+    /// 同款限制），排不进跨线程的 dispatch：只能在界面线程上调用，别的
+    /// 线程上调用丢弃并记一条日志。
+    pub fn set_ticket_qr(&self, value: slint::Image) {
+        if std::thread::current().id() == self.ui_thread {
+            if let Some(window) = self.weak.upgrade() {
+                window.set_ticket_qr(value);
+            } else {
+                tracing::debug!("UI update skipped: the window is already closed");
+            }
+        } else {
+            tracing::warn!("set_ticket_qr 只能在界面线程上调用，更新被丢弃");
+        }
+    }
+
+    /// 设置伙伴的设备 ID（输入框，双向）。
+    pub fn set_partner_id(&self, value: String) {
+        self.dispatch(move |window| window.set_partner_id(value.into()));
+    }
+
+    /// 设置伙伴的设备验证码（输入框，双向）。
+    pub fn set_partner_code(&self, value: String) {
+        self.dispatch(move |window| window.set_partner_code(value.into()));
+    }
+
+    /// 设置远程协助页的提示条；空串不显示。
+    pub fn set_assist_hint(&self, value: String) {
+        self.dispatch(move |window| window.set_assist_hint(value.into()));
     }
 
     /// 设置状态行。
@@ -55,7 +138,17 @@ impl MainWindowHandle {
         self.dispatch(move |window| window.set_detail(value.into()));
     }
 
-    /// 显示/收起授权提示面板（为真时窗口换成提示，票据组隐藏）。
+    /// 设置产品版本（设置 › 关于）。
+    pub fn set_product_version(&self, value: String) {
+        self.dispatch(move |window| window.set_product_version(value.into()));
+    }
+
+    /// 设置设置的分区："machine" | "general" | "security" | "network" | "about"。
+    pub fn set_settings_section(&self, value: String) {
+        self.dispatch(move |window| window.set_settings_section(value.into()));
+    }
+
+    /// 显示/收起授权提示（模态盖在当前页面上）。
     pub fn set_prompting(&self, value: bool) {
         self.dispatch(move |window| window.set_prompting(value));
     }
@@ -65,34 +158,131 @@ impl MainWindowHandle {
         self.dispatch(move |window| window.set_prompt_text(value.into()));
     }
 
-    /// 注册“复制”按钮回调。在界面线程上调用。
+    /// 是否显示「信任此设备，以后不再询问」（2A 才会提供）。
+    pub fn set_trust_offered(&self, value: bool) {
+        self.dispatch(move |window| window.set_trust_offered(value));
+    }
+
+    /// 设置「信任此设备」复选框的当前值（双向）。
+    pub fn set_trust_checked(&self, value: bool) {
+        self.dispatch(move |window| window.set_trust_checked(value));
+    }
+
+    /// 注册侧边栏页面项（远程协助 / 设置）的回调。在界面线程上调用。
+    pub fn on_select_page(&self, callback: impl Fn(slint::SharedString) + 'static) {
+        self.register(move |window| window.on_select_page(callback));
+    }
+
+    /// 注册设备行（含全部设备）的回调。在界面线程上调用。
+    pub fn on_select_device(&self, callback: impl Fn(slint::SharedString) + 'static) {
+        self.register(move |window| window.on_select_device(callback));
+    }
+
+    /// 注册「允许他人远程协助」开关的回调。在界面线程上调用。
+    pub fn on_toggle_allow_remote(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_toggle_allow_remote(callback));
+    }
+
+    /// 注册眼睛图标（显示验证码）的回调。在界面线程上调用。
+    pub fn on_reveal_code(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_reveal_code(callback));
+    }
+
+    /// 注册铅笔图标（设置固定验证码，2A）的回调。在界面线程上调用。
+    pub fn on_edit_code(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_edit_code(callback));
+    }
+
+    /// 注册「复制并分享」（2A）的回调。在界面线程上调用。
+    pub fn on_copy_and_share(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_copy_and_share(callback));
+    }
+
+    /// 注册票据行「复制」按钮的回调。在界面线程上调用。
     pub fn on_copy_ticket(&self, callback: impl Fn() + 'static) {
         self.register(move |window| window.on_copy_ticket(callback));
     }
 
-    /// 注册“重新生成”按钮回调。在界面线程上调用。
+    /// 注册票据行「重新生成」按钮的回调。在界面线程上调用。
     pub fn on_new_ticket(&self, callback: impl Fn() + 'static) {
         self.register(move |window| window.on_new_ticket(callback));
     }
 
-    /// 注册“断开”按钮回调。在界面线程上调用。
-    pub fn on_disconnect(&self, callback: impl Fn() + 'static) {
-        self.register(move |window| window.on_disconnect(callback));
+    /// 注册「连接」按钮的回调。在界面线程上调用。
+    pub fn on_connect(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_connect(callback));
     }
 
-    /// 注册“允许控制”按钮回调。在界面线程上调用。
+    /// 注册提示条「关闭自动识别」链接的回调。在界面线程上调用。
+    pub fn on_dismiss_hint(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_dismiss_hint(callback));
+    }
+
+    /// 注册设备页「进入桌面」的回调（参数是设备 id）。在界面线程上调用。
+    pub fn on_enter_desktop(&self, callback: impl Fn(slint::SharedString) + 'static) {
+        self.register(move |window| window.on_enter_desktop(callback));
+    }
+
+    /// 注册设备页「文件传输」（2B）的回调。在界面线程上调用。
+    pub fn on_file_transfer(&self, callback: impl Fn(slint::SharedString) + 'static) {
+        self.register(move |window| window.on_file_transfer(callback));
+    }
+
+    /// 注册设备页「更多」的回调。在界面线程上调用。
+    pub fn on_device_more(&self, callback: impl Fn(slint::SharedString) + 'static) {
+        self.register(move |window| window.on_device_more(callback));
+    }
+
+    /// 注册「断开所有远控」按钮的回调。在界面线程上调用。
+    pub fn on_disconnect_all(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_disconnect_all(callback));
+    }
+
+    /// 注册设置第二级导航的回调。在界面线程上调用。
+    pub fn on_select_settings(&self, callback: impl Fn(slint::SharedString) + 'static) {
+        self.register(move |window| window.on_select_settings(callback));
+    }
+
+    /// 注册「允许控制」按钮回调。在界面线程上调用。
     pub fn on_allow_control(&self, callback: impl Fn() + 'static) {
         self.register(move |window| window.on_allow_control(callback));
     }
 
-    /// 注册“仅允许观看”按钮回调。在界面线程上调用。
+    /// 注册「仅允许观看」按钮回调。在界面线程上调用。
     pub fn on_allow_view(&self, callback: impl Fn() + 'static) {
         self.register(move |window| window.on_allow_view(callback));
     }
 
-    /// 注册“拒绝”按钮回调。在界面线程上调用。
+    /// 注册「拒绝」按钮回调。在界面线程上调用。
     pub fn on_reject(&self, callback: impl Fn() + 'static) {
         self.register(move |window| window.on_reject(callback));
+    }
+
+    /// 注册「信任此设备」复选框变化的回调（2A）。在界面线程上调用。
+    pub fn on_trust_changed(&self, callback: impl Fn(bool) + 'static) {
+        self.register(move |window| window.on_trust_changed(callback));
+    }
+
+    /// 注册标题栏「最小化」按钮的回调。在界面线程上调用。
+    pub fn on_minimize(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_minimize(callback));
+    }
+
+    /// 注册标题栏「关闭」按钮的回调。在界面线程上调用。
+    pub fn on_close_window(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_close_window(callback));
+    }
+
+    /// 最小化窗口。窗口已被丢弃时无事可做。
+    pub fn minimize(&self) {
+        self.dispatch(|window| window.window().set_minimized(true));
+    }
+
+    /// 隐藏窗口（与原生关闭按钮同一效果：最后一个窗口隐藏后事件循环结束）。
+    /// 窗口已被丢弃时返回错误。
+    pub fn hide(&self) -> Result<(), slint::PlatformError> {
+        let window = self.weak.upgrade().ok_or_else(closed_window)?;
+        window.hide()
     }
 
     /// 显示窗口。窗口已被丢弃时返回错误。
@@ -250,4 +440,43 @@ impl StreamWindowHandle {
 
 fn closed_window() -> slint::PlatformError {
     slint::PlatformError::Other("窗口已被丢弃".into())
+}
+
+/// 9 位短 ID 的显示分组：每三位隔一个细空格（U+2009，参考 §2「293 874 622」）。
+/// 只对恰好 9 位数字的串生效（其余原样返回）——本设备 ID 是 2A 提供的，
+/// 在那之前输入什么都原样显示。Slint 表达式切不了字符串，分组只能在
+/// Rust 这边做（setter 里调）。
+fn group_thin_id(raw: &str) -> String {
+    let digits = raw.len() == 9 && raw.bytes().all(|b| b.is_ascii_digit());
+    if !digits {
+        return raw.to_owned();
+    }
+    let bytes = raw.as_bytes();
+    let mut grouped = String::with_capacity(raw.len() + 2 * ' '.len_utf8());
+    for (index, chunk) in bytes.as_chunks::<3>().0.iter().enumerate() {
+        if index > 0 {
+            grouped.push(' ');
+        }
+        // 每个 3 字节块都是整段 ASCII 数字的一部分，按 ASCII 直取安全。
+        grouped.push_str(std::str::from_utf8(chunk).unwrap_or(""));
+    }
+    grouped
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::group_thin_id;
+
+    #[test]
+    fn nine_digits_are_grouped_in_threes_with_thin_spaces() {
+        assert_eq!(group_thin_id("293874622"), "293 874 622");
+    }
+
+    #[test]
+    fn anything_else_is_left_alone() {
+        assert_eq!(group_thin_id(""), "");
+        assert_eq!(group_thin_id("12345678"), "12345678");
+        assert_eq!(group_thin_id("1234567890"), "1234567890");
+        assert_eq!(group_thin_id("12345678a"), "12345678a");
+    }
 }
