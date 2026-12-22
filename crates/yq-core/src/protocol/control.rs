@@ -3,6 +3,7 @@
 use iroh::endpoint::{ReadError, ReadExactError, RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 
+use super::audio::{AudioFormat, DisplayEntry};
 use super::wire::{WireError, decode, encode};
 
 /// Upper bound for one control frame's body. Checked before any allocation.
@@ -109,6 +110,47 @@ pub enum ControlMessage {
     Features {
         flags: u64,
     },
+    /// The controlled side's display inventory, sent right after the
+    /// handshake. Names are cut to 32 characters on the encoding side
+    /// ([`DisplayEntry::new`]); the decoder's only bound is
+    /// [`CONTROL_MAX_LEN`]'s bincode limit, never the peer's restraint.
+    DisplayList {
+        displays: Vec<DisplayEntry>,
+    },
+    /// The controller picks a display to watch; the controlled side rebuilds
+    /// its send pipeline for it. Gated on the peer's `FEATURE_MULTI_DISPLAY`.
+    SelectDisplay {
+        display_id: u8,
+    },
+    /// A switch finished: the send pipeline restarted (sequence from 0, the
+    /// first frame a keyframe) at `width`×`height`.
+    DisplaySwitched {
+        display_id: u8,
+        width: u16,
+        height: u16,
+    },
+    /// Turn the session's audio on or off. Gated on the peer's
+    /// `FEATURE_AUDIO`.
+    AudioRequest {
+        on: bool,
+    },
+    /// Audio started, in this exact format.
+    AudioStarted {
+        format: AudioFormat,
+    },
+    /// Audio was refused; `reason` is a short human-readable note (≤ 64
+    /// characters) for the controller's UI.
+    AudioRefused {
+        reason: String,
+    },
+    /// Mute the controlled side's speakers; needs CONTROL permission, and a
+    /// view-only session refuses it like every other privileged request. The
+    /// controlled side remembers its original state before the first mute
+    /// and restores it at the session's end when `restore_on_end` is set.
+    SetSpeakerMute {
+        muted: bool,
+        restore_on_end: bool,
+    },
 }
 
 /// Hand-written `Debug`: the derived one prints `Hello`'s 32-byte token — a
@@ -167,6 +209,41 @@ impl std::fmt::Debug for ControlMessage {
                 .field("enabled", enabled)
                 .finish(),
             Self::Features { flags } => f.debug_struct("Features").field("flags", flags).finish(),
+            Self::DisplayList { displays } => f
+                .debug_struct("DisplayList")
+                .field("displays", displays)
+                .finish(),
+            Self::SelectDisplay { display_id } => f
+                .debug_struct("SelectDisplay")
+                .field("display_id", display_id)
+                .finish(),
+            Self::DisplaySwitched {
+                display_id,
+                width,
+                height,
+            } => f
+                .debug_struct("DisplaySwitched")
+                .field("display_id", display_id)
+                .field("width", width)
+                .field("height", height)
+                .finish(),
+            Self::AudioRequest { on } => f.debug_struct("AudioRequest").field("on", on).finish(),
+            Self::AudioStarted { format } => f
+                .debug_struct("AudioStarted")
+                .field("format", format)
+                .finish(),
+            Self::AudioRefused { reason } => f
+                .debug_struct("AudioRefused")
+                .field("reason", reason)
+                .finish(),
+            Self::SetSpeakerMute {
+                muted,
+                restore_on_end,
+            } => f
+                .debug_struct("SetSpeakerMute")
+                .field("muted", muted)
+                .field("restore_on_end", restore_on_end)
+                .finish(),
         }
     }
 }

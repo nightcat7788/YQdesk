@@ -11,7 +11,10 @@ pub mod input;
 pub mod stream;
 pub mod wire;
 
-pub use audio::{AUDIO_CODEC_OPUS, AudioFormat};
+pub use audio::{
+    AUDIO_CODEC_OPUS, AUDIO_DATAGRAM_MAX, AUDIO_DATAGRAM_MIN, AUDIO_MARKER, AUDIO_MAX_PAYLOAD,
+    AudioDatagram, AudioFormat, DisplayEntry, decode_audio_datagram, encode_audio_datagram,
+};
 pub use control::{
     CONTROL_MAX_LEN, Capabilities, ControlMessage, ControlReadError, DisplayInfo, ReceiverReport,
     RejectReason, SenderStats, decode_control, encode_control, read_control, write_control,
