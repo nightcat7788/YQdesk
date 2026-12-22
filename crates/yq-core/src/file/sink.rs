@@ -386,7 +386,10 @@ fn normalize_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 
 /// Inserts `(start, end)` into the sorted, merged `ranges`, coalescing
 /// with every range it overlaps or touches, so `complete` is one
-/// comparison.
+/// comparison. The new range may fall *between* existing ones — chunks
+/// arrive out of order across the transfer's parallel streams — so the
+/// merged output is re-sorted before it is stored: the invariant (sorted,
+/// disjoint) is restored here, not at the call site.
 fn merge_range(ranges: &mut Vec<(u64, u64)>, mut start: u64, mut end: u64) {
     let mut merged = Vec::with_capacity(ranges.len() + 1);
     for &(s, e) in ranges.iter() {
@@ -398,6 +401,7 @@ fn merge_range(ranges: &mut Vec<(u64, u64)>, mut start: u64, mut end: u64) {
         }
     }
     merged.push((start, end));
+    merged.sort_unstable();
     debug_assert!(merged.windows(2).all(|w| w[0].1 < w[1].0));
     *ranges = merged;
 }
