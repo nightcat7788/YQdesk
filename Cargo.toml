@@ -30,8 +30,14 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
 base64 = "0.22"
 getrandom = "0.2"
+argon2 = "0.6"
 sha2 = "0.11"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+axum = "0.8"
+rusqlite = { version = "0.44", features = ["bundled"] }
+# Only the `server` feature's `Server`/`ServerConfig` are non-default; Task 8
+# depends on this line, added here so the workspace list is settled.
+iroh-relay = { version = "1.7", features = ["server"] }
 pollster = "0.4"
 tempfile = "3"
 yq-core = { path = "crates/yq-core" }
