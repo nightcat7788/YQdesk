@@ -25,6 +25,18 @@ windows = { workspace = true, features = [
     "Win32_System_Memory",
     # `dpapi.rs`: `CryptProtectData`/`CryptUnprotectData` guard the node key.
     "Win32_Security_Cryptography",
+    # `audio_capture.rs`/`audio_playback.rs`/`audio_mute.rs`: the WASAPI
+    # clients, capture/render buffers and the device enumerator.
+    "Win32_Media_Audio",
+    # `audio_mute.rs`: `IAudioEndpointVolume` lives in the `Endpoints`
+    # submodule, behind its own feature.
+    "Win32_Media_Audio_Endpoints",
+    # Plan 2C's display lane (Task 9/10) enumerates adapters and outputs
+    # through `Win32::Devices::Display`.
+    "Win32_Devices_Display",
+    # `audio_capture.rs`/`audio_playback.rs`/`audio_mute.rs`:
+    # `IMMDevice::Activate` takes a `PROPVARIANT` parameter.
+    "Win32_System_Com_StructuredStorage",
 ] }
 windows-d3d12.workspace = true
 slint.workspace = true
