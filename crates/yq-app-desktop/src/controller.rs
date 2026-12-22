@@ -22,6 +22,13 @@
 //! 开关默认关着、会话建立后才打开——Task 5 的同步在开关打开那一刻取基线，
 //! 会话之前就在剪贴板里的内容不会被发出去；离开时三个任务一并 `abort()`。
 //!
+//! 声音（2C Task 8）：控制中心的声音行由三个 watch 驱动（`sound_row` 纯装
+//! 配；行的可用位是对端宣布的 `FEATURE_AUDIO`，静音叶要 CONTROL）。「开启
+//! 声音」发 `AudioRequest` 并在 2 s 内等回执起停 [`run_audio_receiver`]（视
+//! 频延迟喂接收快照的 glass-to-glass p50）；「静音远行」「恢复设置」发
+//! `SetSpeakerMute`；会话收尾停并 join 接收端。音频的计数不上界面（基准
+//! 的事，Task 11）。
+//!
 //! 线程与等待纪律与被控端一致（见 [`crate::controlled`]）：界面线程托管共用
 //! [`crate::controlled::UiHost`]。接收管线的句柄由所有者直接持有（收尾的
 //! `stop()` → 有界 `join()` 就在这里做），统计与首帧用 watch 克隆，见
@@ -31,18 +38,23 @@ use std::cell::RefCell;
 use std::io::Write as _;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use slint::ComponentHandle as _;
 use slint::wgpu_30::wgpu;
 use tokio::sync::watch;
+use yq_core::audio::opus::OpusCodec;
+use yq_core::audio::recv::{AudioReceiverHandle, run_audio_receiver};
 use yq_core::clock::monotonic_ns;
 use yq_core::media::recv::{ReceiverConfig, ReceiverHandle, ReceiverSnapshot, run_receiver};
 use yq_core::panel::{Action, Effect, PanelNumbers, PanelState, format_panel};
 use yq_core::pin::PinStore;
 use yq_core::platform::PlatformError;
-use yq_core::protocol::{Capabilities, Codec, InputEvent, InputKind};
+use yq_core::protocol::{
+    AudioFormat, Capabilities, Codec, ControlMessage, FEATURE_AUDIO, InputEvent, InputKind,
+};
 use yq_core::ticket::Ticket;
 use yq_core::transport::RelayOpt;
 use yq_core::transport::controller::ControllerSession;
@@ -53,6 +65,7 @@ use yq_core::transport::{ConnectionInfo, InputSender, PathKind};
 
 use crate::stream_input::{Capture, InputSink};
 
+use yq_platform_windows::audio_playback::WasapiSink;
 use yq_platform_windows::clipboard::WinClipboard;
 use yq_platform_windows::decoder::MfDecoder;
 use yq_platform_windows::gpu::{Gpu, pick_render_gpu};
@@ -66,15 +79,28 @@ use crate::controlled::{UiHost, with_ui_teardown};
 use crate::ui::{CenterItem, CenterLeaf, StreamWindow, StreamWindowHandle};
 use crate::{AppError, ControllerOpts};
 
+/// 声音行的三个叶 id → 动作（stream_panel.rs 的 center-action 分发转交，
+/// [`dispatch_sound_action`] 递给 tokio 侧的接线）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SoundLeaf {
+    /// 「开启声音」：`AudioRequest{on}` 的切换。
+    SoundOn,
+    /// 「被控端静音远行」：`SetSpeakerMute` 的切换（要 CONTROL 权限）。
+    MuteRemote,
+    /// 「远程结束后恢复被控端声音设置」：静音的收尾策略切换。
+    RestoreSound,
+}
+
 /// 控制中心的一个条目被点之后要做的事。面板状态走 [`Action`]；相对鼠标、
-/// 发送文字的浮条和退出远控不走面板，各自有接线（stream_panel.rs 只认这
-/// 个枚举， id 的翻译只发生在 [`center_action`]）。
+/// 发送文字的浮条、退出远控和声音行不走面板，各自有接线（stream_panel.rs
+/// 只认这个枚举， id 的翻译只发生在 [`center_action`]）。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum CenterAction {
     Panel(Action),
     ToggleRelative,
     TextBar,
     Disconnect,
+    Sound(SoundLeaf),
 }
 
 /// id → 动作的唯一一张表（brief 定的：2B/2C 往这里加行，别处不散着写）。
@@ -91,15 +117,136 @@ pub(crate) fn center_action(row: &str, leaf: &str) -> Option<CenterAction> {
         ("more", "send-text") => Some(CenterAction::TextBar),
         ("more", "about") => Some(CenterAction::Panel(Action::ShowAbout)),
         ("exit", "") => Some(CenterAction::Disconnect),
+        ("sound", "sound-on") => Some(CenterAction::Sound(SoundLeaf::SoundOn)),
+        ("sound", "mute-remote") => Some(CenterAction::Sound(SoundLeaf::MuteRemote)),
+        ("sound", "restore-sound") => Some(CenterAction::Sound(SoundLeaf::RestoreSound)),
         _ => None,
     }
 }
 
+/// 声音行的输入状态（纯数据）：三个开关是会话里的 watch，两个常量在连接
+/// 时定下。测试直接构造（tests/session_audio.rs）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SoundRowState {
+    pub sound_on: bool,
+    pub speaker_muted: bool,
+    pub restore_on_end: bool,
+    /// 对端（被控端）宣布了 `FEATURE_AUDIO`。
+    pub peer_audio: bool,
+    /// 会话权限是 CONTROL。
+    pub control: bool,
+}
+
+impl SoundRowState {
+    /// 没有会话时的读数：行灰着，恢复策略保持默认开。
+    pub fn off() -> Self {
+        Self {
+            sound_on: false,
+            speaker_muted: false,
+            restore_on_end: true,
+            peer_audio: false,
+            control: false,
+        }
+    }
+}
+
+/// 声音行的装配（纯函数，词与参考 §4 逐字）：行的 `enabled` 是对端宣布的
+/// `FEATURE_AUDIO`（R-2C-8：核心对没宣布特性的启动请求一律 `Err`，界面先
+/// 不给点）；静音叶的可用位是 CONTROL 权限（R-2C-3：声音跟观看权限走，
+/// 静音要可控制）；静音叶的说明只在静音时显示。
+pub fn sound_row(state: SoundRowState) -> CenterItem {
+    let no_shortcut = slint::SharedString::new();
+    CenterItem {
+        id: "sound".into(),
+        icon: "sound".into(),
+        label: "声音".into(),
+        enabled: state.peer_audio,
+        danger: false,
+        shortcut: no_shortcut.clone(),
+        children: slint::ModelRc::from(std::rc::Rc::new(slint::VecModel::from(vec![
+            CenterLeaf {
+                id: "sound-on".into(),
+                label: "开启声音".into(),
+                enabled: true,
+                checked: state.sound_on,
+                shortcut: no_shortcut.clone(),
+                note: no_shortcut.clone(),
+            },
+            CenterLeaf {
+                id: "mute-remote".into(),
+                label: "被控端静音远行".into(),
+                enabled: state.control,
+                checked: state.speaker_muted,
+                shortcut: no_shortcut.clone(),
+                note: if state.speaker_muted {
+                    "被控端已静音。关闭后恢复被控端声音设置。".into()
+                } else {
+                    no_shortcut.clone()
+                },
+            },
+            CenterLeaf {
+                id: "restore-sound".into(),
+                label: "远程结束后恢复被控端声音设置".into(),
+                enabled: true,
+                checked: state.restore_on_end,
+                shortcut: no_shortcut.clone(),
+                note: no_shortcut,
+            },
+        ]))),
+    }
+}
+
+/// 声音行的会话读数：界面线程的 [`center_items`] 借着读，会话接线装上、
+/// tokio 侧（[`run_sound`]）搬动。`watch::Receiver::borrow()` 只是读值，
+/// 不需要运行时，跨线程安全。
+pub(crate) struct SoundWatches {
+    sound_on: watch::Receiver<bool>,
+    speaker_muted: watch::Receiver<bool>,
+    restore_on_end: watch::Receiver<bool>,
+    peer_audio: bool,
+    control: bool,
+}
+
+/// 一个进程只跑一条主控会话（controlled.rs 的 single-flight）：会话接线时
+/// 装一次。没装上（还没有会话）时 [`center_items`] 读 [`SoundRowState::off`]。
+static SOUND_W: OnceLock<SoundWatches> = OnceLock::new();
+
+/// 声音行此刻的读数（界面线程重排时用）。
+fn sound_state() -> SoundRowState {
+    match SOUND_W.get() {
+        Some(watches) => SoundRowState {
+            sound_on: *watches.sound_on.borrow(),
+            speaker_muted: *watches.speaker_muted.borrow(),
+            restore_on_end: *watches.restore_on_end.borrow(),
+            peer_audio: watches.peer_audio,
+            control: watches.control,
+        },
+        None => SoundRowState::off(),
+    }
+}
+
+/// 界面线程投声音动作的邮箱：stream_panel.rs 的 center-action 分发只把叶
+/// 交进来，tokio 侧的接线（[`run_sound`]）在另一头执行。
+static SOUND_ACTIONS: OnceLock<tokio::sync::mpsc::UnboundedSender<SoundLeaf>> = OnceLock::new();
+
+/// center-action 的声音叶从这里转交（stream_panel.rs 的 match 调）。
+pub(crate) fn dispatch_sound_action(leaf: SoundLeaf) {
+    match SOUND_ACTIONS.get() {
+        Some(actions) => {
+            if actions.send(leaf).is_err() {
+                tracing::warn!("声音动作没有接收方（会话已结束）");
+            }
+        }
+        None => tracing::warn!("声音动作没有接线（还没有会话）"),
+    }
+}
+
 /// 控制中心的列表（brief 定的：菜单由 Rust 供）。外壳的行：显示屏（2C
-/// 才做多显示器切换，标签带显示器序号）、窗口（全屏叶）、更多（剪贴板
-/// 同步、统计面板、相对鼠标模式、发送文字、关于）、全屏、退出远控。在界
-/// 面线程上调用（读窗口属性、建模型）；重排的时机在 stream_panel.rs 的
-/// 状态出口（show → refresh_center）与相对模式的开关处。
+/// 才做多显示器切换，标签带显示器序号）、窗口（全屏叶）、声音（2C Task 8：
+/// 三叶的勾选跟着会话的 watch 走）、更多（剪贴板同步、统计面板、相对鼠标
+/// 模式、发送文字、关于）、全屏、退出远控。在界面线程上调用（读窗口属性、
+/// 建模型）；重排的时机在 stream_panel.rs 的状态出口（show → refresh_center）、
+/// 相对模式的开关处与声音状态的变化处。
 pub fn center_items(ui: &StreamWindow) -> Vec<CenterItem> {
     fn leaves(items: Vec<CenterLeaf>) -> slint::ModelRc<CenterLeaf> {
         slint::ModelRc::from(Rc::new(slint::VecModel::from(items)))
@@ -141,6 +288,9 @@ pub fn center_items(ui: &StreamWindow) -> Vec<CenterItem> {
             shortcut: no_shortcut.clone(),
             children: leaves(vec![fullscreen_leaf]),
         },
+        // 声音行在窗口与更多之间（参考 §4 的条目次序）：装配在 sound_row，
+        // 这里只喂现值（没有会话时是 off：行灰着）。
+        sound_row(sound_state()),
         CenterItem {
             id: "more".into(),
             icon: "more".into(),
@@ -248,6 +398,15 @@ const TEARDOWN_BOUND: Duration = Duration::from_secs(3);
 const ERROR_WINDOW_STAY: Duration = Duration::from_secs(3);
 /// 浮层刷新间隔。
 const STATS_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Opus 码率：R-2C-6，64 kbps 起步（96 kbps 是上限，不是起步值）。接收端
+/// 只解码，码率只进编码器参数；线格式在 `AudioStarted` 里由被控端带来。
+const AUDIO_BITRATE_BPS: u32 = 64_000;
+/// 等被控端声音回执的上界（brief：2 s，超时回退并提示）。
+const AUDIO_REPLY_BOUND: Duration = Duration::from_secs(2);
+/// 等被控端 `Features` 到账的上界：握手返回在读取任务记账之前，连接后立刻
+/// 读 `peer_features()` 会拿到"还没到"的零（Task 6 的测试同一纪律）。
+const PEER_FEATURES_BOUND: Duration = Duration::from_secs(2);
 
 /// 解码器预建线程的句柄（`run` 在起界面线程之前启动；`flow` 在握手后按
 /// [`can_reuse_prebuilt`] 复用或现建；连接失败等未消费的路径就地丢弃——
@@ -468,6 +627,31 @@ async fn flow(
     if !control {
         tracing::info!("只读会话：被控端只允许观看");
     }
+
+    // ===== 2C：声音接线 =====
+    // 三个 watch 驱动 center_items 的勾选（center_items 经 SOUND_W 读现值），
+    // 装在窗口接线之前：attach_panel 的首次重排就要读到正确的行。对端的
+    // 特性宣布先等它到账（握手返回在记账之前），只读会话的行也在这里定形。
+    let peer_audio = wait_peer_features(&session).await;
+    let (sound_on_tx, sound_on_rx) = watch::channel(false);
+    let (muted_tx, muted_rx) = watch::channel(false);
+    let (restore_tx, restore_rx) = watch::channel(true);
+    if SOUND_W
+        .set(SoundWatches {
+            sound_on: sound_on_rx,
+            speaker_muted: muted_rx,
+            restore_on_end: restore_rx,
+            peer_audio,
+            control,
+        })
+        .is_err()
+    {
+        tracing::warn!("声音行的 watch 已装过（一个进程只有一条主控会话）");
+    }
+    let (sound_action_tx, sound_action_rx) = tokio::sync::mpsc::unbounded_channel::<SoundLeaf>();
+    if SOUND_ACTIONS.set(sound_action_tx).is_err() {
+        tracing::warn!("声音动作的邮箱已装过（一个进程只有一条主控会话）");
+    }
     // 裁决 R34：连接一建立就打印 `CONNECTED` 并立刻刷新（冒烟测试等这一行
     // 确认建链，不猜固定宽限）；标准输出只承载协议行
     // （TICKET / CONNECTED / FIRST_FRAME）。
@@ -640,6 +824,18 @@ async fn flow(
 
     // 驱动接收管线直到离开；join 的结果在这里决定退出码。
     let mut gone = host.gone();
+    // 声音接线：叶动作 → 协议消息/声音接收端的启停（在会话收尾时一并收）。
+    let (sound_shutdown_tx, sound_shutdown_rx) = watch::channel(false);
+    let mut sound_task = tokio::spawn(run_sound(
+        Arc::clone(&session),
+        window.clone(),
+        receiver.snapshot.clone(),
+        sound_on_tx,
+        muted_tx,
+        restore_tx,
+        sound_action_rx,
+        sound_shutdown_rx,
+    ));
     let mut wiring = Control {
         input,
         disconnect,
@@ -659,6 +855,19 @@ async fn flow(
     // 会退出，这里只是不等下一轮轮询）。
     for task in clipboard_tasks {
         task.abort();
+    }
+
+    // 声音接线随会话收：请求退出（任务在退出路上 stop + join 声音接收端），
+    // 限时等它；到时没停就中止——取消路径上接收端句柄的 Drop 自己会再发
+    // 一次停。
+    let _ = sound_shutdown_tx.send(true);
+    match tokio::time::timeout(TEARDOWN_BOUND, &mut sound_task).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(error = %error, "声音接线任务 panic"),
+        Err(_) => {
+            sound_task.abort();
+            tracing::warn!("声音接线没有在 {} s 内停下", TEARDOWN_BOUND.as_secs());
+        }
     }
 
     // 收尾：`ControllerSession` 没有 close()——关掉本端端点（连带关掉与被控
@@ -858,6 +1067,301 @@ async fn teardown(receiver: ReceiverHandle) -> Result<(), String> {
             tracing::warn!("{reason}");
             Err(reason)
         }
+    }
+}
+
+// ===== 2C：声音的会话接线 =====
+
+/// 等被控端的 `Features` 到账（握手返回在读取任务记账之前——零也可能是
+/// "还没到"）：上界内读到非零就按位判断，超时按没宣布算（老构建对端）。
+async fn wait_peer_features(session: &ControllerSession) -> bool {
+    let settled = tokio::time::timeout(PEER_FEATURES_BOUND, async {
+        while session.peer_features().bits() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    if settled.is_err() {
+        tracing::info!("被控端没有宣布任何可选特性：可选功能全关");
+    }
+    session.peer_features().has(FEATURE_AUDIO)
+}
+
+/// 声音接线的执行端：界面投来的叶动作 → 协议消息与声音接收端的启停。勾选
+/// 状态在三个 watch 里（center_items 经 SOUND_W 读），变化后请求一次重排。
+/// 收尾（会话结束或窗口关闭）：stop + join 接收端——发送端停了之后，接收
+/// 端的缓冲会把每个过端的槽都当 `Missing` 填充数下去（Task 6 的收尾提醒），
+/// 所以关要及时。音频计数器的含义是基准（Task 11）的事，不上界面。
+async fn run_sound(
+    session: Arc<ControllerSession>,
+    window: StreamWindowHandle,
+    video_snapshot: watch::Receiver<ReceiverSnapshot>,
+    sound_on_tx: watch::Sender<bool>,
+    muted_tx: watch::Sender<bool>,
+    restore_tx: watch::Sender<bool>,
+    mut actions: tokio::sync::mpsc::UnboundedReceiver<SoundLeaf>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut control = session.subscribe_control();
+    // 声音接收端的句柄，开启声音的回执到账后才存在；enabled 的发送端攥在
+    // 一起（接收端的 enabled watch 常真，启停走句柄）。
+    let mut receiver: Option<(AudioReceiverHandle, watch::Sender<bool>)> = None;
+    // video_latency watch：把视频接收快照的 glass-to-glass p50 搬进去（现值
+    // 与每次变化；首 offer 前的现值喂入是 run_audio_receiver 自己的纪律）。
+    let (video_latency_tx, video_latency_rx) = watch::channel(None);
+    let forwarder = tokio::spawn(forward_glass_to_glass(
+        video_snapshot,
+        video_latency_tx.clone(),
+    ));
+
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            leaf = actions.recv() => match leaf {
+                // 界面线程没了：收尾。
+                None => break,
+                Some(SoundLeaf::SoundOn) => {
+                    if *sound_on_tx.borrow() {
+                        sound_off(&session, &window, &mut receiver, &sound_on_tx).await;
+                    } else {
+                        sound_on(
+                            &session,
+                            &window,
+                            &mut control,
+                            &mut receiver,
+                            &sound_on_tx,
+                            video_latency_rx.clone(),
+                        )
+                        .await;
+                    }
+                }
+                Some(SoundLeaf::MuteRemote) => {
+                    let muted = !*muted_tx.borrow();
+                    let restore = *restore_tx.borrow();
+                    if send_mute_request(&session, muted, restore).await {
+                        // 协议没有静音回执：勾选乐观翻动。
+                        let _ = muted_tx.send(muted);
+                        refresh_sound_row(&window);
+                    }
+                }
+                Some(SoundLeaf::RestoreSound) => {
+                    let restore = !*restore_tx.borrow();
+                    let muted = *muted_tx.borrow();
+                    if send_mute_request(&session, muted, restore).await {
+                        let _ = restore_tx.send(restore);
+                        refresh_sound_row(&window);
+                    }
+                }
+            },
+        }
+    }
+
+    // 收尾：stop + join 接收端。join 的 Err 记日志——会话已经在收尾，声音
+    // 的统计不再上界面（那是基准的事）。
+    if let Some((handle, _enabled)) = receiver.take() {
+        handle.stop();
+        match tokio::time::timeout(TEARDOWN_BOUND, handle.join()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(reason)) => tracing::warn!(reason = %reason, "声音接收端以错误结束"),
+            Err(_) => tracing::warn!("声音接收端没有在 {} s 内停下", TEARDOWN_BOUND.as_secs()),
+        }
+    }
+    forwarder.abort();
+}
+
+/// 「开启声音」：自查对端特性（R-2C-8：核心的拒绝不携带原因，应用先自查，
+/// 行的灰态只是读数、动作时再拦一道）→ 发 `AudioRequest{on:true}` → 勾选
+/// 乐观翻动 → 2 s 内等 `AudioStarted` 起 `run_audio_receiver`（WasapiSink +
+/// OpusCodec）；`AudioRefused` 或超时回退并提示。
+async fn sound_on(
+    session: &Arc<ControllerSession>,
+    window: &StreamWindowHandle,
+    control: &mut tokio::sync::broadcast::Receiver<ControlMessage>,
+    receiver: &mut Option<(AudioReceiverHandle, watch::Sender<bool>)>,
+    sound_on_tx: &watch::Sender<bool>,
+    video_latency: watch::Receiver<Option<u64>>,
+) {
+    if !session.peer_features().has(FEATURE_AUDIO) {
+        sound_notice(window, "对端不支持声音传输");
+        return;
+    }
+    let _ = sound_on_tx.send(true);
+    refresh_sound_row(window);
+    if let Err(error) = session
+        .send_control(ControlMessage::AudioRequest { on: true })
+        .await
+    {
+        tracing::warn!(error = %error, "声音请求没有送到被控端");
+        let _ = sound_on_tx.send(false);
+        refresh_sound_row(window);
+        return;
+    }
+    match tokio::time::timeout(AUDIO_REPLY_BOUND, wait_audio_reply(control)).await {
+        Ok(Ok(AudioReply::Started(format))) => {
+            match start_audio_receiver(session, format, video_latency) {
+                Ok(handle) => {
+                    *receiver = Some(handle);
+                }
+                Err(reason) => {
+                    let _ = sound_on_tx.send(false);
+                    sound_notice(window, reason);
+                }
+            }
+            refresh_sound_row(window);
+        }
+        Ok(Ok(AudioReply::Refused(reason))) => {
+            let _ = sound_on_tx.send(false);
+            refresh_sound_row(window);
+            sound_notice(window, format!("被控端拒绝开启声音：{reason}"));
+        }
+        // 广播通道关了：会话已经在收尾的路上。
+        Ok(Err(_)) => {
+            let _ = sound_on_tx.send(false);
+            refresh_sound_row(window);
+            sound_notice(window, "会话已结束，声音开不了");
+        }
+        Err(_) => {
+            let _ = sound_on_tx.send(false);
+            refresh_sound_row(window);
+            sound_notice(window, "被控端没有回应声音请求");
+        }
+    }
+}
+
+/// 「关闭声音」：发 `AudioRequest{on:false}`，停并 join 接收端（回退不再等
+/// 回执——协议对关闭没有回执，被控端的发送端随请求停下）。
+async fn sound_off(
+    session: &Arc<ControllerSession>,
+    window: &StreamWindowHandle,
+    receiver: &mut Option<(AudioReceiverHandle, watch::Sender<bool>)>,
+    sound_on_tx: &watch::Sender<bool>,
+) {
+    let _ = sound_on_tx.send(false);
+    refresh_sound_row(window);
+    if let Err(error) = session
+        .send_control(ControlMessage::AudioRequest { on: false })
+        .await
+    {
+        tracing::warn!(error = %error, "关闭声音的请求没有送到被控端");
+    }
+    if let Some((handle, _enabled)) = receiver.take() {
+        handle.stop();
+        match tokio::time::timeout(TEARDOWN_BOUND, handle.join()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(reason)) => tracing::warn!(reason = %reason, "声音接收端以错误结束"),
+            Err(_) => tracing::warn!("声音接收端没有在 {} s 内停下", TEARDOWN_BOUND.as_secs()),
+        }
+    }
+}
+
+/// 静音/恢复策略的请求（两叶都发 `SetSpeakerMute`：策略可以在静音中途改，
+/// 被控端的守卫按每次请求更新）。送达与否是回执：没送达就不翻勾选。
+async fn send_mute_request(
+    session: &Arc<ControllerSession>,
+    muted: bool,
+    restore_on_end: bool,
+) -> bool {
+    match session
+        .send_control(ControlMessage::SetSpeakerMute {
+            muted,
+            restore_on_end,
+        })
+        .await
+    {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(error = %error, "静音请求没有送到被控端");
+            false
+        }
+    }
+}
+
+/// `AudioRequest` 的两种回执（从控制广播里挑出这两种，其余消息略过）。
+enum AudioReply {
+    Started(AudioFormat),
+    Refused(String),
+}
+
+/// 等被控端对 `AudioRequest` 的回执；别的控制消息不是这条请求的回执，略过
+/// （广播按订阅者复制，别的订阅者不受影响）。广播通道关了把 Err 交回（调
+/// 用方按会话结束处理）。
+async fn wait_audio_reply(
+    control: &mut tokio::sync::broadcast::Receiver<ControlMessage>,
+) -> Result<AudioReply, tokio::sync::broadcast::error::RecvError> {
+    loop {
+        match control.recv().await {
+            Ok(ControlMessage::AudioStarted { format }) => {
+                return Ok(AudioReply::Started(format));
+            }
+            Ok(ControlMessage::AudioRefused { reason }) => {
+                return Ok(AudioReply::Refused(reason));
+            }
+            Ok(_) => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// 起 `run_audio_receiver`（WasapiSink + OpusCodec；enabled 恒真、启停走句
+/// 柄；video_latency 由调用方喂）。失败给静态的原因（R-2C-8：核心的
+/// `Err(NoRuntime)` 不携带原因；能到这里时对端已宣布音频、运行时在场）。
+fn start_audio_receiver(
+    session: &Arc<ControllerSession>,
+    format: AudioFormat,
+    video_latency: watch::Receiver<Option<u64>>,
+) -> Result<(AudioReceiverHandle, watch::Sender<bool>), String> {
+    let sink = WasapiSink::new().map_err(|error| format!("播放设备打不开：{error}"))?;
+    let codec = OpusCodec::new(format, AUDIO_BITRATE_BPS)
+        .map_err(|error| format!("音频编解码器建不起来：{error}"))?;
+    let (enabled_tx, enabled_rx) = watch::channel(true);
+    let handle = run_audio_receiver(
+        Arc::clone(session),
+        codec,
+        Box::new(sink),
+        enabled_rx,
+        video_latency,
+        monotonic_ns,
+    )
+    .map_err(|_| "声音接收端起不来（会话已结束）".to_string())?;
+    Ok((handle, enabled_tx))
+}
+
+/// 把视频接收快照的 glass-to-glass p50 搬进声音接收端的 video_latency watch
+/// （现值与每次变化；任一端的 watch 关了，搬运任务随之退出）。
+async fn forward_glass_to_glass(
+    mut snapshot: watch::Receiver<ReceiverSnapshot>,
+    video_latency: watch::Sender<Option<u64>>,
+) {
+    loop {
+        let glass_to_glass = snapshot.borrow_and_update().glass_to_glass_p50_ns;
+        if video_latency.send(glass_to_glass).is_err() {
+            return; // 声音接收端没了
+        }
+        if snapshot.changed().await.is_err() {
+            return; // 视频接收端没了
+        }
+    }
+}
+
+/// 声音行的勾选变了：请求一次重排（重排读 SOUND_W 的现值）。事件循环不在
+/// 跑时只记一句（窗口已关，勾选无所谓了）。
+fn refresh_sound_row(window: &StreamWindowHandle) {
+    if let Err(error) = window
+        .component()
+        .upgrade_in_event_loop(|ui| crate::stream_panel::refresh_center(&ui))
+    {
+        tracing::warn!(error = %error, "UI update dropped: the event loop is not running");
+    }
+}
+
+/// 声音的失败提示走提示条（事件循环不在跑时只记一句，同上）。
+fn sound_notice(window: &StreamWindowHandle, text: impl Into<String>) {
+    let text = text.into();
+    if let Err(error) = window
+        .component()
+        .upgrade_in_event_loop(move |ui| ui.set_notice(text.into()))
+    {
+        tracing::warn!(error = %error, "UI update dropped: the event loop is not running");
     }
 }
 

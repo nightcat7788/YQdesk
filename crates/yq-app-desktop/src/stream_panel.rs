@@ -196,6 +196,11 @@ pub fn attach_panel(
                 Some(crate::controller::CenterAction::Disconnect) => {
                     ui.invoke_disconnect();
                 }
+                // 声音行（2C）：动作交给 controller.rs 装好的声音邮箱，tokio
+                // 侧的接线在另一头执行（没有会话时那里只记一句）。
+                Some(crate::controller::CenterAction::Sound(leaf)) => {
+                    crate::controller::dispatch_sound_action(leaf);
+                }
                 None => {}
             }
         });

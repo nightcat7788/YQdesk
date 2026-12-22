@@ -6,6 +6,11 @@
 //! 界面线程由 [`yq_platform_windows::slint_ui::spawn_ui_thread`] 提供，按钮
 //! 回调只把请求投给所有者（不在这里做异步工作）；`UiThread::join` 这类阻塞
 //! 等待放在专用的看护线程上，从不占用运行时的异步线程；所有收尾等待都有界。
+//!
+//! 声音（2C Task 8）：主控端的 `AudioRequest` 启停音频发送任务（回环采集 +
+//! Opus，真设备只在产品路径上构造）；`SetSpeakerMute` 走 [`MuteGuard`] 状态
+//! 机——只读会话拒收并计数（R-2C-3），可控制会话记下原值、收尾按
+//! `restore_on_end` 还原（取消路径由 `Drop` 兜底）。
 
 use std::io::Write as _;
 use std::sync::Arc;
@@ -17,12 +22,19 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 
+use yq_core::audio::codec::AudioCodec as _;
+use yq_core::audio::opus::OpusCodec;
+use yq_core::audio::sender::{AudioSenderHandle, run_audio_sender};
 use yq_core::clipboard::{read_clipboard_stream, run_clipboard_sync, send_controlled_clipboard};
 use yq_core::input::run_input;
 use yq_core::media::send::{SenderConfig, SenderSnapshot, run_sender};
 use yq_core::platform::Clipboard as _;
 use yq_core::platform::PlatformError;
-use yq_core::protocol::{Codec, ControlMessage, DisplayInfo, RejectReason, permission};
+use yq_core::platform::SpeakerMute;
+use yq_core::protocol::{
+    AUDIO_CODEC_OPUS, AudioFormat, Codec, ControlMessage, DisplayInfo, FEATURE_AUDIO, RejectReason,
+    permission,
+};
 use yq_core::ticket::{TICKET_TTL, Ticket, generate_token, new_ticket};
 use yq_core::transport::Incoming;
 use yq_core::transport::controlled::{
@@ -32,6 +44,8 @@ use yq_core::transport::controlled::{
 use yq_core::transport::endpoint::{EndpointConfig, NodeEndpoint, build_endpoint};
 use yq_core::transport::keys::{NodeKey, load_or_create};
 
+use yq_platform_windows::audio_capture::LoopbackCapture;
+use yq_platform_windows::audio_mute::EndpointMute;
 use yq_platform_windows::clipboard::WinClipboard;
 use yq_platform_windows::dpapi::DpapiFileStore;
 use yq_platform_windows::gpu::{Gpu, pick_render_gpu};
@@ -581,6 +595,17 @@ async fn stream(
     let control = session.subscribe_control();
     let mut incoming = tokio::spawn(incoming_loop(Arc::clone(&session), control));
 
+    // ===== 2C：音频发送生命周期与静音恢复 =====
+    // 控制广播的第二份订阅：AudioRequest 启停音频发送端，SetSpeakerMute 走
+    // MuteGuard（只读会话拒收并计数，R-2C-3）。任务随会话收：先请求退出
+    // （它在退出路上停发送端、还原静音），再限时等它。
+    let (audio_shutdown_tx, audio_shutdown_rx) = watch::channel(false);
+    let mut audio = tokio::spawn(run_audio_control(
+        Arc::clone(&session),
+        session.granted() == permission::CONTROL,
+        audio_shutdown_rx,
+    ));
+
     let mut snapshot = sender.snapshot.clone();
     let end = tokio::select! {
         _ = gone.changed() => StreamEnd::UiGone,
@@ -593,6 +618,25 @@ async fn stream(
         // 发送端自己放弃（连续失败 30 次）时 running 翻成 false。
         _ = wait_running_false(&mut snapshot) => StreamEnd::Continue,
     };
+
+    // 声音接线先收：静音的还原要赶在其他收尾之前。限时内没停就中止——
+    // 取消路径上 MuteGuard 的 Drop 兜底还原。
+    let _ = audio_shutdown_tx.send(true);
+    match tokio::time::timeout(PIPELINE_JOIN_BOUND, &mut audio).await {
+        Ok(Ok(refused)) => {
+            if refused > 0 {
+                tracing::info!(refused, "会话期间拒收了只读会话的静音请求");
+            }
+        }
+        Ok(Err(error)) => tracing::warn!(error = %error, "音频控制任务 panic"),
+        Err(_) => {
+            audio.abort();
+            tracing::warn!(
+                "音频控制任务没有在 {} s 内停下",
+                PIPELINE_JOIN_BOUND.as_secs()
+            );
+        }
+    }
 
     // 收尾顺序：停发送端 → 有界 join（记下 Err）→ 有界关会话 → 有界等接收
     // 循环；媒体（捕获、编码器已随 run_sender 移走，这里只剩 GPU 句柄）在
@@ -729,6 +773,258 @@ async fn wait_running_false(snapshot: &mut tokio::sync::watch::Receiver<SenderSn
             // 快照的发送端没了：管线已经不存在。
             return;
         }
+    }
+}
+
+// ===== 2C：音频发送生命周期与静音恢复 =====
+
+/// 产品侧的音频线格式：Task 7 的采集与播放都在 48 kHz 立体声 20 ms 上转换。
+const AUDIO_WIRE_FORMAT: AudioFormat = AudioFormat {
+    sample_rate: 48_000,
+    channels: 2,
+    frame_ms: 20,
+    codec: AUDIO_CODEC_OPUS,
+};
+
+/// Opus 码率：R-2C-6，64 kbps 起步（96 kbps 是上限，不是起步值）。
+const AUDIO_BITRATE_BPS: u32 = 64_000;
+
+/// 静音的状态机（纯结构，测试直接打它）：[`MuteGuard::arm`] 记下原值，
+/// [`MuteGuard::set`] 按请求翻动设备并记下收尾策略，[`MuteGuard::restore`]
+/// 按 `restore_on_end` 还原——策略为假或从未改过设备时不动。收尾（含
+/// panic/取消路径）由 `Drop` 兜底：进程默认 unwind，会话任务被取消时守卫
+/// 随 future 析构。硬杀/断电无法在进程内还原——代码只保证 unwind-and-cancel
+/// 路径（正式测量的"会话异常中断后的恢复"清单管剩下的）。设备是首次静音
+/// 所用的同一个实例：中途换默认设备时换实例会还原到另一条端点上去。
+pub struct MuteGuard<'m> {
+    device: &'m mut dyn SpeakerMute,
+    /// 首次静音前的原值（`restore` 取走，还原只落一次）。
+    original: Option<bool>,
+    /// 收尾按策略还原。
+    restore: bool,
+    /// `set` 过才算改过设备：从未改过时收尾不碰它。
+    changed: bool,
+}
+
+impl<'m> MuteGuard<'m> {
+    /// 记下原值（首次静音前调用）。
+    pub fn arm(device: &'m mut dyn SpeakerMute) -> Result<Self, PlatformError> {
+        let original = device.get_muted()?;
+        Ok(Self {
+            device,
+            original: Some(original),
+            restore: true,
+            changed: false,
+        })
+    }
+
+    /// 翻动设备的静音并记下收尾策略。每次 `SetSpeakerMute` 都会来：静音中
+    /// 途也可以改策略。错误路径上也记下策略与"改过"——设备可能已经翻了
+    /// （错误语义只保证这次调用没成功），收尾按策略尽力还原。
+    pub fn set(&mut self, muted: bool, restore_on_end: bool) -> Result<(), PlatformError> {
+        let outcome = self.device.set_muted(muted);
+        self.restore = restore_on_end;
+        self.changed = true;
+        outcome
+    }
+
+    /// 按 `restore_on_end` 还原；没改过设备或策略为假时不动。还原过的守卫
+    /// 再 restore/Drop 是无操作（原值已取走）。
+    pub fn restore(&mut self) -> Result<(), PlatformError> {
+        if !self.restore || !self.changed {
+            return Ok(());
+        }
+        match self.original.take() {
+            Some(original) => {
+                self.changed = false;
+                self.device.set_muted(original)
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for MuteGuard<'_> {
+    /// 收尾（含 panic/取消路径）：按策略还原，尽力而为——还原失败只记日志
+    /// （设备已经没了时写不进去，不该 panic）。
+    fn drop(&mut self) {
+        if let Err(error) = self.restore() {
+            tracing::warn!(error = %error, "静音还原失败");
+        }
+    }
+}
+
+/// 一条会话的音频控制块：订阅控制广播，`AudioRequest` 启停发送端
+/// （[`LoopbackCapture`] + [`OpusCodec`]），`SetSpeakerMute` 走
+/// [`MuteGuard`]——`granted == CONTROL` 才执行（R-2C-3），只读会话拒收并
+/// 计入返回的拒收数（与核心 `refused_streams` 同类的拒绝计数；核心的计数
+/// 器在核心里，应用这份只数自己拒掉的静音请求）。收尾：停发送端（有界
+/// join）→ 按策略还原静音（`Drop` 只是取消路径的兜底）。
+async fn run_audio_control(
+    session: Arc<ControlledSession>,
+    granted_control: bool,
+    mut shutdown: watch::Receiver<bool>,
+) -> u64 {
+    let mut control = session.subscribe_control();
+    let mut sender: Option<(AudioSenderHandle, watch::Sender<bool>)> = None;
+    let mut refused: u64 = 0;
+    // 设备与守卫挂在任务整段生命周期上：会话开始就位（开始时的读数就在
+    // 首次静音之前），端点拿不到的机器（没有音频设备的）静音请求逐条拒绝。
+    // 声明顺序即析构顺序：守卫先于设备析构，借用不悬空。
+    let mut mute_device = match EndpointMute::new() {
+        Ok(device) => Some(device),
+        Err(error) => {
+            tracing::warn!(error = %error, "音频端点拿不到：静音请求将被拒绝");
+            None
+        }
+    };
+    let mut mute_guard: Option<MuteGuard<'_>> = None;
+    if let Some(device) = mute_device.as_mut() {
+        match MuteGuard::arm(device) {
+            Ok(guard) => mute_guard = Some(guard),
+            Err(error) => {
+                tracing::warn!(error = %error, "静音原值读不出来：静音请求将被拒绝");
+            }
+        }
+    }
+
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            message = control.recv() => match message {
+                Ok(ControlMessage::AudioRequest { on }) => {
+                    if on {
+                        audio_start(&session, &mut sender).await;
+                    } else {
+                        audio_stop(&mut sender).await;
+                    }
+                }
+                Ok(ControlMessage::SetSpeakerMute { muted, restore_on_end }) => {
+                    if !granted_control {
+                        refused += 1;
+                        tracing::warn!(refused, "只读会话拒绝 SetSpeakerMute");
+                        continue;
+                    }
+                    match mute_guard.as_mut() {
+                        Some(guard) => {
+                            if let Err(error) = guard.set(muted, restore_on_end) {
+                                tracing::warn!(error = %error, muted, "静音没有落上");
+                            }
+                        }
+                        None => tracing::warn!("没有可用的音频端点：静音请求被拒绝"),
+                    }
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "控制消息落后了，音频的开关可能不是最新值");
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            },
+        }
+    }
+
+    // 收尾：先停发送端（有界 join），再按策略还原静音。
+    audio_stop(&mut sender).await;
+    if let Some(guard) = mute_guard.as_mut()
+        && let Err(error) = guard.restore()
+    {
+        tracing::warn!(error = %error, "静音还原失败");
+    }
+    refused
+}
+
+/// 开启发送端：先查主控端宣布的特性（R-2C-8；核心的 `run_audio_sender` 也
+/// 会拒，但应用先自查就不为一个不会开始的请求碰真设备），再建真采集与编
+/// 解码器（真设备只在产品路径上构造），回 `AudioStarted{format}` 或
+/// `AudioRefused{reason≤64}`。已在放的路上就忽略重复的开启。
+async fn audio_start(
+    session: &Arc<ControlledSession>,
+    sender: &mut Option<(AudioSenderHandle, watch::Sender<bool>)>,
+) {
+    if sender.is_some() {
+        tracing::debug!("音频已在放：忽略重复的开启请求");
+        return;
+    }
+    if !session.peer_features().has(FEATURE_AUDIO) {
+        audio_reply(
+            session,
+            ControlMessage::AudioRefused {
+                reason: "主控端未宣布音频特性".into(),
+            },
+        )
+        .await;
+        return;
+    }
+    let capture = match LoopbackCapture::new() {
+        Ok(capture) => capture,
+        Err(error) => {
+            tracing::warn!(error = %error, "回环采集打不开");
+            audio_reply(
+                session,
+                ControlMessage::AudioRefused {
+                    reason: "音频设备不可用".into(),
+                },
+            )
+            .await;
+            return;
+        }
+    };
+    let codec = match OpusCodec::new(AUDIO_WIRE_FORMAT, AUDIO_BITRATE_BPS) {
+        Ok(codec) => codec,
+        Err(error) => {
+            tracing::warn!(error = %error, "Opus 编解码器建不起来");
+            audio_reply(
+                session,
+                ControlMessage::AudioRefused {
+                    reason: "音频设备不可用".into(),
+                },
+            )
+            .await;
+            return;
+        }
+    };
+    let format = codec.format();
+    // enabled 恒真：发送端的启停就是这条块里的任务启停。
+    let (enabled_tx, enabled_rx) = watch::channel(true);
+    match run_audio_sender(Arc::clone(session), capture, codec, enabled_rx) {
+        Ok(handle) => {
+            *sender = Some((handle, enabled_tx));
+            tracing::info!(format = ?format, "音频发送端已起");
+            audio_reply(session, ControlMessage::AudioStarted { format }).await;
+        }
+        Err(_) => {
+            audio_reply(
+                session,
+                ControlMessage::AudioRefused {
+                    reason: "音频发送端无法启动".into(),
+                },
+            )
+            .await;
+        }
+    }
+}
+
+/// 停发送端（有界 join）。join 的 Err 记日志——发送端给收尾让路，会话继续。
+async fn audio_stop(sender: &mut Option<(AudioSenderHandle, watch::Sender<bool>)>) {
+    let Some((handle, _enabled)) = sender.take() else {
+        return;
+    };
+    handle.stop();
+    match tokio::time::timeout(PIPELINE_JOIN_BOUND, handle.join()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(reason)) => tracing::warn!(reason = %reason, "音频发送端以错误结束"),
+        Err(_) => tracing::warn!(
+            "音频发送端没有在 {} s 内停下",
+            PIPELINE_JOIN_BOUND.as_secs()
+        ),
+    }
+}
+
+/// 回执发给主控端；发送失败只记日志（会话正在死，主控端很快也会看到连接
+/// 结束）。
+async fn audio_reply(session: &Arc<ControlledSession>, message: ControlMessage) {
+    if let Err(error) = session.send_control(message).await {
+        tracing::warn!(error = %error, "音频回执没有送到主控端");
     }
 }
 
