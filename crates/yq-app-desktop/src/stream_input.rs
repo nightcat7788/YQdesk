@@ -105,6 +105,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -728,6 +729,24 @@ thread_local! {
     static FILTER: RefCell<Option<InjectedInputFilter>> = const { RefCell::new(None) };
 }
 
+// 拖放处理器（裁决 R-2B-5：一个串流窗口只有一个 winit 事件钩子，文件拖
+// 放从这里搭输入钩子的车）。文件会话装配时装上、收尾时摘掉；没有文件
+// 会话时是空，钩子里的 DroppedFile 就无事可做。
+thread_local! {
+    static DROP_TARGET: RefCell<Option<tokio::sync::mpsc::UnboundedSender<PathBuf>>> =
+        const { RefCell::new(None) };
+}
+
+/// 装上拖放处理器（文件会话装配时在界面线程调用）。
+pub fn install_drop_target(sender: tokio::sync::mpsc::UnboundedSender<PathBuf>) {
+    DROP_TARGET.with(|slot| *slot.borrow_mut() = Some(sender));
+}
+
+/// 摘掉拖放处理器（文件会话收尾时在界面线程调用）。
+pub fn remove_drop_target() {
+    DROP_TARGET.with(|slot| *slot.borrow_mut() = None);
+}
+
 /// Whether the injected-input filter is on the stream window. Only the
 /// desktop test asks.
 #[doc(hidden)]
@@ -861,6 +880,17 @@ pub fn attach(ui: &StreamWindow, capture: SharedCapture) {
                     {
                         ui.set_relative(false);
                     }
+                }
+                WinitWindowEvent::DroppedFile(path) => {
+                    // 文件拖放（R-2B-5 的共享一臂）：路径交给文件会话装的
+                    // 处理器，在运行时线程里过滤（目录与不存在项给拒绝提
+                    // 示）、逐个 offer。没有文件会话就是空槽，无事可做。
+                    // 返回值不变：钩子照旧 Propagate。
+                    DROP_TARGET.with(|slot| {
+                        if let Some(sender) = slot.borrow().as_ref() {
+                            let _ = sender.send(path.clone());
+                        }
+                    });
                 }
                 _ => {}
             }

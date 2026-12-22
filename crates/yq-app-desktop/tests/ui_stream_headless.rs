@@ -1185,11 +1185,18 @@ fn center_items_follow_the_session_state() {
                 ("relative-mouse".to_string(), false),
                 ("send-text".to_string(), false),
                 ("about".to_string(), false),
+                // Task 10 追加的叶子：无会话（无接线）时不可用、不勾选。
+                ("file-transfer".to_string(), false),
             ]
         );
         assert_eq!(items[3].shortcut.as_str(), "Ctrl+Alt+F");
         assert!(items[4].danger, "退出远控 is the danger row");
         assert_eq!(items[4].label.as_str(), "退出远控");
+        // 文件传输的叶子（Task 10）：没有接线就没有可用位——灰着；接线后
+        // 的亮起在产品里（授予 + 对端宣告，file_transfer.rs 的中心条目）。
+        let file_leaf = more.row_data(more.row_count() - 1).unwrap();
+        assert_eq!(file_leaf.label.as_str(), "文件传输");
+        assert!(!file_leaf.enabled, "没接线时文件传输叶子不可用");
 
         // 状态变，列表跟着变：全屏叶的文案翻转、勾选位翻转。
         ui.set_fullscreen(true);
@@ -1204,7 +1211,7 @@ fn center_items_follow_the_session_state() {
         let checks: Vec<bool> = (0..items[2].children.row_count())
             .map(|index| items[2].children.row_data(index).unwrap().checked)
             .collect();
-        assert_eq!(checks, [false, true, true, false, false]);
+        assert_eq!(checks, [false, true, true, false, false, false]);
     });
 }
 

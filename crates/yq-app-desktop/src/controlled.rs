@@ -117,11 +117,16 @@ fn local_device() -> DeviceItem {
 /// 运行秘密，放在命令行上同用户的进程列表看得见。子进程的标准输出接空：
 /// 协议行（CONNECTED/FIRST_FRAME）不能混进本进程的票据协议流；日志照走
 /// 标准错误与本机的 yqdesk.log。返回的 `Child` 交给看护路径收尸。
-fn spawn_controller_with_ticket(ticket: &str) -> Result<std::process::Child, String> {
+fn spawn_controller_with_ticket(ticket: &str, files: bool) -> Result<std::process::Child, String> {
     let exe = std::env::current_exe().map_err(|error| format!("无法定位可执行文件：{error}"))?;
-    let mut child = std::process::Command::new(exe)
-        .arg("controller")
-        .arg("--ticket-stdin")
+    let mut command = std::process::Command::new(exe);
+    command.arg("controller").arg("--ticket-stdin");
+    // 设备页「文件传输」（R-2B-1）的标记：子进程连接建立后自动装配文件
+    // 会话并打开文件窗口（Task 10 的接线）。票据还是只走标准输入。
+    if files {
+        command.arg("--files");
+    }
+    let mut child = command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .spawn()
@@ -171,8 +176,13 @@ pub fn watch_controller_child(
 /// 发起一次连接：成功就置位 single-flight 并起看护线程（收尸 + 放行 + 清
 /// 提示）；失败把原因摆到提示条上。看护线程起不来（线程资源耗尽这类）就
 /// 立刻放行——宁可回到没有守卫的状态，也不把用户锁死。
-fn start_controller_child(window: &MainWindowHandle, ticket: &str, connecting: &ConnectFlight) {
-    let child = match spawn_controller_with_ticket(ticket) {
+fn start_controller_child(
+    window: &MainWindowHandle,
+    ticket: &str,
+    connecting: &ConnectFlight,
+    files: bool,
+) {
+    let child = match spawn_controller_with_ticket(ticket, files) {
         Ok(child) => child,
         Err(error) => {
             window.set_assist_hint(format!("无法发起连接：{error}"));
@@ -1035,19 +1045,35 @@ fn build_ui(
             } else if single.load(Ordering::Acquire) {
                 ui.set_assist_hint(CONNECT_BUSY_HINT.into());
             } else {
-                start_controller_child(&connect, partner.trim(), &single);
+                start_controller_child(&connect, partner.trim(), &single, false);
             }
         }
     });
     let single = Arc::clone(&connecting);
     let enter = window.clone();
     window.on_enter_desktop(move |id| {
-        // 本机条目的 id 不是票据：无事可做。2B 的文件传输也从这里分开。
+        // 本机条目的 id 不是票据：无事可做。
         if id.starts_with("YQ1.") {
             if single.load(Ordering::Acquire) {
                 enter.set_assist_hint(CONNECT_BUSY_HINT.into());
             } else {
-                start_controller_child(&enter, id.trim(), &single);
+                start_controller_child(&enter, id.trim(), &single, false);
+            }
+        }
+    });
+    // 设备页「文件传输」（R-2B-1：先开进入桌面开的那个会话，再开文件窗
+    // 口；Task 10 接线）。与「进入桌面」同一条路——子进程跑主控端，`--files`
+    // 让它在连接建立、对端宣告记到账后自动装配文件会话并亮出文件窗口；
+    // 对端没宣告特性位或只读授予时，子进程里的窗口装配静默不来（叶子同
+    // 源的闸）。
+    let single = Arc::clone(&connecting);
+    let transfer = window.clone();
+    window.on_file_transfer(move |id| {
+        if id.starts_with("YQ1.") {
+            if single.load(Ordering::Acquire) {
+                transfer.set_assist_hint(CONNECT_BUSY_HINT.into());
+            } else {
+                start_controller_child(&transfer, id.trim(), &single, true);
             }
         }
     });

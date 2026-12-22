@@ -28,6 +28,50 @@ fn the_receive_dir_follows_the_override() {
     );
 }
 
+// ===== Task 10：接线（拖放过滤、历史后退）=====
+
+use yq_app_desktop::file_transfer::{PathHistory, droppable_files};
+
+#[test]
+fn drops_pick_only_real_files() {
+    // 纯函数（不碰环境变量）：从一次拖放的路径里挑出可发送的普通文件——
+    // 目录与不存在项剔除，去重，次序保持。
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("a.txt");
+    std::fs::write(&f, b"x").unwrap();
+    let d = dir.path().join("sub");
+    std::fs::create_dir(&d).unwrap();
+    assert_eq!(
+        droppable_files(&[f.clone(), d, dir.path().join("missing")]),
+        vec![f.clone()]
+    );
+    assert!(
+        droppable_files(&[f.clone(), f]).len() == 1,
+        "duplicates removed"
+    );
+}
+
+/// 裁决 R-2B-13：「返回」是历史后退。历史攒的是每次进入前来路（栈）：
+/// 返回弹出上一条来路；空历史不可后退（按钮灰），弹空后也不动。
+#[test]
+fn back_after_two_enters_returns_to_the_first_path() {
+    let mut history = PathHistory::default();
+    assert!(!history.can_back(), "空历史不可后退（按钮该是灰的）");
+    assert_eq!(history.back(), None, "空历史的后退不动");
+    // 用户在起点进入了第一个路径，又从那里进入第二个路径。
+    history.push("C:\\a");
+    history.push("C:\\a\\first");
+    assert!(history.can_back());
+    assert_eq!(
+        history.back().as_deref(),
+        Some("C:\\a\\first"),
+        "两次进入后返回，应落在第一个进入的路径"
+    );
+    assert_eq!(history.back().as_deref(), Some("C:\\a"));
+    assert!(!history.can_back(), "弹空后回到不可后退");
+    assert_eq!(history.back(), None);
+}
+
 // ===== Task 11：被控端装配（attach_controlled_files）=====
 
 use std::sync::{Arc, Mutex};

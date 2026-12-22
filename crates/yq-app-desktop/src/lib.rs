@@ -104,6 +104,10 @@ pub struct ControllerArgs {
     /// 控制以被控端实际授予的为准。
     #[arg(long, value_enum, default_value_t = PermissionArg::Control)]
     pub permission: PermissionArg,
+    /// 连接建立后自动装配文件会话并打开文件传输窗口（设备页的「文件传输」
+    /// 入口走这条路，Task 10；对端没宣告特性位或只读授予时静默不来）。
+    #[arg(long)]
+    pub files: bool,
 }
 
 /// 被控端校验后的选项。
@@ -125,6 +129,8 @@ pub struct ControllerOpts {
     pub exit_after_first_frame: bool,
     /// 申请的权限（协议常量）；能不能控制看会话授予的。
     pub permission: u8,
+    /// 连接建立后自动装配文件会话并打开文件传输窗口（设备页的入口）。
+    pub files: bool,
 }
 
 impl TryFrom<ControlledArgs> for ControlledOpts {
@@ -191,6 +197,7 @@ impl TryFrom<ControllerArgs> for ControllerOpts {
                 PermissionArg::View => yq_core::protocol::permission::VIEW,
                 PermissionArg::Control => yq_core::protocol::permission::CONTROL,
             },
+            files: args.files,
         })
     }
 }
