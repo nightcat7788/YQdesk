@@ -10,6 +10,8 @@ pub mod stream_input;
 pub mod stream_panel;
 pub mod ui;
 
+use std::io::Read as _;
+
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
@@ -84,8 +86,13 @@ pub enum PermissionArg {
 /// `controller` 子命令的参数。
 #[derive(clap::Args, Debug)]
 pub struct ControllerArgs {
-    /// 被控端给出的连接票据。
-    pub ticket: String,
+    /// 被控端给出的连接票据。`--ticket-stdin` 时省略（二选一）。
+    pub ticket: Option<String>,
+    /// 从标准输入读连接票据（读到 EOF），位置参数省略。票据是本机的运行
+    /// 秘密：放在命令行上，同用户的任何进程都能从进程列表里读到；从管道
+    /// 递就没有这个暴露。主窗口的「连接」走这条路。
+    #[arg(long)]
+    pub ticket_stdin: bool,
     /// 跳过身份固定（只给冒烟测试用）。
     #[arg(long)]
     pub no_pin: bool,
@@ -153,17 +160,37 @@ impl TryFrom<ControlledArgs> for ControlledOpts {
     }
 }
 
-impl From<ControllerArgs> for ControllerOpts {
-    fn from(args: ControllerArgs) -> Self {
-        Self {
-            ticket: args.ticket,
+impl TryFrom<ControllerArgs> for ControllerOpts {
+    type Error = AppError;
+
+    fn try_from(args: ControllerArgs) -> Result<Self, Self::Error> {
+        // 票据二选一：位置参数（今天的命令行用法，冒烟测试靠它）或标准输入
+        // （主窗口的「连接」走这条：票据不上进程列表）。两者都给或都不给
+        // 都按启动错误拒绝。
+        let ticket = match (args.ticket, args.ticket_stdin) {
+            (Some(ticket), false) => ticket,
+            (None, true) => {
+                let mut ticket = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut ticket)
+                    .map_err(|e| AppError::Startup(format!("从标准输入读票据：{e}")))?;
+                ticket
+            }
+            _ => {
+                return Err(AppError::Startup(
+                    "controller 需要一个连接票据：位置参数或 --ticket-stdin（二选一）".into(),
+                ));
+            }
+        };
+        Ok(Self {
+            ticket,
             no_pin: args.no_pin,
             exit_after_first_frame: args.exit_after_first_frame,
             permission: match args.permission {
                 PermissionArg::View => yq_core::protocol::permission::VIEW,
                 PermissionArg::Control => yq_core::protocol::permission::CONTROL,
             },
-        }
+        })
     }
 }
 

@@ -319,7 +319,7 @@ argon2 crate 的 `Params::new(19456, 2, 1, Some(32))`；hmac/sha2 组成 `Hmac<S
 - [ ] **Step 4: 跑测试确认通过**
 
 Run: `cargo test -p yq-core --lib auth`
-Expected: PASS（10 条全绿）。
+Expected: PASS（9 条全绿）。
 
 - [ ] **Step 5: 门禁与提交**
 

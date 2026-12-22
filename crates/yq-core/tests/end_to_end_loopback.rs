@@ -189,9 +189,10 @@ async fn stopped_writer_finishes_cleanly() {
     receiver.stop();
 }
 
-/// 1 秒收发、停发送端、再等 300ms 让在途帧走完：被控端的控制广播里最后一条
-/// ReceiverReport 必须守恒——每条收到的流要么被解码、要么被更新的挤掉、
-/// 要么迟到（假平台回环下没有缺口，late == 0，也没有等关键帧的跳帧）。
+/// 1 秒收发、停发送端、再限时等管线静止（连续两条逐字段相同且守恒的
+/// ReceiverReport，上限 10s）：被控端的控制广播里必须有一条静止守恒的
+/// ReceiverReport——每条收到的流要么被解码、要么被更新的挤掉、要么迟到
+/// （假平台回环下没有缺口，late == 0，也没有等关键帧的跳帧）。
 #[tokio::test]
 async fn receiver_report_reaches_the_sender() {
     let (remote, session) = connected_pair().await;
@@ -223,19 +224,46 @@ async fn receiver_report_reaches_the_sender() {
     }
     sender.stop();
     sender.join().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
 
+    // 停发送端只是不再来新帧：在途流的负载要收齐、解码槽要排空、最后一条
+    // 报告要发出来，管线才算静止。固定睡 300ms 再看一眼，忙机器上会有一帧
+    // 还压在读任务或解码槽里（2026-12-22 六条构建道并行时就出过：received
+    // 60，decoded + dropped_stale + late 59，差的正是那帧）——守恒等式钉的
+    // 是静止（协议里写明它只在不缺帧的时间段成立），不是“第 300ms 恰好
+    // 守恒”。所以改成限时轮询：等连续两条报告逐字段相同且守恒才算数——
+    // 计数器只增不减，两条报告（相隔一个 report_interval = 100ms）完全
+    // 相同就意味着这 100ms 里没有一帧落定，管线已经静止。报告任务停不
+    // 掉（receiver 还在跑），每 100ms 必有一条新报告，10s 限时是预期
+    // 静止时间（几百 ms）的几十倍。
     let mut last: Option<ReceiverReport> = None;
-    loop {
-        match reports.try_recv() {
-            Ok(ControlMessage::ReceiverReport(r)) => last = Some(r),
-            Ok(_) => {}
-            // Lagged 之后还能继续读当前的消息，最后一条仍拿得到
-            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
-            Err(_) => break,
+    let settled = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut prev: Option<ReceiverReport> = None;
+        loop {
+            let report = loop {
+                match reports.recv().await {
+                    Ok(ControlMessage::ReceiverReport(r)) => break r,
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(err) => panic!("control broadcast failed: {err}"),
+                }
+            };
+            last = Some(report.clone());
+            if Some(&report) == prev.as_ref()
+                && report.received > 0
+                && report.received == report.decoded + report.dropped_stale + report.late
+            {
+                break report;
+            }
+            prev = Some(report);
         }
-    }
-    let report = last.expect("no ReceiverReport reached the controlled side");
+    })
+    .await;
+    let report = match settled {
+        Ok(report) => report,
+        // 限时到点仍无一条守恒的报告：管线没能静止，按管线缺陷上报，
+        // 最后看到的报告留作诊断
+        Err(_) => panic!("no ReceiverReport conserved at quiescence within 10s; last = {last:?}"),
+    };
     assert!(
         report.received > 0,
         "the receiver never counted a frame; report = {report:?}"

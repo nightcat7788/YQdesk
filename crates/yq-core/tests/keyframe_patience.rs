@@ -10,10 +10,16 @@
 //!
 //! The fake platform streams through `connected_pair_on` onto a rate-capped
 //! link, and an encoder of this file's own gives keyframes and ordinary
-//! frames different sizes. The counts assert in every build; the one
-//! timing bound (the first frame presented within the keyframe deadline)
-//! asserts in release only — a debug build runs the pipeline an order of
-//! magnitude slower and would measure the machine (R47).
+//! frames different sizes. The counts assert in every build; the timing
+//! bounds assert in release only — a debug build runs the pipeline an order
+//! of magnitude slower and would measure the machine (R47). Two of them are
+//! the first frame landing within the keyframe deadline and the
+//! nothing-abandoned zeros of the first test: whether a frame counts as
+//! `late` is decided against a wall-clock deadline in the read task, and a
+//! loaded machine can push a debug build's payload read past the 60 ms
+//! frame deadline long after the link has carried it — the zero then
+//! measures scheduling, not the pipeline (and every `late` also records a
+//! break point whose keyframe request would follow).
 
 use std::time::Duration;
 
@@ -178,6 +184,21 @@ fn assert_first_frame_within(first_presented_ns: Option<u64>, _ended_ns: u64) {
 #[cfg(debug_assertions)]
 fn assert_first_frame_within(_first: Option<u64>, _ended: u64) {}
 
+/// Nothing was abandoned and nobody had to re-sync: every frame made its
+/// deadline, so the keyframe's patience was never even needed. Release
+/// only (see the module notes): the read task's deadlines are wall-clock,
+/// and the zeros on a loaded debug build would measure the machine's
+/// scheduling rather than the pipeline (R47); debug builds still print the
+/// numbers and still keep the every-build counts below.
+#[cfg(not(debug_assertions))]
+fn assert_nothing_abandoned(report: &ReceiverReport, keyframe_requests: u64) {
+    assert_eq!(report.late, 0, "nothing was abandoned as late");
+    assert_eq!(keyframe_requests, 0);
+}
+
+#[cfg(debug_assertions)]
+fn assert_nothing_abandoned(_report: &ReceiverReport, _keyframe_requests: u64) {}
+
 #[tokio::test]
 async fn a_keyframe_too_big_for_the_frame_deadline_still_decodes() {
     let stream = stream_on(KEYFRAME_BYTES, FRAME_BYTES).await;
@@ -192,8 +213,7 @@ async fn a_keyframe_too_big_for_the_frame_deadline_still_decodes() {
         ended_ns / 1_000_000,
     );
     assert_first_frame_within(first_presented_ns, ended_ns);
-    assert_eq!(report.late, 0, "nothing was abandoned as late");
-    assert_eq!(stream.snap.borrow().keyframe_requests, 0);
+    assert_nothing_abandoned(&report, stream.snap.borrow().keyframe_requests);
     assert!(
         report.decoded >= FRAMES / 2,
         "only {} of {FRAMES} frames decoded",

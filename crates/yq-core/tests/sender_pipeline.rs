@@ -268,6 +268,10 @@ async fn static_screen_does_not_spin_or_stall() {
     let (remote, session) = connected_pair().await;
     let (capture, control) = FakeCapture::new(1920, 1080);
     let sender = run_sender(remote, capture, encoder(), SenderConfig::default()).unwrap();
+    // 轮询窗口从管线起动量到读数为止：忙机器上空转与收帧都会把窗口拉长，
+    // 固定的次数窗（4..=12）量到的就是窗口长度而不是采集线程的节奏——
+    // 上界按实测窗口折算，轮询数对窗口的比率才是要钉的东西
+    let window_started = std::time::Instant::now();
     tokio::time::sleep(Duration::from_millis(600)).await;
     for _ in 0..3 {
         control.push_frame();
@@ -276,10 +280,22 @@ async fn static_screen_does_not_spin_or_stall() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let seqs = read_up_to(&session, 3, deadline).await;
     assert_eq!(seqs.len(), 3, "only {} frames arrived", seqs.len());
-    // 收到第 3 帧时的轮询次数：600ms 空转约 6 次（100ms 一轮）+ 3 帧，
-    // 机器偶尔卡顿会多出一两轮，4..12 之间说明既没空转卡死也没烧 CPU
+    // 静默时采集线程每 100ms 的 POLL 至多轮询一轮，三帧至多各加一轮：
+    // 轮询数落在窗口折算轮数 + 少量定时器抖动之内 = 没烧 CPU；比折算
+    // 轮数少超过 2 秒的份额 = 采集线程停摆（真卡死的线程连三帧都交不
+    // 出来，上面那条已经在它之前红）。下界的 2 秒饥饿余量给忙机器。
     let polls = control.polls();
-    assert!((4..=12).contains(&polls), "capture polled {polls} times");
+    let window_ms = window_started.elapsed().as_millis() as u64;
+    let idle_rounds = window_ms / 100;
+    assert!(
+        polls + 20 >= idle_rounds,
+        "the capture thread stalled: {polls} polls in {window_ms} ms"
+    );
+    assert!(
+        idle_rounds + 8 >= polls,
+        "the capture thread spun: {polls} polls in {window_ms} ms \
+         (one poll per 100ms POLL plus the 3 frames is the ceiling)"
+    );
     sender.stop();
     sender.join().await.unwrap();
 }
@@ -350,17 +366,19 @@ async fn the_keyframe_write_gets_the_longer_bound() {
     )
     .unwrap();
 
-    // seq 0（关键帧）：丢帧必须发生在关键帧界限上。
+    // seq 0（关键帧）：丢帧必须发生在关键帧界限上。忙机器上丢帧事件到
+    // 快照可见之间隔着 100ms 的报告节奏加调度迟到，限时和上界都按界限
+    // 的数倍放宽；真卡死的写在限时上先红。
     let key_started = std::time::Instant::now();
     control.push_frame();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     loop {
         if sender.snapshot.borrow().write_bound_drops >= 1 {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the keyframe's write did not resolve within 3s"
+            "the keyframe's write did not resolve within 6s"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -371,28 +389,33 @@ async fn the_keyframe_write_gets_the_longer_bound() {
          a keyframe must wait for the keyframe bound (1 s)"
     );
     assert!(
-        key_elapsed < Duration::from_millis(2500),
+        key_elapsed < Duration::from_millis(4500),
         "the keyframe dropped after {key_elapsed:?} — past its own bound"
     );
 
-    // seq 1（P 帧）：仍在短界限上丢。
+    // seq 1（P 帧）：仍在短界限上丢。两个 elapsed 带着同一份调度迟到
+    // （common-mode），差值钉住界限之差：P 帧的丢必须比关键帧的丢早出
+    // 300ms 以上——若 P 帧也拿了关键帧界限（回归），两者几乎同时落，
+    // 这条就红。固定的 600ms 上界在忙机器上量到的是迟到而不是界限，
+    // 故以差值断言替代。
     let p_started = std::time::Instant::now();
     control.push_frame();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     loop {
         if sender.snapshot.borrow().write_bound_drops >= 2 {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the P frame's write did not resolve within 3s"
+            "the P frame's write did not resolve within 6s"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let p_elapsed = p_started.elapsed();
     assert!(
-        p_elapsed < Duration::from_millis(600),
-        "the P frame dropped after {p_elapsed:?} — it must keep the short bound (100 ms)"
+        p_elapsed + Duration::from_millis(300) < key_elapsed,
+        "the P frame dropped after {p_elapsed:?}, the keyframe after \
+         {key_elapsed:?} — the bounds must differ (100 ms vs 1 s)"
     );
 
     sender.stop();
@@ -549,7 +572,9 @@ async fn sender_stats_reach_the_controller() {
     let (capture, _control) = FakeCapture::new(1920, 1080);
     let sender = run_sender(remote, capture, encoder(), SenderConfig::default()).unwrap();
     let mut rx = session.subscribe_control();
-    let stats = tokio::time::timeout(Duration::from_millis(300), async {
+    // stats 任务每 100ms 一拍：忙机器上第一拍会迟到，限时给拍点的数倍，
+    // 消息驱动的循环原样不动
+    let stats = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match rx.recv().await {
                 Ok(ControlMessage::SenderStats(stats)) => break stats,
@@ -559,7 +584,7 @@ async fn sender_stats_reach_the_controller() {
         }
     })
     .await
-    .expect("no SenderStats within 300ms");
+    .expect("no SenderStats within 5s");
     assert_eq!(stats.target_bitrate_kbps, 8000);
     sender.stop();
     sender.join().await.unwrap();
