@@ -7,9 +7,7 @@ use std::any::Any;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::protocol::{Codec, DisplayInfo, FrameHeader, InputKind};
-
-use crate::protocol::AudioFormat;
+use crate::protocol::{AudioFormat, Codec, DisplayInfo, FrameHeader, InputKind};
 
 /// Everything that can go wrong on the media hardware path.
 #[derive(Debug, thiserror::Error)]
