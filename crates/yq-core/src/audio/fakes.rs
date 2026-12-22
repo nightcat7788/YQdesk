@@ -16,10 +16,14 @@ use crate::protocol::{AUDIO_CODEC_OPUS, AudioFormat};
 /// format. The first [`AudioCapture::next_chunk`] call stamps the timeline
 /// from [`monotonic_ns`] — so the setup time before the capture starts does
 /// not shift the chain's latency numbers — and every chunk advances `t_ns`
-/// by `frame_ms`. Chunks return immediately; the fake never sleeps, tests
-/// that want pacing pace their own loop. An `amplitude` of 0 marks every
-/// chunk `silent` (the sender's silent-chunk path needs exactly this); once
-/// the constructed frames are used up, `next_chunk` answers `Ok(None)`.
+/// by `frame_ms`. Constructed chunks return immediately; the fake never
+/// sleeps while it still has data, and tests that want pacing pace their
+/// own loop. An `amplitude` of 0 marks every chunk `silent` (the sender's
+/// silent-chunk path needs exactly this); once the constructed frames are
+/// used up, `next_chunk` waits out the caller's timeout before answering
+/// `Ok(None)` — the trait's "waits at most `timeout`" contract, which is
+/// what lets the sender's capture loop poll again at once after a quiet
+/// answer instead of stacking a sleep of its own.
 pub struct FakeAudioCapture {
     format: AudioFormat,
     total_frames: u32,
@@ -41,8 +45,14 @@ impl FakeAudioCapture {
 }
 
 impl AudioCapture for FakeAudioCapture {
-    fn next_chunk(&mut self, _timeout: Duration) -> Result<Option<AudioChunk>, PlatformError> {
+    fn next_chunk(&mut self, timeout: Duration) -> Result<Option<AudioChunk>, PlatformError> {
         if self.delivered >= self.total_frames {
+            // The data ran out: honor the trait's wait — a real capture
+            // spends its timeout listening for the device's event before
+            // answering None, and the sender's loop relies on it (a None
+            // that returns instantly would have to be paced by the loop,
+            // doubling the wait on the silence→sound edge).
+            std::thread::sleep(timeout);
             return Ok(None);
         }
         let frame_ns = u64::from(self.format.frame_ms) * 1_000_000;
@@ -269,6 +279,39 @@ mod tests {
             codec.decode(&[]).expect("the fake codec never fails"),
             frame,
             "an empty payload (PLC) decodes the same silent frame"
+        );
+    }
+
+    /// The exhausted fake honors the caller's timeout — the trait contract
+    /// ("waits at most `timeout`") is what lets the sender's capture loop
+    /// poll again at once after a quiet answer without an extra sleep of
+    /// its own (Task 5's review, SF-1).
+    #[test]
+    fn the_exhausted_fake_waits_out_its_timeout() {
+        let mut capture = FakeAudioCapture::new(FORMAT, 1, 1_000);
+        assert!(
+            capture
+                .next_chunk(Duration::from_secs(1))
+                .expect("the fake capture never fails")
+                .is_some(),
+            "the constructed frame must arrive"
+        );
+        let started = std::time::Instant::now();
+        assert!(
+            capture
+                .next_chunk(Duration::from_millis(40))
+                .expect("the fake capture never fails")
+                .is_none(),
+            "after the constructed frames the capture reports None"
+        );
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(40),
+            "the exhausted fake must wait out the caller's timeout, not answer instantly (waited {waited:?})"
+        );
+        assert!(
+            waited < Duration::from_secs(2),
+            "the exhausted fake must not wait beyond the timeout (waited {waited:?})"
         );
     }
 }

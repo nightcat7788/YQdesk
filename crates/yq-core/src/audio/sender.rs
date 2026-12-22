@@ -9,12 +9,14 @@
 //! spawned task observes one of those and no task outlives the session.
 //! Nothing here can end the video session: audio failure degrades to "no
 //! audio". A capture that goes quiet is not an error (a loopback source
-//! reports silence while nothing plays) and is simply polled again after
-//! one [`CAPTURE_POLL`]; a capture that *fails* backs off the same way and,
-//! after [`CAPTURE_FAILURE_LIMIT`] consecutive failures, gives the whole
-//! sender up — the handle's `join` reports why. Silent chunks are neither
-//! gathered, encoded nor sent (review focus 3: the quiet stretches must not
-//! send, or the receiver's jitter buffer turns into a delay pump).
+//! reports silence while nothing plays): it waits up to one [`CAPTURE_POLL`]
+//! inside `next_chunk` — the trait contract — and the loop polls again at
+//! once, so quiet stretches never spin and the silence→sound edge never
+//! pays a doubled wait. A capture that *fails* backs off the same interval
+//! and, after [`CAPTURE_FAILURE_LIMIT`] consecutive failures, gives the
+//! whole sender up — the handle's `join` reports why. Silent chunks are
+//! neither gathered, encoded nor sent (review focus 3: the quiet stretches
+//! must not send, or the receiver's jitter buffer turns into a delay pump).
 //!
 //! Audio rides the session's datagram channel — unordered, never queued
 //! behind a video stream — through [`ControlledSession::connection`]'s
@@ -46,10 +48,11 @@ use crate::platform::{AudioCapture, AudioChunk};
 use crate::protocol::{AudioFormat, FEATURE_AUDIO, encode_audio_datagram};
 use crate::transport::controlled::ControlledSession;
 
-/// How long the capture loop waits before polling again after a quiet or
-/// failed [`AudioCapture::next_chunk`] — the no-spin rule: a loopback source
-/// that reports silence while nothing plays is polled at this cadence, not
-/// in a hot loop.
+/// The poll timeout handed to the capture: a quiet capture waits up to this
+/// long inside [`AudioCapture::next_chunk`] before answering `Ok(None)`
+/// (the trait contract), so quiet stretches poll at this cadence without a
+/// hot loop and without a second wait stacked on the silence→sound edge; a
+/// failed capture backs off this long.
 const CAPTURE_POLL: Duration = Duration::from_millis(20);
 
 /// Consecutive capture failures before the sender gives up (the video
@@ -399,10 +402,11 @@ pub fn run_audio_sender<C: AudioCapture + 'static, K: AudioCodec + 'static>(
 }
 
 /// The capture thread: polls the source, hands chunks to the encode/send
-/// task, never spins. `Ok(None)` (a quiet capture) and an `Err` both back
-/// off one poll interval; [`CAPTURE_FAILURE_LIMIT`] consecutive failures
-/// give the audio up (`Err` — the handle's `join` reports it) without
-/// touching the session.
+/// task, never spins. A quiet answer (`Ok(None)`) already cost the capture
+/// its own wait — the loop turns around at once; an `Err` backs off one
+/// poll interval (an instantly-failing capture must not spin), and
+/// [`CAPTURE_FAILURE_LIMIT`] consecutive failures give the audio up (`Err`
+/// — the handle's `join` reports it) without touching the session.
 fn capture_loop<C: AudioCapture>(
     mut capture: C,
     chunks: mpsc::Sender<AudioChunk>,
@@ -423,9 +427,12 @@ fn capture_loop<C: AudioCapture>(
                     Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
                 }
             }
-            // Nothing played (or nothing arrived within the poll): wait one
-            // interval, never spin.
-            Ok(None) => std::thread::sleep(CAPTURE_POLL),
+            // Nothing played (or nothing arrived within the poll): the
+            // capture already waited up to the poll interval inside
+            // `next_chunk` (the trait contract), so turn around at once —
+            // a sleep here would double the wait on the silence→sound edge
+            // (review SF-1).
+            Ok(None) => {}
             Err(e) => {
                 failures += 1;
                 warn!(failures, error = %e, "the audio capture failed");
@@ -467,9 +474,8 @@ async fn sender_loop<K: AudioCodec>(
     loop {
         tokio::select! {
             biased;
-            res = stop.changed() => {
-                // The stop sender is gone with the handle: stop too.
-                if res.is_err() || *stop.borrow() {
+            _ = stop.changed() => {
+                if *stop.borrow() {
                     break;
                 }
             }
@@ -616,6 +622,7 @@ mod tests {
 
     use super::*;
     use crate::audio::fakes::{FakeAudioCapture, FakeCodec};
+    use crate::platform::PlatformError;
     use crate::protocol::{AUDIO_CODEC_OPUS, permission};
     use crate::testutil::connected_pair_with_permission_with_features;
     use crate::transport::controller::ControllerSession;
@@ -824,6 +831,71 @@ mod tests {
                 .chunks(2)
                 .all(|pair| pair[0] == 300 && pair[1] == 400),
             "L = avg(100, 300, 500), R = avg(200, 400, 600)"
+        );
+    }
+
+    /// A capture for the turnaround test: two quiet polls that honor their
+    /// wait inside `next_chunk` (the trait contract), then one chunk.
+    struct SilenceThenSound {
+        polls: std::sync::atomic::AtomicU32,
+    }
+
+    impl AudioCapture for SilenceThenSound {
+        fn next_chunk(&mut self, _timeout: Duration) -> Result<Option<AudioChunk>, PlatformError> {
+            let n = self
+                .polls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 2 {
+                std::thread::sleep(Duration::from_millis(5));
+                return Ok(None);
+            }
+            Ok(Some(AudioChunk {
+                samples: Arc::new(vec![7i16; 1920]),
+                sample_rate: 48_000,
+                channels: 2,
+                t_ns: crate::clock::monotonic_ns(),
+                silent: false,
+            }))
+        }
+    }
+
+    /// The silence→sound edge must not pay a doubled wait: the capture
+    /// itself already waits up to the poll timeout inside `next_chunk` (the
+    /// trait contract), so a quiet answer turns the capture loop around at
+    /// once. Two quiet polls (5 ms each) plus the post-silence chunk must
+    /// land well under the ≥ 50 ms the old extra sleep stacked on them
+    /// (Task 5's review, SF-1 — the plan's capture-stamping-gap budget has
+    /// no second poll interval on top of it).
+    #[test]
+    fn a_quiet_poll_turns_around_without_an_extra_sleep() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let capture = SilenceThenSound {
+            polls: std::sync::atomic::AtomicU32::new(0),
+        };
+        let thread = std::thread::spawn(move || capture_loop(capture, tx, stop_rx));
+        let started = std::time::Instant::now();
+        let mut got = None;
+        while started.elapsed() < Duration::from_secs(2) {
+            if let Ok(chunk) = rx.try_recv() {
+                got = Some(chunk);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let chunk = got.expect("the capture thread never delivered the post-silence chunk");
+        assert_eq!(chunk.samples.len(), 1920);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(30),
+            "a quiet poll must turn around without an extra sleep; the post-silence chunk took \
+             {elapsed:?} (the doubled wait costs ≥ 50 ms)"
+        );
+        let _ = stop_tx.send(true);
+        let outcome = thread.join().expect("the capture thread panicked");
+        assert!(
+            outcome.is_ok(),
+            "the capture loop ended with an error: {outcome:?}"
         );
     }
 
