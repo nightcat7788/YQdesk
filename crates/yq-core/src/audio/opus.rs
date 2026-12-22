@@ -5,9 +5,9 @@
 //! The encoder runs `Application::Audio` at the announced format's rate and
 //! channel count, at a hard constant bitrate capped at
 //! [`AUDIO_BITRATE_MAX_BPS`] so a 20 ms frame cannot outgrow the datagram
-//! packaging (variable bitrate overshoots — 362 B on the probe's first
-//! 20 ms frame at 96 kbps — and only CBR keeps the cap's arithmetic true
-//! packet by packet). The decoder treats
+//! packaging (variable bitrate overshoots — this crate's own cap run measured
+//! 362 B on a first 20 ms frame at 96 kbps — and only CBR keeps the cap's
+//! arithmetic true packet by packet). The decoder treats
 //! three things as loss, per ruling R-2C-4: an empty payload (the caller's
 //! "this datagram was lost"), a payload that fails to decode (corrupt or
 //! lying bytes), and a payload whose frame does not fit the announced
@@ -87,10 +87,11 @@ impl OpusCodec {
         enc.set_bitrate(Bitrate::Bits(bitrate_bps as i32))
             .map_err(|e| AudioError::Unsupported(format!("bitrate {bitrate_bps}: {e}")))?;
         // Hard CBR: the payload bound is a property of the bitrate, not an
-        // average. Variable bitrate overshoots on hard frames — the probe
-        // measured 362 B on the first 20 ms frame at 96 kbps (its 64 kbps
-        // run peaked at 248 B the same way) — and only CBR keeps every
-        // packet at the cap's arithmetic (96 kbps ⇒ 240 B per 20 ms).
+        // average. Variable bitrate overshoots on hard frames — this crate's
+        // own cap run at 96 kbps produced 362 B on a first 20 ms frame, and
+        // the plan's probe at 64 kbps peaked at 248 B the same way — and only
+        // CBR keeps every packet at the cap's arithmetic (96 kbps ⇒ 240 B
+        // per 20 ms).
         enc.set_vbr(false)
             .map_err(|e| AudioError::Unsupported(format!("constant bitrate: {e}")))?;
         let dec = Decoder::new(format.sample_rate, channels)
@@ -169,7 +170,7 @@ mod tests {
         let mut pcm = vec![0i16; per_channel * channels];
         for n in 0..per_channel {
             let t = (frame_index * per_channel + n) as f32 / format.sample_rate as f32;
-            let s = (t * 440.0 * std::f32::consts::TAU).sin() as i16 * 8000;
+            let s = ((t * 440.0 * std::f32::consts::TAU).sin() * 8000.0) as i16;
             for c in 0..channels {
                 pcm[n * channels + c] = s;
             }
