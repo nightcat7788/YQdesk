@@ -129,7 +129,7 @@ export component StatusPill inherits Rectangle {
 
 // 标题栏的图标按钮：悬停浅灰底；关闭悬停变红。图标是画的（§1）。
 export component TitleBarButton inherits Rectangle {
-    in property <string> icon; // "refresh" | "minimize" | "close"
+    in property <string> icon; // "refresh" | "minimize" | "maximize" | "close"
     callback clicked();
     width: 34px;
     height: 30px;
@@ -170,6 +170,21 @@ export component TitleBarButton inherits Rectangle {
         stroke: Theme.text-main;
         stroke-width: 1.4px;
         stroke-line-cap: round;
+    }
+    // 最大化/还原：一个方框。
+    if root.icon == "maximize": Path {
+        width: 16px;
+        height: 16px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: "M 4.5 4.5 L 11.5 4.5 L 11.5 11.5 L 4.5 11.5 Z";
+        fill: transparent;
+        stroke: Theme.text-main;
+        stroke-width: 1.4px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
     }
     // 关闭：两条对角线。
     if root.icon == "close": Path {
@@ -506,5 +521,43 @@ export component PencilIcon inherits Rectangle {
         commands: "M 3 15 L 3.8 11.8 L 12 3.6 A 1.6 1.6 0 0 1 14.4 6 L 6.2 14.2 Z";
         fill: root.enabled ? Theme.text-secondary : Theme.text-placeholder;
         stroke: transparent;
+    }
+}
+
+// 串流窗口标题条的信号格：三根竖条，越靠右越高。signal 是连接质量的档位
+// （"good" 三格亮 / "fair" 两格 / "poor" 一格 / "" 整块不画——建立估计之前
+// 的诚实值）。亮格是参考的绿色（§7），暗格灰。
+export component SignalMark inherits Rectangle {
+    in property <string> signal; // "good" | "fair" | "poor" | ""
+    width: 15px;
+    height: 14px;
+    background: transparent;
+    visible: root.signal != "";
+    property <bool> one: root.signal == "good" || root.signal == "fair" || root.signal == "poor";
+    property <bool> two: root.signal == "good" || root.signal == "fair";
+    property <bool> three: root.signal == "good";
+    Rectangle {
+        x: 0;
+        y: 9px;
+        width: 3px;
+        height: 5px;
+        border-radius: 1px;
+        background: root.one ? Theme.online : Theme.offline;
+    }
+    Rectangle {
+        x: 6px;
+        y: 5px;
+        width: 3px;
+        height: 9px;
+        border-radius: 1px;
+        background: root.two ? Theme.online : Theme.offline;
+    }
+    Rectangle {
+        x: 12px;
+        y: 1px;
+        width: 3px;
+        height: 13px;
+        border-radius: 1px;
+        background: root.three ? Theme.online : Theme.offline;
     }
 }

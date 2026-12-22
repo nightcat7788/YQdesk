@@ -1,4 +1,5 @@
-//! 主控端运行逻辑：解析票据 → 连接 → 解码显示，浮层每 200 ms 刷新。
+//! 主控端运行逻辑：解析票据 → 连接 → 解码显示，浮层与标题条每 200 ms
+//! 刷新（统计、信号格、会话计时）。
 //!
 //! `--no-pin` 时完全不碰公钥记录（冒烟测试依赖这一点）；连接建立后立刻在
 //! 标准输出打印 `CONNECTED`（裁决 R34，冒烟测试靠它确认建链）；
@@ -8,8 +9,8 @@
 //! 权限与只读：`--permission view|control` 申请（默认 control），能不能控制
 //! 以被控端授予的（`session.permission()`）为准；不是 CONTROL 就不开输入
 //! 通道、不起剪贴板同步，窗口挂"只读"标记、采集面不转发指针
-//! （`input-enabled` 为假）。离开（断开按钮、窗口关闭、连接结束、首帧退出）
-//! 时先给被控端发一个 `ReleaseAll`，再停接收管线。
+//! （`input-enabled` 为假）。离开（退出远控行、窗口关闭、连接结束、首帧
+//! 退出）时先给被控端发一个 `ReleaseAll`，再停接收管线。
 //!
 //! 公钥告警：被控端出示的公钥与 pin 记录不符时（`ConnectError::IdentityChanged`），
 //! [`connect_trusting_new_key`] 把两个公钥显示在窗口的模态告警里等
@@ -38,7 +39,7 @@ use slint::wgpu_30::wgpu;
 use tokio::sync::watch;
 use yq_core::clock::monotonic_ns;
 use yq_core::media::recv::{ReceiverConfig, ReceiverHandle, ReceiverSnapshot, run_receiver};
-use yq_core::panel::{Effect, PanelNumbers, PanelState, format_panel};
+use yq_core::panel::{Action, Effect, PanelNumbers, PanelState, format_panel};
 use yq_core::pin::PinStore;
 use yq_core::platform::PlatformError;
 use yq_core::protocol::{Capabilities, Codec, InputEvent, InputKind};
@@ -62,8 +63,181 @@ use yq_platform_windows::present::{SlintPresenter, VideoBridge};
 use yq_platform_windows::slint_ui::{UiGlobals, UiHandle, VideoView, request_redraw_now};
 
 use crate::controlled::{UiHost, with_ui_teardown};
-use crate::ui::StreamWindowHandle;
+use crate::ui::{CenterItem, CenterLeaf, StreamWindow, StreamWindowHandle};
 use crate::{AppError, ControllerOpts};
+
+/// 控制中心的一个条目被点之后要做的事。面板状态走 [`Action`]；相对鼠标、
+/// 发送文字的浮条和退出远控不走面板，各自有接线（stream_panel.rs 只认这
+/// 个枚举， id 的翻译只发生在 [`center_action`]）。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CenterAction {
+    Panel(Action),
+    ToggleRelative,
+    TextBar,
+    Disconnect,
+}
+
+/// id → 动作的唯一一张表（brief 定的：2B/2C 往这里加行，别处不散着写）。
+/// 行 id 与叶 id 由 `.slint` 的控制中心按 [`center_items`] 建的列表交回来。
+pub(crate) fn center_action(row: &str, leaf: &str) -> Option<CenterAction> {
+    match (row, leaf) {
+        // 「窗口 › 全屏」的叶和「全屏」的顶级行是同一个动作（Ctrl+Alt+F）。
+        ("window", "fullscreen") | ("fullscreen", "") => {
+            Some(CenterAction::Panel(Action::ToggleFullscreen))
+        }
+        ("more", "clipboard-sync") => Some(CenterAction::Panel(Action::ToggleClipboard)),
+        ("more", "stats-panel") => Some(CenterAction::Panel(Action::ToggleStats)),
+        ("more", "relative-mouse") => Some(CenterAction::ToggleRelative),
+        ("more", "send-text") => Some(CenterAction::TextBar),
+        ("more", "about") => Some(CenterAction::Panel(Action::ShowAbout)),
+        ("exit", "") => Some(CenterAction::Disconnect),
+        _ => None,
+    }
+}
+
+/// 控制中心的列表（brief 定的：菜单由 Rust 供）。外壳的行：显示屏（2C
+/// 才做多显示器切换，标签带显示器序号）、窗口（全屏叶）、更多（剪贴板
+/// 同步、统计面板、相对鼠标模式、发送文字、关于）、全屏、退出远控。在界
+/// 面线程上调用（读窗口属性、建模型）；重排的时机在 stream_panel.rs 的
+/// 状态出口（show → refresh_center）与相对模式的开关处。
+pub fn center_items(ui: &StreamWindow) -> Vec<CenterItem> {
+    fn leaves(items: Vec<CenterLeaf>) -> slint::ModelRc<CenterLeaf> {
+        slint::ModelRc::from(Rc::new(slint::VecModel::from(items)))
+    }
+    let no_shortcut = slint::SharedString::new();
+    let no_note = slint::SharedString::new();
+    // 全屏叶的文案跟着状态走：开着时给「退出全屏」。
+    let fullscreen_leaf = CenterLeaf {
+        id: "fullscreen".into(),
+        label: (if ui.get_fullscreen() {
+            "退出全屏"
+        } else {
+            "全屏"
+        })
+        .into(),
+        enabled: true,
+        checked: false,
+        shortcut: "Ctrl+Alt+F".into(),
+        note: no_note.clone(),
+    };
+    vec![
+        CenterItem {
+            id: "display".into(),
+            icon: "display".into(),
+            // 显示器序号在标签里（采集端 `--display 0` 的那一块）。2C 之前
+            // 只有一个显示器，也点不开。
+            label: "显示屏 1".into(),
+            enabled: false,
+            danger: false,
+            shortcut: no_shortcut.clone(),
+            children: leaves(Vec::new()),
+        },
+        CenterItem {
+            id: "window".into(),
+            icon: "window".into(),
+            label: "窗口".into(),
+            enabled: true,
+            danger: false,
+            shortcut: no_shortcut.clone(),
+            children: leaves(vec![fullscreen_leaf]),
+        },
+        CenterItem {
+            id: "more".into(),
+            icon: "more".into(),
+            label: "更多".into(),
+            enabled: true,
+            danger: false,
+            shortcut: no_shortcut.clone(),
+            children: leaves(vec![
+                CenterLeaf {
+                    id: "clipboard-sync".into(),
+                    label: "剪贴板同步".into(),
+                    // 与旧工具栏一致：开关始终可点，只读会话里 apply 不动它。
+                    enabled: true,
+                    checked: ui.get_clipboard_on(),
+                    shortcut: no_shortcut.clone(),
+                    note: no_note.clone(),
+                },
+                CenterLeaf {
+                    id: "stats-panel".into(),
+                    label: "统计面板".into(),
+                    enabled: true,
+                    checked: ui.get_stats_shown(),
+                    shortcut: no_shortcut.clone(),
+                    note: no_note.clone(),
+                },
+                CenterLeaf {
+                    id: "relative-mouse".into(),
+                    label: "相对鼠标模式".into(),
+                    enabled: true,
+                    checked: ui.get_relative(),
+                    shortcut: no_shortcut.clone(),
+                    note: no_note.clone(),
+                },
+                CenterLeaf {
+                    id: "send-text".into(),
+                    label: "发送文字…".into(),
+                    enabled: true,
+                    checked: false,
+                    shortcut: no_shortcut.clone(),
+                    note: no_note.clone(),
+                },
+                CenterLeaf {
+                    id: "about".into(),
+                    label: "关于".into(),
+                    enabled: true,
+                    checked: false,
+                    shortcut: no_shortcut.clone(),
+                    note: no_note.clone(),
+                },
+            ]),
+        },
+        CenterItem {
+            id: "fullscreen".into(),
+            icon: "fullscreen".into(),
+            label: "全屏".into(),
+            enabled: true,
+            danger: false,
+            shortcut: "Ctrl+Alt+F".into(),
+            children: leaves(Vec::new()),
+        },
+        CenterItem {
+            id: "exit".into(),
+            icon: "exit".into(),
+            label: "退出远控".into(),
+            enabled: true,
+            danger: true,
+            shortcut: no_shortcut.clone(),
+            children: leaves(Vec::new()),
+        },
+    ]
+}
+
+/// 标题条的信号格档位（参考 §4 的三格）：往返与丢包都有数时按档给
+/// good/fair/poor，缺哪个数都给 ""（一格都不画——往返估计建立之前不多
+/// 说一个字）。阈值是外壳的近似值：good = 往返 <50 ms 且丢包 <1%，fair =
+/// <150 ms 且 <5%，其余 poor。
+fn signal_for(rtt_ms: Option<f64>, lost_fraction: Option<f32>) -> &'static str {
+    // 丢包的界在 f32 域里比（0.01f32 升到 f64 会差一点，恰在界上的值就分
+    // 错档了）；严格小于，恰在界上落到下一档。
+    match (rtt_ms, lost_fraction) {
+        (Some(rtt), Some(lost)) if rtt < 50.0 && lost < 0.01 => "good",
+        (Some(rtt), Some(lost)) if rtt < 150.0 && lost < 0.05 => "fair",
+        (Some(_), Some(_)) => "poor",
+        _ => "",
+    }
+}
+
+/// 会话计时（"00:02:01"）：t0 到现在的秒数，时:分:秒，两位补零。
+fn format_elapsed(start_ns: u64, now_ns: u64) -> String {
+    let secs = now_ns.saturating_sub(start_ns) / 1_000_000_000;
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs / 60) % 60,
+        secs % 60
+    )
+}
 
 /// 等界面线程起好、等句柄交回的上界（与被控端一致）。
 const UI_START_TIMEOUT: Duration = Duration::from_secs(15);
@@ -370,7 +544,7 @@ async fn flow(
     });
 
     // 窗口接线（一次排到界面线程上）：采集面开关与只读标记、输入采集、
-    // 工具栏面板、断开按钮。剪贴板开关的 watch 默认关着（Task 5 的同步在
+    // 控制中心与断开。剪贴板开关的 watch 默认关着（Task 5 的同步在
     // 开关打开那一刻取基线，会话之前剪贴板里的内容不会被发出去）；可控制
     // 会话在下面把开关打开。`input` 与 `session` 交给闭包的都是克隆的那份。
     let (disconnect_tx, disconnect) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -516,7 +690,7 @@ async fn flow(
 struct Control {
     /// 只读会话没有。
     input: Option<InputSender>,
-    /// 工具栏的“断开”按钮。
+    /// 控制中心的“退出远控”。
     disconnect: tokio::sync::mpsc::UnboundedReceiver<()>,
     /// 断开按钮按下过的标志（按下后统计 tick 不再碰提示条）。
     disconnecting: Arc<AtomicBool>,
@@ -528,7 +702,7 @@ enum ReceiverEnd {
     FirstFrame(f64),
     /// 窗口被关（界面线程退出）。
     UiGone,
-    /// 用户点了工具栏的“断开”。
+    /// 用户点了控制中心的“退出远控”。
     Disconnected,
     /// 连接结束、管线干净收场。
     ConnectionEnded,
@@ -536,8 +710,9 @@ enum ReceiverEnd {
     Failed(String),
 }
 
-/// 驱动接收管线（所有者持有句柄）：统计浮层每 200 ms 刷新；等“界面关闭 /
-/// 会话断开 / 管线自己停了 / 首帧 / 断开按钮”里最早的一件。离开后由所有者
+/// 驱动接收管线（所有者持有句柄）：统计浮层与标题条每 200 ms 刷新；等
+/// “界面关闭 / 会话断开 / 管线自己停了 / 首帧 / 退出远控”里最早的一件。
+/// 离开后由所有者
 /// 按收尾顺序自己执行 `stop()` → 有界 `join()`；join 报 Err（或限时内没停）
 /// 按管线失败以非 0 退出（`AppError::Stream`），干净收场按离开原因结束。
 ///
@@ -583,11 +758,14 @@ async fn drive_receiver(
             }
             _ = stats_ticker.tick() => {
                 let snap = snapshot.borrow_and_update().clone();
+                let info = session.connection_info();
                 window.set_stats(format_stats(&snap));
-                window.set_panel_text(format_panel(&panel_numbers(
-                    &snap,
-                    &session.connection_info(),
-                )));
+                window.set_panel_text(format_panel(&panel_numbers(&snap, &info)));
+                // 标题条的两格数据与浮层同源同刻：信号档来自往返与丢包
+                // （统计面板归的类），计时来自会话的 t0。浮层 200 ms 一跳，
+                // 条跟着跳（brief：以面板更新的速率）。
+                window.set_signal(signal_for(info.rtt_ms, info.lost_fraction).to_string());
+                window.set_session_time(format_elapsed(t0, monotonic_ns()));
                 // 断开按钮按下后提示条是“正在断开…”：tick 不再覆盖它。
                 set_notice_unless_disconnecting(
                     window,
@@ -733,8 +911,9 @@ fn panel_numbers(snapshot: &ReceiverSnapshot, info: &ConnectionInfo) -> PanelNum
     }
 }
 
-/// 界面线程上建串流窗口：640×360、“连接中…”、显示，先接好公钥告警的
-/// 两个按钮（告警可能在连接阶段就弹出来，所以要在交回句柄之前接好），
+/// 界面线程上建串流窗口：画面 640×360、“连接中…”、显示，先接好窗口按钮
+/// 和公钥告警的按钮（告警可能在连接阶段就弹出来，所以要在交回句柄之前
+/// 接好），
 /// 然后在窗口上创建 [`VideoView`]（渲染通知每窗口只能注册一次，
 /// `slint::Window` 只在界面线程有效），把设备/队列克隆和视图一起交回
 /// 所有者线程。
@@ -744,11 +923,34 @@ fn build_ui(
     answer_tx: tokio::sync::mpsc::UnboundedSender<PinAnswer>,
 ) -> Result<Box<dyn UiHandle>, String> {
     let window = StreamWindowHandle::new().map_err(|e| format!("创建串流窗口失败：{e}"))?;
+    // 画面 640×360；窗口化时 set_physical_size 自己把标题条的高度加上。
     window.set_physical_size(640, 360);
     window.set_status("连接中…".into());
     window
         .show()
         .map_err(|e| format!("显示串流窗口失败：{e}"))?;
+
+    // 无边框窗口的三个窗口按钮（S2 的标题条）：最小化、最大化/还原、关闭
+    // （关 = 隐藏窗口：最后一个窗口隐藏后事件循环结束，与从前原生 X 一致）。
+    let weak = window.component();
+    window.on_minimize(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.window().set_minimized(true);
+        }
+    });
+    let weak = window.component();
+    window.on_toggle_maximize(move || {
+        if let Some(ui) = weak.upgrade() {
+            let maximize = !ui.window().is_maximized();
+            ui.window().set_maximized(maximize);
+        }
+    });
+    let weak = window.component();
+    window.on_close_window(move || {
+        if let Some(ui) = weak.upgrade() {
+            let _ = ui.hide();
+        }
+    });
 
     // 公钥告警的两个按钮只把答案投进通道并收起告警；连接流程那边等答案。
     let weak = window.component();
@@ -826,5 +1028,71 @@ mod tests {
         );
         assert_eq!(numbers.decoded_bytes_per_sec, 5_000_000);
         assert!(format_panel(&numbers).contains("往返        42.00 ms"));
+    }
+
+    #[test]
+    fn the_signal_classes_follow_round_trip_and_loss() {
+        // 好：往返与丢包都在最优档；差一样就降档；没有数就不画格。
+        assert_eq!(signal_for(Some(20.0), Some(0.001)), "good");
+        assert_eq!(signal_for(Some(49.9), Some(0.009)), "good");
+        assert_eq!(signal_for(Some(50.0), Some(0.001)), "fair");
+        assert_eq!(signal_for(Some(20.0), Some(0.01)), "fair");
+        assert_eq!(signal_for(Some(80.0), Some(0.02)), "fair");
+        assert_eq!(signal_for(Some(150.0), Some(0.001)), "poor");
+        assert_eq!(signal_for(Some(20.0), Some(0.05)), "poor");
+        assert_eq!(signal_for(Some(300.0), Some(0.2)), "poor");
+        assert_eq!(signal_for(None, Some(0.0)), "");
+        assert_eq!(signal_for(Some(20.0), None), "");
+        assert_eq!(signal_for(None, None), "");
+    }
+
+    #[test]
+    fn the_session_time_formats_elapsed_hms() {
+        assert_eq!(format_elapsed(0, 0), "00:00:00");
+        assert_eq!(format_elapsed(0, 1_000_000_000), "00:00:01");
+        assert_eq!(format_elapsed(0, 121_000_000_000), "00:02:01");
+        assert_eq!(format_elapsed(0, 3_660_000_000_000), "01:01:00");
+        // 时钟单调：首帧不会早于 t0，防御性的饱和减法兜住意外。
+        assert_eq!(format_elapsed(10, 5), "00:00:00");
+    }
+
+    #[test]
+    fn the_center_match_maps_ids_to_actions() {
+        assert!(matches!(
+            center_action("window", "fullscreen"),
+            Some(CenterAction::Panel(Action::ToggleFullscreen))
+        ));
+        assert!(matches!(
+            center_action("fullscreen", ""),
+            Some(CenterAction::Panel(Action::ToggleFullscreen))
+        ));
+        assert!(matches!(
+            center_action("more", "clipboard-sync"),
+            Some(CenterAction::Panel(Action::ToggleClipboard))
+        ));
+        assert!(matches!(
+            center_action("more", "stats-panel"),
+            Some(CenterAction::Panel(Action::ToggleStats))
+        ));
+        assert!(matches!(
+            center_action("more", "about"),
+            Some(CenterAction::Panel(Action::ShowAbout))
+        ));
+        assert!(matches!(
+            center_action("more", "relative-mouse"),
+            Some(CenterAction::ToggleRelative)
+        ));
+        assert!(matches!(
+            center_action("more", "send-text"),
+            Some(CenterAction::TextBar)
+        ));
+        assert!(matches!(
+            center_action("exit", ""),
+            Some(CenterAction::Disconnect)
+        ));
+        // 未知 id 没有动作；显示屏行是 2C 的，还没有。
+        assert!(center_action("display", "").is_none());
+        assert!(center_action("more", "nope").is_none());
+        assert!(center_action("", "").is_none());
     }
 }

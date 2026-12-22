@@ -16,7 +16,8 @@ use std::rc::Rc;
 
 use slint::{ComponentHandle as _, platform::software_renderer::MinimalSoftwareWindow};
 
-use yq_app_desktop::ui::{DeviceItem, MainWindowHandle};
+use yq_app_desktop::controller::center_items;
+use yq_app_desktop::ui::{DeviceItem, MainWindowHandle, StreamWindow};
 
 use snapshots::{
     HEIGHT, WIDTH, buffers_equal, count_color, count_color_in, last_window, on_ui_thread, render,
@@ -28,6 +29,10 @@ use snapshots::{
 const PRIMARY: (u8, u8, u8) = (0x33, 0x70, 0xFF);
 const WINDOW_BG: (u8, u8, u8) = (0xF5, 0xF6, 0xF8);
 const HINT_BG: (u8, u8, u8) = (0xE8, 0xF3, 0xFF);
+/// 串流窗口标题条（#F2F3F5）、胶囊底（#E5E6EB）、信号格绿（#34C724）。
+const STRIP_BG: (u8, u8, u8) = (0xF2, 0xF3, 0xF5);
+const PILL_BG: (u8, u8, u8) = (0xE5, 0xE6, 0xEB);
+const ONLINE: (u8, u8, u8) = (0x34, 0xC7, 0x24);
 
 /// 票据行里二维码方块（96×96）的中心：方块会插在票据输入框（右缘约 x=717）
 /// 与「复制」按钮（左缘约 x=733）之间、行内垂直居中（行约 y=283..355，中心
@@ -409,5 +414,104 @@ fn the_window_background_fills_the_frame() {
             background > (WIDTH * HEIGHT) as usize / 10,
             "窗口底色没有铺满画面（{background} 个）"
         );
+    });
+}
+
+// —— 串流窗口（Task S2）：标题条、控制中心菜单。 ——
+
+/// 一个 1000×700 的串流窗口，标题条的数据（信号、计时、统计）与控制中心
+/// 的列表都是样例值；控制中心的勾选位与接线后的会话一致（同步开着）。
+fn stream_window(fullscreen: bool) -> (StreamWindow, Rc<MinimalSoftwareWindow>) {
+    let ui = StreamWindow::new().unwrap();
+    ui.window()
+        .set_size(slint::PhysicalSize::new(WIDTH, HEIGHT));
+    ui.set_signal("good".into());
+    ui.set_session_time("00:02:01".into());
+    ui.set_stats("60 fps  g2g 12.0 ms  seq 42".into());
+    ui.set_fullscreen(fullscreen);
+    ui.set_clipboard_on(true);
+    ui.set_center_items(slint::ModelRc::from(std::rc::Rc::new(
+        slint::VecModel::from(center_items(&ui)),
+    )));
+    ui.show().unwrap();
+    let window = last_window();
+    assert_eq!(window.scale_factor(), 1.0);
+    (ui, window)
+}
+
+/// 窗口化：标题条常驻（信号格、计时、胶囊、窗口按钮），画面占其余部分；
+/// 全屏：条先藏（顶边停留前）再盖回来（toolbar-shown）。条的有无用条底色
+/// 的像素量断言，样子由 PNG 给控制器看。
+#[test]
+fn the_stream_strip_is_drawn_windowed_and_overlays_fullscreen() {
+    on_ui_thread(|| {
+        let (ui, window) = stream_window(false);
+        let image = render(&window);
+        save("stream-windowed.png", &image);
+        // 顶部 40px 是标题条：条底色成片；信号格是绿的；胶囊在按钮左边。
+        let strip = count_color_in(&image, (0, WIDTH, 0, 40), STRIP_BG, 2);
+        assert!(
+            strip > (WIDTH * 30) as usize,
+            "窗口化没有画出标题条（顶部条底色 {strip} 个）"
+        );
+        let bars = count_color_in(&image, (0, 80, 0, 40), ONLINE, 2);
+        assert!(bars > 20, "信号格没有画出来（绿像素 {bars} 个）");
+        let pill = count_color_in(&image, (550, WIDTH, 0, 40), PILL_BG, 2);
+        assert!(pill > 500, "控制中心胶囊没有画出（胶囊底色 {pill} 个）");
+        // 条下面是画面（没有帧时是黑底）：按 40px 分界，画面区域成片黑。
+        let picture = count_color_in(&image, (0, WIDTH, 41, HEIGHT), (0, 0, 0), 2);
+        assert!(
+            picture > (WIDTH * 600) as usize,
+            "画面区域没有占到条以下的部分（黑像素 {picture} 个）"
+        );
+
+        // 全屏且条收起：顶部没有条底色——画面顶到窗口顶。
+        ui.set_fullscreen(true);
+        let hidden = render(&window);
+        let gone = count_color_in(&hidden, (0, WIDTH, 0, 40), STRIP_BG, 2);
+        assert!(
+            gone < 100,
+            "全屏下标题条没有随 toolbar-shown 收起（条底色 {gone} 个）"
+        );
+        // 顶边停留之后（toolbar-shown=true）：条盖回画面上，画面还在下面。
+        ui.set_toolbar_shown(true);
+        let shown = render(&window);
+        save("stream-fullscreen-strip.png", &shown);
+        let back = count_color_in(&shown, (0, WIDTH, 0, 40), STRIP_BG, 2);
+        assert!(
+            back > (WIDTH * 30) as usize,
+            "全屏下条没有盖回来（顶部条底色 {back} 个）"
+        );
+    });
+}
+
+/// 控制中心开着（更多已展开）：白色圆角面板在胶囊下方，子列在主列左侧，
+/// 勾选的叶有主色勾（剪贴板同步默认开）；收起后画面回到没有菜单的样子。
+#[test]
+fn the_center_menu_opens_under_the_pill_with_a_check() {
+    on_ui_thread(|| {
+        let (ui, window) = stream_window(false);
+        ui.set_center_shown(true);
+        ui.set_center_open_id("more".into());
+        let image = render(&window);
+        save("stream-menu-open.png", &image);
+        // 主列（宽 240，右缘 12 → x 748..988，高约 230 → y 44..274）：白底成片。
+        let panel = count_color_in(&image, (752, 984, 48, 270), (255, 255, 255), 2);
+        assert!(
+            panel > 15000,
+            "控制中心主列没有画在胶囊下方（面板白 {panel} 个）"
+        );
+        // 子列（宽 280，主列左 8 → x 460..740，更多行顶边对齐 → y 136..364）。
+        let sub = count_color_in(&image, (464, 736, 140, 360), (255, 255, 255), 2);
+        assert!(sub > 15000, "更多子列没有展开（子列白 {sub} 个）");
+        // 第 0 叶（剪贴板同步，勾选）左边的勾是主色蓝：x 472..490、叶内
+        // y 140..184 的勾在中心线附近。
+        let check = count_color_in(&image, (470, 492, 150, 176), PRIMARY, 2);
+        assert!(check > 8, "勾选叶没有画主色勾（蓝 {check} 个）");
+        // 收起：画面与没开菜单时不同。
+        ui.set_center_shown(false);
+        ui.set_center_open_id(String::new().into());
+        let closed = render(&window);
+        assert!(!buffers_equal(&image, &closed), "菜单收起没有改变画面");
     });
 }

@@ -333,6 +333,11 @@ pub struct StreamWindowHandle {
     ui_thread: ThreadId,
 }
 
+/// 串流窗口标题条的逻辑高度（`Theme.stream-strip-height` 的 40px；.slint
+/// 那边同值，两处要保持一致）。`set_physical_size` 用它在窗口化模式下把
+/// 窗口加高一条，画面才保得住自己的尺寸。
+pub const STREAM_STRIP_HEIGHT_LOGICAL: f32 = 40.0;
+
 impl StreamWindowHandle {
     /// 在界面线程上创建组件并返回句柄。
     pub fn new() -> Result<Self, slint::PlatformError> {
@@ -348,6 +353,71 @@ impl StreamWindowHandle {
     /// 设置统计浮层文本。
     pub fn set_stats(&self, value: String) {
         self.dispatch(move |window| window.set_stats(value.into()));
+    }
+
+    /// 设置标题条的连接质量档位："good" | "fair" | "poor"（"" 不画格）。
+    pub fn set_signal(&self, value: String) {
+        self.dispatch(move |window| window.set_signal(value.into()));
+    }
+
+    /// 设置标题条的会话计时（"00:02:01"）。
+    pub fn set_session_time(&self, value: String) {
+        self.dispatch(move |window| window.set_session_time(value.into()));
+    }
+
+    /// 设置全屏状态（窗口属性；操作系统那一半在 stream_panel 的全屏接线里）。
+    pub fn set_fullscreen(&self, value: bool) {
+        self.dispatch(move |window| window.set_fullscreen(value));
+    }
+
+    /// 设置控制中心的列表。`ModelRc` 过不了跨线程的 dispatch（文件头注释里
+    /// 的同款限制），而列表只在界面线程上重排（stream_panel.rs 的状态出口）：
+    /// 本方法只能在界面线程上调用，别的线程上调用丢弃并记一条日志。
+    pub fn set_center_items(&self, value: Vec<CenterItem>) {
+        if std::thread::current().id() == self.ui_thread {
+            if let Some(window) = self.weak.upgrade() {
+                window.set_center_items(slint::ModelRc::from(std::rc::Rc::new(
+                    slint::VecModel::from(value),
+                )));
+            } else {
+                tracing::debug!("UI update skipped: the window is already closed");
+            }
+        } else {
+            tracing::warn!("set_center_items 只能在界面线程上调用，更新被丢弃");
+        }
+    }
+
+    /// 显示/收起控制中心菜单（双向）。
+    pub fn set_center_shown(&self, value: bool) {
+        self.dispatch(move |window| window.set_center_shown(value));
+    }
+
+    /// 设置展开子列的一级行 id（"" 全收起，双向）。
+    pub fn set_center_open_id(&self, value: String) {
+        self.dispatch(move |window| window.set_center_open_id(value.into()));
+    }
+
+    /// 注册控制中心的动作回调（行 id, 叶 id 或 ""）。在界面线程上调用。
+    pub fn on_center_action(
+        &self,
+        callback: impl Fn(slint::SharedString, slint::SharedString) + 'static,
+    ) {
+        self.register(move |window| window.on_center_action(callback));
+    }
+
+    /// 注册标题条「最小化」按钮的回调。在界面线程上调用。
+    pub fn on_minimize(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_minimize(callback));
+    }
+
+    /// 注册标题条「最大化/还原」按钮的回调。在界面线程上调用。
+    pub fn on_toggle_maximize(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_toggle_maximize(callback));
+    }
+
+    /// 注册标题条「关闭」按钮的回调。在界面线程上调用。
+    pub fn on_close_window(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_close_window(callback));
     }
 
     /// 设置状态文本（画面出来之前居中显示）。
@@ -402,14 +472,23 @@ impl StreamWindowHandle {
         }
     }
 
-    /// 用物理像素设置窗口尺寸。
+    /// 用物理像素设置窗口尺寸（画面帧的尺寸）。窗口化时标题条要占掉顶部
+    /// 一条：窗口加上条高（按当前缩放系数从逻辑像素折算），画面才保得住
+    /// 自己的尺寸；全屏时窗口尺寸归操作系统管，这里原样设置。
     pub fn set_physical_size(&self, width: u32, height: u32) {
         self.dispatch(move |window| {
+            let strip = if window.get_fullscreen() {
+                0.0
+            } else {
+                STREAM_STRIP_HEIGHT_LOGICAL
+            };
+            let scale = window.window().scale_factor();
+            let window_height = height as f32 + strip * scale;
             window
                 .window()
                 .set_size(slint::WindowSize::Physical(slint::PhysicalSize {
                     width,
-                    height,
+                    height: window_height.round() as u32,
                 }));
         });
     }
