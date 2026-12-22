@@ -3,6 +3,7 @@
 //! 解析放在库里（`main.rs` 只调 `Cli::parse()`）；被控端/主控端的运行逻辑由
 //! Task 17b 以 `pub mod` 的形式接在 `lib.rs` 上。
 
+pub mod auth_ui;
 pub mod controlled;
 pub mod controller;
 pub mod paths;

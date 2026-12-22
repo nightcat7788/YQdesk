@@ -19,6 +19,10 @@ windows = { workspace = true, features = [
 serde_json.workspace = true
 # `short_id` 的签名里有 `iroh::EndpointId`（`yq-core` 不重导出 iroh）。
 iroh.workspace = true
+# 临时验证码的随机来源（Task 9 的内存生成）。
+getrandom.workspace = true
+# 票据行的二维码（Task 9）。
+qrcodegen.workspace = true
 
 [build-dependencies]
 slint-build.workspace = true

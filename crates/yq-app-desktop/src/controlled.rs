@@ -17,17 +17,21 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 
+use yq_core::auth::{GraceTrust, RateLimitConfig, RateLimiterState};
 use yq_core::clipboard::{read_clipboard_stream, run_clipboard_sync, send_controlled_clipboard};
 use yq_core::input::run_input;
 use yq_core::media::send::{SenderConfig, SenderSnapshot, run_sender};
 use yq_core::platform::Clipboard as _;
 use yq_core::platform::PlatformError;
-use yq_core::protocol::{Codec, ControlMessage, DisplayInfo, RejectReason, permission};
+use yq_core::protocol::{
+    Codec, ControlMessage, DisplayInfo, RejectReason, our_features, permission,
+};
+use yq_core::settings::{AuthStateFile, PasswordStoreFile, SettingsStore, TrustedDevices};
 use yq_core::ticket::{TICKET_TTL, Ticket, generate_token, new_ticket};
 use yq_core::transport::Incoming;
 use yq_core::transport::controlled::{
-    AUTHORIZE_TIMEOUT, AcceptError, AcceptOutcome, ConnectRequest, ControlledSession, Decision,
-    VideoOffer, accept_controller_with,
+    AUTHORIZE_TIMEOUT, AcceptError, AcceptOutcome, AuthHooks, ConnectRequest, ControlledSession,
+    Decision, PasswordVerifier, TicketTokens, VideoOffer, accept_controller_auth,
 };
 use yq_core::transport::endpoint::{EndpointConfig, NodeEndpoint, build_endpoint};
 use yq_core::transport::keys::{NodeKey, load_or_create};
@@ -39,8 +43,13 @@ use yq_platform_windows::input::SendInputInjector;
 use yq_platform_windows::media::{ControlledMedia, controlled_media};
 use yq_platform_windows::slint_ui::{UiGlobals, UiHandle, UiThread, spawn_ui_thread};
 
+use crate::auth_ui;
 use crate::ui::{DeviceItem, MainWindowHandle};
 use crate::{AppError, AutoAccept, ControlledOpts};
+
+/// 阶梯第一档 trusted 闭包的类型（与核心 `AuthHooks::trusted` 同型，
+/// `auth_ui::trusted_closure` 的返回）。
+type TrustedFn = Arc<dyn Fn(&iroh::EndpointId) -> Option<u8> + Send + Sync>;
 
 /// 剩余寿齿低于这个值就换新票据（接受连接的窗口是 30 s，一张临近过期的票
 /// 不该被继续挂出去）。
@@ -85,6 +94,24 @@ fn waiting_detail(identity_changed: bool) -> String {
 /// 本机在侧边栏「我的设备」里的名称。
 fn local_host_name() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "本机".into())
+}
+
+/// 当前 UNIX 毫秒：授权装配与验证码换新的时钟（存储层与验证器同读真钟）。
+fn unix_ms_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 卡片要显示的当前临时验证码明文。只在本进程内存里走（裁决 R-2A-3）：
+/// 界面属性与「复制并分享」各取一份，别处不去。
+fn card_code(auth: &auth_ui::AuthState) -> String {
+    auth.temp_code
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .expose()
+        .to_owned()
 }
 
 /// 本机的设备条目。id 固定 "local"（9 位短 ID 是 2A 的；在那之前没有别的
@@ -228,6 +255,9 @@ pub fn run(opts: ControlledOpts) -> Result<(), AppError> {
     let prompt_rx: PromptAnswers = Arc::new(tokio::sync::Mutex::new(prompt_rx));
     // “复制”按钮在界面线程上就地取票据文本；所有者每次换票都更新这个单元格。
     let current_ticket = Arc::new(Mutex::new(String::new()));
+    // 「允许他人远程协助」开关的镜像：界面线程的回调写，接受门（flow 的
+    // 等待分支）读。初值 true，与 build_ui 的默认开着一致。
+    let (allow_tx, allow_rx) = tokio::sync::watch::channel(true);
     let (window_tx, window_rx) = std::sync::mpsc::channel::<MainWindowHandle>();
 
     let host = UiHost::spawn(
@@ -236,7 +266,7 @@ pub fn run(opts: ControlledOpts) -> Result<(), AppError> {
             let requests_tx = requests_tx.clone();
             let current_ticket = Arc::clone(&current_ticket);
             move |_globals| {
-                build_ui(requests_tx, prompt_tx, current_ticket, window_tx)
+                build_ui(requests_tx, prompt_tx, current_ticket, allow_tx, window_tx)
                     .map_err(|e| e.to_string())
             }
         },
@@ -255,7 +285,15 @@ pub fn run(opts: ControlledOpts) -> Result<(), AppError> {
     let outcome = runtime.block_on(with_ui_teardown(
         &host,
         UI_TEARDOWN_BOUND,
-        flow(opts, &host, window, requests_rx, current_ticket, prompt_rx),
+        flow(
+            opts,
+            &host,
+            window,
+            requests_rx,
+            current_ticket,
+            prompt_rx,
+            allow_rx,
+        ),
     ));
     // 运行时收尾不无限期等后台阻塞任务：等待期间开建的媒体构建可能还在
     // 跑（上限 crate::RUNTIME_SHUTDOWN_BOUND）。界面看护线程随进程结束。
@@ -271,7 +309,8 @@ pub fn load_node_key() -> Result<NodeKey, AppError> {
     load_or_create(&store).map_err(|e| AppError::Startup(format!("节点密钥：{e}")))
 }
 
-/// 主循环：建端点 →（换）票据 → 接受连接 → 串流 → 收尾换票，直到窗口关闭。
+/// 主循环：建端点 → 装配授权（Task 9）→（换）票据 → 接受连接 → 串流 →
+/// 收尾换票，直到窗口关闭。
 async fn flow(
     opts: ControlledOpts,
     host: &UiHost,
@@ -279,6 +318,7 @@ async fn flow(
     mut requests_rx: mpsc::UnboundedReceiver<Request>,
     current_ticket: Arc<Mutex<String>>,
     prompt_rx: PromptAnswers,
+    mut allow_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), AppError> {
     // 节点私钥：数据目录下的 node.key（Task 6 的规则：读不出来先挪开再换
     // 新）。换了身份，等待主控端时的明细第一行就说明它——这一次运行里，
@@ -298,6 +338,54 @@ async fn flow(
     .await
     .map_err(|e| AppError::Startup(format!("建立端点：{e}")))?;
 
+    // Task 9 装配：授权三源与临时验证码。固定密码记录从 password.json 读、
+    // 限流表从 auth_state.json 恢复（重启不清零，Review Focus 1），临时
+    // 验证码内存生成——一次运行一个码，永不落盘（裁决 R-2A-3）。
+    let data_dir =
+        crate::paths::data_dir().map_err(|e| AppError::Startup(format!("数据目录：{e}")))?;
+    let password_file = PasswordStoreFile::open(&data_dir)
+        .and_then(|store| store.load())
+        .map_err(|e| AppError::Startup(format!("访问密码存储：{e}")))?;
+    let limiter_entries = AuthStateFile::open(&data_dir)
+        .and_then(|store| store.load())
+        .map_err(|e| AppError::Startup(format!("授权状态存储：{e}")))?;
+    let limiter = RateLimiterState::restore(limiter_entries, RateLimitConfig::default());
+    let (temp_code, temp_record) = auth_ui::generate_temp_code()?;
+    let auth = Arc::new(auth_ui::AuthState::new(
+        temp_record,
+        temp_code,
+        limiter,
+        node.addr.id,
+        unix_ms_now(),
+    ));
+    let verifier =
+        auth_ui::password_verifier(Arc::clone(&auth), password_file.fixed, data_dir.clone());
+    let trusted_devices = TrustedDevices::open(&data_dir)
+        .map(Arc::new)
+        .map_err(|e| AppError::Startup(format!("可信设备名单：{e}")))?;
+    // 会话宽限是内存态：每次运行空着起步（Task 13 的重连在会话里记它）。
+    let grace = Arc::new(GraceTrust::new());
+    let trusted = auth_ui::trusted_closure(trusted_devices, grace);
+    // 阶梯的依赖收拢一处：令牌账本、trusted 闭包、验证器。
+    let ladder = LadderDeps {
+        // 票据令牌的账本：每次换票记一笔，阶梯的票据档按它放行。
+        tokens: TicketTokens::default(),
+        trusted,
+        verifier,
+    };
+    // 验证码换新策略：password.json 的单一事实源（Task 11 的设置改它）。
+    let refresh_policy = password_file.refresh.unwrap_or_default();
+
+    // 本设备卡片（Task 9）：ID 用注册短 ID（没有就是「未注册」，Task 10
+    // 注册成功后换成真 ID），验证码是内存里的临时码。
+    let short_id = SettingsStore::open(&data_dir)
+        .and_then(|store| store.load())
+        .map(|settings| settings.short_id)
+        .map_err(|e| AppError::Startup(format!("设置存储：{e}")))?;
+    let raw_device_id = short_id.unwrap_or_else(|| "未注册".to_owned());
+    window.set_device_id(raw_device_id);
+    window.set_device_code(card_code(&auth));
+
     window.set_status("等待主控端连接".into());
     window.set_detail(waiting_detail(identity_changed));
 
@@ -308,6 +396,26 @@ async fn flow(
     // [`PendingBuild::start`]），任何退出路径由它的 Drop 中止。
     let mut build = PendingBuild(None);
     loop {
+        // 接受门（Task 9）：「允许他人远程协助」关着时循环等待、不接受。
+        // 等开关翻回、界面退出或按钮请求；「重新生成」关着也照换（票据行
+        // 是本机随时可看的，令牌照记账），「断开」无会话可断。媒体构建在
+        // 门后起步：关着的机器不白占一路采集。
+        if !*allow_rx.borrow_and_update() {
+            tokio::select! {
+                _ = gone.changed() => return Ok(()),
+                request = requests_rx.recv() => match request {
+                    Some(Request::NewTicket) => {
+                        ticket = Some(fresh_ticket(&node, &window, &current_ticket, &ladder.tokens)?);
+                    }
+                    // 没有会话可断开：按钮无事可做，继续等。
+                    Some(Request::Disconnect) => {}
+                    // 请求通道关了 = 界面线程没了；gone 分支随后也会触发。
+                    None => return Ok(()),
+                },
+                _ = allow_rx.changed() => {}
+            }
+            continue;
+        }
         // 没有在途构建就启动一个；Timeout/握手失败后保留，下一轮接着用。
         build.start(&opts);
 
@@ -316,7 +424,12 @@ async fn flow(
             Some(current) => ticket_remaining(current) < RENEW_AHEAD,
         };
         if must_renew {
-            ticket = Some(fresh_ticket(&node, &window, &current_ticket)?);
+            ticket = Some(fresh_ticket(
+                &node,
+                &window,
+                &current_ticket,
+                &ladder.tokens,
+            )?);
         }
         // must_renew 分支保证了 Some；这个分支仅为满足类型检查。
         let Some(current) = ticket.as_ref() else {
@@ -347,7 +460,7 @@ async fn flow(
                 // 请求通道关了 = 界面线程没了；gone 分支随后也会触发。
                 None => return Ok(()),
             },
-            result = accept_round(&opts, &node, current.token, offer, &window, &prompt_rx) => result,
+            result = accept_round(&opts, &node, offer, &window, &prompt_rx, &ladder) => result,
         };
         // 授权回合结束（任何结果）都把提示收起来：set_prompting 走 dispatch，
         // 在运行时线程上调没问题。
@@ -420,6 +533,19 @@ async fn flow(
                         window.set_detail(waiting_detail(identity_changed));
                         // 会话结束：窗口级的「本机正在被远程控制」熄灭。
                         window.set_being_controlled(false);
+                        // 会话结束按策略换新临时验证码（Task 9 / 裁决
+                        // R-2A-3），新码喂回卡片。换新失败只记日志：旧码
+                        // 继续有效，应用不为一次派生失败退出。
+                        match auth_ui::rotate_temp_code(
+                            &auth,
+                            refresh_policy.clone(),
+                            unix_ms_now(),
+                        ) {
+                            Ok(()) => window.set_device_code(card_code(&auth)),
+                            Err(error) => {
+                                tracing::warn!(error = %error, "临时验证码没有换新，沿用旧码");
+                            }
+                        }
                         // 断开后换新票据（重新打印 TICKET）；下一轮顶部会
                         // 起一轮新的构建。
                         ticket = None;
@@ -432,41 +558,63 @@ async fn flow(
     }
 }
 
-/// 一轮接受连接：按 `auto_accept` 自动应答（只给基准和测试用），或把请求
-/// 摆到界面上等人回答。
+/// 接受回合的阶梯依赖（Task 9 装配的产物）：票据令牌的账本（换票时也
+/// 记账）、trusted 闭包（持久名单 + 宽限）与验证码验证器。
+struct LadderDeps {
+    tokens: TicketTokens,
+    trusted: TrustedFn,
+    verifier: Arc<dyn PasswordVerifier>,
+}
+
+/// 一轮接受连接（Task 9 起走核心的授权阶梯）：默认装配把三源钩子交给
+/// 阶梯——可信名单/会话宽限先放，验证码挑战次之，都没命中才弹窗；基准
+/// 与测试的 `auto_accept` 用「恒信任」的第一档表达（授予的权限与旧的
+/// `Decision::Allow` 同一钳制）。`announce_features` 传
+/// [`our_features`]——计划 2A 不加特性位，恒为 0。
 async fn accept_round(
     opts: &ControlledOpts,
     node: &NodeEndpoint,
-    token: [u8; 32],
     offer: VideoOffer,
     window: &MainWindowHandle,
     prompt_rx: &PromptAnswers,
+    ladder: &LadderDeps,
 ) -> Result<AcceptOutcome, AcceptError> {
-    match opts.auto_accept {
-        // 基准与测试：自动允许所请求的权限（核心会钳到请求，见 Decision::Allow）。
-        AutoAccept::Control => {
-            accept_controller_with(node, token, offer, false, |request| async move {
-                Decision::Allow(request.requested)
-            })
-            .await
-        }
+    let hooks = match opts.auto_accept {
+        // 基准与测试：自动允许所请求的权限（第一档钳到请求，与旧的
+        // Allow(requested) 一致；trusted 命中后其余档位都走不到，空着）。
+        AutoAccept::Control => AuthHooks {
+            trusted: Arc::new(|_: &iroh::EndpointId| Some(permission::CONTROL)) as TrustedFn,
+            password: None,
+            prompt: None,
+        },
         // 基准与测试：自动只允许观看。
-        AutoAccept::View => {
-            accept_controller_with(node, token, offer, false, |_| async {
-                Decision::Allow(permission::VIEW)
-            })
-            .await
-        }
-        // 默认：弹提示等人点。回调要求 'static，窗口句柄和接收端都按值搬进去。
+        AutoAccept::View => AuthHooks {
+            trusted: Arc::new(|_: &iroh::EndpointId| Some(permission::VIEW)) as TrustedFn,
+            password: None,
+            prompt: None,
+        },
+        // 默认：三源全接。回调要求 'static，窗口句柄和接收端都按值搬进去。
         AutoAccept::Off => {
             let window = window.clone();
             let prompt_rx = Arc::clone(prompt_rx);
-            accept_controller_with(node, token, offer, false, move |request| {
-                prompt(window, request, prompt_rx)
-            })
-            .await
+            AuthHooks {
+                trusted: Arc::clone(&ladder.trusted),
+                password: Some(Arc::clone(&ladder.verifier)),
+                prompt: Some(Box::new(move |request| {
+                    Box::pin(prompt(window, request, prompt_rx))
+                })),
+            }
         }
-    }
+    };
+    accept_controller_auth(
+        node,
+        offer,
+        false,
+        ladder.tokens.clone(),
+        hooks,
+        our_features(),
+    )
+    .await
 }
 
 /// 把一次连接请求摆到界面上等人回答。核心那边在 [`AUTHORIZE_TIMEOUT`] 后
@@ -739,22 +887,83 @@ enum StreamEnd {
     Continue,
 }
 
-/// 生成新的令牌和票据，更新窗口与“复制”单元格，打印 `TICKET`（立即刷新）。
+/// 生成新的令牌和票据，记进核心的令牌账本，更新窗口（票据行与二维码）、
+/// “复制”单元格，打印 `TICKET`（立即刷新）。
 fn fresh_ticket(
     node: &NodeEndpoint,
     window: &MainWindowHandle,
     current_ticket: &Mutex<String>,
+    tokens: &TicketTokens,
 ) -> Result<Ticket, AppError> {
     let token = generate_token().map_err(|e| AppError::Startup(format!("生成令牌：{e}")))?;
     let ticket = new_ticket(node.addr.clone(), token, TICKET_TTL)
         .map_err(|e| AppError::Startup(format!("生成票据：{e}")))?;
+    // Task 9：每次换票把令牌记进 TicketTokens（含过期时刻，过期项核心
+    // 自己剪）——阶梯的票据档按它放行扫码配对的老对端。
+    tokens.insert(ticket.token, ticket.expires_unix_ms);
     let text = ticket.encode_to_string();
     *lock_shared(current_ticket) = text.clone();
     window.set_ticket(text.clone());
+    // Task 9：票据行的二维码喂给外壳的 `ticket-qr`。`slint::Image` 不是
+    // Send，排不进跨线程的 dispatch——在界面线程上现渲染（dispatch 的
+    // 闭包就在界面线程上跑）。
+    let qr_text = text.clone();
+    window.dispatch(move |ui| ui.set_ticket_qr(ticket_qr_image(&qr_text)));
     // 协议行只走标准输出，且必须立刻可见（冒烟测试在读它）。
     println!("TICKET {text}");
     let _ = std::io::stdout().flush();
     Ok(ticket)
+}
+
+/// 把票据文本渲染成外壳 `ticket-qr` 要的图：白底黑点，8 px 一个模块，
+/// 四周 4 格静区。在界面线程上调用（`slint::Image` 不是 Send）。票据文本
+/// 超出二维码容量时记一条日志并给空图——外壳只在图有宽度时画二维码
+/// 方块，空图等于这一票不显示二维码。
+fn ticket_qr_image(text: &str) -> slint::Image {
+    const SCALE: i32 = 8; // 每模块的像素数
+    const QUIET: i32 = 4; // 四周的静区格数
+    let qr = match qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium) {
+        Ok(qr) => qr,
+        Err(error) => {
+            tracing::warn!(error = %error, "票据文本放不进二维码，本票不显示二维码");
+            return slint::Image::default();
+        }
+    };
+    let modules = qr.size() + QUIET * 2;
+    let side = (modules * SCALE) as u32;
+    let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(side, side);
+    let stride = buffer.width() as usize;
+    let pixels = buffer.make_mut_slice();
+    // 白底。
+    for pixel in pixels.iter_mut() {
+        *pixel = slint::Rgba8Pixel {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 255,
+        };
+    }
+    // 黑模块：每个为真的模块一个 SCALE×SCALE 的方块。
+    for y in 0..qr.size() {
+        for x in 0..qr.size() {
+            if !qr.get_module(x, y) {
+                continue;
+            }
+            for dy in 0..SCALE {
+                for dx in 0..SCALE {
+                    let px = ((x + QUIET) * SCALE + dx) as usize;
+                    let py = ((y + QUIET) * SCALE + dy) as usize;
+                    pixels[py * stride + px] = slint::Rgba8Pixel {
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                        a: 255,
+                    };
+                }
+            }
+        }
+    }
+    slint::Image::from_rgba8(buffer)
 }
 
 /// 票据剩余寿齿。
@@ -768,13 +977,16 @@ fn ticket_remaining(ticket: &Ticket) -> Duration {
 
 /// 在界面线程上建主窗口：填本机已知的静态数据、注册回调并显示。按钮只发
 /// 请求（票据按钮进请求通道，提示按钮进提示通道）；复制就地做。页面导航
-/// 与验证码显隐是纯界面状态：回调把新值写回属性就算完成。没接回调的
-/// 控件（复制并分享、铅笔、文件传输、更多、信任复选框、允许开关）是给
-/// 2A/2B 留的位置，界面上各自禁用或原样无操作。
+/// 与验证码显隐是纯界面状态：回调把新值写回属性就算完成。Task 9 接上
+/// 允许开关（镜像给接受门）、铅笔（跳设置›安全）与复制并分享（复制本机
+/// ID 与验证码）；外壳那边对应的控件仍禁用，回调先接好，开关可点的那一
+/// 刻接受门就跟着走。没接回调的控件（文件传输、更多、信任复选框）是给
+/// 2B/Task 11 留的位置，界面上各自禁用或原样无操作。
 fn build_ui(
     requests_tx: UnboundedSender<Request>,
     prompt_tx: mpsc::Sender<PromptAnswer>,
     current_ticket: Arc<Mutex<String>>,
+    allow_tx: tokio::sync::watch::Sender<bool>,
     window_tx: std::sync::mpsc::Sender<MainWindowHandle>,
 ) -> Result<Box<dyn UiHandle>, std::string::String> {
     let window = MainWindowHandle::new().map_err(|e| format!("创建主窗口失败：{e}"))?;
@@ -813,6 +1025,47 @@ fn build_ui(
     let ticket_cell = Arc::clone(&current_ticket);
     let ticket_window = window.clone();
     window.on_copy_ticket(move || copy_ticket(&ticket_cell, &ticket_window));
+
+    // Task 9：「允许他人远程协助」——翻属性并把新值镜像给接受门（flow 的
+    // watch）。外壳的开关如今仍禁用（enabled: false），回调先接好。
+    let toggle = window.clone();
+    window.on_toggle_allow_remote(move || {
+        if let Some(ui) = toggle.component().upgrade() {
+            let next = !ui.get_allow_remote();
+            ui.set_allow_remote(next);
+            let _ = allow_tx.send(next);
+        }
+    });
+
+    // Task 9：铅笔（设置固定验证码）跳设置›安全，那一页的内容归 Task 11。
+    let nav = window.clone();
+    window.on_edit_code(move || {
+        nav.set_settings_section("security".into());
+        nav.set_page("settings".into());
+    });
+
+    // Task 9：复制并分享——把本设备 ID 与验证码复制到剪贴板（外壳注释
+    // 即此意）。ID 从显示值里去掉分组的细空格，复制出去的是原始数字；
+    // 验证码从属性里现读。没注册/没有码时只说明，不复制半个。
+    let share = window.clone();
+    window.on_copy_and_share(move || {
+        if let Some(ui) = share.component().upgrade() {
+            let id = ui.get_device_id().replace('\u{2009}', "");
+            let code = ui.get_device_code().to_string();
+            if id == "未注册" || code.is_empty() {
+                ui.set_detail("还没有可分享的本设备信息".into());
+                return;
+            }
+            match copy_text_to_clipboard(&format!("本设备ID：{id}\n本设备验证码：{code}"))
+            {
+                Ok(()) => ui.set_detail("已复制本设备ID与验证码".into()),
+                Err(error) => {
+                    tracing::warn!(error = %error, "复制并分享失败");
+                    ui.set_detail(format!("复制失败：{error}").into());
+                }
+            }
+        }
+    });
 
     // 页面导航：侧边栏项、设备行、设置的第二级导航都把新值写回属性。
     let nav = window.clone();
