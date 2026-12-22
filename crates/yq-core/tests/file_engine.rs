@@ -600,7 +600,89 @@ async fn a_file_travels_back_when_the_controlled_side_sends() {
     assert_eq!(snap[0].state, TransferState::Done);
     assert_eq!(snap[0].dir, Direction::Recv);
 }
-// relink probe
-// relink probe 1
-// relink probe 2
-// relink probe 3
+
+/// Task 5 评审 SF-3 的钉子：pull 的整读哈希不跑在控制泵上——哈希还在算
+/// 的时候，随后一条 browse 已经被答复（listing 先于 FileOffer 到达发起
+/// 侧）。哈希内联阻塞泵时顺序颠倒：offer 先走，listing 落在后面。
+#[tokio::test]
+async fn a_browse_is_answered_while_a_pull_still_hashes() {
+    let (controlled, controller) = feature_pair().await;
+    let src_dir = tempdir().unwrap();
+    let scratch = tempdir().unwrap();
+    let recv_dir = tempdir().unwrap();
+    let path = src_dir.path().join("pulled.bin");
+    let src = synthetic_bytes(64 * 1024 * 1024);
+    std::fs::write(&path, &src).unwrap();
+
+    // 供给侧：被控端（browse_root 是空的 scratch 目录，listing 零条目）。
+    let (_s_engine, _s_seen, _s_events) =
+        attach_controlled(&controlled, scratch.path().to_path_buf());
+    // 发起侧：主控端（收目录 = tempdir，收下的文件逐字节校验）。
+    let (p_engine, p_seen, _p_events) =
+        attach_controller(&controller, recv_dir.path().to_path_buf());
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        p_engine.pull(path.to_string_lossy().into_owned()),
+    )
+    .await
+    .expect("pull 超时")
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), p_engine.browse(String::new()))
+        .await
+        .expect("browse 超时")
+        .unwrap();
+
+    wait_seen(&p_seen, 2, |m| matches!(m, ControlMessage::FileListing(_))).await;
+    let offer = wait_seen(
+        &p_seen,
+        5,
+        |m| matches!(m, ControlMessage::FileOffer { name, .. } if name.as_str() == "pulled.bin"),
+    )
+    .await;
+
+    let (li, oi) = {
+        let guard = p_seen.lock().unwrap();
+        (
+            guard
+                .iter()
+                .position(|m| matches!(m, ControlMessage::FileListing(_))),
+            guard
+                .iter()
+                .position(|m| matches!(m, ControlMessage::FileOffer { .. })),
+        )
+    };
+    let (li, oi) = (
+        li.expect("listing 不在记录里"),
+        oi.expect("offer 不在记录里"),
+    );
+    assert!(
+        li < oi,
+        "listing@{li} 晚于 offer@{oi}——pull 的哈希把控制泵堵住了"
+    );
+
+    // 收尾：pull 出的传输照常走完（快照轮询，事件通道在哈希窗口里会溢出，
+    // 不靠它断言完成），文件逐字节相等。
+    let id = match offer {
+        ControlMessage::FileOffer { transfer_id, .. } => transfer_id,
+        other => panic!("expected FileOffer, got {other:?}"),
+    };
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if p_engine
+                .snapshot()
+                .iter()
+                .any(|v| v.id == id && v.state == TransferState::Done)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("pull 出的传输没有走完");
+    assert_eq!(
+        std::fs::read(recv_dir.path().join("pulled.bin")).unwrap(),
+        src
+    );
+}

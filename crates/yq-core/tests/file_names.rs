@@ -202,6 +202,30 @@ fn a_transfer_writes_out_of_order_and_finalizes() {
 }
 
 #[test]
+fn a_chunk_landing_inside_a_hole_keeps_the_ranges_sorted() {
+    // Task 5 评审 SF-1：先 [0,100)，再 [400,500)，再 [200,300)——第三笔
+    // 写严格落进两侧都有既有范围的洞里。旧的 merge_range 把合并出的
+    // 范围追加在尾部，ranges 失序（debug_assert 当场炸；release 下
+    // complete()/resume_offset() 的首元素不再是 [0,…) 前缀，乱序传输
+    // 永远挂死）。钉住：这个写法不炸、ranges 保持有序，补完剩余的洞
+    // 之后 complete、finalize、逐字节相等全过。
+    let dir = tempdir().unwrap();
+    let data: Vec<u8> = (0..500u32).map(|i| (i % 251) as u8).collect();
+    let mut m = meta(500);
+    m.sha256 = hash_of(&data);
+    let mut sink = Sink::open(dir.path(), &m).unwrap();
+    sink.write_chunk(0, &data[..100]).unwrap(); // [0,100)
+    sink.write_chunk(400, &data[400..]).unwrap(); // [400,500)
+    sink.write_chunk(200, &data[200..300]).unwrap(); // 严格落在洞里
+    assert!(!sink.complete(), "两个残余的洞还开着");
+    sink.write_chunk(100, &data[100..200]).unwrap(); // [100,200)
+    sink.write_chunk(300, &data[300..400]).unwrap(); // [300,400)
+    assert!(sink.complete());
+    let path = sink.finalize().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), data);
+}
+
+#[test]
 fn a_file_planted_at_the_target_is_not_overwritten() {
     // finalize 的最后一步必须由文件系统在链接那一刻决定"存不存在"：
     // 接收目录里已有 f.bin → 新文件落成 f (2).bin，被占文件的字节

@@ -67,6 +67,11 @@ const CANCELLED_ERROR: &str = "Cancelled";
 /// [`StreamKind::File`] unidirectional stream and queueing one control
 /// message. Boxed futures keep the trait object-safe (E0038: an
 /// `impl Future` return position cannot be made `dyn`).
+///
+/// Method syntax on an `Arc<ControllerSession>`/`Arc<ControlledSession>`
+/// receiver resolves to THIS trait's method, not the session's inherent
+/// one — the trait candidate sits one autoderef step earlier. See the
+/// impl comment for what that means for the impl bodies.
 pub trait FileTransport: Send + Sync + 'static {
     fn open_stream(
         &self,
@@ -203,7 +208,6 @@ pub enum FileError {
 
 /// One outgoing transfer: a local `offer`, or a file served for the peer's
 /// `FilePull`. The path never goes to the logs.
-#[allow(dead_code)]
 struct Outbound {
     meta: OfferMeta,
     /// The local source path; never logged, never Debug-printed.
@@ -216,7 +220,9 @@ struct Outbound {
     cancelled_tx: watch::Sender<bool>,
     /// Keeps a receiver alive from record creation until the stream tasks
     /// subscribe their own, so a pause armed before the answer is not lost.
+    #[allow(dead_code)]
     _paused_rx: watch::Receiver<bool>,
+    #[allow(dead_code)]
     _cancelled_rx: watch::Receiver<bool>,
     /// Wakes the waiting supervisor when `FileDone` (or a cancel) arrives.
     done_notify: Arc<Notify>,
@@ -478,6 +484,13 @@ impl FileEngine {
     /// dispatcher's spawned-reader shape — a slow disk write never blocks
     /// the dispatcher loop, so it never blocks the video path.
     pub fn on_stream(&self, recv: RecvStream) {
+        // Defense in depth: the hooks already stop a silent peer's file
+        // streams, but an engine fed by a hook that does not still
+        // refuses to read one — dropping the RecvStream resets it.
+        if !self.peer.has(FEATURE_FILE_TRANSFER) {
+            debug!("dropping an inbound file stream: the peer has not announced the feature");
+            return;
+        }
         let engine = self.weak_engine();
         tokio::spawn(async move {
             run_incoming_stream(engine, recv).await;
@@ -883,54 +896,71 @@ impl FileEngine {
     /// Serves the peer's `FilePull`: the named file becomes an ordinary
     /// outgoing transfer (its offer is the success answer), and every
     /// failure — the path rule included — travels back as an `OpResult`.
+    /// The path rule is checked here, on the pump; the whole-file hash is
+    /// not: `plan_transfer` reads every byte, and one large pull must
+    /// never stall this side's other control messages (Task 5 review
+    /// SF-3), so the plan runs in its own task and answers either way.
     fn answer_pull(&self, request_id: u32, path: &str) {
         if !self.peer.has(FEATURE_FILE_TRANSFER) {
             return;
         }
-        let served: Result<(TransferId, OfferMeta, PathBuf), String> =
-            match peer_path(path, self.cfg.browse_root.clone()) {
-                Err(msg) => Err(msg),
-                Ok(file) => {
-                    let id = self.new_transfer_id();
-                    plan_transfer(&file, id)
-                        .map(|meta| (id, meta, file))
-                        .map_err(|e| e.to_string())
+        let file = match peer_path(path, self.cfg.browse_root.clone()) {
+            Err(msg) => {
+                self.send_now(ControlMessage::FileOpResult {
+                    request_id,
+                    error: msg,
+                });
+                return;
+            }
+            Ok(file) => file,
+        };
+        let engine = self.weak_engine();
+        tokio::spawn(async move {
+            let Some(engine) = engine.upgrade() else {
+                return;
+            };
+            let id = engine.new_transfer_id();
+            let meta = match plan_transfer(&file, id) {
+                Ok(meta) => meta,
+                // Gone, unreadable, a directory, above the cap: the
+                // failure is the answer, exactly as the inline path gave
+                // it.
+                Err(e) => {
+                    engine.send_now(ControlMessage::FileOpResult {
+                        request_id,
+                        error: e.to_string(),
+                    });
+                    return;
                 }
             };
-        match served {
-            Ok((id, meta, file)) => {
-                debug!(name = %meta.name, "serving a pulled file");
-                let (paused_tx, paused_rx) = watch::channel(false);
-                let (cancelled_tx, cancelled_rx) = watch::channel(false);
-                let record = Outbound {
-                    meta: meta.clone(),
-                    path: file,
-                    state: TransferState::Waiting,
-                    error: None,
-                    done: Arc::new(AtomicU64::new(0)),
-                    paused_tx,
-                    cancelled_tx,
-                    _paused_rx: paused_rx,
-                    _cancelled_rx: cancelled_rx,
-                    done_notify: Arc::new(Notify::new()),
-                    supervisor: None,
-                };
-                let view = out_view(&record);
-                self.lock_out().insert(id, record);
-                self.emit(FileEvent::Update(view));
-                self.send_now(ControlMessage::FileOffer {
-                    transfer_id: id,
-                    name: meta.name.clone(),
-                    size: meta.size,
-                    sha256: meta.sha256,
-                    chunk_len: meta.chunk_len,
-                    streams: meta.streams,
-                });
-            }
-            Err(error) => {
-                self.send_now(ControlMessage::FileOpResult { request_id, error });
-            }
-        }
+            debug!(name = %meta.name, "serving a pulled file");
+            let (paused_tx, paused_rx) = watch::channel(false);
+            let (cancelled_tx, cancelled_rx) = watch::channel(false);
+            let record = Outbound {
+                meta: meta.clone(),
+                path: file,
+                state: TransferState::Waiting,
+                error: None,
+                done: Arc::new(AtomicU64::new(0)),
+                paused_tx,
+                cancelled_tx,
+                _paused_rx: paused_rx,
+                _cancelled_rx: cancelled_rx,
+                done_notify: Arc::new(Notify::new()),
+                supervisor: None,
+            };
+            let view = out_view(&record);
+            engine.lock_out().insert(id, record);
+            engine.emit(FileEvent::Update(view));
+            engine.send_now(ControlMessage::FileOffer {
+                transfer_id: id,
+                name: meta.name.clone(),
+                size: meta.size,
+                sha256: meta.sha256,
+                chunk_len: meta.chunk_len,
+                streams: meta.streams,
+            });
+        });
     }
 
     /// Records `state` on the outbound transfer unless it already ended;
@@ -1214,7 +1244,7 @@ async fn run_incoming_stream(engine: Weak<FileEngine>, mut recv: RecvStream) {
             }
         };
         if finalize_now {
-            finalize_incoming(&engine, id);
+            finalize_incoming(Arc::clone(&engine), id).await;
             return;
         }
     }
@@ -1240,7 +1270,7 @@ async fn run_incoming_stream(engine: Weak<FileEngine>, mut recv: RecvStream) {
         .and_then(|record| record.sink.as_ref())
         .is_some_and(|sink| sink.complete());
     if complete {
-        finalize_incoming(&engine, id);
+        finalize_incoming(engine, id).await;
     } else {
         engine.send_now(ControlMessage::FileError {
             transfer_id: id,
@@ -1253,8 +1283,10 @@ async fn run_incoming_stream(engine: Weak<FileEngine>, mut recv: RecvStream) {
 /// Takes the sink out of the record, verifies the whole part file against
 /// the offer's hash and publishes it; `FileDone` goes out only on success.
 /// The hash is verified before the publish, and the publish itself is the
-/// sink's never-clobbering link — the engine re-implements neither.
-fn finalize_incoming(engine: &Arc<FileEngine>, id: TransferId) {
+/// sink's never-clobbering link — the engine re-implements neither. The
+/// verify reads every byte, so it runs on the blocking pool: a 16 GiB
+/// check must never sit on a runtime worker thread (Task 5 review N-3).
+async fn finalize_incoming(engine: Arc<FileEngine>, id: TransferId) {
     let sink = {
         let mut inc = engine.lock_inc();
         let Some(record) = inc.get_mut(&id) else {
@@ -1269,7 +1301,13 @@ fn finalize_incoming(engine: &Arc<FileEngine>, id: TransferId) {
     let Some(sink) = sink else {
         return;
     };
-    match sink.finalize() {
+    let outcome = match tokio::task::spawn_blocking(move || sink.finalize()).await {
+        Ok(outcome) => outcome,
+        // The blocking task itself failed to run (runtime shutting down):
+        // an honest io error, same shape as a disk failure.
+        Err(e) => Err(SinkError::Io(std::io::Error::other(e.to_string()))),
+    };
+    match outcome {
         Ok(final_path) => {
             // The hash verified and the file is on disk: tell the sender.
             let mut inc = engine.lock_inc();
