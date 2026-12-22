@@ -110,6 +110,7 @@ pub struct StreamOpts {
     pub adapt: bool,
     pub rc: RateMode,
     pub seed: u64,
+    pub no_window_exclusion: bool,
     pub out: PathBuf,
     pub check: bool,
     pub skip_quiet_window: bool,
@@ -163,7 +164,9 @@ pub fn run_stream(opts: StreamOpts) -> Result<Report, String> {
                 ticket_file: ticket.clone(),
                 seconds: opts.seconds,
                 report: child_report.clone(),
-                no_window_exclusion: false,
+                // 测量恒排除主控端窗口；只有 --no-window-exclusion 的看画面
+                // 跑法（不是测量）把它放开。
+                no_window_exclusion: opts.no_window_exclusion,
                 click: None,
                 click_target: None,
             },
@@ -278,8 +281,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        ControlledArgs, Detail, Source, controlled_command, ensure_stage_measured,
-        resolve_bench_exe,
+        ControlledArgs, ControllerArgs, Detail, Source, controlled_command, controller_command,
+        ensure_stage_measured, resolve_bench_exe,
     };
     use serde_json::json;
 
@@ -403,6 +406,45 @@ mod tests {
         assert_eq!(args.runs, 3, "the helper carries the run count");
         let line = controlled_command_line(&args);
         assert_eq!(value_after(&line, "--fps-cap"), "0");
+    }
+
+    /// The `_controller` command line as plain strings, to assert on.
+    fn controller_command_line(args: &ControllerArgs) -> Vec<String> {
+        controller_command(Path::new("yq-bench.exe"), args)
+            .expect("building the _controller command never fails")
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// The `_controller` command line carries `--no-window-exclusion`
+    /// exactly when the struct says so: the scenarios' default builds it
+    /// false (the window excluded from the capture and cloaked, as every
+    /// measurement needs), and only a look run asks for the window to
+    /// show.
+    #[test]
+    fn the_controller_command_line_carries_the_window_exclusion_flag() {
+        let base = ControllerArgs {
+            ticket_file: "ticket.txt".into(),
+            seconds: 5,
+            report: "report.json".into(),
+            no_window_exclusion: false,
+            click: None,
+            click_target: None,
+        };
+        let excluded = controller_command_line(&base);
+        assert!(
+            !excluded.contains(&"--no-window-exclusion".to_string()),
+            "the default _controller line must not carry the flag: {excluded:?}"
+        );
+        let visible = controller_command_line(&ControllerArgs {
+            no_window_exclusion: true,
+            ..base
+        });
+        assert!(
+            visible.contains(&"--no-window-exclusion".to_string()),
+            "a flagged _controller line must carry the flag: {visible:?}"
+        );
     }
 }
 

@@ -168,6 +168,15 @@ pub struct StreamArgs {
     /// The impaired link's seed (the same seed makes the same decisions).
     #[arg(long, default_value_t = 7)]
     pub seed: u64,
+    /// Look only: leave the controller's window visible on the desktop
+    /// instead of excluding it from the capture and cloaking it, so a
+    /// person can watch the stream (plan C Task 13's manual acceptance:
+    /// look at the 4K synthetic source and the 30 fps cap and say how it
+    /// looks). Such a run is never a measurement — the visible window can
+    /// feed the capture with its own frames — and its report fails
+    /// `--check`.
+    #[arg(long)]
+    pub no_window_exclusion: bool,
     /// Report file; defaults to docs/bench/reports/stream-<w>x<h>-<source>
     /// [-<impaired>].json.
     #[arg(long)]
@@ -202,6 +211,7 @@ impl From<StreamArgs> for StreamOpts {
             adapt: args.adapt,
             rc: args.rc,
             seed: args.seed,
+            no_window_exclusion: args.no_window_exclusion,
             out: args.out.unwrap_or_else(|| match impaired {
                 ImpairedProfile::None => PathBuf::from(format!(
                     "docs/bench/reports/stream-{width}x{height}-{}.json",
