@@ -101,7 +101,7 @@ const CLIPBOARD_QUEUE: usize = 16;
 /// [`ControllerSession::next_file_stream`]. A stream that arrives into a full
 /// queue is stopped instead of parking the dispatcher — the receiver is not
 /// taking files right now, and files must never hold up video.
-const FILE_QUEUE: usize = 16;
+const FILE_STREAM_QUEUE: usize = 16;
 
 /// How long the uni dispatcher waits for one stream's header bytes — the
 /// kind byte, or a video frame's header. Headers are tiny, so a few seconds
@@ -441,7 +441,7 @@ async fn dial_and_handshake(
     let (broadcast_tx, _) = broadcast::channel(CONTROL_QUEUE);
     let (frame_tx, frame_rx) = mpsc::channel(FRAME_QUEUE);
     let (clipboard_tx, clipboard_rx) = mpsc::channel(CLIPBOARD_QUEUE);
-    let (file_tx, file_rx) = mpsc::channel(FILE_QUEUE);
+    let (file_tx, file_rx) = mpsc::channel(FILE_STREAM_QUEUE);
     let clock = Arc::new(Mutex::new(ClockSync::default()));
     let peer_features = Arc::new(AtomicU64::new(0));
     tokio::spawn(read_task(
@@ -1166,7 +1166,7 @@ impl ControllerSession {
     /// routed here while the peer has announced
     /// [`FEATURE_FILE_TRANSFER`] — the dispatcher checks the announcement at
     /// the moment the stream arrives — and a stream that arrives into a full
-    /// queue ([`FILE_QUEUE`]) is stopped instead of parked there.
+    /// queue ([`FILE_STREAM_QUEUE`]) is stopped instead of parked there.
     pub async fn next_file_stream(&self) -> Option<RecvStream> {
         self.file_rx.lock().await.recv().await
     }
