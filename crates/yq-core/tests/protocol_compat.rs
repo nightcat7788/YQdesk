@@ -254,6 +254,8 @@ fn enum_values_are_stable() {
     assert_eq!(StreamKind::Input as u8, 2);
     assert_eq!(StreamKind::Clipboard as u8, 3);
     assert_eq!(MouseButton::X2 as u8, 4);
+    // 计划 2B：文件流的值冻结（音频流的 5 留给计划 2C）。
+    assert_eq!(StreamKind::File as u8, 4);
 }
 
 #[test]

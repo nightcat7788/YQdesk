@@ -156,7 +156,7 @@ fn a_chunk_header_above_the_cap_is_rejected() {
 
 #[test]
 fn a_full_listing_stays_inside_one_control_frame() {
-    // 233 是 64 KiB 框内的实测上限（233 × 255 字节名 = 65,269 B；234 起超界）；
+    // 233 是 64 KiB 框内的实测上限（每个条目 280 B，29 + 233 × 280 = 65,269 B；234 起 65,549 B 超界）；
     // 常量取 224 留非空 path/error 的余量。
     let entries: Vec<FileEntry> = (0..FILE_LIST_MAX_ENTRIES)
         .map(|_| FileEntry {
