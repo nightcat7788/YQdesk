@@ -228,7 +228,6 @@ export component MainWindow inherits Window {
                                     }
                                     ToggleSwitch {
                                         checked: root.allow-remote;
-                                        y: (parent.height - self.height) / 2;
                                         toggled(_) => { root.toggle-allow-remote(); }
                                     }
                                 }
@@ -282,21 +281,18 @@ export component MainWindow inherits Window {
                                             }
                                             EyeIcon {
                                                 enabled: true;
-                                                y: (parent.height - self.height) / 2;
                                                 clicked => { root.reveal-code(); }
                                             }
                                             // 铅笔（设置固定验证码）：2A 提供；
                                             // 本计划禁用。
                                             PencilIcon {
                                                 enabled: false;
-                                                y: (parent.height - self.height) / 2;
                                                 clicked => { root.edit-code(); }
                                             }
                                         }
                                     }
                                     SecondaryButton {
                                         text: "复制并分享";
-                                        y: (parent.height - self.height) / 2;
                                         // 2A：把 ID 和验证码复制到剪贴板；
                                         // 本计划还没有 ID/验证码，点击无操作。
                                         clicked => { root.copy-and-share(); }
@@ -348,7 +344,6 @@ export component MainWindow inherits Window {
                                         if root.ticket-qr.width > 0: Rectangle {
                                             width: 96px;
                                             height: 96px;
-                                            y: (parent.height - self.height) / 2;
                                             background: white;
                                             Image {
                                                 source: root.ticket-qr;
@@ -437,7 +432,6 @@ export component MainWindow inherits Window {
                                         text: "连接";
                                         // ID 为空时是灰的（参考 §2 卡片 2）。
                                         enabled: root.partner-id != "";
-                                        y: (parent.height - self.height) / 2 + 12px;
                                         clicked => { root.connect(); }
                                     }
                                 }
@@ -526,7 +520,6 @@ export component MainWindow inherits Window {
                                     }
                                     if !device.controlled: StatusPill {
                                         online: device.online;
-                                        y: (parent.height - self.height) / 2;
                                     }
                                     Rectangle {
                                         background: transparent;
@@ -536,7 +529,6 @@ export component MainWindow inherits Window {
                                     if device.controlled: SecondaryButton {
                                         text: "断开所有远控";
                                         height: 32px;
-                                        y: (parent.height - self.height) / 2;
                                         clicked => { root.disconnect-all(); }
                                     }
                                 }
@@ -619,7 +611,6 @@ export component MainWindow inherits Window {
                                         Rectangle {
                                             width: 16px;
                                             height: 16px;
-                                            y: (parent.height - self.height) / 2;
                                             background: transparent;
                                             border-width: 1.5px;
                                             border-color: transfer-touch.enabled ? Theme.text-main : Theme.text-placeholder;
@@ -636,7 +627,6 @@ export component MainWindow inherits Window {
                                 Rectangle {
                                     width: 1px;
                                     height: 24px;
-                                    y: (parent.height - self.height) / 2;
                                     background: Theme.card-border;
                                 }
                                 Rectangle {
@@ -653,7 +643,6 @@ export component MainWindow inherits Window {
                                         Rectangle {
                                             width: 18px;
                                             height: 4px;
-                                            y: (parent.height - self.height) / 2;
                                             background: transparent;
                                             HorizontalLayout {
                                                 spacing: 3px;
