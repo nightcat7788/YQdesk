@@ -3,9 +3,9 @@
 # Runs, in order; the first failing step aborts with a non-zero exit and
 # names the step that failed:
 #   1. cargo fmt --all -- --check
-#   2. cargo clippy -p yq-core -p yq-platform-windows -p yq-bench
-#      -p yq-app-desktop --all-targets -- -D warnings
-#   3. cargo clippy -p yq-core --all-targets --features testutil -- -D warnings
+#   2. cargo clippy -p yq-core -p yq-server -p yq-platform-windows
+#      -p yq-bench -p yq-app-desktop --all-targets -- -D warnings
+#   3. cargo clippy -p yq-core -p yq-server --all-targets --features testutil -- -D warnings
 #   4. cargo test --workspace
 #   5. cargo test --release -p yq-core --test end_to_end_loopback
 #      --test impaired_stream --test adaptation --test keyframe_patience
@@ -55,8 +55,8 @@ function Invoke-Step {
 }
 
 Invoke-Step "cargo fmt --all -- --check" { cargo fmt --all -- --check }
-Invoke-Step "cargo clippy -p yq-core -p yq-platform-windows -p yq-bench -p yq-app-desktop --all-targets -- -D warnings" { cargo clippy -p yq-core -p yq-platform-windows -p yq-bench -p yq-app-desktop --all-targets -- -D warnings }
-Invoke-Step "cargo clippy -p yq-core --all-targets --features testutil -- -D warnings" { cargo clippy -p yq-core --all-targets --features testutil -- -D warnings }
+Invoke-Step "cargo clippy -p yq-core -p yq-server -p yq-platform-windows -p yq-bench -p yq-app-desktop --all-targets -- -D warnings" { cargo clippy -p yq-core -p yq-server -p yq-platform-windows -p yq-bench -p yq-app-desktop --all-targets -- -D warnings }
+Invoke-Step "cargo clippy -p yq-core -p yq-server --all-targets --features testutil -- -D warnings" { cargo clippy -p yq-core -p yq-server --all-targets --features testutil -- -D warnings }
 Invoke-Step "cargo test --workspace" { cargo test --workspace }
 Invoke-Step "cargo test --release -p yq-core (the suites whose bounds are release-only)" { cargo test --release -p yq-core --no-fail-fast --test end_to_end_loopback --test impaired_stream --test adaptation --test keyframe_patience }
 Invoke-Step "cargo test --release -p yq-core --features testutil --lib (the lib's release-only link bound)" { cargo test --release -p yq-core --features testutil --lib }

@@ -7,21 +7,23 @@
 # names the step that failed:
 #   1. cargo fmt --all -- --check
 #   2. cargo clippy -p yq-core --all-targets --features testutil -- -D warnings
-#   3. cargo test -p yq-core
-#   4. cargo test --release -p yq-core --test end_to_end_loopback
+#   3. cargo clippy -p yq-server --all-targets -- -D warnings
+#   4. cargo test -p yq-core
+#   5. cargo test -p yq-server
+#   6. cargo test --release -p yq-core --test end_to_end_loopback
 #      --test impaired_stream --test adaptation --test keyframe_patience
-#   5. cargo test --release -p yq-core --features testutil --lib
-#   6. the parser fuzz with a million rounds (YQ_FUZZ_ROUNDS)
+#   7. cargo test --release -p yq-core --features testutil --lib
+#   8. the parser fuzz with a million rounds (YQ_FUZZ_ROUNDS)
 #
-# Step 4 exists because those suites assert their bounds (290 frames, 40 ms
+# Step 6 exists because those suites assert their bounds (290 frames, 40 ms
 # a frame, 5 ms RTT; what the impaired link and the adaptation deliver) in
 # release builds only: a debug build is an order of magnitude slower, and on
 # a loaded machine its failures were the scheduler's. The default suites
 # still check the facts those bounds rest on; this step is where the bounds
-# themselves are enforced. Step 5 exists because the lib's release-only
+# themselves are enforced. Step 7 exists because the lib's release-only
 # link bound (the 5 ms per-packet lateness pin in the impaired link) is
 # compiled out of every debug step and no other release step runs the
-# lib, so this is the only step where it executes. Step 6 is the
+# lib, so this is the only step where it executes. Step 8 is the
 # same fuzz the default suites run (50 000 rounds), twenty times longer;
 # CI's Ubuntu job runs it longer still.
 #
@@ -50,7 +52,10 @@ function step {
 step "cargo fmt --all -- --check" cargo fmt --all -- --check
 step "cargo clippy -p yq-core --all-targets --features testutil -- -D warnings" \
     cargo clippy -p yq-core --all-targets --features testutil -- -D warnings
+step "cargo clippy -p yq-server --all-targets -- -D warnings" \
+    cargo clippy -p yq-server --all-targets -- -D warnings
 step "cargo test -p yq-core" cargo test -p yq-core
+step "cargo test -p yq-server" cargo test -p yq-server
 step "cargo test --release -p yq-core (the suites whose bounds are release-only)" \
     cargo test --release -p yq-core --no-fail-fast \
     --test end_to_end_loopback --test impaired_stream --test adaptation --test keyframe_patience
