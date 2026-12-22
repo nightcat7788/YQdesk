@@ -11,6 +11,13 @@
 //! Opus，真设备只在产品路径上构造）；`SetSpeakerMute` 走 [`MuteGuard`] 状态
 //! 机——只读会话拒收并计数（R-2C-3），可控制会话记下原值、收尾按
 //! `restore_on_end` 还原（取消路径由 `Drop` 兜底）。
+//!
+//! 显示器（2C Task 9）：握手后发一份 `DisplayList`（只读的 DXGI 枚举）；
+//! `SelectDisplay` 经 [`switch_target`] 校验、按 R-2C-5 走全重建——停旧
+//! **视频**发送管线（有界 join；音频管线与显示器无关，不动）→
+//! `controlled_media` 重建捕获与编码器 → `run_sender` 重来（序号从 0、
+//! 第 0 帧关键帧）→ 回 `DisplaySwitched{d, w, h}`。特性闸：对端（主控端）
+//! 没宣布 `FEATURE_MULTI_DISPLAY` 一律拒绝（置位在 Task 10）。
 
 use std::io::Write as _;
 use std::sync::Arc;
@@ -27,13 +34,13 @@ use yq_core::audio::opus::OpusCodec;
 use yq_core::audio::sender::{AudioSenderHandle, run_audio_sender};
 use yq_core::clipboard::{read_clipboard_stream, run_clipboard_sync, send_controlled_clipboard};
 use yq_core::input::run_input;
-use yq_core::media::send::{SenderConfig, SenderSnapshot, run_sender};
+use yq_core::media::send::{SenderConfig, SenderHandle, SenderSnapshot, run_sender};
 use yq_core::platform::Clipboard as _;
 use yq_core::platform::PlatformError;
 use yq_core::platform::SpeakerMute;
 use yq_core::protocol::{
-    AUDIO_CODEC_OPUS, AudioFormat, Codec, ControlMessage, DisplayInfo, FEATURE_AUDIO, RejectReason,
-    permission,
+    AUDIO_CODEC_OPUS, AudioFormat, Codec, ControlMessage, DisplayEntry, DisplayInfo, FEATURE_AUDIO,
+    FEATURE_MULTI_DISPLAY, RejectReason, permission,
 };
 use yq_core::ticket::{TICKET_TTL, Ticket, generate_token, new_ticket};
 use yq_core::transport::Incoming;
@@ -50,7 +57,7 @@ use yq_platform_windows::clipboard::WinClipboard;
 use yq_platform_windows::dpapi::DpapiFileStore;
 use yq_platform_windows::gpu::{Gpu, pick_render_gpu};
 use yq_platform_windows::input::SendInputInjector;
-use yq_platform_windows::media::{ControlledMedia, controlled_media};
+use yq_platform_windows::media::{ControlledMedia, controlled_media, enumerate_displays};
 use yq_platform_windows::slint_ui::{UiGlobals, UiHandle, UiThread, spawn_ui_thread};
 
 use crate::ui::{DeviceItem, MainWindowHandle};
@@ -574,7 +581,9 @@ async fn stream(
     gone: &mut watch::Receiver<bool>,
     requests_rx: &mut mpsc::UnboundedReceiver<Request>,
 ) -> Result<StreamEnd, AppError> {
-    let sender = run_sender(
+    // 句柄装在 Option 里：SelectDisplay 的重建要"停旧 → 重建 → 换新"，
+    // join 消费句柄（self），取走才能换。
+    let sender_handle = run_sender(
         Arc::clone(&session),
         media.capture,
         media.encoder,
@@ -588,6 +597,8 @@ async fn stream(
         },
     )
     .map_err(|e| AppError::Startup(format!("发送管线：{e}")))?;
+    let mut snapshot = sender_handle.snapshot.clone();
+    let mut sender = Some(sender_handle);
 
     // 输入与剪贴板的接收循环（Task 14）随会话起、随会话收。控制广播在
     // spawn 之前订阅、接收端随参数进去：spawn 之后再订阅会输给最早的一条
@@ -606,17 +617,49 @@ async fn stream(
         audio_shutdown_rx,
     ));
 
-    let mut snapshot = sender.snapshot.clone();
-    let end = tokio::select! {
-        _ = gone.changed() => StreamEnd::UiGone,
-        _ = session.wait_closed() => StreamEnd::Continue,
-        request = requests_rx.recv() => match request {
-            // 断开和重新生成在这里是同一件事：结束会话，外层换票。
-            Some(Request::NewTicket) | Some(Request::Disconnect) => StreamEnd::Continue,
-            None => StreamEnd::UiGone,
-        },
-        // 发送端自己放弃（连续失败 30 次）时 running 翻成 false。
-        _ = wait_running_false(&mut snapshot) => StreamEnd::Continue,
+    // ===== 2C：显示器清单与切换 =====
+    // 握手后发清单（协议的 DisplayList 就地一次）。清单的枚举是只读的
+    // DXGI/DisplayConfig 查询（阻塞），丢给 blocking 线程并限时；枚举失败
+    // 发空清单（主控端的显示屏行灰着，会话不受影响）。广播的第三份订阅
+    // 专门接 SelectDisplay。
+    let displays = display_inventory(&media.gpu).await;
+    let entries: Vec<DisplayEntry> = displays.iter().map(|d| d.entry.clone()).collect();
+    if let Err(error) = session
+        .send_control(ControlMessage::DisplayList {
+            displays: entries.clone(),
+        })
+        .await
+    {
+        tracing::warn!(error = %error, "显示器清单没有送到主控端");
+    }
+    let mut display_control = session.subscribe_control();
+
+    // 会话主等待：select 一轮只能完成一件，SelectDisplay 处理完要回到同一
+    // 组等待——外面套一层 loop（continue = 继续等，break = 会话该收场了）。
+    let end = loop {
+        tokio::select! {
+            _ = gone.changed() => break StreamEnd::UiGone,
+            _ = session.wait_closed() => break StreamEnd::Continue,
+            request = requests_rx.recv() => match request {
+                // 断开和重新生成在这里是同一件事：结束会话，外层换票。
+                Some(Request::NewTicket) | Some(Request::Disconnect) => break StreamEnd::Continue,
+                None => break StreamEnd::UiGone,
+            },
+            // 发送端自己放弃（连续失败 30 次）时 running 翻成 false。
+            _ = wait_running_false(&mut snapshot) => break StreamEnd::Continue,
+            message = display_control.recv() => match message {
+                // 切换目标：整条 R-2C-5 重建路径在 switch_display 里（有界），
+                // 完成后回到同一组等待。重建把 sender 换成新的。
+                Ok(ControlMessage::SelectDisplay { display_id }) => {
+                    switch_display(&session, &mut sender, &mut snapshot, &opts, &entries, display_id)
+                        .await;
+                    continue;
+                }
+                // 会话的广播关了 = 会话结束。
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break StreamEnd::Continue,
+                _ => continue,
+            },
+        }
     };
 
     // 声音接线先收：静音的还原要赶在其他收尾之前。限时内没停就中止——
@@ -641,11 +684,13 @@ async fn stream(
     // 收尾顺序：停发送端 → 有界 join（记下 Err）→ 有界关会话 → 有界等接收
     // 循环；媒体（捕获、编码器已随 run_sender 移走，这里只剩 GPU 句柄）在
     // 函数返回时一起销毁。
-    sender.stop();
-    match tokio::time::timeout(PIPELINE_JOIN_BOUND, sender.join()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(reason)) => tracing::warn!(reason = %reason, "发送管线以错误结束"),
-        Err(_) => tracing::warn!("发送管线没有在 {} s 内停下", PIPELINE_JOIN_BOUND.as_secs()),
+    if let Some(sender) = sender.take() {
+        sender.stop();
+        match tokio::time::timeout(PIPELINE_JOIN_BOUND, sender.join()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(reason)) => tracing::warn!(reason = %reason, "发送管线以错误结束"),
+            Err(_) => tracing::warn!("发送管线没有在 {} s 内停下", PIPELINE_JOIN_BOUND.as_secs()),
+        }
     }
     // 会话关闭限时：超时只记日志，session 随函数返回被丢弃（连接随之关闭）。
     if tokio::time::timeout(PIPELINE_JOIN_BOUND, session.close())
@@ -1028,6 +1073,177 @@ async fn audio_reply(session: &Arc<ControlledSession>, message: ControlMessage) 
     }
 }
 
+// ===== 2C：显示器清单与切换 =====
+
+/// 切换的重建上界：停旧管线用 [`PIPELINE_JOIN_BOUND`]；新捕获与编码器的
+/// 构建（真设备，D3D/MF 枚举）用这条更宽的界。
+const SWITCH_BUILD_BOUND: Duration = Duration::from_secs(10);
+
+/// 清单（只读的 DXGI/DisplayConfig 枚举，阻塞）丢给 blocking 线程并限时；
+/// 失败发空清单——主控端的显示屏行灰着，会话不受影响。
+async fn display_inventory(gpu: &Gpu) -> Vec<yq_platform_windows::media::DesktopDisplay> {
+    let gpu = gpu.clone();
+    let task = tokio::task::spawn_blocking(move || enumerate_displays(&gpu));
+    match tokio::time::timeout(SWITCH_BUILD_BOUND, task).await {
+        Ok(Ok(Ok(displays))) => {
+            tracing::info!(count = displays.len(), "显示器清单已枚举");
+            displays
+        }
+        Ok(Ok(Err(error))) => {
+            tracing::warn!(error = %error, "显示器枚举失败：清单按空发");
+            Vec::new()
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(error = %error, "显示器枚举任务失败：清单按空发");
+            Vec::new()
+        }
+        Err(_) => {
+            tracing::warn!(
+                "显示器枚举没有在 {} s 内完成：清单按空发",
+                SWITCH_BUILD_BOUND.as_secs()
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// 校验切换目标（纯函数，测试直接打它）：id 在清单内带出重建用的
+/// `(id, 宽, 高)`，清单外 `Err`。
+fn switch_target(display_id: u8, displays: &[DisplayEntry]) -> Result<(u8, u16, u16), String> {
+    let found = displays
+        .iter()
+        .find(|display| display.info.display_id == display_id);
+    match found {
+        Some(display) => Ok((
+            display.info.display_id,
+            display.info.width,
+            display.info.height,
+        )),
+        None => Err(format!(
+            "显示器 {display_id} 不在清单内（清单共 {} 台）",
+            displays.len()
+        )),
+    }
+}
+
+/// 一条 `SelectDisplay` 的全重建路径（R-2C-5）：对端没宣布
+/// `FEATURE_MULTI_DISPLAY` 一律拒绝（置位在 Task 10）；id 校验过清单后，
+/// 停旧**视频**发送管线（stop + 有界 join；音频管线与显示器无关，不动）→
+/// `controlled_media` 重建捕获与编码器 → `run_sender` 重来——序号从 0、
+/// 第 0 帧关键帧是 `run_sender` 的既有起步语义，接收端因此从起步态等
+/// 关键帧——→ 回 `DisplaySwitched{d, w, h}`。
+///
+/// 任何一步失败都只记日志交还循环：旧管线已经停下的失败会让快照的发送端
+/// 消失（`wait_running_false` 立即成真），会话随之干净收场，主控端看到
+/// 连接结束而不是一帧黑屏。
+async fn switch_display(
+    session: &Arc<ControlledSession>,
+    sender: &mut Option<SenderHandle>,
+    snapshot: &mut watch::Receiver<SenderSnapshot>,
+    opts: &ControlledOpts,
+    displays: &[DisplayEntry],
+    display_id: u8,
+) {
+    if !session.peer_features().has(FEATURE_MULTI_DISPLAY) {
+        tracing::warn!(
+            display_id,
+            "主控端没有宣布 FEATURE_MULTI_DISPLAY：拒绝 SelectDisplay"
+        );
+        return;
+    }
+    let (target, width, height) = match switch_target(display_id, displays) {
+        Ok(target) => target,
+        Err(reason) => {
+            tracing::warn!(reason = %reason, "SelectDisplay 的目标校验失败");
+            return;
+        }
+    };
+    tracing::info!(display = target, "切换显示器：停旧视频发送管线");
+
+    // 停旧视频发送管线（音频管线与显示器无关，不动）。join 消费句柄。
+    if let Some(old) = sender.take() {
+        old.stop();
+        match tokio::time::timeout(PIPELINE_JOIN_BOUND, old.join()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(reason)) => tracing::warn!(reason = %reason, "旧发送管线以错误结束"),
+            Err(_) => tracing::warn!(
+                "旧发送管线没有在 {} s 内停下",
+                PIPELINE_JOIN_BOUND.as_secs()
+            ),
+        }
+    }
+
+    // 重建捕获（新 DxgiCapture）与编码器：真设备只在产品路径上构造，
+    // 构建是阻塞的，丢给 blocking 线程并限时。
+    let (build_width, build_height, build_bitrate, build_display) =
+        (width, height, opts.bitrate_kbps, target);
+    let build = tokio::task::spawn_blocking(move || {
+        controlled_media(
+            Codec::H264,
+            build_width,
+            build_height,
+            build_bitrate,
+            120,
+            build_display,
+            false,
+        )
+    });
+    let media = match tokio::time::timeout(SWITCH_BUILD_BOUND, build).await {
+        Ok(Ok(Ok(media))) => media,
+        Ok(Ok(Err(error))) => {
+            tracing::warn!(error = %error, display = target, "重建捕获与编码器失败");
+            return;
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(error = %error, display = target, "重建任务失败");
+            return;
+        }
+        Err(_) => {
+            tracing::warn!(
+                display = target,
+                "重建没有在 {} s 内完成",
+                SWITCH_BUILD_BOUND.as_secs()
+            );
+            return;
+        }
+    };
+
+    // 发送管线重来：seq 从 0、第 0 帧关键帧（R-2C-5）。
+    let new_sender = match run_sender(
+        Arc::clone(session),
+        media.capture,
+        media.encoder,
+        SenderConfig {
+            codec: Codec::H264,
+            bitrate_kbps: opts.bitrate_kbps,
+            keyframe_interval: 120,
+            max_fps: 0,
+            adapt: false,
+            rebuild_shrinks_frames: true,
+        },
+    ) {
+        Ok(handle) => handle,
+        Err(error) => {
+            tracing::warn!(error = %error, display = target, "重建的发送管线起不来");
+            return;
+        }
+    };
+    *snapshot = new_sender.snapshot.clone();
+    *sender = Some(new_sender);
+    tracing::info!(display = target, width, height, "已切换到所选显示器");
+
+    if let Err(error) = session
+        .send_control(ControlMessage::DisplaySwitched {
+            display_id: target,
+            width,
+            height,
+        })
+        .await
+    {
+        tracing::warn!(error = %error, "DisplaySwitched 没有送到主控端");
+    }
+}
+
 enum StreamEnd {
     /// 窗口已关：整个应用该退出了。
     UiGone,
@@ -1353,6 +1569,48 @@ pub(crate) fn lock_shared<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use yq_core::protocol::{DisplayEntry, DisplayInfo};
+
+    /// 切换目标的校验（纯函数）：id 在清单内带出重建用的 (id, 宽, 高)，
+    /// 清单外 Err。与接收端既有的起步态重同步语义、`#[ignore]` 的真切换
+    /// 测试共同钉住 Review Focus 第 5 条（切换后画面不死）。
+    #[test]
+    fn switch_target_validates_the_display_id() {
+        let displays = vec![
+            DisplayEntry::new(
+                DisplayInfo {
+                    display_id: 0,
+                    width: 3072,
+                    height: 1920,
+                },
+                "主屏".into(),
+                0,
+                0,
+                60_000,
+                1500,
+            ),
+            DisplayEntry::new(
+                DisplayInfo {
+                    display_id: 1,
+                    width: 1920,
+                    height: 1080,
+                },
+                "副屏".into(),
+                3072,
+                0,
+                60_000,
+                1000,
+            ),
+        ];
+        // 清单内：带出重建用的宽高。
+        assert_eq!(switch_target(0, &displays), Ok((0, 3072, 1920)));
+        assert_eq!(switch_target(1, &displays), Ok((1, 1920, 1080)));
+        // 清单外：Err。
+        assert!(switch_target(2, &displays).is_err(), "越界的 id");
+        assert!(switch_target(255, &displays).is_err());
+        // 空清单：任何 id 都不在。
+        assert!(switch_target(0, &[]).is_err());
+    }
 
     #[test]
     fn short_id_keeps_the_ends_of_the_key() {

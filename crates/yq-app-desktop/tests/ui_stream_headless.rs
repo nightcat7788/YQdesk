@@ -1166,9 +1166,10 @@ fn center_items_follow_the_session_state() {
         let items = center_items(&ui);
         assert!(
             !items[0].enabled,
-            "the display row is 2C's business: disabled in the shell"
+            "没有会话（对端没宣布特性、清单为空）：显示屏行灰着"
         );
         assert_eq!(items[0].label.as_str(), "显示屏 1");
+        assert_eq!(items[0].children.row_count(), 0, "没有会话：没有显示器叶");
         let window_leaf = &items[1].children;
         assert_eq!(window_leaf.row_count(), 1);
         let leaf = window_leaf.row_data(0).unwrap();
