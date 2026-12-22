@@ -107,17 +107,28 @@ fn local_device() -> DeviceItem {
 /// Slint 事件循环会相撞；子进程里跑的就是今天从命令行连接的完整路径。
 /// 失败要还给调用方摆到界面上（assist-hint）——杀毒软件拦掉 spawn、exe
 /// 找不到，在 Windows 上都是现实情况，用户点了连接不能毫无动静。
-/// 子进程的标准输出接空：协议行（CONNECTED/FIRST_FRAME）不能混进本进程的
-/// 票据协议流；日志照走标准错误与本机的 yqdesk.log。
+/// 票据走子进程的标准输入（`controller --ticket-stdin`）：票据是本机的
+/// 运行秘密，放在命令行上同用户的进程列表看得见。子进程的标准输出接空：
+/// 协议行（CONNECTED/FIRST_FRAME）不能混进本进程的票据协议流；日志照走
+/// 标准错误与本机的 yqdesk.log。
 fn spawn_controller_with_ticket(ticket: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|error| format!("无法定位可执行文件：{error}"))?;
-    std::process::Command::new(exe)
+    let mut child = std::process::Command::new(exe)
         .arg("controller")
-        .arg(ticket)
+        .arg("--ticket-stdin")
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("拉起主控端进程：{error}"))
+        .map_err(|error| format!("拉起主控端进程：{error}"))?;
+    // 票据几百字节，一发就进管道；写完就地丢弃 stdin（关管道 = 子进程读到
+    // EOF）。写失败只记日志：spawn 已成，子进程那边会在它自己的窗口里报
+    // 票据残缺，这里的错误没有别的出口。
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(error) = stdin.write_all(ticket.as_bytes())
+    {
+        tracing::warn!(error = %error, "连接票据没有写进子进程的标准输入");
+    }
+    Ok(())
 }
 
 /// 界面线程发给所有者的按钮请求。

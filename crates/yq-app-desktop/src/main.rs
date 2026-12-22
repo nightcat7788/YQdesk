@@ -11,7 +11,7 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 
 use yq_app_desktop::controlled;
 use yq_app_desktop::controller;
-use yq_app_desktop::{Cli, Command, ControlledOpts};
+use yq_app_desktop::{Cli, Command, ControlledOpts, ControllerOpts};
 
 fn main() {
     // DPI 感知必须发生在任何窗口创建之前；失败不致命（窗口只是可能被系统
@@ -27,7 +27,10 @@ fn main() {
             Ok(opts) => controlled::run(opts),
             Err(error) => Err(error),
         },
-        Command::Controller(args) => controller::run(args.into()),
+        Command::Controller(args) => match ControllerOpts::try_from(args) {
+            Ok(opts) => controller::run(opts),
+            Err(error) => Err(error),
+        },
     };
 
     if let Err(error) = result {
