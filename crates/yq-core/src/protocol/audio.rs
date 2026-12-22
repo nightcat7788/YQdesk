@@ -159,6 +159,9 @@ impl DisplayEntry {
     /// side's bound, applied where the inventory is assembled. The decoder
     /// never relies on it: a decoded `String` is bounded like every control
     /// body by [`CONTROL_MAX_LEN`](super::CONTROL_MAX_LEN)'s bincode limit.
+    /// The fields are public because the wire type needs them to be; every
+    /// builder goes through this constructor — a struct literal could put a
+    /// longer name on the wire, since the encoder does not cut it.
     pub fn new(
         info: DisplayInfo,
         name: String,
