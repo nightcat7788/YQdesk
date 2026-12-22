@@ -9,6 +9,7 @@ pub mod panel;
 pub mod pin;
 pub mod platform;
 pub mod protocol;
+pub mod settings;
 pub mod stats;
 #[cfg(any(test, feature = "testutil"))]
 pub mod testutil;

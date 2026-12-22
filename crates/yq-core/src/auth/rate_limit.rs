@@ -78,6 +78,14 @@ impl RateLimiterState {
     pub fn record_failure(&mut self, remote: &str, now_unix_ms: u64) -> u64 {
         let config = self.config;
         let window_ms = config.window.as_millis() as u64;
+        // Ruling R-2A-12: an entry whose lockout expired and whose failure
+        // window closed gates nothing any more — a fresh failure would start
+        // a fresh count anyway. Drop such entries on every insert, so a
+        // flood of fresh keys cannot grow the table without bound.
+        self.entries.retain(|_, entry| {
+            now_unix_ms < entry.locked_until_unix_ms
+                || now_unix_ms.saturating_sub(entry.first_unix_ms) < window_ms
+        });
         let entry = self
             .entries
             .entry(remote.to_string())
@@ -195,6 +203,28 @@ mod tests {
             assert_eq!(rl.record_failure("peer-a", NOW + 20 + i), 0);
         }
         assert_eq!(rl.record_failure("peer-a", NOW + 24), 30_000);
+    }
+
+    /// Ruling R-2A-12: an entry whose lockout expired and whose window
+    /// closed is dropped by the next insert (a failure from another peer),
+    /// and a fresh failure for the pruned peer starts from zero.
+    #[test]
+    fn an_expired_entry_is_pruned_on_the_next_insert() {
+        let mut rl = RateLimiterState::new(RateLimitConfig::default());
+        for i in 0..5u64 {
+            rl.record_failure("peer-a", NOW + i);
+        }
+        assert!(rl.snapshot().contains_key("peer-a"));
+        // Past both the lockout (30 s) and the window (10 min): the insert
+        // of a new peer's failure drops the dead entry.
+        let later = NOW + 600_000 + 30_001;
+        rl.record_failure("peer-b", later);
+        let snapshot = rl.snapshot();
+        assert!(!snapshot.contains_key("peer-a"));
+        assert!(snapshot.contains_key("peer-b"));
+        // And a fresh failure for the pruned peer starts a fresh count.
+        assert_eq!(rl.record_failure("peer-a", later + 1), 0);
+        assert_eq!(rl.snapshot()["peer-a"].count, 1);
     }
 
     #[test]
