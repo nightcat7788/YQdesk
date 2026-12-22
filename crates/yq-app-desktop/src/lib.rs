@@ -7,6 +7,7 @@ pub mod auth_ui;
 pub mod controlled;
 pub mod controller;
 pub mod paths;
+pub mod settings_ui;
 pub mod stream_input;
 pub mod stream_panel;
 pub mod ui;
@@ -120,11 +121,19 @@ pub struct ControlledOpts {
 /// 主控端选项。
 #[derive(Debug, Clone)]
 pub struct ControllerOpts {
-    pub ticket: String,
+    /// 连接目标（Task 10）：票据文本、目录短 ID（带可选验证码）或局域网
+    /// 地址。
+    pub target: crate::controller::ConnectTarget,
     pub no_pin: bool,
     pub exit_after_first_frame: bool,
     /// 申请的权限（协议常量）；能不能控制看会话授予的。
     pub permission: u8,
+    /// 主进程路径（Task 10，裁决 R-2A-8）：串流窗口骑在主窗口的事件循环
+    /// 上。真值为真时不写协议行（标准输出是被控端的 TICKET 协议流）、不
+    /// 起本机剪贴板三件套（主进程自己可能正开着被控端的剪贴板同步，一个
+    /// 进程两套同步会把两台机器的剪贴板搅在一起）、失败窗口不留 3 s（不
+    /// 阻塞主窗口）。
+    pub in_process: bool,
 }
 
 impl TryFrom<ControlledArgs> for ControlledOpts {
@@ -184,13 +193,14 @@ impl TryFrom<ControllerArgs> for ControllerOpts {
             }
         };
         Ok(Self {
-            ticket,
+            target: crate::controller::ConnectTarget::Ticket(ticket),
             no_pin: args.no_pin,
             exit_after_first_frame: args.exit_after_first_frame,
             permission: match args.permission {
                 PermissionArg::View => yq_core::protocol::permission::VIEW,
                 PermissionArg::Control => yq_core::protocol::permission::CONTROL,
             },
+            in_process: false,
         })
     }
 }

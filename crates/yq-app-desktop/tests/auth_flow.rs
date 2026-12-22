@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::sync::PoisonError;
 use std::time::Duration;
 
@@ -14,10 +15,14 @@ use tempfile::tempdir;
 use tokio::time::timeout;
 
 use yq_app_desktop::auth_ui;
+use yq_app_desktop::controller::{TargetKind, classify_target};
+use yq_app_desktop::settings_ui;
+use yq_app_desktop::settings_ui::{DirectoryHandle, PresenceEvent};
 use yq_core::auth::{GraceTrust, PasswordRecord, RateLimiterState, compute_proof, proof_key};
+use yq_core::directory::{Directory, FakeDirectory};
 use yq_core::protocol::{Capabilities, Codec, RejectReason, our_features, permission};
 use yq_core::settings::{
-    AuthStateFile, CodeRefresh, PasswordFile, PasswordStoreFile, TrustedDevices,
+    AuthStateFile, CodeRefresh, PasswordFile, PasswordStoreFile, SettingsStore, TrustedDevices,
 };
 use yq_core::ticket::new_ticket;
 use yq_core::transport::controlled::PasswordAttemptError;
@@ -467,6 +472,241 @@ fn a_poisoned_limiter_still_verifies_and_counts() {
             );
         }
     }
+}
+
+// ===========================================================================
+// Task 10：目录与按 ID 连接的无头测试——FakeDirectory，无网络、无窗口。
+// ===========================================================================
+
+/// 心跳循环的外界：只防挂起。
+const PRESENCE_BOUND: Duration = Duration::from_secs(10);
+/// 注入的心跳周期（真实产品是 30 s；这里压到 50 ms 让计数长起来）。
+const HEARTBEAT: Duration = Duration::from_millis(50);
+
+/// connect() 输入的形态分发（Task 10）：`YQ1.` 前缀是票据、恰好 9 位数字
+/// 是短 ID、带点的地址当局域网，其余不认。
+#[test]
+fn classify_dispatches_three_forms() {
+    assert_eq!(classify_target("YQ1.abcd"), TargetKind::Ticket);
+    assert_eq!(classify_target(" 293874622 "), TargetKind::ShortId);
+    assert_eq!(classify_target("192.168.1.20"), TargetKind::LanAddress);
+    assert_eq!(classify_target("abc"), TargetKind::Invalid);
+    assert_eq!(classify_target(""), TargetKind::Invalid);
+}
+
+/// 收事件回调的收集器（run_presence 与注册共用）。
+type EventSink = Arc<StdMutex<Vec<PresenceEvent>>>;
+
+fn event_sink() -> (EventSink, Arc<dyn Fn(PresenceEvent) + Send + Sync>) {
+    let sink: EventSink = Arc::default();
+    let keep = Arc::clone(&sink);
+    let on_event = Arc::new(move |event: PresenceEvent| {
+        keep.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(event);
+    });
+    (sink, on_event)
+}
+
+fn sink_events(sink: &EventSink) -> Vec<PresenceEvent> {
+    sink.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// 在线心跳（Task 10）：`run_presence` 对 fake 跑注入的 50 ms 心跳周期，
+/// publish 调用计数随 tick 增长；注册把 9 位短 ID 写回 settings.json 并交
+/// 给回调；shutdown 后循环退出。
+#[tokio::test]
+async fn presence_publishes_on_addr_change() {
+    let dir = tempdir().expect("测试：临时目录");
+    let settings = SettingsStore::open(dir.path()).expect("测试：打开设置存储");
+    let fake = Arc::new(FakeDirectory::new());
+    let directory: Arc<dyn Directory> = fake.clone();
+    let secret = SecretKey::generate();
+    let handle = DirectoryHandle {
+        dir: directory,
+        secret: secret.clone(),
+    };
+    let endpoint = build_endpoint(&EndpointConfig {
+        bind: Some("127.0.0.1:0".parse().expect("测试：解析回环地址")),
+        accept: false,
+        ..Default::default()
+    })
+    .await
+    .expect("测试：绑定端点");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (sink, on_event) = event_sink();
+
+    let task = tokio::spawn(settings_ui::run_presence_with_period(
+        handle,
+        endpoint.endpoint,
+        settings,
+        shutdown_rx,
+        HEARTBEAT,
+        on_event,
+    ));
+
+    // publish 计数随 tick 增长（外界只防挂起）。
+    timeout(PRESENCE_BOUND, async {
+        while fake.publish_count() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("心跳没有在外界内跑起来");
+
+    // 注册：9 位短 ID、写回 settings.json 缓存、回调里有 Registered。
+    let short_id = fake.short_id_of(&secret).expect("本机没有注册进 fake");
+    assert_eq!(short_id.len(), 9, "短 ID 必须 9 位");
+    assert!(
+        short_id.bytes().all(|byte| byte.is_ascii_digit()),
+        "短 ID 必须全数字"
+    );
+    let cached = SettingsStore::open(dir.path())
+        .expect("测试：重开设置存储")
+        .load()
+        .expect("测试：读回 settings.json")
+        .short_id;
+    assert_eq!(
+        cached.as_deref(),
+        Some(short_id.as_str()),
+        "注册短 ID 必须写回 settings.json"
+    );
+    assert!(
+        sink_events(&sink)
+            .iter()
+            .any(|event| matches!(event, PresenceEvent::Registered { .. })),
+        "回调里必须交出 Registered"
+    );
+
+    // shutdown 后循环退出。
+    shutdown_tx.send(true).expect("测试：发送 shutdown");
+    timeout(PRESENCE_BOUND, task)
+        .await
+        .expect("心跳循环没有在 shutdown 后的外界内退出")
+        .expect("心跳任务 panic 了");
+}
+
+/// 离线/未知的 lookup 写提示（Task 10）：connect 分发对离线对端写「对方
+/// 不在线」、对未知短 ID 写「未找到设备」，两种都不拨号。
+#[tokio::test]
+async fn lookup_offline_writes_the_hint() {
+    let secret = SecretKey::generate();
+    let fake = FakeDirectory::new();
+    // 注册一台“对方设备”，再把它标成离线。
+    fake.register(&secret, "对端", "windows", "")
+        .await
+        .expect("测试：注册对端");
+    let short_id = fake.short_id_of(&secret).expect("测试：对端短 ID");
+    fake.set_offline(&secret);
+    let directory: Arc<dyn Directory> = Arc::new(fake);
+
+    let hints: StdMutex<Vec<String>> = StdMutex::new(Vec::new());
+    {
+        let keep = &hints;
+        let mut hint = |text: String| {
+            keep.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(text)
+        };
+        let resolved = settings_ui::resolve_directory_target(
+            directory.as_ref(),
+            &secret,
+            &short_id,
+            None,
+            &mut hint,
+        )
+        .await;
+        assert!(resolved.is_none(), "离线的对端不能拨号");
+    }
+    let seen = hints
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .last()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        seen.contains("对方不在线"),
+        "提示必须含「对方不在线」，实际是别的文案"
+    );
+
+    // 未知的短 ID：未找到设备，同样不拨号。
+    let hints: StdMutex<Vec<String>> = StdMutex::new(Vec::new());
+    {
+        let keep = &hints;
+        let mut hint = |text: String| {
+            keep.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(text)
+        };
+        let resolved = settings_ui::resolve_directory_target(
+            directory.as_ref(),
+            &secret,
+            "999999999",
+            None,
+            &mut hint,
+        )
+        .await;
+        assert!(resolved.is_none(), "未知短 ID 不能拨号");
+    }
+    let seen = hints
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .last()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        seen.contains("未找到设备"),
+        "提示必须含「未找到设备」，实际是别的文案"
+    );
+}
+
+/// 注册被拒（401）写合并文案（Task 10 / Review Focus 7 的客户端面）：
+/// 不区分是码错还是设备不存在，settings.json 里也不留短 ID。
+#[tokio::test]
+async fn registration_refusal_writes_the_combined_hint() {
+    let dir = tempdir().expect("测试：临时目录");
+    let settings = SettingsStore::open(dir.path()).expect("测试：打开设置存储");
+    let secret = SecretKey::generate();
+    let fake = Arc::new(FakeDirectory::new().with_registration_code("正确的注册码"));
+    let directory: Arc<dyn Directory> = fake.clone();
+    let (sink, _on_event) = event_sink();
+    let keep = Arc::clone(&sink);
+    let on_event = move |event: PresenceEvent| {
+        keep.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(event);
+    };
+
+    let refused = settings_ui::register_self(
+        directory.as_ref(),
+        &secret,
+        "本机",
+        "错的注册码",
+        &settings,
+        &on_event,
+    )
+    .await;
+    assert!(refused.is_err(), "错的注册码必须被拒");
+    assert!(
+        sink_events(&sink)
+            .iter()
+            .any(|event| matches!(event, PresenceEvent::Refused)),
+        "被拒必须交出 Refused 事件"
+    );
+    // 合并文案：一个固定句子，不区分具体原因（码错 / 没有这台设备）。
+    assert_eq!(
+        settings_ui::REGISTRATION_REFUSED_HINT,
+        "服务器拒绝了注册：检查服务器地址与注册码"
+    );
+    // 失败的注册不缓存短 ID。
+    assert!(
+        settings
+            .load()
+            .expect("测试：读回 settings.json")
+            .short_id
+            .is_none(),
+        "被拒的注册不得写回短 ID"
+    );
 }
 
 // ===========================================================================

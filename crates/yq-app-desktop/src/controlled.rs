@@ -44,6 +44,7 @@ use yq_platform_windows::media::{ControlledMedia, controlled_media};
 use yq_platform_windows::slint_ui::{UiGlobals, UiHandle, UiThread, spawn_ui_thread};
 
 use crate::auth_ui;
+use crate::settings_ui;
 use crate::ui::{DeviceItem, MainWindowHandle};
 use crate::{AppError, AutoAccept, ControlledOpts};
 
@@ -128,89 +129,205 @@ fn local_device() -> DeviceItem {
     }
 }
 
-/// 用对方的连接票据发起今天的连接：与 `main.rs` 的 `controller <票据>` 是
-/// 同一条代码——同一个可执行文件、同一个子命令。开子进程而不在进程内直接
-/// 调 `controller::run`：Slint 的平台是进程全局且线程亲和的（见
-/// `ui_handles_cross_thread.rs` 的注释），被控端的界面线程之外再开一个
-/// Slint 事件循环会相撞；子进程里跑的就是今天从命令行连接的完整路径。
-/// 失败要还给调用方摆到界面上（assist-hint）——杀毒软件拦掉 spawn、exe
-/// 找不到，在 Windows 上都是现实情况，用户点了连接不能毫无动静。
-/// 票据走子进程的标准输入（`controller --ticket-stdin`）：票据是本机的
-/// 运行秘密，放在命令行上同用户的进程列表看得见。子进程的标准输出接空：
-/// 协议行（CONNECTED/FIRST_FRAME）不能混进本进程的票据协议流；日志照走
-/// 标准错误与本机的 yqdesk.log。返回的 `Child` 交给看护路径收尸。
-fn spawn_controller_with_ticket(ticket: &str) -> Result<std::process::Child, String> {
-    let exe = std::env::current_exe().map_err(|error| format!("无法定位可执行文件：{error}"))?;
-    let mut child = std::process::Command::new(exe)
-        .arg("controller")
-        .arg("--ticket-stdin")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .map_err(|error| format!("拉起主控端进程：{error}"))?;
-    // 票据几百字节，一发就进管道；写完就地丢弃 stdin（关管道 = 子进程读到
-    // EOF）。写失败只记日志：spawn 已成，子进程那边会在它自己的窗口里报
-    // 票据残缺，这里的错误没有别的出口。
-    if let Some(mut stdin) = child.stdin.take()
-        && let Err(error) = stdin.write_all(ticket.as_bytes())
-    {
-        tracing::warn!(error = %error, "连接票据没有写进子进程的标准输入");
-    }
-    Ok(child)
-}
-
-/// 「已发起」提示的原文：第二个连接请求摆出它，主控端子进程收场后由
-/// [`watch_controller_child`] 清掉（只在提示仍是这句时清，别的提示不碰）。
+/// 「已发起」提示的原文：第二个连接请求摆出它，连接流程收场后由收尾任务
+/// 清掉（只在提示仍是这句时清，别的提示不碰）。
 pub const CONNECT_BUSY_HINT: &str = "已经发起过一个连接；本计划一次只支持一个连接。";
 
-/// 连接的一次只许一个：发起成功就置位，主控端子进程收场后由
-/// [`watch_controller_child`] 放行。`Arc<AtomicBool>`：旗要从看护线程放下
-/// 来，`Rc` 过不去。
+/// 连接的一次只许一个：发起成功就置位，连接流程收场后由任务自己放行。
+/// `Arc<AtomicBool>`：旗要从收尾任务放下来，`Rc` 过不去。
 type ConnectFlight = Arc<AtomicBool>;
 
-/// 看护一条刚发起的连接：等主控端子进程收场（好票坏票都算，顺带收尸——
-/// 不等的子进程在 Windows 上不留僵尸，但句柄一直攥着也不体面），然后放行
-/// single-flight 旗，并把仍挂着的「已发起」提示清掉——坏票的子进程几秒
-/// 内就退了，不放行的话用户从此点连接都只听到「已经发起过一个」，而这句
-/// 话已经是假的。别的提示不碰：那不是这条连接的声明。阻塞等待活在这条
-/// 专用线程上，与仓库的等待纪律一致；提示的清理走句柄的界面线程派发，
-/// 事件循环退出后自动丢弃（ui.rs 的既有行为）。
-pub fn watch_controller_child(
-    mut child: std::process::Child,
-    window: MainWindowHandle,
-    connecting: ConnectFlight,
-    busy_hint: &'static str,
-) {
-    let _ = child.wait();
-    connecting.store(false, Ordering::Release);
-    window.dispatch(move |ui| {
-        if ui.get_assist_hint() == busy_hint {
-            ui.set_assist_hint(String::new().into());
-        }
-    });
+/// 主窗口发起连接的共享件（Task 10，裁决 R-2A-8：主进程里跑会话）：
+/// 渲染 GPU（产品管线的解码器建在同一块上）、界面线程的 wgpu 设备/队列
+/// （串流窗口的 handoff 必须同源）、应用运行时（`controller_flow` 交给它
+/// 跑）、一次只许一个连接的旗，与「本机作为主控端进行中的目录会话」的对
+/// 方短 ID（设备行的 `controlled` 位跟着它走）。全部放进 `Arc`：连接分发
+/// 在界面线程上发起，目录解析与流程收尾在运行时任务里收尾。
+pub(crate) struct LaunchShared {
+    gpu: Arc<Gpu>,
+    device: slint::wgpu_30::wgpu::Device,
+    queue: slint::wgpu_30::wgpu::Queue,
+    runtime: tokio::runtime::Handle,
+    flight: ConnectFlight,
+    controlling: Arc<Mutex<Option<String>>>,
 }
 
-/// 发起一次连接：成功就置位 single-flight 并起看护线程（收尸 + 放行 + 清
-/// 提示）；失败把原因摆到提示条上。看护线程起不来（线程资源耗尽这类）就
-/// 立刻放行——宁可回到没有守卫的状态，也不把用户锁死。
-fn start_controller_child(window: &MainWindowHandle, ticket: &str, connecting: &ConnectFlight) {
-    let child = match spawn_controller_with_ticket(ticket) {
-        Ok(child) => child,
+/// 按分类发起一次连接（Task 10 的 connect 分发）：票据就地起进程内流程；
+/// 短 ID 先在运行时任务里解析目录（离线/未知写提示），解析成功再回界面
+/// 线程起流程；局域网地址提示未接（Task 12）；不认的输入写提示。
+fn dispatch_connect(
+    window: &MainWindowHandle,
+    partner_id: &str,
+    code: Option<String>,
+    shared: &Arc<LaunchShared>,
+) {
+    match crate::controller::classify_target(partner_id) {
+        crate::controller::TargetKind::Ticket => {
+            start_controller_flow(
+                window,
+                crate::controller::ConnectTarget::Ticket(partner_id.to_owned()),
+                shared,
+            );
+        }
+        crate::controller::TargetKind::ShortId => {
+            // 目录解析是异步的（lookup .await）：运行时任务里做，提示与发
+            // 起按结果派发回界面线程。
+            let shared = Arc::clone(shared);
+            let short_id = partner_id.trim().to_owned();
+            match crate::controller::ControllerDeps::from_data_dir(false) {
+                Ok(deps) => match deps.directory {
+                    Some(handle) => {
+                        // spawn 的句柄先取（async move 块只捕获它要的克隆，
+                        // 不搬走整个 shared）。
+                        let spawn_runtime = shared.runtime.clone();
+                        let shared_for_launch = Arc::clone(&shared);
+                        let hint_window = window.clone();
+                        spawn_runtime.spawn(async move {
+                            let mut hint = |text: String| hint_window.set_assist_hint(text);
+                            let resolved = crate::settings_ui::resolve_directory_target(
+                                handle.dir.as_ref(),
+                                &handle.secret,
+                                &short_id,
+                                code,
+                                &mut hint,
+                            )
+                            .await;
+                            let Some((_, password)) = resolved else {
+                                return; // 提示已写（对方不在线 / 未找到设备）。
+                            };
+                            // 验证码载体只在这里存在：把明文随目标带给流程
+                            // （PasswordInput 的 Debug 打 <redacted>，不经日志）。
+                            let code = password.map(|input| input.expose().to_owned());
+                            let launch_window = hint_window.clone();
+                            hint_window.dispatch(move |ui| {
+                                let _ = ui;
+                                start_controller_flow(
+                                    &launch_window,
+                                    crate::controller::ConnectTarget::Directory { short_id, code },
+                                    &shared_for_launch,
+                                );
+                            });
+                        });
+                    }
+                    // 没有配置服务器（裁决 R-2A-2）：按设备 ID 连接无从谈起。
+                    None => window.set_assist_hint(crate::settings_ui::NO_SERVER_HINT.into()),
+                },
+                Err(error) => window.set_assist_hint(format!("无法发起连接：{error}")),
+            }
+        }
+        crate::controller::TargetKind::LanAddress => {
+            window.set_assist_hint("未找到局域网设备：局域网直连在后面的步骤提供".into());
+        }
+        crate::controller::TargetKind::Invalid => {
+            window.set_assist_hint(
+                "没有认出这个设备 ID：粘贴对方的连接票据，或输入对方的 9 位设备 ID。".into(),
+            );
+        }
+    }
+}
+
+/// 就地起一次进程内连接（裁决 R-2A-8）：本函数必须在界面线程上调用——
+/// 串流窗口在当前（已运行的）事件循环上创建，`controller_flow` 交给应用
+/// 的运行时，收场时放行 single-flight、清掉仍挂着的「已发起」提示与
+/// `controlling` 标记。失败把原因摆到提示条上。
+fn start_controller_flow(
+    window: &MainWindowHandle,
+    target: crate::controller::ConnectTarget,
+    shared: &Arc<LaunchShared>,
+) {
+    if shared.flight.load(Ordering::Acquire) {
+        window.set_assist_hint(CONNECT_BUSY_HINT.into());
+        return;
+    }
+    let built = (|| -> Result<
+        (
+            crate::controller::ControllerUi,
+            crate::controller::PipelineFactory,
+        ),
+        String,
+    > {
+        // 串流窗口就地建（本线程就是界面线程）；公钥告警的答案通道两头：
+        // 按钮这头进窗口，接收那头随 ControllerUi 交给流程。
+        let (answer_tx, answers) = tokio::sync::mpsc::unbounded_channel();
+        let handoff =
+            crate::controller::open_stream_window(&shared.device, &shared.queue, answer_tx)?;
+        // 产品管线：解码器预建线程趁窗口起来的时候开跑；句柄进工厂（ui 里
+        // 放一个立即收场的占位——controller_flow 不碰这个字段）。
+        let decoder_build =
+            crate::controller::spawn_prebuild(&shared.gpu).map_err(|e| e.to_string())?;
+        let pipeline = crate::controller::product_pipeline_factory(decoder_build);
+        let ui = crate::controller::ControllerUi {
+            host: UiHost::detached(),
+            window: handoff.window.clone(),
+            handoff,
+            gpu: (*shared.gpu).clone(),
+            decoder_build: crate::controller::idle_prebuild().map_err(|e| e.to_string())?,
+            answers,
+        };
+        Ok((ui, pipeline))
+    })();
+    let (ui, pipeline) = match built {
+        Ok(parts) => parts,
         Err(error) => {
             window.set_assist_hint(format!("无法发起连接：{error}"));
             return;
         }
     };
-    connecting.store(true, Ordering::Release);
-    let watcher = window.clone();
-    let flight = Arc::clone(connecting);
-    if let Err(error) = std::thread::Builder::new()
-        .name("controller-watch".into())
-        .spawn(move || watch_controller_child(child, watcher, flight, CONNECT_BUSY_HINT))
-    {
-        connecting.store(false, Ordering::Release);
-        tracing::warn!(error = %error, "主控端看护线程没有起来，连接守卫放行");
+    let deps = match crate::controller::ControllerDeps::from_data_dir(false) {
+        Ok(deps) => deps,
+        Err(error) => {
+            window.set_assist_hint(format!("无法发起连接：{error}"));
+            return;
+        }
+    };
+    // 目录目标：这一场会话的对方短 ID 进 `controlling`（设备行的
+    // controlled 位）；会话收场清掉。
+    if let crate::controller::ConnectTarget::Directory { short_id, .. } = &target {
+        *lock_shared(&shared.controlling) = Some(short_id.clone());
     }
+    let opts = crate::ControllerOpts {
+        target,
+        no_pin: false,
+        exit_after_first_frame: false,
+        permission: permission::CONTROL,
+        in_process: true,
+    };
+    shared.flight.store(true, Ordering::Release);
+    let flight = Arc::clone(&shared.flight);
+    let controlling = Arc::clone(&shared.controlling);
+    let hint_window = window.clone();
+    let was_directory = matches!(
+        opts.target,
+        crate::controller::ConnectTarget::Directory { .. }
+    );
+    shared.runtime.spawn(async move {
+        if let Err(error) = crate::controller::controller_flow(ui, opts, deps, pipeline).await {
+            tracing::warn!(error = %error, "进程内连接以错误收场");
+        }
+        finish_connect_flight(&flight, &controlling, &hint_window, was_directory);
+    });
+}
+
+/// 一次进程内连接的收尾（流程返回后，成功与否都走）：放行 single-flight
+/// 旗、清掉目录会话的 `controlling` 标记，并把仍挂着的「已发起」提示清掉
+/// ——别的提示不碰，那不是这条连接的声明。旧的子进程看护
+/// （`watch_controller_child`）被进程内连接替代后，这是它的新形状
+/// （ui_snapshots 的既有测试钉的就是这一段，所以是 pub）。
+pub fn finish_connect_flight(
+    flight: &ConnectFlight,
+    controlling: &Arc<Mutex<Option<String>>>,
+    window: &MainWindowHandle,
+    was_directory: bool,
+) {
+    flight.store(false, Ordering::Release);
+    if was_directory {
+        *lock_shared(controlling) = None;
+    }
+    window.dispatch(move |ui| {
+        if ui.get_assist_hint() == CONNECT_BUSY_HINT {
+            ui.set_assist_hint(String::new().into());
+        }
+    });
 }
 
 /// 界面线程发给所有者的按钮请求。
@@ -248,7 +365,13 @@ type PromptAnswers = Arc<tokio::sync::Mutex<mpsc::Receiver<PromptAnswer>>>;
 
 /// 被控端入口：建运行时、起界面、跑主循环。阻塞等待都不在异步线程上。
 pub fn run(opts: ControlledOpts) -> Result<(), AppError> {
-    let gpu = pick_render_gpu()?;
+    let gpu = Arc::new(pick_render_gpu()?);
+    // 运行时先建（主窗口的连接分发要把 controller_flow 交给它，Task 10 的
+    // 裁决 R-2A-8：主进程里跑会话，不再开子进程）。
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| AppError::Startup(format!("tokio 运行时：{e}")))?;
     let (requests_tx, requests_rx) = mpsc::unbounded_channel::<Request>();
     // 授权提示的按钮答案通道：发送端进界面线程的按钮回调，接收端随流程轮转。
     let (prompt_tx, prompt_rx) = mpsc::channel::<PromptAnswer>(1);
@@ -258,6 +381,10 @@ pub fn run(opts: ControlledOpts) -> Result<(), AppError> {
     // 「允许他人远程协助」开关的镜像：界面线程的回调写，接受门（flow 的
     // 等待分支）读。初值 true，与 build_ui 的默认开着一致。
     let (allow_tx, allow_rx) = tokio::sync::watch::channel(true);
+    // 主控端发起的目录会话的对方短 ID（Task 10）：连接分发在发起时置位，
+    // 会话收场清掉；presence 的设备回调按它标 `controlled` 位。发起方在
+    // build_ui 那头（LaunchShared），读取方在这头（flow 的设备回调）。
+    let controlling: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let (window_tx, window_rx) = std::sync::mpsc::channel::<MainWindowHandle>();
 
     let host = UiHost::spawn(
@@ -265,9 +392,22 @@ pub fn run(opts: ControlledOpts) -> Result<(), AppError> {
         {
             let requests_tx = requests_tx.clone();
             let current_ticket = Arc::clone(&current_ticket);
-            move |_globals| {
-                build_ui(requests_tx, prompt_tx, current_ticket, allow_tx, window_tx)
-                    .map_err(|e| e.to_string())
+            let gpu = Arc::clone(&gpu);
+            let runtime = runtime.handle().clone();
+            let controlling = Arc::clone(&controlling);
+            move |globals| {
+                build_ui(
+                    requests_tx,
+                    prompt_tx,
+                    current_ticket,
+                    allow_tx,
+                    window_tx,
+                    globals,
+                    gpu,
+                    runtime,
+                    controlling,
+                )
+                .map_err(|e| e.to_string())
             }
         },
         UI_START_TIMEOUT,
@@ -277,10 +417,6 @@ pub fn run(opts: ControlledOpts) -> Result<(), AppError> {
         .recv_timeout(UI_HANDOFF_TIMEOUT)
         .map_err(|_| AppError::Startup("界面线程没有交回主窗口句柄".into()))?;
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| AppError::Startup(format!("tokio 运行时：{e}")))?;
     // 每条退出路径都以“请求界面退出并限时确认”收尾（with_ui_teardown）。
     let outcome = runtime.block_on(with_ui_teardown(
         &host,
@@ -293,6 +429,7 @@ pub fn run(opts: ControlledOpts) -> Result<(), AppError> {
             current_ticket,
             prompt_rx,
             allow_rx,
+            controlling,
         ),
     ));
     // 运行时收尾不无限期等后台阻塞任务：等待期间开建的媒体构建可能还在
@@ -309,8 +446,11 @@ pub fn load_node_key() -> Result<NodeKey, AppError> {
     load_or_create(&store).map_err(|e| AppError::Startup(format!("节点密钥：{e}")))
 }
 
-/// 主循环：建端点 → 装配授权（Task 9）→（换）票据 → 接受连接 → 串流 →
-/// 收尾换票，直到窗口关闭。
+/// 主循环：建端点 → 装配授权（Task 9）→ 注册与心跳（Task 10）→（换）票
+/// 据 → 接受连接 → 串流 → 收尾换票，直到窗口关闭。
+// 参数表是各条会话/界面通道的既有形态（Task 10 加 controlling 后超过
+// clippy 的默认上限；与 controller_flow 的处理一致）。
+#[allow(clippy::too_many_arguments)]
 async fn flow(
     opts: ControlledOpts,
     host: &UiHost,
@@ -319,6 +459,7 @@ async fn flow(
     current_ticket: Arc<Mutex<String>>,
     prompt_rx: PromptAnswers,
     mut allow_rx: tokio::sync::watch::Receiver<bool>,
+    controlling: Arc<Mutex<Option<String>>>,
 ) -> Result<(), AppError> {
     // 节点私钥：数据目录下的 node.key（Task 6 的规则：读不出来先挪开再换
     // 新）。换了身份，等待主控端时的明细第一行就说明它——这一次运行里，
@@ -332,7 +473,7 @@ async fn flow(
         relay: opts.relay.clone(),
         bind: None,
         accept: true,
-        secret_key: Some(node_key.key),
+        secret_key: Some(node_key.key.clone()),
         cc: Default::default(),
     })
     .await
@@ -377,19 +518,90 @@ async fn flow(
     let refresh_policy = password_file.refresh.unwrap_or_default();
 
     // 本设备卡片（Task 9）：ID 用注册短 ID（没有就是「未注册」，Task 10
-    // 注册成功后换成真 ID），验证码是内存里的临时码。
-    let short_id = SettingsStore::open(&data_dir)
-        .and_then(|store| store.load())
-        .map(|settings| settings.short_id)
+    // 注册成功后由 presence 的 Registered 事件换成真 ID），验证码是内存里
+    // 的临时码。
+    let settings_store =
+        SettingsStore::open(&data_dir).map_err(|e| AppError::Startup(format!("设置存储：{e}")))?;
+    let settings_file = settings_store
+        .load()
         .map_err(|e| AppError::Startup(format!("设置存储：{e}")))?;
-    let raw_device_id = short_id.unwrap_or_else(|| "未注册".to_owned());
+    let raw_device_id = settings_file
+        .short_id
+        .clone()
+        .unwrap_or_else(|| "未注册".to_owned());
     window.set_device_id(raw_device_id);
     window.set_device_code(card_code(&auth));
+
+    // Task 10：注册与在线心跳。配置了服务器地址才有目录（裁决 R-2A-2）：
+    // 没配置时设备列表保持只有本机，提示条说去哪配。事件经回调派发到主窗
+    // 口——Registered 回喂本设备卡片、Devices 刷侧栏设备列表、Refused 写
+    // 合并文案（Review Focus 7 的客户端面）。
+    let (presence_shutdown_tx, presence_shutdown_rx) = tokio::sync::watch::channel(false);
+    let presence_task =
+        match settings_ui::DirectoryHandle::from_settings(&settings_file, node_key.key.clone()) {
+            Some(handle) => {
+                // 事件走通道再派发：run_presence 的回调要求 Send+Sync（spawn 的
+                // future 要 Send），主窗口句柄只 Send 不 Sync——闭包只捕获通道
+                // 发送端，派发在这个独立任务里做。
+                let (event_tx, mut event_rx) =
+                    mpsc::unbounded_channel::<settings_ui::PresenceEvent>();
+                let on_event = Arc::new(move |event: settings_ui::PresenceEvent| {
+                    let _ = event_tx.send(event);
+                });
+                let drain_window = window.clone();
+                let drain_controlling = Arc::clone(&controlling);
+                tokio::spawn(async move {
+                    while let Some(event) = event_rx.recv().await {
+                        match event {
+                            settings_ui::PresenceEvent::Registered { short_id } => {
+                                // 注册成功：本设备卡片换成真 ID（Task 9 报告的问
+                                // 题 3）。
+                                drain_window.set_device_id(short_id);
+                            }
+                            settings_ui::PresenceEvent::Devices(rows) => {
+                                let controlling_short_id = lock_shared(&drain_controlling).clone();
+                                let mut items = vec![local_device()];
+                                for row in rows {
+                                    let controlled =
+                                        Some(&row.short_id) == controlling_short_id.as_ref();
+                                    items.push(DeviceItem {
+                                        id: row.short_id.clone().into(),
+                                        name: row.name.into(),
+                                        platform: String::new().into(),
+                                        online: row.online,
+                                        controlled,
+                                    });
+                                }
+                                drain_window.set_devices(items);
+                            }
+                            settings_ui::PresenceEvent::Refused => {
+                                drain_window
+                                    .set_assist_hint(settings_ui::REGISTRATION_REFUSED_HINT.into());
+                            }
+                        }
+                    }
+                });
+                Some(tokio::spawn(settings_ui::run_presence(
+                    handle,
+                    node.endpoint.clone(),
+                    settings_store,
+                    presence_shutdown_rx,
+                    on_event,
+                )))
+            }
+            None => {
+                window.set_assist_hint(settings_ui::NO_SERVER_HINT.into());
+                None
+            }
+        };
 
     window.set_status("等待主控端连接".into());
     window.set_detail(waiting_detail(identity_changed));
 
     let mut gone = host.gone();
+    // 下面的循环每条退出路径都以 presence 收尾（shutdown + 有界等待）：
+    // 包一层 async 块，return 也走同一个出口。
+    let outcome: Result<(), AppError> = async {
     // None 表示“下一轮必须换新票”（启动、重新生成、断开之后）。
     let mut ticket: Option<Ticket> = None;
     // 在途媒体构建：等待连接期间就把捕获和编码器建好（见
@@ -582,6 +794,14 @@ async fn flow(
             }
         }
     }
+    }
+    .await;
+    // presence 的每条出口收尾：shutdown 翻真 + 有界等待循环退出。
+    let _ = presence_shutdown_tx.send(true);
+    if let Some(task) = presence_task {
+        let _ = tokio::time::timeout(PIPELINE_JOIN_BOUND, task).await;
+    }
+    outcome
 }
 
 /// 接受回合的阶梯依赖（Task 9 装配的产物）：票据令牌的账本（换票时也
@@ -1000,14 +1220,23 @@ fn ticket_remaining(ticket: &Ticket) -> Duration {
 /// 与验证码显隐是纯界面状态：回调把新值写回属性就算完成。Task 9 接上
 /// 允许开关（镜像给接受门）、铅笔（跳设置›安全）与复制并分享（复制本机
 /// ID 与验证码）；外壳那边对应的控件仍禁用，回调先接好，开关可点的那一
-/// 刻接受门就跟着走。没接回调的控件（文件传输、更多、信任复选框）是给
-/// 2B/Task 11 留的位置，界面上各自禁用或原样无操作。
+/// 刻接受门就跟着走。Task 10 接上连接分发（票据/短 ID/局域网按
+/// classify_target 分流，主进程里跑会话）。没接回调的控件（文件传输、
+/// 更多、信任复选框）是给 2B/Task 11 留的位置，界面上各自禁用或原样无
+/// 操作。
+// 参数表是各条通道/共享件的形态（Task 10 加 globals/gpu/runtime/
+// controlling 后超过 clippy 的默认上限；与 flow 的处理一致）。
+#[allow(clippy::too_many_arguments)]
 fn build_ui(
     requests_tx: UnboundedSender<Request>,
     prompt_tx: mpsc::Sender<PromptAnswer>,
     current_ticket: Arc<Mutex<String>>,
     allow_tx: tokio::sync::watch::Sender<bool>,
     window_tx: std::sync::mpsc::Sender<MainWindowHandle>,
+    globals: &UiGlobals,
+    gpu: Arc<Gpu>,
+    runtime: tokio::runtime::Handle,
+    controlling: Arc<Mutex<Option<String>>>,
 ) -> Result<Box<dyn UiHandle>, std::string::String> {
     let window = MainWindowHandle::new().map_err(|e| format!("创建主窗口失败：{e}"))?;
     window.set_status("启动中".into());
@@ -1109,38 +1338,41 @@ fn build_ui(
         reveal.set_code_visible(visible.get());
     });
 
-    // 「连接」与设备页「进入桌面」：票据（YQ1. 开头）走今天的主控端路径
-    // （子进程，见 spawn_controller_with_ticket）；不是票据时提示一句，
-    // 按设备 ID 连接是 2A 的。一次只许一个：发起成功置位，子进程收场由
-    // 看护线程放行（watch_controller_child）——坏票的子进程几秒内就退，
-    // 不放行的话用户从此点连接只听到一句已经不真的「已发起」。
+    // Task 10 的连接分发共享件：GPU、界面线程的 wgpu 设备/队列（串流窗口
+    // 的 handoff 必须同源）、应用运行时、一次只许一个连接的旗与「本机作
+    // 为主控端进行中的目录会话」的对方短 ID（见 LaunchShared）。
+    let shared = Arc::new(LaunchShared {
+        gpu,
+        device: globals.device.clone(),
+        queue: globals.queue.clone(),
+        runtime,
+        flight: Arc::new(AtomicBool::new(false)),
+        controlling,
+    });
+
+    // 「连接」与设备页「进入桌面」（Task 10 的分发）：票据/短 ID/局域网
+    // 地址按 classify_target 分流——票据与短 ID 都在主进程里起连接流程
+    // （裁决 R-2A-8，不再开子进程），partner-code 非空随目标带给流程。
+    // 一次只许一个：发起成功置位（shared.flight），流程收场由任务自己
+    // 放行并清掉仍挂着的「已发起」提示。
     let connect = window.clone();
-    let connecting: ConnectFlight = Arc::new(AtomicBool::new(false));
-    let single = Arc::clone(&connecting);
+    let connect_shared = Arc::clone(&shared);
     window.on_connect(move || {
         if let Some(ui) = connect.component().upgrade() {
             let partner = ui.get_partner_id().to_string();
-            if !partner.starts_with("YQ1.") {
-                ui.set_assist_hint(
-                    "按设备 ID 连接在第 2A 步提供：现在可以把对方的连接票据粘贴到“伙伴的设备ID”里。".into(),
-                );
-            } else if single.load(Ordering::Acquire) {
-                ui.set_assist_hint(CONNECT_BUSY_HINT.into());
-            } else {
-                start_controller_child(&connect, partner.trim(), &single);
-            }
+            let code = ui.get_partner_code().to_string();
+            let code = (!code.trim().is_empty()).then(|| code.trim().to_owned());
+            dispatch_connect(&connect, partner.trim(), code, &connect_shared);
         }
     });
-    let single = Arc::clone(&connecting);
     let enter = window.clone();
+    let enter_shared = Arc::clone(&shared);
     window.on_enter_desktop(move |id| {
-        // 本机条目的 id 不是票据：无事可做。2B 的文件传输也从这里分开。
-        if id.starts_with("YQ1.") {
-            if single.load(Ordering::Acquire) {
-                enter.set_assist_hint(CONNECT_BUSY_HINT.into());
-            } else {
-                start_controller_child(&enter, id.trim(), &single);
-            }
+        // 本机条目（id "local"）不是远端设备：无事可做。2B 的文件传输也从
+        // 这里分开。
+        let id = id.to_string();
+        if id != "local" {
+            dispatch_connect(&enter, id.trim(), None, &enter_shared);
         }
     });
 
@@ -1215,7 +1447,10 @@ fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
 ///   把结果交给 `joined`。
 /// - 所有者要主动关界面（致命错误路径）时调 [`UiHost::shutdown_ui`]：界面
 ///   线程退出事件循环 → 下一次探测报错 → 看护线程完成 join。
-pub(crate) struct UiHost {
+/// - 克隆共享同一个宿主（字段全是 Arc）：主窗口路径把克隆递给
+///   `controller_flow`，让它读 `gone` 而从不收宿主。
+#[derive(Clone)]
+pub struct UiHost {
     slot: Arc<Mutex<Option<UiThread>>>,
     gone_rx: watch::Receiver<bool>,
     /// 看护线程 join 的结果（填一次），配 [`Notify`] 唤醒等待方。
@@ -1224,8 +1459,22 @@ pub(crate) struct UiHost {
 }
 
 impl UiHost {
+    /// 无宿主线程的占位（Task 10 的注入点：外部测试与主窗口路径用）：
+    /// `gone` 永不触发、`shutdown_ui` 无事可做——`controller_flow` 只读
+    /// gone，从不收宿主。
+    #[doc(hidden)]
+    pub fn detached() -> Self {
+        let (_, gone_rx) = watch::channel(false);
+        Self {
+            slot: Arc::new(Mutex::new(None)),
+            gone_rx,
+            joined: Arc::new(Mutex::new(None)),
+            joined_ready: Arc::new(Notify::new()),
+        }
+    }
+
     /// 起界面线程、等它起好、再起看护线程。
-    pub(crate) fn spawn(
+    pub fn spawn(
         gpu: &Gpu,
         build: impl FnOnce(&UiGlobals) -> Result<Box<dyn UiHandle>, String> + Send + 'static,
         start_timeout: Duration,

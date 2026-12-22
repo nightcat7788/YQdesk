@@ -42,11 +42,14 @@ use yq_core::media::recv::{ReceiverConfig, ReceiverHandle, ReceiverSnapshot, run
 use yq_core::panel::{Action, Effect, PanelNumbers, PanelState, format_panel};
 use yq_core::pin::PinStore;
 use yq_core::platform::PlatformError;
-use yq_core::protocol::{Capabilities, Codec, InputEvent, InputKind};
+use yq_core::protocol::{Capabilities, Codec, InputEvent, InputKind, our_features, permission};
+use yq_core::settings::{SettingsFile, SettingsStore};
 use yq_core::ticket::Ticket;
 use yq_core::transport::RelayOpt;
 use yq_core::transport::controller::ControllerSession;
-use yq_core::transport::controller::{ConnectError, connect_controller_report};
+use yq_core::transport::controller::{
+    ConnectError, PasswordInput, connect_controller_addr, connect_controller_report,
+};
 use yq_core::transport::endpoint::{EndpointConfig, build_endpoint};
 use yq_core::transport::pin_alert::{PinAnswer, connect_trusting_new_key};
 use yq_core::transport::{ConnectionInfo, InputSender, PathKind};
@@ -63,6 +66,7 @@ use yq_platform_windows::present::{SlintPresenter, VideoBridge};
 use yq_platform_windows::slint_ui::{UiGlobals, UiHandle, VideoView, request_redraw_now};
 
 use crate::controlled::{UiHost, with_ui_teardown};
+use crate::settings_ui::DirectoryHandle;
 use crate::ui::{CenterItem, CenterLeaf, StreamWindow, StreamWindowHandle};
 use crate::{AppError, ControllerOpts};
 
@@ -249,12 +253,32 @@ const ERROR_WINDOW_STAY: Duration = Duration::from_secs(3);
 /// 浮层刷新间隔。
 const STATS_INTERVAL: Duration = Duration::from_millis(200);
 
-/// 解码器预建线程的句柄（`run` 在起界面线程之前启动；`flow` 在握手后按
-/// [`can_reuse_prebuilt`] 复用或现建；连接失败等未消费的路径就地丢弃——
-/// 分离线程自己销毁产物）。握着它去等的那条阻塞任务可能比会话活得久，
-/// 所以运行时收尾用 `Runtime::shutdown_timeout`（见 `run`，上限
-/// [`crate::RUNTIME_SHUTDOWN_BOUND`]）：任何退出都不无限期等预建线程。
-type PrebuiltDecoderHandle = std::thread::JoinHandle<Result<MfDecoder, PlatformError>>;
+/// 解码器预建线程的句柄（`run` 在起界面线程之前启动；`controller_flow` 的
+/// 产品管线在握手后按 [`can_reuse_prebuilt`] 复用或现建；连接失败等未消费
+/// 的路径就地丢弃——分离线程自己销毁产物）。握着它去等的那条阻塞任务可能
+/// 比会话活得久，所以运行时收尾用 `Runtime::shutdown_timeout`（见 `run`，
+/// 上限 [`crate::RUNTIME_SHUTDOWN_BOUND`]）：任何退出都不无限期等预建线程。
+pub type PrebuiltDecoderHandle = std::thread::JoinHandle<Result<MfDecoder, PlatformError>>;
+
+/// 起解码器预建线程（`spawn_controller_ui` 与主窗口的连接分发在起界面
+/// 之前调）。
+pub(crate) fn spawn_prebuild(gpu: &Gpu) -> Result<PrebuiltDecoderHandle, AppError> {
+    let gpu = gpu.clone();
+    std::thread::Builder::new()
+        .name("decoder-prebuild".to_string())
+        .spawn(move || controller_decoder_prebuilt(&gpu))
+        .map_err(|e| AppError::Startup(format!("解码器预建线程：{e}")))
+}
+
+/// 占位的预建句柄（Task 10 的注入点用）：注入管线的路径不碰 MF 解码器，
+/// 但 [`ControllerUi`] 的形状要一个值。线程立即以 Err 收场；起不来（线程
+/// 资源耗尽这类）按启动错误交回。
+pub fn idle_prebuild() -> Result<PrebuiltDecoderHandle, AppError> {
+    std::thread::Builder::new()
+        .name("decoder-prebuild-idle".to_string())
+        .spawn(|| Err(PlatformError::Other("未预建解码器：注入管线不用它".into())))
+        .map_err(|e| AppError::Startup(format!("占位预建线程：{e}")))
+}
 
 /// 界面收尾句柄：退出事件循环前先把窗口藏起来（与基准的
 /// `BenchWindowHandle` 同一收尾）。窗口带着在制的交换链内容被销毁会让
@@ -274,11 +298,52 @@ impl UiHandle for HideStreamWindowOnShutdown {
 
 /// 界面线程交回所有者的东西：窗口句柄、Slint 渲染所用的 wgpu 设备/队列
 /// （presenter 必须建在同一个设备上）、以及必须在界面线程上创建的 [`VideoView`]。
-struct UiHandoff {
-    window: StreamWindowHandle,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    view: Box<dyn VideoBridge>,
+/// 字段公开（Task 10 的 Produces 形状）：无头测试就地构造 [`ControllerUi`]。
+pub struct UiHandoff {
+    pub window: StreamWindowHandle,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub view: Box<dyn VideoBridge>,
+}
+
+/// 什么都不做的 [`VideoBridge`]（无头 handoff 用；注入的假管线不读它）。
+struct DeadBridge;
+
+impl VideoBridge for DeadBridge {
+    fn submit_frame(&self, _texture: wgpu::Texture, _on_rendered: Box<dyn FnOnce(u64) + Send>) {}
+    fn set_stats(&self, _text: String) {}
+}
+
+impl UiHandoff {
+    /// 无头构造（Task 10 的注入点，外部测试用；产品路径走 `build_ui`）：
+    /// wgpu 设备按现有适配器申请一次——只建设备，注入的假管线不读它、
+    /// 永不渲染；view 是空实现。
+    #[doc(hidden)]
+    pub fn headless(window: StreamWindowHandle) -> Result<Self, PlatformError> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::None,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .map_err(|e| PlatformError::Other(format!("无头 wgpu 适配器：{e}")))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("yqdesk headless handoff"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            experimental_features: wgpu::ExperimentalFeatures::default(),
+            memory_hints: wgpu::MemoryHints::default(),
+            trace: wgpu::Trace::Off,
+        }))
+        .map_err(|e| PlatformError::Other(format!("无头 wgpu 设备：{e}")))?;
+        Ok(Self {
+            window,
+            device,
+            queue,
+            view: Box::new(DeadBridge),
+        })
+    }
 }
 
 /// 主控端的中继模式跟着票据走：票据带中继地址就从默认（公共中继）端点拨号；
@@ -291,45 +356,107 @@ pub fn relay_mode_for(ticket: &Ticket) -> RelayOpt {
     }
 }
 
-/// 主控端入口：解票据、备好 pin、起界面、建运行时、跑主流程。
-pub fn run(opts: ControllerOpts) -> Result<(), AppError> {
-    // 1. 票据解析错误走 AppError::Connect(Ticket(..))。票据文本常从聊天窗口
-    //    粘贴而来，引号里带首尾空白或换行：先 trim 再解码（评审 A-M5），
-    //    错误文本与退出码不变。
-    let ticket = Ticket::decode_from_string(opts.ticket.trim())
-        .map_err(|e| AppError::Connect(ConnectError::Ticket(e)))?;
-    // 2. pin 标签 = 节点公钥的 JSON 字符串形式（pin 文件里的形式）。
-    let label = serde_json::to_string(&ticket.addr.id)
-        .map_err(|e| AppError::Startup(format!("序列化节点公钥：{e}")))?;
-    let pin_store = if opts.no_pin {
-        None
+/// 连接目标（Task 10）：`ControllerOpts` 的目标从单一票据文本换成这个枚举
+/// （`classify_target` 的结果）。`Directory` 携带的注册码非空时随
+/// `PasswordInput` 走（被控端挑战时作答）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectTarget {
+    Ticket(String),
+    Directory {
+        short_id: String,
+        code: Option<String>,
+    },
+    Lan {
+        addr: String,
+    },
+}
+
+/// `connect()`/`enter-desktop` 输入的分发结果（Task 10）：`YQ1.` 前缀走
+/// 票据、恰好 9 位数字走目录、带点的地址当局域网（Task 12 接手），其余
+/// 不认。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    Ticket,
+    ShortId,
+    LanAddress,
+    Invalid,
+}
+
+/// connect() 的分发（Task 10）：`partner-id` 以 "YQ1." 开头 → 既有票据
+/// 路径；9 位数字 → 目录 lookup + `connect_controller_addr`；带点的地址
+/// → 局域网（Task 12 接手，之前 assist-hint 提示未找到局域网设备）；其余
+/// → 不认。前后空白先去掉（用户粘贴的常见形态）。
+pub fn classify_target(partner_id: &str) -> TargetKind {
+    let trimmed = partner_id.trim();
+    if trimmed.starts_with("YQ1.") {
+        TargetKind::Ticket
+    } else if trimmed.len() == 9 && trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        TargetKind::ShortId
+    } else if !trimmed.is_empty() && trimmed.contains('.') {
+        // IPv4 或带域后缀的主机名：当局域网地址交给 Task 12。
+        TargetKind::LanAddress
     } else {
+        TargetKind::Invalid
+    }
+}
+
+/// 主流程的依赖（Task 10）：节点密钥、设置、目录句柄（没配置服务器 =
+/// `None`，裁决 R-2A-2）、pin 库。pin 标签按目标算（票据 = 被控端公钥的
+/// JSON；目录 = 目录回的公钥字符串）。
+pub struct ControllerDeps {
+    pub node_key: yq_core::transport::keys::NodeKey,
+    pub pins: Option<PinStore>,
+    pub directory: Option<DirectoryHandle>,
+    pub settings: SettingsFile,
+}
+
+impl ControllerDeps {
+    /// 从数据目录装配（`controller` 子命令与主窗口路径共用）：节点密钥、
+    /// pin 库（`no_pin` 时完全不碰）、设置与目录句柄。
+    pub fn from_data_dir(no_pin: bool) -> Result<Self, AppError> {
+        let node_key = crate::controlled::load_node_key()?;
         let dir =
             crate::paths::data_dir().map_err(|e| AppError::Startup(format!("数据目录：{e}")))?;
-        Some(PinStore::open(&dir).map_err(|e| AppError::Connect(ConnectError::Pin(e)))?)
-    };
-    let pins = pin_store.as_ref().map(|store| (store, label.as_str()));
-
-    // 公钥告警的按钮在界面线程上，答案要送回连接流程：通道两头分给两边。
-    let (answer_tx, answers) = tokio::sync::mpsc::unbounded_channel::<PinAnswer>();
-
-    // 4. 窗口先行：渲染 GPU → 解码器预建线程 → 界面线程（窗口、VideoView、
-    //    设备/队列都在线程上建）。预建线程趁窗口起来的时候把 MF 首用枚举付
-    //    掉（本进程最贵的启动步，230–450 ms，diag-startup-report Q1）：按名
-    //    义尺寸建 H.264 解码器，真实尺寸由首个关键帧的输出类型重协商给出
-    //    （fix F7 (a)），所以尺寸可以猜；flow 在握手后按
-    //    [`can_reuse_prebuilt`] 复用或按协商结果现建。
-    let gpu = pick_render_gpu()?;
-    let decoder_build = std::thread::Builder::new()
-        .name("decoder-prebuild".to_string())
-        .spawn({
-            let gpu = gpu.clone();
-            move || controller_decoder_prebuilt(&gpu)
+        let pins = if no_pin {
+            None
+        } else {
+            Some(PinStore::open(&dir).map_err(|e| AppError::Connect(ConnectError::Pin(e)))?)
+        };
+        let settings_store = SettingsStore::open(&dir)
+            .and_then(|store| store.load())
+            .map_err(|e| AppError::Startup(format!("设置存储：{e}")))?;
+        let directory = DirectoryHandle::from_settings(&settings_store, node_key.key.clone());
+        Ok(Self {
+            node_key,
+            pins,
+            directory,
+            settings: settings_store,
         })
-        .map_err(|e| AppError::Startup(format!("解码器预建线程：{e}")))?;
+    }
+}
+
+/// 「起界面」与「跑会话」拆分后的界面半边（Task 10，裁决 R-2A-8）：
+/// `controller` 子命令自起（[`spawn_controller_ui`]）；主窗口路径在已运行
+/// 的界面线程上就地构造（字段公开就是给这一路用的）。
+pub struct ControllerUi {
+    /// UI 线程 + 事件循环（子命令自起；主窗口用已运行的——`controller_flow`
+    /// 只读它的 `gone`，从不收它）。
+    pub host: UiHost,
+    pub window: StreamWindowHandle,
+    pub handoff: UiHandoff,
+    pub gpu: Gpu,
+    pub decoder_build: PrebuiltDecoderHandle,
+    pub answers: tokio::sync::mpsc::UnboundedReceiver<PinAnswer>,
+}
+
+/// 子命令路径（Task 10）：起解码器预建线程 → 在新 UI 线程上建串流窗口与
+/// pin 告警按钮 → 交回句柄。
+pub fn spawn_controller_ui(gpu: &Gpu) -> Result<ControllerUi, AppError> {
+    let decoder_build = spawn_prebuild(gpu)?;
+    let (answer_tx, answers) = tokio::sync::mpsc::unbounded_channel::<PinAnswer>();
     let (ui_tx, ui_rx) = std::sync::mpsc::channel::<UiHandoff>();
     let host = UiHost::spawn(
-        &gpu,
+        gpu,
         move |globals: &UiGlobals| build_ui(globals, ui_tx, answer_tx),
         UI_START_TIMEOUT,
     )
@@ -337,25 +464,97 @@ pub fn run(opts: ControllerOpts) -> Result<(), AppError> {
     let handoff = ui_rx
         .recv_timeout(UI_HANDOFF_TIMEOUT)
         .map_err(|_| AppError::Startup("界面线程没有交回窗口句柄".into()))?;
+    Ok(ControllerUi {
+        host,
+        window: handoff.window.clone(),
+        handoff,
+        gpu: gpu.clone(),
+        decoder_build,
+        answers,
+    })
+}
+
+/// 产品接收管线的构造器（Task 10）：解码器预建句柄的取用（按
+/// [`can_reuse_prebuilt`] 复用或按协商结果现建）+ MF 解码器 + Slint 上屏
+/// 器 + [`run_receiver`]。无头测试注入自己的假管线（假解码 + 假上屏器），
+/// 不走这里。
+/// 注入的接收管线构造器（Task 10）：产品 = MF 解码器 + SlintPresenter
+/// （[`product_pipeline_factory`]）；无头测试 = 假解码 + 假上屏器（同基
+/// 准的形态）。会话以 `Arc` 交给工厂：`controller_flow` 自己还要留着它等
+/// 关闭、读连接信息与驱动剪贴板开关，不能把唯一句柄交出去。
+pub type PipelineFactory = Box<
+    dyn FnOnce(Arc<ControllerSession>, Gpu, UiHandoff) -> Result<ReceiverHandle, AppError> + Send,
+>;
+
+pub(crate) fn product_pipeline_factory(decoder_build: PrebuiltDecoderHandle) -> PipelineFactory {
+    Box::new(move |session, gpu, handoff| {
+        let UiHandoff {
+            window,
+            device,
+            queue,
+            view,
+        } = handoff;
+        // 按协商出的编码尺寸调整窗口，建解码器和 presenter，启动接收管线。
+        let welcome = session.welcome();
+        let (width, height) = (welcome.width, welcome.height);
+        window.set_physical_size(width as u32, height as u32);
+        // 解码器：预建可用（协商出的就是 H.264）就直接取预建线程的产物；
+        // join 是阻塞调用，等它的线程限时 [`UI_START_TIMEOUT`]（纯 std 的
+        // 通道 + recv_timeout——工厂是同步闭包，不进 tokio 的异步等待），
+        // 限时内没完成按启动失败交回。不可用（其他编解码器）就按协商出的
+        // 编解码器和尺寸现建，预建句柄就地丢弃。
+        let decoder = if can_reuse_prebuilt(welcome.codec) {
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name("decoder-prebuild-join".to_string())
+                .spawn(move || {
+                    let _ = done_tx.send(decoder_build.join());
+                })
+                .map_err(|e| AppError::Startup(format!("解码器预建等待线程：{e}")))?;
+            match done_rx.recv_timeout(UI_START_TIMEOUT) {
+                Ok(Ok(Ok(decoder))) => decoder,
+                Ok(Ok(Err(e))) => return Err(AppError::Startup(format!("解码器预建：{e}"))),
+                Ok(Err(_)) => return Err(AppError::Startup("解码器预建线程 panic".into())),
+                Err(_) => {
+                    return Err(AppError::Startup(format!(
+                        "解码器预建没有在 {} s 内完成",
+                        UI_START_TIMEOUT.as_secs()
+                    )));
+                }
+            }
+        } else {
+            drop(decoder_build);
+            controller_decoder_on(&gpu, welcome.codec, width, height)?
+        };
+        let presenter = SlintPresenter::new(&gpu, device, queue, width as u32, height as u32, view)
+            .map_err(AppError::from)?;
+        run_receiver(session, decoder, presenter, ReceiverConfig::default())
+            .map_err(|e| AppError::Startup(format!("接收管线：{e}")))
+    })
+}
+
+/// 主控端入口：起界面（[`spawn_controller_ui`]）、备好依赖、建运行时、
+/// 跑 [`controller_flow`]（产品管线）。界面收尾仍在这里（子命令自己的
+/// 事件循环随流程退出）。
+pub fn run(opts: ControllerOpts) -> Result<(), AppError> {
+    let gpu = pick_render_gpu()?;
+    let mut ui = spawn_controller_ui(&gpu)?;
+    // 产品工厂要捕获预建句柄（握手后按协商结果复用或现建）；把它从 ui 里
+    // 取出，ui 留一个立即收场的占位（controller_flow 不碰这个字段）。
+    let decoder_build = std::mem::replace(&mut ui.decoder_build, idle_prebuild()?);
+    let host = ui.host.clone();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|e| AppError::Startup(format!("tokio 运行时：{e}")))?;
+    let deps = ControllerDeps::from_data_dir(opts.no_pin)?;
+    let pipeline = product_pipeline_factory(decoder_build);
     // 每条退出路径都以“请求界面退出并限时确认”收尾（with_ui_teardown）。
     let outcome = runtime.block_on(with_ui_teardown(
         &host,
         TEARDOWN_BOUND,
-        flow(
-            opts,
-            ticket,
-            pins,
-            answers,
-            &host,
-            handoff,
-            gpu,
-            decoder_build,
-        ),
+        controller_flow(ui, opts, deps, pipeline),
     ));
     // 运行时收尾不无限期等后台阻塞任务：握着解码器预建线程句柄的那条
     // （限时放弃后仍在跑）可能比会话活得久，进程的退出不能被它拖住。
@@ -363,38 +562,85 @@ pub fn run(opts: ControllerOpts) -> Result<(), AppError> {
     outcome
 }
 
-/// 主流程：建端点 → 连接 → 解码器（优先取预建）和 presenter → 接收管线 →
-/// 等离开条件。`gpu` 就是窗口所用（`run` 里挑好）的那块渲染 GPU：解码器
-/// 也建在它上面，一个主控端只有一块 D3D11 设备（界面线程只从它读适配器
-/// LUID，共享安全）。
-// 签名是任务定的：参数表加上公钥告警的答案通道后超过 clippy 的默认上限
-// （与核心的 connect_controller_within 同一处理）。
-#[allow(clippy::too_many_arguments)]
-async fn flow(
+/// 主流程（Task 10 的「跑会话」半边，裁决 R-2A-8）：按目标建端点 → 连接
+/// → 注入的接收管线 → 等离开条件。不建运行时、不开事件循环、不做界面
+/// 收尾：调用方带着自己的运行时与已存在的窗口来（子命令用
+/// [`with_ui_teardown`] 包住它；主窗口路径直接 spawn，串流窗口由这里在
+/// 收场时隐藏）。`gpu` 就是窗口所用（界面线程建的 handoff 同源）的那块
+/// 渲染 GPU：产品管线的解码器也建在它上面。
+pub async fn controller_flow(
+    ui: ControllerUi,
     opts: ControllerOpts,
-    ticket: Ticket,
-    pins: Option<(&PinStore, &str)>,
-    answers: tokio::sync::mpsc::UnboundedReceiver<PinAnswer>,
-    host: &UiHost,
-    handoff: UiHandoff,
-    gpu: Gpu,
-    decoder_build: PrebuiltDecoderHandle,
+    deps: ControllerDeps,
+    pipeline: PipelineFactory,
 ) -> Result<(), AppError> {
-    let UiHandoff {
+    let ControllerUi {
+        host,
         window,
-        device,
-        queue,
-        view,
-    } = handoff;
-    // 3. 中继模式跟着票据走；这一侧不接受入站连接。节点私钥（Task 14）给
-    //    端点一个跨重启的身份——被控端把它 pin 在这台机器的公钥上；读不出
-    //    来换新了就记一句：这台机器的身份变了。
-    let node_key = crate::controlled::load_node_key()?;
+        handoff,
+        gpu,
+        decoder_build,
+        answers,
+    } = ui;
+    // 1. 目标解析（票据解码错误走 AppError::Connect(Ticket(..))；票据文本
+    //    常从聊天窗口粘贴而来，先 trim 再解码，评审 A-M5）。目录目标在这
+    //    里再 lookup 一次（主窗口分发已把离线/未知挡在前面——人手快过目录
+    //    的窗口期里对端可能刚掉线）；局域网目标在本计划里到不了这里。
+    let (relay, dial) = match &opts.target {
+        ConnectTarget::Ticket(text) => {
+            let ticket = Ticket::decode_from_string(text.trim())
+                .map_err(|e| AppError::Connect(ConnectError::Ticket(e)))?;
+            (relay_mode_for(&ticket), Dial::Ticket(ticket))
+        }
+        ConnectTarget::Directory { short_id, code } => {
+            let handle = deps.directory.as_ref().ok_or_else(|| {
+                window.set_status("还没有配置服务器".into());
+                AppError::Startup("按设备 ID 连接需要服务器地址：设置 › 网络".into())
+            })?;
+            let reply = handle
+                .dir
+                .lookup(&handle.secret, short_id)
+                .await
+                .map_err(|error| {
+                    window.set_status("未找到设备".into());
+                    AppError::Startup(format!("目录查询失败：{error}"))
+                })?;
+            if !reply.online {
+                window.set_status("对方不在线".into());
+                return Err(AppError::Startup("对方不在线".into()));
+            }
+            let Some(addr) = reply.endpoint_addr else {
+                window.set_status("对方不在线".into());
+                return Err(AppError::Startup("对方没有可连接的地址".into()));
+            };
+            // partner-code 非空 → 随目标带给流程（拨号时现包 PasswordInput）。
+            let password = code.clone().filter(|code| !code.trim().is_empty());
+            (RelayOpt::Default, Dial::Addr(addr, password))
+        }
+        ConnectTarget::Lan { .. } => {
+            window.set_status("局域网直连是后面的功能".into());
+            return Err(AppError::Startup(
+                "局域网直连在本计划未接（Task 12）".into(),
+            ));
+        }
+    };
+    // pin 标签按目标算：票据 = 被控端公钥的 JSON（既有形式）；目录 =
+    // 目录回的公钥字符串（同一台设备永远同一个串，TOFU 认的就是它）。
+    let label = match &dial {
+        Dial::Ticket(ticket) => serde_json::to_string(&ticket.addr.id)
+            .map_err(|e| AppError::Startup(format!("序列化节点公钥：{e}")))?,
+        Dial::Addr(addr, _) => addr.id.to_string(),
+    };
+    let pins = deps.pins.as_ref().map(|store| (store, label.as_str()));
+
+    // 2. 端点：中继模式跟目标走；这一侧不接受入站连接。节点私钥给端点一
+    //    个跨重启的身份；读不出来换新了就记一句。
+    let node_key = deps.node_key;
     if node_key.replaced_unreadable {
         tracing::warn!("节点密钥读不出来，已换成新的：这台机器的身份变了");
     }
     let node = build_endpoint(&EndpointConfig {
-        relay: relay_mode_for(&ticket),
+        relay,
         bind: None,
         accept: false,
         secret_key: Some(node_key.key),
@@ -403,40 +649,61 @@ async fn flow(
     .await
     .map_err(|e| AppError::Startup(format!("建立端点：{e}")))?;
 
-    // 4. t0 紧贴连接——FIRST_FRAME 的起点与基准的 first_frame_ms 一致。
+    // 3. t0 紧贴连接——FIRST_FRAME 的起点与基准的 first_frame_ms 一致。
     let t0 = monotonic_ns();
     let capabilities = Capabilities {
         codecs: vec![Codec::H264.as_u8()],
         max_width: 3840,
         max_height: 2160,
     };
-    // 5. 连接换成“先问再信”：被控端出示的公钥与 pin 记录不符时
+    // 4. 连接换“先问再信”：被控端出示的公钥与 pin 记录不符时
     //    （IdentityChanged），connect_trusting_new_key 把两个公钥摆到窗口的
     //    模态告警里等人回答（60 s）——“信任并连接”把新公钥记进 pin 再连
-    //    一次；“取消”、超时、`--no-pin` 都原样返回错误。申请的权限来自
-    //    命令行（opts.permission）；对方确认授权时状态行先说一声。
+    //    一次；“取消”、超时、`--no-pin` 都原样返回错误。对方确认授权时
+    //    状态行先说一声。
     let authorizing = |window: &StreamWindowHandle| {
         let window = window.clone();
         move || window.set_status("对方正在确认授权…".into())
     };
     let outcome = connect_trusting_new_key(
         || {
-            let (node, ticket, caps, window) = (
+            let (node, dial, caps, window, permission) = (
                 node.clone(),
-                ticket.clone(),
+                dial.clone(),
                 capabilities.clone(),
                 window.clone(),
+                opts.permission,
             );
             async move {
-                connect_controller_report(
-                    &node,
-                    &ticket,
-                    caps,
-                    opts.permission,
-                    pins,
-                    authorizing(&window),
-                )
-                .await
+                match &dial {
+                    Dial::Ticket(ticket) => {
+                        connect_controller_report(
+                            &node,
+                            ticket,
+                            caps,
+                            permission,
+                            pins,
+                            authorizing(&window),
+                        )
+                        .await
+                    }
+                    Dial::Addr(addr, password) => {
+                        let password = password
+                            .as_deref()
+                            .map(|code| PasswordInput::new(code.to_owned()));
+                        connect_controller_addr(
+                            &node,
+                            addr,
+                            caps,
+                            permission,
+                            pins,
+                            password.as_ref(),
+                            authorizing(&window),
+                            our_features(),
+                        )
+                        .await
+                    }
+                }
             }
         },
         pins,
@@ -451,28 +718,33 @@ async fn flow(
     window.set_pin_alert_text(Default::default());
     let session = match outcome {
         Ok(session) => session,
-        // 连接失败：状态行给用户看（IdentityChanged 会写出两个公钥，Busy 亦然），
-        // 窗口留 3 s，然后带错误退出。预建的解码器没人要了：句柄就地丢弃
-        // （分离线程自己结束时把产物一并销毁），退出不等它。
+        // 连接失败：状态行给用户看（IdentityChanged 会写出两个公钥，Busy
+        // 亦然）。子命令的窗口留 3 s 让人读完；主进程路径不阻塞主窗口，
+        // 状态留着等收场隐藏。预建的解码器没人要了：占位就地丢弃。
         Err(error) => {
             drop(decoder_build);
             window.set_status(error.to_string());
             tracing::warn!(error = %error, "连接被控端失败");
-            tokio::time::sleep(ERROR_WINDOW_STAY).await;
+            if !opts.in_process {
+                tokio::time::sleep(ERROR_WINDOW_STAY).await;
+            }
+            hide_stream_window(&window);
             return Err(AppError::Connect(error));
         }
     };
     let session = Arc::new(session);
     // 能不能控制看被控端给的，不看自己要的。
-    let control = session.permission() == yq_core::protocol::permission::CONTROL;
+    let control = session.permission() == permission::CONTROL;
     if !control {
         tracing::info!("只读会话：被控端只允许观看");
     }
-    // 裁决 R34：连接一建立就打印 `CONNECTED` 并立刻刷新（冒烟测试等这一行
-    // 确认建链，不猜固定宽限）；标准输出只承载协议行
-    // （TICKET / CONNECTED / FIRST_FRAME）。
-    println!("CONNECTED");
-    let _ = std::io::stdout().flush();
+    // 裁决 R34：连接一建立就打印 `CONNECTED` 并立刻刷新（冒烟测试等这一
+    // 行确认建链）。主进程路径不打印：标准输出是被控端的协议行
+    // （TICKET / …），混进 CONNECTED 会把两头的协议流都弄坏。
+    if !opts.in_process {
+        println!("CONNECTED");
+        let _ = std::io::stdout().flush();
+    }
 
     // 可控制会话开输入通道（Task 4 的 open_input 在核心里也拒绝只读会话，
     // 这里按 control 判断：只读会话从源头就没有输入流）。`input` 原件留给
@@ -488,54 +760,11 @@ async fn flow(
         None
     };
 
-    // 按协商出的编码尺寸调整窗口，建解码器和 presenter，启动接收管线。
-    let welcome = session.welcome();
-    let (width, height) = (welcome.width, welcome.height);
-    window.set_physical_size(width as u32, height as u32);
-    // 解码器：预建可用（协商出的就是 H.264）就直接取预建线程的产物——那
-    // 是 launch 时就开建的构建，正常此刻早已完成；join 是阻塞调用，丢给
-    // blocking 线程并限时 [`UI_START_TIMEOUT`]，限时内没完成按启动失败交
-    // 回。线程 panic 也是错误，不是 unwrap。不可用（其他编解码器）就按协
-    // 商出的编解码器和尺寸现建（与从前一样），预建句柄就地丢弃。
-    let decoder = if can_reuse_prebuilt(welcome.codec) {
-        let joined = tokio::time::timeout(
-            UI_START_TIMEOUT,
-            tokio::task::spawn_blocking(move || decoder_build.join()),
-        )
-        .await;
-        match joined {
-            // 线程按时结束且构建成功。
-            Ok(Ok(Ok(Ok(decoder)))) => decoder,
-            // 线程按时结束但构建失败。
-            Ok(Ok(Ok(Err(e)))) => return Err(AppError::Startup(format!("解码器预建：{e}"))),
-            // 预建线程 panic 了。
-            Ok(Ok(Err(_))) => {
-                return Err(AppError::Startup("解码器预建线程 panic".into()));
-            }
-            // blocking 任务自己失败。
-            Ok(Err(e)) => return Err(AppError::Startup(format!("解码器预建任务：{e}"))),
-            // 限时内没建完：按启动失败交回（限时放弃后 blocking 任务继续
-            // 等，其结果随后被丢弃；进程退出时线程随之结束）。
-            Err(_) => {
-                return Err(AppError::Startup(format!(
-                    "解码器预建没有在 {} s 内完成",
-                    UI_START_TIMEOUT.as_secs()
-                )));
-            }
-        }
-    } else {
-        drop(decoder_build);
-        controller_decoder_on(&gpu, welcome.codec, width, height)?
-    };
-    let presenter = SlintPresenter::new(&gpu, device, queue, width as u32, height as u32, view)
-        .map_err(AppError::from)?;
-    let receiver = run_receiver(
-        Arc::clone(&session),
-        decoder,
-        presenter,
-        ReceiverConfig::default(),
-    )
-    .map_err(|e| AppError::Startup(format!("接收管线：{e}")))?;
+    // 5. 接收管线（注入的构造器：产品 = MF 解码器 + SlintPresenter；无头
+    //    测试 = 假上屏器）。会话句柄留在手里：下面的接线与 drive_receiver
+    //    还要用它（wait_closed、connection_info、剪贴板开关）。
+    drop(decoder_build);
+    let receiver = pipeline(Arc::clone(&session), gpu, handoff)?;
     // 连接成功后的状态行按权限写：只读会话明说。
     window.set_status(if control {
         "已连接，等待第一帧…".into()
@@ -613,10 +842,13 @@ async fn flow(
         });
     });
 
-    // 剪贴板同步，只在可控制会话里：本机剪贴板 ↔ 会话的三件套，然后把
-    // 开关打开（基线取在打开那一刻，并告诉被控端也开始同步）。
+    // 剪贴板同步，只在可控制会话里（且只在子进程路径）：本机剪贴板 ↔ 会
+    // 话的三件套，然后把开关打开。主进程路径（in_process）不起三件套——
+    // 主进程自己可能正开着被控端的剪贴板同步，一个进程里两套同步会把两台
+    // 机器的剪贴板搅在一起；无头测试也因此不碰本机剪贴板。远端开关的
+    // set_clipboard_sync 照发（那是对方的剪贴板）。
     let mut clipboard_tasks = Vec::new();
-    if control {
+    if control && !opts.in_process {
         let (outgoing_tx, outgoing_rx) = tokio::sync::mpsc::channel(16);
         let (incoming_tx, incoming_rx) = tokio::sync::mpsc::channel(16);
         clipboard_tasks.push(tokio::spawn(yq_core::clipboard::run_clipboard_sync(
@@ -670,11 +902,17 @@ async fn flow(
     {
         tracing::warn!("端点没有在 {} s 内关闭", TEARDOWN_BOUND.as_secs());
     }
+    // 主进程路径：会话收场就藏起串流窗口（主窗口还在，事件循环不退）。
+    if opts.in_process {
+        hide_stream_window(&window);
+    }
     match end {
         ReceiverEnd::FirstFrame(past_ms) => {
-            // 协议行只走标准输出，立刻刷新（冒烟测试在读它）。
-            println!("FIRST_FRAME {past_ms:.3}");
-            let _ = std::io::stdout().flush();
+            if !opts.in_process {
+                // 协议行只走标准输出，立刻刷新（冒烟测试在读它）。
+                println!("FIRST_FRAME {past_ms:.3}");
+                let _ = std::io::stdout().flush();
+            }
             Ok(())
         }
         ReceiverEnd::UiGone => Ok(()),
@@ -684,6 +922,26 @@ async fn flow(
         ReceiverEnd::ConnectionEnded => Ok(()),
         ReceiverEnd::Failed(reason) => Err(AppError::Stream(reason)),
     }
+}
+
+/// 拨号目标（内部）：票据（`connect_controller_report`）或目录地址
+/// （`connect_controller_addr`）。验证码以明文字符串随行（克隆要用——
+/// connect_trusting_new_key 的“信任并连接”会再拨一次），进
+/// `PasswordInput` 的那一刻才开始存在为载体。
+#[derive(Clone)]
+enum Dial {
+    Ticket(Ticket),
+    Addr(iroh::EndpointAddr, Option<String>),
+}
+
+/// 把串流窗口藏起来（主进程路径的会话收场；跨线程派发，窗口已丢时无事
+/// 可做——with_component 的既有行为）。
+fn hide_stream_window(window: &StreamWindowHandle) {
+    window.with_component(|ui| {
+        if let Err(error) = ui.hide() {
+            tracing::warn!(error = %error, "串流窗口藏不起来");
+        }
+    });
 }
 
 /// 会话的输入通道和窗口回调交给 `drive_receiver` 的东西。
@@ -911,17 +1169,15 @@ fn panel_numbers(snapshot: &ReceiverSnapshot, info: &ConnectionInfo) -> PanelNum
     }
 }
 
-/// 界面线程上建串流窗口：画面 640×360、“连接中…”、显示，先接好窗口按钮
-/// 和公钥告警的按钮（告警可能在连接阶段就弹出来，所以要在交回句柄之前
-/// 接好），
-/// 然后在窗口上创建 [`VideoView`]（渲染通知每窗口只能注册一次，
-/// `slint::Window` 只在界面线程有效），把设备/队列克隆和视图一起交回
-/// 所有者线程。
-fn build_ui(
-    globals: &UiGlobals,
-    ui_tx: std::sync::mpsc::Sender<UiHandoff>,
+/// 在当前线程上就地建串流窗口并接好窗口按钮、公钥告警按钮与 [`VideoView`]
+/// （Task 10 主窗口路径的启动半边，裁决 R-2A-8：本函数必须在界面线程上调
+/// 用——Slint 的窗口是线程亲和的；`controller` 子命令经由 [`build_ui`] 走
+/// 同一段代码）。返回交接包：窗口句柄、本线程的 wgpu 设备/队列克隆与视图。
+pub(crate) fn open_stream_window(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
     answer_tx: tokio::sync::mpsc::UnboundedSender<PinAnswer>,
-) -> Result<Box<dyn UiHandle>, String> {
+) -> Result<UiHandoff, String> {
     let window = StreamWindowHandle::new().map_err(|e| format!("创建串流窗口失败：{e}"))?;
     // 画面 640×360；窗口化时 set_physical_size 自己把标题条的高度加上。
     window.set_physical_size(640, 360);
@@ -931,7 +1187,9 @@ fn build_ui(
         .map_err(|e| format!("显示串流窗口失败：{e}"))?;
 
     // 无边框窗口的三个窗口按钮（S2 的标题条）：最小化、最大化/还原、关闭
-    // （关 = 隐藏窗口：最后一个窗口隐藏后事件循环结束，与从前原生 X 一致）。
+    // （关 = 隐藏窗口；controller_flow 的接线随后会覆盖本回调，把「关闭」
+    // 也当作断开——子进程路径里隐藏即事件循环结束，主进程路径里由断开把
+    // 流程收干净）。
     let weak = window.component();
     window.on_minimize(move || {
         if let Some(ui) = weak.upgrade() {
@@ -992,18 +1250,30 @@ fn build_ui(
         .ok_or_else(|| "串流窗口组件已被丢弃".to_string())?;
     let view = VideoView::new(component.window(), show_frame, set_stats);
 
+    Ok(UiHandoff {
+        window,
+        device: device.clone(),
+        queue: queue.clone(),
+        view: Box::new(view),
+    })
+}
+
+/// 界面线程上建串流窗口（子命令路径）： [`open_stream_window`] 的窗口半
+/// 边 + 「收尾时先藏窗口」的界面句柄 + 把交接包交回所有者线程。
+fn build_ui(
+    globals: &UiGlobals,
+    ui_tx: std::sync::mpsc::Sender<UiHandoff>,
+    answer_tx: tokio::sync::mpsc::UnboundedSender<PinAnswer>,
+) -> Result<Box<dyn UiHandle>, String> {
+    let handoff = open_stream_window(&globals.device, &globals.queue, answer_tx)?;
+    let window = handoff.window.clone();
     let weak = window.component();
     let hide = std::sync::Arc::new(move || {
         if let Some(ui) = weak.upgrade() {
             let _ = ui.hide();
         }
     });
-    let _ = ui_tx.send(UiHandoff {
-        window,
-        device: globals.device.clone(),
-        queue: globals.queue.clone(),
-        view: Box::new(view),
-    });
+    let _ = ui_tx.send(handoff);
     Ok(Box::new(HideStreamWindowOnShutdown { hide }))
 }
 

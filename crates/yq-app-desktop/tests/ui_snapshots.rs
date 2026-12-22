@@ -268,51 +268,46 @@ fn the_hint_bar_wraps_the_long_hint() {
     });
 }
 
-/// 连接的一次只许一个要有出口：主控端子进程收场（好票坏票都算）后，看护
+/// 连接的一次只许一个要有出口：连接流程收场（成功与失败都算）后，收尾
 /// 路径放行旗子，并把仍挂着的「已发起」提示清掉；不是那句话的提示不动。
-/// 等待用一个一闪而过的真进程（cmd /C exit——本规则的禁令是应用与窗口，
-/// 不是这种占位）。跑在界面线程上：等待一个已退出的进程是毫秒级的事。
+/// Task 10 起连接在主进程里跑（裁决 R-2A-8），旧的子进程看护由
+/// `finish_connect_flight` 替代——这段测试钉的是新形状：不跑流程，直接
+/// 验证收尾函数对旗、标记与提示的三件事。跑在界面线程上：dispatch 在本
+/// 线程就地执行，等待是毫秒级的事。
 #[test]
-fn the_connect_flight_releases_when_the_controller_child_is_gone() {
+fn the_connect_flight_releases_when_the_connection_ends() {
     on_ui_thread(|| {
         let (handle, _window) = assist_window();
         let flight = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let controlling = std::sync::Arc::new(std::sync::Mutex::new(Some("123456789".to_string())));
 
-        // 提示还挂着「已发起」：子进程收场 → 旗放行 + 提示清空。
+        // 提示还挂着「已发起」：流程收场 → 旗放行 + controlled 标记清掉 +
+        // 提示清空。
         handle.set_assist_hint(yq_app_desktop::controlled::CONNECT_BUSY_HINT.into());
-        let child = std::process::Command::new("cmd")
-            .args(["/C", "exit", "0"])
-            .spawn()
-            .expect("spawn placeholder child");
-        yq_app_desktop::controlled::watch_controller_child(
-            child,
-            handle.clone(),
-            std::sync::Arc::clone(&flight),
-            yq_app_desktop::controlled::CONNECT_BUSY_HINT,
-        );
+        yq_app_desktop::controlled::finish_connect_flight(&flight, &controlling, &handle, true);
         assert!(
             !flight.load(std::sync::atomic::Ordering::Acquire),
-            "子进程退出了，single-flight 旗还没有放行"
+            "连接收场了，single-flight 旗还没有放行"
+        );
+        assert!(
+            controlling.lock().expect("window alive").is_none(),
+            "目录会话的 controlled 标记在收场后还在"
         );
         let hint = handle
             .component()
             .upgrade()
             .expect("window alive")
             .get_assist_hint();
-        assert_eq!(hint, "", "「已发起」提示在子进程收场后还在");
+        assert_eq!(hint, "", "「已发起」提示在连接收场后还在");
 
         // 别的提示不归这条连接管：旗照常放行，提示原样。
         handle.set_assist_hint("别的提示".into());
         let flight_two = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let child = std::process::Command::new("cmd")
-            .args(["/C", "exit", "0"])
-            .spawn()
-            .expect("spawn placeholder child");
-        yq_app_desktop::controlled::watch_controller_child(
-            child,
-            handle.clone(),
-            std::sync::Arc::clone(&flight_two),
-            yq_app_desktop::controlled::CONNECT_BUSY_HINT,
+        yq_app_desktop::controlled::finish_connect_flight(
+            &flight_two,
+            &controlling,
+            &handle,
+            false,
         );
         assert!(!flight_two.load(std::sync::atomic::Ordering::Acquire));
         let hint = handle
@@ -320,7 +315,7 @@ fn the_connect_flight_releases_when_the_controller_child_is_gone() {
             .upgrade()
             .expect("window alive")
             .get_assist_hint();
-        assert_eq!(hint, "别的提示", "看护路径动到了别人的提示");
+        assert_eq!(hint, "别的提示", "收尾路径动到了别人的提示");
     });
 }
 

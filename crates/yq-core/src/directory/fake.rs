@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -53,13 +54,22 @@ fn unix_ms() -> u64 {
 
 pub struct FakeDirectory {
     state: Mutex<FakeState>,
+    /// How many times `publish` was called (the heartbeat tests count ticks
+    /// through it; Task 10's `presence_publishes_on_addr_change`).
+    publish_calls: AtomicUsize,
 }
 
 impl FakeDirectory {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(FakeState::default()),
+            publish_calls: AtomicUsize::new(0),
         }
+    }
+
+    /// How many times `publish` was called so far.
+    pub fn publish_count(&self) -> usize {
+        self.publish_calls.load(Ordering::SeqCst)
     }
 
     /// Configures the relay address the fake hands out (unset: `relay` reads
@@ -163,6 +173,7 @@ impl FakeDirectory {
     }
 
     fn publish_sync(&self, secret: &SecretKey, addr: &EndpointAddr) -> Result<(), DirectoryError> {
+        self.publish_calls.fetch_add(1, Ordering::SeqCst);
         let key = secret.public().to_string();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(entry) = state.devices.get_mut(&key) else {
