@@ -857,13 +857,18 @@ mod tests {
 
     #[test]
     fn the_wait_re_targets_when_an_earlier_release_joins() {
-        // The queue's head sits 60 ms out; 10 ms in, a packet joins with a
-        // 20 ms release.  The wait must come back at the earlier time, not
-        // hold the packet to the target it started with.
+        // The queue's head sits 600 ms out; 100 ms in, a packet joins with a
+        // 200 ms release.  The wait must come back at the earlier time, not
+        // hold the packet to the target it started with.  The times are the
+        // original 60/20/10 ms scaled tenfold: the mechanism under test is
+        // identical, and the loaded machine's scheduling noise (thread
+        // wake-ups, the 1 ms slices, the send landing late) stays an order
+        // of magnitude under the margins, where at the original scale it
+        // could exceed the 45 ms ceiling by itself.
         let (tx, rx) = std::sync::mpsc::channel::<Instant>();
         let started = Instant::now();
-        let late = started + Duration::from_millis(60);
-        let early = started + Duration::from_millis(20);
+        let late = started + Duration::from_millis(600);
+        let early = started + Duration::from_millis(200);
         let waiter = std::thread::spawn(move || {
             let mut head = late;
             wait_until(|| {
@@ -874,20 +879,25 @@ mod tests {
             });
             started.elapsed()
         });
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(100));
         tx.send(early).expect("the waiter is still there");
         let waited = waiter.join().expect("the waiter did not panic");
-        assert!(waited >= Duration::from_millis(18), "{waited:?}");
-        assert!(waited < Duration::from_millis(45), "{waited:?}");
+        assert!(waited >= Duration::from_millis(180), "{waited:?}");
+        // Held to the head would be >= 600 ms: any return below 550 proves
+        // the wait took the joiner's earlier release.
+        assert!(waited < Duration::from_millis(550), "{waited:?}");
     }
 
     #[test]
     fn a_packet_joined_behind_a_later_head_is_not_held_to_the_head() {
         // Seed 3 draws the opening this test needs (SplitMix64 is fixed):
-        // sent 1 ms apart, more than ten of the first 39 packets after the
-        // first draw a release at least 15 ms before the first packet's - a
-        // wait that stays on its first target holds them back to the head's
-        // release instead of theirs.
+        // more than ten of the packets after the first draw a release at
+        // least 15 ms before the first packet's - a wait that stays on its
+        // first target holds them back to the head's release instead of
+        // theirs.  The sends go back to back, without pacing: the draws are
+        // what the seed fixes, and the original 1 ms spacing stretched under
+        // machine load until every later release sat past the head's and the
+        // opening was gone - a premise only the machine's speed decided.
         let profile = Profile {
             delay: Duration::from_millis(15),
             jitter: Duration::from_millis(30),
@@ -927,10 +937,12 @@ mod tests {
             out_times
         });
 
-        // Send at 1 ms spacing and record each packet's own release time as
-        // the link decides it.  The delivery thread is under test here, so
-        // the sends go through the same lock it uses.
-        let started = Instant::now();
+        // Send back to back and record each packet's own release time as the
+        // link decides it.  The delivery thread is under test here, so the
+        // sends go through the same lock it uses.  admit and hold share one
+        // lock hold, so a release is never older than its packet's arrival
+        // and the delivery lateness checked below stays the delivery
+        // thread's own, however much the send loop itself is delayed.
         let mut releases = Vec::new();
         for i in 0..packets {
             let now = Instant::now();
@@ -949,18 +961,17 @@ mod tests {
                 release
             };
             releases.push(release);
-            let next = started + Duration::from_millis(i as u64 + 1);
-            std::thread::sleep(next.saturating_duration_since(Instant::now()));
         }
         let head = releases[0];
-        let joiners = releases[1..40]
+        let joiners = releases[1..]
             .iter()
             .filter(|r| **r <= head - Duration::from_millis(15))
             .count();
         assert!(
             joiners >= 10,
             "the seed did not draw the head-heavy opening this test needs: \
-             only {joiners} of the 39 join at least 15 ms early"
+             only {joiners} of the {} packets after the first join at least 15 ms early",
+            releases.len() - 1
         );
 
         // The sampler joined: every packet is in its inbox.  The counts hold

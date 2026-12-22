@@ -1047,12 +1047,15 @@ async fn snapshot_carries_stage_medians_and_bitrate() {
 
 /// 断流在接收端计一次冻结（M4 的口径：相邻两次上屏的间隔超过阈值，冻结
 /// 时长记整个间隔）：250ms 的断流报出一次冻结，之后的第二次（350ms）继续
-/// 计入——计数不会停。测试里读快照必须插在第二次断流的静默中：断流之间
-/// 的任何长等待本身就是一个新的上屏间隔，会被计成多余的冻结。每一帧都带
-/// 关键帧标志：容量 1 的槽在机器忙时有挤帧竞态，被挤掉的帧记断点、让后面
-/// 的 P 帧全部跳过——全是关键帧时下一帧立刻重新同步，上屏节奏不受影响。
-/// 阈值的下限是 50ms，调试构建里发送与解码的调度延迟有几十 ms，带的宽裕
-/// 量按实测（250ms 的间隔量出 266-282ms）放大。
+/// 计入——计数不会停。快照由报告任务每 100ms 折叠一次，冻结要等断流闭合
+/// 后的那次上屏才会被记进计量器：忙机器上报告拍会迟到，所以两次读快照都
+/// 改成限时轮询（等折叠落进快照为止，上限 10s），第一次轮询整个发生在第
+/// 二次断流的静默里（不发帧），断流之间不留会自成第三个间隔的等待；轮询
+/// 拉长的断流 2 的跨度实际量出来，最长间隔的上界跟着它走，不再用固定窗。
+/// 每一帧都带关键帧标志：容量 1 的槽在机器忙时有挤帧竞态，被挤掉的帧记
+/// 断点、让后面的 P 帧全部跳过——全是关键帧时下一帧立刻重新同步，上屏
+/// 节奏不受影响。阈值的下限是 50ms，调试构建里发送与解码的调度延迟有
+/// 几十 ms，带的宽裕量按实测（250ms 的间隔量出 266-282ms）放大。
 #[tokio::test]
 async fn a_stall_in_the_stream_counts_as_a_freeze() {
     let (remote, session) = connected_pair().await;
@@ -1077,49 +1080,87 @@ async fn a_stall_in_the_stream_counts_as_a_freeze() {
         send(&remote, seq, true).await;
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    // 第二次断流开始；第一个冻结的折叠发生在断流 1 闭合后的第一个报告拍
-    // 上，此刻必然已在快照里——在静默中段读快照，恰好看"报一次冻结"
+    // 第二次断流开始；第一个冻结的折叠发生在断流 1 闭合后的那次上屏之后
+    // 的第一个报告拍上，忙机器上那一拍会迟到——在限时内轮询快照等它落进
+    // 来。轮询期间断流 2 保持静默（不发帧），折叠到 1 之后才闭合断流 2。
+    let stall2_opened = Instant::now();
     tokio::time::sleep(Duration::from_millis(350)).await;
-    let snap = receiver.snapshot.borrow().clone();
-    println!(
-        "mid second stall: freeze {:?}, longest_gap {} ms, presented {}",
-        snap.freeze,
-        snap.longest_gap_ns / 1_000_000,
-        snap.presented
-    );
-    assert_eq!(
-        snap.freeze.freeze_count, 1,
-        "exactly the 250ms stall counts: {:?}",
-        snap.freeze
-    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let snap = receiver.snapshot.borrow().clone();
+        if snap.freeze.freeze_count >= 1 {
+            assert_eq!(
+                snap.freeze.freeze_count, 1,
+                "exactly the 250ms stall counts: {:?}",
+                snap.freeze
+            );
+            assert!(
+                (230..=700).contains(&snap.freeze.frozen_ms),
+                "the whole gap counts as frozen time: {:?}",
+                snap.freeze
+            );
+            assert!(
+                (230..=700).contains(&(snap.longest_gap_ns / 1_000_000)),
+                "longest_gap_ns = {}",
+                snap.longest_gap_ns
+            );
+            println!(
+                "first fold seen mid second stall: freeze {:?}, longest_gap {} ms, presented {}",
+                snap.freeze,
+                snap.longest_gap_ns / 1_000_000,
+                snap.presented
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the 250ms stall's freeze never reached the snapshot within 10s: {:?}",
+            snap.freeze
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // 断流 2 闭合：计数继续到 2，最长的间隔跟着更新。轮询和断流期间的调度
+    // 会拉长断流 2 的实际跨度，最长间隔的上界跟着实测的跨度与帧 41 呈现的
+    // 等待走——固定的 900ms 上窗在拉长的断流下会假失败；下界仍然钉住
+    // “350ms 的断流要计入最长间隔”。
+    send(&remote, 41, true).await;
+    let sent41_at = Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let snap = loop {
+        let snap = receiver.snapshot.borrow().clone();
+        if snap.freeze.freeze_count >= 2 {
+            assert_eq!(
+                snap.freeze.freeze_count, 2,
+                "the meter must keep counting after the first freeze: {:?}",
+                snap.freeze
+            );
+            println!(
+                "after second stall closed: freeze {:?}, longest_gap {} ms, presented {}",
+                snap.freeze,
+                snap.longest_gap_ns / 1_000_000,
+                snap.presented
+            );
+            break snap;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the second stall's freeze never reached the snapshot within 10s: {:?}",
+            snap.freeze
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let longest_ms = snap.longest_gap_ns / 1_000_000;
+    let stall2_span_ms = stall2_opened.elapsed().as_millis() as u64;
+    let waited41_ms = sent41_at.elapsed().as_millis() as u64;
     assert!(
-        (230..=700).contains(&snap.freeze.frozen_ms),
-        "the whole gap counts as frozen time: {:?}",
-        snap.freeze
-    );
-    assert!(
-        (230..=700).contains(&(snap.longest_gap_ns / 1_000_000)),
-        "longest_gap_ns = {}",
+        longest_ms >= 320,
+        "longest_gap_ns = {} must track the 350ms stall",
         snap.longest_gap_ns
     );
-    // 断流 2 闭合：计数继续到 2，最长的间隔跟着更新
-    send(&remote, 41, true).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let snap = receiver.snapshot.borrow().clone();
-    println!(
-        "after second stall closed: freeze {:?}, longest_gap {} ms, presented {}",
-        snap.freeze,
-        snap.longest_gap_ns / 1_000_000,
-        snap.presented
-    );
-    assert_eq!(
-        snap.freeze.freeze_count, 2,
-        "the meter must keep counting after the first freeze: {:?}",
-        snap.freeze
-    );
     assert!(
-        (320..=900).contains(&(snap.longest_gap_ns / 1_000_000)),
-        "longest_gap_ns = {} must track the 350ms stall",
+        longest_ms <= stall2_span_ms + waited41_ms + 400,
+        "longest_gap_ns = {} exceeds the second stall's real span \
+         {stall2_span_ms} ms plus the {waited41_ms} ms it took its presentation to show",
         snap.longest_gap_ns
     );
     assert!(
