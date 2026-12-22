@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
 use yq_core::protocol::{
-    Capabilities, ControlMessage, DisplayInfo, FEATURE_AUDIO, FEATURE_FILE_TRANSFER,
-    FEATURE_MULTI_DISPLAY, FLAG_KEYFRAME, FrameHeader, PROTOCOL_VERSION, ReceiverReport,
-    encode_control, permission,
+    AUDIO_CODEC_OPUS, AudioFormat, Capabilities, ControlMessage, DisplayEntry, DisplayInfo,
+    FEATURE_AUDIO, FEATURE_FILE_TRANSFER, FEATURE_MULTI_DISPLAY, FLAG_KEYFRAME, FrameHeader,
+    PROTOCOL_VERSION, ReceiverReport, encode_control, permission,
 };
 
 #[test]
@@ -52,7 +52,7 @@ fn control_messages_match_their_snapshots() {
         width: 1920,
         height: 1080,
     };
-    let cases: [(&str, ControlMessage); 7] = [
+    let cases: [(&str, ControlMessage); 14] = [
         // 版本 1 的 Hello 留着：它钉住"版本 1 的对端被拒绝"的测试用的就是这些字节。
         (
             "hello_v1.bin",
@@ -103,6 +103,65 @@ fn control_messages_match_their_snapshots() {
             "features_v1.bin",
             ControlMessage::Features {
                 flags: FEATURE_FILE_TRANSFER | FEATURE_AUDIO | FEATURE_MULTI_DISPLAY,
+            },
+        ),
+        // 计划 2C：显示器与音频。七个变体按追加顺序钉死；合并时控制者按
+        // 2A→2B→2C 重出全部快照。
+        (
+            "display_list_v1.bin",
+            ControlMessage::DisplayList {
+                displays: vec![DisplayEntry {
+                    info: DisplayInfo {
+                        display_id: 0,
+                        width: 3072,
+                        height: 1920,
+                    },
+                    name: "Display 0".into(),
+                    x: 0,
+                    y: 0,
+                    refresh_mhz: 60_000,
+                    scale_permille: 1500,
+                }],
+            },
+        ),
+        (
+            "select_display_v1.bin",
+            ControlMessage::SelectDisplay { display_id: 1 },
+        ),
+        (
+            "display_switched_v1.bin",
+            ControlMessage::DisplaySwitched {
+                display_id: 1,
+                width: 1920,
+                height: 1080,
+            },
+        ),
+        (
+            "audio_request_v1.bin",
+            ControlMessage::AudioRequest { on: true },
+        ),
+        (
+            "audio_started_v1.bin",
+            ControlMessage::AudioStarted {
+                format: AudioFormat {
+                    sample_rate: 48_000,
+                    channels: 2,
+                    frame_ms: 20,
+                    codec: AUDIO_CODEC_OPUS,
+                },
+            },
+        ),
+        (
+            "audio_refused_v1.bin",
+            ControlMessage::AudioRefused {
+                reason: "audio capture unavailable".into(),
+            },
+        ),
+        (
+            "set_speaker_mute_v1.bin",
+            ControlMessage::SetSpeakerMute {
+                muted: true,
+                restore_on_end: true,
             },
         ),
     ];

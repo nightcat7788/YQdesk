@@ -11,10 +11,11 @@ use std::time::Instant;
 
 use iroh::SecretKey;
 use yq_core::protocol::{
-    CONTROL_MAX_LEN, ClipboardMessage, Codec, ControlMessage, FRAME_HEADER_LEN, FrameHeader,
-    InputEvent, InputKind, MouseButton, MoveDatagram, ReceiverReport, SenderStats,
-    decode_clipboard, decode_control, decode_input, decode_move_datagram, encode_clipboard,
-    encode_control, encode_input, encode_move_datagram, wire::decode,
+    AudioDatagram, CONTROL_MAX_LEN, ClipboardMessage, Codec, ControlMessage, FRAME_HEADER_LEN,
+    FrameHeader, InputEvent, InputKind, MouseButton, MoveDatagram, ReceiverReport, SenderStats,
+    decode_audio_datagram, decode_clipboard, decode_control, decode_input, decode_move_datagram,
+    encode_audio_datagram, encode_clipboard, encode_control, encode_input, encode_move_datagram,
+    wire::decode,
 };
 use yq_core::ticket::{TICKET_TTL, Ticket, new_ticket};
 
@@ -317,5 +318,49 @@ fn move_datagrams_take_any_bytes() {
             rng.mutate(&mut bytes);
         }
         let _ = decode_move_datagram(&bytes);
+    });
+}
+
+#[test]
+fn audio_datagrams_take_any_bytes() {
+    let honest = encode_audio_datagram(
+        0x0102_0304,
+        0x0102_0304_0506_0708,
+        &[0xAA; 8],
+        Some(&[0xBB; 8]),
+    )
+    .expect("a test datagram encodes");
+    assert_eq!(
+        decode_audio_datagram(&honest),
+        Some(AudioDatagram {
+            seq: 0x0102_0304,
+            t_ns: 0x0102_0304_0506_0708,
+            payload: vec![0xAA; 8],
+            prev: Some(vec![0xBB; 8]),
+        })
+    );
+    fuzz("decode_audio_datagram", 0x5951_0008, |rng| {
+        let mut bytes = match rng.below(4) {
+            0 => rng.bytes(60),
+            1 => honest.to_vec(),
+            2 => {
+                // A length field that lies: random len/dup_len bytes, the
+                // body unchanged — the total must still add up exactly.
+                let mut bytes = honest.to_vec();
+                bytes[13] = rng.byte();
+                bytes[14] = rng.byte();
+                bytes
+            }
+            _ => {
+                // A datagram of another kind: the marker byte is not ours.
+                let mut bytes = honest.to_vec();
+                bytes[0] = rng.byte();
+                bytes
+            }
+        };
+        if rng.below(2) == 0 {
+            rng.mutate(&mut bytes);
+        }
+        let _ = decode_audio_datagram(&bytes);
     });
 }
