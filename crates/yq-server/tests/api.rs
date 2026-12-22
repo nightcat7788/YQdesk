@@ -16,7 +16,7 @@ use yq_core::directory::{
     API_PREFIX, Directory, DirectoryError, HttpDirectory, REGISTRATION_CODE_HEADER, SignedHeaders,
     sign_headers,
 };
-use yq_server::{RelayOpts, RunningServer, ServerOpts, run_api};
+use yq_server::{RelayOpts, RunningServer, ServerError, ServerOpts, run_api};
 
 /// The suite's fixed throwaway registration code. It guards a database that
 /// lives in a temp dir for the length of one test.
@@ -379,6 +379,105 @@ async fn relay_url_is_handed_out_when_enabled() {
         assert_eq!(url, reported, "the directory hands out the relay's URL");
         // The handed-out port is the relay's real listener: its health
         // endpoint answers there.
+        let client = Client::builder()
+            .timeout(TEST_TIMEOUT)
+            .build()
+            .expect("client");
+        let health = client
+            .get(format!("{url}/healthz"))
+            .send()
+            .await
+            .expect("the relay must listen on the handed-out address");
+        assert_eq!(health.status().as_u16(), 200, "relay /healthz must answer");
+        server.shutdown().await;
+    })
+    .await;
+}
+
+/// Review SF-4a: a QUIC relay bind without a TLS certificate refuses to
+/// start (verification finding B2) — the typed `ServerError::Relay` surfaces
+/// from `run_api`, not a panic and not a hang, and the API never serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quic_relay_without_tls_refuses_to_start() {
+    in_timeout(async {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let error = run_api(ServerOpts {
+            http_bind: "127.0.0.1:0".parse().expect("bind address"),
+            db_path: dir.path().join("yq.sqlite"),
+            registration_code: Some(CODE.to_string()),
+            relay: Some(RelayOpts {
+                http_bind: Some("127.0.0.1:0".parse().expect("relay bind address")),
+                quic_bind: Some("127.0.0.1:0".parse().expect("quic bind address")),
+                public_host: Some("127.0.0.1".to_string()),
+            }),
+        })
+        .await
+        .err()
+        .expect("the server must refuse to start without a TLS certificate");
+        assert!(
+            matches!(error, ServerError::Relay(_)),
+            "the failure must be the typed relay error, got {error:?}"
+        );
+    })
+    .await;
+}
+
+/// Review SF-4b: with the relay off, the directory hands out no relay
+/// address — the route's `(None, None)` arm the replaced test used to query.
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_is_none_when_disabled() {
+    in_timeout(async {
+        let (server, base, _dir) = started(CODE).await;
+        let directory = HttpDirectory::new(&base, CODE).expect("client");
+        let secret = SecretKey::generate();
+        registered(&directory, &secret).await;
+        assert_eq!(directory.relay(&secret).await.expect("relay"), None);
+        server.shutdown().await;
+    })
+    .await;
+}
+
+/// Review SF-4b: with no public host configured, the relay address is built
+/// from each request's Host header (host part, request port stripped) and
+/// the relay's real port — the port is proven real by the relay's own
+/// `/healthz` answering on it. The handle reports no URL in this mode.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_public_host_the_address_follows_the_request_host() {
+    in_timeout(async {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (server, _printed) = run_api(ServerOpts {
+            http_bind: "127.0.0.1:0".parse().expect("bind address"),
+            db_path: dir.path().join("yq.sqlite"),
+            registration_code: Some(CODE.to_string()),
+            relay: Some(RelayOpts {
+                http_bind: Some("127.0.0.1:0".parse().expect("relay bind address")),
+                quic_bind: None,
+                public_host: None,
+            }),
+        })
+        .await
+        .expect("run_api with the relay");
+        let base = format!("http://{}", server.http_addr);
+        let directory = HttpDirectory::new(&base, CODE).expect("client");
+        let secret = SecretKey::generate();
+        registered(&directory, &secret).await;
+        let url = directory
+            .relay(&secret)
+            .await
+            .expect("relay reply")
+            .expect("a relay URL while the relay runs");
+        assert!(
+            url.starts_with("http://127.0.0.1:"),
+            "the loopback request's Host must name the relay: {url}"
+        );
+        assert_eq!(
+            server
+                .relay
+                .as_ref()
+                .and_then(|relay| relay.relay_url.clone()),
+            None,
+            "no public host: the handle carries no absolute URL"
+        );
         let client = Client::builder()
             .timeout(TEST_TIMEOUT)
             .build()

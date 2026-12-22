@@ -12,17 +12,26 @@
 # YQ_PUBLIC_HOST 是对外宣告的主机名（设备拿到的中继地址用它拼出
 # http://<主机>:<中继端口>）；留空时中继地址改由每个请求的 Host 头拼出，
 # 只适合回环/同机测试，见 crates/yq-server/deploy/README.md。
+#
+# 注意：下面的 ports: 把 8710/8711 发布在宿主机的所有网卡上，其中中继是
+# 不鉴权的明文 ws 入口——只想让反代当公网入口的操作者在宿主机防火墙关掉
+# 这两个端口的公网访问，详见 README。
 
 services:
   yq-server:
     build:
       context: ../../..
       dockerfile: crates/yq-server/deploy/Dockerfile
+    restart: unless-stopped
     volumes:
       - ./data:/data
     ports:
       - "8710:8710"
       - "8711:8711"
+    # 注册码：取消注释并在首次启动前设置；不设置则首跑生成一个、只在
+    # docker compose logs 里打印一次（错过即无法找回）。永不烘焙进镜像。
+    # environment:
+    #   YQ_SERVER_REGISTRATION_CODE: change-me-before-first-start
     command: --http 0.0.0.0:8710 --relay-http 0.0.0.0:8711 --public-host ${YQ_PUBLIC_HOST}
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8710/health"]
