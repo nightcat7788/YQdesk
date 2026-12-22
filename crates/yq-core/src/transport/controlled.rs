@@ -597,10 +597,10 @@ async fn accept_inner(
             }
         };
 
-    let (capabilities, requested, ladder_grant) = match verdict {
-        Verdict::Accept(capabilities, permission) => (capabilities, permission, None),
-        Verdict::Granted(capabilities, permission, granted) => {
-            (capabilities, permission, Some(granted))
+    let (capabilities, requested, ladder_grant, ladder_features) = match verdict {
+        Verdict::Accept(capabilities, permission) => (capabilities, permission, None, None),
+        Verdict::Granted(capabilities, permission, granted, features) => {
+            (capabilities, permission, Some(granted), features)
         }
         Verdict::Reject(reason) => return Ok(AcceptOutcome::Rejected(reason)),
         Verdict::Busy => return Ok(AcceptOutcome::Busy),
@@ -693,7 +693,12 @@ async fn accept_inner(
     let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE);
     let (broadcast_tx, _) = broadcast::channel(CONTROL_QUEUE);
     let refused = Arc::new(AtomicU64::new(0));
-    let peer_features = Arc::new(AtomicU64::new(0));
+    // Seeded with the announcement the proof loop consumed from the wire
+    // (ruling R-2A-16): a `Features` the challenge loop already read never
+    // reaches `read_task`, so the session's view starts from it. On every
+    // other rung nothing was consumed, the seed stays 0 and `read_task`
+    // records the in-flight announcement as before.
+    let peer_features = Arc::new(AtomicU64::new(ladder_features.unwrap_or(0)));
     tokio::spawn(read_task(
         recv,
         control_tx.clone(),
@@ -728,8 +733,11 @@ enum Verdict {
     Accept(Capabilities, u8),
     /// The ladder itself granted (the trusted list or a correct proof):
     /// `Welcome` goes out directly, with this grant and no `Authorizing`
-    /// before it. Carries (capabilities, requested, granted).
-    Granted(Capabilities, u8, u8),
+    /// before it. Carries (capabilities, requested, granted, and the peer's
+    /// `Features` flags the proof loop consumed from the wire, if any —
+    /// `read_task` will never see those, so `accept_inner` seeds the
+    /// session's view with them; ruling R-2A-16).
+    Granted(Capabilities, u8, u8, Option<u64>),
     Reject(RejectReason),
     Busy,
     Broken(AcceptError),
@@ -844,7 +852,9 @@ async fn auth_ladder(
 
     // Rung 1: the trusted list (the caller composes the session grace in).
     if let Some(wish) = (hooks.trusted)(&remote) {
-        return Verdict::Granted(capabilities, requested, clamp_grant(wish, requested));
+        // No announcement is consumed here — whatever the peer sent after
+        // its `Hello` still flies to `read_task`, which records it.
+        return Verdict::Granted(capabilities, requested, clamp_grant(wish, requested), None);
     }
 
     // Rung 2: a ticket token proves the pairing was once confirmed on this
@@ -862,6 +872,10 @@ async fn auth_ladder(
     // Rung 3: the password challenge, this same stream, bounded rounds.
     if let Some(password) = hooks.password.as_ref() {
         let mut attempts = 0u32;
+        // The peer's `Features` announcement travels right behind its
+        // `Hello`; the proof loop consumes it (ruling R-2A-16), so it is
+        // threaded out with the grant — the first one wins.
+        let mut announced: Option<u64> = None;
         loop {
             // A locked source is refused before any challenge is written —
             // and re-checked every round, so a lockout a previous answer
@@ -884,10 +898,11 @@ async fn auth_ladder(
             if let Err(e) = write_control(send, &challenge).await {
                 return Verdict::Broken(AcceptError::Transport(e.to_string()));
             }
-            let (client_nonce, proof) = match read_password_proof(recv).await {
+            let (client_nonce, proof, seen_features) = match read_password_proof(recv).await {
                 Ok(answer) => answer,
                 Err(e) => return Verdict::Broken(e),
             };
+            announced = announced.or(seen_features);
             attempts += 1;
             match password.verify(&remote, &nonce, &client_nonce, &proof) {
                 Ok(()) => {
@@ -897,7 +912,7 @@ async fn auth_ladder(
                     // view-only (review round 1, Required 1 — the plan's
                     // `min(requested, CONTROL)` shorthand meant this clamp).
                     let granted = clamp_grant(permission::CONTROL, requested);
-                    return Verdict::Granted(capabilities, requested, granted);
+                    return Verdict::Granted(capabilities, requested, granted, announced);
                 }
                 Err(PasswordAttemptError::Locked(_)) => {
                     reply_and_close(conn, send, &rejected(RejectReason::Unauthorized)).await;
@@ -922,17 +937,28 @@ async fn auth_ladder(
 
 /// Reads messages until a `PasswordProof` arrives. Non-proof messages are
 /// skipped — `Unknown` bodies (a newer peer's messages) and decodable ones
-/// this rung does not consume (the controller's `Features` announcement is
-/// already in flight right behind its `Hello`) — up to
-/// [`MAX_UNKNOWN_HELLOS`] in total, the same bound the Hello loop uses.
-async fn read_password_proof(recv: &mut RecvStream) -> Result<([u8; 16], [u8; 32]), AcceptError> {
+/// this rung does not consume — up to [`MAX_UNKNOWN_HELLOS`] in total, the
+/// same bound the Hello loop uses. The one exception is the peer's
+/// `Features` announcement: the controller writes it right behind its
+/// `Hello`, so on this rung it is already in flight and would otherwise
+/// never reach `read_task` — the first one is recorded and returned, so the
+/// accepted session still sees what the peer speaks (ruling R-2A-16); any
+/// further `Features` counts against the bound like the rest, and the
+/// first wins.
+async fn read_password_proof(
+    recv: &mut RecvStream,
+) -> Result<([u8; 16], [u8; 32], Option<u64>), AcceptError> {
     let mut skipped = 0u32;
+    let mut features = None;
     loop {
         match read_control(recv).await {
             Ok(ControlMessage::PasswordProof {
                 client_nonce,
                 proof,
-            }) => return Ok((client_nonce, proof)),
+            }) => return Ok((client_nonce, proof, features)),
+            Ok(ControlMessage::Features { flags }) if features.is_none() => {
+                features = Some(flags);
+            }
             Ok(_) | Err(ControlReadError::Unknown) => {
                 skipped += 1;
                 if skipped > MAX_UNKNOWN_HELLOS {

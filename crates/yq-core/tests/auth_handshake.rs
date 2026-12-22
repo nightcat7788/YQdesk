@@ -34,8 +34,8 @@ use iroh::endpoint::{Connection, RecvStream, SendStream};
 use yq_core::auth::{PasswordRecord, compute_proof, proof_key, verify_proof};
 use yq_core::pin::{PinCheck, PinStore};
 use yq_core::protocol::{
-    ALPN, Capabilities, Codec, ControlMessage, DisplayInfo, PROTOCOL_VERSION, RejectReason,
-    permission, read_control, write_control,
+    ALPN, Capabilities, Codec, ControlMessage, DisplayInfo, FEATURE_AUDIO, FEATURE_FILE_TRANSFER,
+    PROTOCOL_VERSION, RejectReason, permission, read_control, write_control,
 };
 use yq_core::transport::controlled::{
     AcceptError, AcceptOutcome, AuthHooks, AuthorizerBoxed, ConnectRequest, Decision,
@@ -345,7 +345,7 @@ async fn a_trusted_peer_is_welcomed_without_prompt_or_challenge() {
 
 #[tokio::test]
 async fn a_correct_proof_is_welcomed() {
-    tokio::time::timeout(TEST_BOUND, async {
+    tokio::time::timeout(ARGON_BOUND, async {
         let (controlled, peer) = build_ends().await;
         let peer_id = peer.addr.id;
         let password: Arc<dyn PasswordVerifier> = Arc::new(TestVerifier {
@@ -411,12 +411,12 @@ async fn a_correct_proof_is_welcomed() {
         ));
     })
     .await
-    .expect("the correct-proof test did not finish within 5s");
+    .expect("the correct-proof test did not finish within 30s");
 }
 
 #[tokio::test]
 async fn a_wrong_proof_gets_three_challenges_then_reject() {
-    tokio::time::timeout(TEST_BOUND, async {
+    tokio::time::timeout(ARGON_BOUND, async {
         let (controlled, peer) = build_ends().await;
         let hooks = AuthHooks {
             trusted: never_trusted(),
@@ -469,12 +469,12 @@ async fn a_wrong_proof_gets_three_challenges_then_reject() {
         ));
     })
     .await
-    .expect("the wrong-proof test did not finish within 5s");
+    .expect("the wrong-proof test did not finish within 30s");
 }
 
 #[tokio::test]
 async fn a_replayed_proof_is_wrong() {
-    tokio::time::timeout(TEST_BOUND, async {
+    tokio::time::timeout(ARGON_BOUND, async {
         let (controlled, peer) = build_ends().await;
         let peer_id = peer.addr.id;
         let password: Arc<dyn PasswordVerifier> = Arc::new(TestVerifier {
@@ -553,7 +553,7 @@ async fn a_replayed_proof_is_wrong() {
         ));
     })
     .await
-    .expect("the replay test did not finish within 5s");
+    .expect("the replay test did not finish within 30s");
 }
 
 #[tokio::test]
@@ -740,7 +740,7 @@ async fn the_announced_features_reach_the_bare_peer() {
 
 #[tokio::test]
 async fn an_unknown_permission_byte_with_a_proof_is_view_only() {
-    tokio::time::timeout(TEST_BOUND, async {
+    tokio::time::timeout(ARGON_BOUND, async {
         let (controlled, peer) = build_ends().await;
         let peer_id = peer.addr.id;
         let hooks = AuthHooks {
@@ -780,7 +780,7 @@ async fn an_unknown_permission_byte_with_a_proof_is_view_only() {
         assert_eq!(session.granted(), permission::VIEW);
     })
     .await
-    .expect("the byte-200 test did not finish within 5s");
+    .expect("the byte-200 test did not finish within 30s");
 }
 
 #[tokio::test]
@@ -1216,4 +1216,108 @@ fn the_password_input_debug_redacts() {
         "the code leaked into Debug output: {text}"
     );
     assert!(text.contains("<redacted>"), "Debug must redact: {text}");
+}
+
+#[tokio::test]
+async fn a_password_session_sees_the_peers_features() {
+    tokio::time::timeout(ARGON_BOUND, async {
+        let (controlled, peer) = build_ends().await;
+        let peer_id = peer.addr.id;
+        let hooks = AuthHooks {
+            trusted: never_trusted(),
+            password: Some(Arc::new(TestVerifier {
+                salt: SALT,
+                code: CODE,
+                controlled: controlled.addr.id,
+                locked: None,
+            })),
+            prompt: None,
+        };
+        let accept = spawn_accept(&controlled, TicketTokens::default(), hooks, 0);
+        let (_conn, mut send, mut recv) = dial_and_open(&controlled, &peer).await;
+        say_hello(&mut send, ZERO_TOKEN, permission::CONTROL).await;
+        // The controller announces right behind its `Hello` (the
+        // foundation's placement); the proof rung consumes that message, so
+        // the accepted session must still see the announcement (ruling
+        // R-2A-16).
+        write_control(
+            &mut send,
+            &ControlMessage::Features {
+                flags: FEATURE_FILE_TRANSFER | FEATURE_AUDIO,
+            },
+        )
+        .await
+        .expect("test: sending the Features failed");
+        let ControlMessage::PasswordChallenge { salt, nonce } = read_msg(&mut recv).await else {
+            panic!("expected a PasswordChallenge")
+        };
+        answer_proof(&mut send, salt, nonce, &peer_id, &controlled.addr.id).await;
+        assert_eq!(read_msg(&mut recv).await, welcome(permission::CONTROL));
+        let outcome = accept
+            .await
+            .expect("test: the accept task panicked")
+            .expect("test: the accept failed");
+        let AcceptOutcome::Session(session) = outcome else {
+            panic!("expected a session")
+        };
+        let seen = session.peer_features();
+        assert!(
+            seen.has(FEATURE_FILE_TRANSFER) && seen.has(FEATURE_AUDIO),
+            "a password-authenticated session must see the peer's announcement: {seen:?}"
+        );
+    })
+    .await
+    .expect("the features-through-the-ladder test did not finish within 30s");
+}
+
+#[tokio::test]
+async fn the_first_features_announcement_wins_in_the_challenge_loop() {
+    tokio::time::timeout(ARGON_BOUND, async {
+        let (controlled, peer) = build_ends().await;
+        let peer_id = peer.addr.id;
+        let hooks = AuthHooks {
+            trusted: never_trusted(),
+            password: Some(Arc::new(TestVerifier {
+                salt: SALT,
+                code: CODE,
+                controlled: controlled.addr.id,
+                locked: None,
+            })),
+            prompt: None,
+        };
+        let accept = spawn_accept(&controlled, TicketTokens::default(), hooks, 0);
+        let (_conn, mut send, mut recv) = dial_and_open(&controlled, &peer).await;
+        say_hello(&mut send, ZERO_TOKEN, permission::CONTROL).await;
+        // Two announcements before the proof: the loop records the first
+        // and skips the second against the same bound — the first wins, as
+        // on the foundation's path (ruling R-2A-16).
+        for flags in [FEATURE_FILE_TRANSFER, FEATURE_AUDIO] {
+            write_control(&mut send, &ControlMessage::Features { flags })
+                .await
+                .expect("test: sending the Features failed");
+        }
+        let ControlMessage::PasswordChallenge { salt, nonce } = read_msg(&mut recv).await else {
+            panic!("expected a PasswordChallenge")
+        };
+        answer_proof(&mut send, salt, nonce, &peer_id, &controlled.addr.id).await;
+        assert_eq!(read_msg(&mut recv).await, welcome(permission::CONTROL));
+        let outcome = accept
+            .await
+            .expect("test: the accept task panicked")
+            .expect("test: the accept failed");
+        let AcceptOutcome::Session(session) = outcome else {
+            panic!("expected a session")
+        };
+        let seen = session.peer_features();
+        assert!(
+            seen.has(FEATURE_FILE_TRANSFER),
+            "the first announcement must win: {seen:?}"
+        );
+        assert!(
+            !seen.has(FEATURE_AUDIO),
+            "a second announcement must not overwrite the first: {seen:?}"
+        );
+    })
+    .await
+    .expect("the first-features-wins test did not finish within 30s");
 }

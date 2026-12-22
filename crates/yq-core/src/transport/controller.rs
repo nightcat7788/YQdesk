@@ -74,6 +74,13 @@ use crate::transport::controlled::{SessionError, ZERO_TOKEN};
 use crate::transport::priority;
 
 /// How long [`connect_controller`] may spend on the dial and the handshake.
+/// The address path's challenge rounds spend Argon2id inside this bound
+/// (three rounds, about a second per derivation in a debug build under
+/// load), so there a wrong-code exchange can hit this 10 s before the
+/// controlled side's 15 s handshake bound and surface as
+/// [`ConnectError::Timeout`] where a release build returns
+/// `Rejected(Unauthorized)` — typed and hang-free either way (Task 5's
+/// review, S1).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long the controller waits for the remote to finish asking its user —
