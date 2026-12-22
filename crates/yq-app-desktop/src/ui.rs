@@ -297,7 +297,9 @@ impl MainWindowHandle {
         window.show()
     }
 
-    fn dispatch(&self, apply: impl FnOnce(&MainWindow) + Send + 'static) {
+    /// 把闭包排到界面线程上执行（crate 内部用：controlled.rs 的连接看护
+    /// 线程经它清理提示；同线程直接调，跨线程走事件循环）。
+    pub(crate) fn dispatch(&self, apply: impl FnOnce(&MainWindow) + Send + 'static) {
         if std::thread::current().id() == self.ui_thread {
             if let Some(window) = self.weak.upgrade() {
                 apply(&window);

@@ -9,6 +9,7 @@
 
 use std::io::Write as _;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -110,8 +111,8 @@ fn local_device() -> DeviceItem {
 /// 票据走子进程的标准输入（`controller --ticket-stdin`）：票据是本机的
 /// 运行秘密，放在命令行上同用户的进程列表看得见。子进程的标准输出接空：
 /// 协议行（CONNECTED/FIRST_FRAME）不能混进本进程的票据协议流；日志照走
-/// 标准错误与本机的 yqdesk.log。
-fn spawn_controller_with_ticket(ticket: &str) -> Result<(), String> {
+/// 标准错误与本机的 yqdesk.log。返回的 `Child` 交给看护路径收尸。
+fn spawn_controller_with_ticket(ticket: &str) -> Result<std::process::Child, String> {
     let exe = std::env::current_exe().map_err(|error| format!("无法定位可执行文件：{error}"))?;
     let mut child = std::process::Command::new(exe)
         .arg("controller")
@@ -128,7 +129,61 @@ fn spawn_controller_with_ticket(ticket: &str) -> Result<(), String> {
     {
         tracing::warn!(error = %error, "连接票据没有写进子进程的标准输入");
     }
-    Ok(())
+    Ok(child)
+}
+
+/// 「已发起」提示的原文：第二个连接请求摆出它，主控端子进程收场后由
+/// [`watch_controller_child`] 清掉（只在提示仍是这句时清，别的提示不碰）。
+pub const CONNECT_BUSY_HINT: &str = "已经发起过一个连接；本计划一次只支持一个连接。";
+
+/// 连接的一次只许一个：发起成功就置位，主控端子进程收场后由
+/// [`watch_controller_child`] 放行。`Arc<AtomicBool>`：旗要从看护线程放下
+/// 来，`Rc` 过不去。
+type ConnectFlight = Arc<AtomicBool>;
+
+/// 看护一条刚发起的连接：等主控端子进程收场（好票坏票都算，顺带收尸——
+/// 不等的子进程在 Windows 上不留僵尸，但句柄一直攥着也不体面），然后放行
+/// single-flight 旗，并把仍挂着的「已发起」提示清掉——坏票的子进程几秒
+/// 内就退了，不放行的话用户从此点连接都只听到「已经发起过一个」，而这句
+/// 话已经是假的。别的提示不碰：那不是这条连接的声明。阻塞等待活在这条
+/// 专用线程上，与仓库的等待纪律一致；提示的清理走句柄的界面线程派发，
+/// 事件循环退出后自动丢弃（ui.rs 的既有行为）。
+pub fn watch_controller_child(
+    mut child: std::process::Child,
+    window: MainWindowHandle,
+    connecting: ConnectFlight,
+    busy_hint: &'static str,
+) {
+    let _ = child.wait();
+    connecting.store(false, Ordering::Release);
+    window.dispatch(move |ui| {
+        if ui.get_assist_hint() == busy_hint {
+            ui.set_assist_hint(String::new().into());
+        }
+    });
+}
+
+/// 发起一次连接：成功就置位 single-flight 并起看护线程（收尸 + 放行 + 清
+/// 提示）；失败把原因摆到提示条上。看护线程起不来（线程资源耗尽这类）就
+/// 立刻放行——宁可回到没有守卫的状态，也不把用户锁死。
+fn start_controller_child(window: &MainWindowHandle, ticket: &str, connecting: &ConnectFlight) {
+    let child = match spawn_controller_with_ticket(ticket) {
+        Ok(child) => child,
+        Err(error) => {
+            window.set_assist_hint(format!("无法发起连接：{error}"));
+            return;
+        }
+    };
+    connecting.store(true, Ordering::Release);
+    let watcher = window.clone();
+    let flight = Arc::clone(connecting);
+    if let Err(error) = std::thread::Builder::new()
+        .name("controller-watch".into())
+        .spawn(move || watch_controller_child(child, watcher, flight, CONNECT_BUSY_HINT))
+    {
+        connecting.store(false, Ordering::Release);
+        tracing::warn!(error = %error, "主控端看护线程没有起来，连接守卫放行");
+    }
 }
 
 /// 界面线程发给所有者的按钮请求。
@@ -783,11 +838,12 @@ fn build_ui(
 
     // 「连接」与设备页「进入桌面」：票据（YQ1. 开头）走今天的主控端路径
     // （子进程，见 spawn_controller_with_ticket）；不是票据时提示一句，
-    // 按设备 ID 连接是 2A 的。发起失败摆到提示条上（杀毒拦截、exe 缺失
-    // 都是现实情况），不许点了没动静。
+    // 按设备 ID 连接是 2A 的。一次只许一个：发起成功置位，子进程收场由
+    // 看护线程放行（watch_controller_child）——坏票的子进程几秒内就退，
+    // 不放行的话用户从此点连接只听到一句已经不真的「已发起」。
     let connect = window.clone();
-    let connecting = std::rc::Rc::new(std::cell::Cell::new(false));
-    let single = std::rc::Rc::clone(&connecting);
+    let connecting: ConnectFlight = Arc::new(AtomicBool::new(false));
+    let single = Arc::clone(&connecting);
     window.on_connect(move || {
         if let Some(ui) = connect.component().upgrade() {
             let partner = ui.get_partner_id().to_string();
@@ -795,28 +851,22 @@ fn build_ui(
                 ui.set_assist_hint(
                     "按设备 ID 连接在第 2A 步提供：现在可以把对方的连接票据粘贴到“伙伴的设备ID”里。".into(),
                 );
-            } else if single.get() {
-                // 一次一个连接：子进程的会话状态本计划不追，发起成功就占住
-                // 这个位（连接计划接管后再按会话是否存活放行）。
-                ui.set_assist_hint("已经发起过一个连接；本计划一次只支持一个连接。".into());
-            } else if let Err(error) = spawn_controller_with_ticket(partner.trim()) {
-                ui.set_assist_hint(format!("无法发起连接：{error}").into());
+            } else if single.load(Ordering::Acquire) {
+                ui.set_assist_hint(CONNECT_BUSY_HINT.into());
             } else {
-                single.set(true);
+                start_controller_child(&connect, partner.trim(), &single);
             }
         }
     });
-    let single = std::rc::Rc::clone(&connecting);
+    let single = Arc::clone(&connecting);
     let enter = window.clone();
     window.on_enter_desktop(move |id| {
         // 本机条目的 id 不是票据：无事可做。2B 的文件传输也从这里分开。
         if id.starts_with("YQ1.") {
-            if single.get() {
-                enter.set_assist_hint("已经发起过一个连接；本计划一次只支持一个连接。".into());
-            } else if let Err(error) = spawn_controller_with_ticket(id.trim()) {
-                enter.set_assist_hint(format!("无法发起连接：{error}"));
+            if single.load(Ordering::Acquire) {
+                enter.set_assist_hint(CONNECT_BUSY_HINT.into());
             } else {
-                single.set(true);
+                start_controller_child(&enter, id.trim(), &single);
             }
         }
     });

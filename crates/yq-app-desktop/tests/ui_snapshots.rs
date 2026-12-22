@@ -94,7 +94,7 @@ fn save(name: &str, image: &slint::SharedPixelBuffer<slint::Rgba8Pixel>) {
 #[test]
 fn the_selected_sidebar_row_draws_its_blue_bar() {
     on_ui_thread(|| {
-        let (_handle, window) = assist_window();
+        let (handle, window) = assist_window();
         let image = render(&window);
         save("assist.png", &image);
         // 当前导航项（远程协助）左边有一条 3px 主色竖条：侧边栏内边距是 8px，
@@ -122,12 +122,13 @@ fn the_selected_sidebar_row_draws_its_blue_bar() {
             row_bg >= 90,
             "票据行的二维码方块不该默认画出（中心 10×10 里行底色 {row_bg} 个）"
         );
-        // 「允许他人远程协助」的开关本计划禁用（2A 才接允许被控的逻辑）：
-        // 禁用的轨道不再是主色蓝，一眼看得出不可点。
-        let toggle = count_color_in(&image, TOGGLE_REGION, PRIMARY, 2);
+        // 「允许他人远程协助」的开关本计划禁用（2A 才接允许被控的逻辑），
+        // 但禁用不许说谎：被控端今天恒为允许（喂进来的 true），轨道就是
+        // 主色蓝，不是灰的「关」。
+        let toggle_on = count_color_in(&image, TOGGLE_REGION, PRIMARY, 2);
         assert!(
-            toggle == 0,
-            "允许开关没有呈现禁用态（区域里还有 {toggle} 个主色像素）"
+            toggle_on > 100,
+            "开关没有显示喂进来的允许状态（区域里主色只有 {toggle_on} 个）"
         );
         // 「复制并分享」同样禁用（2A 才有 ID/验证码可复制）：按钮底是禁用灰
         // （#E5E6EB），不再是可用按钮的白底。容差 0：把可用的白底边线
@@ -136,6 +137,16 @@ fn the_selected_sidebar_row_draws_its_blue_bar() {
         assert!(
             share > 1000,
             "复制并分享没有呈现禁用态（区域里禁用灰只有 {share} 个）"
+        );
+        // 同一个禁用的开关，值翻成假也要跟着灰——两个方向都 pin 住。轨道
+        // 的换色有 120ms 的动画：等它走完再渲染（无头环境要手动跑定时器）。
+        handle.set_allow_remote(false);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        slint::platform::update_timers_and_animations();
+        let toggle_off = count_color_in(&render(&window), TOGGLE_REGION, PRIMARY, 2);
+        assert!(
+            toggle_off == 0,
+            "开关没有跟随假值变灰（区域里还有 {toggle_off} 个主色像素）"
         );
     });
 }
@@ -244,6 +255,62 @@ fn the_hint_bar_wraps_the_long_hint() {
             long_bar > short_bar + 5000,
             "长提示没有折行（短提示 {short_bar} 个提示底像素，长提示 {long_bar} 个）"
         );
+    });
+}
+
+/// 连接的一次只许一个要有出口：主控端子进程收场（好票坏票都算）后，看护
+/// 路径放行旗子，并把仍挂着的「已发起」提示清掉；不是那句话的提示不动。
+/// 等待用一个一闪而过的真进程（cmd /C exit——本规则的禁令是应用与窗口，
+/// 不是这种占位）。跑在界面线程上：等待一个已退出的进程是毫秒级的事。
+#[test]
+fn the_connect_flight_releases_when_the_controller_child_is_gone() {
+    on_ui_thread(|| {
+        let (handle, _window) = assist_window();
+        let flight = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+        // 提示还挂着「已发起」：子进程收场 → 旗放行 + 提示清空。
+        handle.set_assist_hint(yq_app_desktop::controlled::CONNECT_BUSY_HINT.into());
+        let child = std::process::Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .expect("spawn placeholder child");
+        yq_app_desktop::controlled::watch_controller_child(
+            child,
+            handle.clone(),
+            std::sync::Arc::clone(&flight),
+            yq_app_desktop::controlled::CONNECT_BUSY_HINT,
+        );
+        assert!(
+            !flight.load(std::sync::atomic::Ordering::Acquire),
+            "子进程退出了，single-flight 旗还没有放行"
+        );
+        let hint = handle
+            .component()
+            .upgrade()
+            .expect("window alive")
+            .get_assist_hint();
+        assert_eq!(hint, "", "「已发起」提示在子进程收场后还在");
+
+        // 别的提示不归这条连接管：旗照常放行，提示原样。
+        handle.set_assist_hint("别的提示".into());
+        let flight_two = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let child = std::process::Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .expect("spawn placeholder child");
+        yq_app_desktop::controlled::watch_controller_child(
+            child,
+            handle.clone(),
+            std::sync::Arc::clone(&flight_two),
+            yq_app_desktop::controlled::CONNECT_BUSY_HINT,
+        );
+        assert!(!flight_two.load(std::sync::atomic::Ordering::Acquire));
+        let hint = handle
+            .component()
+            .upgrade()
+            .expect("window alive")
+            .get_assist_hint();
+        assert_eq!(hint, "别的提示", "看护路径动到了别人的提示");
     });
 }
 

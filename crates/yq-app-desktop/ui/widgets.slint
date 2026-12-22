@@ -67,8 +67,9 @@ export component SecondaryButton inherits Rectangle {
     }
 }
 
-// 开关：参考的蓝色胶囊（40×20，开时主色、关时灰），旋钮白色。禁用时轨道
-// 常灰、不可点（一个还没有后端的开关就该看着不可点，而不是点了弹回来）。
+// 开关：参考的蓝色胶囊（40×20，开时主色、关时灰），旋钮白色。禁用时只是
+// 不可点：轨道仍按 checked 显示喂进来的值——「允许」开关禁用时也要显示
+// 蓝色的允许，不能看着像灰的「关」（界面不许替后端说谎）。
 export component ToggleSwitch inherits Rectangle {
     in property <bool> checked;
     in property <bool> enabled: true;
@@ -78,7 +79,7 @@ export component ToggleSwitch inherits Rectangle {
     vertical-stretch: 0;
     horizontal-stretch: 0;
     border-radius: 10px;
-    background: !root.enabled || !root.checked ? Theme.toggle-off : Theme.primary;
+    background: root.checked ? Theme.primary : Theme.toggle-off;
     animate background { duration: 120ms; }
     touch := TouchArea {
         enabled: root.enabled;
