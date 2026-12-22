@@ -1,10 +1,13 @@
-//! The self-hosted directory server: HTTP API, SQLite storage and the
-//! signature check every request passes. The library form is the product —
-//! [`run_api`] binds on the given address (port 0 for an in-process test or
-//! benchmark) — and `main.rs` is only the CLI shell around it.
+//! The self-hosted directory server: HTTP API, SQLite storage, the signature
+//! check every request passes, and the embedded plain-HTTP relay. The
+//! library form is the product — [`run_api`] binds on the given address
+//! (port 0 for an in-process test or benchmark) — and `main.rs` is only the
+//! CLI shell around it.
 
 pub mod api;
 pub mod auth;
 pub mod db;
+pub mod relay;
 
 pub use api::{RunningServer, ServerError, ServerOpts, run_api};
+pub use relay::{RelayHandle, RelayOpts, spawn_relay};

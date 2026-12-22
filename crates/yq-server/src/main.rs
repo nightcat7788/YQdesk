@@ -1,12 +1,12 @@
-//! The CLI shell around the library: parse the bind address, the database
-//! path and the registration code, run the API, and print a first-run
-//! generated code exactly once. The relay's arguments arrive with Task 8.
+//! The CLI shell around the library: parse the bind addresses, the database
+//! path, the registration code and the relay settings, run the API with its
+//! embedded relay, and print a first-run generated code exactly once.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::Parser;
-use yq_server::{ServerOpts, run_api};
+use yq_server::{RelayOpts, ServerOpts, run_api};
 
 #[derive(Parser)]
 struct Cli {
@@ -21,6 +21,22 @@ struct Cli {
     /// set, the first run generates one and prints it exactly once.
     #[arg(long)]
     registration_code: Option<String>,
+    /// Whether the embedded relay starts with the server (`on`/`off`).
+    #[arg(long, value_parser = ["on", "off"], default_value = "on")]
+    relay: String,
+    /// HTTP bind address for the embedded relay. Default: 0.0.0.0:8711.
+    #[arg(long)]
+    relay_http: Option<SocketAddr>,
+    /// QUIC relay bind address. A QUIC relay must carry a TLS certificate —
+    /// without one the server refuses to start — so this stays off by
+    /// default; TLS belongs to the operator's reverse proxy.
+    #[arg(long)]
+    relay_quic: Option<SocketAddr>,
+    /// The host name announced to devices in relay addresses. Unset or
+    /// blank: each relay address is built from the request's Host header
+    /// (loopback and testing only).
+    #[arg(long, num_args = 0..=1, default_missing_value = "")]
+    public_host: Option<String>,
 }
 
 #[tokio::main]
@@ -29,10 +45,20 @@ async fn main() {
     let registration_code = cli
         .registration_code
         .or_else(|| std::env::var("YQ_SERVER_REGISTRATION_CODE").ok());
+    let relay = if cli.relay == "off" {
+        None
+    } else {
+        Some(RelayOpts {
+            http_bind: cli.relay_http,
+            quic_bind: cli.relay_quic,
+            public_host: cli.public_host,
+        })
+    };
     let (server, first_run_code) = match run_api(ServerOpts {
         http_bind: cli.http,
         db_path: cli.db,
         registration_code,
+        relay,
     })
     .await
     {
@@ -47,6 +73,17 @@ async fn main() {
         println!("注册码 {code}（仅显示这一次，之后不再显示）");
     }
     println!("directory api listening on {}", server.http_addr);
+    match server
+        .relay
+        .as_ref()
+        .and_then(|relay| relay.relay_url.as_deref())
+    {
+        Some(url) => println!("relay handing out {url}"),
+        None if server.relay.is_some() => {
+            println!("relay on; relay addresses follow each request's host");
+        }
+        None => {}
+    }
     // Run until the operator stops it; then close gracefully.
     tokio::signal::ctrl_c().await.ok();
     server.shutdown().await;

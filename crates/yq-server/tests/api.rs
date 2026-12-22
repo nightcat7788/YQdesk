@@ -16,7 +16,7 @@ use yq_core::directory::{
     API_PREFIX, Directory, DirectoryError, HttpDirectory, REGISTRATION_CODE_HEADER, SignedHeaders,
     sign_headers,
 };
-use yq_server::{RunningServer, ServerOpts, run_api};
+use yq_server::{RelayOpts, RunningServer, ServerOpts, run_api};
 
 /// The suite's fixed throwaway registration code. It guards a database that
 /// lives in a temp dir for the length of one test.
@@ -56,6 +56,7 @@ async fn started(code: &str) -> (RunningServer, String, tempfile::TempDir) {
         http_bind: "127.0.0.1:0".parse().expect("bind address"),
         db_path: dir.path().join("yq.sqlite"),
         registration_code: Some(code.to_string()),
+        relay: None,
     })
     .await
     .expect("run_api");
@@ -340,14 +341,54 @@ async fn devices_lists_the_registered_one() {
     .await;
 }
 
+/// The embedded relay hands its address out through the directory: `relay()`
+/// returns an `http` URL that equals the URL the server's own relay handle
+/// reports, and its port is the relay's real listener — proven by asking the
+/// relay's own health endpoint on exactly that address.
 #[tokio::test(flavor = "multi_thread")]
-async fn relay_is_none_before_the_relay_exists() {
+async fn relay_url_is_handed_out_when_enabled() {
     in_timeout(async {
-        let (server, base, _dir) = started(CODE).await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (server, _printed) = run_api(ServerOpts {
+            http_bind: "127.0.0.1:0".parse().expect("bind address"),
+            db_path: dir.path().join("yq.sqlite"),
+            registration_code: Some(CODE.to_string()),
+            relay: Some(RelayOpts {
+                http_bind: Some("127.0.0.1:0".parse().expect("relay bind address")),
+                quic_bind: None,
+                public_host: Some("127.0.0.1".to_string()),
+            }),
+        })
+        .await
+        .expect("run_api with the relay");
+        let base = format!("http://{}", server.http_addr);
         let directory = HttpDirectory::new(&base, CODE).expect("client");
         let secret = SecretKey::generate();
         registered(&directory, &secret).await;
-        assert_eq!(directory.relay(&secret).await.expect("relay"), None);
+        let url = directory
+            .relay(&secret)
+            .await
+            .expect("relay reply")
+            .expect("a relay URL while the relay runs");
+        assert!(url.starts_with("http://"), "the scheme must be http: {url}");
+        let reported = server
+            .relay
+            .as_ref()
+            .and_then(|relay| relay.relay_url.clone())
+            .expect("the running relay reports its URL");
+        assert_eq!(url, reported, "the directory hands out the relay's URL");
+        // The handed-out port is the relay's real listener: its health
+        // endpoint answers there.
+        let client = Client::builder()
+            .timeout(TEST_TIMEOUT)
+            .build()
+            .expect("client");
+        let health = client
+            .get(format!("{url}/healthz"))
+            .send()
+            .await
+            .expect("the relay must listen on the handed-out address");
+        assert_eq!(health.status().as_u16(), 200, "relay /healthz must answer");
         server.shutdown().await;
     })
     .await;
@@ -366,6 +407,7 @@ async fn first_run_without_a_code_prints_one_once() {
             http_bind: "127.0.0.1:0".parse().expect("bind address"),
             db_path: db_path.clone(),
             registration_code: None,
+            relay: None,
         })
         .await
         .expect("run_api");
@@ -391,6 +433,7 @@ async fn first_run_without_a_code_prints_one_once() {
             http_bind: "127.0.0.1:0".parse().expect("bind address"),
             db_path,
             registration_code: None,
+            relay: None,
         })
         .await
         .expect("second run_api");

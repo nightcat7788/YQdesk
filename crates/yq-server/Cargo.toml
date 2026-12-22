@@ -19,6 +19,8 @@ getrandom.workspace = true
 clap.workspace = true
 # PublicKey parsing and `verify_headers`' signature types.
 iroh.workspace = true
+# The embedded relay server; `server` gates iroh_relay::server.
+iroh-relay.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

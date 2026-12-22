@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::extract::{Path, Request, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine as _;
@@ -27,6 +27,7 @@ use yq_core::directory::{
 
 use crate::auth::{self, RegistrationGuard, Signed, WrongCodeLimiter, parse_signed_headers};
 use crate::db::Db;
+use crate::relay::{RelayHandle, RelayOpts, spawn_relay};
 
 /// Presence stays online for this long after the last publish (the
 /// heartbeat publishes every 30 s; three missed beats end it).
@@ -63,9 +64,13 @@ pub struct ApiState {
     /// dropped once used. Expired entries are pruned on each issue.
     pub(crate) challenges: Arc<Mutex<HashMap<String, Challenge>>>,
     pub(crate) wrong_codes: Arc<WrongCodeLimiter>,
-    /// The relay address `GET /api/v1/relay` hands out; `None` until Task 8's
-    /// embedded relay sets it.
-    pub(crate) relay_url: Arc<Mutex<Option<String>>>,
+    /// The relay address handed out as-is; `Some` when a public host is
+    /// configured.
+    pub(crate) relay_url: Option<String>,
+    /// The relay HTTP listener's real port while the relay runs — the base
+    /// for answering from the request's Host header when no public host is
+    /// configured.
+    pub(crate) relay_port: Option<u16>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -74,6 +79,8 @@ pub enum ServerError {
     Db(#[from] crate::db::DbError),
     #[error("http: {0}")]
     Http(String),
+    #[error("relay: {0}")]
+    Relay(String),
     #[error("registration code hash: {0}")]
     CodeHash(#[from] auth::ArgonError),
     #[error("random source: {0}")]
@@ -86,22 +93,26 @@ impl From<getrandom::Error> for ServerError {
     }
 }
 
-/// The server's options: where to bind, where the database lives, and the
-/// registration code. `registration_code: None` uses the hash stored in the
-/// database (a first run generates the code, stores only its hash and
-/// returns the plaintext once).
+/// The server's options: where to bind, where the database lives, the
+/// registration code, and the embedded relay. `registration_code: None` uses
+/// the hash stored in the database (a first run generates the code, stores
+/// only its hash and returns the plaintext once).
 ///
 /// Never `derive(Debug)`: the registration code is a secret.
 pub struct ServerOpts {
     pub http_bind: SocketAddr,
     pub db_path: PathBuf,
     pub registration_code: Option<String>,
+    /// The embedded relay's options; `None` runs no relay.
+    pub relay: Option<RelayOpts>,
 }
 
-/// A running server: the real address (port 0 filled in) and the shutdown
-/// handle.
+/// A running server: the real address (port 0 filled in), the embedded relay
+/// when it runs, and the shutdown handle.
 pub struct RunningServer {
     pub http_addr: SocketAddr,
+    /// The embedded relay, when it runs; dropping the server stops it.
+    pub relay: Option<RelayHandle>,
     close: tokio::sync::watch::Sender<bool>,
     task: tokio::task::JoinHandle<std::io::Result<()>>,
 }
@@ -118,6 +129,16 @@ impl RunningServer {
 /// Serves the API on the given address until [`RunningServer::shutdown`].
 /// Library and CLI share this entry point.
 pub async fn run_api(opts: ServerOpts) -> Result<(RunningServer, Option<String>), ServerError> {
+    // The relay spawns before anything else: a relay bind failure fails the
+    // call before the API serves a single request.
+    let relay_handle = match opts.relay {
+        Some(relay_opts) => Some(spawn_relay(relay_opts).await?),
+        None => None,
+    };
+    let relay_url = relay_handle
+        .as_ref()
+        .and_then(|relay| relay.relay_url.clone());
+    let relay_port = relay_handle.as_ref().and_then(RelayHandle::http_port);
     let db = Db::open(&opts.db_path)?;
     // An operator-provided code wins; its hash is written on the first run
     // and whenever the code changes. Without one, the stored hash applies —
@@ -145,7 +166,8 @@ pub async fn run_api(opts: ServerOpts) -> Result<(RunningServer, Option<String>)
         nonces: Arc::new(NonceCache::new(NONCE_TTL)),
         challenges: Arc::new(Mutex::new(HashMap::new())),
         wrong_codes: Arc::new(WrongCodeLimiter::new()),
-        relay_url: Arc::new(Mutex::new(None)),
+        relay_url,
+        relay_port,
     };
     let devices_path = format!("{API_PREFIX}/devices");
     let app = axum::Router::new()
@@ -177,6 +199,7 @@ pub async fn run_api(opts: ServerOpts) -> Result<(RunningServer, Option<String>)
     Ok((
         RunningServer {
             http_addr,
+            relay: relay_handle,
             close,
             task,
         },
@@ -364,15 +387,33 @@ async fn devices(State(state): State<ApiState>, _signed: Signed) -> Response {
     Json(DevicesReply { devices }).into_response()
 }
 
-/// GET /api/v1/relay — the relay address; `None` until Task 8's embedded
-/// relay sets it.
-async fn relay(State(state): State<ApiState>, _signed: Signed) -> Response {
-    let relay_url = state
-        .relay_url
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
+/// GET /api/v1/relay — the relay address. With a configured public host the
+/// stored URL is handed out as-is; without one, the address is built from
+/// the request's Host header (host part) and the relay's real port. `None`
+/// while no relay runs.
+async fn relay(State(state): State<ApiState>, headers: HeaderMap, _signed: Signed) -> Response {
+    let relay_url = match (&state.relay_url, state.relay_port) {
+        (Some(url), _) => Some(url.clone()),
+        (None, Some(port)) => host_of(&headers).map(|host| format!("http://{host}:{port}")),
+        (None, None) => None,
+    };
     Json(RelayReply { relay_url }).into_response()
+}
+
+/// The host part of the request's `Host` header, port stripped (an IPv6
+/// literal keeps its brackets: `[::1]:8710` splits the same way). `None`
+/// when the header is missing or unreadable.
+fn host_of(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(axum::http::header::HOST)?.to_str().ok()?.trim();
+    let host = match value.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => value,
+    };
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
 }
 
 /// GET /health — the compose health check's target.
