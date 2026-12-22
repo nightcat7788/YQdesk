@@ -6,21 +6,28 @@
 #   2. cargo clippy -p yq-core -p yq-platform-windows -p yq-bench
 #      -p yq-app-desktop --all-targets -- -D warnings
 #   3. cargo clippy -p yq-core --all-targets --features testutil -- -D warnings
-#   4. cargo test --workspace
-#   5. cargo test --release -p yq-core --test end_to_end_loopback
+#   4. cargo clippy -p yq-core --all-targets --features opus -- -D warnings
+#   5. cargo test --workspace
+#   6. cargo test -p yq-core --features opus
+#   7. cargo test --release -p yq-core --test end_to_end_loopback
 #      --test impaired_stream --test adaptation --test keyframe_patience
-#   6. cargo test --release -p yq-core --features testutil --lib
-#   7. the parser fuzz with a million rounds (YQ_FUZZ_ROUNDS)
+#   8. cargo test --release -p yq-core --features testutil --lib
+#   9. the parser fuzz with a million rounds (YQ_FUZZ_ROUNDS)
 #
-# Step 5 exists because those suites assert their bounds (290 frames, 40 ms
+# Steps 4 and 6 exist since plan 2C: the Opus codec builds libopus from
+# source (CMake) and its implementation tests only run under
+# --features opus — this is the gate that runs them on Windows. Non-Windows
+# targets never build libopus and never run these steps.
+
+# Step 7 exists because those suites assert their bounds (290 frames, 40 ms
 # a frame, 5 ms RTT; what the impaired link and the adaptation deliver) in
 # release builds only: a debug build is an order of magnitude slower, and on
 # a loaded machine its failures were the scheduler's. The default suites
 # still check the facts those bounds rest on; this step is where the bounds
-# themselves are enforced. Step 6 exists because the lib's release-only
+# themselves are enforced. Step 8 exists because the lib's release-only
 # link bound (the 5 ms per-packet lateness pin in the impaired link) is
 # compiled out of every debug step and no other release step runs the
-# lib, so this is the only step where it executes. Step 7 is the
+# lib, so this is the only step where it executes. Step 9 is the
 # same fuzz the default suites run (50 000 rounds), twenty times longer,
 # and honours a pre-set YQ_FUZZ_ROUNDS (default 1 000 000). Tests that
 # need a desktop session or a GPU are `#[ignore]`d and do not run here.
@@ -57,7 +64,9 @@ function Invoke-Step {
 Invoke-Step "cargo fmt --all -- --check" { cargo fmt --all -- --check }
 Invoke-Step "cargo clippy -p yq-core -p yq-platform-windows -p yq-bench -p yq-app-desktop --all-targets -- -D warnings" { cargo clippy -p yq-core -p yq-platform-windows -p yq-bench -p yq-app-desktop --all-targets -- -D warnings }
 Invoke-Step "cargo clippy -p yq-core --all-targets --features testutil -- -D warnings" { cargo clippy -p yq-core --all-targets --features testutil -- -D warnings }
+Invoke-Step "cargo clippy -p yq-core --all-targets --features opus -- -D warnings" { cargo clippy -p yq-core --all-targets --features opus -- -D warnings }
 Invoke-Step "cargo test --workspace" { cargo test --workspace }
+Invoke-Step "cargo test -p yq-core --features opus" { cargo test -p yq-core --no-fail-fast --features opus }
 Invoke-Step "cargo test --release -p yq-core (the suites whose bounds are release-only)" { cargo test --release -p yq-core --no-fail-fast --test end_to_end_loopback --test impaired_stream --test adaptation --test keyframe_patience }
 Invoke-Step "cargo test --release -p yq-core --features testutil --lib (the lib's release-only link bound)" { cargo test --release -p yq-core --features testutil --lib }
 $env:YQ_FUZZ_ROUNDS = if ($env:YQ_FUZZ_ROUNDS) { $env:YQ_FUZZ_ROUNDS } else { "1000000" }

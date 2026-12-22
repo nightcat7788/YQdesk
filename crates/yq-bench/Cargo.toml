@@ -7,8 +7,9 @@ publish = false
 [dependencies]
 # testutil brings the impaired link (impair module, connected_pair_on_with)
 # and FakePresenter: the weak-net scenario runs in-process; this is the only
-# bench-side consumer.
-yq-core = { workspace = true, features = ["testutil"] }
+# bench-side consumer. opus is the audio scenario's codec (real Opus on the
+# fake-capture chain).
+yq-core = { workspace = true, features = ["opus", "testutil"] }
 yq-platform-windows.workspace = true
 clap.workspace = true
 tokio.workspace = true

@@ -8,6 +8,7 @@
 //! `_controlled` / `_controller` subcommands are the child roles the
 //! scenarios spawn (the same executable talks to itself over loopback).
 
+pub mod audio;
 pub mod capture_exclude;
 pub mod first_frame;
 pub mod quiet_window;
@@ -29,6 +30,7 @@ use clap::{Args, Parser, Subcommand};
 use report::{BenchThresholds, check_click, check_first_frame, check_stream};
 use yq_core::transport::NodeEndpoint;
 
+pub use audio::{AudioOpts, check_audio, run_audio};
 pub use click::{ClickOpts, run_click};
 pub use first_frame::{FirstFrameOpts, run_first_frame};
 pub use stream::{Detail, Source, StreamOpts, run_stream};
@@ -130,6 +132,11 @@ pub enum Command {
     /// stream. This one really moves the cursor and clicks — only ever run
     /// on an unlocked desktop with nobody at the machine.
     Click(ClickArgs),
+    /// Measure the audio pipeline's M10 floor, entirely in process: the
+    /// fake capture, the fake sink and a fake clock, real Opus, and a
+    /// seeded loss/jitter shim standing in for the link. No window, no
+    /// audio device, no session — nothing here touches the machine.
+    Audio(AudioArgs),
     /// The controlled-side child role (spawned by the scenarios).
     #[command(name = "_controlled", hide = true)]
     Controlled(ControlledArgs),
@@ -314,6 +321,38 @@ impl From<ClickArgs> for ClickOpts {
 }
 
 #[derive(Debug, Args)]
+pub struct AudioArgs {
+    /// Seconds of audio to run.
+    #[arg(long, default_value_t = 10)]
+    pub seconds: u64,
+    /// The shim's per-datagram loss, in percent.
+    #[arg(long, default_value_t = 2.0)]
+    pub loss_pct: f64,
+    /// The shim's one-way jitter span, in milliseconds.
+    #[arg(long, default_value_t = 30)]
+    pub jitter_ms: u64,
+    /// The encoder's constant bitrate.
+    #[arg(long, default_value_t = 64_000)]
+    pub bitrate_bps: u32,
+    /// Check the report against the M10 floor; exit 1 on a miss.
+    #[arg(long)]
+    pub check: bool,
+}
+
+impl From<AudioArgs> for AudioOpts {
+    fn from(args: AudioArgs) -> Self {
+        let check = args.check;
+        Self {
+            seconds: args.seconds,
+            loss_pct: args.loss_pct,
+            jitter_ms: args.jitter_ms,
+            bitrate_bps: args.bitrate_bps,
+            check,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
 pub struct ControlledArgs {
     /// Where the connection ticket is published (written via a .tmp file
     /// first, then renamed into place).
@@ -456,6 +495,23 @@ pub fn run_command(command: Command) -> Result<i32, String> {
                         for miss in misses {
                             println!("{miss}");
                         }
+                        Ok(1)
+                    }
+                }
+            } else {
+                Ok(0)
+            }
+        }
+        Command::Audio(args) => {
+            let opts = AudioOpts::from(args);
+            let check = opts.check;
+            let report = audio::run_audio(opts)?;
+            audio::print_report(&report);
+            if check {
+                match check_audio(&report) {
+                    Ok(()) => Ok(0),
+                    Err(miss) => {
+                        println!("{miss}");
                         Ok(1)
                     }
                 }
