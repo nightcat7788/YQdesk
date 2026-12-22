@@ -279,15 +279,21 @@ struct Attempt {
 /// - *The receiver's sync churned while the controller sat quiet*: pairs
 ///   where the keyframe request counter moved across three consecutive
 ///   samples while cuts and probes did not, on at least a third of the
-///   window's pairs. Every request is one isolated frame delivered past
-///   the receiver's 60 ms read deadline (`break_sync` in `media::recv`);
-///   the control law's only input is the backlog (`media::control`), so it
-///   can neither see nor cause that churn — a machine stretching delivery
-///   churns requests under a controller that is doing nothing, and how
-///   many 60 ms deadlines an isolated frame misses is the machine's speed,
-///   not a control decision. (The controller *responding* — cuts, probes
-///   — is never counted here: those pairs are the loop acting, and the
-///   assertions judge them elsewhere.)
+///   window's pairs — and only under a controller that acted somewhere in
+///   the window (a cut or a probe between the first and the last sample).
+///   Every request is one isolated frame delivered past the receiver's 60 ms
+///   read deadline (`break_sync` in `media::recv`); the control law's only
+///   input is the backlog (`media::control`), so it can neither see nor
+///   cause that churn — a machine stretching delivery churns requests under
+///   a controller that is doing nothing, and how many 60 ms deadlines an
+///   isolated frame misses is the machine's speed, not a control decision.
+///   (The controller *responding* — cuts, probes — is never counted here:
+///   those pairs are the loop acting, and the assertions judge them
+///   elsewhere.) A window without a single cut or probe shows a loop that
+///   never ran — adaptation off, a broken law — and the impaired link's own
+///   chronic loss churns the request counter with no machine's help, so
+///   there the churn excuses nothing: the failure is reported on its first
+///   attempt, under its own message.
 fn machine_degraded(samples: &[Sample]) -> bool {
     let stalled = samples.windows(2).any(|pair| {
         let (before, now) = (&pair[0], &pair[1]);
@@ -299,16 +305,28 @@ fn machine_degraded(samples: &[Sample]) -> bool {
             && now.sender.open_bound_drops == before.sender.open_bound_drops
             && now.sender.write_bound_drops == before.sender.write_bound_drops
     });
-    let churned = samples
-        .windows(3)
-        .filter(|triple| {
-            let requests_moved =
-                triple[0].receiver.keyframe_requests != triple[2].receiver.keyframe_requests;
-            let controller_quiet = triple[0].sender.control.cuts == triple[2].sender.control.cuts
-                && triple[0].sender.control.probes == triple[2].sender.control.probes;
-            requests_moved && controller_quiet
-        })
-        .count();
+    let controller_live = samples
+        .first()
+        .zip(samples.last())
+        .is_some_and(|(first, last)| {
+            first.sender.control.cuts != last.sender.control.cuts
+                || first.sender.control.probes != last.sender.control.probes
+        });
+    let churned = if controller_live {
+        samples
+            .windows(3)
+            .filter(|triple| {
+                let requests_moved =
+                    triple[0].receiver.keyframe_requests != triple[2].receiver.keyframe_requests;
+                let controller_quiet = triple[0].sender.control.cuts
+                    == triple[2].sender.control.cuts
+                    && triple[0].sender.control.probes == triple[2].sender.control.probes;
+                requests_moved && controller_quiet
+            })
+            .count()
+    } else {
+        0
+    };
     let pairs = samples.len().saturating_sub(2);
     stalled || (pairs > 0 && churned * 3 >= pairs)
 }
@@ -591,8 +609,8 @@ async fn a_slow_link_is_followed_down() {
         );
         if attempt == MAX_ATTEMPTS || started.elapsed() >= OUTER_BOUND {
             panic!(
-                "the slow-link scenario failed {} attempt(s), every one machine-degraded, \
-                 inside the {:?} outer bound: {}",
+                "the slow-link scenario failed {} attempt(s), every one machine-degraded, with \
+                 the rerun budget spent (a rerun starts only inside the {:?} outer bound): {}",
                 attempts.len(),
                 OUTER_BOUND,
                 attempts.join(" | ")
