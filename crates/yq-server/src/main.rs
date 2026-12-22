@@ -18,7 +18,8 @@ struct Cli {
     db: PathBuf,
     /// The registration code devices must present. Falls back to the
     /// YQ_SERVER_REGISTRATION_CODE environment variable; when neither is
-    /// set, the first run generates one and prints it exactly once.
+    /// given (a blank value counts as not given), the first run generates
+    /// one and prints it exactly once.
     #[arg(long)]
     registration_code: Option<String>,
     /// Whether the embedded relay starts with the server (`on`/`off`).

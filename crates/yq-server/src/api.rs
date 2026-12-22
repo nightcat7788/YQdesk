@@ -94,9 +94,10 @@ impl From<getrandom::Error> for ServerError {
 }
 
 /// The server's options: where to bind, where the database lives, the
-/// registration code, and the embedded relay. `registration_code: None` uses
-/// the hash stored in the database (a first run generates the code, stores
-/// only its hash and returns the plaintext once).
+/// registration code, and the embedded relay. `registration_code: None` — or
+/// a blank code, which is what an environment variable set to the empty
+/// string gives — uses the hash stored in the database (a first run
+/// generates the code, stores only its hash and returns the plaintext once).
 ///
 /// Never `derive(Debug)`: the registration code is a secret.
 pub struct ServerOpts {
@@ -143,7 +144,9 @@ pub async fn run_api(opts: ServerOpts) -> Result<(RunningServer, Option<String>)
     // An operator-provided code wins; its hash is written on the first run
     // and whenever the code changes. Without one, the stored hash applies —
     // and only a first run has a plaintext to hand back, exactly once.
-    let plaintext = match opts.registration_code {
+    // A blank code is no code: an empty variable or argument must not
+    // replace the stored code with one that anybody can present.
+    let plaintext = match opts.registration_code.filter(|code| !code.is_empty()) {
         Some(code) => {
             if !db.registration_hash_matches(&code) {
                 let hash = auth::hash_registration_code(&code)?;

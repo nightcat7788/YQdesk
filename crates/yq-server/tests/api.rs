@@ -541,3 +541,50 @@ async fn first_run_without_a_code_prints_one_once() {
     })
     .await;
 }
+
+/// A blank code — an environment variable or argument set to the empty
+/// string — is no code: the first run still generates one, the empty string
+/// never registers, and a restart with the blank value leaves the stored
+/// code in place instead of replacing it with the hash of the empty string.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blank_code_is_no_code() {
+    in_timeout(async {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("yq.sqlite");
+        let (server, printed) = run_api(ServerOpts {
+            http_bind: "127.0.0.1:0".parse().expect("bind address"),
+            db_path: db_path.clone(),
+            registration_code: Some(String::new()),
+            relay: None,
+        })
+        .await
+        .expect("run_api");
+        let code = printed.expect("a blank code must leave the first run to generate one");
+        assert_eq!(code.len(), 16, "a generated code is 16 characters");
+        let base = format!("http://{}", server.http_addr);
+        let url = format!("{base}{API_PREFIX}/devices/challenge");
+        let key = SecretKey::generate().public().to_string();
+        let response = challenge_attempt(&raw_client(), &url, &key, "").await;
+        assert_eq!(
+            response.status().as_u16(),
+            401,
+            "the empty string must not be the registration code"
+        );
+        server.shutdown().await;
+        let (server, printed) = run_api(ServerOpts {
+            http_bind: "127.0.0.1:0".parse().expect("bind address"),
+            db_path,
+            registration_code: Some(String::new()),
+            relay: None,
+        })
+        .await
+        .expect("second run_api");
+        assert_eq!(printed, None, "the stored code stays; nothing new to show");
+        let base = format!("http://{}", server.http_addr);
+        let directory = HttpDirectory::new(&base, &code).expect("client");
+        let short_id = registered(&directory, &SecretKey::generate()).await;
+        assert_eq!(short_id.len(), 9, "the generated code must still register");
+        server.shutdown().await;
+    })
+    .await;
+}
