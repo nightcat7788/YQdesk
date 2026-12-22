@@ -8,7 +8,7 @@
 //! 等待放在专用的看护线程上，从不占用运行时的异步线程；所有收尾等待都有界。
 
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -34,9 +34,8 @@ use yq_core::settings::{
 use yq_core::ticket::{TICKET_TTL, Ticket, generate_token, new_ticket};
 use yq_core::transport::Incoming;
 use yq_core::transport::controlled::{
-    AUTHORIZE_TIMEOUT, AcceptError, AcceptOutcome, AuthHooks, AuthorizerBoxed, ConnectRequest,
-    ControlledSession, Decision, PasswordVerifier, TicketTokens, VideoOffer,
-    accept_controller_auth, clamp_grant,
+    AUTHORIZE_TIMEOUT, AcceptError, AcceptOutcome, ConnectRequest, ControlledSession, Decision,
+    TicketTokens, VideoOffer, accept_controller_auth,
 };
 use yq_core::transport::controller::ConnectError;
 use yq_core::transport::endpoint::{EndpointConfig, NodeEndpoint, build_endpoint};
@@ -50,13 +49,15 @@ use yq_platform_windows::media::{ControlledMedia, controlled_media};
 use yq_platform_windows::slint_ui::{UiGlobals, UiHandle, UiThread, spawn_ui_thread};
 
 use crate::auth_ui;
+use crate::security_ui;
 use crate::settings_ui;
-use crate::ui::{DeviceItem, MainWindowHandle, TrustedDeviceItem};
+use crate::ui::{DeviceItem, MainWindowHandle};
 use crate::{AppError, AutoAccept, ControlledOpts};
 
 /// 阶梯第一档 trusted 闭包的类型（与核心 `AuthHooks::trusted` 同型，
-/// `auth_ui::trusted_closure` 的返回）。
-type TrustedFn = Arc<dyn Fn(&iroh::EndpointId) -> Option<u8> + Send + Sync>;
+/// `auth_ui::trusted_closure` 的返回；`security_ui::build_security_hooks`
+/// 的签名也用它）。
+pub(crate) type TrustedFn = Arc<dyn Fn(&iroh::EndpointId) -> Option<u8> + Send + Sync>;
 
 /// 剩余寿齿低于这个值就换新票据（接受连接的窗口是 30 s，一张临近过期的票
 /// 不该被继续挂出去）。
@@ -119,79 +120,6 @@ fn card_code(auth: &auth_ui::AuthState) -> String {
         .unwrap_or_else(PoisonError::into_inner)
         .expose()
         .to_owned()
-}
-
-/// 把可信设备名单推给设置 › 安全 的列表（Task 11）：启动、每行移除、以及
-/// 提示里勾选信任落盘之后都重推一遍。任意线程可调——名单在本线程读，模
-/// 型在界面线程上现建（`slint::Image` 不是 Send 的同一结论）。读失败按空
-/// 列表处理并记日志：列表少一条是可见的，不会错放谁。
-fn refresh_trusted_devices(window: &MainWindowHandle, data_dir: &Path) {
-    let items = match TrustedDevices::open(data_dir) {
-        Ok(trusted) => match trusted.list() {
-            Ok(rows) => rows
-                .into_iter()
-                .map(|(key, entry)| TrustedDeviceItem {
-                    key: key.into(),
-                    name: entry.name.into(),
-                    permission: if entry.permission == permission::CONTROL {
-                        "可控制"
-                    } else {
-                        "只读"
-                    }
-                    .into(),
-                })
-                .collect::<Vec<TrustedDeviceItem>>(),
-            Err(error) => {
-                tracing::warn!(error = %error, "可信名单没有读出来，列表按空显示");
-                Vec::new()
-            }
-        },
-        Err(error) => {
-            tracing::warn!(error = %error, "可信名单没有打开，列表按空显示");
-            Vec::new()
-        }
-    };
-    window.dispatch(move |ui| {
-        ui.set_trusted_devices(slint::ModelRc::from(std::rc::Rc::new(
-            slint::VecModel::from(items),
-        )));
-    });
-}
-
-/// 界面当前的安全页状态 → [`settings_ui::save_security`]（Task 11 的三档
-/// 开关与换新三选的保存回调共用）：读窗口属性，落盘两个存储。失败只记日
-/// 志——页面上显示的就是已保存的值，失败时下次启动回到旧值。
-fn save_security_from_window(window: &MainWindowHandle) {
-    let security = match window.component().upgrade() {
-        Some(ui) => settings_ui::SecuritySettings {
-            code: ui.get_security_auth_code(),
-            prompt: ui.get_security_auth_prompt(),
-            dual: ui.get_security_auth_dual(),
-            refresh: if ui.get_security_refresh_never() {
-                CodeRefresh::Never
-            } else if ui.get_security_refresh_daily() {
-                CodeRefresh::Daily
-            } else {
-                CodeRefresh::AfterSession
-            },
-        },
-        None => return,
-    };
-    match crate::paths::data_dir() {
-        Ok(dir) => {
-            let result = (|| -> Result<(), AppError> {
-                let settings = SettingsStore::open(&dir)
-                    .map_err(|e| AppError::Startup(format!("设置存储：{e}")))?;
-                let passwords = PasswordStoreFile::open(&dir)
-                    .map_err(|e| AppError::Startup(format!("访问密码存储：{e}")))?;
-                settings_ui::save_security(&settings, &passwords, security)
-            })();
-            if let Err(error) = result {
-                tracing::warn!(error = %error, "安全设置没有保存，下次启动回到旧值");
-            }
-        }
-        Err(error) => tracing::warn!(error = %error, "数据目录不可用，安全设置没有保存"),
-    }
 }
 
 /// 本机的设备条目。id 固定 "local"（9 位短 ID 是 2A 的；在那之前没有别的
@@ -891,7 +819,7 @@ async fn flow(
         // 在运行时线程上调没问题。名单可能刚被「信任此设备」写过（Task 11
         // 的落盘包装）：设置 › 安全 的列表就地重推。
         window.set_prompting(false);
-        refresh_trusted_devices(&window, &data_dir);
+        security_ui::refresh_trusted_devices(&window, &data_dir);
 
         match outcome {
             Err(AcceptError::Timeout) => {
@@ -1142,63 +1070,10 @@ struct LadderDeps {
     trust_checked: Arc<AtomicBool>,
 }
 
-/// 数据目录下现读安全设置（accept_round 与 build_ui 共用的一步）。
-fn load_security_at(data_dir: &Path) -> Result<settings_ui::SecuritySettings, AppError> {
-    let settings =
-        SettingsStore::open(data_dir).map_err(|e| AppError::Startup(format!("设置存储：{e}")))?;
-    let passwords = PasswordStoreFile::open(data_dir)
-        .map_err(|e| AppError::Startup(format!("访问密码存储：{e}")))?;
-    Ok(settings_ui::load_security(&settings, &passwords))
-}
-
-/// 从设置 › 安全的装配钩子（Task 11）：挑战档由调用方按「验证码连接」与
-/// 双重验证造好（`code` 关着就是 `None`；dual 时核心把答对的证明送进提示
-/// 档）；弹窗档按「免密连接或双重验证」挂。提示的闭包包一层信任落盘：复
-/// 选框镜像（`trust_checked`，界面的 `trust-changed` 回调写）为真且答案
-/// 允许时，把对端按实际授予的权限（核心的 [`clamp_grant`]，与阶梯同一把
-/// 钳）写进持久名单——信任按节点公钥记（Review Focus 6），名字是节点 id
-/// 的缩写。
-pub fn build_security_hooks<F, Fut>(
-    security: &settings_ui::SecuritySettings,
-    trusted: TrustedFn,
-    verifier: Option<Arc<dyn PasswordVerifier>>,
-    store_dir: PathBuf,
-    trust_checked: Arc<AtomicBool>,
-    prompt: F,
-) -> AuthHooks
-where
-    F: FnOnce(ConnectRequest) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = Decision> + Send + 'static,
-{
-    let hook: AuthorizerBoxed = Box::new(move |request: ConnectRequest| {
-        let store_dir = store_dir.clone();
-        let trust_checked = Arc::clone(&trust_checked);
-        // 落盘要的两样先抄出来：request 随原闭包走（信任按节点公钥记，
-        // permission 存实际授予的——核心 clamp_grant 同一把钳）。EndpointId
-        // 是 Copy，抄出来就是一次位拷贝。
-        let remote = request.remote;
-        let requested = request.requested;
-        Box::pin(async move {
-            let decision = prompt(request).await;
-            if let Decision::Allow(wish) = &decision
-                && trust_checked.load(Ordering::Relaxed)
-            {
-                let granted = clamp_grant(*wish, requested);
-                let name = short_id(&remote);
-                if let Err(error) = settings_ui::trust_current(&store_dir, &remote, granted, &name)
-                {
-                    tracing::warn!(error = %error, "信任此设备没有写进名单");
-                }
-            }
-            decision
-        })
-    });
-    AuthHooks {
-        trusted,
-        password: verifier,
-        prompt: (security.prompt || security.dual).then_some(hook),
-    }
-}
+// 设置 › 安全 的装配（Task 11）住在 `security_ui`：这里只再导出装配钩子
+// ——auth_flow 的六处测试调用与 accept_round 都走 `controlled::` 这条路
+// 径（评审 R-T11-1 的搬家，路径不变）。
+pub use crate::security_ui::build_security_hooks;
 
 /// 一轮接受连接（Task 9 起走核心的授权阶梯）：默认装配按设置 › 安全现读
 /// 的三档开关与访问密码记录把三源钩子交给阶梯——可信名单/会话宽限先放，
@@ -1226,7 +1101,7 @@ async fn accept_round(
         // 默认：按安全设置现读装配（Task 11）。回调要求 'static，窗口句柄
         // 和接收端都按值搬进去。
         AutoAccept::Off => {
-            let security = load_security_at(&ladder.data_dir)
+            let security = security_ui::load_security_at(&ladder.data_dir)
                 .map_err(|error| AcceptError::Handshake(format!("安全设置读取失败：{error}")))?;
             let fixed = PasswordStoreFile::open(&ladder.data_dir)
                 .and_then(|store| store.load())
@@ -1694,7 +1569,7 @@ fn build_ui(
                     tracing::warn!(error = %error, "settings.json 没有读出来，设置页显示默认值")
                 }
             }
-            let security = load_security_at(&data_dir).unwrap_or_else(|error| {
+            let security = security_ui::load_security_at(&data_dir).unwrap_or_else(|error| {
                 tracing::warn!(error = %error, "安全设置没有读出来，设置页显示默认值");
                 settings_ui::SecuritySettings {
                     code: true,
@@ -1705,7 +1580,7 @@ fn build_ui(
             });
             window.set_security_mode(security.code, security.prompt, security.dual);
             window.set_security_refresh(security.refresh);
-            refresh_trusted_devices(&window, &data_dir);
+            security_ui::refresh_trusted_devices(&window, &data_dir);
         }
         Err(error) => {
             tracing::warn!(error = %error, "数据目录不可用，设置页显示默认值");
@@ -1798,153 +1673,10 @@ fn build_ui(
         nav.set_page("settings".into());
     });
 
-    // Task 11 的设置页回调（都在界面线程上跑；小 JSON 的读改写与限流快照
-    // 的落盘同一形态）：本机别名与网络两行是 Task 10 的行接上落盘，安全
-    // 页的三档开关、换新三选、访问密码与可信名单的移除走 settings_ui 的
-    // 装配。保存失败只记日志：页面上显示的就是已保存的值，失败时下次启动
-    // 回到旧值（访问密码的失败走它自己的状态行，见 change-password）。
-    let alias_window = window.clone();
-    window.on_save_alias(move || {
-        if let Some(ui) = alias_window.component().upgrade() {
-            let alias = ui.get_machine_alias().to_string();
-            match crate::paths::data_dir() {
-                Ok(dir) => match SettingsStore::open(&dir) {
-                    Ok(store) => {
-                        if let Err(error) = settings_ui::save_alias(&store, &alias) {
-                            tracing::warn!(error = %error, "别名没有保存");
-                        }
-                    }
-                    Err(error) => tracing::warn!(error = %error, "设置存储打不开，别名没有保存"),
-                },
-                Err(error) => tracing::warn!(error = %error, "数据目录不可用，别名没有保存"),
-            }
-        }
-    });
-    let network_window = window.clone();
-    window.on_save_network(move || {
-        if let Some(ui) = network_window.component().upgrade() {
-            let server_url = ui.get_server_url().to_string();
-            let registration_code = ui.get_registration_code().to_string();
-            match crate::paths::data_dir() {
-                Ok(dir) => match SettingsStore::open(&dir) {
-                    Ok(store) => {
-                        // 注册码只进 settings.json（低值机密，裁决 R-2A-4），
-                        // 不进日志。
-                        if let Err(error) =
-                            settings_ui::save_network(&store, &server_url, &registration_code)
-                        {
-                            tracing::warn!(error = %error, "网络设置没有保存");
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!(error = %error, "设置存储打不开，网络设置没有保存")
-                    }
-                },
-                Err(error) => tracing::warn!(error = %error, "数据目录不可用，网络设置没有保存"),
-            }
-        }
-    });
-    let mode_window = window.clone();
-    window.on_security_mode_changed(move || save_security_from_window(&mode_window));
-    // Task 12：局域网发现开关——落盘 settings.json 的 lan_discovery。宣告
-    // 任务每次醒来现读这个值（2 s 轮询）：开着即宣告，关掉即 unregister；
-    // 状态行也由宣告任务喂（那里知道宣告是否真的成功）。保存失败只记日志：
-    // 页面显示的是已保存的值，失败时下次启动回到旧值（与 Task 11 的语义
-    // 同一口径）。
-    let lan_window = window.clone();
-    window.on_lan_discovery_changed(move || {
-        if let Some(ui) = lan_window.component().upgrade() {
-            let enabled = ui.get_lan_discovery();
-            match crate::paths::data_dir() {
-                Ok(dir) => match SettingsStore::open(&dir) {
-                    Ok(store) => {
-                        if let Err(error) = settings_ui::save_lan_discovery(&store, enabled) {
-                            tracing::warn!(error = %error, "局域网发现开关没有保存");
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!(error = %error, "设置存储打不开，局域网发现开关没有保存")
-                    }
-                },
-                Err(error) => {
-                    tracing::warn!(error = %error, "数据目录不可用，局域网发现开关没有保存")
-                }
-            }
-        }
-    });
-    let refresh_window = window.clone();
-    window.on_security_refresh_selected(move |index: i32| {
-        if let Some(ui) = refresh_window.component().upgrade() {
-            // 三选一：把勾钉在被选的那格上（点在已选格上视为保持——CheckBox
-            // 的 toggled 在取消勾选时也发，这里钉回去）。
-            ui.set_security_refresh_never(index == 0);
-            ui.set_security_refresh_daily(index == 1);
-            ui.set_security_refresh_after(index == 2);
-        }
-        save_security_from_window(&refresh_window);
-    });
-    let password_window = window.clone();
-    window.on_change_password(move || {
-        if let Some(ui) = password_window.component().upgrade() {
-            let first = ui.get_new_password().to_string();
-            let again = ui.get_new_password_again().to_string();
-            if first.is_empty() {
-                ui.set_password_status("先输入新密码".into());
-                return;
-            }
-            if first != again {
-                ui.set_password_status("两遍输入不一致".into());
-                return;
-            }
-            match crate::paths::data_dir() {
-                Ok(dir) => match settings_ui::set_fixed_password(&dir, &first) {
-                    Ok(()) => {
-                        // 修改成功：清输入，状态行说明（限流的成功记录此刻
-                        // 无从谈起——成功一直整条移除；失败计数刻意不动，
-                        // 改密码不解救锁定中的来源）。
-                        ui.set_password_status("访问密码已更新".into());
-                        ui.set_new_password(String::new().into());
-                        ui.set_new_password_again(String::new().into());
-                    }
-                    Err(error) => match settings_ui::password_error_hint(&error) {
-                        // TooShort 翻成那行说明（R-2A-6 的界面半边）。
-                        Some(hint) => ui.set_password_status(hint.into()),
-                        None => ui.set_password_status(format!("访问密码没有更新：{error}").into()),
-                    },
-                },
-                Err(error) => {
-                    ui.set_password_status(format!("数据目录不可用：{error}").into());
-                }
-            }
-        }
-    });
-    let generate_window = window.clone();
-    window.on_generate_password(move || {
-        if let Some(ui) = generate_window.component().upgrade() {
-            match settings_ui::generate_fixed_password() {
-                Ok(password) => {
-                    // 两遍都填好：两遍一致，「修改」就地可用。
-                    ui.set_new_password(password.clone().into());
-                    ui.set_new_password_again(password.into());
-                    ui.set_password_status(String::new().into());
-                }
-                Err(error) => ui.set_password_status(format!("生成失败：{error}").into()),
-            }
-        }
-    });
-    let untrust_window = window.clone();
-    window.on_untrust_device(move |key: slint::SharedString| {
-        let key = key.to_string();
-        match crate::paths::data_dir() {
-            Ok(dir) => {
-                if let Err(error) = settings_ui::untrust(&dir, &key) {
-                    tracing::warn!(error = %error, "移除可信设备失败");
-                }
-                refresh_trusted_devices(&untrust_window, &dir);
-            }
-            Err(error) => tracing::warn!(error = %error, "数据目录不可用，移除可信设备失败"),
-        }
-    });
+    // Task 11 的设置页回调住在 `security_ui`（评审 R-T11-1 的搬家）：
+    // 别名/网络/局域网发现三行与安全页的三档开关、换新三选、访问密码、
+    // 可信名单移除的注册都在那里。
+    security_ui::register_settings_callbacks(&window);
 
     // 眼睛图标：翻验证码的显隐。状态是界面线程自己的（Cell 就地翻）。
     let visible = std::cell::Cell::new(false);

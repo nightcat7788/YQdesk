@@ -7,6 +7,7 @@ pub mod auth_ui;
 pub mod controlled;
 pub mod controller;
 pub mod paths;
+pub mod security_ui;
 pub mod settings_ui;
 pub mod stream_input;
 pub mod stream_panel;
