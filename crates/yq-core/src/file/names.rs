@@ -61,7 +61,8 @@ pub fn check_peer_name(name: &str) -> Result<(), FileReject> {
 /// anything: the name itself when it is free, else `stem (2).ext`,
 /// `stem (3).ext`, ... The comparison is case-insensitive (`a.txt` blocks
 /// `A.TXT` too): a received file never overwrites, whatever file system
-/// the receive directory sits on.
+/// the receive directory sits on. Suffixed candidates stay within
+/// [`FILE_NAME_MAX`] bytes — the stem is trimmed to fit.
 pub fn collision_free(dir: &Path, name: &str) -> PathBuf {
     let taken: Vec<String> = match fs::read_dir(dir) {
         Ok(entries) => entries
@@ -81,13 +82,54 @@ pub fn collision_free(dir: &Path, name: &str) -> PathBuf {
     // in principle.
     let mut n: u64 = 2;
     loop {
-        let candidate = match name.rsplit_once('.') {
-            Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({n}).{ext}"),
-            _ => format!("{name} ({n})"),
-        };
+        let candidate = suffixed_name(name, n);
         if is_free(&candidate) {
             return dir.join(candidate);
         }
         n = n.wrapping_add(1);
     }
+}
+
+/// The candidate name with a ` (n)` suffix inserted before the extension.
+/// The suffix is never allowed to push the whole name past
+/// [`FILE_NAME_MAX`] bytes (NTFS's own component limit): the stem is
+/// trimmed to fit, at a character boundary, keeping the extension intact.
+/// Only in the pathological case of an extension so long that even an
+/// empty stem cannot fit is the extension's tail trimmed too.
+pub(crate) fn suffixed_name(name: &str, n: u64) -> String {
+    let suffix = format!(" ({n})");
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, Some(ext)),
+        _ => (name, None),
+    };
+    match ext {
+        Some(ext) => {
+            // stem + suffix + "." + ext ≤ FILE_NAME_MAX.
+            let stem_budget = FILE_NAME_MAX.saturating_sub(suffix.len() + 1 + ext.len());
+            let stem = fit_to_bytes(stem, stem_budget);
+            if stem.len() + suffix.len() + 1 + ext.len() <= FILE_NAME_MAX {
+                format!("{stem}{suffix}.{ext}")
+            } else {
+                let ext_budget = FILE_NAME_MAX - suffix.len() - 1;
+                let ext = fit_to_bytes(ext, ext_budget);
+                format!("{suffix}.{ext}")
+            }
+        }
+        None => format!(
+            "{}{suffix}",
+            fit_to_bytes(name, FILE_NAME_MAX.saturating_sub(suffix.len()))
+        ),
+    }
+}
+
+/// Cuts `s` to at most `max` bytes without splitting a character.
+fn fit_to_bytes(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }

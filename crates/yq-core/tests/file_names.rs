@@ -2,6 +2,7 @@
 //! `collision_free`）与接收落盘（`Sink`：乱序写、断点续传、整读哈希校验、
 //! 越界与超限拒绝）。全部用 tempfile 的临时目录，绝不碰真实的 Downloads。
 
+use yq_core::file::sink::publish_noclobber;
 use yq_core::file::{OfferMeta, Sink, SinkError, check_peer_name, collision_free};
 use yq_core::protocol::{FILE_CHUNK_LEN, FILE_MAX_SIZE, FILE_STREAMS, FileReject};
 
@@ -115,6 +116,35 @@ fn a_case_insensitive_collision_is_renamed() {
     );
 }
 
+#[test]
+fn a_suffixed_name_stays_inside_the_byte_bound() {
+    // 251 字节的词干 + ".txt" 恰好 255 字节；被占用时加上 " (2)" 之后
+    // 仍必须 ≤ 255 字节且保住扩展名——否则 finalize 会以一个模糊的
+    // Io 失败收场（Task 2 评审：加后缀时按字节裁词干）。
+    let dir = tempfile::tempdir().unwrap();
+    let name = format!("{}.txt", "a".repeat(251));
+    assert_eq!(name.len(), 255);
+    std::fs::write(dir.path().join(&name), b"first").unwrap();
+    let free = collision_free(dir.path(), &name);
+    let fitted = free.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        fitted.len() <= 255,
+        "suffixed name must stay within the bound: {} bytes",
+        fitted.len()
+    );
+    assert!(fitted.ends_with(".txt"), "{fitted}");
+    assert!(fitted.contains(" (2)"), "{fitted}");
+
+    // 多字节词干在字节边界上裁剪，绝不劈开一个字符。
+    let name = format!("{}.txt", "é".repeat(125) + "a"); // 251 字节
+    std::fs::write(dir.path().join(&name), b"second").unwrap();
+    let free = collision_free(dir.path(), &name);
+    let fitted = free.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(fitted.len() <= 255, "{} bytes", fitted.len());
+    assert!(fitted.ends_with(".txt"), "{fitted}");
+    assert!(fitted.contains(" (2)"), "{fitted}");
+}
+
 // ---------- Sink ----------
 
 fn hash_of(data: &[u8]) -> [u8; 32] {
@@ -155,6 +185,48 @@ fn a_transfer_writes_out_of_order_and_finalizes() {
         !dir.path().join("f.bin.part.yq").exists(),
         "sidecar data must be gone"
     );
+}
+
+#[test]
+fn a_file_planted_at_the_target_is_not_overwritten() {
+    // finalize 的最后一步必须由文件系统在链接那一刻决定"存不存在"：
+    // 接收目录里已有 f.bin → 新文件落成 f (2).bin，被占文件的字节
+    // 原样不动（裁决 R-2B-4：收到的文件绝不覆盖）。
+    let dir = tempfile::tempdir().unwrap();
+    let data = vec![5u8; 300];
+    let mut m = meta(300);
+    m.sha256 = hash_of(&data);
+    std::fs::write(dir.path().join("f.bin"), b"planted").unwrap();
+    let mut sink = Sink::open(dir.path(), &m).unwrap();
+    sink.write_chunk(0, &data).unwrap();
+    let path = sink.finalize().unwrap();
+    assert_eq!(path, dir.path().join("f (2).bin"));
+    assert_eq!(std::fs::read(&path).unwrap(), data);
+    assert_eq!(std::fs::read(dir.path().join("f.bin")).unwrap(), b"planted");
+}
+
+#[test]
+fn a_name_taken_between_choice_and_link_moves_to_the_next() {
+    // 竞态窗口的直接钉子：文件在"选好名字"之后、"链接"之前落进来——
+    // 第一个候选链接时被文件系统拒绝 → 直接跳到下一个 (n)，绝不覆盖
+    // 已占文件（R-2B-4 的最后一步是 hard_link，由文件系统裁决）。
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("f.bin"), b"planted1").unwrap();
+    std::fs::write(dir.path().join("f (2).bin"), b"planted2").unwrap();
+    let temp = dir.path().join("f.bin.part.yq");
+    std::fs::write(&temp, b"payload").unwrap();
+    let path = publish_noclobber(&temp, dir.path(), "f.bin").unwrap();
+    assert_eq!(path, dir.path().join("f (3).bin"));
+    assert_eq!(std::fs::read(&path).unwrap(), b"payload");
+    assert_eq!(
+        std::fs::read(dir.path().join("f.bin")).unwrap(),
+        b"planted1"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("f (2).bin")).unwrap(),
+        b"planted2"
+    );
+    assert!(!temp.exists(), "the temp name must be gone after publish");
 }
 
 #[test]

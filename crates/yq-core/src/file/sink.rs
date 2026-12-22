@@ -4,9 +4,10 @@
 //! sidecar (`<name>.part.yq.json`) that records the covered byte ranges,
 //! so an interrupted transfer resumes instead of starting over. Only
 //! `finalize` makes the file appear: it reads the part file back, verifies
-//! the offer's SHA-256, and only then renames it to its final,
-//! collision-free name — until that rename succeeds, nothing on disk looks
-//! like a complete file. The sink knows nothing about the network; the
+//! the offer's SHA-256, and only then publishes it under its final name
+//! with a link the file system refuses to let overwrite anything — until
+//! that publish succeeds, nothing on disk looks like a complete file. The
+//! sink knows nothing about the network; the
 //! engine feeds it decoded chunks and decides what a disconnect means.
 //! Logging records the user-visible name only, never a local path.
 
@@ -19,13 +20,17 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tracing::debug;
 
-use crate::file::names::{check_peer_name, collision_free};
+use crate::file::names::{check_peer_name, suffixed_name};
 use crate::protocol::{FILE_CHUNK_LEN, FILE_MAX_SIZE, FileReject, TransferId};
 
 /// The data half of an interrupted transfer: `<name>.part.yq`.
 const PART_SUFFIX: &str = ".part.yq";
 /// The state half: `<name>.part.yq.json`.
 const SIDECAR_SUFFIX: &str = ".part.yq.json";
+/// How many ` (n)` names one publish may walk before it gives up as an
+/// honest `Io` failure (a hundred same-named files in one receive
+/// directory is not a state worth engineering past).
+const PUBLISH_NAME_TRIES: u64 = 100;
 
 /// What the receiver knows about one offer before any stream opens. The
 /// fields mirror the wire's `FileOffer`.
@@ -195,8 +200,9 @@ impl Sink {
         }
     }
 
-    /// Verifies the whole part file against the offer's hash and renames it
-    /// to its final, collision-free name. A mismatch deletes the part file
+    /// Verifies the whole part file against the offer's hash and publishes
+    /// it under its final, never-clobbering name (see
+    /// [`publish_noclobber`]). A mismatch deletes the part file
     /// and the sidecar: bad data must not poison the next resume. An
     /// incomplete range set is defensive — the engine never calls this
     /// early, and the answer is the typed reason, not a panic.
@@ -228,9 +234,10 @@ impl Sink {
             let _ = fs::remove_file(&self.sidecar_path);
             return Err(SinkError::Rejected(FileReject::HashMismatch));
         }
-        let final_path = collision_free(&self.dir, &self.meta.name);
-        drop(self.file); // release the handle before the rename
-        fs::rename(&self.part_path, &final_path)?;
+        // Release our own handle first: hard_link works on an open file,
+        // but removing the temp name afterwards does not.
+        drop(self.file);
+        let final_path = publish_noclobber(&self.part_path, &self.dir, &self.meta.name)?;
         // The file is in place; losing the sidecar's removal must not fail
         // the finished transfer (a leftover sidecar without a part file
         // simply starts over on the next open).
@@ -248,6 +255,41 @@ impl Sink {
         let _ = fs::remove_file(&self.part_path);
         let _ = fs::remove_file(&self.sidecar_path);
     }
+}
+
+/// Publishes the verified part file under `name` inside `dir`, never
+/// replacing an existing file. The last step is [`fs::hard_link`], which
+/// the file system itself refuses when the target name exists at link
+/// time — so a file planted between the name choice and this call, or a
+/// Unicode fold the local case table disagrees with, cannot be overwritten
+/// (ruling R-2B-4). The temp file shares the directory, hence the volume,
+/// so the link is a same-volume operation; on success the temp name is
+/// removed (best effort — the data is already in place, and a leftover
+/// part is truncated by the next fresh open). On `AlreadyExists` the next
+/// ` (n)` name is tried, bounded; when the bound runs out the error is an
+/// honest `Io` and the part file stays for a later resume.
+pub fn publish_noclobber(part_path: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    for n in 1..=PUBLISH_NAME_TRIES {
+        let candidate = if n == 1 {
+            name.to_string()
+        } else {
+            suffixed_name(name, n)
+        };
+        let target = dir.join(&candidate);
+        match fs::hard_link(part_path, &target) {
+            Ok(()) => {
+                let _ = fs::remove_file(part_path);
+                return Ok(target);
+            }
+            // The name was taken (or was taken just now): move to the
+            // next one, never replace.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other(format!(
+        "no free name for the received file after {PUBLISH_NAME_TRIES} tries"
+    )))
 }
 
 /// Scans `dir` for a `*.part.yq.json` whose `(sha256, size)` matches the
