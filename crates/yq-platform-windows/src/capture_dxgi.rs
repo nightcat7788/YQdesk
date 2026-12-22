@@ -605,10 +605,10 @@ fn other(context: &str, e: windows::core::Error) -> PlatformError {
 /// The `display_id`th desktop-attached output (0-based) of `adapter`, in
 /// the adapter's `EnumOutputs` order. Outputs not attached to the desktop
 /// are skipped, matching the WGC side's "attached monitors only" view.
-/// On multi-monitor machines this order need not agree with `capture_wgc`'s
-/// `EnumDisplayMonitors` order - the two capture paths can map one
-/// `display_id` to different monitors. Step 2's multi-display work lands
-/// here (and in `capture_wgc`'s `monitor_by_index`) and must unify the two.
+/// The two capture paths agree by construction: this order is what defines
+/// `display_id` everywhere, and `capture_wgc::display_monitor` resolves a
+/// `display_id` through the same walk, to the monitor whose HMONITOR
+/// `enumerate_displays` pairs with the entry (Task 9's review SF-1).
 fn attached_output(adapter: &IDXGIAdapter, display_id: u8) -> Result<IDXGIOutput, PlatformError> {
     let mut attached = 0u32;
     let mut index = 0u32;

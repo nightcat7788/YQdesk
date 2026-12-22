@@ -308,10 +308,14 @@ pub fn enumerate_displays(gpu: &Gpu) -> Result<Vec<DesktopDisplay>, PlatformErro
             }
             let gdi_device = wide_to_string_lossy(&info.szDevice);
 
-            // 源 GDI 名相同的活动路径：带出这台显示器的名字与刷新率。
-            let matched = path_infos
-                .iter()
-                .find(|path| path.source_gdi.eq_ignore_ascii_case(&gdi_device));
+            // 源 GDI 名相同的活动路径：带出这台显示器的名字与刷新率。任一
+            // 侧的名字为空就不配（空配空会把没有名字的路径错配给这块
+            // HMONITOR——Task 9 评审 N-1）。
+            let matched = path_infos.iter().find(|path| {
+                !gdi_device.is_empty()
+                    && !path.source_gdi.is_empty()
+                    && path.source_gdi.eq_ignore_ascii_case(&gdi_device)
+            });
             let (refresh_num, refresh_den, friendly_name) = match matched {
                 Some(path) => (
                     path.refresh_num,

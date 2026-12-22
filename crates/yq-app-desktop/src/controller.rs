@@ -25,7 +25,8 @@
 //! 声音（2C Task 8）：控制中心的声音行由三个 watch 驱动（`sound_row` 纯装
 //! 配；行的可用位是对端宣布的 `FEATURE_AUDIO`，静音叶要 CONTROL）。「开启
 //! 声音」发 `AudioRequest` 并在 2 s 内等回执起停 [`run_audio_receiver`]（视
-//! 频延迟喂接收快照的 glass-to-glass p50）；「静音远行」「恢复设置」发
+//! 频延迟喂接收快照的 glass-to-glass p50；换显示器重建后跟随新接收端的
+//! 快照，评审 SF-2）；「静音远行」「恢复设置」发
 //! `SetSpeakerMute`；会话收尾停并 join 接收端。音频的计数不上界面（基准
 //! 的事，Task 11）。
 //!
@@ -964,11 +965,16 @@ async fn flow(
     // 驱动接收管线直到离开；join 的结果在这里决定退出码。
     let mut gone = host.gone();
     // 声音接线：叶动作 → 协议消息/声音接收端的启停（在会话收尾时一并收）。
+    // video_latency 的换手通道：drive_receiver 重建接收管线后把新快照交给
+    // run_sound 的搬运任务（评审 SF-2）。
     let (sound_shutdown_tx, sound_shutdown_rx) = watch::channel(false);
+    let (latency_swap_tx, latency_swap_rx) =
+        tokio::sync::mpsc::unbounded_channel::<watch::Receiver<ReceiverSnapshot>>();
     let mut sound_task = tokio::spawn(run_sound(
         Arc::clone(&session),
         window.clone(),
         receiver.snapshot.clone(),
+        latency_swap_rx,
         sound_on_tx,
         muted_tx,
         restore_tx,
@@ -1011,6 +1017,7 @@ async fn flow(
         &mut wiring,
         kit,
         switch_rx,
+        latency_swap_tx,
         t0,
         opts.exit_after_first_frame,
     )
@@ -1103,7 +1110,8 @@ enum ReceiverEnd {
 /// 停了”在统计 tick 里用 [`ReceiverHandle::running`] 察觉（对端断开后的止损、
 /// 或 30 连败放弃）。换显示器（2C Task 9）的 (d, w, h) 从 `switches` 到了
 /// 就全重建：停旧（有界）→ 按新尺寸建解码器/[`SlintPresenter`]/
-/// `run_receiver` → `set_physical_size`。
+/// `run_receiver` → `set_physical_size`；重建出的新快照经
+/// `latency_swap_tx` 交给声音的 video_latency 转发（评审 SF-2）。
 // 签名是任务定的：参数表加上重建材料与切换通道后超过 clippy 的默认上限
 // （与 flow 的同一处理）。
 #[allow(clippy::too_many_arguments)]
@@ -1115,6 +1123,7 @@ async fn drive_receiver(
     control: &mut Control,
     kit: RebuildKit,
     mut switches: tokio::sync::mpsc::UnboundedReceiver<(u8, u16, u16)>,
+    latency_swap_tx: tokio::sync::mpsc::UnboundedSender<watch::Receiver<ReceiverSnapshot>>,
     t0: u64,
     exit_after_first_frame: bool,
 ) -> ReceiverEnd {
@@ -1196,6 +1205,10 @@ async fn drive_receiver(
                                 first = new.first_frame.clone();
                                 receiver = Some(new);
                                 window.set_physical_size(width as u32, height as u32);
+                                // 声音的 video_latency 转发换手到新接收端的
+                                // 快照（评审 SF-2）；声音接线已收（通道关闭）
+                                // 时送不进，无碍。
+                                let _ = latency_swap_tx.send(snapshot.clone());
                             }
                             Err(reason) => {
                                 tracing::warn!(reason = %reason, display = display_id, "接收管线重建失败");
@@ -1454,6 +1467,7 @@ async fn run_sound(
     session: Arc<ControllerSession>,
     window: StreamWindowHandle,
     video_snapshot: watch::Receiver<ReceiverSnapshot>,
+    latency_swaps: tokio::sync::mpsc::UnboundedReceiver<watch::Receiver<ReceiverSnapshot>>,
     sound_on_tx: watch::Sender<bool>,
     muted_tx: watch::Sender<bool>,
     restore_tx: watch::Sender<bool>,
@@ -1466,9 +1480,12 @@ async fn run_sound(
     let mut receiver: Option<(AudioReceiverHandle, watch::Sender<bool>)> = None;
     // video_latency watch：把视频接收快照的 glass-to-glass p50 搬进去（现值
     // 与每次变化；首 offer 前的现值喂入是 run_audio_receiver 自己的纪律）。
+    // 换显示器重建后 latency_swaps 交给新接收端的快照，搬运随之换手（评审
+    // SF-2），不用重启任务。
     let (video_latency_tx, video_latency_rx) = watch::channel(None);
     let forwarder = tokio::spawn(forward_glass_to_glass(
         video_snapshot,
+        latency_swaps,
         video_latency_tx.clone(),
     ));
 
@@ -1696,9 +1713,13 @@ fn start_audio_receiver(
 }
 
 /// 把视频接收快照的 glass-to-glass p50 搬进声音接收端的 video_latency watch
-/// （现值与每次变化；任一端的 watch 关了，搬运任务随之退出）。
+/// （现值与每次变化）；换显示器重建接收管线后，swap 通道交给新接收端的快
+/// 照，搬运随之换手——新快照的现值立刻喂入，旧快照不再跟随（Task 9 评审
+/// SF-2：否则切换后音频的播放目标冻结在切换前的最后一个值）。任一端的
+/// watch 关了、或 swap 通道关了（会话在收尾），搬运任务随之退出。
 async fn forward_glass_to_glass(
     mut snapshot: watch::Receiver<ReceiverSnapshot>,
+    mut swaps: tokio::sync::mpsc::UnboundedReceiver<watch::Receiver<ReceiverSnapshot>>,
     video_latency: watch::Sender<Option<u64>>,
 ) {
     loop {
@@ -1706,8 +1727,17 @@ async fn forward_glass_to_glass(
         if video_latency.send(glass_to_glass).is_err() {
             return; // 声音接收端没了
         }
-        if snapshot.changed().await.is_err() {
-            return; // 视频接收端没了
+        tokio::select! {
+            // 换手：新接收端的快照接管，回到循环顶喂它的现值。
+            swapped = swaps.recv() => match swapped {
+                Some(new_snapshot) => snapshot = new_snapshot,
+                None => return, // swap 通道关了：会话在收尾
+            },
+            changed = snapshot.changed() => {
+                if changed.is_err() {
+                    return; // 视频接收端没了
+                }
+            }
         }
     }
 }
@@ -2065,5 +2095,68 @@ mod tests {
         assert!(center_action("display", "display-x").is_none());
         assert!(center_action("more", "nope").is_none());
         assert!(center_action("", "").is_none());
+    }
+
+    /// 声音的 video_latency 转发跟随当前接收端（评审 SF-2）：现值立刻喂入、
+    /// 变化照常跟随；换手通道交给重建出的新快照后，新现值立刻喂入，旧快照
+    /// 从此不再进来。纯 watch 驱动，无设备无会话。
+    #[tokio::test]
+    async fn the_video_latency_forwarder_follows_the_receiver_a_switch_hands_over() {
+        let snapshot = |ns: Option<u64>| ReceiverSnapshot {
+            glass_to_glass_p50_ns: ns,
+            ..ReceiverSnapshot::default()
+        };
+        let (first_tx, first_rx) = watch::channel(snapshot(Some(40_000_000)));
+        let (second_tx, second_rx) = watch::channel(snapshot(Some(30_000_000)));
+        let (swap_tx, swap_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (latency_tx, mut latency_rx) = watch::channel(None);
+        let task = tokio::spawn(forward_glass_to_glass(first_rx, swap_rx, latency_tx));
+
+        // 现值立刻喂入（首 offer 前的现值喂入是 run_audio_receiver 自己的
+        // 纪律，Task 4 的 SF-1）。
+        tokio::time::timeout(Duration::from_secs(1), latency_rx.changed())
+            .await
+            .expect("现值没有喂进来")
+            .expect("video_latency 的接收端没了");
+        assert_eq!(*latency_rx.borrow_and_update(), Some(40_000_000));
+
+        // 旧快照的变化照常跟随。
+        first_tx.send_modify(|s| s.glass_to_glass_p50_ns = Some(60_000_000));
+        tokio::time::timeout(Duration::from_secs(1), latency_rx.changed())
+            .await
+            .expect("变化没有跟进来")
+            .expect("video_latency 的接收端没了");
+        assert_eq!(*latency_rx.borrow_and_update(), Some(60_000_000));
+
+        // 换手：swap 通道交给新接收端的快照，新现值立刻喂入。
+        swap_tx.send(second_rx).expect("swap 通道送不进去");
+        tokio::time::timeout(Duration::from_secs(1), latency_rx.changed())
+            .await
+            .expect("换手后的现值没有喂进来")
+            .expect("video_latency 的接收端没了");
+        assert_eq!(*latency_rx.borrow_and_update(), Some(30_000_000));
+
+        // 新快照的变化跟随；旧快照同时段的变化不再进来。
+        first_tx.send_modify(|s| s.glass_to_glass_p50_ns = Some(80_000_000));
+        second_tx.send_modify(|s| s.glass_to_glass_p50_ns = Some(20_000_000));
+        tokio::time::timeout(Duration::from_secs(1), latency_rx.changed())
+            .await
+            .expect("新快照的变化没有跟进来")
+            .expect("video_latency 的接收端没了");
+        assert_eq!(*latency_rx.borrow_and_update(), Some(20_000_000));
+
+        // 旧快照的后续变化进不来：等上一拍，值不动。
+        first_tx.send_modify(|s| s.glass_to_glass_p50_ns = Some(90_000_000));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(*latency_rx.borrow(), Some(20_000_000), "旧快照还在被跟随");
+
+        // 两头的 watch 都收了，搬运任务自己退出。
+        drop(first_tx);
+        drop(second_tx);
+        drop(swap_tx);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("搬运任务没有退出")
+            .expect("搬运任务 panic");
     }
 }
