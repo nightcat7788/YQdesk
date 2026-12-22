@@ -125,7 +125,11 @@ struct AssembledVerifier {
     fixed: Option<PasswordRecord>,
     /// auth_state.json 的落盘目录（应用数据目录根）。
     store_dir: PathBuf,
-    /// 挑战盐的交替计数：偶数次取 temp.salt，奇数次取 fixed.salt。
+    /// 挑战盐的交替计数：偶数次取 temp.salt，奇数次取 fixed.salt。计数在
+    /// 验证器（即所有对端）之间共享（评审 N3）：交错握手会 skew「3 次挑
+    /// 战覆盖两把盐」的可用性，但无害于安全——`verify` 对两份记录都验，
+    /// 拿到哪把盐都对得上答案；接受回合本就顺序进行（一次一条连接），
+    /// 这个性质留给并发化的任务先解决。
     challenge_index: AtomicUsize,
 }
 
@@ -137,6 +141,12 @@ fn remote_key(remote: &EndpointId) -> Option<String> {
 }
 
 /// 当前 UNIX 毫秒：限流与落盘的时钟（存储层读真钟，纯逻辑注入时间）。
+/// 时钟回拨到纪元之前时映射成 0——这对限流器是收得最紧的方向（评审
+/// N2）：`check` 在 `now < locked_until` 时保持锁定，0 < 真实的锁定时刻
+/// 恒成立，锁定中的来源被继续拒掉；反之核心令牌钟的 `u64::MAX`（「无法
+/// 作证」）用在限流表上会把一切锁定判成过期（fail-open），还会把新记的
+/// 失败永远钉在未来（`saturating_sub` 永远到不了窗口期，锁定期不清）。
+/// 两种时钟坏了都是 Windows 上的非起点状态，这里只固定方向。
 fn unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -235,7 +245,9 @@ impl PasswordVerifier for AssembledVerifier {
         };
         // 快照落盘——锁定触发的这一次也要写进去（重启不清零，Review
         // Focus 1）。写失败只记日志：内存里的计数照常生效，重启后从上
-        // 一次成功的快照继续。
+        // 一次成功的快照继续。这是同步 verify 里的一次小 JSON 落盘（既有
+        // 代码库形态）；它要真长大了，spawn_blocking 的搬家点就在这。
+        // （评审 N4：现状可接受，搬家点在此备案。）
         let snapshot = limiter.snapshot();
         drop(limiter);
         let auth_state = AuthStateFile::open(&self.store_dir);
@@ -290,8 +302,16 @@ pub fn rotate_temp_code(
         }
         _ => {
             let (code, record) = generate_temp_code()?;
-            *write_lock(&state.temp) = record;
-            *write_lock(&state.temp_code) = code;
+            // 记录与明文在同一段临界区里换掉（评审 N1）：两把写锁都攥在手
+            // 里再落笔，读者配不到「新记录 + 旧明文」的中间态。（产品里换
+            // 新只发生在会话结束的顺序分支上，与验证器/卡片并发的机会本
+            // 就没有；这一段把不变量钉在代码里，后面的任务并发化时不会踩。）
+            let mut temp = write_lock(&state.temp);
+            let mut plaintext = write_lock(&state.temp_code);
+            *temp = record;
+            *plaintext = code;
+            drop(temp);
+            drop(plaintext);
             state.rotation_unix_ms.store(now_unix_ms, Ordering::Relaxed);
             Ok(())
         }
