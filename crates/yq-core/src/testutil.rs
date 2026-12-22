@@ -16,13 +16,19 @@ use crate::platform::{
 };
 #[cfg(feature = "testutil")]
 use crate::protocol::ALPN;
-use crate::protocol::{Capabilities, Codec, ControlMessage, DisplayInfo, InputKind, permission};
+use crate::protocol::{
+    Capabilities, Codec, ControlMessage, DisplayInfo, InputKind, our_features, permission,
+};
 use crate::ticket::{TICKET_TTL, new_ticket};
 use crate::transport::Incoming;
 use crate::transport::controlled::{
-    AcceptOutcome, ControlledSession, VideoOffer, accept_controller,
+    AcceptOutcome, ControlledSession, HANDSHAKE_TIMEOUT, VideoOffer, accept_controller,
+    accept_controller_within,
 };
-use crate::transport::controller::{ControllerSession, connect_controller};
+use crate::transport::controller::{
+    AUTHORIZE_WAIT, CONNECT_TIMEOUT, ControllerSession, connect_controller,
+    connect_controller_within,
+};
 #[cfg(feature = "testutil")]
 use crate::transport::endpoint::transport_config;
 #[cfg(feature = "testutil")]
@@ -271,8 +277,21 @@ fn pair_caps() -> Capabilities {
 /// 必须活到连接建立为止：这里先把它 spawn 出去，票据连上后再 await 会话。
 /// 返回（被控端, 主控端）两条会话，供发送/接收管线的测试共用。
 /// 主控端以 `permission` 请求控制权，被控端照单全收（granted == 请求值）。
+/// 两端各宣告本构建的 [`our_features`]（与产品入口相同）。
 pub async fn connected_pair_with_permission(
     permission: u8,
+) -> (Arc<ControlledSession>, Arc<ControllerSession>) {
+    connected_pair_announcing(permission, our_features(), our_features()).await
+}
+
+/// [`connected_pair_with_permission`] 带两端手工指定的特性宣告。产品入口
+/// （[`connected_pair_with_permission`]）宣告的是本构建的
+/// [`our_features`]，所以"对端什么都不宣告"（旧构建）的会话只能在这里组：
+/// 两端都传 0。
+pub async fn connected_pair_announcing(
+    permission: u8,
+    controller_flags: u64,
+    controlled_flags: u64,
 ) -> (Arc<ControlledSession>, Arc<ControllerSession>) {
     let controlled = build_endpoint(&EndpointConfig {
         bind: Some("127.0.0.1:0".parse().unwrap()),
@@ -290,16 +309,35 @@ pub async fn connected_pair_with_permission(
 
     let addr = controlled.addr.clone();
     let accept = tokio::spawn(async move {
-        match accept_controller(&controlled, PAIR_TOKEN, pair_offer(), false).await {
+        match accept_controller_within(
+            &controlled,
+            PAIR_TOKEN,
+            pair_offer(),
+            false,
+            HANDSHAKE_TIMEOUT,
+            controlled_flags,
+        )
+        .await
+        {
             Ok(AcceptOutcome::Session(session)) => Arc::new(session),
             Ok(_) => panic!("testutil: the loopback controller was refused"),
             Err(err) => panic!("testutil: the loopback accept failed: {err}"),
         }
     });
     let ticket = new_ticket(addr, PAIR_TOKEN, TICKET_TTL).expect("testutil: creating the ticket");
-    let session = connect_controller(&controller, &ticket, pair_caps(), permission, None)
-        .await
-        .expect("testutil: the loopback connect failed");
+    let session = connect_controller_within(
+        &controller,
+        &ticket,
+        pair_caps(),
+        permission,
+        None,
+        CONNECT_TIMEOUT,
+        AUTHORIZE_WAIT,
+        || {},
+        controller_flags,
+    )
+    .await
+    .expect("testutil: the loopback connect failed");
     let remote = accept
         .await
         .expect("testutil: the loopback accept task panicked");

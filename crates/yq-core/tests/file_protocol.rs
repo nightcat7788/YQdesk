@@ -8,9 +8,9 @@
 use std::path::PathBuf;
 
 use yq_core::protocol::{
-    CONTROL_MAX_LEN, ChunkHeaderError, ControlMessage, FILE_CHUNK_LEN, FILE_LIST_MAX_ENTRIES,
-    FILE_NAME_MAX, FILE_STREAMS, FileEntry, FileListing, FileReject, TransferId,
-    decode_chunk_header, encode_chunk_header, encode_control,
+    CONTROL_MAX_LEN, ChunkHeaderError, ControlMessage, FEATURE_FILE_TRANSFER, FILE_CHUNK_LEN,
+    FILE_LIST_MAX_ENTRIES, FILE_NAME_MAX, FILE_STREAMS, FileEntry, FileListing, FileReject,
+    TransferId, decode_chunk_header, encode_chunk_header, encode_control, our_features,
 };
 
 /// 本文件全部用例共用的 transfer_id：随意但固定。
@@ -178,4 +178,11 @@ fn a_full_listing_stays_inside_one_control_frame() {
         "frame is {} bytes",
         frame.len()
     );
+}
+
+/// 计划 2B 的 Task 8：端到端传输、暂停、取消、队列、重连续传、被控端接线与限速链路上
+/// 的优先级（Task 5–7、11）都成立之后，本构建对每个会话宣告文件传输位。
+#[test]
+fn this_build_announces_file_transfer() {
+    assert_ne!(our_features() & FEATURE_FILE_TRANSFER, 0);
 }

@@ -24,11 +24,22 @@ fn offer() -> VideoOffer {
     }
 }
 
-/// This build speaks no optional feature yet: each feature plan turns on its
-/// own bit only once that feature works end to end.
+/// This build speaks file transfer: plan 2B's Task 8 turned the bit on once
+/// an end-to-end transfer, pause, cancel, the queue, resume after a
+/// reconnect, the controlled side's wiring and the priority on a rate-capped
+/// link all worked (`tests/file_engine.rs`, `tests/file_priority.rs`). Every
+/// other feature stays off until its own plan turns it on, the same rule.
 #[test]
-fn the_product_announces_no_features_yet() {
-    assert_eq!(our_features(), 0);
+fn the_product_announces_file_transfer() {
+    assert!(
+        our_features() & FEATURE_FILE_TRANSFER != 0,
+        "file transfer works end to end; the bit must be on"
+    );
+    assert_eq!(
+        our_features(),
+        FEATURE_FILE_TRANSFER,
+        "no other feature's plan has turned its bit on yet"
+    );
 }
 
 /// Both ends of a real session announce chosen flags and each reads back
@@ -89,10 +100,10 @@ async fn each_end_sees_the_other_ends_announced_flags() {
     remote.close().await;
 }
 
-/// The product entry points announce `our_features()` — zero today — and an
-/// announcement of zero reads back as an empty `PeerFeatures` on both ends.
+/// The product entry points announce `our_features()` — file transfer, since
+/// plan 2B's Task 8 — and each end reads back exactly the other end's bits.
 #[tokio::test]
-async fn announcing_zero_gives_an_empty_peer_features() {
+async fn the_product_announcement_reads_back_on_both_ends() {
     let (controlled_ep, controller_ep) = build_pair().await;
     let addr = controlled_ep.addr.clone();
     let accepted = tokio::spawn(async move {
@@ -111,10 +122,19 @@ async fn announcing_zero_gives_an_empty_peer_features() {
     else {
         panic!("expected a session")
     };
-    for peer in [session.peer_features(), remote.peer_features()] {
-        assert!(peer.is_empty());
-        assert_eq!(peer.bits(), 0);
-        assert!(!peer.has(FEATURE_FILE_TRANSFER));
+    // `Features` is recorded by each end's background read loop, so the
+    // announcement may land a tick after the connect returns: poll, like the
+    // other cross-view tests in this file.
+    let peer = wait_for_bits(|| session.peer_features(), our_features()).await;
+    let remote_peer = wait_for_bits(|| remote.peer_features(), our_features()).await;
+    for peer in [peer, remote_peer] {
+        assert_eq!(
+            peer.bits(),
+            our_features(),
+            "each end reads exactly the other end's announcement"
+        );
+        assert!(peer.has(FEATURE_FILE_TRANSFER));
+        assert!(!peer.is_empty());
         assert!(!peer.has(FEATURE_AUDIO));
         assert!(!peer.has(FEATURE_MULTI_DISPLAY));
     }

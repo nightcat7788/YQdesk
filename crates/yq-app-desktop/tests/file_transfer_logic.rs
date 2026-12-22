@@ -38,7 +38,7 @@ use tokio::sync::mpsc;
 use yq_app_desktop::controlled::attach_controlled_files;
 use yq_core::file::{FileEngine, FileEngineConfig, FileEvent, TransferState};
 use yq_core::protocol::{ControlMessage, FEATURE_FILE_TRANSFER, permission};
-use yq_core::testutil::connected_pair_with_permission;
+use yq_core::testutil::{connected_pair_announcing, connected_pair_with_permission};
 use yq_core::transport::Incoming;
 use yq_core::transport::controlled::ControlledSession;
 use yq_core::transport::controller::ControllerSession;
@@ -365,10 +365,11 @@ async fn a_view_only_session_starts_no_engine() {
     }
 }
 
-/// 不宣告特性位的 CONTROL 对：FileBrowse 无答复。
+/// 不宣告特性位的 CONTROL 对：FileBrowse 无答复。两端都不宣告（产品入口
+/// 自 Task 8 起带着本位，所以不能用它组"静默对端"）。
 #[tokio::test]
 async fn a_session_without_the_feature_starts_no_engine() {
-    let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
+    let (controlled, controller) = connected_pair_announcing(permission::CONTROL, 0, 0).await;
     // 不发 Features。
 
     let served = tempdir().unwrap();

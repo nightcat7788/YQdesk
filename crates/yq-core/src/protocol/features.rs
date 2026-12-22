@@ -18,9 +18,13 @@ pub const FEATURE_MULTI_DISPLAY: u64 = 1 << 2;
 
 /// The features this build speaks. Every bit stays off until its own feature
 /// plan turns it on — and a plan does so only once its feature works end to
-/// end, never before.
+/// end, never before. File transfer turned on at plan 2B's Task 8: an
+/// end-to-end transfer over a loopback session, pause, cancel, the queue,
+/// resume after a reconnect, the controlled side's wiring and the priority
+/// on a rate-capped link all work (`tests/file_engine.rs`,
+/// `tests/file_priority.rs`).
 pub fn our_features() -> u64 {
-    0
+    FEATURE_FILE_TRANSFER
 }
 
 /// Read-only view of the flags a peer announced in its `Features` message;

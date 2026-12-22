@@ -17,14 +17,15 @@ use yq_core::protocol::{
     ControlMessage, FEATURE_FILE_TRANSFER, FILE_CHUNK_LEN, FILE_STREAMS, FileReject, StreamKind,
     permission,
 };
-use yq_core::testutil::{connected_pair, connected_pair_with_permission};
+use yq_core::testutil::{connected_pair_announcing, connected_pair_with_permission};
 use yq_core::transport::Incoming;
 use yq_core::transport::controlled::ControlledSession;
 use yq_core::transport::controller::ControllerSession;
 
 /// 两个手工宣告特性位的回环会话：`ControlMessage::Features { flags:
-/// FEATURE_FILE_TRANSFER }` 在会话建立之后由双方各发一条（与地基任务的
-/// 约定一致——`our_features()` 仍是 0，Task 8 才打开）。用
+/// FEATURE_FILE_TRANSFER }` 在会话建立之后由双方各发一条。Task 8 起本构建
+/// 自己就宣告这一位（`connected_pair_with_permission` 的两端因此也带着它），
+/// 这里仍手工再宣告一次，让测试不依赖产品的开关。用
 /// `connected_pair_with_permission(permission::CONTROL)`：被控端侧的
 /// `Incoming::File` 有 granted == CONTROL 的闸（与输入/剪贴板同一道），
 /// VIEW 对交不出文件流。
@@ -81,12 +82,13 @@ async fn a_file_stream_reaches_the_controller_when_the_feature_is_on() {
     assert_eq!(got, [1, 2, 3]);
 }
 
-/// 没宣告特性位的对端（普通 `connected_pair()`）开的 File 流两头都得停：
+/// 没宣告特性位的对端（`connected_pair_announcing(.., 0, 0)`：两端都不宣告，
+/// 因为产品入口自 Task 8 起带着本位）开的 File 流两头都得停：
 /// 主控端的 `next_file_stream()` 1 s 内没有任何结果，被控端的
 /// `next_incoming()` 交不出 `Incoming::File`、refused 计数前进。
 #[tokio::test]
 async fn a_file_stream_from_a_silent_peer_is_stopped() {
-    let (controlled, controller) = connected_pair().await;
+    let (controlled, controller) = connected_pair_announcing(permission::VIEW, 0, 0).await;
 
     // 方向一：被控端开 File 流——主控端把它当未知 kind 停掉，
     // next_file_stream() 在 1 s 内必须没有任何结果。
@@ -364,11 +366,11 @@ async fn a_file_travels_end_to_end_and_verifies() {
     wait_seen(&c_seen, 2, |m| matches!(m, ControlMessage::FileDone { .. })).await;
 }
 
-/// 没宣告特性位的对端：`offer` 本地就回 `FeatureOff`，
+/// 没宣告特性位的对端（两端都不宣告）：`offer` 本地就回 `FeatureOff`，
 /// 网络上订阅不到任何文件消息。
 #[tokio::test]
 async fn an_offer_without_the_feature_is_refused_locally() {
-    let (controlled, controller) = connected_pair().await;
+    let (controlled, controller) = connected_pair_announcing(permission::VIEW, 0, 0).await;
     let src_dir = tempdir().unwrap();
     let scratch = tempdir().unwrap();
     let path = src_dir.path().join("tiny.bin");
@@ -377,7 +379,7 @@ async fn an_offer_without_the_feature_is_refused_locally() {
     let (events_tx, _events) = mpsc::channel(64);
     let engine = FileEngine::new(
         Arc::new(Arc::clone(&controller)),
-        controller.peer_features(), // 空：对端什么都没宣告
+        controller.peer_features(), // 空：对端什么都没宣告（两端都不宣告）
         FileEngineConfig {
             receive_dir: scratch.path().to_path_buf(),
             browse_root: scratch.path().to_path_buf(),
