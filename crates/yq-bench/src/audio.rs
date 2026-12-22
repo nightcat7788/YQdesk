@@ -166,14 +166,21 @@ pub fn run_audio(opts: AudioOpts) -> Result<AudioReport, String> {
     let mut scheduled: Vec<(u64, Vec<u8>)> = Vec::with_capacity(frames as usize);
     let mut seq = 0u32;
     let mut prev_payload: Option<Vec<u8>> = None;
-    let mut t0 = 0;
+    // The anchor is the first assembled frame's capture stamp. A bool, never
+    // a zero sentinel: `monotonic_ns()` can read exactly 0 on its first call
+    // in a fresh process (the clock origin's granularity), and a zero
+    // sentinel would silently re-anchor to the next frame, shifting the
+    // whole run by one frame period.
+    let mut anchored = false;
+    let mut t0 = 0u64;
     for _ in 0..frames {
         let chunk = capture
             .next_chunk(Duration::ZERO)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "the fake capture ran short".to_string())?;
         for (t_ns, pcm) in assembler.push(&chunk) {
-            if t0 == 0 {
+            if !anchored {
+                anchored = true;
                 t0 = t_ns;
             }
             let payload = codec.encode(&pcm).map_err(|e| e.to_string())?;
