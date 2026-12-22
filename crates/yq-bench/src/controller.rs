@@ -61,7 +61,7 @@ use yq_platform_windows::media::{
 };
 use yq_platform_windows::present::{ImportRoute, SlintPresenter};
 use yq_platform_windows::slint_ui::{
-    UiGlobals, UiHandle, UiThread, VideoView, request_redraw_now, spawn_ui_thread,
+    UiGlobals, UiHandle, UiThread, VideoView, request_redraw_now, spawn_ui_thread_paced,
 };
 
 use crate::click::{ClickRecord, Clicker, clicks_to_json};
@@ -265,7 +265,11 @@ async fn connect_and_measure(
     // UI products travel from the event-loop thread through this cell.
     let products: Arc<Mutex<Option<UiProducts>>> = Arc::new(Mutex::new(None));
     let products_for_build = Arc::clone(&products);
-    let ui = spawn_ui_thread(&gpu, move |globals: &UiGlobals| {
+    // 测量窗口按垂直空白呈现（AutoVsync/FIFO，fix F4）：Immediate 不等垂
+    // 直空白，被控端拍的又是这块桌面——主控窗口的呈现会把合成器喂过刷新
+    // 率（compositor: UNPACED），整轮作废。产品的流窗口保持 Immediate 不变
+    // （见 slint_ui::present_mode_for）。
+    let ui = spawn_ui_thread_paced(&gpu, move |globals: &UiGlobals| {
         build_window(globals, products_for_build)
     })?;
 

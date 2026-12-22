@@ -39,30 +39,55 @@ pub struct UiGlobals {
 
 /// The present mode the process's windows present with.
 ///
-/// `Immediate`. With Slint's own `AutoVsync` the wgpu backend takes Fifo on
-/// the reference machine, and there a 1920x1080 window presenting 60 frames
-/// a second blocks in `present()` for a whole refresh on every frame (15.1
-/// ms p50 with a bare wgpu window; 0.4 ms with `Immediate`). A stream's
-/// frames arrive already paced by their source, so that wait only costs a
-/// frame of latency (`render_ms` 15-20 instead of 2-3). `Immediate` does
-/// not wait for the vertical blank: a window the display scans out
-/// directly can tear, one the desktop compositor composes cannot.
+/// `Immediate` (unless `YQ_STREAM_PRESENT_MODE=vsync`, see
+/// [`requested_present_mode`]) — except in a process whose window is a
+/// **measurement** window (the bench's controller window), which asks for
+/// the paced mode (see [`present_mode_for`]). With Slint's own `AutoVsync`
+/// the wgpu backend takes Fifo on the reference machine, and there a
+/// 1920x1080 window presenting 60 frames a second blocks in `present()`
+/// for a whole refresh on every frame (15.1 ms p50 with a bare wgpu
+/// window; 0.4 ms with `Immediate`). A stream's frames arrive already
+/// paced by their source, so that wait only costs a frame of latency
+/// (`render_ms` 15-20 instead of 2-3). `Immediate` does not wait for the
+/// vertical blank: a window the display scans out directly can tear, one
+/// the desktop compositor composes cannot.
 ///
-/// It is what [`requested_present_mode`] asked for, except on a surface
-/// that does not support `Immediate`: wgpu rejects a present mode the
-/// adapter does not list (a driver without the tearing feature lists
-/// none), so the renderer stays with `AutoVsync` there. That is settled
-/// when the first surface is configured; until then this reports the
-/// request.
+/// It is what the product's process asked for, except on a surface that
+/// does not support `Immediate`: wgpu rejects a present mode the adapter
+/// does not list (a driver without the tearing feature lists none), so the
+/// renderer stays with `AutoVsync` there. That is settled when the first
+/// surface is configured; until then this reports the request.
 pub fn stream_present_mode() -> wgpu::PresentMode {
     i_slint_renderer_femtovg::wgpu::present_mode()
 }
 
-/// The mode the process asks the renderer for: `YQ_STREAM_PRESENT_MODE=vsync`
-/// keeps Slint's mode - a measurement aid, to compare the two with one
-/// binary; anything else asks for `Immediate`.
+/// The mode the product's process asks the renderer for:
+/// `YQ_STREAM_PRESENT_MODE=vsync` keeps Slint's mode - a measurement aid,
+/// to compare the two with one binary; anything else asks for `Immediate`.
 fn requested_present_mode() -> wgpu::PresentMode {
-    present_mode_from_setting(std::env::var("YQ_STREAM_PRESENT_MODE").ok().as_deref())
+    present_mode_for(
+        false,
+        std::env::var("YQ_STREAM_PRESENT_MODE").ok().as_deref(),
+    )
+}
+
+/// Pure decision for a window's present mode from the
+/// `YQ_STREAM_PRESENT_MODE` setting. A **measurement** window — the bench's
+/// controller window, which presents the captured desktop's frames back
+/// onto that desktop — always asks for `AutoVsync`, whatever the setting
+/// says: `Immediate` is not paced by the vertical blank, so its presents
+/// can feed the compositor past the refresh rate and void the run (the
+/// click bench's first desktop run: 67 compositions in one second on a
+/// 60 Hz display, the `compositor: UNPACED` note). The product's windows
+/// keep the setting's decision — `Immediate` unless `vsync` — unchanged:
+/// a stream's frames arrive already paced by their source (see
+/// [`stream_present_mode`]).
+fn present_mode_for(measurement_window: bool, setting: Option<&str>) -> wgpu::PresentMode {
+    if measurement_window {
+        wgpu::PresentMode::AutoVsync
+    } else {
+        present_mode_from_setting(setting)
+    }
 }
 
 /// Pure decision for [`requested_present_mode`] from the setting's value.
@@ -85,7 +110,17 @@ fn present_mode_from_setting(value: Option<&str>) -> wgpu::PresentMode {
 /// runs before the first window exists, and Slint reads the mode when it
 /// configures a surface.
 pub fn create_wgpu_manual(gpu: &Gpu) -> Result<UiGlobals, PlatformError> {
-    i_slint_renderer_femtovg::wgpu::set_present_mode(requested_present_mode());
+    create_wgpu_manual_with_present_mode(gpu, requested_present_mode())
+}
+
+/// [`create_wgpu_manual`] with the present-mode request named instead of
+/// read from the setting: the bench's measurement window asks for the paced
+/// one (see [`present_mode_for`]).
+fn create_wgpu_manual_with_present_mode(
+    gpu: &Gpu,
+    present_mode: wgpu::PresentMode,
+) -> Result<UiGlobals, PlatformError> {
+    i_slint_renderer_femtovg::wgpu::set_present_mode(present_mode);
     let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
     instance_desc.backends = wgpu::Backends::DX12;
     let instance = wgpu::Instance::new(instance_desc);
@@ -285,6 +320,30 @@ pub fn spawn_ui_thread<F>(gpu: &Gpu, build: F) -> Result<UiThread, String>
 where
     F: FnOnce(&UiGlobals) -> Result<Box<dyn UiHandle>, String> + Send + 'static,
 {
+    spawn_ui_thread_with_present_mode(gpu, requested_present_mode(), build)
+}
+
+/// [`spawn_ui_thread`] for the bench's measurement window: the process's
+/// surfaces are configured with the paced present mode (see
+/// [`present_mode_for`]) — an `Immediate` present from the window that
+/// shows the captured desktop back onto it feeds the compositor past the
+/// refresh rate and voids the run.
+pub fn spawn_ui_thread_paced<F>(gpu: &Gpu, build: F) -> Result<UiThread, String>
+where
+    F: FnOnce(&UiGlobals) -> Result<Box<dyn UiHandle>, String> + Send + 'static,
+{
+    spawn_ui_thread_with_present_mode(gpu, present_mode_for(true, None), build)
+}
+
+/// Both spawners' body; only the present-mode request differs.
+fn spawn_ui_thread_with_present_mode<F>(
+    gpu: &Gpu,
+    present_mode: wgpu::PresentMode,
+    build: F,
+) -> Result<UiThread, String>
+where
+    F: FnOnce(&UiGlobals) -> Result<Box<dyn UiHandle>, String> + Send + 'static,
+{
     let (tx, rx) = channel::<UiControl>();
     let started = Arc::new(AtomicBool::new(false));
     let failure = Arc::new(Mutex::new(None));
@@ -301,7 +360,8 @@ where
                     started.store(true, Ordering::SeqCst);
                 };
                 let setup = (|| -> Result<(), String> {
-                    let globals = create_wgpu_manual(&gpu).map_err(|e| e.to_string())?;
+                    let globals = create_wgpu_manual_with_present_mode(&gpu, present_mode)
+                        .map_err(|e| e.to_string())?;
                     // Must run before `BackendSelector::select` creates
                     // Slint's thread-local (see the function's doc).
                     register_wgpu_snatch_tls_early(&globals.device);
@@ -556,7 +616,7 @@ impl VideoBridge for VideoView {
 
 #[cfg(test)]
 mod tests {
-    use super::{present_mode_from_setting, wgpu::PresentMode};
+    use super::{present_mode_for, present_mode_from_setting, wgpu::PresentMode};
 
     /// Only the `vsync` setting asks for Slint's own mode: no setting, an
     /// empty one and any other word ask for `Immediate`.
@@ -576,6 +636,39 @@ mod tests {
         ));
         assert!(matches!(
             present_mode_from_setting(Some("fifo")),
+            PresentMode::Immediate
+        ));
+    }
+
+    /// Fix F4: a measurement window (the bench's controller window) asks
+    /// for the paced mode whatever the setting says — its `Immediate`
+    /// presents fed the compositor past the refresh rate and voided the
+    /// first click run — while the product's windows keep the setting's
+    /// decision unchanged.
+    #[test]
+    fn the_bench_window_presents_paced_and_the_product_keeps_its_setting() {
+        assert!(matches!(
+            present_mode_for(true, None),
+            PresentMode::AutoVsync
+        ));
+        assert!(matches!(
+            present_mode_for(true, Some("vsync")),
+            PresentMode::AutoVsync
+        ));
+        assert!(matches!(
+            present_mode_for(true, Some("immediate")),
+            PresentMode::AutoVsync
+        ));
+        assert!(matches!(
+            present_mode_for(false, None),
+            PresentMode::Immediate
+        ));
+        assert!(matches!(
+            present_mode_for(false, Some("vsync")),
+            PresentMode::AutoVsync
+        ));
+        assert!(matches!(
+            present_mode_for(false, Some("")),
             PresentMode::Immediate
         ));
     }
