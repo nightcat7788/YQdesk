@@ -285,7 +285,7 @@ async fn static_screen_does_not_spin_or_stall() {
 }
 
 #[tokio::test]
-async fn slow_reader_drops_the_oldest_unsent() {
+async fn slow_reader_frames_are_dropped_at_the_write_bound() {
     let (remote, _session) = connected_pair().await;
     let (capture, control) = FakeCapture::new(1920, 1080);
     let sender = run_sender(
@@ -293,7 +293,8 @@ async fn slow_reader_drops_the_oldest_unsent() {
         capture,
         FakeEncoder {
             delay: Duration::ZERO,
-            // 大于 iroh 默认每流接收窗口 1,250,000 字节，写端才会停在流控上
+            // 大于 iroh 默认每流接收窗口 1,250,000 字节：对端不读时写端必
+            // 然卡在载荷上，直到写界限（STREAM_WRITE_BOUND）到点丢帧
             frame_bytes: 2 * 1024 * 1024,
         },
         SenderConfig::default(),
@@ -303,22 +304,25 @@ async fn slow_reader_drops_the_oldest_unsent() {
         control.push_frame();
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // 写端停在流控上、丢帧判定随之出现，都要等传输走完；机器慢时来得晚，
-    // 固定睡 2 秒在负载下会误报。有界地等条件本身：等满 5 秒还没丢就带着
-    // 计数失败——丢帧逻辑坏了这条测试照样红，只是不再看墙钟脸色。
+    // 传输拿不走的帧在写界限上丢掉（最新一帧优先），写单元继续往下走，
+    // 队列不再倒灌——所以这里的判定数是 write_bound_drops，不再是
+    // dropped_unsent（三帧的规模下挤没挤掉旧帧是竞速，不是机制）。有界
+    // 地等条件本身：等满 5 秒还没丢就带着计数失败——丢帧逻辑坏了这条
+    // 测试照样红，只是不看墙钟脸色。
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let dropped = sender.snapshot.borrow().stats.dropped_unsent;
+        let dropped = sender.snapshot.borrow().write_bound_drops;
         if dropped >= 1 {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "dropped_unsent stayed {dropped} within 5s"
+            "write_bound_drops stayed {dropped} within 5s"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // 只 stop、不 join：写任务卡在流控上，等测试运行时结束随连接一起消失
+    // 写任务的两段等待都有界，不再停在流控上；这里只 stop、不 join，
+    // 保持测试只关心丢帧计数。
     sender.stop();
 }
 
