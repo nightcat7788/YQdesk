@@ -19,7 +19,10 @@ include!(concat!(env!("OUT_DIR"), "/file_window.rs"));
 thread_local! {
     static MAIN_WINDOW_KEEP_ALIVE: RefCell<Vec<MainWindow>> = const { RefCell::new(Vec::new()) };
     static STREAM_WINDOW_KEEP_ALIVE: RefCell<Vec<StreamWindow>> = const { RefCell::new(Vec::new()) };
-    static FILE_WINDOW_KEEP_ALIVE: RefCell<Vec<FileWindow>> = const { RefCell::new(Vec::new()) };
+    // 文件窗口是每会话一个（Task 10 的 attach/close 生命周期），不是单例：
+    // 只攥着最近的一个（评审 S3），新会话建窗时顶掉旧的，关闭的会话不再
+    // 攒着看不见的活组件。
+    static FILE_WINDOW_KEEP_ALIVE: RefCell<Option<FileWindow>> = const { RefCell::new(None) };
 }
 
 /// 被控端主窗口的句柄。`Send`：只持有 `slint::Weak` 和界面线程 id，
@@ -539,11 +542,12 @@ pub struct FileWindowHandle {
 }
 
 impl FileWindowHandle {
-    /// 在界面线程上创建组件并返回句柄。
+    /// 在界面线程上创建组件并返回句柄。keep-alive 只攥最近一个
+    /// （评审 S3）：文件窗口随会话生灭，新窗顶掉旧窗。
     pub fn new() -> Result<Self, slint::PlatformError> {
         let component = FileWindow::new()?;
         let weak = component.as_weak();
-        FILE_WINDOW_KEEP_ALIVE.with(|keep_alive| keep_alive.borrow_mut().push(component));
+        FILE_WINDOW_KEEP_ALIVE.with(|keep_alive| *keep_alive.borrow_mut() = Some(component));
         Ok(Self {
             weak,
             ui_thread: std::thread::current().id(),
@@ -624,6 +628,16 @@ impl FileWindowHandle {
         self.dispatch(move |window| window.set_pulling_possible(value));
     }
 
+    /// 设置本机「返回」按钮的可用位（历史非空才算可用，裁决 R-2B-13）。
+    pub fn set_local_can_back(&self, value: bool) {
+        self.dispatch(move |window| window.set_local_can_back(value));
+    }
+
+    /// 设置远程「返回」按钮的可用位（历史非空才算可用，裁决 R-2B-13）。
+    pub fn set_remote_can_back(&self, value: bool) {
+        self.dispatch(move |window| window.set_remote_can_back(value));
+    }
+
     // ---- 回调：每个一个 on_*，在界面线程上注册 ----
 
     /// 注册本机「⟳ 刷新」的回调。在界面线程上调用。
@@ -631,7 +645,12 @@ impl FileWindowHandle {
         self.register(move |window| window.on_local_refresh(callback));
     }
 
-    /// 注册本机「上一级」的回调。在界面线程上调用。
+    /// 注册本机「返回」（沿历史后退）的回调。在界面线程上调用。
+    pub fn on_local_back(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_local_back(callback));
+    }
+
+    /// 注册本机「上级」的回调。在界面线程上调用。
     pub fn on_local_up(&self, callback: impl Fn() + 'static) {
         self.register(move |window| window.on_local_up(callback));
     }
@@ -661,7 +680,12 @@ impl FileWindowHandle {
         self.register(move |window| window.on_remote_refresh(callback));
     }
 
-    /// 注册远程「上一级」的回调。在界面线程上调用。
+    /// 注册远程「返回」（沿历史后退）的回调。在界面线程上调用。
+    pub fn on_remote_back(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_remote_back(callback));
+    }
+
+    /// 注册远程「上级」的回调。在界面线程上调用。
     pub fn on_remote_up(&self, callback: impl Fn() + 'static) {
         self.register(move |window| window.on_remote_up(callback));
     }

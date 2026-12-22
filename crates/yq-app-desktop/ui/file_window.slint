@@ -96,15 +96,22 @@ component RowIconButton inherits Rectangle {
     }
 }
 
-// 一半的文件浏览器：标签行、工具栏（上一级、上级、刷新、新建文件夹、路径）
+// 一半的文件浏览器：标签行、工具栏（返回、上级、刷新、新建文件夹、路径）
 // 和一张四列表（勾选、名称、修改日期、类型、大小）。本机/远程两份实例靠
 // 回调区分；行点击目录交给 Rust 进去（v1 用单击，双击留给后续）。
 component BrowserPanel inherits Card {
     in property <string> label;
     in property <[BrowserEntry]> entries;
-    in property <string> current-path;
+    // 路径框的镜子（评审 R1）：LineEdit 与它两向绑定，真值仍在 Rust 的
+    // current-path 侧（FileWindow 的 changed 回调写进来）。两向绑定的意义：
+    // 用户打字时 TextInput 就地写 text，若只是一向绑定，第一次打字就把
+    // `text: ...` 的绑定摧毁，之后 setter 再也画不进框里。
+    in-out property <string> path-box;
+    // 历史是否可后退（R-2B-13）：空历史时「返回」是灰的；真值在 Rust。
+    in property <bool> can-back;
     in property <bool> loading;
     callback refresh();
+    callback back();
     callback up();
     callback enter(int);
     callback path-edited(string);
@@ -141,17 +148,18 @@ component BrowserPanel inherits Card {
         }
 
         // 工具栏：四个次按钮加路径输入框。按钮宽度写死（次按钮自带 96px 的
-        // 下限，一行放不下五个控件）。两个箭头按钮在 v1 都向上翻一级——
-        // 接口只有 up 一个回调（「返回」要回历史，留给后续）。
+        // 下限，一行放不下五个控件）。两个箭头是两个动作（裁决 R-2B-13）：
+        // 「返回」沿历史后退（空历史时禁用，真值在 Rust），「上级」翻一层。
         Rectangle {
             height: 32px;
             HorizontalLayout {
                 spacing: 6px;
                 SecondaryButton {
-                    text: "← 上一级";
+                    text: "返回";
                     min-width: 68px;
                     height: 32px;
-                    clicked => { root.up(); }
+                    enabled: root.can-back;
+                    clicked => { root.back(); }
                 }
                 SecondaryButton {
                     text: "↑ 上级";
@@ -172,10 +180,13 @@ component BrowserPanel inherits Card {
                     clicked => { root.new-folder(); }
                 }
                 LineEdit {
-                    text: root.current-path;
-                    font-size: 12px;
+                    // 两向绑定（评审 R1 的镜子）；Rust 的真值经 FileWindow 的
+                    // changed 回调流进 path-box，打字经两向绑定留在框里。
+                    text <=> root.path-box;
+                    font-size: Theme.small-size;
                     horizontal-stretch: 1;
-                    edited(text) => { root.path-edited(text); }
+                    // 回车才算提交（评审 S1）：回调名里的 "edited" 读作
+                    // "用户提交了一个路径"；逐键浏览会打爆对端的浏览回路。
                     accepted(text) => { root.path-edited(text); }
                 }
             }
@@ -274,7 +285,7 @@ component BrowserPanel inherits Card {
                     Text {
                         text: entry.modified;
                         width: 104px;
-                        font-size: 12px;
+                        font-size: Theme.small-size;
                         color: Theme.text-label;
                         vertical-alignment: center;
                         overflow: elide;
@@ -282,14 +293,14 @@ component BrowserPanel inherits Card {
                     Text {
                         text: entry.is-dir ? "文件夹" : "文件";
                         width: 48px;
-                        font-size: 12px;
+                        font-size: Theme.small-size;
                         color: Theme.text-label;
                         vertical-alignment: center;
                     }
                     Text {
                         text: entry.size;
                         width: 60px;
-                        font-size: 12px;
+                        font-size: Theme.small-size;
                         color: Theme.text-label;
                         vertical-alignment: center;
                         overflow: elide;
@@ -335,14 +346,25 @@ export component FileWindow inherits Window {
     in property <bool> sending-possible;
     // 远程有勾选（← 发送 可用）。
     in property <bool> pulling-possible;
+    // 历史可后退旗（裁决 R-2B-13，附加接口）：空历史时「返回」禁用。
+    in property <bool> local-can-back;
+    in property <bool> remote-can-back;
+    // 路径框的镜子（评审 R1，附加接口）：Rust 写 current-path，changed 把它
+    // 流进框；用户打字留在框里，回车提交时走 path-edited 回 Rust。
+    in-out property <string> local-path-box;
+    in-out property <string> remote-path-box;
+    changed local-path => { local-path-box = root.local-path; }
+    changed remote-path => { remote-path-box = root.remote-path; }
 
     callback local-refresh();
+    callback local-back();
     callback local-up();
     callback local-enter(int);
     callback local-path-edited(string);
     callback local-new-folder();
     callback local-toggle(int);
     callback remote-refresh();
+    callback remote-back();
     callback remote-up();
     callback remote-enter(int);
     callback remote-path-edited(string);
@@ -394,10 +416,12 @@ export component FileWindow inherits Window {
                 BrowserPanel {
                     label: "本机";
                     entries: root.local-entries;
-                    current-path: root.local-path;
+                    path-box <=> root.local-path-box;
+                    can-back: root.local-can-back;
                     loading: root.local-loading;
                     horizontal-stretch: 1;
                     refresh() => { root.local-refresh(); }
+                    back() => { root.local-back(); }
                     up() => { root.local-up(); }
                     enter(row) => { root.local-enter(row); }
                     path-edited(text) => { root.local-path-edited(text); }
@@ -426,10 +450,12 @@ export component FileWindow inherits Window {
                 BrowserPanel {
                     label: "远程";
                     entries: root.remote-entries;
-                    current-path: root.remote-path;
+                    path-box <=> root.remote-path-box;
+                    can-back: root.remote-can-back;
                     loading: root.remote-loading;
                     horizontal-stretch: 1;
                     refresh() => { root.remote-refresh(); }
+                    back() => { root.remote-back(); }
                     up() => { root.remote-up(); }
                     enter(row) => { root.remote-enter(row); }
                     path-edited(text) => { root.remote-path-edited(text); }
@@ -614,14 +640,14 @@ export component FileWindow inherits Window {
                             Text {
                                 text: row.size;
                                 width: 70px;
-                                font-size: 12px;
+                                font-size: Theme.small-size;
                                 color: Theme.text-label;
                                 vertical-alignment: center;
                                 overflow: elide;
                             }
                             Text {
                                 text: row.send-path;
-                                font-size: 12px;
+                                font-size: Theme.small-size;
                                 color: Theme.text-secondary;
                                 vertical-alignment: center;
                                 overflow: elide;
@@ -629,7 +655,7 @@ export component FileWindow inherits Window {
                             }
                             Text {
                                 text: row.recv-path;
-                                font-size: 12px;
+                                font-size: Theme.small-size;
                                 color: Theme.text-secondary;
                                 vertical-alignment: center;
                                 overflow: elide;

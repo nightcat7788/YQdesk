@@ -265,3 +265,51 @@ fn the_file_window_draws_the_reference_layout() {
         );
     });
 }
+
+/// 评审 R1 的证明：路径框在用户打过字之后仍然听 setter 的。
+/// 「打字」用框自己的两向镜子写进 path-box（TextInput 内部写入 text 走的
+/// 就是这同一个属性——两向绑定的另一半），随后调 setter，框必须跟着
+/// Rust 的真值走；旧的一向绑定在这里就会死掉（第一次写入摧毁绑定）。
+/// Slint 的 changed 回调不同步：属性变化把处理器排进线程本地队列，由事件
+/// 循环的每一拍冲刷（绘制前也冲一次，所以画面上框总是对的）；测试里
+/// 手动 `update_timers_and_animations()` 打这一拍。
+#[test]
+fn the_path_box_follows_rust_after_a_manual_edit() {
+    on_ui_thread(|| {
+        let handle = FileWindowHandle::new().unwrap();
+        let ui = handle.component().upgrade().unwrap();
+        // setter 进来的路径经 changed 流进框。
+        handle.set_local_path("C:\\first".into());
+        slint::platform::update_timers_and_animations();
+        assert_eq!(ui.get_local_path_box(), "C:\\first");
+        // 模拟用户打字（框的内部写入）：框变，Rust 的 local-path 不动。
+        ui.set_local_path_box("C:\\first\\part".into());
+        slint::platform::update_timers_and_animations();
+        assert_eq!(ui.get_local_path_box(), "C:\\first\\part");
+        // setter 再写：框必须跟上（R1 修的就是这一步）。
+        handle.set_local_path("C:\\canonical".into());
+        slint::platform::update_timers_and_animations();
+        assert_eq!(ui.get_local_path_box(), "C:\\canonical");
+    });
+}
+
+/// 裁决 R-2B-13 的接口件：「返回」的可用旗是 Rust 供的，默认（空历史）
+/// 为假——按钮天生禁用；Rust 翻真才可用。历史本身的进退在 Task 10 的
+/// 接线里钉（file_transfer_logic）。
+#[test]
+fn the_back_button_starts_disabled_and_follows_the_history_flag() {
+    on_ui_thread(|| {
+        let handle = FileWindowHandle::new().unwrap();
+        let ui = handle.component().upgrade().unwrap();
+        // 空历史：两侧都禁用。
+        assert!(!ui.get_local_can_back());
+        assert!(!ui.get_remote_can_back());
+        // Rust 喂旗：按钮可用位跟着真值走。
+        handle.set_local_can_back(true);
+        handle.set_remote_can_back(true);
+        assert!(ui.get_local_can_back());
+        assert!(ui.get_remote_can_back());
+        handle.set_local_can_back(false);
+        assert!(!ui.get_local_can_back());
+    });
+}
