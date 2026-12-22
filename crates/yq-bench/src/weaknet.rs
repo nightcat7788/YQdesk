@@ -307,6 +307,17 @@ struct SenderFacts {
     final_queue_frames: f32,
     dropped_unsent: u64,
     uni_open_waits: u64,
+    /// Frames the writer dropped at its two transport bounds — the stream
+    /// did not open within 50 ms (`open_bound_drops`) or the payload did not
+    /// buffer within 100 ms (`write_bound_drops`): the run's record of how
+    /// often the transport could not take a frame in time and newest-wins
+    /// dropped it instead of parking the writer.
+    open_bound_drops: u64,
+    write_bound_drops: u64,
+    /// Frames whose write ended at the receiver's STOP — the receiver's own
+    /// deliberate drop (its deadline, an abandoned stream, a skip), counted
+    /// like the bound drops above, never a transport failure.
+    stopped_writes: u64,
     cuts: u32,
     probes: u32,
     rebuilds: u32,
@@ -689,13 +700,16 @@ async fn run_pipelines(
         // exactly that. Nothing is rewritten into a placeholder zero.
         let mut partial = outcome;
         partial.notes.push(
-            "the pipelines did not stop within 10 s (a writer parked on flow \
-             control): this report holds what was collected before the stop, \
-             measured; only the stop's confirmation is missing"
+            "the pipelines did not stop within 10 s (a writer stuck on a \
+             transport wait: the stream open or the payload write): this \
+             report holds what was collected before the stop, measured; only \
+             the stop's confirmation is missing"
                 .to_string(),
         );
         return Err(RunFailure {
-            why: "the pipelines did not stop within 10 s (a writer parked on flow control)".into(),
+            why: "the pipelines did not stop within 10 s (a writer stuck on a \
+             transport wait: the stream open or the payload write)"
+                .into(),
             partial: Some(Box::new(partial)),
         });
     }
@@ -807,6 +821,9 @@ fn assemble(
             final_queue_frames: sender_final.control.queue_frames,
             dropped_unsent: sender_final.stats.dropped_unsent,
             uni_open_waits: sender_final.stats.uni_open_waits,
+            open_bound_drops: sender_final.open_bound_drops,
+            write_bound_drops: sender_final.write_bound_drops,
+            stopped_writes: sender_final.stopped_writes,
             cuts: sender_final.control.cuts,
             probes: sender_final.control.probes,
             rebuilds: sender_final.control.rebuilds,
@@ -1319,5 +1336,11 @@ mod tests {
         // its 100 ms buffer in whole packets (42 x 1200 B).
         assert_eq!(json["profile"]["rate_mbps"], 4);
         assert_eq!(json["profile"]["buffer_bytes"], 50_400);
+        // The writer's transport-bound and STOP drop counters sit beside the
+        // other sender totals; zero on a default snapshot.
+        assert_eq!(json["sender"]["dropped_unsent"], 0);
+        assert_eq!(json["sender"]["open_bound_drops"], 0);
+        assert_eq!(json["sender"]["write_bound_drops"], 0);
+        assert_eq!(json["sender"]["stopped_writes"], 0);
     }
 }

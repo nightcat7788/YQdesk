@@ -23,7 +23,13 @@
 //!    call, opens one unidirectional stream per frame (the receiver frees the
 //!    stream's concurrency slot when it drops its `RecvStream`; iroh allows
 //!    100 concurrent uni streams per connection), writes the payload and
-//!    finishes. `finish` treats an error as success by design: the receiver
+//!    finishes. Both transport waits are bounded (`STREAM_OPEN_BOUND`,
+//!    `STREAM_WRITE_BOUND`, longer for a keyframe:
+//!    `KEYFRAME_STREAM_WRITE_BOUND`): a frame the transport cannot take in
+//!    time is dropped — newest wins — instead of parking the writer behind
+//!    it, and so is a frame the receiver has stopped (its own deliberate
+//!    drop, `SessionError::Stopped`): neither counts as a consecutive
+//!    failure. `finish` treats an error as success by design: the receiver
 //!    drops the stream right after reading the payload, beating our FIN. The
 //!    same 30-in-a-row stop rule applies to `open_video`/`write_payload`.
 //! 4. **stats task** (`tokio::spawn`): every 100 ms summarizes the trailing
@@ -68,7 +74,7 @@ use crate::media::slot::LatestSlot;
 use crate::platform::{Capture, CapturedFrame, CodedFrame, Encoder, PlatformError};
 use crate::protocol::{Codec, ControlMessage, FLAG_KEYFRAME, FrameHeader, SenderStats};
 use crate::stats::Samples;
-use crate::transport::controlled::ControlledSession;
+use crate::transport::controlled::{ControlledSession, SessionError};
 use crate::transport::controller::MAX_PAYLOAD_LEN;
 
 /// Every unit polls its slot or stop flag with this period: idle work stays at
@@ -80,6 +86,51 @@ const STATS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// An `open_video` call that took longer than this counts into `uni_open_waits`.
 const OPEN_WAIT_THRESHOLD: Duration = Duration::from_millis(5);
+
+/// How long the writer waits for a frame's stream to open. The timed call
+/// is [`ControlledSession::open_video`] — `open_uni` (the credit wait) plus
+/// the kind byte and the frame-header writes — so the bound covers all
+/// three, not only the credit wait. None of them is bounded on its own:
+/// when the peer's 100 uni-stream slots are held by frames nothing drains
+/// any more (a collapsed congestion window, the receiver's 60 ms frame
+/// deadline having STOPped them), the writer used to park here for seconds
+/// — measured 0.7-5.5 s repeatedly under 2 % loss, once 23.3 s — and the
+/// picture froze with it. The pipeline's own rule (design §7.3) is that
+/// latency never accumulates and the newest frame wins: a frame whose
+/// stream cannot open in three frame intervals at 60 fps is dropped instead
+/// of queueing the writer behind it. On a healthy link an open returns in
+/// far less than this, so nothing is ever dropped. The receiver sees the
+/// seq gap, records a break (`break_sync` in recv.rs's accept task) and the
+/// report task asks for a keyframe — the existing recovery path.
+const STREAM_OPEN_BOUND: Duration = Duration::from_millis(50);
+
+/// How long the writer waits to hand a frame's payload to the transport.
+/// Normally buffering is instant; the wait appears only when a window is
+/// exhausted — the per-stream receive window (1,250,000 B) or the
+/// connection-level send window (10,000,000 bytes of buffered-but-unacked
+/// data). Dropping the `VideoWriter` releases the stream: a reset frees its
+/// unacked share at once, a finish frees it as the acks arrive. The
+/// receiver reads a reset only as a logged error (the catch-all `Err` arm
+/// of recv.rs's read task), never a protocol error; the break for the lost
+/// frame comes from the receiver's own 60 ms read deadline (`Late` →
+/// `break_sync`) or the next seq gap, and the keyframe request follows as
+/// above. Six frame intervals at 60 fps: nothing is ever dropped on a
+/// healthy link.
+const STREAM_WRITE_BOUND: Duration = Duration::from_millis(100);
+
+/// How long the writer waits to hand a KEYFRAME's payload to the transport.
+/// The receiver gives a keyframe a full second (`keyframe_deadline` in
+/// recv.rs — "never abandoned for being big": nothing after it decodes
+/// without it, and the next one would be just as large), so the P-frame
+/// bound above must not decide the keyframe's fate: at the shipped bitrate
+/// a keyframe is 80-170 KB, which drains in 170-340 ms at the ~0.5 MB/s a
+/// saturated link returns credit at — under the P-frame bound every
+/// keyframe would drop, and each drop forces another keyframe dropped the
+/// same way: the keyframe-request loop would never converge. One second
+/// mirrors the receiver's patience exactly. The writer still cannot hang:
+/// stop is observed between frames, and the wait ends at the bound, at the
+/// receiver's STOP, or when the payload is buffered.
+const KEYFRAME_STREAM_WRITE_BOUND: Duration = Duration::from_millis(1000);
 
 /// Consecutive failures after which a unit gives up and stops the pipeline.
 const MAX_CONSECUTIVE_FAILURES: u32 = 30;
@@ -152,6 +203,16 @@ struct StageSample {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SenderSnapshot {
     pub stats: SenderStats,
+    /// Frames the writer dropped because their stream did not open within
+    /// [`STREAM_OPEN_BOUND`] (the peer's stream slots were held).
+    pub open_bound_drops: u64,
+    /// Frames the writer dropped because their payload did not reach the
+    /// transport within [`STREAM_WRITE_BOUND`] (the send window was full).
+    pub write_bound_drops: u64,
+    /// Frames whose write ended at the receiver's STOP
+    /// ([`SessionError::Stopped`]) — the receiver's own deliberate drop,
+    /// counted like a bound drop, never a consecutive failure.
+    pub stopped_writes: u64,
     pub last_seq_sent: u64,
     pub keyframes: u64,
     /// `KeyframeRequest`s the keyframe task applied; the receiver asks for
@@ -177,6 +238,9 @@ impl Default for SenderSnapshot {
                 dropped_unsent: 0,
                 uni_open_waits: 0,
             },
+            open_bound_drops: 0,
+            write_bound_drops: 0,
+            stopped_writes: 0,
             last_seq_sent: 0,
             keyframes: 0,
             keyframe_requests: 0,
@@ -206,6 +270,14 @@ struct Pipeline {
     keyframe_requests: AtomicU64,
     last_seq_sent: AtomicU64,
     uni_open_waits: AtomicU64,
+    /// Frames dropped at the two transport bounds: [`STREAM_OPEN_BOUND`] /
+    /// [`STREAM_WRITE_BOUND`] — the writer kept going, the frame did not.
+    open_bound_drops: AtomicU64,
+    write_bound_drops: AtomicU64,
+    /// Frames whose write ended at the receiver's STOP
+    /// ([`SessionError::Stopped`]) — its own deliberate drop (deadline,
+    /// abandon, skip), counted like a bound drop, never a failure.
+    stopped_writes: AtomicU64,
     /// The capture pacer's interval in ns; `0` = no cap. Written by
     /// [`Pipeline::set_fps_cap`] — by the handle on request, by the adapt
     /// task on every report — and read by the capture loop every turn.
@@ -306,6 +378,9 @@ pub fn run_sender<C: Capture + 'static, E: Encoder + 'static>(
             dropped_unsent: 0,
             uni_open_waits: 0,
         },
+        open_bound_drops: 0,
+        write_bound_drops: 0,
+        stopped_writes: 0,
         last_seq_sent: 0,
         keyframes: 0,
         keyframe_requests: 0,
@@ -323,6 +398,9 @@ pub fn run_sender<C: Capture + 'static, E: Encoder + 'static>(
         keyframe_requests: AtomicU64::new(0),
         last_seq_sent: AtomicU64::new(0),
         uni_open_waits: AtomicU64::new(0),
+        open_bound_drops: AtomicU64::new(0),
+        write_bound_drops: AtomicU64::new(0),
+        stopped_writes: AtomicU64::new(0),
         fps_cap_ns: AtomicU64::new(fps_cap_interval_ns(cfg.max_fps)),
         written_frames: AtomicU64::new(0),
         written_bytes: AtomicU64::new(0),
@@ -476,8 +554,9 @@ impl SenderHandle {
     /// `Err` names the reason a unit gave up (30 consecutive failures, lost
     /// capture device) or which unit panicked. Call [`SenderHandle::stop`]
     /// first — or let the connection close — otherwise this waits until one
-    /// of those happens; a writer parked on flow control cannot be released
-    /// by `stop` alone.
+    /// of those happens. The writer's transport waits are bounded
+    /// ([`STREAM_OPEN_BOUND`], [`STREAM_WRITE_BOUND`]), so `stop` alone
+    /// always lands: a stopped writer never parks on the transport.
     ///
     /// A stop signal arriving while `join` is already waiting — the
     /// connection closing, or a unit giving up — is harmless: every unit
@@ -756,32 +835,97 @@ async fn writer_task(
             }
         };
 
+        // 两段有界的等待（STREAM_OPEN_BOUND / STREAM_WRITE_BOUND）：传输层
+        // 接不走的帧按“最新一帧优先”丢掉，写单元绝不在旧帧后面停上几秒
+        // （不设界时实测停过 0.7-23.3 s，画面随之冻结）。丢帧不计入连续
+        // 失败：30 连败给停是给真故障的，不是给堵塞的。
         let wait_started = Instant::now();
-        let opened = session.open_video(&frame.header).await;
+        let opened = match tokio::time::timeout(
+            STREAM_OPEN_BOUND,
+            session.open_video(&frame.header),
+        )
+        .await
+        {
+            Ok(opened) => opened,
+            Err(_) => {
+                pipeline.uni_open_waits.fetch_add(1, Ordering::Relaxed);
+                pipeline.open_bound_drops.fetch_add(1, Ordering::Relaxed);
+                debug!(
+                    seq = frame.header.seq,
+                    bound_ms = STREAM_OPEN_BOUND.as_millis() as u64,
+                    "frame dropped: its stream did not open within the bound"
+                );
+                continue;
+            }
+        };
         if wait_started.elapsed() > OPEN_WAIT_THRESHOLD {
             pipeline.uni_open_waits.fetch_add(1, Ordering::Relaxed);
         }
         match opened {
-            Ok(mut video) => match video.write_payload(&frame.data).await {
-                Ok(()) => {
-                    // finish 的错误一律当成功（见模块注释）
-                    let _ = video.finish();
-                    pipeline
-                        .last_seq_sent
-                        .store(frame.header.seq, Ordering::Relaxed);
-                    pipeline.written_frames.fetch_add(1, Ordering::Relaxed);
-                    pipeline
-                        .written_bytes
-                        .fetch_add(u64::from(frame.header.payload_len), Ordering::Relaxed);
-                    lock_shared(&pipeline.write_times).push(monotonic_ns());
-                    consecutive = 0;
+            Ok(mut video) => {
+                // 关键帧用更长的写界限（对齐接收端给关键帧的 1 s
+                // keyframe_deadline，见 KEYFRAME_STREAM_WRITE_BOUND 的注释）。
+                let write_bound = if frame.header.is_keyframe() {
+                    KEYFRAME_STREAM_WRITE_BOUND
+                } else {
+                    STREAM_WRITE_BOUND
+                };
+                let written =
+                    match tokio::time::timeout(write_bound, video.write_payload(&frame.data)).await
+                    {
+                        Ok(written) => written,
+                        Err(_) => {
+                            // 丢下 writer：传输层把它 finish，或接收端已 STOP 时
+                            // reset——reset 立刻归还未确认份额，finish 则随确认
+                            // 逐步归还。接收端那头只是把这条流读成一个错误记进
+                            // 日志（recv.rs read_task 的 Err 臂），不当协议错误；
+                            // 失步断点由接收端自己的 60 ms 读截止（Late →
+                            // break_sync）或下一个 seq 缺口记下，关键帧请求照旧。
+                            pipeline.write_bound_drops.fetch_add(1, Ordering::Relaxed);
+                            debug!(
+                                seq = frame.header.seq,
+                                bound_ms = write_bound.as_millis() as u64,
+                                "frame dropped: its payload did not buffer within the bound"
+                            );
+                            continue;
+                        }
+                    };
+                match written {
+                    Ok(()) => {
+                        // finish 的错误一律当成功（见模块注释）
+                        let _ = video.finish();
+                        pipeline
+                            .last_seq_sent
+                            .store(frame.header.seq, Ordering::Relaxed);
+                        pipeline.written_frames.fetch_add(1, Ordering::Relaxed);
+                        pipeline
+                            .written_bytes
+                            .fetch_add(u64::from(frame.header.payload_len), Ordering::Relaxed);
+                        lock_shared(&pipeline.write_times).push(monotonic_ns());
+                        consecutive = 0;
+                    }
+                    Err(err @ SessionError::Stopped(_)) => {
+                        // 接收端的 STOP 永远是它自己的主动丢帧（60 ms 帧截
+                        // 止、弃读、等关键帧时的跳帧，code 0）：按丢帧处理、
+                        // 写单元继续走，不计入连续失败。STOP 醒的是 stopped
+                        // 通知者、不是停着的写——这个错误要等下一个额度唤
+                        // 醒才浮出来，链路堵死时额度唤醒正是常态，所以饱和
+                        // 状态下每一帧都可能从这里离开。
+                        pipeline.stopped_writes.fetch_add(1, Ordering::Relaxed);
+                        debug!(
+                            seq = frame.header.seq,
+                            error = %err,
+                            "frame dropped: the receiver stopped its stream"
+                        );
+                        continue;
+                    }
+                    Err(err) => {
+                        consecutive += 1;
+                        last_error = Some(err.to_string());
+                        warn!(error = %err, seq = frame.header.seq, "writing a frame failed");
+                    }
                 }
-                Err(err) => {
-                    consecutive += 1;
-                    last_error = Some(err.to_string());
-                    warn!(error = %err, seq = frame.header.seq, "writing a frame failed");
-                }
-            },
+            }
             Err(err) => {
                 consecutive += 1;
                 last_error = Some(err.to_string());
@@ -868,6 +1012,9 @@ async fn stats_task(
         }
         pipeline.snapshot_tx.send_replace(SenderSnapshot {
             stats,
+            open_bound_drops: pipeline.open_bound_drops.load(Ordering::Relaxed),
+            write_bound_drops: pipeline.write_bound_drops.load(Ordering::Relaxed),
+            stopped_writes: pipeline.stopped_writes.load(Ordering::Relaxed),
             last_seq_sent: pipeline.last_seq_sent.load(Ordering::Relaxed),
             keyframes: pipeline.keyframes.load(Ordering::Relaxed),
             keyframe_requests: pipeline.keyframe_requests.load(Ordering::Relaxed),
