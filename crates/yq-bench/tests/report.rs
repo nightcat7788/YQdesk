@@ -128,10 +128,11 @@ fn a_run_with_an_unpaced_compositor_is_a_miss() {
 /// whatever its stages say: that window's presents reach the compositor and
 /// can feed the loopback, and the compositor's count catches that only when
 /// the loop runs faster than the display refreshes. A report whose window
-/// was cloaked — or whose isolation the `--no-window-exclusion` flag
-/// skipped, which is said in a note that claims no failure — passes this
-/// check and stays subject to the display and compositor checks and the
-/// thresholds.
+/// was cloaked passes this check and stays subject to the display and
+/// compositor checks and the thresholds. So is a run started with
+/// `--no-window-exclusion` — that flag is for looking at the picture, and
+/// its note makes `--check` fail on its own, whether or not the loop ran
+/// fast enough to show in the compositor's count.
 #[test]
 fn a_run_whose_controller_window_is_not_cloaked_is_a_miss() {
     let mut bare = report_with(&[("glass_to_glass_ms", 12.0), ("frame_interval_ms", 16.7)]);
@@ -151,13 +152,16 @@ fn a_run_whose_controller_window_is_not_cloaked_is_a_miss() {
         .push(yq_bench::capture_exclude::ISOLATED_NOTE.to_string());
     assert_eq!(check_stream(&cloaked, &BenchThresholds::default()), Ok(()));
 
+    // Stages inside every band: only the note can make this a miss.
     let mut skipped = report_with(&[("glass_to_glass_ms", 12.0), ("frame_interval_ms", 16.7)]);
     skipped.notes.push(
         "controller window excluded from capture: skipped (--no-window-exclusion); not cloaked \
          either — the window's own frames reach the compositor and can feed the capture"
             .to_string(),
     );
-    assert_eq!(check_stream(&skipped, &BenchThresholds::default()), Ok(()));
+    let misses = check_stream(&skipped, &BenchThresholds::default()).unwrap_err();
+    assert_eq!(misses.len(), 1, "{misses:?}");
+    assert!(misses[0].contains("--no-window-exclusion"), "{misses:?}");
 
     let mut bare_first_frame = report_with(&[("first_frame_ms", 60.0)]);
     bare_first_frame.notes.push(
