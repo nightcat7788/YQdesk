@@ -1,5 +1,6 @@
 //! Endpoint construction shared by the controlled and controller sides.
 
+pub mod cc_delay;
 pub mod controlled;
 pub mod controller;
 pub mod endpoint;
