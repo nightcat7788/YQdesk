@@ -10,6 +10,14 @@ publish = false
 # bench-side consumer.
 yq-core = { workspace = true, features = ["testutil"] }
 yq-platform-windows.workspace = true
+# The directory scenario (plan 2A Task 14) names the endpoint keys and the
+# registered public keys it compares (iroh types through yq-core's API).
+iroh.workspace = true
+# The directory scenario (plan 2A Task 14) starts the product server
+# in-process: real HTTP and SQLite on loopback, relay off.
+yq-server.workspace = true
+# Per-round databases live in tempdirs the scenario deletes afterwards.
+tempfile.workspace = true
 clap.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -39,6 +47,3 @@ windows = { workspace = true, features = [
     # 靠别的 crate 带进来的；按规矩自己声明。
     "Win32_System_LibraryLoader",
 ] }
-
-[dev-dependencies]
-tempfile.workspace = true

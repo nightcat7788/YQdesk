@@ -8872,6 +8872,7 @@ name = "yq-bench"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "iroh",
  "serde",
  "serde_json",
  "slint",
@@ -8882,6 +8883,7 @@ dependencies = [
  "windows 0.101.0",
  "yq-core",
  "yq-platform-windows",
+ "yq-server",
 ]
 
 [[package]]

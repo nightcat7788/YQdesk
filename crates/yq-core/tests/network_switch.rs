@@ -361,6 +361,191 @@ async fn a_lost_connection_reconnects_within_the_grace_window_without_a_prompt()
     .expect("the grace reconnect test did not finish within its bound");
 }
 
+/// The real network switch (design section 8's M1, the real judgment the
+/// in-process blackout above can only stand in for). Written for the formal
+/// measurement, never run by the gates or CI — the gates never pass
+/// `--ignored` — and only ever run by a person on the measurement machine:
+/// it really moves the machine between two networks mid-session.
+///
+/// Conditions, all from the environment so nothing machine-specific is
+/// committed:
+/// - `YQ_PEER_ADDR`: the waiting peer's `EndpointAddr` as JSON — a real
+///   controlled machine reachable from BOTH networks that admits this
+///   machine's key (its trusted list), so no prompt is part of the run;
+/// - `YQ_ADAPTER_A`, `YQ_ADAPTER_B`: the two physical adapters' interface
+///   names, each connected to its own network (the design's wired + Wi-Fi 7
+///   dual-NIC machine).
+///
+/// Procedure: connect over adapter A's network and stream frames; disable A
+/// (`netsh interface set interface ... disable`) so the machine's traffic
+/// follows B, and prove frames resume within 5 s on the SAME session;
+/// re-enable A, disable B to go back, and prove it again. `wait_closed`
+/// never completes — no reconnect, no prompt. That is M1's real criterion:
+/// the session holds, no reconnect dialog appears, the picture recovers.
+/// The in-process blackout tests above pin the mechanism; this run pins the
+/// number on real hardware.
+///
+/// Command (measurement machine only):
+/// `cargo test -p yq-core --features testutil --test network_switch -- --ignored`
+#[test]
+#[ignore = "需要两块网卡各连一个网络（YQ_ADAPTER_A/YQ_ADAPTER_B）与一台双网可达、已信任本机的对端（YQ_PEER_ADDR）"]
+fn a_real_network_switch_keeps_the_session() {
+    let env = |name: &str| {
+        std::env::var(name).unwrap_or_else(|_| {
+            panic!(
+                "{name} is not set: this is the real-network-switch \
+                 measurement — it needs YQ_PEER_ADDR (the waiting peer's \
+                 EndpointAddr JSON), and the two adapters' interface names \
+                 YQ_ADAPTER_A and YQ_ADAPTER_B, each on its own network"
+            )
+        })
+    };
+    let peer_addr_json = env("YQ_PEER_ADDR");
+    let adapter_a = env("YQ_ADAPTER_A");
+    let adapter_b = env("YQ_ADAPTER_B");
+
+    let peer_addr: iroh::EndpointAddr = serde_json::from_str(&peer_addr_json)
+        .expect("YQ_PEER_ADDR must be an EndpointAddr in JSON form");
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("the test runtime")
+        .block_on(async {
+            tokio::time::timeout(BLACKOUT_TEST_BOUND, async {
+                // A real endpoint on the machine's own interfaces — this is
+                // the only test in the suite that leaves loopback, and it
+                // runs only when a person passes --ignored on the
+                // measurement machine.
+                let node =
+                    yq_core::transport::build_endpoint(&yq_core::transport::EndpointConfig {
+                        bind: Some("0.0.0.0:0".parse().expect("0.0.0.0:0 parses")),
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("binding the real endpoint");
+
+                let session = yq_core::transport::controller::connect_controller_addr(
+                    &node,
+                    &peer_addr,
+                    caps(),
+                    permission::CONTROL,
+                    None,
+                    None,
+                    || {},
+                    our_features(),
+                )
+                .await
+                .expect("the real connect over adapter A failed");
+                let session = std::sync::Arc::new(session);
+
+                // This machine is the controller: the peer — a real
+                // controlled machine — streams once the session grants
+                // control. One frame before the switch proves the stream.
+                let first =
+                    tokio::time::timeout(Duration::from_secs(10), session.next_frame_stream())
+                        .await
+                        .expect("test: no frame arrived from the peer")
+                        .expect("test: the frame queue failed")
+                        .expect("test: the frame queue ended");
+                let last_seq = first.header.seq;
+                let payload_deadline = std::time::Instant::now() + Duration::from_secs(10);
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    first.read_payload(payload_deadline),
+                )
+                .await
+                .expect("test: the first frame's payload did not arrive")
+                .expect("test: the first frame's payload failed");
+
+                // Leg 1: A down, the traffic follows B.
+                switch_adapter(&adapter_a, false);
+                let resumed = resume_past(&session, last_seq, Duration::from_secs(5)).await;
+                switch_adapter(&adapter_a, true);
+                let last_seq = resumed.unwrap_or_else(|| {
+                    panic!("frames did not resume within 5 s of disabling {adapter_a}")
+                });
+
+                // Leg 2: back — B down, the traffic follows A again.
+                switch_adapter(&adapter_b, false);
+                let resumed = resume_past(&session, last_seq, Duration::from_secs(5)).await;
+                switch_adapter(&adapter_b, true);
+                resumed.unwrap_or_else(|| {
+                    panic!("frames did not resume within 5 s of disabling {adapter_b}")
+                });
+
+                // The session held through both switches: wait_closed does
+                // not complete.
+                let closed =
+                    tokio::time::timeout(Duration::from_secs(1), session.wait_closed()).await;
+                assert!(
+                    closed.is_err(),
+                    "the session must survive real network switches; \
+                     wait_closed completed"
+                );
+            })
+            .await
+            .expect("the real-switch measurement did not finish within its bound");
+        });
+}
+
+/// Enables or disables one adapter by interface name — the real switch the
+/// measurement needs. Only ever called from the ignored test above.
+fn switch_adapter(name: &str, up: bool) {
+    let state = if up { "enable" } else { "disable" };
+    let output = std::process::Command::new("netsh")
+        .args([
+            "interface",
+            "set",
+            "interface",
+            &format!("name={name}"),
+            &format!("admin={state}"),
+        ])
+        .output()
+        .expect("running netsh to switch the adapter");
+    assert!(
+        output.status.success(),
+        "netsh {state} {name} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The resume criterion on the controller side: a frame with a sequence
+/// past `last_seq` whose payload reads, within `bound` of the switch. A
+/// frame stranded by the switch reads as late or closed and the loop goes
+/// on to the peer's next one. Returns the highest sequence seen, so the
+/// next leg's comparison starts above it.
+async fn resume_past(
+    session: &yq_core::transport::controller::ControllerSession,
+    last_seq: u64,
+    bound: Duration,
+) -> Option<u64> {
+    let deadline = tokio::time::Instant::now() + bound;
+    let mut max_seen = last_seq;
+    while tokio::time::Instant::now() < deadline {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let frame = match tokio::time::timeout(left, session.next_frame_stream()).await {
+            Ok(Ok(Some(frame))) => frame,
+            // The session ended, the queue failed, or the bound ran out.
+            _ => return None,
+        };
+        let seq = frame.header.seq;
+        if seq > max_seen {
+            max_seen = seq;
+            let read_left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let payload_deadline = std::time::Instant::now() + Duration::from_secs(5);
+            if matches!(
+                tokio::time::timeout(read_left, frame.read_payload(payload_deadline)).await,
+                Ok(Ok(_))
+            ) {
+                return Some(max_seen);
+            }
+            // Stranded by the switch; the peer's next frame carries the proof.
+        }
+    }
+    None
+}
+
 /// Outside the grace window the prompt returns: the test injects a 1 s ttl
 /// into the grace remember, the reconnect arrives after it expired, and the
 /// ladder falls through to the prompt — called exactly once.

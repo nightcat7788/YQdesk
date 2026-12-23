@@ -9,6 +9,7 @@
 //! scenarios spawn (the same executable talks to itself over loopback).
 
 pub mod capture_exclude;
+pub mod directory;
 pub mod first_frame;
 pub mod quiet_window;
 pub mod report;
@@ -30,6 +31,7 @@ use report::{BenchThresholds, check_click, check_first_frame, check_stream};
 use yq_core::transport::NodeEndpoint;
 
 pub use click::{ClickOpts, run_click};
+pub use directory::DirectoryOpts;
 pub use first_frame::{FirstFrameOpts, run_first_frame};
 pub use stream::{Detail, Source, StreamOpts, run_stream};
 pub use weaknet::{Cc, ImpairedProfile, RateMode};
@@ -130,6 +132,12 @@ pub enum Command {
     /// stream. This one really moves the cursor and clicks — only ever run
     /// on an unlocked desktop with nobody at the machine.
     Click(ClickArgs),
+    /// The directory scenario (plan 2A Task 14): M5's first-frame rounds
+    /// and M1's keep-rate rounds over the product path — a fresh in-process
+    /// `yq-server` per round (HTTP + SQLite on loopback, relay off), the
+    /// directory client, the impaired link, the fake presenter. No window,
+    /// no desktop; the numbers are labelled `in-process-loopback`.
+    Directory(DirectoryArgs),
     /// The controlled-side child role (spawned by the scenarios).
     #[command(name = "_controlled", hide = true)]
     Controlled(ControlledArgs),
@@ -314,6 +322,42 @@ impl From<ClickArgs> for ClickOpts {
 }
 
 #[derive(Debug, Args)]
+pub struct DirectoryArgs {
+    /// How many register → lookup → connect → first-frame rounds to run,
+    /// each with a fresh in-process server and impaired link.
+    #[arg(long, default_value_t = 20)]
+    pub runs: u32,
+    /// How many blackout-and-recover rounds to run (M1); 0 skips the M1
+    /// part.
+    #[arg(long, default_value_t = 20)]
+    pub keep_runs: u32,
+    /// The blackout's length in seconds; 8 (the default) sits under the
+    /// design's 10 s requirement.
+    #[arg(long, default_value_t = 8)]
+    pub cut_secs: u64,
+    /// Report file; defaults to docs/bench/reports/phase2a-directory.json.
+    #[arg(long)]
+    pub report: Option<PathBuf>,
+    /// Check the report against the M1/M5 floors; exit 1 on a miss.
+    #[arg(long)]
+    pub check: bool,
+}
+
+impl From<DirectoryArgs> for DirectoryOpts {
+    fn from(args: DirectoryArgs) -> Self {
+        Self {
+            runs: args.runs,
+            keep_runs: args.keep_runs,
+            cut_secs: args.cut_secs,
+            report: args
+                .report
+                .unwrap_or_else(|| PathBuf::from("docs/bench/reports/phase2a-directory.json")),
+            check: args.check,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
 pub struct ControlledArgs {
     /// Where the connection ticket is published (written via a .tmp file
     /// first, then renamed into place).
@@ -451,6 +495,24 @@ pub fn run_command(command: Command) -> Result<i32, String> {
             stream::print_table(&report);
             if opts.check {
                 match check_click(&report, &BenchThresholds::default()) {
+                    Ok(()) => Ok(0),
+                    Err(misses) => {
+                        for miss in misses {
+                            println!("{miss}");
+                        }
+                        Ok(1)
+                    }
+                }
+            } else {
+                Ok(0)
+            }
+        }
+        Command::Directory(args) => {
+            let opts = DirectoryOpts::from(args);
+            let report = directory::run_directory(&opts)?;
+            stream::print_table(&report);
+            if opts.check {
+                match directory::check_directory(&report) {
                     Ok(()) => Ok(0),
                     Err(misses) => {
                         for miss in misses {

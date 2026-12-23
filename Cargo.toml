@@ -46,6 +46,7 @@ pollster = "0.4"
 tempfile = "3"
 yq-core = { path = "crates/yq-core" }
 yq-platform-windows = { path = "crates/yq-platform-windows" }
+yq-server = { path = "crates/yq-server" }
 slint = { version = "~1.19", default-features = false, features = [
     "std",
     "backend-default",
