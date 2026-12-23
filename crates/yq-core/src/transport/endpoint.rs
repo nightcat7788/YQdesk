@@ -8,6 +8,7 @@ use iroh::endpoint::{Builder, IdleTimeout, QuicTransportConfig, presets};
 use iroh::{Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey};
 
 use crate::protocol::ALPN;
+use crate::transport::cc_delay::DelayConfig;
 
 /// How long `build_endpoint` waits for a relayed endpoint to come online.
 pub const ONLINE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -31,18 +32,25 @@ pub enum RelayOpt {
 /// round trip a bulk stream gets about 5 Mbit/s (plan C's measurements).
 /// BBR3 estimates the path's bandwidth instead and gets about 42 Mbit/s
 /// there; on a rate-capped path both fill the link and BBR3 queues less.
+/// The third choice `Delay` is [`super::cc_delay`]'s delay-based
+/// controller; the default stays CUBIC.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CongestionControl {
     #[default]
     Cubic,
     Bbr3,
+    Delay,
 }
 
 impl CongestionControl {
+    /// The controller factory of this choice. `Delay` is
+    /// [`super::cc_delay`]'s delay-based controller; the default remains
+    /// CUBIC.
     fn factory(self) -> Arc<dyn ControllerFactory + Send + Sync + 'static> {
         match self {
             Self::Cubic => Arc::new(CubicConfig::default()),
             Self::Bbr3 => Arc::new(Bbr3Config::default()),
+            Self::Delay => Arc::new(DelayConfig::default()),
         }
     }
 }
