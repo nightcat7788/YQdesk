@@ -97,9 +97,13 @@ fn sink_plays_a_sine_to_the_default_device() {
         );
     }
     // The sink reports its real buffer depth, above zero while playing.
+    // Sanity bound only: the design carries one to two 20 ms cycles of
+    // depth (the write condition pins at most one cycle of queue-ahead),
+    // so 100 ms means the device has not gone haywire — the 20 ms budget
+    // is `latency_ns`'s consumers' business, not this test's.
     assert!(
         sink.latency_ns() <= 100_000_000,
-        "the sink's buffered depth must stay inside the 20 ms budget, got {}",
+        "the sink's reported depth must stay under the 100 ms sanity bound, got {}",
         sink.latency_ns()
     );
 }

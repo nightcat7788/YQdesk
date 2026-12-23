@@ -383,8 +383,10 @@ impl CaptureEngine {
                 .Activate(CLSCTX_ALL, Some(ptr::null()))
                 .map_err(|err| wasapi_error("loopback capture activate", err))?
         };
-        // The guard frees the format on every path below - the setup calls'
-        // failure modes would otherwise leak it once per rebuild.
+        // SAFETY: the client owns the mix-format allocation; the pointer is
+        // handed to the owning guard, which frees it on every path below -
+        // the setup calls' failure modes would otherwise leak it once per
+        // rebuild.
         let fmt = MixFormat::new(unsafe {
             client
                 .GetMixFormat()

@@ -39,6 +39,11 @@ windows = { workspace = true, features = [
     # `audio_capture.rs`/`audio_playback.rs`/`audio_mute.rs`:
     # `IMMDevice::Activate` takes a `PROPVARIANT` parameter.
     "Win32_System_Com_StructuredStorage",
+    # `input.rs`: `GetSystemMetrics` and the `SM_*VIRTUALSCREEN` constants —
+    # the system's virtual-desktop bounds the VIRTUALDESK mapping normalizes
+    # over (Task 10's review SF-1 / ruling R-2C-9). The module's WM_* imports
+    # had this feature only transitively; naming it here is the house rule.
+    "Win32_UI_WindowsAndMessaging",
 ] }
 windows-d3d12.workspace = true
 slint.workspace = true

@@ -107,13 +107,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetMessageExtraInfo, WM_CHAR, WM_DEADCHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
-    WM_NCMBUTTONDBLCLK, WM_NCMBUTTONDOWN, WM_NCMBUTTONUP, WM_NCMOUSEMOVE, WM_NCRBUTTONDBLCLK,
-    WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_NCXBUTTONDBLCLK, WM_NCXBUTTONDOWN, WM_NCXBUTTONUP,
-    WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSDEADCHAR, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
+    GetMessageExtraInfo, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_CHAR, WM_DEADCHAR, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
+    WM_NCLBUTTONUP, WM_NCMBUTTONDBLCLK, WM_NCMBUTTONDOWN, WM_NCMBUTTONUP, WM_NCMOUSEMOVE,
+    WM_NCRBUTTONDBLCLK, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_NCXBUTTONDBLCLK, WM_NCXBUTTONDOWN,
+    WM_NCXBUTTONUP, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSDEADCHAR,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
 };
 
 use yq_core::platform::InputInjector;
@@ -205,6 +206,46 @@ pub struct DisplayRect {
     pub height: i32,
 }
 
+/// The system's virtual-desktop bounds — the rectangle that
+/// `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` coordinates are
+/// normalized over, as `GetSystemMetrics` reports it (`SM_XVIRTUALSCREEN`,
+/// `SM_YVIRTUALSCREEN`, `SM_CXVIRTUALSCREEN`, `SM_CYVIRTUALSCREEN`), in
+/// physical pixels (the process is PER_MONITOR_AWARE_V2 from startup; see
+/// the `dpi` module).
+///
+/// This, not the union of the enumerated displays, is the desktop the
+/// mapping must be fed: `enumerate_displays` walks one capture adapter's
+/// outputs, and on a machine where any monitor is driven by another adapter
+/// — an iGPU+dGPU laptop, monitors split across two cards, an
+/// indirect-display driver — that union is smaller than the real desktop.
+/// Normalizing over it compresses the coordinates into a sub-rectangle and
+/// Windows re-stretches them over the whole desktop, so every click beyond
+/// the union lands proportionally short of where it was aimed (Task 10's
+/// review SF-1, ruling R-2C-9: the metrics win wherever they differ from
+/// the enumeration's union). `None` when the metrics read no desktop —
+/// the caller keeps the enumeration's union as the fallback.
+pub fn virtual_desktop_bounds() -> Option<DisplayRect> {
+    // SAFETY: metric queries take no pointers and cannot fail unsafely;
+    // the four reads are independent user32 calls.
+    let (x, y, width, height) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some(DisplayRect {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
 /// Step one of the mapping, pure and headless-testable: the wire's
 /// picture-normalized (0..65535)² onto the chosen display's rectangle, in
 /// virtual-desktop pixel coordinates. 0 is the rectangle's top-left corner
@@ -225,6 +266,14 @@ pub fn map_absolute(nx: u16, ny: u16, display: DisplayRect) -> (i32, i32) {
 /// One axis of [`map_absolute`]: `n` of 0..65535 onto
 /// `origin..origin + span - 1`, rounded to the nearest pixel. The corner
 /// values are exact: 0 keeps the origin, 65535 lands on the last pixel.
+///
+/// Rounding convention: the added half (32 768) rounds a half up, so one
+/// residue class in 65 535 — `n × (span − 1) ≡ 32 767 (mod 65 535)` — lands
+/// one pixel above where round-to-nearest would put it. Sub-pixel by
+/// definition, and [`normalize_axis`] uses the same convention on the way
+/// back, so the round trip holds (Task 10's review N-1 records the
+/// convention; the exact-nearest form, if ever needed, doubles first:
+/// `((n × (span − 1) × 2 + 65 535) / (2 × 65 535))`).
 fn map_axis(n: u32, span: i32, origin: i32) -> i32 {
     debug_assert!(span > 0);
     let span = u64::from(span as u32);
@@ -1375,6 +1424,41 @@ mod tests {
         assert!(
             (3072..=4991).contains(&vx) && (0..=1079).contains(&vy),
             "({vx}, {vy}) landed outside the secondary's rectangle"
+        );
+    }
+
+    /// A display left of the primary — a negative origin — maps onto its own
+    /// rectangle and round-trips through the desktop normalization. The one
+    /// geometry where a sign regression would pass every positive-origin
+    /// test green (Task 10's review SF-2; real left-of-primary desktops stay
+    /// on the formal-measurement list, but the math is pure and pinned
+    /// here).
+    #[test]
+    fn a_negative_origin_display_maps_and_round_trips() {
+        // Primary 3072×1920 at (0,0); secondary 1920×1080 at (-1920, 0).
+        let secondary = DisplayRect {
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let desktop = DisplayRect {
+            x: -1920,
+            y: 0,
+            width: 4992,
+            height: 1920,
+        };
+        // The picture's origin is the secondary's corner — a negative pixel.
+        assert_eq!(map_absolute(0, 0, secondary), (-1920, 0));
+        // 65535 is its bottom-right pixel, inclusive: x lands on -1.
+        assert_eq!(map_absolute(65535, 65535, secondary), (-1, 1079));
+        // The desktop normalization (origin −1920) brings the corner back.
+        assert_eq!(normalize_desktop(-1920, 0, desktop), (0, 0));
+        let (nx, ny) = normalize_desktop(-1, 1079, desktop);
+        assert_eq!(
+            map_absolute(nx, ny, desktop),
+            (-1, 1079),
+            "the negative corner round-trips through the desktop normalization"
         );
     }
 
