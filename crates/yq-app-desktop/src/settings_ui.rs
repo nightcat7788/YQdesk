@@ -471,12 +471,13 @@ pub(crate) async fn run_lan_announcer(
             }
             _ = shutdown.changed() => break,
         }
-        // 开关现读（评审 R-T12-2 的修法）：读失败按关处理——宣告不出来比
-        // 多宣告出去安全。原来的 unwrap_or_default 撞上
-        // SettingsFile::default 的「开」，存储读坏时会把宣告翻亮。
-        let file = settings.load();
-        let enabled = announce_switch(&settings);
-        let file = file.unwrap_or_default();
+        // 开关与文件一轮只读一次（评审 N-13-2）：开关的判定吃这份读数。
+        // 读失败按关处理——宣告不出来比多宣告出去安全（评审 R-T12-2 的
+        // 修法；原来的 unwrap_or_default 撞上 SettingsFile::default 的
+        // 「开」，存储读坏时会把宣告翻亮）。
+        let loaded = settings.load();
+        let enabled = switch_from(&loaded);
+        let file = loaded.unwrap_or_default();
         // 首个带端口的直连地址；SERVICE_PORT_FALLBACK（0）是「没有端口」，
         // 拿不到端口就不宣告。
         let direct = watcher
@@ -487,7 +488,7 @@ pub(crate) async fn run_lan_announcer(
         match (enabled, direct) {
             (true, Some(direct)) => {
                 let instance = lan_instance_name(&file, &id);
-                if announced.as_ref() != Some(&(instance.clone(), direct)) {
+                if reannounce_needed(&announced, &instance, direct) {
                     // 名字或地址变了（或还没有宣告）：先停旧的再重宣告。
                     stop_announcer(&mut announcer, &mut announced).await;
                     match tokio::task::spawn_blocking({
@@ -561,10 +562,25 @@ async fn stop_announcer(
         return false;
     };
     *announced = None;
-    if let Ok(Err(error)) = tokio::task::spawn_blocking(move || old.stop()).await {
-        tracing::warn!(error = %error, "局域网宣告没有注销干净");
+    // 注销的两种失败同一级响（评审 N-13-3）：注销失败与守护任务没跑完
+    // （panic/运行时收尾）都不再无声吞掉——与浏览的 JoinError 臂同一类话。
+    match tokio::task::spawn_blocking(move || old.stop()).await {
+        Ok(Err(error)) => tracing::warn!(error = %error, "局域网宣告没有注销干净"),
+        Err(error) => tracing::warn!(error = %error, "局域网宣告注销任务没有跑完"),
+        Ok(Ok(())) => {}
     }
     true
+}
+
+/// 这一次醒来要不要（重）宣告（评审 S-13-2 的可测芯）：还没有宣告过，或
+/// 记住的 (instance, 地址) 对与这次的读数不同，就重宣告——注册缓存进短
+/// ID 不动端点地址，只比地址会漏掉 instance 名的更新（R-T12-3）。
+fn reannounce_needed(
+    announced: &Option<(String, std::net::SocketAddr)>,
+    instance: &str,
+    addr: std::net::SocketAddr,
+) -> bool {
+    announced.as_ref() != Some(&(instance.to_owned(), addr))
 }
 
 /// 宣告的 instance 名（brief：「YQdesk-<短 ID 或 id 前 6 位>」）：注册缓
@@ -586,11 +602,11 @@ fn set_status(window: &MainWindowHandle, current: &mut String, next: String) {
     }
 }
 
-/// 宣告开关的一次现读（评审 R-T12-2 的修法）：settings.json 读得出来就看
-/// 开关，读不出来一律按「关」——存储坏了绝不把宣告翻亮（fail-closed）。
-/// `run_lan_announcer` 的轮询走这里，测试也钉这里。
-fn announce_switch(settings: &SettingsStore) -> bool {
-    match settings.load() {
+/// 宣告开关的一次判定（评审 N-13-2 的芯：轮询与测试共用，一轮只吃一份读
+/// 出来的文件）：读得出来就看开关，读不出来一律按「关」——存储坏了绝不
+/// 把宣告翻亮（fail-closed，评审 R-T12-2）。
+fn switch_from(file: &Result<SettingsFile, SettingsError>) -> bool {
+    match file {
         Ok(file) => file.lan_discovery,
         Err(error) => {
             tracing::warn!(error = %error, "settings.json 读不出来，局域网宣告按关闭处理");
@@ -599,9 +615,60 @@ fn announce_switch(settings: &SettingsStore) -> bool {
     }
 }
 
+/// 宣告开关的一次现读（评审 R-T12-2 的修法）：settings.json 读得出来就看
+/// 开关，读不出来一律按「关」。轮询本身走 [`switch_from`]（一份读数同时
+/// 供开关与 instance 名，评审 N-13-2）；本包装留给测试钉存储级的行为。
+#[cfg(test)]
+fn announce_switch(settings: &SettingsStore) -> bool {
+    switch_from(&settings.load())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 重宣告的判定（评审 S-13-2）：还没有宣告过 → 要宣告；同一个
+    /// (instance, 地址) 对 → 不重宣告；instance 变了（注册缓存进短 ID 的
+    /// 那一刻）、地址没动 → 要重宣告；地址变了、instance 没动 → 要重宣
+    /// 告。后两条合起来钉住「两个都记，哪个变了都重宣告」——只比地址的
+    /// 旧比较在 instance 变了的那条上必须红。
+    #[test]
+    fn reannouncement_follows_the_instance_and_the_address_pair() {
+        let addr: std::net::SocketAddr = "192.0.2.10:48120".parse().unwrap();
+        let other: std::net::SocketAddr = "192.0.2.10:48121".parse().unwrap();
+        // 还没有宣告：要宣告。
+        assert!(
+            reannounce_needed(&None, "YQdesk-123456789", addr),
+            "没有宣告过就要宣告"
+        );
+        // 同一个 (instance, 地址) 对：不重宣告（每 2 s 醒来不再折腾）。
+        assert!(
+            !reannounce_needed(
+                &Some(("YQdesk-123456789".into(), addr)),
+                "YQdesk-123456789",
+                addr
+            ),
+            "名字与地址都没变就不重宣告"
+        );
+        // instance 变了（注册拿到短 ID），地址没动：要重宣告（R-T12-3）。
+        assert!(
+            reannounce_needed(
+                &Some(("YQdesk-a1b2c3".into(), addr)),
+                "YQdesk-123456789",
+                addr
+            ),
+            "instance 变了就要重宣告——只比地址的旧比较在这里漏掉它"
+        );
+        // 地址变了，instance 没动：要重宣告。
+        assert!(
+            reannounce_needed(
+                &Some(("YQdesk-123456789".into(), addr)),
+                "YQdesk-123456789",
+                other
+            ),
+            "地址变了就要重宣告"
+        );
+    }
 
     /// 存储读坏时宣告开关按「关」——一个坏掉的 settings.json 绝不把局域
     /// 网宣告翻亮（评审 R-T12-2：fail-closed；原实现 unwrap_or_default 撞

@@ -203,6 +203,10 @@ enum Leaving {
     UserDisconnect,
     /// 接收管线自己停了（连接还活着——与既有路径同一处理：整条流程收场）。
     ReceiverStopped,
+    /// `Connected` 之后的会话级装配失败（开输入通道/建桥/建管线出错）：
+    /// 与守护的终局分开记，但同样走共享的收尾再带错误出去（评审 S-13-1
+    /// ——原来在 select 臂里直接 return，收尾全体缺席）。
+    Failed(AppError),
     /// 守护给了终局（首连失败，或重连里的身份告警被拒）：错误要浮出去。
     GivenUp(ConnectError),
     /// 守护意外收场（任务 panic；事件通道关闭而 shutdown 没发）。
@@ -295,8 +299,10 @@ pub(crate) async fn run_supervised(flow: SupervisedFlow) -> Result<(), AppError>
                             }
                         }
                         Err(error) => {
-                            let _ = shutdown.send(true);
-                            return Err(error);
+                            // 装配失败不在这里就地返回（评审 S-13-1）：带上
+                            // 错误破到循环外，让共享的收尾跑（松键、停管线、
+                            // 关端点、藏窗口），错误在收尾旁边交回。
+                            break Leaving::Failed(error);
                         }
                     }
                 }
@@ -321,6 +327,10 @@ pub(crate) async fn run_supervised(flow: SupervisedFlow) -> Result<(), AppError>
                 if let (Some(receiver), Some(snapshot)) = (&receiver, &mut snapshot) {
                     let snap = snapshot.borrow_and_update().clone();
                     let Some(session) = current.get() else {
+                        // 这一支状态机造不出来（评审 N-13-4）：current 与
+                        // receiver 在 on_connected 里同设、Down 臂里同清，
+                        // 「有管线没有会话」不该存在——真发生了是会话槽被
+                        // 外力动了，不是守护进程死了；同样按意外收场处理。
                         break Leaving::SupervisorGone;
                     };
                     let info = session.connection_info();
@@ -369,6 +379,7 @@ pub(crate) async fn run_supervised(flow: SupervisedFlow) -> Result<(), AppError>
             Leaving::UiGone => "window closed",
             Leaving::UserDisconnect => "disconnect button",
             Leaving::ReceiverStopped => "receiver stopped",
+            Leaving::Failed(_) => "session assembly failed",
             Leaving::GivenUp(_) => "supervision gave up",
             Leaving::SupervisorGone => "supervisor ended",
         },
@@ -397,6 +408,12 @@ pub(crate) async fn run_supervised(flow: SupervisedFlow) -> Result<(), AppError>
         | Leaving::UiGone
         | Leaving::UserDisconnect
         | Leaving::ReceiverStopped => Ok(()),
+        // 装配失败：错误原样交回（与 GivenUp 同邻；主窗口路径的提示条由
+        // start_controller_flow 的收尾任务写），收尾已经跑过。
+        Leaving::Failed(error) => {
+            tracing::warn!(error = %error, "会话装配失败");
+            Err(error)
+        }
         // 连接失败：状态行给用户看（与既有路径同一句；主进程路径不留 3 s
         // 的错误窗口，状态留着等收场隐藏，提示条由主窗口路径的收尾写）。
         Leaving::GivenUp(error) => {

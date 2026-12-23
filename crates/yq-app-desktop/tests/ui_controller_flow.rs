@@ -13,6 +13,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
+use slint::ComponentHandle as _;
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, PlatformError, WindowAdapter};
 
@@ -569,6 +570,116 @@ async fn the_in_process_flow_ends_when_the_stream_window_closes() {
     feeding.abort();
     sender.stop();
     timeout_flow(flow_task).await;
+}
+
+/// 评审 S-13-1：`Connected` 之后的会话级装配失败（注入的接收管线建不出
+/// 来）必须走共享的收尾——串流窗口要被藏起来，流程把注入的错误照旧交回
+/// （start_controller_flow 的收尾任务把它摆上主窗口的提示条）。修正前
+/// 这条路径从 select 臂里直接 return，收尾全体缺席：show 过的窗口留在
+/// 「可见」上（`is_visible` 永远不变假，轮询到点按失败收口——这就是红）。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_session_assembly_still_hides_the_stream_window() {
+    // —— 被控端：回环端点 + 自动接受（票据档；本测试只要一场会话挂上）——
+    let controlled = build_endpoint(&EndpointConfig {
+        bind: Some("127.0.0.1:0".parse().expect("测试：解析回环地址")),
+        accept: true,
+        ..Default::default()
+    })
+    .await
+    .expect("测试：绑定被控端");
+    let tokens = TicketTokens::default();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("测试：时钟在 UNIX 纪元之后")
+        .as_millis() as u64;
+    tokens.insert(TOKEN, now_ms + TICKET_TTL.as_millis() as u64);
+    let hooks = auth_ui::auto_accept_hooks(permission::CONTROL);
+    let accept = tokio::spawn({
+        let controlled = controlled.clone();
+        async move { accept_controller_auth(&controlled, ladder_offer(), false, tokens, hooks, 0).await }
+    });
+    let ticket = new_ticket(controlled.addr.clone(), TOKEN, TICKET_TTL).expect("测试：造票据");
+
+    // —— 串流窗口：建好并 show（评审 S-13-1 的可见物：装配失败后必须藏起）——
+    let (window, handoff) = on_ui(|| {
+        let window = StreamWindowHandle::new().expect("测试：创建串流窗口");
+        window.set_status("连接中…".into());
+        window.show().expect("测试：显示串流窗口");
+        let handoff = UiHandoff::headless(window.clone()).expect("测试：无头 handoff");
+        (window, handoff)
+    });
+    let visible = |window: &StreamWindowHandle| {
+        on_ui({
+            let window = window.clone();
+            move || {
+                window
+                    .component()
+                    .upgrade()
+                    .map(|ui| ui.window().is_visible())
+                    .unwrap_or(false)
+            }
+        })
+    };
+    assert!(visible(&window), "前置：show 过的串流窗口必须可见");
+
+    let gpu = yq_platform_windows::gpu::pick_render_gpu().expect("测试：枚举渲染 GPU");
+    let ui = ControllerUi {
+        host: yq_app_desktop::controlled::UiHost::detached(),
+        window: window.clone(),
+        handoff,
+        gpu,
+        decoder_build: yq_app_desktop::controller::idle_prebuild().expect("测试：占位预建线程"),
+        answers: tokio::sync::mpsc::unbounded_channel().1,
+    };
+    let opts = ControllerOpts {
+        target: ConnectTarget::Ticket(ticket.encode_to_string()),
+        no_pin: true,
+        exit_after_first_frame: false,
+        permission: permission::CONTROL,
+        in_process: true,
+    };
+    let deps = ControllerDeps {
+        node_key: NodeKey {
+            key: iroh::SecretKey::generate(),
+            replaced_unreadable: false,
+        },
+        pins: None,
+        directory: None,
+        settings: SettingsFile::default(),
+    };
+    // 注入的管线：握手照常完成，会话一到手装配就失败（评审 S-13-1 的触点）。
+    let failing_pipeline: PipelineFactory = Box::new(|_session, _gpu, _handoff| {
+        Err(AppError::Startup("注入：接收管线建不出来".into()))
+    });
+    let flow_task = tokio::spawn(controller_flow(ui, opts, deps, failing_pipeline));
+
+    // 流程以注入的错误收场（错误照旧交回，不走别的档）。
+    let outcome = tokio::time::timeout(TEST_BOUND, flow_task)
+        .await
+        .expect("controller_flow 没有在外界内收场")
+        .expect("controller_flow 任务 panic 了");
+    let error = outcome.expect_err("注入失败的管线必须让流程以错误收场");
+    assert!(
+        error.to_string().contains("注入"),
+        "错误要带着注入的原因交回，实际：{error}"
+    );
+
+    // 收尾跑过：窗口被藏起（修正前收尾缺席，可见永远真——红）。
+    let deadline = tokio::time::Instant::now() + CLOSE_BOUND_POLL;
+    let mut hidden = false;
+    while tokio::time::Instant::now() < deadline {
+        if !visible(&window) {
+            hidden = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        hidden,
+        "装配失败也必须走共享收尾：串流窗口要被藏起来（评审 S-13-1）"
+    );
+    // 被控端的接受回合随本端端点收线。
+    let _ = accept.await;
 }
 
 /// 假上屏管线（两处测试共用）：假解码 + 把帧写进 `frame` 属性的假上屏器

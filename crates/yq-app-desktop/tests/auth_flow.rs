@@ -4,6 +4,7 @@
 //! （评审规则：derive 的比较非常数时间），改比公开的盐；数据目录全用
 //! 临时目录，不碰用户真实数据；不碰网络。
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -17,14 +18,18 @@ use tokio::time::timeout;
 
 use yq_app_desktop::auth_ui;
 use yq_app_desktop::controlled;
-use yq_app_desktop::controller::{TargetKind, classify_target};
+use yq_app_desktop::controller::{ControllerDeps, TargetKind, classify_target};
 use yq_app_desktop::settings_ui;
 use yq_app_desktop::settings_ui::{DirectoryHandle, PresenceEvent};
-use yq_core::auth::{GraceTrust, PasswordRecord, RateLimiterState, compute_proof, proof_key};
+use yq_core::auth::{
+    FailureEntry, GraceTrust, PasswordRecord, RateLimitConfig, RateLimiterState, compute_proof,
+    proof_key,
+};
 use yq_core::directory::{Directory, FakeDirectory};
 use yq_core::protocol::{Capabilities, Codec, RejectReason, our_features, permission};
 use yq_core::settings::{
-    AuthStateFile, CodeRefresh, PasswordFile, PasswordStoreFile, SettingsStore, TrustedDevices,
+    AuthStateFile, CodeRefresh, PasswordFile, PasswordStoreFile, SettingsFile, SettingsStore,
+    TrustedDevices,
 };
 use yq_core::ticket::new_ticket;
 use yq_core::transport::controlled::PasswordAttemptError;
@@ -35,6 +40,7 @@ use yq_core::transport::controlled::{
 use yq_core::transport::controller::{
     ConnectError, PasswordInput, connect_controller_addr, connect_controller_within,
 };
+use yq_core::transport::keys::NodeKey;
 use yq_core::transport::{EndpointConfig, build_endpoint};
 
 /// 证明应答测试的 30 s 外界（`auth_handshake` 的 ARGON_BOUND 同值）：debug
@@ -385,6 +391,80 @@ async fn the_verifier_persists_failures() {
     .expect("验证码应答必须在 30 s 内完成");
 }
 
+/// R-2A-13 的应用半边（红钉）：验证器的限流快照落盘必须带着限流器自己的
+/// 配置（`save_with_config(.., limiter.config())`）——一条比默认窗口（10
+/// 分钟）老、但还在自定义长窗口（20 分钟）里的失败计数是重启前的部分计
+/// 数，再来几次就锁；用自定义配置的限流器恢复它之后，一次新的错答落盘时
+/// 必须保住它，计数接得上（1+1=2，窗口起点还是老失败）。修正前的 save
+/// 按默认窗口剪枝：老条目在写盘那一刻被剪掉，盘上根本没有这个对端的条
+/// 目——红。
+#[tokio::test]
+async fn the_verifier_snapshot_save_honours_the_limiter_s_own_window() {
+    timeout(ARGON_BOUND, async {
+        let dir = tempdir().expect("测试：临时目录");
+        let (code, record) = auth_ui::generate_temp_code().expect("测试：生成临时验证码");
+        let remote = test_id(9);
+        let remote_key = serde_json::to_string(&remote).expect("测试：序列化对端 id");
+        let now = now_unix_ms();
+        // 11 分钟前的一次失败：默认窗口（10 分钟）已过、自定义窗口（20
+        // 分钟）还活着；没有锁定。
+        let aged = FailureEntry {
+            count: 1,
+            first_unix_ms: now - 11 * 60_000,
+            locked_until_unix_ms: 0,
+        };
+        let custom = RateLimitConfig {
+            window: Duration::from_secs(20 * 60),
+            ..RateLimitConfig::default()
+        };
+        let limiter =
+            RateLimiterState::restore(BTreeMap::from([(remote_key.clone(), aged)]), custom);
+        let auth = Arc::new(auth_ui::AuthState::new(
+            record,
+            code,
+            limiter,
+            test_id(7),
+            now_unix_ms(),
+        ));
+        let verifier = verifier_for(&auth, None, dir.path());
+        // 一次错答：限流器按自己的窗口保住老条目、计数到 2，然后快照落盘。
+        let salt = read_salt(&auth);
+        let wrong = proof_for(
+            "guessing-1",
+            salt,
+            [9u8; 32],
+            [4u8; 16],
+            &remote,
+            &auth.controlled,
+        );
+        let result = verifier.verify(&remote, &[9u8; 32], &[4u8; 16], &wrong);
+        assert!(
+            matches!(result, Err(PasswordAttemptError::Wrong)),
+            "一次错答应报 Wrong，实际 {result:?}"
+        );
+        // 读回：部分计数必须跨过这次落盘连续（count 2，窗口起点是老失败
+        // 的时刻）——只有 save 用了限流器自己的窗口才做得到。
+        let entries = AuthStateFile::open(dir.path())
+            .expect("测试：打开 auth_state 存储")
+            .load()
+            .expect("测试：读回 auth_state.json");
+        let entry = entries
+            .get(&remote_key)
+            .expect("自定义窗口下的部分计数必须在盘上（默认窗口的剪枝会把它剪掉）");
+        assert_eq!(
+            entry.count, 2,
+            "老计数必须连着新失败（1+1）；按默认窗口剪枝会只剩新的 1 次"
+        );
+        assert_eq!(
+            entry.first_unix_ms,
+            now - 11 * 60_000,
+            "失败窗口的起点必须是 11 分钟前那次失败"
+        );
+    })
+    .await
+    .expect("R-2A-13 应用半边的测试没有在外界内完成");
+}
+
 /// trusted 闭包：持久可信名单优先，其次会话宽限；两处都记着时名单赢。
 #[tokio::test]
 async fn trusted_closure_prefers_the_persistent_list() {
@@ -498,6 +578,64 @@ fn classify_dispatches_three_forms() {
     assert_eq!(classify_target("192.168.1.20"), TargetKind::LanAddress);
     assert_eq!(classify_target("abc"), TargetKind::Invalid);
     assert_eq!(classify_target(""), TargetKind::Invalid);
+}
+
+/// IPv6 字面量是局域网地址（裁决 R-2A-21 的应用半边）：裸写、方括号、方
+/// 括号带端口都进 LAN——「有点才当局域网」的旧规则把没有点的 `fe80::1`
+/// 判成不认；裸主机名（不带点）仍然不认。红钉：旧分类里这三条 IPv6 全
+/// 是 Invalid。
+#[test]
+fn an_ipv6_literal_classifies_as_a_lan_address() {
+    assert_eq!(classify_target("fe80::1"), TargetKind::LanAddress);
+    assert_eq!(classify_target(" 2001:db8::10 "), TargetKind::LanAddress);
+    assert_eq!(classify_target("[fe80::1]"), TargetKind::LanAddress);
+    assert_eq!(
+        classify_target("[2001:db8::10]:48123"),
+        TargetKind::LanAddress
+    );
+    // 裸主机名（没有点、不是地址）与空串照旧不认；点规则不受影响。
+    assert_eq!(classify_target("桌面机"), TargetKind::Invalid);
+    assert_eq!(classify_target(""), TargetKind::Invalid);
+    assert_eq!(classify_target("my.host"), TargetKind::LanAddress);
+}
+
+/// 评审 N-T10-3 的回归钉（修正轮里控制器读代码时发现）：分发半边的目录预
+/// 解析只能**借**依赖里的目录句柄——流程（`controller_flow` 第 1 步）自己还
+/// 要再 lookup 一次，句柄必须原样留在交给流程的依赖里。第一次实现把它
+/// `take()` 走了：每一场按设备 ID 的连接都会在流程的第 1 步栽在「还没有配
+/// 置服务器」上，而这条路径没有无头测试（评审 S-T10-2）。钉：预解析之后
+/// 依赖里的目录句柄还在；查不到的短 ID 写提示、不起发起。
+#[tokio::test]
+async fn the_short_id_pre_resolution_leaves_the_directory_handle_in_the_deps() {
+    timeout(F1_BOUND, async {
+        let fake = Arc::new(FakeDirectory::new());
+        let secret = SecretKey::generate();
+        let deps = ControllerDeps {
+            node_key: NodeKey {
+                key: secret.clone(),
+                replaced_unreadable: false,
+            },
+            pins: None,
+            directory: Some(DirectoryHandle {
+                dir: fake.clone(),
+                secret,
+            }),
+            settings: SettingsFile::default(),
+        };
+        let mut hints: Vec<String> = Vec::new();
+        // 没有注册进 fake 的短 ID：查不到 → 提示已写、不起发起。
+        let resolved =
+            controlled::resolve_short_id(&deps, "000000000", None, &mut |text| hints.push(text))
+                .await;
+        assert!(resolved.is_none(), "查不到的短 ID 不起发起");
+        assert!(!hints.is_empty(), "查不到的短 ID 要给提示");
+        assert!(
+            deps.directory.is_some(),
+            "预解析之后目录句柄必须还在依赖里——流程还要靠它再 lookup 一次"
+        );
+    })
+    .await
+    .expect("N-T10-3 回归钉没有在外界内完成");
 }
 
 /// 收事件回调的收集器（run_presence 与注册共用）。
@@ -940,6 +1078,54 @@ async fn auto_accept_grants_only_with_a_ticket() {
     })
     .await
     .expect("F1 回归测试没有在外界内完成");
+}
+
+/// 关门期间的应客回合（Task 9 评审 S1 的分支；Task 11 评审留给修复波的无
+/// 头钉子）：允许开关关着时到达的连接在 Hello 之后立刻被答 Busy 并收线
+/// ——阶梯与提示档都不跑：主控端吃到 `ConnectError::Busy`，被控端的回合
+/// 给 `AcceptOutcome::Busy`。产品的关门臂（flow 的 select）经 accept_round
+/// 的 busy 路径走的就是 `controlled::accept_busy_round` 这颗芯。绿钉：行
+/// 为是 Task 9 修好的，这里钉的是它在无头套件里第一次真的跑起来。
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_gate_answers_busy_right_after_the_hello() {
+    timeout(F1_BOUND, async {
+        let (controlled, peer) = f1_ends().await;
+        let round = tokio::spawn({
+            let controlled = controlled.clone();
+            async move {
+                controlled::accept_busy_round(
+                    &controlled,
+                    f1_offer(),
+                    TicketTokens::default(),
+                    auth_ui::auto_accept_hooks(permission::CONTROL),
+                )
+                .await
+            }
+        });
+        // 无票的地址路径拨号：Hello 一出去就该吃到 Busy（阶梯从未跑）。
+        let caps = Capabilities {
+            codecs: vec![Codec::H264.as_u8()],
+            max_width: 3840,
+            max_height: 2160,
+        };
+        let dial = f1_dial_addr(&peer, controlled.addr.clone(), &caps).await;
+        let error = match dial {
+            Err(error) => error,
+            Ok(_) => panic!("关着门的拨号必须失败，实际建立了会话"),
+        };
+        assert!(
+            matches!(error, ConnectError::Busy),
+            "关门的拨号必须吃到 Busy，实际：{error}"
+        );
+        // 被控端的回合照实给出 Busy 结果（Hello 之后收线）。
+        let answered = round.await.expect("测试：关门回合任务 panic 了");
+        assert!(
+            matches!(answered, Ok(AcceptOutcome::Busy)),
+            "关门回合必须给 Busy，实际 {answered:?}"
+        );
+    })
+    .await
+    .expect("关门回合测试没有在外界内完成");
 }
 
 // ===========================================================================
