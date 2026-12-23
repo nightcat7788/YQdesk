@@ -80,6 +80,18 @@ pub(crate) const RATE_START_BYTES_PER_S: f64 = 1_250_000.0;
 /// 1 Mbit/s (ruling R-3C-3). (My choice, unmeasured.)
 pub(crate) const RATE_MIN_BYTES_PER_S: f64 = 120_000.0;
 
+/// The rate's ceiling, in **bytes per second**: 125 000 000 B/s, one
+/// Gbit/s (ruling R-3C-4). Applied in the climb ([`RateAction::Up`])
+/// branch, so the five-percent steps stop exactly here. Why a ceiling at
+/// all: a pure half that multiplies by [`RATE_UP_FACTOR`] every quiet,
+/// loss-free batch climbs without bound - it reaches a float infinity
+/// after about fourteen thousand such batches, and `window_bytes` then
+/// saturates at `u64::MAX`: one bug away from a nonsensical window. On a
+/// real path the trend turns positive long before that, and an
+/// app-limited batch does not climb; the ceiling keeps a bug elsewhere
+/// from ever producing that window. (My choice, unmeasured.)
+pub(crate) const RATE_MAX_BYTES_PER_S: f64 = 125_000_000.0;
+
 /// The congestion window never drops below this many packets: brief
 /// §3.6.1. It also keeps noq's pacer safe, which debug-asserts a non-zero
 /// congestion window (facts-external.md §1).
@@ -263,10 +275,13 @@ impl RateControl {
                 self.hold_rounds = 1;
                 RateAction::Down
             }
-            // Flat or falling: climb gently. A falling trend means the
-            // bottleneck's queue is draining, which is room to climb.
+            // Flat or falling: climb gently, up to RATE_MAX_BYTES_PER_S
+            // (ruling R-3C-4 - the climb must stop somewhere). A falling
+            // trend means the bottleneck's queue is draining, which is
+            // room to climb.
             Some(_) => {
-                self.rate_bytes_per_s *= RATE_UP_FACTOR;
+                self.rate_bytes_per_s =
+                    (self.rate_bytes_per_s * RATE_UP_FACTOR).min(RATE_MAX_BYTES_PER_S);
                 RateAction::Up
             }
             // Not enough samples yet: hold until the estimator is usable.
@@ -297,10 +312,10 @@ impl RateControl {
     pub fn window_bytes(&self, srtt: Duration, mtu: u16) -> u64 {
         let floor = u64::from(mtu) * WINDOW_FLOOR_PACKETS;
         if srtt.is_zero() {
-            return floor;
+            return floor.max(1); // defensive: mtu 0 floors at 0, and noq's pacer debug-asserts a non-zero window
         }
         let bytes = self.rate_bytes_per_s * srtt.as_secs_f64();
-        (bytes as u64).max(floor)
+        (bytes as u64).max(floor).max(1) // the same defensive floor as the zero-srtt arm above
     }
 }
 
@@ -587,6 +602,26 @@ mod tests {
         );
     }
 
+    /// N-1-1: the band rule is inclusive - "loss >= 10 % halves" (the doc
+    /// of [`LOSS_HOLD_BELOW`] and of [`RateAction`]) - so a batch at
+    /// exactly 0.10 must cut, not sit in the hold band. The exact-2 % edge
+    /// is pinned by `two_percent_loss_with_a_flat_trend_changes_nothing`;
+    /// this pins the other edge.
+    #[test]
+    fn exactly_ten_percent_loss_halves_the_rate() {
+        let mut rc = RateControl::new();
+        let before = rc.rate_bytes_per_s();
+        assert_eq!(
+            rc.step(Some(0.0), 0.10, false),
+            RateAction::Down,
+            "exactly 10 % loss is at or above LOSS_HOLD_BELOW and must halve"
+        );
+        assert!(
+            (rc.rate_bytes_per_s() - before * RATE_LOSS_FACTOR).abs() < 1e-6,
+            "exactly 10 % loss halves the rate"
+        );
+    }
+
     #[test]
     fn fifteen_percent_loss_halves_the_rate() {
         let mut rc = RateControl::new();
@@ -685,6 +720,20 @@ mod tests {
             window >= WINDOW_FLOOR_PACKETS * u64::from(MTU),
             "the floor holds for any srtt"
         );
+        // N-1-2: an srtt huge enough that `rate * srtt` leaves u64's range
+        // outright (1 250 000 B/s x 1.8e19 s is about 2.3e25) - the
+        // float-to-int `as` cast must SATURATE at u64::MAX, never wrap and
+        // never panic, exactly what the `window_bytes` doc promises.
+        let saturated = rc.window_bytes(Duration::from_secs(u64::MAX), MTU);
+        assert_eq!(
+            saturated,
+            u64::MAX,
+            "a product past u64's range saturates at u64::MAX"
+        );
+        assert!(
+            saturated >= WINDOW_FLOOR_PACKETS * u64::from(MTU),
+            "the floor holds under saturation too"
+        );
     }
 
     #[test]
@@ -712,6 +761,22 @@ mod tests {
         );
     }
 
+    /// N-2-3: the corner `mtu 0` + `srtt 0` - unreachable through a
+    /// connection (noq builds paths from its config and MTUD, never mtu
+    /// 0) - must still not hand back a zero window, because noq's pacer
+    /// debug-asserts a non-zero congestion window. With mtu 0 the floor
+    /// is 0, so the zero-srtt return would be 0 without the defensive
+    /// guard.
+    #[test]
+    fn the_zero_mtu_and_zero_srtt_corner_returns_a_nonzero_window() {
+        let rc = RateControl::new();
+        assert_eq!(
+            rc.window_bytes(Duration::ZERO, 0),
+            1,
+            "even the unreachable mtu-0 corner must not return a zero window"
+        );
+    }
+
     /// The trait layer, driven only through the hooks a unit test can
     /// call: `on_ack` takes a `RttEstimator` whose constructor is
     /// `pub(crate)` in noq-proto (`paths.rs:787`), so no test outside
@@ -729,6 +794,17 @@ mod tests {
         assert!(
             metrics.pacing_rate.is_some(),
             "the rate controller must report a pacing rate"
+        );
+        // S-2-1: the congestion event's 200 lost bytes against 0 acked
+        // bytes read a loss of 1.0 and must have cut the rate to half the
+        // start (625 000 B/s). Delete `self.lost_bytes += lost_bytes;` in
+        // `on_congestion_event` and the batch reads 0.0, the rate stays at
+        // the start value, and this assert fails - the pin that keeps the
+        // loss counter's positive half from being refactored away.
+        assert_eq!(
+            metrics.pacing_rate,
+            Some((RATE_START_BYTES_PER_S * RATE_LOSS_FACTOR) as u64),
+            "the congestion event's lost bytes must halve the reported rate"
         );
         assert!(
             metrics.congestion_window >= WINDOW_FLOOR_PACKETS * u64::from(MTU),
@@ -758,6 +834,67 @@ mod tests {
             controller.metrics().pacing_rate,
             before,
             "on_packet_lost must not count into a batch's loss"
+        );
+    }
+
+    /// R-3C-4: the climb has a ceiling. Enough quiet, loss-free batches
+    /// would carry an uncapped climb far past it (1 250 000 x 1.05^120 is
+    /// about 4.4e8 bytes per second, over three times the ceiling), so 120
+    /// of them must stop exactly at [`RATE_MAX_BYTES_PER_S`] - a finite
+    /// rate implying a finite, unsaturated window.
+    #[test]
+    fn a_long_quiet_run_stops_at_the_rate_ceiling() {
+        let mut rc = RateControl::new();
+        for _ in 0..120 {
+            assert_eq!(rc.step(Some(0.0), 0.0, false), RateAction::Up);
+        }
+        assert_eq!(
+            rc.rate_bytes_per_s(),
+            RATE_MAX_BYTES_PER_S,
+            "the climb must stop exactly at the ceiling"
+        );
+        assert!(
+            rc.rate_bytes_per_s().is_finite(),
+            "the capped rate is a finite float, never an infinity"
+        );
+        // The window the capped rate implies over a full hour: 125 000 000
+        // B/s x 3600 s = 450 000 000 000 bytes - exact, far from u64's
+        // saturation, never 0.
+        let window = rc.window_bytes(Duration::from_secs(3600), MTU);
+        assert_eq!(
+            window,
+            (RATE_MAX_BYTES_PER_S * 3600.0) as u64,
+            "the capped rate's window is the exact bandwidth-delay product"
+        );
+        assert!(
+            window < u64::MAX,
+            "the window under the ceiling is not saturated"
+        );
+    }
+
+    /// R-3C-4 seen from the trait layer: the reported fields must follow
+    /// the capped rate exactly - `pacing_rate` in bytes per second 1:1,
+    /// `bandwidth_estimate` in bits per second (bytes x 8) - so at the
+    /// ceiling they would read [`RATE_MAX_BYTES_PER_S`] and its x8, and no
+    /// mapping bug can overshoot them. The rate cannot be driven UP to the
+    /// ceiling through the hooks a unit test can call (`on_ack` needs
+    /// noq's `RttEstimator`, whose constructor is `pub(crate)`,
+    /// `paths.rs:787`), so this pins the mapping at the start rate; the
+    /// cap itself is pinned on the pure half by
+    /// `a_long_quiet_run_stops_at_the_rate_ceiling` above.
+    #[test]
+    fn the_trait_metrics_map_the_rate_1_to_1_and_times_eight() {
+        let controller = Arc::new(DelayConfig::default()).build(Instant::now(), MTU);
+        let metrics = controller.metrics();
+        assert_eq!(
+            metrics.pacing_rate,
+            Some(RATE_START_BYTES_PER_S as u64),
+            "pacing_rate is the rate itself, unscaled, in bytes per second"
+        );
+        assert_eq!(
+            metrics.bandwidth_estimate,
+            Some((RATE_START_BYTES_PER_S * 8.0) as u64),
+            "bandwidth_estimate is the rate in bits per second (bytes x 8)"
         );
     }
 }
