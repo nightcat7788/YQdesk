@@ -5,7 +5,9 @@ edition.workspace = true
 publish = false
 
 [dependencies]
-yq-core.workspace = true
+# 2C：计划文件结构给本 crate 的 yq-core 依赖带 `opus` 特性（Task 7 在分支上
+# 时特性还不存在；Task 8 随应用接线一并补上，与 yq-app-desktop 的行相同）。
+yq-core = { workspace = true, features = ["opus"] }
 # `dpapi.rs` implements `SecretStore`, which hands over `iroh::SecretKey`
 # keys, and `yq-core` does not re-export iroh.
 iroh.workspace = true
@@ -25,6 +27,23 @@ windows = { workspace = true, features = [
     "Win32_System_Memory",
     # `dpapi.rs`: `CryptProtectData`/`CryptUnprotectData` guard the node key.
     "Win32_Security_Cryptography",
+    # `audio_capture.rs`/`audio_playback.rs`/`audio_mute.rs`: the WASAPI
+    # clients, capture/render buffers and the device enumerator.
+    "Win32_Media_Audio",
+    # `audio_mute.rs`: `IAudioEndpointVolume` lives in the `Endpoints`
+    # submodule, behind its own feature.
+    "Win32_Media_Audio_Endpoints",
+    # Plan 2C's display lane (Task 9/10) enumerates adapters and outputs
+    # through `Win32::Devices::Display`.
+    "Win32_Devices_Display",
+    # `audio_capture.rs`/`audio_playback.rs`/`audio_mute.rs`:
+    # `IMMDevice::Activate` takes a `PROPVARIANT` parameter.
+    "Win32_System_Com_StructuredStorage",
+    # `input.rs`: `GetSystemMetrics` and the `SM_*VIRTUALSCREEN` constants —
+    # the system's virtual-desktop bounds the VIRTUALDESK mapping normalizes
+    # over (Task 10's review SF-1 / ruling R-2C-9). The module's WM_* imports
+    # had this feature only transitively; naming it here is the house rule.
+    "Win32_UI_WindowsAndMessaging",
 ] }
 windows-d3d12.workspace = true
 slint.workspace = true

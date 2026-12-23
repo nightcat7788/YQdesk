@@ -500,18 +500,20 @@ fn the_center_menu_opens_under_the_pill_with_a_check() {
         ui.set_center_open_id("more".into());
         let image = render(&window);
         save("stream-menu-open.png", &image);
-        // 主列（宽 240，右缘 12 → x 748..988，高约 230 → y 44..274）：白底成片。
+        // 主列（宽 240，右缘 12 → x 748..988；声音行插进来后高约 274 →
+        // y 44..318）：白底成片。
         let panel = count_color_in(&image, (752, 984, 48, 270), (255, 255, 255), 2);
         assert!(
             panel > 15000,
             "控制中心主列没有画在胶囊下方（面板白 {panel} 个）"
         );
-        // 子列（宽 280，主列左 8 → x 460..740，更多行顶边对齐 → y 136..364）。
-        let sub = count_color_in(&image, (464, 736, 140, 360), (255, 255, 255), 2);
+        // 子列（宽 280，主列左 8 → x 460..740，更多行顶边对齐；声音行插进
+        // 来后更多在 index 3 → y 180..408）。
+        let sub = count_color_in(&image, (464, 736, 184, 404), (255, 255, 255), 2);
         assert!(sub > 15000, "更多子列没有展开（子列白 {sub} 个）");
-        // 第 0 叶（剪贴板同步，勾选）左边的勾是主色蓝：x 472..490、叶内
-        // y 140..184 的勾在中心线附近。
-        let check = count_color_in(&image, (470, 492, 150, 176), PRIMARY, 2);
+        // 第 0 叶（剪贴板同步，勾选）左边的勾是主色蓝：x 472..486、叶内
+        // y 184..228 的勾在中心线附近。
+        let check = count_color_in(&image, (470, 492, 195, 217), PRIMARY, 2);
         assert!(check > 8, "勾选叶没有画主色勾（蓝 {check} 个）");
         // 收起：画面与没开菜单时不同。
         ui.set_center_shown(false);

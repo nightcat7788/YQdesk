@@ -6,6 +6,12 @@
 #[cfg(windows)]
 pub mod anim_window;
 #[cfg(windows)]
+pub mod audio_capture;
+#[cfg(windows)]
+pub mod audio_mute;
+#[cfg(windows)]
+pub mod audio_playback;
+#[cfg(windows)]
 pub mod capture_dxgi;
 #[cfg(windows)]
 pub mod capture_wgc;

@@ -174,10 +174,15 @@ mod tests {
 
     #[test]
     fn monotonic_ns_at_maps_onto_the_same_timeline_and_saturates() {
-        // Captured before the origin is initialized, so it predates the
-        // clock origin and must saturate to 0.
-        let before_origin = Instant::now();
+        // The origin is pinned first: unit tests run in parallel and the
+        // audio fakes now stamp from this clock too, so a pre-origin instant
+        // cannot be had by being the process's first caller — it is
+        // manufactured from the origin itself instead.
+        let origin_instant = monotonic_origin();
         let origin_ns = monotonic_ns();
+        let before_origin = origin_instant
+            .checked_sub(std::time::Duration::from_millis(1))
+            .expect("the clock has run longer than 1 ms");
         let at_now = monotonic_ns_at(Instant::now());
         let diff_ms = (at_now as i64 - origin_ns as i64).abs() / 1_000_000;
         assert!(

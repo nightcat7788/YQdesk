@@ -20,9 +20,13 @@ use crate::protocol::{Capabilities, Codec, ControlMessage, DisplayInfo, InputKin
 use crate::ticket::{TICKET_TTL, new_ticket};
 use crate::transport::Incoming;
 use crate::transport::controlled::{
-    AcceptOutcome, ControlledSession, VideoOffer, accept_controller,
+    AcceptOutcome, ControlledSession, HANDSHAKE_TIMEOUT, VideoOffer, accept_controller,
+    accept_controller_within,
 };
-use crate::transport::controller::{ControllerSession, connect_controller};
+use crate::transport::controller::{
+    AUTHORIZE_WAIT, CONNECT_TIMEOUT, ControllerSession, connect_controller,
+    connect_controller_within,
+};
 #[cfg(feature = "testutil")]
 use crate::transport::endpoint::transport_config;
 #[cfg(feature = "testutil")]
@@ -311,6 +315,71 @@ pub async fn connected_pair() -> (Arc<ControlledSession>, Arc<ControllerSession>
     connected_pair_with_permission(permission::VIEW).await
 }
 
+/// [`connected_pair_with_permission`] with each end's announced feature flags
+/// chosen: the controller announces `controller_flags`, the controlled end
+/// `controlled_flags`. The feature-gate tests need peers that announce (or
+/// deliberately announce zero on) a given flag — the plain pairs always
+/// announce [`our_features`](crate::protocol::our_features), which carries
+/// both of this plan's optional bits now that their plans have turned them
+/// on. A pure addition: it goes through
+/// the foundation's `accept_controller_within` / `connect_controller_within`
+/// and changes nothing about the existing pairs.
+pub async fn connected_pair_with_permission_with_features(
+    permission: u8,
+    controller_flags: u64,
+    controlled_flags: u64,
+) -> (Arc<ControlledSession>, Arc<ControllerSession>) {
+    let controlled = build_endpoint(&EndpointConfig {
+        bind: Some("127.0.0.1:0".parse().unwrap()),
+        accept: true,
+        ..Default::default()
+    })
+    .await
+    .expect("testutil: binding the controlled endpoint");
+    let controller = build_endpoint(&EndpointConfig {
+        bind: Some("127.0.0.1:0".parse().unwrap()),
+        ..Default::default()
+    })
+    .await
+    .expect("testutil: binding the controller endpoint");
+
+    let addr = controlled.addr.clone();
+    let accept = tokio::spawn(async move {
+        match accept_controller_within(
+            &controlled,
+            PAIR_TOKEN,
+            pair_offer(),
+            false,
+            HANDSHAKE_TIMEOUT,
+            controlled_flags,
+        )
+        .await
+        {
+            Ok(AcceptOutcome::Session(session)) => Arc::new(session),
+            Ok(_) => panic!("testutil: the loopback controller was refused"),
+            Err(err) => panic!("testutil: the loopback accept failed: {err}"),
+        }
+    });
+    let ticket = new_ticket(addr, PAIR_TOKEN, TICKET_TTL).expect("testutil: creating the ticket");
+    let session = connect_controller_within(
+        &controller,
+        &ticket,
+        pair_caps(),
+        permission,
+        None,
+        CONNECT_TIMEOUT,
+        AUTHORIZE_WAIT,
+        || {},
+        controller_flags,
+    )
+    .await
+    .expect("testutil: the loopback connect failed");
+    let remote = accept
+        .await
+        .expect("testutil: the loopback accept task panicked");
+    (remote, Arc::new(session))
+}
+
 /// 一个只挂在损伤链路上的端点：不绑地址、不走中继、不查地址，包不进
 /// socket。`NodeEndpoint.addr` 是拼出来的"端点 id + 链路地址"，票据靠它——
 /// 只挂自定义传输的端点自己不报地址。拥塞控制用默认（CUBIC）。
@@ -400,6 +469,64 @@ pub async fn connected_pair_on_with(
     let session = connect_controller(&controller, &ticket, pair_caps(), permission::VIEW, None)
         .await
         .expect("testutil: the connect on the link failed");
+    let remote = accept
+        .await
+        .expect("testutil: the accept task on the link panicked");
+    (remote, Arc::new(session), network)
+}
+
+/// [`connected_pair_on_with`] with each end's announced feature flags chosen:
+/// the controller announces `controller_flags`, the controlled end
+/// `controlled_flags`. Otherwise byte-identical to
+/// [`connected_pair_on_with`] — and, like
+/// [`connected_pair_with_permission_with_features`], a pure addition over the
+/// foundation's `accept_controller_within` / `connect_controller_within`.
+#[cfg(feature = "testutil")]
+pub async fn connected_pair_on_with_features(
+    profile: Profile,
+    cc: CongestionControl,
+    controller_flags: u64,
+    controlled_flags: u64,
+) -> (
+    Arc<ControlledSession>,
+    Arc<ControllerSession>,
+    Arc<ImpairNetwork>,
+) {
+    let network = ImpairNetwork::new(profile);
+    network.start();
+    let controlled = endpoint_on_with(&network, SecretKey::from([1u8; 32]), true, cc).await;
+    let controller = endpoint_on_with(&network, SecretKey::from([2u8; 32]), false, cc).await;
+    let addr = controlled.addr.clone();
+    let accept = tokio::spawn(async move {
+        match accept_controller_within(
+            &controlled,
+            PAIR_TOKEN,
+            pair_offer(),
+            false,
+            HANDSHAKE_TIMEOUT,
+            controlled_flags,
+        )
+        .await
+        {
+            Ok(AcceptOutcome::Session(session)) => Arc::new(session),
+            Ok(_) => panic!("testutil: the controller on the link was refused"),
+            Err(err) => panic!("testutil: the accept on the link failed: {err}"),
+        }
+    });
+    let ticket = new_ticket(addr, PAIR_TOKEN, TICKET_TTL).expect("testutil: creating the ticket");
+    let session = connect_controller_within(
+        &controller,
+        &ticket,
+        pair_caps(),
+        permission::VIEW,
+        None,
+        CONNECT_TIMEOUT,
+        AUTHORIZE_WAIT,
+        || {},
+        controller_flags,
+    )
+    .await
+    .expect("testutil: the connect on the link failed");
     let remote = accept
         .await
         .expect("testutil: the accept task on the link panicked");

@@ -1043,20 +1043,21 @@ fn a_row_with_children_expands_and_center_action_carries_row_and_leaf_ids() {
             *actions.lock().unwrap(),
             vec![("window".to_string(), "fullscreen".to_string())],
         );
-        // 悬到没有子项的行（全屏行，index 3）上把子列收了：一次只开一个。
-        move_to(&ui, row_centre(3));
+        // 悬到没有子项的行（全屏行，index 4；声音行插进来后更多在 3、全屏
+        // 在 4）上把子列收了：一次只开一个。
+        move_to(&ui, row_centre(4));
         slint::platform::update_timers_and_animations();
         assert_eq!(ui.get_center_open_id().as_str(), "");
         // 无子项的行直接发 (行 id, "")。
         button(
             &ui,
-            row_centre(3),
+            row_centre(4),
             slint::language::PointerEventButton::Left,
             true,
         );
         button(
             &ui,
-            row_centre(3),
+            row_centre(4),
             slint::language::PointerEventButton::Left,
             false,
         );
@@ -1090,8 +1091,8 @@ fn pointer_and_wheel_over_the_open_menu_do_not_reach_the_capture() {
         ui.set_center_open_id("more".into());
         // 条件元素的重建要过一遍事件处理（真实循环每轮都做）。
         flush(&ui);
-        // 主列上（更多行）：移动、按下、滚轮。
-        let on_panel = row_centre(2);
+        // 主列上（更多行；声音行插进来后在 index 3）：移动、按下、滚轮。
+        let on_panel = row_centre(3);
         move_to(&ui, on_panel);
         button(
             &ui,
@@ -1157,20 +1158,29 @@ fn center_items_follow_the_session_state() {
             .into_iter()
             .map(|item| item.id.to_string())
             .collect();
-        assert_eq!(ids, ["display", "window", "more", "fullscreen", "exit"]);
+        assert_eq!(
+            ids,
+            ["display", "window", "sound", "more", "fullscreen", "exit"]
+        );
 
         let items = center_items(&ui);
         assert!(
             !items[0].enabled,
-            "the display row is 2C's business: disabled in the shell"
+            "没有会话（对端没宣布特性、清单为空）：显示屏行灰着"
         );
         assert_eq!(items[0].label.as_str(), "显示屏 1");
+        assert_eq!(items[0].children.row_count(), 0, "没有会话：没有显示器叶");
         let window_leaf = &items[1].children;
         assert_eq!(window_leaf.row_count(), 1);
         let leaf = window_leaf.row_data(0).unwrap();
         assert_eq!(leaf.label.as_str(), "全屏");
         assert_eq!(leaf.shortcut.as_str(), "Ctrl+Alt+F");
-        let more = &items[2].children;
+        // 声音行（2C Task 8，在窗口与更多之间）：测试进程没有会话——对端没
+        // 宣布特性，行灰着、恢复策略的默认勾都在（装配本身归 session_audio）。
+        assert_eq!(items[2].id.as_str(), "sound");
+        assert!(!items[2].enabled, "没有会话就没有对端特性：声音行灰着");
+        assert_eq!(items[2].label.as_str(), "声音");
+        let more = &items[3].children;
         let checks: Vec<(String, bool)> = (0..more.row_count())
             .map(|index| {
                 let leaf = more.row_data(index).unwrap();
@@ -1187,9 +1197,9 @@ fn center_items_follow_the_session_state() {
                 ("about".to_string(), false),
             ]
         );
-        assert_eq!(items[3].shortcut.as_str(), "Ctrl+Alt+F");
-        assert!(items[4].danger, "退出远控 is the danger row");
-        assert_eq!(items[4].label.as_str(), "退出远控");
+        assert_eq!(items[4].shortcut.as_str(), "Ctrl+Alt+F");
+        assert!(items[5].danger, "退出远控 is the danger row");
+        assert_eq!(items[5].label.as_str(), "退出远控");
 
         // 状态变，列表跟着变：全屏叶的文案翻转、勾选位翻转。
         ui.set_fullscreen(true);
@@ -1201,8 +1211,8 @@ fn center_items_follow_the_session_state() {
             items[1].children.row_data(0).unwrap().label.as_str(),
             "退出全屏"
         );
-        let checks: Vec<bool> = (0..items[2].children.row_count())
-            .map(|index| items[2].children.row_data(index).unwrap().checked)
+        let checks: Vec<bool> = (0..items[3].children.row_count())
+            .map(|index| items[3].children.row_data(index).unwrap().checked)
             .collect();
         assert_eq!(checks, [false, true, true, false, false]);
     });

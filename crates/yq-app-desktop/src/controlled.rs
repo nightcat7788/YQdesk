@@ -6,6 +6,18 @@
 //! 界面线程由 [`yq_platform_windows::slint_ui::spawn_ui_thread`] 提供，按钮
 //! 回调只把请求投给所有者（不在这里做异步工作）；`UiThread::join` 这类阻塞
 //! 等待放在专用的看护线程上，从不占用运行时的异步线程；所有收尾等待都有界。
+//!
+//! 声音（2C Task 8）：主控端的 `AudioRequest` 启停音频发送任务（回环采集 +
+//! Opus，真设备只在产品路径上构造）；`SetSpeakerMute` 走 [`MuteGuard`] 状态
+//! 机——只读会话拒收并计数（R-2C-3），可控制会话记下原值、收尾按
+//! `restore_on_end` 还原（取消路径由 `Drop` 兜底）。
+//!
+//! 显示器（2C Task 9）：握手后发一份 `DisplayList`（只读的 DXGI 枚举）；
+//! `SelectDisplay` 经 [`switch_target`] 校验、按 R-2C-5 走全重建——停旧
+//! **视频**发送管线（有界 join；音频管线与显示器无关，不动）→
+//! `controlled_media` 重建捕获与编码器 → `run_sender` 重来（序号从 0、
+//! 第 0 帧关键帧）→ 回 `DisplaySwitched{d, w, h}`。特性闸：对端（主控端）
+//! 没宣布 `FEATURE_MULTI_DISPLAY` 一律拒绝（本端在 Task 10 置位并宣布）。
 
 use std::io::Write as _;
 use std::sync::Arc;
@@ -17,12 +29,19 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 
+use yq_core::audio::codec::AudioCodec as _;
+use yq_core::audio::opus::OpusCodec;
+use yq_core::audio::sender::{AudioSenderHandle, run_audio_sender};
 use yq_core::clipboard::{read_clipboard_stream, run_clipboard_sync, send_controlled_clipboard};
 use yq_core::input::run_input;
-use yq_core::media::send::{SenderConfig, SenderSnapshot, run_sender};
+use yq_core::media::send::{SenderConfig, SenderHandle, SenderSnapshot, run_sender};
 use yq_core::platform::Clipboard as _;
 use yq_core::platform::PlatformError;
-use yq_core::protocol::{Codec, ControlMessage, DisplayInfo, RejectReason, permission};
+use yq_core::platform::SpeakerMute;
+use yq_core::protocol::{
+    AUDIO_CODEC_OPUS, AudioFormat, Codec, ControlMessage, DisplayEntry, DisplayInfo, FEATURE_AUDIO,
+    FEATURE_MULTI_DISPLAY, RejectReason, permission,
+};
 use yq_core::ticket::{TICKET_TTL, Ticket, generate_token, new_ticket};
 use yq_core::transport::Incoming;
 use yq_core::transport::controlled::{
@@ -32,11 +51,15 @@ use yq_core::transport::controlled::{
 use yq_core::transport::endpoint::{EndpointConfig, NodeEndpoint, build_endpoint};
 use yq_core::transport::keys::{NodeKey, load_or_create};
 
+use yq_platform_windows::audio_capture::LoopbackCapture;
+use yq_platform_windows::audio_mute::EndpointMute;
 use yq_platform_windows::clipboard::WinClipboard;
 use yq_platform_windows::dpapi::DpapiFileStore;
 use yq_platform_windows::gpu::{Gpu, pick_render_gpu};
-use yq_platform_windows::input::SendInputInjector;
-use yq_platform_windows::media::{ControlledMedia, controlled_media};
+use yq_platform_windows::input::{
+    DisplayMap, DisplayRect, SendInputInjector, virtual_desktop_bounds,
+};
+use yq_platform_windows::media::{ControlledMedia, controlled_media, enumerate_displays};
 use yq_platform_windows::slint_ui::{UiGlobals, UiHandle, UiThread, spawn_ui_thread};
 
 use crate::ui::{DeviceItem, MainWindowHandle};
@@ -560,7 +583,9 @@ async fn stream(
     gone: &mut watch::Receiver<bool>,
     requests_rx: &mut mpsc::UnboundedReceiver<Request>,
 ) -> Result<StreamEnd, AppError> {
-    let sender = run_sender(
+    // 句柄装在 Option 里：SelectDisplay 的重建要"停旧 → 重建 → 换新"，
+    // join 消费句柄（self），取走才能换。
+    let sender_handle = run_sender(
         Arc::clone(&session),
         media.capture,
         media.encoder,
@@ -574,34 +599,125 @@ async fn stream(
         },
     )
     .map_err(|e| AppError::Startup(format!("发送管线：{e}")))?;
+    let mut snapshot = sender_handle.snapshot.clone();
+    let mut sender = Some(sender_handle);
 
     // 输入与剪贴板的接收循环（Task 14）随会话起、随会话收。控制广播在
     // spawn 之前订阅、接收端随参数进去：spawn 之后再订阅会输给最早的一条
     // `SetClipboardSync`（主控端会话一建立就可能发它），开关就再也不动。
     let control = session.subscribe_control();
-    let mut incoming = tokio::spawn(incoming_loop(Arc::clone(&session), control));
+    // 注入器的映射单元（Task 10）：这里建好、随参数进 incoming_loop，注入
+    // 器与切换路径共享同一份；清单枚举完成后填入初始所选的矩形，切换成功
+    // 后换内容。枚举失败单元留空——注入器按今天的主屏行为逐字节工作。
+    let display_map = DisplayMap::default();
+    let mut incoming = tokio::spawn(incoming_loop(
+        Arc::clone(&session),
+        control,
+        display_map.clone(),
+    ));
 
-    let mut snapshot = sender.snapshot.clone();
-    let end = tokio::select! {
-        _ = gone.changed() => StreamEnd::UiGone,
-        _ = session.wait_closed() => StreamEnd::Continue,
-        request = requests_rx.recv() => match request {
-            // 断开和重新生成在这里是同一件事：结束会话，外层换票。
-            Some(Request::NewTicket) | Some(Request::Disconnect) => StreamEnd::Continue,
-            None => StreamEnd::UiGone,
-        },
-        // 发送端自己放弃（连续失败 30 次）时 running 翻成 false。
-        _ = wait_running_false(&mut snapshot) => StreamEnd::Continue,
+    // ===== 2C：音频发送生命周期与静音恢复 =====
+    // 控制广播的第二份订阅：AudioRequest 启停音频发送端，SetSpeakerMute 走
+    // MuteGuard（只读会话拒收并计数，R-2C-3）。任务随会话收：先请求退出
+    // （它在退出路上停发送端、还原静音），再限时等它。
+    let (audio_shutdown_tx, audio_shutdown_rx) = watch::channel(false);
+    let mut audio = tokio::spawn(run_audio_control(
+        Arc::clone(&session),
+        session.granted() == permission::CONTROL,
+        audio_shutdown_rx,
+    ));
+
+    // ===== 2C：显示器清单与切换 =====
+    // 握手后发清单（协议的 DisplayList 就地一次）。清单的枚举是只读的
+    // DXGI/DisplayConfig 查询（阻塞），丢给 blocking 线程并限时；枚举失败
+    // 发空清单（主控端的显示屏行灰着，会话不受影响）。广播的第三份订阅
+    // 专门接 SelectDisplay。
+    let displays = display_inventory(&media.gpu).await;
+    let entries: Vec<DisplayEntry> = displays.iter().map(|d| d.entry.clone()).collect();
+    // 初始所选显示器的矩形 + 整个桌面的包围矩形填进注入器的映射单元
+    // （Task 10）：输入流可能先于枚举到达——单元为空时注入器按今天的
+    // 行为工作，填入后的下一个绝对事件就走映射。
+    if let (Some(rect), Some(desktop)) = (
+        display_rect(opts.display, &entries),
+        injector_desktop_bounds(&entries),
+    ) {
+        display_map.set(rect, desktop);
+    }
+    if let Err(error) = session
+        .send_control(ControlMessage::DisplayList {
+            displays: entries.clone(),
+        })
+        .await
+    {
+        tracing::warn!(error = %error, "显示器清单没有送到主控端");
+    }
+    let mut display_control = session.subscribe_control();
+
+    // 会话主等待：select 一轮只能完成一件，SelectDisplay 处理完要回到同一
+    // 组等待——外面套一层 loop（continue = 继续等，break = 会话该收场了）。
+    let end = loop {
+        tokio::select! {
+            _ = gone.changed() => break StreamEnd::UiGone,
+            _ = session.wait_closed() => break StreamEnd::Continue,
+            request = requests_rx.recv() => match request {
+                // 断开和重新生成在这里是同一件事：结束会话，外层换票。
+                Some(Request::NewTicket) | Some(Request::Disconnect) => break StreamEnd::Continue,
+                None => break StreamEnd::UiGone,
+            },
+            // 发送端自己放弃（连续失败 30 次）时 running 翻成 false。
+            _ = wait_running_false(&mut snapshot) => break StreamEnd::Continue,
+            message = display_control.recv() => match message {
+                // 切换目标：整条 R-2C-5 重建路径在 switch_display 里（有界），
+                // 完成后回到同一组等待。重建把 sender 换成新的。
+                Ok(ControlMessage::SelectDisplay { display_id }) => {
+                    switch_display(
+                        &session,
+                        &mut sender,
+                        &mut snapshot,
+                        &opts,
+                        &entries,
+                        &display_map,
+                        display_id,
+                    )
+                    .await;
+                    continue;
+                }
+                // 会话的广播关了 = 会话结束。
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break StreamEnd::Continue,
+                _ => continue,
+            },
+        }
     };
+
+    // 声音接线先收：静音的还原要赶在其他收尾之前。限时内没停就中止——
+    // 取消路径上 MuteGuard 的 Drop 兜底还原。
+    let _ = audio_shutdown_tx.send(true);
+    match tokio::time::timeout(PIPELINE_JOIN_BOUND, &mut audio).await {
+        Ok(Ok(refused)) => {
+            if refused > 0 {
+                tracing::info!(refused, "会话期间拒收了只读会话的静音请求");
+            }
+        }
+        Ok(Err(error)) => tracing::warn!(error = %error, "音频控制任务 panic"),
+        Err(_) => {
+            audio.abort();
+            tracing::warn!(
+                "音频控制任务没有在 {} s 内停下",
+                PIPELINE_JOIN_BOUND.as_secs()
+            );
+        }
+    }
 
     // 收尾顺序：停发送端 → 有界 join（记下 Err）→ 有界关会话 → 有界等接收
     // 循环；媒体（捕获、编码器已随 run_sender 移走，这里只剩 GPU 句柄）在
     // 函数返回时一起销毁。
-    sender.stop();
-    match tokio::time::timeout(PIPELINE_JOIN_BOUND, sender.join()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(reason)) => tracing::warn!(reason = %reason, "发送管线以错误结束"),
-        Err(_) => tracing::warn!("发送管线没有在 {} s 内停下", PIPELINE_JOIN_BOUND.as_secs()),
+    if let Some(sender) = sender.take() {
+        sender.stop();
+        match tokio::time::timeout(PIPELINE_JOIN_BOUND, sender.join()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(reason)) => tracing::warn!(reason = %reason, "发送管线以错误结束"),
+            Err(_) => tracing::warn!("发送管线没有在 {} s 内停下", PIPELINE_JOIN_BOUND.as_secs()),
+        }
     }
     // 会话关闭限时：超时只记日志，session 随函数返回被丢弃（连接随之关闭）。
     if tokio::time::timeout(PIPELINE_JOIN_BOUND, session.close())
@@ -646,6 +762,7 @@ const CLIPBOARD_QUEUE: usize = 16;
 async fn incoming_loop(
     session: Arc<ControlledSession>,
     control: tokio::sync::broadcast::Receiver<ControlMessage>,
+    display_map: DisplayMap,
 ) {
     let incoming_tx = if session.granted() == permission::CONTROL {
         let (sync_tx, sync_rx) = watch::channel(false);
@@ -691,8 +808,18 @@ async fn incoming_loop(
                 // run_input 在每条结束路径上都 release_all——包括 future 被
                 // 丢弃——所以这里只 spawn、不记句柄，让它跑到自己的收尾。
                 let session = Arc::clone(&session);
+                // 注入器建在共享的映射单元上（Task 10）：切换路径换单元的
+                // 内容，注入器不动；单元为空时就是今天的主屏行为。单元按
+                // 条克隆——下一条输入流还有它自己的份额。
+                let display_map = display_map.clone();
                 tokio::spawn(async move {
-                    match run_input(session, recv, Box::new(SendInputInjector::new())).await {
+                    match run_input(
+                        session,
+                        recv,
+                        Box::new(SendInputInjector::from_map(display_map)),
+                    )
+                    .await
+                    {
                         Ok(stats) => tracing::info!(
                             injected = stats.injected,
                             skipped_stale = stats.skipped_stale,
@@ -729,6 +856,534 @@ async fn wait_running_false(snapshot: &mut tokio::sync::watch::Receiver<SenderSn
             // 快照的发送端没了：管线已经不存在。
             return;
         }
+    }
+}
+
+// ===== 2C：音频发送生命周期与静音恢复 =====
+
+/// 产品侧的音频线格式：Task 7 的采集与播放都在 48 kHz 立体声 20 ms 上转换。
+const AUDIO_WIRE_FORMAT: AudioFormat = AudioFormat {
+    sample_rate: 48_000,
+    channels: 2,
+    frame_ms: 20,
+    codec: AUDIO_CODEC_OPUS,
+};
+
+/// Opus 码率：R-2C-6，64 kbps 起步（96 kbps 是上限，不是起步值）。
+const AUDIO_BITRATE_BPS: u32 = 64_000;
+
+/// 静音的状态机（纯结构，测试直接打它）：[`MuteGuard::arm`] 记下原值，
+/// [`MuteGuard::set`] 按请求翻动设备并记下收尾策略，[`MuteGuard::restore`]
+/// 按 `restore_on_end` 还原——策略为假或从未改过设备时不动。收尾（含
+/// panic/取消路径）由 `Drop` 兜底：进程默认 unwind，会话任务被取消时守卫
+/// 随 future 析构。硬杀/断电无法在进程内还原——代码只保证 unwind-and-cancel
+/// 路径（正式测量的"会话异常中断后的恢复"清单管剩下的）。设备是首次静音
+/// 所用的同一个实例：中途换默认设备时换实例会还原到另一条端点上去。
+pub struct MuteGuard<'m> {
+    device: &'m mut dyn SpeakerMute,
+    /// 首次静音前的原值（`restore` 取走，还原只落一次）。
+    original: Option<bool>,
+    /// 收尾按策略还原。
+    restore: bool,
+    /// `set` 过才算改过设备：从未改过时收尾不碰它。
+    changed: bool,
+}
+
+impl<'m> MuteGuard<'m> {
+    /// 记下原值（首次静音前调用）。
+    pub fn arm(device: &'m mut dyn SpeakerMute) -> Result<Self, PlatformError> {
+        let original = device.get_muted()?;
+        Ok(Self {
+            device,
+            original: Some(original),
+            restore: true,
+            changed: false,
+        })
+    }
+
+    /// 翻动设备的静音并记下收尾策略。每次 `SetSpeakerMute` 都会来：静音中
+    /// 途也可以改策略。错误路径上也记下策略与"改过"——设备可能已经翻了
+    /// （错误语义只保证这次调用没成功），收尾按策略尽力还原。
+    pub fn set(&mut self, muted: bool, restore_on_end: bool) -> Result<(), PlatformError> {
+        let outcome = self.device.set_muted(muted);
+        self.restore = restore_on_end;
+        self.changed = true;
+        outcome
+    }
+
+    /// 按 `restore_on_end` 还原；没改过设备或策略为假时不动。还原过的守卫
+    /// 再 restore/Drop 是无操作（原值已取走）。
+    pub fn restore(&mut self) -> Result<(), PlatformError> {
+        if !self.restore || !self.changed {
+            return Ok(());
+        }
+        match self.original.take() {
+            Some(original) => {
+                self.changed = false;
+                self.device.set_muted(original)
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for MuteGuard<'_> {
+    /// 收尾（含 panic/取消路径）：按策略还原，尽力而为——还原失败只记日志
+    /// （设备已经没了时写不进去，不该 panic）。
+    fn drop(&mut self) {
+        if let Err(error) = self.restore() {
+            tracing::warn!(error = %error, "静音还原失败");
+        }
+    }
+}
+
+/// 一条会话的音频控制块：订阅控制广播，`AudioRequest` 启停发送端
+/// （[`LoopbackCapture`] + [`OpusCodec`]），`SetSpeakerMute` 走
+/// [`MuteGuard`]——`granted == CONTROL` 才执行（R-2C-3），只读会话拒收并
+/// 计入返回的拒收数（与核心 `refused_streams` 同类的拒绝计数；核心的计数
+/// 器在核心里，应用这份只数自己拒掉的静音请求）。收尾：停发送端（有界
+/// join）→ 按策略还原静音（`Drop` 只是取消路径的兜底）。
+async fn run_audio_control(
+    session: Arc<ControlledSession>,
+    granted_control: bool,
+    mut shutdown: watch::Receiver<bool>,
+) -> u64 {
+    let mut control = session.subscribe_control();
+    // 元组第三位是线格式：回执丢失后的重试要原样重发（SF-B）。
+    let mut sender: Option<(AudioSenderHandle, watch::Sender<bool>, AudioFormat)> = None;
+    let mut refused: u64 = 0;
+    // 设备与守卫挂在任务整段生命周期上：会话开始就位（开始时的读数就在
+    // 首次静音之前），端点拿不到的机器（没有音频设备的）静音请求逐条拒绝。
+    // 声明顺序即析构顺序：守卫先于设备析构，借用不悬空。
+    let mut mute_device = match EndpointMute::new() {
+        Ok(device) => Some(device),
+        Err(error) => {
+            tracing::warn!(error = %error, "音频端点拿不到：静音请求将被拒绝");
+            None
+        }
+    };
+    let mut mute_guard: Option<MuteGuard<'_>> = None;
+    // 端点在而原值读不出来与端点不在是两回事（评审 N-2）：装配时就记下是
+    // 哪一种（守卫借住设备，循环里不能再碰 mute_device）。
+    let mute_missing = mute_device.is_none();
+    if let Some(device) = mute_device.as_mut() {
+        match MuteGuard::arm(device) {
+            Ok(guard) => mute_guard = Some(guard),
+            Err(error) => {
+                tracing::warn!(error = %error, "静音原值读不出来：静音请求将被拒绝");
+            }
+        }
+    }
+
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            message = control.recv() => match message {
+                Ok(ControlMessage::AudioRequest { on }) => {
+                    let live = sender.as_ref().map(|(_, _, format)| *format);
+                    match audio_request_decision(live, on) {
+                        AudioDecision::Start => audio_start(&session, &mut sender).await,
+                        // 回执丢了（主控端 2 s 超时回退）后的重试：幂等重发
+                        // `AudioStarted`，主控端拿到回执就能把接收端起起来
+                        // （SF-B：从前的静默忽略让声音再也开不起来）。
+                        AudioDecision::ReAnswer(format) => {
+                            tracing::info!("音频已在放：重发 AudioStarted 回执");
+                            audio_reply(&session, ControlMessage::AudioStarted { format }).await;
+                        }
+                        AudioDecision::Stop => audio_stop(&mut sender).await,
+                        AudioDecision::Ignore => {}
+                    }
+                }
+                Ok(ControlMessage::SetSpeakerMute { muted, restore_on_end }) => {
+                    if !granted_control {
+                        refused += 1;
+                        tracing::warn!(refused, "只读会话拒绝 SetSpeakerMute");
+                        continue;
+                    }
+                    match mute_guard.as_mut() {
+                        Some(guard) => {
+                            if let Err(error) = guard.set(muted, restore_on_end) {
+                                tracing::warn!(error = %error, muted, "静音没有落上");
+                            }
+                        }
+                        None => {
+                            refused += 1;
+                            // 端点在而原值读不出来与端点不在是两回事（评审
+                            // N-2），分开说；这里也计入拒收数。
+                            let why = if mute_missing {
+                                "没有可用的音频端点：静音请求被拒绝"
+                            } else {
+                                "静音原值读不出来：静音请求被拒绝"
+                            };
+                            tracing::warn!(refused, muted, "{why}");
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "控制消息落后了，音频的开关可能不是最新值");
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            },
+        }
+    }
+
+    // 收尾：先停发送端（有界 join），再按策略还原静音。
+    audio_stop(&mut sender).await;
+    if let Some(guard) = mute_guard.as_mut()
+        && let Err(error) = guard.restore()
+    {
+        tracing::warn!(error = %error, "静音还原失败");
+    }
+    refused
+}
+
+/// `AudioRequest` 的分派决策（纯函数，测试直接打它）：没在放就起；已在放
+/// （回执丢了）重试的 on:true 幂等回 `AudioStarted`（SF-B）；on:false 停掉
+/// 活着的发送端；没在放时的关闭无事可做。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioDecision {
+    /// 起发送端。
+    Start,
+    /// 已在放：回执重发（SF-B）。
+    ReAnswer(AudioFormat),
+    /// 停发送端。
+    Stop,
+    /// 本来就没在放：忽略。
+    Ignore,
+}
+
+fn audio_request_decision(live: Option<AudioFormat>, on: bool) -> AudioDecision {
+    match (live, on) {
+        (None, true) => AudioDecision::Start,
+        (Some(format), true) => AudioDecision::ReAnswer(format),
+        (Some(_), false) => AudioDecision::Stop,
+        (None, false) => AudioDecision::Ignore,
+    }
+}
+
+/// 开启发送端：先查主控端宣布的特性（R-2C-8；核心的 `run_audio_sender` 也
+/// 会拒，但应用先自查就不为一个不会开始的请求碰真设备），再建真采集与编
+/// 解码器（真设备只在产品路径上构造），回 `AudioStarted{format}` 或
+/// `AudioRefused{reason≤64}`。已在放的路上就忽略重复的开启。
+async fn audio_start(
+    session: &Arc<ControlledSession>,
+    sender: &mut Option<(AudioSenderHandle, watch::Sender<bool>, AudioFormat)>,
+) {
+    if sender.is_some() {
+        tracing::debug!("音频已在放：忽略重复的开启请求");
+        return;
+    }
+    if !session.peer_features().has(FEATURE_AUDIO) {
+        audio_reply(
+            session,
+            ControlMessage::AudioRefused {
+                reason: "主控端未宣布音频特性".into(),
+            },
+        )
+        .await;
+        return;
+    }
+    let capture = match LoopbackCapture::new() {
+        Ok(capture) => capture,
+        Err(error) => {
+            tracing::warn!(error = %error, "回环采集打不开");
+            audio_reply(
+                session,
+                ControlMessage::AudioRefused {
+                    reason: "音频设备不可用".into(),
+                },
+            )
+            .await;
+            return;
+        }
+    };
+    let codec = match OpusCodec::new(AUDIO_WIRE_FORMAT, AUDIO_BITRATE_BPS) {
+        Ok(codec) => codec,
+        Err(error) => {
+            tracing::warn!(error = %error, "Opus 编解码器建不起来");
+            audio_reply(
+                session,
+                ControlMessage::AudioRefused {
+                    reason: "音频设备不可用".into(),
+                },
+            )
+            .await;
+            return;
+        }
+    };
+    let format = codec.format();
+    // enabled 恒真：发送端的启停就是这条块里的任务启停。
+    let (enabled_tx, enabled_rx) = watch::channel(true);
+    match run_audio_sender(Arc::clone(session), capture, codec, enabled_rx) {
+        Ok(handle) => {
+            *sender = Some((handle, enabled_tx, format));
+            tracing::info!(format = ?format, "音频发送端已起");
+            audio_reply(session, ControlMessage::AudioStarted { format }).await;
+        }
+        Err(_) => {
+            audio_reply(
+                session,
+                ControlMessage::AudioRefused {
+                    reason: "音频发送端无法启动".into(),
+                },
+            )
+            .await;
+        }
+    }
+}
+
+/// 停发送端（有界 join）。join 的 Err 记日志——发送端给收尾让路，会话继续。
+async fn audio_stop(sender: &mut Option<(AudioSenderHandle, watch::Sender<bool>, AudioFormat)>) {
+    let Some((handle, _enabled, _format)) = sender.take() else {
+        return;
+    };
+    handle.stop();
+    match tokio::time::timeout(PIPELINE_JOIN_BOUND, handle.join()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(reason)) => tracing::warn!(reason = %reason, "音频发送端以错误结束"),
+        Err(_) => tracing::warn!(
+            "音频发送端没有在 {} s 内停下",
+            PIPELINE_JOIN_BOUND.as_secs()
+        ),
+    }
+}
+
+/// 回执发给主控端；发送失败只记日志（会话正在死，主控端很快也会看到连接
+/// 结束）。
+async fn audio_reply(session: &Arc<ControlledSession>, message: ControlMessage) {
+    if let Err(error) = session.send_control(message).await {
+        tracing::warn!(error = %error, "音频回执没有送到主控端");
+    }
+}
+
+// ===== 2C：显示器清单与切换 =====
+
+/// 切换的重建上界：停旧管线用 [`PIPELINE_JOIN_BOUND`]；新捕获与编码器的
+/// 构建（真设备，D3D/MF 枚举）用这条更宽的界。
+const SWITCH_BUILD_BOUND: Duration = Duration::from_secs(10);
+
+/// 清单（只读的 DXGI/DisplayConfig 枚举，阻塞）丢给 blocking 线程并限时；
+/// 失败发空清单——主控端的显示屏行灰着，会话不受影响。
+async fn display_inventory(gpu: &Gpu) -> Vec<yq_platform_windows::media::DesktopDisplay> {
+    let gpu = gpu.clone();
+    let task = tokio::task::spawn_blocking(move || enumerate_displays(&gpu));
+    match tokio::time::timeout(SWITCH_BUILD_BOUND, task).await {
+        Ok(Ok(Ok(displays))) => {
+            tracing::info!(count = displays.len(), "显示器清单已枚举");
+            displays
+        }
+        Ok(Ok(Err(error))) => {
+            tracing::warn!(error = %error, "显示器枚举失败：清单按空发");
+            Vec::new()
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(error = %error, "显示器枚举任务失败：清单按空发");
+            Vec::new()
+        }
+        Err(_) => {
+            tracing::warn!(
+                "显示器枚举没有在 {} s 内完成：清单按空发",
+                SWITCH_BUILD_BOUND.as_secs()
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// 校验切换目标（纯函数，测试直接打它）：id 在清单内带出重建用的
+/// `(id, 宽, 高)`，清单外 `Err`。
+fn switch_target(display_id: u8, displays: &[DisplayEntry]) -> Result<(u8, u16, u16), String> {
+    let found = displays
+        .iter()
+        .find(|display| display.info.display_id == display_id);
+    match found {
+        Some(display) => Ok((
+            display.info.display_id,
+            display.info.width,
+            display.info.height,
+        )),
+        None => Err(format!(
+            "显示器 {display_id} 不在清单内（清单共 {} 台）",
+            displays.len()
+        )),
+    }
+}
+
+/// 清单里所选显示器的物理矩形（Task 10）：角落是 `entry.x/y`，尺寸是
+/// `info.width/height`——注入器 [`map_absolute`] 的第一步要的形状。
+fn display_rect(display_id: u8, displays: &[DisplayEntry]) -> Option<DisplayRect> {
+    displays
+        .iter()
+        .find(|display| display.info.display_id == display_id)
+        .map(|display| DisplayRect {
+            x: display.x,
+            y: display.y,
+            width: i32::from(display.info.width),
+            height: i32::from(display.info.height),
+        })
+}
+
+/// 整个虚拟桌面的包围矩形（Task 10）：清单里所有显示器的外接矩形——
+/// `MOUSEEVENTF_VIRTUALDESK` 的归一化范围。空清单没有。
+fn desktop_bounds(displays: &[DisplayEntry]) -> Option<DisplayRect> {
+    let first = displays.first()?;
+    let mut left = first.x;
+    let mut top = first.y;
+    let mut right = first.x + i32::from(first.info.width);
+    let mut bottom = first.y + i32::from(first.info.height);
+    for display in displays.iter().skip(1) {
+        let width = i32::from(display.info.width);
+        let height = i32::from(display.info.height);
+        left = left.min(display.x);
+        top = top.min(display.y);
+        right = right.max(display.x + width);
+        bottom = bottom.max(display.y + height);
+    }
+    Some(DisplayRect {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+    })
+}
+
+/// 注入器映射要用的桌面矩形（Task 10 的评审 SF-1，裁定 R-2C-9）：系统的
+/// 虚拟桌面（`GetSystemMetrics` 的 `SM_*VIRTUALSCREEN`）才是
+/// `MOUSEEVENTF_VIRTUALDESK` 坐标归一化的真实范围——清单的并集只是采集
+/// 适配器自己的输出，多适配器的机器上它小于真实桌面，按它归一化会把
+/// 坐标压进子矩形再被系统拉伸。系统度量读得到就用它（度量与并集不一致
+/// 时度量赢）；读不到（理论上有）退回清单的并集。
+fn injector_desktop_bounds(entries: &[DisplayEntry]) -> Option<DisplayRect> {
+    virtual_desktop_bounds().or_else(|| desktop_bounds(entries))
+}
+
+/// 一条 `SelectDisplay` 的全重建路径（R-2C-5）：对端没宣布
+/// `FEATURE_MULTI_DISPLAY` 一律拒绝（本端在 Task 10 置位并宣布）；id 校验过清单后，
+/// 停旧**视频**发送管线（stop + 有界 join；音频管线与显示器无关，不动）→
+/// `controlled_media` 重建捕获与编码器 → `run_sender` 重来——序号从 0、
+/// 第 0 帧关键帧是 `run_sender` 的既有起步语义，接收端因此从起步态等
+/// 关键帧——→ 回 `DisplaySwitched{d, w, h}`。
+///
+/// 任何一步失败都只记日志交还循环：旧管线已经停下的失败会让快照的发送端
+/// 消失（`wait_running_false` 立即成真），会话随之干净收场，主控端看到
+/// 连接结束而不是一帧黑屏。
+async fn switch_display(
+    session: &Arc<ControlledSession>,
+    sender: &mut Option<SenderHandle>,
+    snapshot: &mut watch::Receiver<SenderSnapshot>,
+    opts: &ControlledOpts,
+    displays: &[DisplayEntry],
+    display_map: &DisplayMap,
+    display_id: u8,
+) {
+    if !session.peer_features().has(FEATURE_MULTI_DISPLAY) {
+        tracing::warn!(
+            display_id,
+            "主控端没有宣布 FEATURE_MULTI_DISPLAY：拒绝 SelectDisplay"
+        );
+        return;
+    }
+    let (target, width, height) = match switch_target(display_id, displays) {
+        Ok(target) => target,
+        Err(reason) => {
+            tracing::warn!(reason = %reason, "SelectDisplay 的目标校验失败");
+            return;
+        }
+    };
+    tracing::info!(display = target, "切换显示器：停旧视频发送管线");
+
+    // 停旧视频发送管线（音频管线与显示器无关，不动）。join 消费句柄。
+    if let Some(old) = sender.take() {
+        old.stop();
+        match tokio::time::timeout(PIPELINE_JOIN_BOUND, old.join()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(reason)) => tracing::warn!(reason = %reason, "旧发送管线以错误结束"),
+            Err(_) => tracing::warn!(
+                "旧发送管线没有在 {} s 内停下",
+                PIPELINE_JOIN_BOUND.as_secs()
+            ),
+        }
+    }
+
+    // 重建捕获（新 DxgiCapture）与编码器：真设备只在产品路径上构造，
+    // 构建是阻塞的，丢给 blocking 线程并限时。
+    let (build_width, build_height, build_bitrate, build_display) =
+        (width, height, opts.bitrate_kbps, target);
+    let build = tokio::task::spawn_blocking(move || {
+        controlled_media(
+            Codec::H264,
+            build_width,
+            build_height,
+            build_bitrate,
+            120,
+            build_display,
+            false,
+        )
+    });
+    let media = match tokio::time::timeout(SWITCH_BUILD_BOUND, build).await {
+        Ok(Ok(Ok(media))) => media,
+        Ok(Ok(Err(error))) => {
+            tracing::warn!(error = %error, display = target, "重建捕获与编码器失败");
+            return;
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(error = %error, display = target, "重建任务失败");
+            return;
+        }
+        Err(_) => {
+            tracing::warn!(
+                display = target,
+                "重建没有在 {} s 内完成",
+                SWITCH_BUILD_BOUND.as_secs()
+            );
+            return;
+        }
+    };
+
+    // 发送管线重来：seq 从 0、第 0 帧关键帧（R-2C-5）。
+    let new_sender = match run_sender(
+        Arc::clone(session),
+        media.capture,
+        media.encoder,
+        SenderConfig {
+            codec: Codec::H264,
+            bitrate_kbps: opts.bitrate_kbps,
+            keyframe_interval: 120,
+            max_fps: 0,
+            adapt: false,
+            rebuild_shrinks_frames: true,
+        },
+    ) {
+        Ok(handle) => handle,
+        Err(error) => {
+            tracing::warn!(error = %error, display = target, "重建的发送管线起不来");
+            return;
+        }
+    };
+    *snapshot = new_sender.snapshot.clone();
+    *sender = Some(new_sender);
+    // 注入器的映射跟着换（Task 10）：新所选显示器的矩形 + 桌面包围矩形，
+    // 之后的绝对事件就落在新显示器上。清单里的数据足够时才换；换不成
+    // （理论上有：清单被换掉）注入器保持旧映射并记一句。
+    match (
+        display_rect(target, displays),
+        injector_desktop_bounds(displays),
+    ) {
+        (Some(rect), Some(desktop)) => display_map.set(rect, desktop),
+        _ => tracing::warn!(display = target, "切换后的注入器映射没有换成：清单缺数据"),
+    }
+    tracing::info!(display = target, width, height, "已切换到所选显示器");
+
+    if let Err(error) = session
+        .send_control(ControlMessage::DisplaySwitched {
+            display_id: target,
+            width,
+            height,
+        })
+        .await
+    {
+        tracing::warn!(error = %error, "DisplaySwitched 没有送到主控端");
     }
 }
 
@@ -1057,6 +1712,74 @@ pub(crate) fn lock_shared<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use yq_core::protocol::{DisplayEntry, DisplayInfo};
+
+    /// 开启请求的分派（纯决策，测试直接打它）：没在放就起；已在放（回执
+    /// 丢了）重试的 on:true 幂等回 `AudioStarted`；on:false 停掉活着的发送
+    /// 端；没在放时的关闭无事可做。
+    /// 回执丢失后的恢复（SF-B）：`AudioStarted` 在路上丢了时发送端还在放，
+    /// 重试的 on:true 必须幂等回 `AudioStarted`（从前的静默忽略让声音再也
+    /// 开不起来）；先关再开同样回到起点。
+    #[test]
+    fn sound_recovers_when_the_start_reply_was_lost() {
+        const FORMAT: AudioFormat = AUDIO_WIRE_FORMAT;
+        // 第一次 on:true：起发送端。
+        assert_eq!(audio_request_decision(None, true), AudioDecision::Start);
+        // 回执丢了，发送端活着：重试的 on:true 幂等回 AudioStarted。
+        assert_eq!(
+            audio_request_decision(Some(FORMAT), true),
+            AudioDecision::ReAnswer(FORMAT)
+        );
+        // 用户先关再开：关停掉活着的发送端，再开是重新起。
+        assert_eq!(
+            audio_request_decision(Some(FORMAT), false),
+            AudioDecision::Stop
+        );
+        assert_eq!(audio_request_decision(None, true), AudioDecision::Start);
+        // 没在放时的关闭：无事可做。
+        assert_eq!(audio_request_decision(None, false), AudioDecision::Ignore);
+    }
+
+    /// 切换目标的校验（纯函数）：id 在清单内带出重建用的 (id, 宽, 高)，
+    /// 清单外 Err。与接收端既有的起步态重同步语义、`#[ignore]` 的真切换
+    /// 测试共同钉住 Review Focus 第 5 条（切换后画面不死）。
+    #[test]
+    fn switch_target_validates_the_display_id() {
+        let displays = vec![
+            DisplayEntry::new(
+                DisplayInfo {
+                    display_id: 0,
+                    width: 3072,
+                    height: 1920,
+                },
+                "主屏".into(),
+                0,
+                0,
+                60_000,
+                1500,
+            ),
+            DisplayEntry::new(
+                DisplayInfo {
+                    display_id: 1,
+                    width: 1920,
+                    height: 1080,
+                },
+                "副屏".into(),
+                3072,
+                0,
+                60_000,
+                1000,
+            ),
+        ];
+        // 清单内：带出重建用的宽高。
+        assert_eq!(switch_target(0, &displays), Ok((0, 3072, 1920)));
+        assert_eq!(switch_target(1, &displays), Ok((1, 1920, 1080)));
+        // 清单外：Err。
+        assert!(switch_target(2, &displays).is_err(), "越界的 id");
+        assert!(switch_target(255, &displays).is_err());
+        // 空清单：任何 id 都不在。
+        assert!(switch_target(0, &[]).is_err());
+    }
 
     #[test]
     fn short_id_keeps_the_ends_of_the_key() {

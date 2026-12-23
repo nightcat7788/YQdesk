@@ -18,9 +18,14 @@ pub const FEATURE_MULTI_DISPLAY: u64 = 1 << 2;
 
 /// The features this build speaks. Every bit stays off until its own feature
 /// plan turns it on — and a plan does so only once its feature works end to
-/// end, never before.
+/// end, never before. Audio turned on at plan 2C's Task 6: the controlled
+/// side's sender, the controller's receive path, and the in-process loop
+/// over a real session (clean and under 2 % loss) all work
+/// (`tests/audio_loop.rs`). Multi-display turned on at plan 2C's Task 10:
+/// the mixed-DPI mapping and both pipelines' rebuild paths work (the pure
+/// geometry tests in the platform's `input.rs`, the app's switch wiring).
 pub fn our_features() -> u64 {
-    0
+    FEATURE_AUDIO | FEATURE_MULTI_DISPLAY
 }
 
 /// Read-only view of the flags a peer announced in its `Features` message;

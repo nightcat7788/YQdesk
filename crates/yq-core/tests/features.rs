@@ -24,11 +24,28 @@ fn offer() -> VideoOffer {
     }
 }
 
-/// This build speaks no optional feature yet: each feature plan turns on its
-/// own bit only once that feature works end to end.
+/// This build speaks audio (plan 2C's Task 6 turned the bit on once the
+/// controller's receive path, the sender, and the in-process loop over a
+/// real session all worked, `tests/audio_loop.rs`) and multi-display
+/// (Task 10: the mixed-DPI mapping and the switch paths work — the pure
+/// geometry tests in the platform's `input.rs` and the app's switch
+/// wiring). Every other feature stays off until its own plan turns it on,
+/// the same rule.
 #[test]
-fn the_product_announces_no_features_yet() {
-    assert_eq!(our_features(), 0);
+fn the_product_announces_audio_and_multi_display() {
+    assert!(
+        our_features() & FEATURE_AUDIO != 0,
+        "audio works end to end; the bit must be on"
+    );
+    assert!(
+        our_features() & FEATURE_MULTI_DISPLAY != 0,
+        "multi-display works end to end; the bit must be on"
+    );
+    assert_eq!(
+        our_features(),
+        FEATURE_AUDIO | FEATURE_MULTI_DISPLAY,
+        "no other feature's plan has turned its bit on yet"
+    );
 }
 
 /// Both ends of a real session announce chosen flags and each reads back
@@ -89,10 +106,11 @@ async fn each_end_sees_the_other_ends_announced_flags() {
     remote.close().await;
 }
 
-/// The product entry points announce `our_features()` — zero today — and an
-/// announcement of zero reads back as an empty `PeerFeatures` on both ends.
+/// The product entry points announce `our_features()` — audio and
+/// multi-display, since plan 2C's Tasks 6 and 10 — and each end reads back
+/// exactly the other end's bits.
 #[tokio::test]
-async fn announcing_zero_gives_an_empty_peer_features() {
+async fn the_product_announcement_reads_back_on_both_ends() {
     let (controlled_ep, controller_ep) = build_pair().await;
     let addr = controlled_ep.addr.clone();
     let accepted = tokio::spawn(async move {
@@ -111,12 +129,21 @@ async fn announcing_zero_gives_an_empty_peer_features() {
     else {
         panic!("expected a session")
     };
-    for peer in [session.peer_features(), remote.peer_features()] {
-        assert!(peer.is_empty());
-        assert_eq!(peer.bits(), 0);
+    // `Features` is recorded by each end's background read loop, so the
+    // announcement may land a tick after the connect returns: poll, like the
+    // other cross-view tests in this file.
+    let peer = wait_for_bits(|| session.peer_features(), our_features()).await;
+    let remote_peer = wait_for_bits(|| remote.peer_features(), our_features()).await;
+    for peer in [peer, remote_peer] {
+        assert_eq!(
+            peer.bits(),
+            our_features(),
+            "each end reads exactly the other end's announcement"
+        );
+        assert!(peer.has(FEATURE_AUDIO));
+        assert!(peer.has(FEATURE_MULTI_DISPLAY));
+        assert!(!peer.is_empty());
         assert!(!peer.has(FEATURE_FILE_TRANSFER));
-        assert!(!peer.has(FEATURE_AUDIO));
-        assert!(!peer.has(FEATURE_MULTI_DISPLAY));
     }
     remote.close().await;
 }

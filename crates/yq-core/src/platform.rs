@@ -7,7 +7,7 @@ use std::any::Any;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::protocol::{Codec, DisplayInfo, FrameHeader, InputKind};
+use crate::protocol::{AudioFormat, Codec, DisplayInfo, FrameHeader, InputKind};
 
 /// Everything that can go wrong on the media hardware path.
 #[derive(Debug, thiserror::Error)]
@@ -241,6 +241,54 @@ impl<T: Clipboard + ?Sized> Clipboard for Box<T> {
     }
 }
 
+/// One capture period of decoded system audio: s16 interleaved samples, with
+/// the capture timestamp on the controlled machine's `monotonic_ns` timeline.
+pub struct AudioChunk {
+    pub samples: Arc<Vec<i16>>,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub t_ns: u64,
+    /// WASAPI's `AUDCLNT_BUFFERFLAGS_SILENT`: the machine played nothing
+    /// during this period, whatever the (zero) samples contain.
+    pub silent: bool,
+}
+
+/// Source of [`AudioChunk`]s from the controlled machine's audio: the
+/// loopback of what it plays, or a microphone. The real implementation lives
+/// in the platform crate; `yq-core` never touches an OS audio type.
+pub trait AudioCapture: Send {
+    /// Waits at most `timeout` for the next chunk; `Ok(None)` on timeout. A
+    /// silent period is not an `Err`: the machine simply played nothing, and
+    /// the receiver answers silence with concealment or a silent frame.
+    fn next_chunk(&mut self, timeout: Duration) -> Result<Option<AudioChunk>, PlatformError>;
+    /// How many times the capture was rebuilt after an audio device change
+    /// (always 0 while the device stays the same). The core only logs and
+    /// counts this; it never rebuilds the pipeline on it.
+    fn device_changes(&self) -> u64 {
+        0
+    }
+}
+
+/// Consumes decoded audio, one frame per device beat. The sink converts to
+/// the device's mix format itself, so callers always deal in s16 linear PCM.
+pub trait AudioSink: Send {
+    /// Writes one frame (a blocking write on the device's beat, about
+    /// `frame_ms`).
+    fn write(&mut self, samples: &[i16], format: AudioFormat) -> Result<(), PlatformError>;
+    /// The latency the sink itself buffers (ns); part of the sync budget.
+    fn latency_ns(&mut self) -> u64 {
+        0
+    }
+}
+
+/// Reads and writes the machine's speaker mute. The session records the
+/// original value before its first mute and restores it on the way out, so
+/// a remote session never leaves the user's machine silent.
+pub trait SpeakerMute: Send {
+    fn get_muted(&self) -> Result<bool, PlatformError>;
+    fn set_muted(&mut self, muted: bool) -> Result<(), PlatformError>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,6 +324,44 @@ mod tests {
         assert!(
             matches!(err, PlatformError::Unsupported(_)),
             "the default rebuild must be Unsupported, got: {err}"
+        );
+    }
+
+    /// An audio implementor that overrides nothing: it must inherit the
+    /// defaults (zero device changes, zero sink latency) so the sync budget
+    /// treats any implementation that reports no numbers of its own as free
+    /// (the [`MinimalEncoder`] precedent).
+    struct MinimalAudioDevice;
+
+    impl AudioCapture for MinimalAudioDevice {
+        fn next_chunk(&mut self, _timeout: Duration) -> Result<Option<AudioChunk>, PlatformError> {
+            Ok(None)
+        }
+    }
+
+    impl AudioSink for MinimalAudioDevice {
+        fn write(&mut self, _samples: &[i16], _format: AudioFormat) -> Result<(), PlatformError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_default_capture_counts_zero_device_changes() {
+        let device = MinimalAudioDevice;
+        assert_eq!(
+            device.device_changes(),
+            0,
+            "a capture that never rebuilt must report 0 device changes"
+        );
+    }
+
+    #[test]
+    fn the_default_sink_reports_zero_latency() {
+        let mut device = MinimalAudioDevice;
+        assert_eq!(
+            device.latency_ns(),
+            0,
+            "a sink with no buffering of its own must report 0 ns latency"
         );
     }
 }

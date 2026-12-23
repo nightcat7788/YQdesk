@@ -94,6 +94,67 @@ fn a_decoder_that_knows_only_the_prefix_skips_features_as_unknown() {
     );
 }
 
+/// 计划 2C 的七个变体同样排在末尾：只认识前 11 个变体的旧解码器把它们全部
+/// 按 `Unknown` 跳过，而新构建自己照常解回。第一个 2C 变体的线上序号 12
+/// 钉死在这里（永远不许移动）。
+#[test]
+fn a_decoder_that_knows_only_the_prefix_skips_the_audio_and_display_variants_as_unknown() {
+    let messages = [
+        ControlMessage::DisplayList {
+            displays: vec![DisplayEntry {
+                info: DisplayInfo {
+                    display_id: 1,
+                    width: 1920,
+                    height: 1080,
+                },
+                name: "Display 1".into(),
+                x: 0,
+                y: 0,
+                refresh_mhz: 60_000,
+                scale_permille: 1500,
+            }],
+        },
+        ControlMessage::SelectDisplay { display_id: 1 },
+        ControlMessage::DisplaySwitched {
+            display_id: 1,
+            width: 1920,
+            height: 1080,
+        },
+        ControlMessage::AudioRequest { on: true },
+        ControlMessage::AudioStarted {
+            format: AudioFormat {
+                sample_rate: 48_000,
+                channels: 2,
+                frame_ms: 20,
+                codec: AUDIO_CODEC_OPUS,
+            },
+        },
+        ControlMessage::AudioRefused {
+            reason: "audio capture unavailable".into(),
+        },
+        ControlMessage::SetSpeakerMute {
+            muted: true,
+            restore_on_end: true,
+        },
+    ];
+    for (n, message) in messages.iter().enumerate() {
+        let frame = encode_control(message).unwrap();
+        if n == 0 {
+            // 第 13 个变体：线上变体号 12。
+            assert_eq!(&frame[4..8], &12u32.to_le_bytes());
+        }
+        assert!(
+            matches!(
+                prefix_decode_control(&frame),
+                Err(ControlReadError::Unknown)
+            ),
+            "a prefix-only decoder must report Unknown for a {message:?} frame"
+        );
+        // 新构建自己照常解回（七个新变体 encode_control → decode_control 往返）。
+        assert_eq!(decode_control(&frame).unwrap(), *message);
+    }
+}
+
 #[test]
 fn control_frame_length_is_bounded() {
     let frame = ((CONTROL_MAX_LEN + 1) as u32).to_le_bytes();

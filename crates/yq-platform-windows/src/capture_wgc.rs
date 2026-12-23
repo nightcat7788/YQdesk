@@ -39,16 +39,15 @@ use windows::Graphics::Capture::{
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
-use windows::Win32::Foundation::{LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
+use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 
-use windows::core::{BOOL, Error, Interface, factory, init_mta};
+use windows::core::{Error, Interface, factory, init_mta};
 
 use tracing::info;
 
@@ -124,7 +123,7 @@ fn open_session(gpu: &Gpu, display_id: u8) -> Result<WgcSession, PlatformError> 
     // this is a no-op if one is already up.
     init_mta().map_err(|e| other("init_mta", e))?;
     unsafe {
-        let monitor = monitor_by_index(display_id)?;
+        let monitor = display_monitor(gpu, display_id)?;
         let interop: IGraphicsCaptureItemInterop =
             factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
                 .map_err(|e| other("GraphicsCaptureItem interop factory", e))?;
@@ -315,41 +314,47 @@ fn captured_frame(
     })
 }
 
-/// The nth monitor in `EnumDisplayMonitors` order (0 = first, which on a
-/// single-monitor desktop is the primary).
-///
-/// Note the two capture paths disagree on multi-monitor machines: this
-/// module maps `display_id` through `EnumDisplayMonitors` order while
-/// `capture_dxgi` maps it through the adapter's `EnumOutputs` order; the
-/// numbers need not denote the same monitor. Step 2's multi-display work
-/// lands here (and in `capture_dxgi`'s `attached_output`) and must unify
-/// the two.
-fn monitor_by_index(index: u8) -> Result<HMONITOR, PlatformError> {
-    let mut monitors: Vec<HMONITOR> = Vec::new();
-    let _ = unsafe {
-        EnumDisplayMonitors(
-            None,
-            None,
-            Some(enum_monitor_cb),
-            LPARAM(&mut monitors as *mut Vec<HMONITOR> as isize),
-        )
-    };
-    monitors
-        .get(usize::from(index))
-        .copied()
-        .ok_or_else(|| PlatformError::Other(format!("no monitor #{index} (E_FAIL)")))
-}
-
-unsafe extern "system" fn enum_monitor_cb(
-    monitor: HMONITOR,
-    _hdc: HDC,
-    _rect: *mut RECT,
-    lparam: LPARAM,
-) -> BOOL {
+/// The monitor `display_id`th desktop-attached output (0-based) of the
+/// adapter that backs `gpu`'s device, resolved through the same
+/// `EnumOutputs` walk the DXGI capture path uses — that order is what
+/// defines `display_id` everywhere (see `enumerate_displays`, which pairs
+/// every entry with its HMONITOR the same way). The two capture paths no
+/// longer disagree: `capture_dxgi` and this module both map `display_id`
+/// through the adapter's `EnumOutputs` order, and the HMONITOR the DXGI
+/// desc carries is exactly what `CreateForMonitor` takes.
+fn display_monitor(gpu: &Gpu, display_id: u8) -> Result<HMONITOR, PlatformError> {
+    use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+    use windows::core::Interface;
     unsafe {
-        let list = &mut *(lparam.0 as *mut Vec<HMONITOR>);
-        list.push(monitor);
-        BOOL(1)
+        let dxgi_device: IDXGIDevice = gpu
+            .device
+            .cast()
+            .map_err(|e| other("cast to IDXGIDevice", e))?;
+        let adapter = dxgi_device
+            .GetAdapter()
+            .map_err(|e| other("GetAdapter", e))?;
+        let mut attached = 0u32;
+        let mut index = 0u32;
+        loop {
+            let output = match adapter.EnumOutputs(index) {
+                Ok(output) => output,
+                Err(e) if e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_NOT_FOUND => {
+                    return Err(PlatformError::Other(format!(
+                        "no desktop-attached output #{display_id} on the render adapter (E_FAIL)"
+                    )));
+                }
+                Err(e) => return Err(other("EnumOutputs", e)),
+            };
+            index += 1;
+            let desc = output.GetDesc().map_err(|e| other("GetDesc", e))?;
+            if !desc.AttachedToDesktop.as_bool() {
+                continue;
+            }
+            if attached == u32::from(display_id) {
+                return Ok(desc.Monitor);
+            }
+            attached += 1;
+        }
     }
 }
 

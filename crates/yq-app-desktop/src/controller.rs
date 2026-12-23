@@ -22,6 +22,22 @@
 //! 开关默认关着、会话建立后才打开——Task 5 的同步在开关打开那一刻取基线，
 //! 会话之前就在剪贴板里的内容不会被发出去；离开时三个任务一并 `abort()`。
 //!
+//! 声音（2C Task 8）：控制中心的声音行由三个 watch 驱动（`sound_row` 纯装
+//! 配；行的可用位是对端宣布的 `FEATURE_AUDIO`，静音叶要 CONTROL）。「开启
+//! 声音」发 `AudioRequest` 并在 2 s 内等回执起停 `run_audio_receiver`（sound.rs；视
+//! 频延迟喂接收快照的 glass-to-glass p50；换显示器重建后跟随新接收端的
+//! 快照，评审 SF-2）；「静音远行」「恢复设置」发
+//! `SetSpeakerMute`；会话收尾停并 join 接收端。音频的计数不上界面（基准
+//! 的事，Task 11）。
+//!
+//! 显示器（2C Task 9）：控制中心的显示屏行由 `DisplayList`/`DisplaySwitched`
+//! 驱动（`display_row` 纯装配；行的可用位是对端宣布的 `FEATURE_MULTI_DISPLAY`
+//! 且多于一台）。点叶发 `SelectDisplay`；收到 `DisplaySwitched{d, w, h}` 后
+//! 接收管线全重建——停旧（stop + 有界 join）→ 按新尺寸建解码器/
+//! [`SlintPresenter`]/`run_receiver` → `set_physical_size(w, h)`。重建的
+//! bridge 是窗口建好的那个 [`VideoBridge`]：notifier 只能注册一次，重建走
+//! [`BridgeShare`] 委托。
+//!
 //! 线程与等待纪律与被控端一致（见 [`crate::controlled`]）：界面线程托管共用
 //! [`crate::controlled::UiHost`]。接收管线的句柄由所有者直接持有（收尾的
 //! `stop()` → 有界 `join()` 就在这里做），统计与首帧用 watch 克隆，见
@@ -31,6 +47,8 @@ use std::cell::RefCell;
 use std::io::Write as _;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -42,7 +60,10 @@ use yq_core::media::recv::{ReceiverConfig, ReceiverHandle, ReceiverSnapshot, run
 use yq_core::panel::{Action, Effect, PanelNumbers, PanelState, format_panel};
 use yq_core::pin::PinStore;
 use yq_core::platform::PlatformError;
-use yq_core::protocol::{Capabilities, Codec, InputEvent, InputKind};
+use yq_core::protocol::{
+    Capabilities, Codec, ControlMessage, DisplayEntry, FEATURE_AUDIO, FEATURE_MULTI_DISPLAY,
+    InputEvent, InputKind,
+};
 use yq_core::ticket::Ticket;
 use yq_core::transport::RelayOpt;
 use yq_core::transport::controller::ControllerSession;
@@ -51,6 +72,7 @@ use yq_core::transport::endpoint::{EndpointConfig, build_endpoint};
 use yq_core::transport::pin_alert::{PinAnswer, connect_trusting_new_key};
 use yq_core::transport::{ConnectionInfo, InputSender, PathKind};
 
+use crate::sound::run_sound;
 use crate::stream_input::{Capture, InputSink};
 
 use yq_platform_windows::clipboard::WinClipboard;
@@ -66,15 +88,30 @@ use crate::controlled::{UiHost, with_ui_teardown};
 use crate::ui::{CenterItem, CenterLeaf, StreamWindow, StreamWindowHandle};
 use crate::{AppError, ControllerOpts};
 
+/// 声音行的三个叶 id → 动作（stream_panel.rs 的 center-action 分发转交，
+/// [`dispatch_sound_action`] 递给 tokio 侧的接线）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SoundLeaf {
+    /// 「开启声音」：`AudioRequest{on}` 的切换。
+    SoundOn,
+    /// 「被控端静音远行」：`SetSpeakerMute` 的切换（要 CONTROL 权限）。
+    MuteRemote,
+    /// 「远程结束后恢复被控端声音设置」：静音的收尾策略切换。
+    RestoreSound,
+}
+
 /// 控制中心的一个条目被点之后要做的事。面板状态走 [`Action`]；相对鼠标、
-/// 发送文字的浮条和退出远控不走面板，各自有接线（stream_panel.rs 只认这
-/// 个枚举， id 的翻译只发生在 [`center_action`]）。
+/// 发送文字的浮条、退出远控、声音行和显示屏行不走面板，各自有接线
+/// （stream_panel.rs 只认这个枚举， id 的翻译只发生在 [`center_action`]）。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum CenterAction {
     Panel(Action),
     ToggleRelative,
     TextBar,
     Disconnect,
+    Sound(SoundLeaf),
+    /// 显示屏行的一个叶：要切到哪一台（display_id）。
+    Display(u8),
 }
 
 /// id → 动作的唯一一张表（brief 定的：2B/2C 往这里加行，别处不散着写）。
@@ -91,15 +128,239 @@ pub(crate) fn center_action(row: &str, leaf: &str) -> Option<CenterAction> {
         ("more", "send-text") => Some(CenterAction::TextBar),
         ("more", "about") => Some(CenterAction::Panel(Action::ShowAbout)),
         ("exit", "") => Some(CenterAction::Disconnect),
+        ("sound", "sound-on") => Some(CenterAction::Sound(SoundLeaf::SoundOn)),
+        ("sound", "mute-remote") => Some(CenterAction::Sound(SoundLeaf::MuteRemote)),
+        ("sound", "restore-sound") => Some(CenterAction::Sound(SoundLeaf::RestoreSound)),
+        // 显示屏行的叶 id 是 "display-{display_id}"（display_row 装配的）。
+        ("display", leaf) => leaf
+            .strip_prefix("display-")
+            .and_then(|id| id.parse::<u8>().ok())
+            .map(CenterAction::Display),
         _ => None,
     }
 }
 
+/// 声音行的输入状态（纯数据）：三个开关是会话里的 watch，两个常量在连接
+/// 时定下。测试直接构造（tests/session_audio.rs）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SoundRowState {
+    pub sound_on: bool,
+    pub speaker_muted: bool,
+    pub restore_on_end: bool,
+    /// 对端（被控端）宣布了 `FEATURE_AUDIO`。
+    pub peer_audio: bool,
+    /// 会话权限是 CONTROL。
+    pub control: bool,
+}
+
+impl SoundRowState {
+    /// 没有会话时的读数：行灰着，恢复策略保持默认开。
+    pub fn off() -> Self {
+        Self {
+            sound_on: false,
+            speaker_muted: false,
+            restore_on_end: true,
+            peer_audio: false,
+            control: false,
+        }
+    }
+}
+
+/// 声音行的装配（纯函数，词与参考 §4 逐字）：行的 `enabled` 是对端宣布的
+/// `FEATURE_AUDIO`（R-2C-8：核心对没宣布特性的启动请求一律 `Err`，界面先
+/// 不给点）；静音叶的可用位是 CONTROL 权限（R-2C-3：声音跟观看权限走，
+/// 静音要可控制）；静音叶的说明只在静音时显示。
+pub fn sound_row(state: SoundRowState) -> CenterItem {
+    let no_shortcut = slint::SharedString::new();
+    CenterItem {
+        id: "sound".into(),
+        icon: "sound".into(),
+        label: "声音".into(),
+        enabled: state.peer_audio,
+        danger: false,
+        shortcut: no_shortcut.clone(),
+        children: slint::ModelRc::from(std::rc::Rc::new(slint::VecModel::from(vec![
+            CenterLeaf {
+                id: "sound-on".into(),
+                label: "开启声音".into(),
+                enabled: true,
+                checked: state.sound_on,
+                shortcut: no_shortcut.clone(),
+                note: no_shortcut.clone(),
+            },
+            CenterLeaf {
+                id: "mute-remote".into(),
+                label: "被控端静音远行".into(),
+                enabled: state.control,
+                checked: state.speaker_muted,
+                shortcut: no_shortcut.clone(),
+                note: if state.speaker_muted {
+                    "被控端已静音。关闭后恢复被控端声音设置。".into()
+                } else {
+                    no_shortcut.clone()
+                },
+            },
+            CenterLeaf {
+                id: "restore-sound".into(),
+                label: "远程结束后恢复被控端声音设置".into(),
+                enabled: true,
+                checked: state.restore_on_end,
+                shortcut: no_shortcut.clone(),
+                note: no_shortcut,
+            },
+        ]))),
+    }
+}
+
+/// 声音行的会话读数：界面线程的 [`center_items`] 借着读，会话接线装上、
+/// tokio 侧（`sound.rs` 的 `run_sound`）搬动。`watch::Receiver::borrow()` 只是读值，
+/// 不需要运行时，跨线程安全。
+pub(crate) struct SoundWatches {
+    sound_on: watch::Receiver<bool>,
+    speaker_muted: watch::Receiver<bool>,
+    restore_on_end: watch::Receiver<bool>,
+    peer_audio: bool,
+    control: bool,
+}
+
+/// 一个进程只跑一条主控会话（controlled.rs 的 single-flight）：会话接线时
+/// 装一次。没装上（还没有会话）时 [`center_items`] 读 [`SoundRowState::off`]。
+static SOUND_W: OnceLock<SoundWatches> = OnceLock::new();
+
+/// 声音行此刻的读数（界面线程重排时用）。
+fn sound_state() -> SoundRowState {
+    match SOUND_W.get() {
+        Some(watches) => SoundRowState {
+            sound_on: *watches.sound_on.borrow(),
+            speaker_muted: *watches.speaker_muted.borrow(),
+            restore_on_end: *watches.restore_on_end.borrow(),
+            peer_audio: watches.peer_audio,
+            control: watches.control,
+        },
+        None => SoundRowState::off(),
+    }
+}
+
+/// 界面线程投声音动作的邮箱：stream_panel.rs 的 center-action 分发只把叶
+/// 交进来，tokio 侧的接线（`sound.rs` 的 `run_sound`）在另一头执行。
+static SOUND_ACTIONS: OnceLock<tokio::sync::mpsc::UnboundedSender<SoundLeaf>> = OnceLock::new();
+
+/// center-action 的声音叶从这里转交（stream_panel.rs 的 match 调）。
+pub(crate) fn dispatch_sound_action(leaf: SoundLeaf) {
+    match SOUND_ACTIONS.get() {
+        Some(actions) => {
+            if actions.send(leaf).is_err() {
+                tracing::warn!("声音动作没有接收方（会话已结束）");
+            }
+        }
+        None => tracing::warn!("声音动作没有接线（还没有会话）"),
+    }
+}
+
+// ===== 2C：显示屏行 =====
+
+/// 显示屏行的输入状态（纯数据）：对端的清单、当前在看哪一台、对端宣布的
+/// `FEATURE_MULTI_DISPLAY`。测试直接构造（controller.rs 的模块测试）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplayRowState {
+    /// 对端（被控端）在 `DisplayList` 里带来的清单。
+    pub displays: Vec<DisplayEntry>,
+    /// 当前正在看的一台（welcome 的 display_id 起，`DisplaySwitched` 更新）。
+    pub current: u8,
+    /// 对端宣布了 `FEATURE_MULTI_DISPLAY`。
+    pub peer_multi_display: bool,
+}
+
+impl DisplayRowState {
+    /// 没有会话时的读数：行灰着、没有叶、标签保持外壳的「显示屏 1」。
+    pub fn off() -> Self {
+        Self {
+            displays: Vec::new(),
+            current: 0,
+            peer_multi_display: false,
+        }
+    }
+}
+
+/// 显示屏行的装配（纯函数，一台显示器一个叶）：行的 `enabled` 是对端宣布
+/// 的 `FEATURE_MULTI_DISPLAY` **且**多于一台（单显示器没有可切换的对象，
+/// 行灰着）；叶的勾选跟着 `current` 走；叶的标签是友好名（空名退回
+/// 「显示屏 N」）。词与参考 §4 一致：行显示当前显示器的序号。
+pub(crate) fn display_row(state: DisplayRowState) -> CenterItem {
+    let no_shortcut = slint::SharedString::new();
+    let current = state.current;
+    let row_label = format!("显示屏 {}", u16::from(current) + 1);
+    let leaves: Vec<CenterLeaf> = state
+        .displays
+        .iter()
+        .map(|display| {
+            let id = display.info.display_id;
+            CenterLeaf {
+                id: format!("display-{id}").into(),
+                label: if display.name.is_empty() {
+                    format!("显示屏 {}", u16::from(id) + 1).into()
+                } else {
+                    display.name.clone().into()
+                },
+                enabled: true,
+                checked: id == current,
+                shortcut: no_shortcut.clone(),
+                note: no_shortcut.clone(),
+            }
+        })
+        .collect();
+    CenterItem {
+        id: "display".into(),
+        icon: "display".into(),
+        label: row_label.into(),
+        enabled: state.peer_multi_display && state.displays.len() > 1,
+        danger: false,
+        shortcut: no_shortcut,
+        children: slint::ModelRc::from(std::rc::Rc::new(slint::VecModel::from(leaves))),
+    }
+}
+
+/// 显示屏行的会话读数：界面线程的 [`center_items`] 借着读，会话接线
+/// （[`run_display`]）搬动。`watch::Receiver::borrow()` 只是读值，不需要
+/// 运行时，跨线程安全。
+pub(crate) struct DisplayWatches {
+    row: watch::Receiver<DisplayRowState>,
+}
+
+/// 一个进程只跑一条主控会话（controlled.rs 的 single-flight）：会话接线时
+/// 装一次。没装上（还没有会话）时 [`center_items`] 读 [`DisplayRowState::off`]。
+static DISPLAY_W: OnceLock<DisplayWatches> = OnceLock::new();
+
+/// 显示屏行此刻的读数（界面线程重排时用）。
+fn display_state() -> DisplayRowState {
+    match DISPLAY_W.get() {
+        Some(watches) => watches.row.borrow().clone(),
+        None => DisplayRowState::off(),
+    }
+}
+
+/// 界面线程投显示器切换动作的邮箱：stream_panel.rs 的 center-action 分发只
+/// 把 display_id 交进来，tokio 侧的接线（[`run_display`]）在另一头执行。
+static DISPLAY_ACTIONS: OnceLock<tokio::sync::mpsc::UnboundedSender<u8>> = OnceLock::new();
+
+/// center-action 的显示屏叶从这里转交（stream_panel.rs 的 match 调）。
+pub(crate) fn dispatch_display_action(display_id: u8) {
+    match DISPLAY_ACTIONS.get() {
+        Some(actions) => {
+            if actions.send(display_id).is_err() {
+                tracing::warn!("切换动作没有接收方（会话已结束）");
+            }
+        }
+        None => tracing::warn!("切换动作没有接线（还没有会话）"),
+    }
+}
+
 /// 控制中心的列表（brief 定的：菜单由 Rust 供）。外壳的行：显示屏（2C
-/// 才做多显示器切换，标签带显示器序号）、窗口（全屏叶）、更多（剪贴板
-/// 同步、统计面板、相对鼠标模式、发送文字、关于）、全屏、退出远控。在界
-/// 面线程上调用（读窗口属性、建模型）；重排的时机在 stream_panel.rs 的
-/// 状态出口（show → refresh_center）与相对模式的开关处。
+/// 才做多显示器切换，标签带显示器序号）、窗口（全屏叶）、声音（2C Task 8：
+/// 三叶的勾选跟着会话的 watch 走）、更多（剪贴板同步、统计面板、相对鼠标
+/// 模式、发送文字、关于）、全屏、退出远控。在界面线程上调用（读窗口属性、
+/// 建模型）；重排的时机在 stream_panel.rs 的状态出口（show → refresh_center）、
+/// 相对模式的开关处与声音状态的变化处。
 pub fn center_items(ui: &StreamWindow) -> Vec<CenterItem> {
     fn leaves(items: Vec<CenterLeaf>) -> slint::ModelRc<CenterLeaf> {
         slint::ModelRc::from(Rc::new(slint::VecModel::from(items)))
@@ -121,17 +382,10 @@ pub fn center_items(ui: &StreamWindow) -> Vec<CenterItem> {
         note: no_note.clone(),
     };
     vec![
-        CenterItem {
-            id: "display".into(),
-            icon: "display".into(),
-            // 显示器序号在标签里（采集端 `--display 0` 的那一块）。2C 之前
-            // 只有一个显示器，也点不开。
-            label: "显示屏 1".into(),
-            enabled: false,
-            danger: false,
-            shortcut: no_shortcut.clone(),
-            children: leaves(Vec::new()),
-        },
+        // 显示屏行（2C Task 9）：一台显示器一个叶，当前勾选；行灰着当对端
+        // 没宣布 FEATURE_MULTI_DISPLAY 或只有一台。装配在 display_row，这里
+        // 只喂现值（没有会话时是 off：行灰着、没有叶）。
+        display_row(display_state()),
         CenterItem {
             id: "window".into(),
             icon: "window".into(),
@@ -141,6 +395,9 @@ pub fn center_items(ui: &StreamWindow) -> Vec<CenterItem> {
             shortcut: no_shortcut.clone(),
             children: leaves(vec![fullscreen_leaf]),
         },
+        // 声音行在窗口与更多之间（参考 §4 的条目次序）：装配在 sound_row，
+        // 这里只喂现值（没有会话时是 off：行灰着）。
+        sound_row(sound_state()),
         CenterItem {
             id: "more".into(),
             icon: "more".into(),
@@ -243,11 +500,15 @@ fn format_elapsed(start_ns: u64, now_ns: u64) -> String {
 const UI_START_TIMEOUT: Duration = Duration::from_secs(15);
 const UI_HANDOFF_TIMEOUT: Duration = Duration::from_secs(3);
 /// 收尾等待的上界（界面线程、接收管线）。
-const TEARDOWN_BOUND: Duration = Duration::from_secs(3);
+pub(crate) const TEARDOWN_BOUND: Duration = Duration::from_secs(3);
 /// 连接失败后窗口停留的时间，让用户读完状态。
 const ERROR_WINDOW_STAY: Duration = Duration::from_secs(3);
 /// 浮层刷新间隔。
 const STATS_INTERVAL: Duration = Duration::from_millis(200);
+
+/// 等被控端 `Features` 到账的上界：握手返回在读取任务记账之前，连接后立刻
+/// 读 `peer_features()` 会拿到"还没到"的零（Task 6 的测试同一纪律）。
+const PEER_FEATURES_BOUND: Duration = Duration::from_secs(2);
 
 /// 解码器预建线程的句柄（`run` 在起界面线程之前启动；`flow` 在握手后按
 /// [`can_reuse_prebuilt`] 复用或现建；连接失败等未消费的路径就地丢弃——
@@ -386,6 +647,10 @@ async fn flow(
         queue,
         view,
     } = handoff;
+    // 窗口的渲染 notifier 只能注册一次（VideoView 在界面线程建好交过来），
+    // bridge 存成共享的：第一次与每次换显示器重建都包一层 [`BridgeShare`]
+    // 交给新的 SlintPresenter。设备/队列各留一份 clone 给重建。
+    let view: Arc<Mutex<Box<dyn VideoBridge>>> = Arc::new(Mutex::new(view));
     // 3. 中继模式跟着票据走；这一侧不接受入站连接。节点私钥（Task 14）给
     //    端点一个跨重启的身份——被控端把它 pin 在这台机器的公钥上；读不出
     //    来换新了就记一句：这台机器的身份变了。
@@ -468,12 +733,57 @@ async fn flow(
     if !control {
         tracing::info!("只读会话：被控端只允许观看");
     }
+
+    // 控制广播的订阅越早越好：被控端握手一完就发 `DisplayList`，广播只发
+    // 给订阅时已在的接收端——订阅先于一切会话工作，清单就不可能漏（真正
+    // 的接收端 run_display 在窗口接线之后才 spawn，用这份提前订阅的）。
+    let display_control = session.subscribe_control();
+
     // 裁决 R34：连接一建立就打印 `CONNECTED` 并立刻刷新（冒烟测试等这一行
     // 确认建链，不猜固定宽限）；标准输出只承载协议行
-    // （TICKET / CONNECTED / FIRST_FRAME）。
+    // （TICKET / CONNECTED / FIRST_FRAME）。它在一切特性等待之前（评审
+    // SF-A）：对端一条可选特性都不宣布时，这行也不能等 2 s。
     println!("CONNECTED");
     let _ = std::io::stdout().flush();
 
+    // ===== 2C：声音接线 =====
+    // 三个 watch 驱动 center_items 的勾选（center_items 经 SOUND_W 读现值），
+    // 装在窗口接线之前：attach_panel 的首次重排就要读到正确的行。对端的
+    // 特性宣布先等它到账（握手返回在记账之前），只读会话的行也在这里定形。
+    let peer_audio = wait_peer_features(&session).await;
+    let (sound_on_tx, sound_on_rx) = watch::channel(false);
+    let (muted_tx, muted_rx) = watch::channel(false);
+    let (restore_tx, restore_rx) = watch::channel(true);
+    if SOUND_W
+        .set(SoundWatches {
+            sound_on: sound_on_rx,
+            speaker_muted: muted_rx,
+            restore_on_end: restore_rx,
+            peer_audio,
+            control,
+        })
+        .is_err()
+    {
+        tracing::warn!("声音行的 watch 已装过（一个进程只有一条主控会话）");
+    }
+    let (sound_action_tx, sound_action_rx) = tokio::sync::mpsc::unbounded_channel::<SoundLeaf>();
+    if SOUND_ACTIONS.set(sound_action_tx).is_err() {
+        tracing::warn!("声音动作的邮箱已装过（一个进程只有一条主控会话）");
+    }
+    // ===== 2C：显示屏行的接线（数据装在窗口接线之前，动作的邮箱同理）=====
+    let (display_row_tx, display_row_rx) = watch::channel(DisplayRowState::off());
+    if DISPLAY_W
+        .set(DisplayWatches {
+            row: display_row_rx,
+        })
+        .is_err()
+    {
+        tracing::warn!("显示屏行的 watch 已装过（一个进程只有一条主控会话）");
+    }
+    let (display_action_tx, display_action_rx) = tokio::sync::mpsc::unbounded_channel::<u8>();
+    if DISPLAY_ACTIONS.set(display_action_tx).is_err() {
+        tracing::warn!("切换动作的邮箱已装过（一个进程只有一条主控会话）");
+    }
     // 可控制会话开输入通道（Task 4 的 open_input 在核心里也拒绝只读会话，
     // 这里按 control 判断：只读会话从源头就没有输入流）。`input` 原件留给
     // 下面的 drive_receiver，交给界面线程的那一份在窗口接线里克隆。
@@ -527,8 +837,15 @@ async fn flow(
         drop(decoder_build);
         controller_decoder_on(&gpu, welcome.codec, width, height)?
     };
-    let presenter = SlintPresenter::new(&gpu, device, queue, width as u32, height as u32, view)
-        .map_err(AppError::from)?;
+    let presenter = SlintPresenter::new(
+        &gpu,
+        device.clone(),
+        queue.clone(),
+        width as u32,
+        height as u32,
+        Box::new(BridgeShare(Arc::clone(&view))),
+    )
+    .map_err(AppError::from)?;
     let receiver = run_receiver(
         Arc::clone(&session),
         decoder,
@@ -640,6 +957,46 @@ async fn flow(
 
     // 驱动接收管线直到离开；join 的结果在这里决定退出码。
     let mut gone = host.gone();
+    // 声音接线：叶动作 → 协议消息/声音接收端的启停（在会话收尾时一并收）。
+    // video_latency 的换手通道：drive_receiver 重建接收管线后把新快照交给
+    // run_sound 的搬运任务（评审 SF-2）。
+    let (sound_shutdown_tx, sound_shutdown_rx) = watch::channel(false);
+    let (latency_swap_tx, latency_swap_rx) =
+        tokio::sync::mpsc::unbounded_channel::<watch::Receiver<ReceiverSnapshot>>();
+    let mut sound_task = tokio::spawn(run_sound(
+        Arc::clone(&session),
+        window.clone(),
+        receiver.snapshot.clone(),
+        latency_swap_rx,
+        sound_on_tx,
+        muted_tx,
+        restore_tx,
+        sound_action_rx,
+        sound_shutdown_rx,
+    ));
+    // 显示屏接线：清单/切换回执驱动行的勾选，叶动作发 SelectDisplay；
+    // DisplaySwitched 经 switch_rx 交给 drive_receiver 重建接收管线（在
+    // 会话收尾时一并收）。
+    let (display_shutdown_tx, display_shutdown_rx) = watch::channel(false);
+    let (switch_tx, switch_rx) = tokio::sync::mpsc::unbounded_channel::<(u8, u16, u16)>();
+    let mut display_task = tokio::spawn(run_display(
+        Arc::clone(&session),
+        window.clone(),
+        display_row_tx,
+        display_action_rx,
+        switch_tx,
+        welcome.display.display_id,
+        display_control,
+        display_shutdown_rx,
+    ));
+    // 换显示器重建所需的材料（gpu/设备/队列/共享 bridge/编解码器）。
+    let kit = RebuildKit {
+        gpu: gpu.clone(),
+        device,
+        queue,
+        bridge: Arc::clone(&view),
+        codec: welcome.codec,
+    };
     let mut wiring = Control {
         input,
         disconnect,
@@ -651,6 +1008,9 @@ async fn flow(
         &window,
         &mut gone,
         &mut wiring,
+        kit,
+        switch_rx,
+        latency_swap_tx,
         t0,
         opts.exit_after_first_frame,
     )
@@ -659,6 +1019,29 @@ async fn flow(
     // 会退出，这里只是不等下一轮轮询）。
     for task in clipboard_tasks {
         task.abort();
+    }
+
+    // 声音接线随会话收：请求退出（任务在退出路上 stop + join 声音接收端），
+    // 限时等它；到时没停就中止——取消路径上接收端句柄的 Drop 自己会再发
+    // 一次停。
+    let _ = sound_shutdown_tx.send(true);
+    match tokio::time::timeout(TEARDOWN_BOUND, &mut sound_task).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(error = %error, "声音接线任务 panic"),
+        Err(_) => {
+            sound_task.abort();
+            tracing::warn!("声音接线没有在 {} s 内停下", TEARDOWN_BOUND.as_secs());
+        }
+    }
+    // 显示屏接线随会话收：它不持有任何设备，限时收不上就中止。
+    let _ = display_shutdown_tx.send(true);
+    match tokio::time::timeout(TEARDOWN_BOUND, &mut display_task).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(error = %error, "显示屏接线任务 panic"),
+        Err(_) => {
+            display_task.abort();
+            tracing::warn!("显示屏接线没有在 {} s 内停下", TEARDOWN_BOUND.as_secs());
+        }
     }
 
     // 收尾：`ControllerSession` 没有 close()——关掉本端端点（连带关掉与被控
@@ -718,20 +1101,33 @@ enum ReceiverEnd {
 ///
 /// 统计与首帧用句柄的 watch 克隆，等待期间句柄不参与任何调用；“管线自己
 /// 停了”在统计 tick 里用 [`ReceiverHandle::running`] 察觉（对端断开后的止损、
-/// 或 30 连败放弃）。
+/// 或 30 连败放弃）。换显示器（2C Task 9）的 (d, w, h) 从 `switches` 到了
+/// 就全重建：停旧（有界）→ 按新尺寸建解码器/[`SlintPresenter`]/
+/// `run_receiver` → `set_physical_size`；重建出的新快照经
+/// `latency_swap_tx` 交给声音的 video_latency 转发（评审 SF-2）。
+// 签名是任务定的：参数表加上重建材料与切换通道后超过 clippy 的默认上限
+// （与 flow 的同一处理）。
+#[allow(clippy::too_many_arguments)]
 async fn drive_receiver(
     session: &Arc<ControllerSession>,
     receiver: ReceiverHandle,
     window: &StreamWindowHandle,
     gone: &mut watch::Receiver<bool>,
     control: &mut Control,
+    kit: RebuildKit,
+    mut switches: tokio::sync::mpsc::UnboundedReceiver<(u8, u16, u16)>,
+    latency_swap_tx: tokio::sync::mpsc::UnboundedSender<watch::Receiver<ReceiverSnapshot>>,
     t0: u64,
     exit_after_first_frame: bool,
 ) -> ReceiverEnd {
     let mut snapshot = receiver.snapshot.clone();
     let mut first = receiver.first_frame.clone();
+    // 句柄装在 Option 里：换显示器的重建要"停旧 → 按新尺寸重建 → 换新"，
+    // teardown 消费句柄，取走才能换。
+    let mut receiver = Some(receiver);
     let mut stats_ticker = tokio::time::interval(STATS_INTERVAL);
     let mut disconnect_open = true;
+    let mut switch_open = true;
 
     enum Leaving {
         FirstFrame(f64),
@@ -776,8 +1172,49 @@ async fn drive_receiver(
                         String::new()
                     },
                 );
-                if !receiver.running() {
+                // 管线自己停了（对端断开后的止损、30 连败放弃），或者不在
+                // （一次失败的重建之后没有新管线可等）。
+                let running = receiver.as_ref().is_some_and(|handle| handle.running());
+                if !running {
                     break Leaving::ReceiverStopped;
+                }
+            }
+            // 换显示器（2C Task 9）：DisplaySwitched 的 (d, w, h) 到了就全
+            // 重建——停旧接收管线（有界）→ 按新尺寸建解码器/presenter/
+            // run_receiver → 窗口按新尺寸走。接收端重建后从起步态等关键帧
+            // （awaiting_keyframe 的既有语义），旧管线的在途序号进不来。
+            switched = switches.recv(), if switch_open => {
+                match switched {
+                    Some((display_id, width, height)) => {
+                        tracing::info!(display = display_id, width, height, "按 DisplaySwitched 重建接收管线");
+                        if let Some(old) = receiver.take()
+                            && let Err(reason) = teardown(old).await
+                        {
+                            tracing::warn!(reason = %reason, "旧接收管线没有干净停下；继续重建");
+                        }
+                        match rebuild_receiver(&kit, session, width, height).await {
+                            Ok(new) => {
+                                snapshot = new.snapshot.clone();
+                                first = new.first_frame.clone();
+                                receiver = Some(new);
+                                window.set_physical_size(width as u32, height as u32);
+                                // 声音的 video_latency 转发换手到新接收端的
+                                // 快照（评审 SF-2）；声音接线已收（通道关闭）
+                                // 时送不进，无碍。
+                                let _ = latency_swap_tx.send(snapshot.clone());
+                            }
+                            Err(reason) => {
+                                tracing::warn!(reason = %reason, display = display_id, "接收管线重建失败");
+                                set_notice_unless_disconnecting(
+                                    window,
+                                    &control.disconnecting,
+                                    format!("切换显示器失败：{reason}"),
+                                );
+                            }
+                        }
+                    }
+                    // 接线任务没了（会话在收尾）：不再等下一个切换。
+                    None => switch_open = false,
                 }
             }
             // watch API 等首帧，不轮询；只在冒烟模式下参与竞争。
@@ -810,8 +1247,12 @@ async fn drive_receiver(
     }
 
     // 收尾顺序（brief）：`stop()` → 有界 `join()`。Err（含超时）一律按管线
-    // 失败处理；干净收场按离开原因结束。
-    let join_result = teardown(receiver).await;
+    // 失败处理；干净收场按离开原因结束。管线不在（重建失败）时没有可等的，
+    // 按已停处理。
+    let join_result = match receiver.take() {
+        Some(receiver) => teardown(receiver).await,
+        None => Ok(()),
+    };
     if let Err(reason) = join_result {
         return ReceiverEnd::Failed(reason);
     }
@@ -820,6 +1261,135 @@ async fn drive_receiver(
         Leaving::UiGone => ReceiverEnd::UiGone,
         Leaving::UserDisconnect => ReceiverEnd::Disconnected,
         Leaving::ConnectionClosed | Leaving::ReceiverStopped => ReceiverEnd::ConnectionEnded,
+    }
+}
+
+// ===== 2C：显示屏行的会话接线 =====
+
+/// 重建 [`SlintPresenter`] 时对窗口 [`VideoBridge`] 的委托壳：窗口的渲染
+/// notifier 只能注册一次（第二次 `VideoView::new` 会 AlreadySet，且它只能
+/// 在界面线程上构造），所以 bridge 建一次，每次重建包一层委托壳交给新的
+/// presenter。`VideoBridge` 只要求 `Send`（presenter 从解码线程拿它够用），
+/// 共享要跨线程，桥装进 `Mutex`（锁内的转发很轻——两半都只是往事件循环
+/// 派发）；旧管线先停再重建，实际不会有两头并发转发。
+struct BridgeShare(Arc<Mutex<Box<dyn VideoBridge>>>);
+
+impl VideoBridge for BridgeShare {
+    fn submit_frame(&self, texture: wgpu::Texture, on_rendered: Box<dyn FnOnce(u64) + Send>) {
+        crate::controlled::lock_shared(&self.0).submit_frame(texture, on_rendered);
+    }
+
+    fn set_stats(&self, text: String) {
+        crate::controlled::lock_shared(&self.0).set_stats(text);
+    }
+}
+
+/// [`drive_receiver`] 换显示器重建接收管线所需的材料：渲染 GPU（解码器与
+/// presenter 建在同一块卡上）、窗口的 wgpu 设备/队列（presenter 必须建在
+/// Slint 渲染所用的那个设备上）、共享的 bridge 与协商出的编解码器。
+struct RebuildKit {
+    gpu: Gpu,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    bridge: Arc<Mutex<Box<dyn VideoBridge>>>,
+    codec: Codec,
+}
+
+/// 按新尺寸重建接收管线：解码器与 [`SlintPresenter`]（阻塞的 D3D/MF 构建
+/// 丢给 blocking 线程并限时）→ `run_receiver`。bridge 是 [`BridgeShare`]
+/// 委托的窗口 bridge；接收端从起步态等关键帧，重建后的画面由新管线的
+/// 第 0 帧关键帧喂活（R-2C-5）。
+async fn rebuild_receiver(
+    kit: &RebuildKit,
+    session: &Arc<ControllerSession>,
+    width: u16,
+    height: u16,
+) -> Result<ReceiverHandle, String> {
+    let gpu = kit.gpu.clone();
+    let device = kit.device.clone();
+    let queue = kit.queue.clone();
+    let bridge = Box::new(BridgeShare(Arc::clone(&kit.bridge)));
+    let codec = kit.codec;
+    let build = tokio::task::spawn_blocking(
+        move || -> Result<(MfDecoder, SlintPresenter), PlatformError> {
+            let decoder = controller_decoder_on(&gpu, codec, width, height)?;
+            let presenter =
+                SlintPresenter::new(&gpu, device, queue, width as u32, height as u32, bridge)?;
+            Ok((decoder, presenter))
+        },
+    );
+    let (decoder, presenter) = tokio::time::timeout(UI_START_TIMEOUT, build)
+        .await
+        .map_err(|_| format!("重建没有在 {} s 内完成", UI_START_TIMEOUT.as_secs()))?
+        .map_err(|error| format!("重建任务失败：{error}"))?
+        .map_err(|error| format!("重建解码器与呈现器失败：{error}"))?;
+    run_receiver(
+        Arc::clone(session),
+        decoder,
+        presenter,
+        ReceiverConfig::default(),
+    )
+    .map_err(|_| "接收管线起不来（会话已结束）".to_string())
+}
+
+/// 显示屏接线的执行端：`DisplayList`/`DisplaySwitched` 更新行的读数（watch
+/// 里的现值与一次重排），叶动作发 `SelectDisplay`；`DisplaySwitched` 同时把
+/// (d, w, h) 交给 switch 通道——[`drive_receiver`] 在那头重建接收管线。
+/// 收尾：不持有任何设备，退出循环即可。
+// 签名是任务定的：参数表加上 switch 通道后超过 clippy 的默认上限（与 flow
+// 的同一处理）。
+#[allow(clippy::too_many_arguments)]
+async fn run_display(
+    session: Arc<ControllerSession>,
+    window: StreamWindowHandle,
+    row_tx: watch::Sender<DisplayRowState>,
+    mut actions: tokio::sync::mpsc::UnboundedReceiver<u8>,
+    switch_tx: tokio::sync::mpsc::UnboundedSender<(u8, u16, u16)>,
+    initial_current: u8,
+    mut control: tokio::sync::broadcast::Receiver<ControlMessage>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut row = DisplayRowState {
+        displays: Vec::new(),
+        current: initial_current,
+        peer_multi_display: session.peer_features().has(FEATURE_MULTI_DISPLAY),
+    };
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            action = actions.recv() => match action {
+                // 界面线程没了：收尾。
+                None => break,
+                Some(display_id) => {
+                    // 行的灰态已经拦过一道（对端没宣布或只有一台时点不开）。
+                    if let Err(error) = session
+                        .send_control(ControlMessage::SelectDisplay { display_id })
+                        .await
+                    {
+                        tracing::warn!(error = %error, display_id, "SelectDisplay 没有送到被控端");
+                    }
+                }
+            },
+            message = control.recv() => match message {
+                Ok(ControlMessage::DisplayList { displays }) => {
+                    row.displays = displays;
+                    let _ = row_tx.send(row.clone());
+                    refresh_center_rows(&window);
+                }
+                Ok(ControlMessage::DisplaySwitched { display_id, width, height }) => {
+                    row.current = display_id;
+                    let _ = row_tx.send(row.clone());
+                    refresh_center_rows(&window);
+                    let _ = switch_tx.send((display_id, width, height));
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "控制消息落后了，显示屏行可能不是最新值");
+                }
+                // 会话的广播关了：会话已经在收尾的路上。
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            },
+        }
     }
 }
 
@@ -858,6 +1428,33 @@ async fn teardown(receiver: ReceiverHandle) -> Result<(), String> {
             tracing::warn!("{reason}");
             Err(reason)
         }
+    }
+}
+
+/// 控制中心有一行的读数变了（声音的勾选、显示屏的清单/当前）：请求一次
+/// 等被控端的 `Features` 到账（握手返回在读取任务记账之前——零也可能是
+/// "还没到"）：上界内读到非零就按位判断，超时按没宣布算（老构建对端）。
+async fn wait_peer_features(session: &ControllerSession) -> bool {
+    let settled = tokio::time::timeout(PEER_FEATURES_BOUND, async {
+        while session.peer_features().bits() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    if settled.is_err() {
+        tracing::info!("被控端没有宣布任何可选特性：可选功能全关");
+    }
+    session.peer_features().has(FEATURE_AUDIO)
+}
+
+/// 重排（重排读 SOUND_W/DISPLAY_W 的现值）。事件循环不在跑时只记一句
+/// （窗口已关，勾选无所谓了）。
+pub(crate) fn refresh_center_rows(window: &StreamWindowHandle) {
+    if let Err(error) = window
+        .component()
+        .upgrade_in_event_loop(|ui| crate::stream_panel::refresh_center(&ui))
+    {
+        tracing::warn!(error = %error, "UI update dropped: the event loop is not running");
     }
 }
 
@@ -1010,6 +1607,89 @@ fn build_ui(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use slint::Model as _;
+    use yq_core::protocol::{DisplayEntry, DisplayInfo};
+
+    /// 两台合成显示器：display 0（3072×1920 @150 %，原点）与 display 1
+    /// （1920×1080 @100 %，位于 (3072,0)）。
+    fn two_displays() -> Vec<DisplayEntry> {
+        vec![
+            DisplayEntry::new(
+                DisplayInfo {
+                    display_id: 0,
+                    width: 3072,
+                    height: 1920,
+                },
+                "主屏 3072".into(),
+                0,
+                0,
+                60_000,
+                1500,
+            ),
+            DisplayEntry::new(
+                DisplayInfo {
+                    display_id: 1,
+                    width: 1920,
+                    height: 1080,
+                },
+                "副屏 1920".into(),
+                3072,
+                0,
+                60_000,
+                1000,
+            ),
+        ]
+    }
+
+    /// 显示屏行：一台显示器一个叶，当前勾选；`enabled` 是
+    /// `peer.has(FEATURE_MULTI_DISPLAY) && len > 1`——对端没宣布或只有一台
+    /// 都灰着；没有会话时行灰着且没有叶。
+    #[test]
+    fn display_row_lists_one_leaf_per_display_with_the_current_checked() {
+        let displays = two_displays();
+        // 对端宣布了 FEATURE_MULTI_DISPLAY，两台：行可用，1 号勾着。
+        let row = display_row(DisplayRowState {
+            displays: displays.clone(),
+            current: 1,
+            peer_multi_display: true,
+        });
+        assert_eq!(row.id.as_str(), "display");
+        assert!(row.enabled, "宣布了特性且多于一台：行可用");
+        let children = &row.children;
+        assert_eq!(children.row_count(), 2, "一台显示器一个叶");
+        let leaf0 = children.row_data(0).unwrap();
+        let leaf1 = children.row_data(1).unwrap();
+        assert_eq!(leaf0.id.as_str(), "display-0");
+        assert_eq!(leaf0.label.as_str(), "主屏 3072");
+        assert!(!leaf0.checked, "0 号不是当前");
+        assert_eq!(leaf1.id.as_str(), "display-1");
+        assert_eq!(leaf1.label.as_str(), "副屏 1920");
+        assert!(leaf1.checked, "当前显示器勾着");
+        assert!(leaf1.enabled);
+
+        // 对端没宣布 FEATURE_MULTI_DISPLAY：行灰着（叶再多也点不开）。
+        let row = display_row(DisplayRowState {
+            displays: displays.clone(),
+            current: 0,
+            peer_multi_display: false,
+        });
+        assert!(!row.enabled);
+
+        // 只有一台显示器：行灰着——没有可切换的对象。
+        let row = display_row(DisplayRowState {
+            displays: vec![displays[0].clone()],
+            current: 0,
+            peer_multi_display: true,
+        });
+        assert!(!row.enabled, "单显示器：行灰着");
+        assert_eq!(row.children.row_count(), 1);
+
+        // 没有会话（off）：行灰着、没有叶、标签保持外壳的「显示屏 1」。
+        let row = display_row(DisplayRowState::off());
+        assert!(!row.enabled);
+        assert_eq!(row.label.as_str(), "显示屏 1");
+        assert_eq!(row.children.row_count(), 0);
+    }
 
     #[test]
     fn the_panel_takes_its_numbers_from_the_snapshot_and_the_connection() {
@@ -1094,8 +1774,18 @@ mod tests {
             center_action("exit", ""),
             Some(CenterAction::Disconnect)
         ));
-        // 未知 id 没有动作；显示屏行是 2C 的，还没有。
+        // 显示屏行（2C Task 9）：叶 id 是 "display-{display_id}"。
+        assert!(matches!(
+            center_action("display", "display-0"),
+            Some(CenterAction::Display(0))
+        ));
+        assert!(matches!(
+            center_action("display", "display-3"),
+            Some(CenterAction::Display(3))
+        ));
+        // 未知 id 没有动作；顶级的显示屏行（没有叶）也没有。
         assert!(center_action("display", "").is_none());
+        assert!(center_action("display", "display-x").is_none());
         assert!(center_action("more", "nope").is_none());
         assert!(center_action("", "").is_none());
     }
