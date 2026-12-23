@@ -72,6 +72,46 @@ fn back_after_two_enters_returns_to_the_first_path() {
     assert_eq!(history.back(), None);
 }
 
+// ===== 修复波：裁决 R-2B-14 的行序（纯函数钉住）=====
+
+use yq_app_desktop::file_transfer::ordered_transfer_rows;
+// TransferState 已在下面的 Task 11 段落引入；这里只补行序测试要的两个名。
+use yq_core::file::{Direction, TransferView};
+
+/// 随机的传输 id 不再决定先后：行序函数按引擎的入队序号 `queue_seq` 稳
+/// 定排——等待行在列表里的先后就是用户排队的先后。喂进去的次序故意打
+/// 乱，id 也恰好与入队次序相反：按 id 排会得出正好相反的列表。
+#[test]
+fn the_row_order_function_sorts_by_the_queue_seq_not_the_random_ids() {
+    let view = |name: &str, id: u8, seq: u64| TransferView {
+        id: [id; 16],
+        name: name.into(),
+        dir: Direction::Send,
+        size: 3,
+        done: 0,
+        state: TransferState::Waiting,
+        error: None,
+        local_path: None,
+        queue_seq: seq,
+    };
+    // 先入队的 queue_seq 更小，而它的随机 id 恰好最大（次序与 id 相反）：
+    // 按 id 排会得出正好倒过来的列表。
+    let scrambled = vec![
+        view("third", 1, 9),
+        view("first", 3, 7),
+        view("second", 2, 8),
+    ];
+    let ordered = ordered_transfer_rows(scrambled);
+    let names: Vec<&str> = ordered.iter().map(|v| v.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["first", "second", "third"],
+        "行序按 queue_seq 排，不是按 id：{ordered:?}"
+    );
+    let ids: Vec<u8> = ordered.iter().map(|v| v.id[0]).collect();
+    assert_eq!(ids, [3, 2, 1], "行序与 id 的次序相反：排序没看 id");
+}
+
 // ===== Task 11：被控端装配（attach_controlled_files）=====
 
 use std::sync::{Arc, Mutex};

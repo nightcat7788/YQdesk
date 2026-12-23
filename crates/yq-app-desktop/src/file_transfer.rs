@@ -152,6 +152,15 @@ fn transfer_row(view: &TransferView) -> TransferRow {
     }
 }
 
+/// 排出传输列表的行序（裁决 R-2B-14）：按引擎的入队序号 `queue_seq` 稳定
+/// 排序——等待行在列表里的先后就是用户排队的先后，随机的传输 id 不再决
+/// 定次序。引擎快照自己也按 `queue_seq` 排；这里再排一道，纯函数把同一
+/// 个真相钉住，喂给窗口模型的就是这个次序。
+pub fn ordered_transfer_rows(mut views: Vec<TransferView>) -> Vec<TransferView> {
+    views.sort_by_key(|view| view.queue_seq);
+    views
+}
+
 /// 引擎的目录条目映射成浏览器条目（勾选归 Rust，进来都是没勾的）。
 fn browser_entries(entries: &[yq_core::protocol::FileEntry]) -> Vec<BrowserEntry> {
     entries
@@ -320,7 +329,11 @@ fn rebuild_transfers(
     window: &FileWindowHandle,
     engine: Option<&FileEngine>,
 ) {
-    let snapshot = engine.map(FileEngine::snapshot).unwrap_or_default();
+    // 快照先按入队序号排好再喂（裁决 R-2B-14）：等待行按用户排队的先后。
+    let snapshot = engine
+        .map(FileEngine::snapshot)
+        .map(ordered_transfer_rows)
+        .unwrap_or_default();
     let (rows, sent_done, recv_done) = {
         let mut ui = lock_ui(state);
         let mut rows: Vec<TransferRow> = ui.notices.clone();
@@ -504,8 +517,8 @@ pub fn attach_file_session(
         }));
     }
     // 泵三（事件泵）：事件只当提示——到达时立刻从快照对账一次，每 500 ms
-    // 再兜底对账（Update/Done 被丢也能自愈）。列表的次序是快照的次序（按
-    // 随机的传输 id 排）：快照里没有队列次序，这一点如实记进任务报告。
+    // 再兜底对账（Update/Done 被丢也能自愈）。列表的次序按引擎的入队序号
+    // queue_seq 排（裁决 R-2B-14）：等待行就是用户排队的先后。
     {
         let engine = Arc::clone(&engine);
         let state = Arc::clone(&ui_state);

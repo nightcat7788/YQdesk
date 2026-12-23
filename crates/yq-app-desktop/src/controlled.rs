@@ -786,7 +786,9 @@ async fn run_controlled_files(
     // 由广播缓冲着，起好引擎后再喂。
     let mut control = session.subscribe_control();
     // 等宣告：有界轮询；等待期间入站循环收场（流通道发送端丢弃）就退出。
-    // 宣告前就到的流先收着（交接队列有界），装配后补喂引擎。
+    // 宣告前就到的流先收着（交接队列有界；`early` 本身的上界是对端的并发
+    // 单流数——传输层的限，16 槽的交接队列只是过路的那一道），装配后补喂
+    // 引擎。
     let deadline = Instant::now() + FEATURES_WAIT;
     let mut early = Vec::new();
     loop {
@@ -811,7 +813,9 @@ async fn run_controlled_files(
     let cfg = match controlled_file_config() {
         Ok(cfg) => cfg,
         Err(error) => {
-            tracing::warn!(error = %error, "接收目录不可用，本会话不起文件引擎");
+            // io 错误的文本可能带着本机绝对路径：日志只记错误的种类
+            // （file_transfer.rs 的接收目录同一规矩，Task 11 复审 N-1）。
+            tracing::warn!(kind = %error.kind(), "接收目录不可用，本会话不起文件引擎");
             return;
         }
     };
@@ -886,8 +890,11 @@ pub fn attach_controlled_files(
         events_tx,
     ) {
         Ok(engine) => engine,
-        Err(error) => {
-            tracing::warn!(error = %error, "文件引擎没有起来");
+        // FileEngine::new 只会回 GrantDenied（构造闸的唯一失败），Display
+        // 是固定句、不带本机路径；日志记固定句，不展开错误文本（Task 11
+        // 复审 N-1：日志只记名字）。
+        Err(_) => {
+            tracing::warn!("文件引擎没有起来：本会话没有被授予控制权");
             return None;
         }
     };
