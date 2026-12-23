@@ -67,6 +67,11 @@ export component StreamWindow inherits Window {
     in property <string> notice;
     in property <string> panel-text;
     in property <string> pin-alert-text;
+    // 安全行（Task 11）：对端是否在可信名单（勾选态 = 名单里有它，点击切
+    // 换）与只读的身份注记（对端节点 id 缩写 + pin 状态）。
+    in-out property <bool> security-trusted;
+    in property <string> security-note;
+    callback toggle-security-trusted();
     callback toggle-fullscreen();
     callback toggle-clipboard();
     callback toggle-stats();

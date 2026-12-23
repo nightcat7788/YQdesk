@@ -132,21 +132,20 @@ fn the_selected_sidebar_row_draws_its_blue_bar() {
             row_bg >= 90,
             "票据行的二维码方块不该默认画出（中心 10×10 里行底色 {row_bg} 个）"
         );
-        // 「允许他人远程协助」的开关本计划禁用（2A 才接允许被控的逻辑），
-        // 但禁用不许说谎：被控端今天恒为允许（喂进来的 true），轨道就是
-        // 主色蓝，不是灰的「关」。
+        // 「允许他人远程协助」的开关（Task 11 起可点）不许说谎：被控端今天
+        // 恒为允许（喂进来的 true），轨道就是主色蓝，不是灰的「关」。
         let toggle_on = count_color_in(&image, TOGGLE_REGION, PRIMARY, 2);
         assert!(
             toggle_on > 100,
             "开关没有显示喂进来的允许状态（区域里主色只有 {toggle_on} 个）"
         );
-        // 「复制并分享」同样禁用（2A 才有 ID/验证码可复制）：按钮底是禁用灰
-        // （#E5E6EB），不再是可用按钮的白底。容差 0：把可用的白底边线
-        // （#E5E7EB）排除在外。
-        let share = count_color_in(&image, SHARE_REGION, (0xE5, 0xE6, 0xEB), 0);
+        // 「复制并分享」（Task 11 起可点：ID 与验证码已是本任务的数据）：
+        // 按钮呈现可用态的白底（#FFFFFF），不再是禁用灰。容差 2：按钮文字
+        // 与边线（#E5E7EB）不算白。
+        let share = count_color_in(&image, SHARE_REGION, (255, 255, 255), 2);
         assert!(
             share > 1000,
-            "复制并分享没有呈现禁用态（区域里禁用灰只有 {share} 个）"
+            "复制并分享没有呈现可用态（区域里按钮白只有 {share} 个）"
         );
         // 同一个禁用的开关，值翻成假也要跟着灰——两个方向都 pin 住。轨道
         // 的换色有 120ms 的动画：等它走完再渲染（无头环境要手动跑定时器）。
@@ -268,51 +267,46 @@ fn the_hint_bar_wraps_the_long_hint() {
     });
 }
 
-/// 连接的一次只许一个要有出口：主控端子进程收场（好票坏票都算）后，看护
+/// 连接的一次只许一个要有出口：连接流程收场（成功与失败都算）后，收尾
 /// 路径放行旗子，并把仍挂着的「已发起」提示清掉；不是那句话的提示不动。
-/// 等待用一个一闪而过的真进程（cmd /C exit——本规则的禁令是应用与窗口，
-/// 不是这种占位）。跑在界面线程上：等待一个已退出的进程是毫秒级的事。
+/// Task 10 起连接在主进程里跑（裁决 R-2A-8），旧的子进程看护由
+/// `finish_connect_flight` 替代——这段测试钉的是新形状：不跑流程，直接
+/// 验证收尾函数对旗、标记与提示的三件事。跑在界面线程上：dispatch 在本
+/// 线程就地执行，等待是毫秒级的事。
 #[test]
-fn the_connect_flight_releases_when_the_controller_child_is_gone() {
+fn the_connect_flight_releases_when_the_connection_ends() {
     on_ui_thread(|| {
         let (handle, _window) = assist_window();
         let flight = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let controlling = std::sync::Arc::new(std::sync::Mutex::new(Some("123456789".to_string())));
 
-        // 提示还挂着「已发起」：子进程收场 → 旗放行 + 提示清空。
+        // 提示还挂着「已发起」：流程收场 → 旗放行 + controlled 标记清掉 +
+        // 提示清空。
         handle.set_assist_hint(yq_app_desktop::controlled::CONNECT_BUSY_HINT.into());
-        let child = std::process::Command::new("cmd")
-            .args(["/C", "exit", "0"])
-            .spawn()
-            .expect("spawn placeholder child");
-        yq_app_desktop::controlled::watch_controller_child(
-            child,
-            handle.clone(),
-            std::sync::Arc::clone(&flight),
-            yq_app_desktop::controlled::CONNECT_BUSY_HINT,
-        );
+        yq_app_desktop::controlled::finish_connect_flight(&flight, &controlling, &handle, true);
         assert!(
             !flight.load(std::sync::atomic::Ordering::Acquire),
-            "子进程退出了，single-flight 旗还没有放行"
+            "连接收场了，single-flight 旗还没有放行"
+        );
+        assert!(
+            controlling.lock().expect("window alive").is_none(),
+            "目录会话的 controlled 标记在收场后还在"
         );
         let hint = handle
             .component()
             .upgrade()
             .expect("window alive")
             .get_assist_hint();
-        assert_eq!(hint, "", "「已发起」提示在子进程收场后还在");
+        assert_eq!(hint, "", "「已发起」提示在连接收场后还在");
 
         // 别的提示不归这条连接管：旗照常放行，提示原样。
         handle.set_assist_hint("别的提示".into());
         let flight_two = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let child = std::process::Command::new("cmd")
-            .args(["/C", "exit", "0"])
-            .spawn()
-            .expect("spawn placeholder child");
-        yq_app_desktop::controlled::watch_controller_child(
-            child,
-            handle.clone(),
-            std::sync::Arc::clone(&flight_two),
-            yq_app_desktop::controlled::CONNECT_BUSY_HINT,
+        yq_app_desktop::controlled::finish_connect_flight(
+            &flight_two,
+            &controlling,
+            &handle,
+            false,
         );
         assert!(!flight_two.load(std::sync::atomic::Ordering::Acquire));
         let hint = handle
@@ -320,7 +314,7 @@ fn the_connect_flight_releases_when_the_controller_child_is_gone() {
             .upgrade()
             .expect("window alive")
             .get_assist_hint();
-        assert_eq!(hint, "别的提示", "看护路径动到了别人的提示");
+        assert_eq!(hint, "别的提示", "收尾路径动到了别人的提示");
     });
 }
 
@@ -492,6 +486,10 @@ fn the_stream_strip_is_drawn_windowed_and_overlays_fullscreen() {
 
 /// 控制中心开着（更多已展开）：白色圆角面板在胶囊下方，子列在主列左侧，
 /// 勾选的叶有主色勾（剪贴板同步默认开）；收起后画面回到没有菜单的样子。
+/// 2C 在「窗口」之后加了「声音」行、2A 的 Task 11 在「窗口」与「更多」之间
+/// 加了「安全」行：更多从第 2 行挪到第 4 行（行序 × 44px），子列与勾的断言
+/// 区域随这两次行列变化整体下移 88px——本测试的既有断言原样保留，只有
+/// 区域坐标随行列变化有意的挪动。
 #[test]
 fn the_center_menu_opens_under_the_pill_with_a_check() {
     on_ui_thread(|| {
@@ -500,20 +498,21 @@ fn the_center_menu_opens_under_the_pill_with_a_check() {
         ui.set_center_open_id("more".into());
         let image = render(&window);
         save("stream-menu-open.png", &image);
-        // 主列（宽 240，右缘 12 → x 748..988；声音行插进来后高约 274 →
-        // y 44..318）：白底成片。
+        // 主列（宽 240，右缘 12 → x 748..988；声音行与安全行都插进来后
+        // 七行高约 318 → y 44..362）：白底成片。主列向下长了两行，面板
+        // 顶没动，所以这块计数区域原样保留。
         let panel = count_color_in(&image, (752, 984, 48, 270), (255, 255, 255), 2);
         assert!(
             panel > 15000,
             "控制中心主列没有画在胶囊下方（面板白 {panel} 个）"
         );
-        // 子列（宽 280，主列左 8 → x 460..740，更多行顶边对齐；声音行插进
-        // 来后更多在 index 3 → y 180..408）。
-        let sub = count_color_in(&image, (464, 736, 184, 404), (255, 255, 255), 2);
+        // 子列（宽 280，主列左 8 → x 460..740，更多行顶边对齐；声音行与
+        // 安全行都插进来后更多在 index 4 → y 224..452）。
+        let sub = count_color_in(&image, (464, 736, 228, 448), (255, 255, 255), 2);
         assert!(sub > 15000, "更多子列没有展开（子列白 {sub} 个）");
         // 第 0 叶（剪贴板同步，勾选）左边的勾是主色蓝：x 472..486、叶内
-        // y 184..228 的勾在中心线附近。
-        let check = count_color_in(&image, (470, 492, 195, 217), PRIMARY, 2);
+        // y 228..272 的勾在中心线附近。
+        let check = count_color_in(&image, (470, 492, 239, 261), PRIMARY, 2);
         assert!(check > 8, "勾选叶没有画主色勾（蓝 {check} 个）");
         // 收起：画面与没开菜单时不同。
         ui.set_center_shown(false);

@@ -32,10 +32,22 @@ clap = { version = "4", features = ["derive"] }
 base64 = "0.22"
 getrandom = "0.2"
 opus = "0.4.0"
+argon2 = "0.6"
+hmac = "0.13"
+# 票据行的二维码（计划 Task 9）：yq-app-desktop 渲染，yq-core 不碰。
+qrcodegen = "1.8"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+mdns-sd = "0.23"
+axum = "0.8"
+rusqlite = { version = "0.44", features = ["bundled"] }
+# Only the `server` feature's `Server`/`ServerConfig` are non-default; Task 8
+# depends on this line, added here so the workspace list is settled.
+iroh-relay = { version = "1.7", features = ["server"] }
 pollster = "0.4"
 tempfile = "3"
 yq-core = { path = "crates/yq-core" }
 yq-platform-windows = { path = "crates/yq-platform-windows" }
+yq-server = { path = "crates/yq-server" }
 slint = { version = "~1.19", default-features = false, features = [
     "std",
     "backend-default",

@@ -38,10 +38,16 @@ fn unquote(key: &str) -> &str {
 /// The token is never at risk either way: the core checks the pin before
 /// anything is said on the wire, so the first attempt ended before the
 /// token left this machine.
+///
+/// `answers` is borrowed (`&mut`) rather than taken: the session supervisor
+/// (plan Task 13) keeps the receiver in its own state and lends it to every
+/// connect attempt — the attempts are sequential, so the alert can never
+/// race itself, and an attempt that ends without asking keeps the receiver
+/// alive for the next one.
 pub async fn connect_trusting_new_key<T, F, Fut, A>(
     mut connect: F,
     pins: Option<(&PinStore, &str)>,
-    mut answers: UnboundedReceiver<PinAnswer>,
+    answers: &mut UnboundedReceiver<PinAnswer>,
     alert: A,
 ) -> Result<T, ConnectError>
 where
@@ -103,7 +109,7 @@ mod tests {
         let store = PinStore::open(dir.path()).unwrap();
         let presented = iroh::SecretKey::generate().public();
         let pinned = iroh::SecretKey::generate().public();
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
         tx.send(PinAnswer::Trust).unwrap();
         let alert = alert_recorder();
         let mut calls = 0;
@@ -121,7 +127,7 @@ mod tests {
                 async move { answer }
             },
             Some((&store, "machine")),
-            rx,
+            &mut rx,
             alert.1,
         )
         .await;
@@ -145,7 +151,7 @@ mod tests {
     async fn a_cancelled_alert_returns_the_error_and_tries_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let store = PinStore::open(dir.path()).unwrap();
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
         tx.send(PinAnswer::Cancel).unwrap();
         let alert = alert_recorder();
         let mut calls = 0;
@@ -159,7 +165,7 @@ mod tests {
                 async move { answer }
             },
             Some((&store, "machine")),
-            rx,
+            &mut rx,
             alert.1,
         )
         .await;
@@ -172,7 +178,7 @@ mod tests {
     async fn an_unanswered_alert_times_out_and_nothing_is_trusted() {
         let dir = tempfile::tempdir().unwrap();
         let store = PinStore::open(dir.path()).unwrap();
-        let (_tx, rx) = mpsc::unbounded_channel();
+        let (_tx, mut rx) = mpsc::unbounded_channel();
         let alert = alert_recorder();
         let started = tokio::time::Instant::now();
         let outcome: Result<(), _> = connect_trusting_new_key(
@@ -183,7 +189,7 @@ mod tests {
                 })
             },
             Some((&store, "machine")),
-            rx,
+            &mut rx,
             alert.1,
         )
         .await;
@@ -199,7 +205,7 @@ mod tests {
 
     #[tokio::test]
     async fn without_a_pin_store_the_error_is_returned_as_it_is() {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
         tx.send(PinAnswer::Trust).unwrap();
         let alert = alert_recorder();
         let outcome: Result<(), _> = connect_trusting_new_key(
@@ -210,7 +216,7 @@ mod tests {
                 })
             },
             None,
-            rx,
+            &mut rx,
             alert.1,
         )
         .await;
@@ -220,10 +226,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_connect_that_succeeds_is_not_asked_about() {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
         let alert = alert_recorder();
         let outcome: Result<u8, _> =
-            connect_trusting_new_key(|| async { Ok(7u8) }, None, rx, alert.1).await;
+            connect_trusting_new_key(|| async { Ok(7u8) }, None, &mut rx, alert.1).await;
         assert!(alert.0.lock().unwrap().is_none());
         assert!(matches!(outcome, Ok(7)), "{outcome:?}");
         drop(tx);

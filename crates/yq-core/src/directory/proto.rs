@@ -1,0 +1,576 @@
+//! Directory wire types and the signed-header protocol shared with the
+//! server.
+//!
+//! Every authenticated request carries four headers — `X-YQ-Id` (the public
+//! key id string), `X-YQ-Ts` (unix ms), `X-YQ-Nonce` (base64 of 16 bytes) and
+//! `X-YQ-Sig` — over `domain || METHOD || path || sha256(body) || ts ||
+//! nonce`, where the domain is [`SIGN_DOMAIN`]. Register is no exception: its
+//! POST carries the same four headers, with the challenge bytes as the signed
+//! body (ruling R-2A-10). [`verify_headers`] is the server's single entry
+//! point: the time window, the one-time nonces and the signature itself are
+//! all checked there.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use iroh::{EndpointAddr, PublicKey, SecretKey, Signature};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::SIGN_DOMAIN;
+
+/// The registration code rides the challenge request in this header
+/// (`X-YQ-Reg`); the body stays public-key-only. A wrong code and an unknown
+/// public key return the same error from the server (ruling R-2A-4).
+pub const REGISTRATION_CODE_HEADER: &str = "X-YQ-Reg";
+
+/// Widest timestamp difference, in milliseconds, [`verify_headers`] still
+/// accepts: ±30 s around the server's now.
+const TIME_WINDOW_MS: u64 = 30_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChallengeRequest {
+    pub public_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChallengeReply {
+    pub challenge_b64: String,
+    pub expires_unix_ms: u64,
+}
+
+/// The signature is not here: the register POST carries the four signed
+/// headers (ruling R-2A-10), and the signature covers the challenge bytes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterRequest {
+    pub public_key: String,
+    pub name: String,
+    pub platform: String,
+    pub challenge_b64: String,
+}
+
+/// Nine digits, as text.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterReply {
+    pub short_id: String,
+}
+
+/// The heartbeat is the same call, every 30 s.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublishRequest {
+    pub endpoint_addr: EndpointAddr,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LookupReply {
+    pub public_key: String,
+    pub short_id: String,
+    pub name: String,
+    pub online: bool,
+    pub endpoint_addr: Option<EndpointAddr>,
+    pub last_seen_unix_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceRow {
+    pub short_id: String,
+    pub name: String,
+    pub online: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DevicesReply {
+    pub devices: Vec<DeviceRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayReply {
+    pub relay_url: Option<String>,
+}
+
+/// The four signature headers as one struct: `X-YQ-Id` (`id`), `X-YQ-Ts`
+/// (`ts_unix_ms`), `X-YQ-Nonce` (`nonce_b64`) and `X-YQ-Sig`
+/// (`signature_b64`).
+#[derive(Debug, Clone)]
+pub struct SignedHeaders {
+    pub id: String,
+    pub ts_unix_ms: u64,
+    pub nonce_b64: String,
+    pub signature_b64: String,
+}
+
+/// `domain || METHOD || path || sha256(body) || ts || nonce` — the bytes one
+/// signature covers. The register POST signs this same input, with the
+/// challenge bytes as the body.
+pub fn signature_input(
+    method: &str,
+    path: &str,
+    body: &[u8],
+    ts_unix_ms: u64,
+    nonce_b64: &str,
+) -> Vec<u8> {
+    let mut input = SIGN_DOMAIN.to_vec();
+    input.extend_from_slice(method.as_bytes());
+    input.extend_from_slice(path.as_bytes());
+    input.extend_from_slice(&Sha256::digest(body));
+    input.extend_from_slice(&ts_unix_ms.to_be_bytes());
+    input.extend_from_slice(nonce_b64.as_bytes());
+    input
+}
+
+/// Signs the request with the given fresh nonce and stamps the caller's id
+/// into the header set.
+pub fn sign_headers(
+    secret: &SecretKey,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    now_unix_ms: u64,
+    nonce: &[u8; 16],
+) -> SignedHeaders {
+    let nonce_b64 = STANDARD.encode(nonce);
+    let signature = secret.sign(&signature_input(
+        method,
+        path,
+        body,
+        now_unix_ms,
+        &nonce_b64,
+    ));
+    SignedHeaders {
+        id: secret.public().to_string(),
+        ts_unix_ms: now_unix_ms,
+        nonce_b64,
+        signature_b64: STANDARD.encode(signature.to_bytes()),
+    }
+}
+
+/// Why [`verify_headers`] rejected a request: one variant per check.
+#[derive(Debug, thiserror::Error)]
+pub enum VerifyError {
+    #[error("timestamp outside the ±30 s window")]
+    TimeWindow,
+    #[error("nonce already used")]
+    NonceReplay,
+    #[error("signature: {0}")]
+    Signature(String),
+}
+
+/// Nonces remembered for one signer id at most: above this, the signer's
+/// oldest live entry is dropped.
+pub const NONCE_CAP_PER_SIGNER: usize = 32;
+/// Nonces remembered over all signers at most: above this, the oldest live
+/// entry overall is dropped.
+pub const NONCE_CAP_TOTAL: usize = 65_536;
+
+/// One-time nonces per signer id, with a time-to-live and size caps: the TTL
+/// bounds how long an entry lives, [`NONCE_CAP_PER_SIGNER`] and
+/// [`NONCE_CAP_TOTAL`] bound how many are kept. The server owns one; every
+/// accepted request records its nonce here and a replayed one is rejected
+/// while its entry lives.
+///
+/// The caps trade completeness for memory: when a cap is reached the oldest
+/// live entry is dropped, so under pressure a recorded nonce can come back
+/// and be replayed within its remaining TTL. Only a *verified* signature
+/// records a nonce (ruling R-2A-15: `verify_headers` verifies before it
+/// records), so junk traffic never grows the cache and never evicts
+/// anything — the caps bound the request volume of genuine key holders. A
+/// caller that can should still refuse an unknown signer before consulting
+/// the cache (the server does), so an unregistered key's valid signatures
+/// write no entries either.
+#[derive(Debug)]
+pub struct NonceCache {
+    ttl: Duration,
+    per_signer: usize,
+    total: usize,
+    entries: Mutex<CacheEntries>,
+}
+
+/// The cache's mutable state. Two views over the same live entries:
+/// `per_signer` answers "has this signer used this nonce?" and keeps each
+/// signer's entries in arrival order; `order` keeps every entry in arrival
+/// order across signers so the total cap can drop the oldest. Entries
+/// evicted by the per-signer cap are only dropped from `order` lazily, when
+/// they reach its front — so `order` may briefly hold already-evicted
+/// entries and `live` counts only what `per_signer` holds.
+#[derive(Debug, Default)]
+struct CacheEntries {
+    per_signer: HashMap<String, VecDeque<(String, Instant)>>,
+    order: VecDeque<(String, String, Instant)>,
+    live: usize,
+}
+
+impl NonceCache {
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            per_signer: NONCE_CAP_PER_SIGNER,
+            total: NONCE_CAP_TOTAL,
+            entries: Mutex::new(CacheEntries::default()),
+        }
+    }
+
+    /// The caps are fixed constants for production; tests build tiny tables
+    /// through this constructor.
+    #[cfg(test)]
+    fn with_caps(ttl: Duration, per_signer: usize, total: usize) -> Self {
+        Self {
+            ttl,
+            per_signer,
+            total,
+            entries: Mutex::new(CacheEntries::default()),
+        }
+    }
+
+    /// Records `nonce_b64` for `id` and reports whether it is fresh
+    /// (`true` = first use, `false` = already seen inside the TTL). Expired
+    /// entries are pruned on the way in; the caps drop the oldest live
+    /// entries when reached.
+    pub fn insert_and_check(&self, id: &str, nonce_b64: &str) -> bool {
+        let now = Instant::now();
+        let mut cache = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Split the guard's fields apart: borrows through a mutex guard do
+        // not nest, but disjoint fields do.
+        let CacheEntries {
+            per_signer,
+            order,
+            live,
+        } = &mut *cache;
+
+        // Drop arrival-order front entries that are expired, or already
+        // evicted from their signer (lazy deletion, see `CacheEntries`).
+        // This keeps the front the genuine oldest entry, so the caps below
+        // drop the oldest, and drains expired entries no signer revisits.
+        while let Some((entry_id, entry_nonce, stamped)) = order.front().cloned() {
+            if now.duration_since(stamped) < self.ttl
+                && signer_holds(per_signer, &entry_id, &entry_nonce)
+            {
+                break;
+            }
+            order.pop_front();
+            if now.duration_since(stamped) >= self.ttl
+                && remove_signer_nonce(per_signer, &entry_id, &entry_nonce)
+            {
+                *live -= 1;
+            }
+        }
+
+        // The signer's own prune and membership check.
+        let seen = per_signer.entry(id.to_string()).or_default();
+        let held = seen.len();
+        seen.retain(|(_, stamped)| now.duration_since(*stamped) < self.ttl);
+        *live -= held - seen.len();
+        if seen.iter().any(|(nonce, _)| nonce == nonce_b64) {
+            return false;
+        }
+        seen.push_back((nonce_b64.to_string(), now));
+        order.push_back((id.to_string(), nonce_b64.to_string(), now));
+        *live += 1;
+
+        // The per-signer cap: drop this signer's oldest live entries. Their
+        // copies in `order` go lazily when they reach the front.
+        while seen.len() > self.per_signer {
+            seen.pop_front();
+            *live -= 1;
+        }
+
+        // The total cap: drop arrival-order fronts — stale ones first, they
+        // cost nothing — until the oldest live entry has gone with them.
+        if *live > self.total {
+            let mut dropped_live = false;
+            while !dropped_live {
+                let Some((entry_id, entry_nonce, _)) = order.pop_front() else {
+                    break;
+                };
+                if remove_signer_nonce(per_signer, &entry_id, &entry_nonce) {
+                    *live -= 1;
+                    dropped_live = true;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Whether the signer still holds this nonce (a lazy-deletion check).
+fn signer_holds(
+    per_signer: &HashMap<String, VecDeque<(String, Instant)>>,
+    id: &str,
+    nonce: &str,
+) -> bool {
+    per_signer
+        .get(id)
+        .is_some_and(|seen| seen.iter().any(|(held, _)| held == nonce))
+}
+
+/// Removes the nonce from its signer's entries; `true` = it was still held
+/// (and the cache's live count drops by one with it).
+fn remove_signer_nonce(
+    per_signer: &mut HashMap<String, VecDeque<(String, Instant)>>,
+    id: &str,
+    nonce: &str,
+) -> bool {
+    let Some(seen) = per_signer.get_mut(id) else {
+        return false;
+    };
+    let Some(position) = seen.iter().position(|(held, _)| held == nonce) else {
+        return false;
+    };
+    seen.remove(position);
+    if seen.is_empty() {
+        per_signer.remove(id);
+    }
+    true
+}
+
+/// The server's three checks in one call, in this order (ruling R-2A-15):
+/// the timestamp sits inside the ±30 s window around `now_unix_ms`, the
+/// signature covers the same [`signature_input`] the client signed, and
+/// only a *verified* signature's nonce is recorded — a replayed one is
+/// rejected. A bad signature therefore costs one verification and no cache
+/// entry: junk under any id cannot evict a device's live nonces.
+pub fn verify_headers(
+    public: &PublicKey,
+    headers: &SignedHeaders,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    now_unix_ms: u64,
+    nonces: &NonceCache,
+) -> Result<(), VerifyError> {
+    if headers.ts_unix_ms.abs_diff(now_unix_ms) > TIME_WINDOW_MS {
+        return Err(VerifyError::TimeWindow);
+    }
+    let signature_bytes = STANDARD
+        .decode(&headers.signature_b64)
+        .map_err(|e| VerifyError::Signature(e.to_string()))?;
+    let signature = Signature::try_from(&signature_bytes[..])
+        .map_err(|e| VerifyError::Signature(e.to_string()))?;
+    let input = signature_input(method, path, body, headers.ts_unix_ms, &headers.nonce_b64);
+    public
+        .verify(&input, &signature)
+        .map_err(|e| VerifyError::Signature(e.to_string()))?;
+    if !nonces.insert_and_check(&headers.id, &headers.nonce_b64) {
+        return Err(VerifyError::NonceReplay);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A replayed nonce is rejected while it lives; a second nonce from the
+    /// same signer is fine.
+    #[test]
+    fn a_nonce_replays_are_rejected_inside_the_ttl() {
+        let cache = NonceCache::new(Duration::from_secs(60));
+        assert!(cache.insert_and_check("key", "n1"));
+        assert!(
+            !cache.insert_and_check("key", "n1"),
+            "the same nonce twice is a replay"
+        );
+        assert!(cache.insert_and_check("key", "n2"));
+    }
+
+    /// The TTL prune: an entry that has expired leaves the cache, so its
+    /// nonce is fresh again.
+    #[test]
+    fn an_expired_nonce_is_pruned_on_insert() {
+        let cache = NonceCache::with_caps(
+            Duration::from_millis(20),
+            NONCE_CAP_PER_SIGNER,
+            NONCE_CAP_TOTAL,
+        );
+        assert!(cache.insert_and_check("key", "n1"));
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            cache.insert_and_check("key", "n1"),
+            "the expired entry was pruned, the nonce is fresh again"
+        );
+    }
+
+    /// The per-signer cap drops the signer's oldest live entry: the dropped
+    /// nonce is acceptable again (the documented trade-off), the two still
+    /// held stay rejected.
+    #[test]
+    fn the_per_signer_cap_drops_the_oldest_live_nonce() {
+        let cache = NonceCache::with_caps(Duration::from_secs(60), 2, 100);
+        assert!(cache.insert_and_check("key", "n1"));
+        assert!(cache.insert_and_check("key", "n2"));
+        assert!(
+            cache.insert_and_check("key", "n3"),
+            "the third entry evicts the first"
+        );
+        assert!(!cache.insert_and_check("key", "n2"));
+        assert!(!cache.insert_and_check("key", "n3"));
+        assert!(
+            cache.insert_and_check("key", "n1"),
+            "n1 was evicted and is acceptable again"
+        );
+    }
+
+    /// The total cap drops the oldest live entry across signers: signer "a"
+    /// holds one nonce, three signers fill the table, the fourth signer's
+    /// entry evicts the oldest ("a1") — not one of the newer ones.
+    #[test]
+    fn the_total_cap_drops_the_oldest_live_entry_across_signers() {
+        let cache = NonceCache::with_caps(Duration::from_secs(60), 8, 3);
+        assert!(cache.insert_and_check("a", "a1"));
+        assert!(cache.insert_and_check("b", "b1"));
+        assert!(cache.insert_and_check("c", "c1"));
+        assert!(
+            cache.insert_and_check("d", "d1"),
+            "the table evicts a1 to make room"
+        );
+        assert!(!cache.insert_and_check("b", "b1"));
+        assert!(!cache.insert_and_check("c", "c1"));
+        assert!(!cache.insert_and_check("d", "d1"));
+        assert!(
+            cache.insert_and_check("a", "a1"),
+            "a1 was evicted and is acceptable again"
+        );
+    }
+
+    /// Entries evicted by the per-signer cap sit stale in the arrival order
+    /// until they reach its front; the total cap must skip them and drop
+    /// the oldest live entry instead.
+    #[test]
+    fn per_signer_evictions_do_not_confuse_the_total_cap() {
+        let cache = NonceCache::with_caps(Duration::from_secs(60), 1, 2);
+        assert!(cache.insert_and_check("a", "a1"));
+        assert!(
+            cache.insert_and_check("a", "a2"),
+            "a1 is evicted by the signer cap"
+        );
+        assert!(cache.insert_and_check("b", "b1"));
+        assert!(
+            cache.insert_and_check("c", "c1"),
+            "the stale a1 is skipped; the oldest live entry (a2) is dropped"
+        );
+        assert!(
+            !cache.insert_and_check("b", "b1"),
+            "b1 survives the eviction"
+        );
+        assert!(
+            cache.insert_and_check("a", "a2"),
+            "a2 was evicted and is acceptable again"
+        );
+    }
+
+    /// The headers of a valid request with one signature byte flipped.
+    fn tampered(mut headers: SignedHeaders) -> SignedHeaders {
+        let mut signature = STANDARD
+            .decode(&headers.signature_b64)
+            .expect("signature b64");
+        let last = signature.len() - 1;
+        signature[last] ^= 0x01;
+        headers.signature_b64 = STANDARD.encode(&signature);
+        headers
+    }
+
+    /// Ruling R-2A-15: a bad signature never records its nonce. Ten junk
+    /// requests with fresh nonces, then the same junk request over and over,
+    /// are all signature errors — never a replay error — and the cache
+    /// stays empty.
+    #[test]
+    fn wrong_signatures_leave_the_nonce_cache_untouched() {
+        let secret = SecretKey::generate();
+        let public = secret.public();
+        let path = "/api/v1/devices";
+        let nonces = NonceCache::with_caps(Duration::from_secs(60), 2, 3);
+        let mut same_junk = None;
+        for i in 0..10u64 {
+            let junk = tampered(sign_headers(
+                &secret,
+                "GET",
+                path,
+                b"",
+                1_000,
+                &[(i as u8 + 1); 16],
+            ));
+            let error = verify_headers(&public, &junk, "GET", path, b"", 1_000, &nonces)
+                .expect_err("a tampered signature must fail");
+            assert!(
+                matches!(error, VerifyError::Signature(_)),
+                "junk attempt {i} must be a signature error, got {error:?}"
+            );
+            if i == 0 {
+                same_junk = Some(junk);
+            }
+        }
+        // The very same junk request replayed: still a signature error —
+        // its nonce was never recorded, so it can never read as a replay.
+        let junk = same_junk.expect("the first junk request");
+        for _ in 0..5 {
+            let error = verify_headers(&public, &junk, "GET", path, b"", 1_000, &nonces)
+                .expect_err("a tampered signature must fail");
+            assert!(
+                matches!(error, VerifyError::Signature(_)),
+                "the same junk request must stay a signature error, got {error:?}"
+            );
+        }
+    }
+
+    /// Ruling R-2A-15: a valid request goes through and its byte-identical
+    /// replay dies on the nonce check.
+    #[test]
+    fn a_valid_request_then_its_replay_is_nonce_replay() {
+        let secret = SecretKey::generate();
+        let public = secret.public();
+        let path = "/api/v1/devices";
+        let nonces = NonceCache::new(Duration::from_secs(60));
+        let valid = sign_headers(&secret, "GET", path, b"", 1_000, &[9u8; 16]);
+        verify_headers(&public, &valid, "GET", path, b"", 1_000, &nonces)
+            .expect("the first valid request goes through");
+        let error = verify_headers(&public, &valid, "GET", path, b"", 1_000, &nonces)
+            .expect_err("the replay must fail");
+        assert!(
+            matches!(error, VerifyError::NonceReplay),
+            "the replay must be a nonce error, got {error:?}"
+        );
+    }
+
+    /// The replay hole R-2A-15 closes: a flood of wrong signatures under a
+    /// registered device's id must not evict that device's earlier valid
+    /// nonce — after the flood, the valid request's replay is still caught
+    /// as a replay. (With a per-signer cap of 2, two recorded junk entries
+    /// would have evicted it; the signature-first order records none.)
+    #[test]
+    fn a_junk_flood_cannot_evict_a_devices_live_nonce() {
+        let secret = SecretKey::generate();
+        let public = secret.public();
+        let path = "/api/v1/devices";
+        let nonces = NonceCache::with_caps(Duration::from_secs(60), 2, 3);
+        let valid = sign_headers(&secret, "GET", path, b"", 1_000, &[5u8; 16]);
+        verify_headers(&public, &valid, "GET", path, b"", 1_000, &nonces)
+            .expect("the device's request goes through");
+        for i in 0..20u64 {
+            let junk = tampered(sign_headers(
+                &secret,
+                "GET",
+                path,
+                b"",
+                1_000,
+                &[(i as u8 + 100); 16],
+            ));
+            let error = verify_headers(&public, &junk, "GET", path, b"", 1_000, &nonces)
+                .expect_err("a tampered signature must fail");
+            assert!(
+                matches!(error, VerifyError::Signature(_)),
+                "flood attempt {i} must be a signature error, got {error:?}"
+            );
+        }
+        let error = verify_headers(&public, &valid, "GET", path, b"", 1_000, &nonces)
+            .expect_err("the replayed valid request must fail");
+        assert!(
+            matches!(error, VerifyError::NonceReplay),
+            "the flood must not have evicted the live nonce, got {error:?}"
+        );
+    }
+}

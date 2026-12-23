@@ -35,17 +35,34 @@
 //! datagrams when the peer supports them — and
 //! [`ControllerSession::send_clipboard`] pushes one clipboard message per
 //! [`priority::LOW`] stream.
+//!
+//! [`connect_controller_addr`] is the same exchange without a ticket — the
+//! directory / LAN / short-id flow: the `Hello` carries the all-zero
+//! "no ticket" token and there is no expiry check. When the controlled
+//! side's ladder answers a `PasswordChallenge`, a supplied
+//! [`PasswordInput`] (a verification code or the fixed password) is proven
+//! round by round with a proof from [`crate::auth`] — at most
+//! [`PASSWORD_ATTEMPTS`] rounds, the mirror of the controlled side's bound;
+//! without one, the connect ends with [`ConnectError::PasswordRequired`] so
+//! the caller can ask its user and try again. The pin protection is the
+//! ticket path's, word for word: the remote's node id is checked against
+//! the pin store right after the (already authenticated) QUIC handshake and
+//! before anything is sent, so a directory that points at the wrong machine
+//! is refused with [`ConnectError::IdentityChanged`] and no proof is ever
+//! computed.
 
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use iroh::endpoint::{Connection, ReadError, ReadExactError, RecvStream, SendStream, WriteError};
-use iroh::{Endpoint, EndpointId};
-use tokio::sync::{broadcast, mpsc};
+use iroh::{Endpoint, EndpointAddr, EndpointId};
+use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, warn};
 
+use crate::auth::{compute_proof, proof_key};
 use crate::clock::{ClockSync, estimate_offset, monotonic_ns};
 use crate::pin::{PinCheck, PinError, PinStore};
 use crate::protocol::{
@@ -57,10 +74,17 @@ use crate::protocol::{
 };
 use crate::ticket::{Ticket, TicketError};
 use crate::transport::NodeEndpoint;
-use crate::transport::controlled::SessionError;
+use crate::transport::controlled::{SessionError, ZERO_TOKEN};
 use crate::transport::priority;
 
 /// How long [`connect_controller`] may spend on the dial and the handshake.
+/// The address path's challenge rounds spend Argon2id inside this bound
+/// (three rounds, about a second per derivation in a debug build under
+/// load), so there a wrong-code exchange can hit this 10 s before the
+/// controlled side's 15 s handshake bound and surface as
+/// [`ConnectError::Timeout`] where a release build returns
+/// `Rejected(Unauthorized)` — typed and hang-free either way (Task 5's
+/// review, S1).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long the controller waits for the remote to finish asking its user —
@@ -83,6 +107,14 @@ pub const MAX_PAYLOAD_LEN: u32 = 64 * 1024 * 1024;
 
 /// Unknown control messages skipped while waiting for the handshake reply.
 const MAX_UNKNOWN_REPLIES: u32 = 3;
+
+/// How many challenge rounds the controller answers on one connect — the
+/// mirror of the controlled side's
+/// [`MAX_PASSWORD_ATTEMPTS`](crate::transport::controlled::MAX_PASSWORD_ATTEMPTS):
+/// three chances cover the temporary code's salt, the fixed password's salt
+/// and one typo. A peer that keeps challenging past this bound is broken or
+/// hostile; the connect ends instead of computing forever.
+pub const PASSWORD_ATTEMPTS: u32 = 3;
 
 /// Queue capacity for both control directions (mirrors the controlled side).
 const CONTROL_QUEUE: usize = 64;
@@ -146,6 +178,60 @@ pub enum ConnectError {
     Pin(#[from] PinError),
     #[error("transport: {0}")]
     Transport(String),
+    #[error("the remote requires a verification code")]
+    PasswordRequired,
+}
+
+impl ConnectError {
+    /// Whether time can heal this failure, so the session supervisor may
+    /// retry it (ruling R-2A-22): only silence ([`ConnectError::Timeout`])
+    /// and a broken path ([`ConnectError::Transport`]) are transient. Every
+    /// other variant is an answer — from the peer (a refusal, a busy remote,
+    /// an expired ticket), from the user (a cancelled pin alert, an
+    /// unanswered prompt), or from a store (the pin file) — and an answer
+    /// does not change by being asked again every few seconds, so the
+    /// supervisor ends supervision with [`SessionEvent::GivenUp`] instead.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, ConnectError::Timeout | ConnectError::Transport(_))
+    }
+}
+
+/// The verification code the caller answers a `PasswordChallenge` with — a
+/// temporary code or the fixed access password. The code is a local secret
+/// (ruling R-2A-3: it reaches this function as an argument from the app,
+/// never from a file, a command line or the environment), so `Debug` is
+/// hand-written and prints `<redacted>`; `Display` is deliberately not
+/// implemented, and nothing here ever logs the value.
+pub struct PasswordInput(String);
+
+impl PasswordInput {
+    /// Wraps the code the caller collected from its user.
+    pub fn new(code: String) -> Self {
+        Self(code)
+    }
+
+    /// The code itself — for computing a proof and nothing else. Never log
+    /// it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Hand-written `Debug`: a derived one would print the code — a live
+/// secret — into any log line or error dump that ever carries it.
+impl std::fmt::Debug for PasswordInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PasswordInput").field(&"<redacted>").finish()
+    }
+}
+
+/// What the dial aims at: a ticket's address — the pairing flow, whose
+/// `Hello` carries the ticket's token and whose expiry the caller checked
+/// before dialing — or a directory / LAN / short-id address, which has no
+/// ticket: the all-zero `Hello` token and no expiry check.
+enum DialTarget<'a> {
+    Ticket(&'a Ticket),
+    Addr(&'a EndpointAddr),
 }
 
 /// What the controlled machine announced about itself in the handshake.
@@ -277,10 +363,11 @@ pub async fn connect_controller_within(
     }
     dial_and_handshake(
         node,
-        ticket,
+        DialTarget::Ticket(ticket),
         caps,
         permission,
         pins,
+        None,
         connect_timeout,
         authorize_wait,
         on_authorizing,
@@ -289,27 +376,116 @@ pub async fn connect_controller_within(
     .await
 }
 
-/// The dial, identity check, `Hello` exchange and the feature announcement
-/// that follows the `Hello`. The dial through the first reply share one
-/// deadline, taken before dialing; waiting out the remote's user prompt is
-/// bounded by `authorize_wait` on its own.
+/// Connects to a controlled machine by its address — the directory / LAN /
+/// short-id flow. There is no ticket here: no expiry check, and the
+/// `Hello`'s token is the all-zero "no ticket" token
+/// ([`ZERO_TOKEN`](crate::transport::controlled::ZERO_TOKEN)). When the
+/// controlled side's ladder answers a
+/// [`PasswordChallenge`](ControlMessage::PasswordChallenge), a supplied
+/// `password` is proven with a proof computed fresh for that challenge
+/// (at most [`PASSWORD_ATTEMPTS`] rounds); without one, the connect ends
+/// with [`ConnectError::PasswordRequired`] — the caller asks its user for
+/// the code and connects again, and nothing was computed or sent. An
+/// `Authorizing` reply (the controlled side's interactive prompt) reports
+/// through `on_authorizing` and waits as on the ticket path. The pin
+/// semantics are the ticket path's unchanged: with `pins`, the first visit
+/// records the remote's key (TOFU) and a changed key is refused with
+/// [`ConnectError::IdentityChanged`] before anything is sent — a directory
+/// that points at the wrong machine is stopped there. See
+/// [`connect_controller_addr_within`] for the bounds.
 #[allow(clippy::too_many_arguments)]
-async fn dial_and_handshake(
+pub async fn connect_controller_addr(
     node: &NodeEndpoint,
-    ticket: &Ticket,
+    addr: &EndpointAddr,
     caps: Capabilities,
     permission: u8,
     pins: Option<(&PinStore, &str)>,
+    password: Option<&PasswordInput>,
+    on_authorizing: impl FnOnce() + Send,
+    announce_features: u64,
+) -> Result<ControllerSession, ConnectError> {
+    connect_controller_addr_within(
+        node,
+        addr,
+        caps,
+        permission,
+        pins,
+        password,
+        on_authorizing,
+        CONNECT_TIMEOUT,
+        AUTHORIZE_WAIT,
+        announce_features,
+    )
+    .await
+}
+
+/// [`connect_controller_addr`] with the knobs tests inject, in the file's
+/// `_within` style: both bounds and `announce_features`, the flags this
+/// side sends in its `ControlMessage::Features` — the product entry points
+/// pass [`our_features`], tests pass chosen flags to see what each end
+/// makes of the other's announcement. `connect_timeout` covers the dial,
+/// opening the control stream, sending the `Hello`, the whole
+/// challenge/proof exchange (every [`PASSWORD_ATTEMPTS`] round included)
+/// and the first non-challenge reply — the handshake timeout bounds the
+/// whole exchange, exactly as on the ticket path. If that reply is
+/// `Authorizing`, `authorize_timeout` bounds the wait for the answer.
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_controller_addr_within(
+    node: &NodeEndpoint,
+    addr: &EndpointAddr,
+    caps: Capabilities,
+    permission: u8,
+    pins: Option<(&PinStore, &str)>,
+    password: Option<&PasswordInput>,
+    on_authorizing: impl FnOnce() + Send,
+    connect_timeout: Duration,
+    authorize_timeout: Duration,
+    announce_features: u64,
+) -> Result<ControllerSession, ConnectError> {
+    dial_and_handshake(
+        node,
+        DialTarget::Addr(addr),
+        caps,
+        permission,
+        pins,
+        password,
+        connect_timeout,
+        authorize_timeout,
+        on_authorizing,
+        announce_features,
+    )
+    .await
+}
+
+/// The dial, identity check, `Hello` exchange, the challenge rounds the
+/// ladder may run, and the feature announcement that follows the `Hello`.
+/// The dial through the first non-challenge reply share one deadline, taken
+/// before dialing; waiting out the remote's user prompt is bounded by
+/// `authorize_wait` on its own. The dial target decides the `Hello`'s token
+/// (the ticket's, or [`ZERO_TOKEN`] on the address path — which has no
+/// expiry check; the ticket caller checked it before dialing).
+#[allow(clippy::too_many_arguments)]
+async fn dial_and_handshake(
+    node: &NodeEndpoint,
+    target: DialTarget<'_>,
+    caps: Capabilities,
+    permission: u8,
+    pins: Option<(&PinStore, &str)>,
+    password: Option<&PasswordInput>,
     connect_timeout: Duration,
     authorize_wait: Duration,
     on_authorizing: impl FnOnce() + Send,
     announce_features: u64,
 ) -> Result<ControllerSession, ConnectError> {
+    let (dial_addr, token) = match target {
+        DialTarget::Ticket(ticket) => (ticket.addr.clone(), ticket.token),
+        DialTarget::Addr(addr) => (addr.clone(), ZERO_TOKEN),
+    };
     let deadline = tokio::time::Instant::now() + connect_timeout;
     let first = tokio::time::timeout_at(deadline, async {
         let conn = node
             .endpoint
-            .connect(ticket.addr.clone(), ALPN)
+            .connect(dial_addr, ALPN)
             .await
             .map_err(|e| ConnectError::Transport(e.to_string()))?;
 
@@ -336,7 +512,7 @@ async fn dial_and_handshake(
 
         let hello = ControlMessage::Hello {
             version: PROTOCOL_VERSION,
-            token: ticket.token,
+            token,
             capabilities: caps,
             permission,
         };
@@ -357,13 +533,48 @@ async fn dial_and_handshake(
             return Err(ConnectError::Transport(e.to_string()));
         }
 
-        match read_reply(&mut recv).await {
-            Ok(reply) => Ok((conn, send, recv, reply)),
-            Err(e) => {
-                conn.close(0u32.into(), b"");
-                Err(e)
+        // The ladder's first answer, with the challenge rounds in between: a
+        // `PasswordChallenge` is answered with a proof computed fresh for it
+        // (at most [`PASSWORD_ATTEMPTS`] rounds, the mirror of the controlled
+        // side's bound); anything else ends the handshake phase. All of it
+        // rides the dial deadline, so a peer that challenges forever cannot
+        // hold the connect.
+        let mut challenges = 0u32;
+        let reply = loop {
+            let msg = match read_reply(&mut recv).await {
+                Ok(reply) => reply,
+                Err(e) => {
+                    conn.close(0u32.into(), b"");
+                    return Err(e);
+                }
+            };
+            match msg {
+                ControlMessage::PasswordChallenge { salt, nonce } => {
+                    challenges += 1;
+                    if challenges > PASSWORD_ATTEMPTS {
+                        conn.close(0u32.into(), b"");
+                        return Err(ConnectError::Handshake(format!(
+                            "the remote sent more than {PASSWORD_ATTEMPTS} password challenges"
+                        )));
+                    }
+                    let Some(password) = password else {
+                        // No code was supplied: the caller must ask its user
+                        // for one and connect again. Close at once — nothing
+                        // was computed and no secret was ever sent.
+                        conn.close(0u32.into(), b"");
+                        return Err(ConnectError::PasswordRequired);
+                    };
+                    if let Err(e) =
+                        answer_challenge(password, &salt, &nonce, node, &conn, &mut send).await
+                    {
+                        conn.close(0u32.into(), b"");
+                        return Err(e);
+                    }
+                }
+                other => break other,
             }
-        }
+        };
+        Ok((conn, send, recv, reply))
     })
     .await;
     let (conn, send, mut recv, reply) = match first {
@@ -486,6 +697,46 @@ async fn dial_and_handshake(
         file_rx: tokio::sync::Mutex::new(file_rx),
         input_open: AtomicBool::new(false),
     })
+}
+
+/// Computes the answer to one `PasswordChallenge` and writes it: a fresh
+/// 16-byte client nonce from the crate's random source, the Argon2id key of
+/// the supplied code under the challenge's salt
+/// ([`proof_key`](crate::auth::proof_key)), and the HMAC proof over both
+/// nonces and both ends' node ids
+/// ([`compute_proof`](crate::auth::compute_proof) — this side adds no
+/// cryptography of its own, ruling R-2A-1). The proof is only ever computed
+/// against the outstanding challenge's nonce, so no answer of this session
+/// replays anywhere else.
+async fn answer_challenge(
+    password: &PasswordInput,
+    salt: &[u8; 16],
+    nonce: &[u8; 32],
+    node: &NodeEndpoint,
+    conn: &Connection,
+    send: &mut SendStream,
+) -> Result<(), ConnectError> {
+    let mut client_nonce = [0u8; 16];
+    getrandom::getrandom(&mut client_nonce).map_err(|e| {
+        ConnectError::Transport(format!("the proof nonce's random source failed: {e}"))
+    })?;
+    let key =
+        proof_key(password.expose(), salt).map_err(|e| ConnectError::Transport(e.to_string()))?;
+    let proof = compute_proof(
+        &key,
+        salt,
+        nonce,
+        &client_nonce,
+        &node.endpoint.id(),
+        &conn.remote_id(),
+    );
+    let answer = ControlMessage::PasswordProof {
+        client_nonce,
+        proof,
+    };
+    write_control(send, &answer)
+        .await
+        .map_err(|e| ConnectError::Transport(e.to_string()))
 }
 
 /// Reads the first decodable control message, skipping up to
@@ -1296,6 +1547,152 @@ impl ControllerSession {
     }
 }
 
+/// How long, after a session's connection dropped, the controlled side
+/// remembers the peer for a prompt-free reconnect (plan Task 13; design
+/// 7.2's resume window). The supervisor retries well inside this window, so
+/// a reconnect walks the authorization ladder's trusted arm instead of
+/// prompting. The controlled side counts it from the disconnect — not from
+/// the accept — so a long session that drops still reconnects silently.
+pub const RESUME_GRACE: Duration = Duration::from_secs(120);
+
+/// The supervisor's first retry delay.
+const BACKOFF_START: Duration = Duration::from_millis(500);
+/// The supervisor's retry delay ceiling.
+const BACKOFF_MAX: Duration = Duration::from_secs(5);
+/// A session that lived longer than this resets the retry delay to
+/// [`BACKOFF_START`]: a stable session's death is a fresh incident, not a
+/// continuation of whatever kept failing before it.
+const BACKOFF_RESET_AFTER: Duration = Duration::from_secs(30);
+
+/// What the session supervisor reports to its owner.
+pub enum SessionEvent {
+    /// A session is established — the first connect and every reconnect. The
+    /// session is boxed: with the file, sound and display state of plans 2B
+    /// and 2C on it, [`ControllerSession`] is several times the size of the
+    /// other variants, and the event only ever hands it over.
+    Connected(Box<ControllerSession>),
+    /// The connection dropped; the supervisor is retrying with backoff.
+    Down { reason: String },
+    /// Supervision ended terminally for a reason other than the owner's
+    /// shutdown: a first connect that never established a session, or —
+    /// after a session lived — a reconnect whose error is final
+    /// ([`ConnectError::is_transient`] is false). There is nothing to keep
+    /// retrying for; the owner surfaces the error and tears down.
+    GivenUp(ConnectError),
+}
+
+/// Keeps one controller session alive across connection losses: dials, hands
+/// the session out, waits for it to close, reports [`SessionEvent::Down`],
+/// waits a backoff (500 ms, doubling, capped at 5 s; a session that lived
+/// over 30 s resets it), dials again — until `shutdown` turns true, the
+/// event consumer goes away, or a connect fails finally
+/// ([`SessionEvent::GivenUp`]). Whatever a reconnect must do first
+/// (re-resolve the directory's address, say) belongs in the `connect`
+/// closure; the supervisor does not care.
+///
+/// After a session existed, only the errors time can heal are retried
+/// ([`ConnectError::is_transient`]: silence and a broken path) — while the
+/// network is down the retries simply fail, and once it is back the ladder
+/// decides (inside [`RESUME_GRACE`] the controlled side admits silently).
+/// Every other reconnect error is final and ends supervision with
+/// [`SessionEvent::GivenUp`]: a refusal, a busy remote, an unanswered
+/// consent prompt or a cancelled pin alert does not change by being asked
+/// again every few seconds, and re-asking a consent prompt teaches the
+/// controlled side to click it away (ruling R-2A-22, Task 13's review
+/// R-13-1).
+pub fn supervise_sessions<C, F>(
+    connect: C,
+    events: mpsc::Sender<SessionEvent>,
+    shutdown: watch::Receiver<bool>,
+) where
+    C: FnMut() -> F + Send + 'static,
+    F: Future<Output = Result<ControllerSession, ConnectError>> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut connect = connect;
+        let mut shutdown = shutdown;
+        let mut backoff = BACKOFF_START;
+        // Whether any session was ever established: a failed connect before
+        // the first one is terminal, a failed one after is retried while it
+        // is transient (ruling R-2A-22) and terminal otherwise.
+        let mut ever_connected = false;
+        if *shutdown.borrow_and_update() {
+            return;
+        }
+        loop {
+            match connect().await {
+                Ok(session) => {
+                    ever_connected = true;
+                    let started = std::time::Instant::now();
+                    // The supervisor keeps its own handle on the connection
+                    // (`Connection` is a clone of an Arc-backed handle) so it
+                    // can learn about the drop after the session itself moved
+                    // to the event consumer.
+                    let conn = session.conn.clone();
+                    if events
+                        .send(SessionEvent::Connected(Box::new(session)))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = conn.closed() => {
+                            if started.elapsed() > BACKOFF_RESET_AFTER {
+                                backoff = BACKOFF_START;
+                            } else {
+                                backoff = (backoff * 2).min(BACKOFF_MAX);
+                            }
+                            if events
+                                .send(SessionEvent::Down {
+                                    reason: "the connection closed".to_owned(),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        _ = shutdown.changed() => {
+                            if *shutdown.borrow_and_update() {
+                                return;
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    if !ever_connected || !error.is_transient() {
+                        // Terminal. Before the first session: nothing keeps
+                        // a stream window alive, so the owner surfaces the
+                        // connect error as before. After one: the error is
+                        // final (ruling R-2A-22) — an answer from the peer,
+                        // the user or a store does not change by being
+                        // asked again, and re-dialing it would re-pop
+                        // whatever modal produced it (the cancelled pin
+                        // alert, say) at the backoff rhythm. The owner
+                        // surfaces the error and tears down.
+                        let _ = events.send(SessionEvent::GivenUp(error)).await;
+                        return;
+                    }
+                    // A failed transient reconnect is silent: the owner
+                    // already saw `Down` and shows its switching state. The
+                    // backoff grows and the dial is tried again.
+                    backoff = (backoff * 2).min(BACKOFF_MAX);
+                }
+            }
+            // Retry delay; a shutdown ends the wait at once.
+            tokio::select! {
+                _ = tokio::time::sleep(backoff) => {}
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow_and_update() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// One received video frame: the decoded header plus the stream carrying the
 /// payload.
 #[derive(Debug)]
@@ -1582,5 +1979,41 @@ mod tests {
             .expect("the slowly delivered clipboard message never arrived")
             .expect("the clipboard queue closed");
         assert_eq!(got, msg);
+    }
+
+    /// Ruling R-2A-22: the supervisor retries only what time can heal. The
+    /// classification of every `ConnectError` variant is pinned here — a new
+    /// variant must decide its own class in `is_transient` and extend this
+    /// test.
+    #[test]
+    fn the_connect_error_classification_pins_every_variant() {
+        // Transient: silence and a broken path — time can heal both.
+        assert!(ConnectError::Timeout.is_transient());
+        assert!(ConnectError::Transport("cable pulled".into()).is_transient());
+        // Final: an answer from the peer, a user or a store.
+        assert!(!ConnectError::Ticket(TicketError::Prefix).is_transient());
+        assert!(!ConnectError::Expired.is_transient());
+        assert!(!ConnectError::Busy.is_transient());
+        for reason in [
+            RejectReason::BadToken,
+            RejectReason::Version,
+            RejectReason::Unauthorized,
+            RejectReason::Internal,
+            RejectReason::NoCommonCodec,
+        ] {
+            let error = ConnectError::Rejected(reason);
+            assert!(!error.is_transient(), "{error:?} must be final");
+        }
+        assert!(!ConnectError::Handshake("bad hello".into()).is_transient());
+        assert!(
+            !ConnectError::IdentityChanged {
+                pinned: "the-pinned-key".into(),
+                presented: "the-presented-key".into(),
+            }
+            .is_transient()
+        );
+        assert!(!ConnectError::AuthorizeTimeout.is_transient());
+        assert!(!ConnectError::Pin(PinError::Corrupt("bad pin file".into())).is_transient());
+        assert!(!ConnectError::PasswordRequired.is_transient());
     }
 }

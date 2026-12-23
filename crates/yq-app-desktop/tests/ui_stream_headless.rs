@@ -1043,21 +1043,21 @@ fn a_row_with_children_expands_and_center_action_carries_row_and_leaf_ids() {
             *actions.lock().unwrap(),
             vec![("window".to_string(), "fullscreen".to_string())],
         );
-        // 悬到没有子项的行（全屏行，index 4；声音行插进来后更多在 3、全屏
-        // 在 4）上把子列收了：一次只开一个。
-        move_to(&ui, row_centre(4));
+        // 悬到没有子项的行（全屏行；声音行与安全行都插进来后更多在 4、
+        // 全屏在 5）上把子列收了：一次只开一个。
+        move_to(&ui, row_centre(5));
         slint::platform::update_timers_and_animations();
         assert_eq!(ui.get_center_open_id().as_str(), "");
         // 无子项的行直接发 (行 id, "")。
         button(
             &ui,
-            row_centre(4),
+            row_centre(5),
             slint::language::PointerEventButton::Left,
             true,
         );
         button(
             &ui,
-            row_centre(4),
+            row_centre(5),
             slint::language::PointerEventButton::Left,
             false,
         );
@@ -1091,8 +1091,9 @@ fn pointer_and_wheel_over_the_open_menu_do_not_reach_the_capture() {
         ui.set_center_open_id("more".into());
         // 条件元素的重建要过一遍事件处理（真实循环每轮都做）。
         flush(&ui);
-        // 主列上（更多行；声音行插进来后在 index 3）：移动、按下、滚轮。
-        let on_panel = row_centre(3);
+        // 主列上（更多行；声音行与安全行都插进来后在 index 4）：移动、按
+        // 下、滚轮。
+        let on_panel = row_centre(4);
         move_to(&ui, on_panel);
         button(
             &ui,
@@ -1166,9 +1167,20 @@ fn center_items_follow_the_session_state() {
             .into_iter()
             .map(|item| item.id.to_string())
             .collect();
+        // 2C 在「窗口」之后加了「声音」行，2A 的 Task 11 在「窗口」与「更多」
+        // 之间加了「安全」行（外壳图标的次序：… window … security … more …；
+        // 声音排在两者之前）。
         assert_eq!(
             ids,
-            ["display", "window", "sound", "more", "fullscreen", "exit"]
+            [
+                "display",
+                "window",
+                "sound",
+                "security",
+                "more",
+                "fullscreen",
+                "exit"
+            ]
         );
 
         let items = center_items(&ui);
@@ -1183,12 +1195,26 @@ fn center_items_follow_the_session_state() {
         let leaf = window_leaf.row_data(0).unwrap();
         assert_eq!(leaf.label.as_str(), "全屏");
         assert_eq!(leaf.shortcut.as_str(), "Ctrl+Alt+F");
-        // 声音行（2C Task 8，在窗口与更多之间）：测试进程没有会话——对端没
-        // 宣布特性，行灰着、恢复策略的默认勾都在（装配本身归 session_audio）。
+        // 声音行（2C Task 8，在窗口之后、安全之前）：测试进程没有会话——
+        // 对端没宣布特性，行灰着、恢复策略的默认勾都在（装配本身归
+        // session_audio）。
         assert_eq!(items[2].id.as_str(), "sound");
         assert!(!items[2].enabled, "没有会话就没有对端特性：声音行灰着");
         assert_eq!(items[2].label.as_str(), "声音");
-        let more = &items[3].children;
+        // 安全行（Task 11）：已信任此设备（勾选态 = 窗口属性）+ 被控端身份
+        // （只读，note 是身份注记）。
+        let security = &items[3].children;
+        assert_eq!(security.row_count(), 2);
+        let trusted_leaf = security.row_data(0).unwrap();
+        assert_eq!(trusted_leaf.id.as_str(), "security-trusted");
+        assert_eq!(trusted_leaf.label.as_str(), "已信任此设备");
+        assert!(trusted_leaf.enabled);
+        assert!(!trusted_leaf.checked, "名单里没有对端时勾选态是关");
+        let identity_leaf = security.row_data(1).unwrap();
+        assert_eq!(identity_leaf.id.as_str(), "security-identity");
+        assert_eq!(identity_leaf.label.as_str(), "被控端身份");
+        assert!(!identity_leaf.enabled, "身份注记是只读叶：禁用（点不到）");
+        let more = &items[4].children;
         let checks: Vec<(String, bool)> = (0..more.row_count())
             .map(|index| {
                 let leaf = more.row_data(index).unwrap();
@@ -1207,27 +1233,39 @@ fn center_items_follow_the_session_state() {
                 ("file-transfer".to_string(), false),
             ]
         );
-        assert_eq!(items[4].shortcut.as_str(), "Ctrl+Alt+F");
-        assert!(items[5].danger, "退出远控 is the danger row");
-        assert_eq!(items[5].label.as_str(), "退出远控");
+        assert_eq!(items[5].shortcut.as_str(), "Ctrl+Alt+F");
+        assert!(items[6].danger, "退出远控 is the danger row");
+        assert_eq!(items[6].label.as_str(), "退出远控");
         // 文件传输的叶子（Task 10）：没有接线就没有可用位——灰着；接线后
         // 的亮起在产品里（授予 + 对端宣告，file_transfer.rs 的中心条目）。
         let file_leaf = more.row_data(more.row_count() - 1).unwrap();
         assert_eq!(file_leaf.label.as_str(), "文件传输");
         assert!(!file_leaf.enabled, "没接线时文件传输叶子不可用");
 
-        // 状态变，列表跟着变：全屏叶的文案翻转、勾选位翻转。
+        // 状态变，列表跟着变：全屏叶的文案翻转、勾选位翻转、安全行的勾选
+        // 态跟着名单窗口属性走。
         ui.set_fullscreen(true);
         ui.set_clipboard_on(false);
         ui.set_stats_shown(true);
         ui.set_relative(true);
+        ui.set_security_trusted(true);
+        ui.set_security_note("ab12cd34…ef78 · 身份已固定".into());
         let items = center_items(&ui);
         assert_eq!(
             items[1].children.row_data(0).unwrap().label.as_str(),
             "退出全屏"
         );
-        let checks: Vec<bool> = (0..items[3].children.row_count())
-            .map(|index| items[3].children.row_data(index).unwrap().checked)
+        assert!(
+            items[3].children.row_data(0).unwrap().checked,
+            "已信任此设备的勾选态跟着窗口属性"
+        );
+        assert_eq!(
+            items[3].children.row_data(1).unwrap().note.as_str(),
+            "ab12cd34…ef78 · 身份已固定",
+            "身份注记的 note 原样从窗口属性来"
+        );
+        let checks: Vec<bool> = (0..items[4].children.row_count())
+            .map(|index| items[4].children.row_data(index).unwrap().checked)
             .collect();
         assert_eq!(checks, [false, true, true, false, false, false]);
     });

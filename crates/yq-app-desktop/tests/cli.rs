@@ -1,6 +1,7 @@
 //! `Cli` 解析与选项转换：不实例化任何 Slint 组件，纯逻辑测试。
 
 use clap::Parser;
+use yq_app_desktop::controller::ConnectTarget;
 use yq_app_desktop::{AppError, Cli, Command, ControlledOpts, ControllerOpts};
 
 #[test]
@@ -53,7 +54,12 @@ fn controller_takes_the_ticket_positionally_and_requires_exactly_one_source() {
     assert!(!args.exit_after_first_frame);
     assert!(!args.ticket_stdin);
     let opts = ControllerOpts::try_from(expect_controller(cli.command)).unwrap();
-    assert_eq!(opts.ticket, "TICKET some-base64");
+    // Task 10：目标从单一票据文本换成枚举；命令行仍只产票据目标。
+    assert_eq!(
+        opts.target,
+        ConnectTarget::Ticket("TICKET some-base64".into())
+    );
+    assert!(!opts.in_process);
 
     // --ticket-stdin 时省略位置参数（转换层去读标准输入，这里不测读取本身，
     // 只测两头的校验）。都不给：转换层拒绝。
@@ -83,7 +89,7 @@ fn controller_flags_set_to_true_and_convert() {
         "--exit-after-first-frame",
     ]);
     let opts = ControllerOpts::try_from(expect_controller(cli.command)).unwrap();
-    assert_eq!(opts.ticket, "TICKET x");
+    assert_eq!(opts.target, ConnectTarget::Ticket("TICKET x".into()));
     assert!(opts.no_pin);
     assert!(opts.exit_after_first_frame);
 }

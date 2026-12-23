@@ -1,24 +1,245 @@
-// 设置 › 安全：占位卡片。2A 把参考 §3 的分组搬进来——「无人值守」
-// （加入设备列表、访问密码）与「远程协助本机」（验证方式、验证码更新）。
+// 设置 › 安全（计划 Task 11）：验证方式（auth_mode 三档）、验证码换新、
+// 访问密码与可信设备名单（参考 §3 的分组）。控件与色值只出自外壳的
+// theme.slint / widgets.slint（Card / CheckBox / SecondaryButton / LineEdit
+// / Theme）。属性与回调经 main_window.slint 转发进 Rust（settings_ui::
+// save_security / set_fixed_password / trust_current 等）。
+import { LineEdit, CheckBox } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { Card } from "widgets.slint";
+import { Card, SecondaryButton } from "widgets.slint";
+
+// 可信设备名单的一行：key 是名单的键（节点 id 的 JSON 串，移除回调的参
+// 数——信任按节点公钥记，不看短 ID），name 是授予时显示的名字，
+// permission 是「可控制 / 只读」。
+export struct TrustedDeviceItem {
+    key: string,
+    name: string,
+    permission: string,
+}
 
 export component SettingsSecurity inherits Rectangle {
+    // —— 验证方式（auth_mode 三布尔；变化即落盘，走 auth-mode-changed）——
+    in-out property <bool> auth-code;
+    in-out property <bool> auth-prompt;
+    in-out property <bool> auth-dual;
+    callback auth-mode-changed();
+    // —— 验证码更新三选（永不 / 每日 / 每次被控后；互斥由 Rust 钉）——
+    in-out property <bool> refresh-never;
+    in-out property <bool> refresh-daily;
+    in-out property <bool> refresh-after;
+    callback refresh-selected(int);
+    // —— 访问密码：两遍一致才能修改；「生成」一键填 16 字符 ——
+    in-out property <string> new-password;
+    in-out property <string> new-password-again;
+    callback change-password();
+    callback generate-password();
+    in property <string> password-status; // 修改结果 / 拒绝原因，空串不显示
+    // —— 可信设备名单（每行移除）——
+    in property <[TrustedDeviceItem]> trusted-devices;
+    callback untrust-device(string);
+
     background: transparent;
     VerticalLayout {
         padding: 24px;
+        spacing: 16px;
+
+        // 远程协助本机：验证方式与验证码更新（参考 §3 的「远程协助本机」组）。
         Card {
             vertical-stretch: 0;
             VerticalLayout {
                 padding: Theme.card-pad;
-                alignment: center;
+                spacing: 14px;
                 Text {
-                    text: "此分区在后续步骤补全";
-                    color: Theme.text-secondary;
+                    text: "远程协助本机";
+                    font-size: Theme.card-title-size;
+                    font-weight: 700;
+                    color: Theme.text-main;
+                }
+                Text {
+                    text: "他人连接这台机器时的验证方式与验证码更新";
                     font-size: Theme.body-size;
-                    horizontal-alignment: center;
+                    color: Theme.text-secondary;
+                }
+                CheckBox {
+                    checked <=> root.auth-code;
+                    text: "验证码连接：对方输入本机的验证码或访问密码";
+                    toggled => { root.auth-mode-changed(); }
+                }
+                CheckBox {
+                    checked <=> root.auth-prompt;
+                    text: "免密连接：名单外的对端弹窗询问";
+                    // 双重验证以弹窗为前提：免密关掉时双重一并关。
+                    toggled => {
+                        if (!self.checked) { root.auth-dual = false; }
+                        root.auth-mode-changed();
+                    }
+                }
+                CheckBox {
+                    checked <=> root.auth-dual;
+                    text: "双重验证：验证码答对后再弹窗确认";
+                    toggled => {
+                        if (self.checked) { root.auth-prompt = true; }
+                        root.auth-mode-changed();
+                    }
+                }
+                Text {
+                    text: "验证码更新";
+                    font-size: Theme.body-size;
+                    color: Theme.text-label;
+                }
+                HorizontalLayout {
+                    spacing: 24px;
+                    CheckBox {
+                        checked <=> root.refresh-never;
+                        text: "永不";
+                        toggled => { root.refresh-selected(0); }
+                    }
+                    CheckBox {
+                        checked <=> root.refresh-daily;
+                        text: "每日";
+                        toggled => { root.refresh-selected(1); }
+                    }
+                    CheckBox {
+                        checked <=> root.refresh-after;
+                        text: "每次被控后";
+                        toggled => { root.refresh-selected(2); }
+                    }
                 }
             }
         }
+
+        // 访问密码（R-2A-6：至少 12 个字符，或一键生成 16 个）。
+        Card {
+            vertical-stretch: 0;
+            VerticalLayout {
+                padding: Theme.card-pad;
+                spacing: 14px;
+                Text {
+                    text: "访问密码";
+                    font-size: Theme.card-title-size;
+                    font-weight: 700;
+                    color: Theme.text-main;
+                }
+                Text {
+                    text: "设置后，对方可以用它连接本机，不必每次问验证码";
+                    font-size: Theme.body-size;
+                    color: Theme.text-secondary;
+                }
+                VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "新密码";
+                        font-size: Theme.body-size;
+                        color: Theme.text-label;
+                    }
+                    Rectangle {
+                        height: Theme.control-height;
+                        LineEdit {
+                            width: 100%;
+                            height: 100%;
+                            text <=> root.new-password;
+                            input-type: InputType.password;
+                            placeholder-text: "至少 12 个字符，或点「生成」";
+                        }
+                    }
+                }
+                VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "再输一遍";
+                        font-size: Theme.body-size;
+                        color: Theme.text-label;
+                    }
+                    Rectangle {
+                        height: Theme.control-height;
+                        LineEdit {
+                            width: 100%;
+                            height: 100%;
+                            text <=> root.new-password-again;
+                            input-type: InputType.password;
+                            placeholder-text: "两遍一致才能修改";
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    SecondaryButton {
+                        text: "生成";
+                        clicked => { root.generate-password(); }
+                    }
+                    SecondaryButton {
+                        text: "修改";
+                        clicked => { root.change-password(); }
+                    }
+                }
+                // 拒绝原因的一行说明（与 Rust 侧的说明文案常量同一句）。
+                Text {
+                    text: "至少 12 个字符：短密码会在冒充的机器上被离线猜出来";
+                    font-size: Theme.small-size;
+                    color: Theme.text-secondary;
+                    wrap: word-wrap;
+                }
+                if root.password-status != "": Text {
+                    text: root.password-status;
+                    font-size: Theme.body-size;
+                    color: Theme.text-main;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        // 可信设备名单：名单里的设备连接本机时不再弹窗，每行可移除。
+        Card {
+            VerticalLayout {
+                padding: Theme.card-pad;
+                spacing: 14px;
+                Text {
+                    text: "加入设备列表，可通过设备列表远控";
+                    font-size: Theme.card-title-size;
+                    font-weight: 700;
+                    color: Theme.text-main;
+                }
+                Text {
+                    text: "名单里的设备连接这台机器时不再弹窗询问";
+                    font-size: Theme.body-size;
+                    color: Theme.text-secondary;
+                }
+                if root.trusted-devices.length == 0: Text {
+                    text: "还没有可信设备：在授权提示里勾选「信任此设备」";
+                    font-size: Theme.body-size;
+                    color: Theme.text-secondary;
+                }
+                for device in root.trusted-devices: Rectangle {
+                    height: 52px;
+                    background: transparent;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text {
+                                text: device.name;
+                                font-size: Theme.body-size;
+                                color: Theme.text-main;
+                            }
+                            Text {
+                                text: device.permission;
+                                font-size: Theme.small-size;
+                                color: Theme.text-secondary;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            SecondaryButton {
+                                text: "移除";
+                                clicked => { root.untrust-device(device.key); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle { background: transparent; vertical-stretch: 1; }
     }
 }

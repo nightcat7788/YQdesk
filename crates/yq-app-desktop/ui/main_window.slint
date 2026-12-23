@@ -10,9 +10,13 @@ import {
 } from "widgets.slint";
 import { SettingsMachine } from "settings_machine.slint";
 import { SettingsGeneral } from "settings_general.slint";
-import { SettingsSecurity } from "settings_security.slint";
+import { SettingsSecurity, TrustedDeviceItem } from "settings_security.slint";
 import { SettingsNetwork } from "settings_network.slint";
 import { SettingsAbout } from "settings_about.slint";
+
+// 可信设备名单的一行（Task 11，settings_security.slint 定义）：再从根文件
+// 导出，生成 API 里才有这个类型（Rust 侧的 ui.rs 要喂它）。
+export { TrustedDeviceItem }
 
 // 侧边栏「我的设备」里的一行。id 是稳定标识（本计划里本机是 "local"，
 // 9 位短 ID 由 2A 提供）；controlled 表示「这台设备正被本机控制」（本机是
@@ -62,6 +66,23 @@ export component MainWindow inherits Window {
     in property <string> prompt-text;
     in property <bool> trust-offered;
     in-out property <bool> trust-checked;
+    // —— 设置页的行与安全分区（Task 11；本机别名与网络两行是 Task 10 的
+    //    组件、接线归本任务）——
+    in-out property <string> machine-alias;      // "" = 用主机名
+    in-out property <string> server-url;         // "" = 未配置（裁决 R-2A-2）
+    in-out property <string> registration-code;  // 自托管服务器的注册码
+    in-out property <bool> lan-discovery;        // 局域网发现开关（2A Task 12）
+    in property <string> discovery-status;       // 宣告状态的一行说明（空串不显示）
+    in-out property <bool> security-auth-code;    // 验证码连接（auth_mode）
+    in-out property <bool> security-auth-prompt;  // 免密连接（auth_mode）
+    in-out property <bool> security-auth-dual;    // 双重验证（auth_mode）
+    in-out property <bool> security-refresh-never;   // 换新三选（互斥由 Rust 钉）
+    in-out property <bool> security-refresh-daily;
+    in-out property <bool> security-refresh-after;
+    in-out property <string> new-password;        // 访问密码的两遍输入（打点显示）
+    in-out property <string> new-password-again;
+    in property <string> password-status;         // 修改结果 / 拒绝原因，空串不显示
+    in property <[TrustedDeviceItem]> trusted-devices;
 
     callback select-page(string);
     callback select-device(string);
@@ -82,6 +103,15 @@ export component MainWindow inherits Window {
     callback allow-view();
     callback reject();
     callback trust-changed(bool);
+    // —— 设置页的保存与安全操作（Task 11）——
+    callback save-alias();
+    callback save-network();
+    callback lan-discovery-changed();
+    callback security-mode-changed();
+    callback security-refresh-selected(int);
+    callback change-password();
+    callback generate-password();
+    callback untrust-device(string);
 
     // —— brief 的接口表之外新增的两个窗口按钮（无边框窗口没有原生按钮，
     //    不接上窗口就关不了）：最小化与关闭。controlled.rs 里接窗口的
@@ -266,11 +296,11 @@ export component MainWindow inherits Window {
                                         color: Theme.text-main;
                                         vertical-alignment: center;
                                     }
-                                    // 2A 才接「允许被控」的现成逻辑；在那之前
-                                    // 禁用——不可点，而不是点了弹回来。
+                                    // Task 11 接上「允许被控」：开关可点，
+                                    // 接受门跟着走（回调镜像给 flow 的 watch）。
                                     ToggleSwitch {
                                         checked: root.allow-remote;
-                                        enabled: false;
+                                        enabled: true;
                                         toggled(_) => { root.toggle-allow-remote(); }
                                     }
                                 }
@@ -326,19 +356,19 @@ export component MainWindow inherits Window {
                                                 enabled: true;
                                                 clicked => { root.reveal-code(); }
                                             }
-                                            // 铅笔（设置固定验证码）：2A 提供；
-                                            // 本计划禁用。
+                                            // 铅笔（设置访问密码）：Task 11
+                                            // 接上——跳设置 › 安全。
                                             PencilIcon {
-                                                enabled: false;
+                                                enabled: true;
                                                 clicked => { root.edit-code(); }
                                             }
                                         }
                                     }
                                     SecondaryButton {
                                         text: "复制并分享";
-                                        // 2A：把 ID 和验证码复制到剪贴板。ID 和
-                                        // 验证码都是 2A 的数据，在那之前禁用。
-                                        enabled: false;
+                                        // Task 11 启用：把 ID 和验证码复制到
+                                        // 剪贴板（用户点击才复制）。
+                                        enabled: true;
                                         clicked => { root.copy-and-share(); }
                                     }
                                 }
@@ -791,10 +821,40 @@ export component MainWindow inherits Window {
                                 version: root.product-version;
                                 status: root.status;
                                 detail: root.detail;
+                                // 别名行（Task 10 的组件，Task 11 接进落盘）。
+                                machine-alias <=> root.machine-alias;
+                                save-alias() => { root.save-alias(); }
                             }
                             if root.settings-section == "general": SettingsGeneral { }
-                            if root.settings-section == "security": SettingsSecurity { }
-                            if root.settings-section == "network": SettingsNetwork { }
+                            if root.settings-section == "security": SettingsSecurity {
+                                // 安全分区（Task 11）：属性与回调经窗口转发
+                                // 进 Rust（settings_ui 的装配）。
+                                auth-code <=> root.security-auth-code;
+                                auth-prompt <=> root.security-auth-prompt;
+                                auth-dual <=> root.security-auth-dual;
+                                auth-mode-changed() => { root.security-mode-changed(); }
+                                refresh-never <=> root.security-refresh-never;
+                                refresh-daily <=> root.security-refresh-daily;
+                                refresh-after <=> root.security-refresh-after;
+                                refresh-selected(index) => { root.security-refresh-selected(index); }
+                                new-password <=> root.new-password;
+                                new-password-again <=> root.new-password-again;
+                                change-password() => { root.change-password(); }
+                                generate-password() => { root.generate-password(); }
+                                password-status: root.password-status;
+                                trusted-devices: root.trusted-devices;
+                                untrust-device(key) => { root.untrust-device(key); }
+                            }
+                            if root.settings-section == "network": SettingsNetwork {
+                                // 网络两行（Task 10 的组件，Task 11 接进落盘）；
+                                // 局域网发现开关与状态行（2A Task 12）。
+                                server-url <=> root.server-url;
+                                registration-code <=> root.registration-code;
+                                save-network() => { root.save-network(); }
+                                lan-discovery <=> root.lan-discovery;
+                                discovery-status: root.discovery-status;
+                                lan-discovery-changed() => { root.lan-discovery-changed(); }
+                            }
                             if root.settings-section == "about": SettingsAbout {
                                 product-name: "YQdesk";
                                 version: root.product-version;

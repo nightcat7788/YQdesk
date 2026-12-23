@@ -21,6 +21,12 @@ windows = { workspace = true, features = [
 serde_json.workspace = true
 # `short_id` 的签名里有 `iroh::EndpointId`（`yq-core` 不重导出 iroh）。
 iroh.workspace = true
+# 临时验证码的随机来源（Task 9 的内存生成）。
+getrandom.workspace = true
+# 票据行的二维码（Task 9）。
+qrcodegen.workspace = true
+# 无头 handoff 的 wgpu 设备申请（同步 await；Task 10 的注入点用）。
+pollster.workspace = true
 
 [build-dependencies]
 slint-build.workspace = true
@@ -28,6 +34,8 @@ slint-build.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 # 被控端装配的测试跑真回环会话（Task 11）：与 yq-core 自己的测试同款取法。
+# 无头会话测试（ui_controller_flow）用核心的假采集/编码/解码与假件；
+# 特性只在测试构建里合并。
 yq-core = { workspace = true, features = ["testutil"] }
 # 主窗口截图（ui_snapshots）把渲染结果写成 PNG。
 png = "0.18"
