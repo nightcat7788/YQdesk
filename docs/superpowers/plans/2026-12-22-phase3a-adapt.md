@@ -1,4 +1,5 @@
 # 第 3 步计划 A：弱网自适应（编码器参数化重建、StreamReport、接收端纪律、自适应 v2、恢复模式）实现计划
+> 勘误 2026-12-23：九个任务里的行号已对着合入了计划 2C 与 2B 的基线（`47f2421`）逐条复核并更正（R-3A-2）；三处说法随更正：`StreamReport` 排在当时的末尾变体之后、`ui_controller_flow.rs` 随计划 2A 的合入到来、半兆链路用 `Profile::capped_bps`。
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -10,23 +11,23 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-16-yqdesk-design.md`。直接依据：2.1 的 M1–M4、3.1/3.2（反目标）、4（约束）、7.3（"丢包恢复要冗余和重传并用""关键帧按需立刻发""流优先级"；渐进刷新是第 3 步调优项）、7.4（输入输出、分辨率档位原始/0.85/0.66/0.5、"稳定 2 秒后才升"、保守起步）、7.11（损伤链路）、第 8 节第 3 步行（本计划是其中"渐进刷新"与帧节奏两件，拥塞控制对比与冗余归计划 3C/3B）、10（留给实现者的决定）、12。共享的约束原文与第 2 步三 lane 之后的代码状态见 `.superpowers/sdd/2026-12-22-phase3-plan/brief.md`（本计划按其 §3.1–3.4 与 §4 的 3A 行执行）；计划 C 的输入见 `docs/bench/phase1c-results.md` 第五、六、七节。库事实引用 `facts-external.md`（§2 丢包检测参数归 3C 调，§4 `open_uni` 在对端流额度用尽时等待、§7 渐进刷新属性、§8 `set_priority` i32 高者先）。
 
-**执行位置：** 分支 `phase3a-adapt`，工作树 `.worktrees/p3a`，从第 2 步三 lane 合入后的基线切出（基线含 `ControlMessage` 的 2A/2B/2C 变体与 `features.rs` 的三个位）。任务合并 `--no-ff`，先评审后并；不推送。
+**执行位置：** 分支 `phase3a-adapt`，工作树 `.worktrees/p3a`，从第 2 步三 lane 合入后的基线切出（基线含 `ControlMessage` 的 2A/2B/2C 变体与 `features.rs` 的三个位；R-3A-1：Task 1–4 提前，从只合入了 2B 与 2C 的基线 `47f2421` 切出，Task 5 之前合入含 2A 的完整基线）。任务合并 `--no-ff`，先评审后并；不推送。
 
 ## Global Constraints
 
 计划 3B/3C 与本计划共享的 brief §1/§8 约束原样有效；以下是本计划逐字重述给实现者的：
 
-- **协议版本不变，仍是 2。** `ControlMessage` 只在末尾追加 `StreamReport(StreamReport)` 一个变体（合并序里排在 2C 的 `SetSpeakerMute` 之后）；不加字段、不改序号、不重排既有变体。`Debug` 的手写 impl 补一臂（逐臂手写的 impl 漏臂编不过）。27 字节帧头（`protocol/frame.rs`）冻结不动——Task 8 只去掉其中的 `expect`，布局与断言照旧。`StreamKind`、`features.rs` 本计划零改动（`FEATURE_FEC` 是 3B 的）。
+- **协议版本不变，仍是 2。** `ControlMessage` 只在末尾追加 `StreamReport(StreamReport)` 一个变体（排在当时的末尾变体之后——本道上现在是 `FileOpResult`（线上序号 28），`StreamReport` 成为第 30 个变体、线上序号 29；合入带着计划 2A 的基线之后，末尾变体是 `PasswordProof`（线上序号 30），`StreamReport` 的线上序号随之变为 31、它的快照重出一次（R-3A-1））；不加字段、不改序号、不重排既有变体。`Debug` 的手写 impl 补一臂（逐臂手写的 impl 漏臂编不过）。27 字节帧头（`protocol/frame.rs`）冻结不动——Task 8 只去掉其中的 `expect`，布局与断言照旧。`StreamKind`、`features.rs` 本计划零改动（`FEATURE_FEC` 是 3B 的）。
 - **快照只祝福一次。** `StreamReport` 的快照由 Task 2 以 `YQ_BLESS=1 cargo test -p yq-core --test protocol_snapshots` 生成一次，新文件 `tests/snapshots/stream_report_v1.bin` 的出现要在提交信息里报出；此后任何人不得再跑 `YQ_BLESS=1`。
-- **前缀解码兼容必须一直成立。** 只认识旧前缀的对端把未知变体解成 `ControlReadError::Unknown` 并跳过（`control.rs:206-236` 的既有路径）；Task 2 的前缀测试钉住"认识除 `StreamReport` 外全部变体的解码器"把它当 Unknown 跳过。
+- **前缀解码兼容必须一直成立。** 只认识旧前缀的对端把未知变体解成 `ControlReadError::Unknown` 并跳过（`ControlReadError`（control.rs:386-398）、`decode_control`（418-431）、`read_control`（438-448）的既有路径）；Task 2 的前缀测试钉住"认识除 `StreamReport` 外全部变体的解码器"把它当 Unknown 跳过。
 - **验证全部无头。** 没有任何任务开窗口、碰真 GPU 编码器、开音频设备、注入输入或改显示模式；需要真设备的一条 `#[ignore]` 测试加"需要什么、证明什么"的文档注释，进"留给正式测量的清单"。每条起管线的测试包 `tokio::time::timeout` 兜底，套件以 `--no-fail-fast` 跑。
 - **release-only 的界限。** 与机器快慢有关的数字断言（上屏占比、积压上界、间隔分布）一律 `#[cfg(not(debug_assertions))]`，由门禁的 release 步骤跑；debug 里同一测试只验证逻辑走向。在负载下失败的测试先单独重跑一次再动它；改测试让它通过的，是一次发现，要上报。
 - **`yq-core` 不依赖 `windows`、`slint`、`wgpu` 或任何 UI crate**；新代码不引 `std::os` 平台项；无 `unwrap`/`expect` 于网络与解析路径；`tracing` 不用 `println`；时间戳一律 `yq_core::clock::monotonic_ns()`（例外：`recv.rs` 既有的 `Instant` 等待测量，跟随现状）。
-- **单文件不超过 2000 行。** `media/send.rs`（1123 行）与 `media/recv.rs`（1121 行）只做加法且各自余量充足；v2 与恢复检测进新模块，不写进 `media/control.rs`（v1 原样保留）。
+- **单文件不超过 2000 行。** `media/send.rs`（1122 行）与 `media/recv.rs`（1121 行）只做加法且各自余量充足；v2 与恢复检测进新模块，不写进 `media/control.rs`（v1 原样保留）。
 - **注释语言随文件**：`yq-core` 的 `src/` 英文、`tests/` 随文件（`receiver_pipeline.rs` 中文注释跟随现状）、`yq-platform-windows/src/encoder.rs` 英文、`yq-app-desktop` 中文。每个公开项有说"为什么"的文档注释。
 - **车道纪律（brief §8）**：一个工作树一个写者；自己的 `CARGO_TARGET_DIR`；`--offline -j 6`；产品 crate clippy `-D warnings`；`cargo fmt --all` 后再提交；任务合并 `--no-ff` 且评审干净后进行；不按名杀进程；永不 push；用户的公网 IP 不进跟踪文件；日志带名字不带本地绝对路径。
 - **本计划不新增依赖、不改 `yq-bench` 的语义**（`SenderConfig` 字段类型变更迫使全部构造点的机械修正——合并基线上每个全字段字面量都要跟随，清单见文件结构第 3 条与 Task 5 Step 3 的 grep 清点；基准的 `--adapt v2`/`--fec`/`--cc delay` 旋钮归计划 3C，本计划只在收尾点名它们）。
-- **lane 触过的文件行号以合并基线为准**：Task 1/2/3/8 里 `platform.rs`、`protocol/control.rs`、`transport/controller.rs` 的行号会因 2A/2B/2C 合入而移动（验证记录：`write_control` 的 expect 基线 :243、2A 后 :268、2B 后 :378、2C 后 :320；`FrameStream` 与 `MinimalEncoder` 的行号同样后移）——按内容定位，不按行号。
+- **lane 触过的文件行号以合并基线为准**：Task 1/2/3/8 里 `platform.rs`、`protocol/control.rs`、`transport/controller.rs` 的行号会因 2A/2B/2C 合入而移动（验证记录 2026-12-23：在只合入了 2B 与 2C 的基线上，`write_control` 的 expect 在 control.rs:455、`FrameStream` 在 transport/controller.rs:1302、`MinimalEncoder` 在 platform.rs:299；合入 2A 之后再移）——按内容定位，不按行号。
 
 ## Review Focus
 
@@ -50,7 +51,7 @@
 - **自适应 v2**：纯逻辑 `media/adapt.rs`（容量 EWMA、三份报告后才发布、码率先行、档位表与爬升、下砍与排空、1200/800/500 的缩放档、重建预算与回答回路）；`tests/adapt_sim.rs` 的模型链路仿真；接线 `SenderConfig.adapt` → `AdaptMode { Off, V1, V2 }`（默认 Off，`From<bool>` 保 v1 兼容），v2 的重建回答经既有请求槽回流。
 - **恢复模式与静止画面**：`media/recovery.rs` 的风暴检测（2 秒内 ≥ 3 次请求起回合、末次请求 2 秒后收场）；回合内一次性半码率重建（v2 减半目标、v1/off 减半构造码率，地板 500 kbps），渐进刷新杠杆只在 `SenderConfig.intra_refresh`（默认 false）且编码器声称支持时启用；关键帧后的 P 帧扣压（只在见过 `StreamReport` 后武装，上界 2 个关键帧时限）；接收端冻结计量的"发送端静止"门。
 - **计划 C 的三个旧问题**：`write_control` 的 `expect`、`FrameHeader::encode` 的 `expect`（各换成与 `write_input` 同立场的 warn 处理）、`run_input` 的两个无时限读（帧体读上界 + 数据报读的停止观察）。
-- **应用与收尾**：`yq-app-desktop` 的 `SenderConfig` 全字段字面量随类型变更机械跟随（Task 5；`controlled.rs` 三处 + `ui_controller_flow.rs` 两处），Task 9 加"默认关"的断言测试并为 3C 的基准点名旋钮清单。
+- **应用与收尾**：`yq-app-desktop` 的 `SenderConfig` 全字段字面量随类型变更机械跟随（Task 5；合入基线上 `controlled.rs` 三处 + `ui_controller_flow.rs` 两处——本道现在只有前者的两处，其余随 2A 的合入到来），Task 9 加"默认关"的断言测试并为 3C 的基准点名旋钮清单。
 
 不做的（brief §3.5–3.8 与 §6 已划给别的计划或欠账，此处列明归属）：
 
@@ -112,11 +113,13 @@ crates/
   yq-app-desktop/
     src/controlled.rs                 改（共享，机械 + Task 9 的钉测试）：全部 `SenderConfig`
                                       全字段字面量随类型变更各改 2 行（`adapt: AdaptMode::Off,`
-                                      + `intra_refresh: false,`）——合并基线上三处：`stream()`、
-                                      2A 合入的连接流程、2C 合入的 `switch_display` 重建
-                                      （行号以基线 grep 为准）；文件测试模块"默认关"一条
+                                      + `intra_refresh: false,`）——本道上两处：
+                                      `controlled.rs:605`（`stream()`，`adapt: false` 在 610）与
+                                      `controlled.rs:1545`（`switch_display`，`adapt: false` 在 1550）；
+                                      第三处（连接流程）随计划 2A 的合入到来；文件测试模块"默认关"一条
     tests/ui_controller_flow.rs       改（共享，机械）：两处全字段字面量同改 2 行
                                       （2A 的测试文件，brief §4 3A 行之外——类型变更迫使构造点跟随）
+                                      （本工作树尚无此文件——它随计划 2A 的合入到来；Task 5 在合入基线之后执行，届时此条成立）
   yq-bench/
     src/controlled.rs                 改（共享，机械 2 行）：`adapt: false,` → `adapt: AdaptMode::Off,`
                                       + 加 `intra_refresh: false,`（类型变更的编译修正，语义零变化；
@@ -132,7 +135,7 @@ crates/
 2. `protocol/mod.rs`：`pub use control::{…}` 列表加 `StreamReport` 一词。
 3. `platform.rs`：文件末尾（`Clipboard` 的 impl 之后、`#[cfg(test)]` 之前）追加 `ScaleTier`（约 35 行）、`EncoderCapabilities`（约 15 行）、trait 内 3 个默认方法（约 40 行含文档）。既有 trait 方法与 impl 块零改动。
 4. `media/mod.rs`：`pub mod adapt;`、`pub mod recovery;` 两行（字母序插入）。
-5. `yq-app-desktop/src/controlled.rs` 与 `yq-app-desktop/tests/ui_controller_flow.rs`：合并基线上共五处 `SenderConfig` **全字段字面量**（`stream()` 一处、2A 合入的连接流程一处、2C 合入的 `switch_display` 重建一处、`ui_controller_flow.rs` 两处）——`AdaptMode` 字段类型 + 新字段 `intra_refresh` 使每一处都编译不过（`adapt: false` 的类型错 + 缺字段的 E0063），每处同改 2 行（`adapt: AdaptMode::Off,` + `intra_refresh: false,`）；`controlled.rs` 文件测试模块的"默认关"断言测试仍归 Task 9。
+5. `yq-app-desktop/src/controlled.rs` 与 `yq-app-desktop/tests/ui_controller_flow.rs`：本道上 `controlled.rs` 有两处 `SenderConfig` **全字段字面量**——`controlled.rs:605`（`stream()`，`adapt: false` 在 610）与 `controlled.rs:1545`（`switch_display`，`adapt: false` 在 1550）；第三处（连接流程）随计划 2A 的合入到来，`ui_controller_flow.rs` 的两处同随它到来（本工作树尚无此文件——它随计划 2A 的合入到来；Task 5 在合入基线之后执行，届时此条成立）——`AdaptMode` 字段类型 + 新字段 `intra_refresh` 使每一处都编译不过（`adapt: false` 的类型错 + 缺字段的 E0063），每处同改 2 行（`adapt: AdaptMode::Off,` + `intra_refresh: false,`）；`controlled.rs` 文件测试模块的"默认关"断言测试仍归 Task 9。
 6. `yq-bench` 的两处全字段字面量（`controlled.rs:423`、`weaknet.rs:607`）各改 2 行（见上）。`--adapt` 的行为映射 `bool→AdaptMode` 由 `From<bool>` 固定（true→V1、false→Off），`--adapt v2` 的旗标解析是 3C 的事。此项偏离了"yq-bench 归 3C"（及 `ui_controller_flow.rs` 不在所有权表任何一行）的所有权规则，理由是门禁第 2 步对四个产品 crate 带 `--all-targets` 跑 clippy——workspace 必须从 Task 5 的提交起就保持编译；改动只限字面量行。
 7. `tests/protocol_snapshots.rs`、`tests/protocol_compat.rs`、`tests/parse_fuzz.rs`：3A 各加自己的消息与测试；`StreamReport` 的快照由 3A 祝福一次（`YQ_BLESS=1` 恰好一次）。
 
@@ -218,7 +221,7 @@ fn capabilities(&self) -> EncoderCapabilities { EncoderCapabilities::default() }
 
 - [ ] **Step 1: 写失败的测试**（`platform.rs` 的 `#[cfg(test)]` 内）：
   - `scaled_sizes_floor_to_even_and_clamp_at_two`：`(1920,1080)` 在四档上分别得 `(1920,1080)`、`(1632,918)`、`(1266,712)`、`(960,540)`；`(3,3)` @ S50 → `(2,2)`。
-  - `the_default_encoder_claims_nothing_and_refuses_scaled_rebuilds`：`MinimalEncoder`（platform.rs:251）的 `capabilities()` 全 false；`rebuild_scaled(2000, ScaleTier::S85)` 是 `Unsupported`；`set_intra_refresh(Some(60))` 是 `Ok(false)`。
+  - `the_default_encoder_claims_nothing_and_refuses_scaled_rebuilds`：`MinimalEncoder`（platform.rs:299，`#[cfg(test)]` 模块内）的 `capabilities()` 全 false；`rebuild_scaled(2000, ScaleTier::S85)` 是 `Unsupported`；`set_intra_refresh(Some(60))` 是 `Ok(false)`。
   - `a_full_scale_rebuild_delegates_to_rebuild_at`：一个只覆写 `rebuild_at` 的测试编码器，`rebuild_scaled(k, Full)` 记到它头上。
 - [ ] **Step 2: 跑红**：`cargo test -p yq-core --lib platform` 报类型不存在。
 - [ ] **Step 3: 实现** `platform.rs` 的三个类型与方法（按上述签名；`ScaleTier::scaled` 的算术见测试值）。
@@ -242,7 +245,7 @@ fn capabilities(&self) -> EncoderCapabilities { EncoderCapabilities::default() }
 - Modify（共享）: `crates/yq-core/tests/protocol_snapshots.rs`、`crates/yq-core/tests/protocol_compat.rs`、`crates/yq-core/tests/parse_fuzz.rs`
 
 **Interfaces:**
-- Consumes: `wire::{encode, decode}` 与 `CONTROL_MAX_LEN` 的既有纪律（control.rs:206-236 的 Unknown/TooLarge 路径零改动）；手写 `Debug` impl（control.rs:118-172）。
+- Consumes: `wire::{encode, decode}` 与 `CONTROL_MAX_LEN` 的既有纪律（`ControlReadError`（control.rs:386-398）、`decode_control`（418-431）、`read_control`（438-448）零改动）；手写 `Debug` impl（control.rs:230-384）。
 - Produces（`yq_core::protocol`，经 mod.rs re-export）:
 
 ```rust
@@ -264,7 +267,7 @@ pub struct StreamReport {
     pub parity_bytes: u64,
 }
 
-// ControlMessage 末尾追加（排在 SetSpeakerMute 之后）：
+// ControlMessage 末尾追加（排在当时的末尾变体之后——本道上现在是 `FileOpResult`（线上序号 28），`StreamReport` 成为第 30 个变体、线上序号 29；合入带着计划 2A 的基线之后，末尾变体是 `PasswordProof`（线上序号 30），`StreamReport` 的线上序号随之变为 31、它的快照重出一次（R-3A-1））：
 /// 接收端的流级账目，与每份 ReceiverReport 同拍发送。旧对端按 Unknown 跳过。
 StreamReport(StreamReport),
 ```
@@ -272,9 +275,9 @@ StreamReport(StreamReport),
 - `Debug` impl 补一臂：`Self::StreamReport(report) => f.debug_tuple("StreamReport").field(report).finish(),`（无密，照 derive 形状）。
 
 - [ ] **Step 1: 写失败的测试**：
-  - `tests/protocol_compat.rs`：`a_stream_report_round_trips`（`encode_control` → `decode_control` 恒等，六个字段非零值）；`a_decoder_that_knows_everything_but_the_stream_report_skips_it`（把文件里既有的 `PrefixOnlyControl` 前缀枚举扩到 `SetSpeakerMute` 为止——即"3A 之前的完整变体集"，喂一帧 `StreamReport` → `Err(ControlReadError::Unknown)`）。
+  - `tests/protocol_compat.rs`：`a_stream_report_round_trips`（`encode_control` → `decode_control` 恒等，六个字段非零值）；`a_decoder_that_knows_everything_but_the_stream_report_skips_it`（把文件里既有的 `PrefixOnlyControl` 前缀枚举扩到当时的末尾变体为止（本道上是 `FileOpResult`，含计划 2B 的十个文件变体，线上 19–28）——即"3A 之前的完整变体集"，喂一帧 `StreamReport` → `Err(ControlReadError::Unknown)`）。
   - `tests/parse_fuzz.rs`：`decode_control` 的诚实消息清单（与 `ReceiverReport` 同一处）加一个 `ControlMessage::StreamReport(StreamReport { … 非零值 … })` 案例，随既有变异规则跑。
-  - `tests/protocol_snapshots.rs`：cases 数组加 `("stream_report_v1.bin", ControlMessage::StreamReport(StreamReport { completed_bytes: 1_234_567, late_holed: 3, late_starved: 11, last_keyframe_seq: 900, fec_recovered: 0, parity_bytes: 0 }))`。
+  - `tests/protocol_snapshots.rs`：cases 数组加 `("stream_report_v1.bin", ControlMessage::StreamReport(StreamReport { completed_bytes: 1_234_567, late_holed: 3, late_starved: 11, last_keyframe_seq: 900, fec_recovered: 0, parity_bytes: 0 }))`。cases 是定长数组 `[(&str, ControlMessage); 24]`（约 :61），加这一例时数组长度要一起改。
 - [ ] **Step 2: 跑红**：`cargo test -p yq-core --test protocol_compat` 编译失败（变体不存在）。
 - [ ] **Step 3: 实现**：`control.rs` 的 struct + 变体 + Debug 臂；`mod.rs` 的 re-export 加 `StreamReport`。
 - [ ] **Step 4: 跑绿 + 祝福一次**：`YQ_BLESS=1 cargo test -p yq-core --test protocol_snapshots` 一次（新文件 `tests/snapshots/stream_report_v1.bin` 出现，提交信息里报出）；随后不带 env 的 `cargo test -p yq-core --test protocol_snapshots --test protocol_compat --test parse_fuzz` 全绿。此后不再跑 `YQ_BLESS=1`。
@@ -289,7 +292,7 @@ StreamReport(StreamReport),
 - Modify: `crates/yq-core/tests/receiver_pipeline.rs`
 
 **Interfaces:**
-- Consumes: `FrameStream { header, recv }`（transport/controller.rs:1205-1208，公开字段）；`MAX_PAYLOAD_LEN`（`crate::transport::controller::MAX_PAYLOAD_LEN`，controller.rs:79 的 pub const 定义，recv.rs 直接 use 该路径）；`StreamReport`/`ControlMessage`（Task 2）；`KEYFRAME_REQUEST_FLOOR`/`KEYFRAME_RETRY`（recv.rs:116,120）；`LatestSlot`、`break_sync`/`resync`/`awaiting`（recv.rs:305-393）。
+- Consumes: `FrameStream { header, recv }`（transport/controller.rs:1302-1305，公开字段）；`MAX_PAYLOAD_LEN`（`crate::transport::controller::MAX_PAYLOAD_LEN`，controller.rs:82 的 pub const 定义，recv.rs 直接 use 该路径）；`StreamReport`/`ControlMessage`（Task 2）；`KEYFRAME_REQUEST_FLOOR`/`KEYFRAME_RETRY`（recv.rs:116,120）；`LatestSlot`、`break_sync`/`resync`/`awaiting`（recv.rs:305-393）。
 - Produces（`media/recv.rs` 内）:
 
 ```rust
@@ -302,7 +305,7 @@ const KEYFRAME_RETRY_MAX: Duration = Duration::from_millis(1600);
 //   completed_bytes —— 完整收齐的帧的 payload_len 合计（read_task 成功臂累加）
 //   late_holed、late_starved —— 截止弃帧的两类
 
-// read_task 改造：MAX_PAYLOAD_LEN 预检（照 controller.rs:1218 的第二道防线）
+// read_task 改造：MAX_PAYLOAD_LEN 预检（照 controller.rs:1315-1320 的第二道防线）
 // 后分配 payload；逐段 recv.read(&mut buf) 累计 read_bytes 到 deadline
 // （timeout_at）；结束时的映射与今天 read_payload 逐分支一致：
 //   完整 → Ok：completed_bytes += payload_len，进 complete 槽（evicted → break_sync，照旧）
@@ -488,7 +491,7 @@ const SCALE_STEPS: [(u32, ScaleTier); 3] =
 
 **Files:**
 - Modify: `crates/yq-core/src/media/send.rs`
-- Modify（共享，机械）: `crates/yq-core/tests/adaptation.rs`（1 处）、`crates/yq-bench/src/controlled.rs:415-425`、`crates/yq-bench/src/weaknet.rs:602-611`（各 2 行）、`crates/yq-app-desktop/src/controlled.rs`（三处全字段字面量，各 2 行）、`crates/yq-app-desktop/tests/ui_controller_flow.rs:378 与 :513`（两处，各 2 行）——完整清单与兜底 grep 见 Step 3
+- Modify（共享，机械）: `crates/yq-core/tests/adaptation.rs`（1 处）、`crates/yq-bench/src/controlled.rs:415-425`、`crates/yq-bench/src/weaknet.rs:602-611`（各 2 行）、`crates/yq-app-desktop/src/controlled.rs`（三处全字段字面量，各 2 行）、`crates/yq-app-desktop/tests/ui_controller_flow.rs:378 与 :513`（两处，各 2 行）（本工作树尚无此文件——它随计划 2A 的合入到来；Task 5 在合入基线之后执行，届时此条成立）——完整清单与兜底 grep 见 Step 3
 - Create: `crates/yq-core/tests/adapt_v2.rs`
 
 **Interfaces:**
@@ -515,7 +518,7 @@ impl From<bool> for AdaptMode { /* true → V1, false → Off */ }
 //   caps_scaled: AtomicBool   // 能力发布：run_sender 在 spawn encode_loop 之前读一次
 //                             //   encoder.capabilities()（与 Task 7 的 caps_intra_refresh
 //                             //   同一次读；局部值先于 pipeline 装入 Arc 使用）
-// V2 构造（run_sender :449-456 的 then 块）：
+// V2 构造（run_sender :408-414 的 then 块）：
 //   AdaptConfig { bitrate_kbps: cfg.bitrate_kbps, scaled_rebuild: caps 局部读数.scaled_rebuild }
 //   ——AdaptConfig.scaled_rebuild 的唯一来源就是这次读；不接线的 v2 档位永远到不了 S66/S50
 // SenderSnapshot：
@@ -539,21 +542,21 @@ impl From<bool> for AdaptMode { /* true → V1, false → Off */ }
 - 测试读的量：`SenderSnapshot { adapt_view, stats, … }`、`ReceiverSnapshot`（decoder/presented）、测试编码器的请求账本。
 
 - [ ] **Step 1: 写失败的测试**（`tests/adapt_v2.rs`；测试文件内定义 `PadsNotFollowsEncoder`——照 `tests/adaptation.rs:61-110` 的 `RecordingEncoder` 形状：`set_bitrate_kbps → Ok(false)`、`rebuild_scaled(kbps, tier) → Ok(())` 且记录 `(kbps, tier)`、下一帧 keyframe、tier ≠ Full 时帧的 width/height 报缩放值；`capabilities()` 可配置（默认 `scaled_rebuild: true` 供 Task 6 的缩放档测试，`intra_refresh` 可配置供 Task 7；一个 `scaled_rebuild: false` 的构造变体给"恒 Full"的钉子用）；链路助手照 `adaptation.rs:121-159` 的 `stream_on`）：
-  - `v2_survives_a_half_rate_link`：`connected_pair_on(Profile::capped(4.0, 7))`，60 fps 源、每帧 33 KB、构造 8000：12 秒内 rebuilds ≥ 1 且首次 rebuild 的码率 ≤ 4000；release 断言：稳定窗后上屏占比 ≥ 0.9、最坏积压 ≤ 12。
+  - `v2_survives_a_half_rate_link`：`connected_pair_on(Profile::capped(4, 7))`，60 fps 源、每帧 33 KB、构造 8000：12 秒内 rebuilds ≥ 1 且首次 rebuild 的码率 ≤ 4000；release 断言：稳定窗后上屏占比 ≥ 0.9、最坏积压 ≤ 12。
   - `v2_on_a_clean_loopback_never_cuts`：干净对：cuts == 0 且 rebuilds == 0（到顶那一爬是纯帧率档变，不花重建；Task 6 会断言 cap 30 → 0 那一步）。
   - `the_rebuild_answer_reaches_the_controller`：`rebuild_scaled` 返回 `Err` 的编码器：10 秒内 rebuilds 尝试 ≤ 2（5 秒冷却生效），且码率目标仍在下降（砍不因被拒而停）。
   - `an_old_receiver_without_stream_reports_still_cuts`：不起 `run_receiver`，手动控制流只回 `ReceiverReport`（照 `tests/common/mod.rs` 的写法）：积压 spell 触发砍（adapt_view.cuts ≥ 1），落点按半砍。
-  - `v1_keeps_its_existing_law`：`AdaptMode::V1` + 干净对：与 `adaptation.rs::a_clean_link_is_left_alone` 同断言（cuts/probes/rebuilds == 0）——模式枚举没改 v1 的行为。
+  - `v1_keeps_its_existing_law`：`AdaptMode::V1` + 干净对：与 `adaptation.rs::a_clean_link_is_left_alone` 同断言（cuts/probes/rebuilds == 0）——模式枚举没改 v1 的行为。照抄它断言的测试要连同 `#[cfg(not(debug_assertions))]` 的门一起继承——原测试就在这门下（`tests/adaptation.rs:626`，门在 :624）。
   - `without_adapt_nothing_is_asked`：`AdaptMode::Off`：快照 `adapt_view` 为 Default、编码器零请求（`without_the_controller_nothing_is_asked_of_the_encoder` 的对偶）。
 - [ ] **Step 2: 跑红**：`cargo test -p yq-core --test adapt_v2` 编译失败（AdaptMode 不存在）。
 - [ ] **Step 3: 实现** `send.rs`（按上述 Interfaces）+ 全部受类型变更影响的构造点——先在合并基线上 `grep -rn "SenderConfig {" crates/` 清点一遍，凡不带 `..SenderConfig::default()` 的**全字段字面量**都要跟随（今天已知的全部）：
   - `crates/yq-core/tests/adaptation.rs:147` 的 `adapt,` 改 `adapt: AdaptMode::from(adapt),`；
   - `crates/yq-bench/src/controlled.rs:423` 的 `adapt: false,` 改 `adapt: AdaptMode::Off,`，其后加一行 `intra_refresh: false,`；
   - `crates/yq-bench/src/weaknet.rs:607` 的 `adapt: opts.adapt,` 改 `adapt: AdaptMode::from(opts.adapt),`，其后加一行 `intra_refresh: false,`；
-  - `crates/yq-app-desktop/src/controlled.rs` 的全部 `SenderConfig` 字面量（基线上的 `stream()` 一处 + 2A 合入的连接流程一处 + 2C 合入的 `switch_display` 重建一处——行号以实际基线 grep 为准）各改 `adapt: AdaptMode::Off,` 并加 `intra_refresh: false,`；
+  - `crates/yq-app-desktop/src/controlled.rs` 的全部 `SenderConfig` 字面量（本道上两处：`controlled.rs:605`（`stream()`，`adapt: false` 在 610）与 `controlled.rs:1545`（`switch_display`，`adapt: false` 在 1550）；第三处（连接流程）随计划 2A 的合入到来）各改 `adapt: AdaptMode::Off,` 并加 `intra_refresh: false,`；
   - `crates/yq-app-desktop/tests/ui_controller_flow.rs` 的两处字面量同改（此文件在 brief §4 3A 行之外，属"需要改动的共享文件"：类型变更迫使构造点跟随，改动只限这两行字面量）。
 
-  应用侧的"默认关"断言测试仍归 Task 9。`send.rs` 内部的机械跟随（每个都是编译错误，都在本步处理）：`capture_loop` 的 `adapt: bool` 参数（:619-624，调用点 :431）换成 `AdaptMode` 判断；`cfg.adapt.then(…)` 两处（:449-456 的 `Controller::new` 与 :485-490 的 adapt 任务 spawn）按模式分派（`Controllers` 枚举见 Interfaces）；`if cfg.adapt && cfg.max_fps != 0` 的警告（:363）改为 `cfg.adapt != AdaptMode::Off`；`stats_task` 的 `bitrate_kbps: u32` 参数换成 `cfg: SenderConfig`（调用点 :484-489 随改；无控制器的目标回退用 `cfg.bitrate_kbps`）；`stats_task` 读视图处对新 `Controllers` 枚举 match（V1 → `control::ControlView`，V2 → `AdaptView` 进 `adapt_view`）；V1 臂写 `rebuild_request` 时补 `ScaleTier::Full`；`SenderSnapshot::default()` 补 `adapt_view: AdaptView::default()`（`held_frames` 是 Task 7 的字段，此处不动）。
+  应用侧的"默认关"断言测试仍归 Task 9。`send.rs` 内部的机械跟随（每个都是编译错误，都在本步处理）：`capture_loop` 的 `adapt: bool` 参数（:619-624，调用点 :431）换成 `AdaptMode` 判断；`cfg.adapt.then(…)` 两处（send.rs:408-414 的 `Controller::new` 与 send.rs:477-483 的 adapt 任务 spawn）按模式分派（`Controllers` 枚举见 Interfaces）；`if cfg.adapt && cfg.max_fps != 0` 的警告（:363）改为 `cfg.adapt != AdaptMode::Off`；`stats_task` 的 `bitrate_kbps: u32` 参数换成 `cfg: SenderConfig`（调用点 :484-489 随改；无控制器的目标回退用 `cfg.bitrate_kbps`）；`stats_task` 读视图处对新 `Controllers` 枚举 match（V1 → `control::ControlView`，V2 → `AdaptView` 进 `adapt_view`）；V1 臂写 `rebuild_request` 时补 `ScaleTier::Full`；`SenderSnapshot::default()` 补 `adapt_view: AdaptView::default()`（`held_frames` 是 Task 7 的字段，此处不动）。
 - [ ] **Step 4: 跑绿**：`cargo test -p yq-core --test adapt_v2 --test adaptation --test sender_pipeline`；`cargo test -p yq-bench`（编译与既有测试；bench 语义零变化）。
 - [ ] **Step 5: 门禁 + Commit**：`feat(core): wire adaptation v2 into the sender (AdaptMode, capacity, rebuild answers)`。
 
@@ -564,6 +567,7 @@ impl From<bool> for AdaptMode { /* true → V1, false → Off */ }
 **Files:**
 - Modify: `crates/yq-core/src/media/send.rs`（仅 V2 臂的爬升应用——若 Task 5 已带出则零改动）
 - Modify: `crates/yq-core/tests/adapt_v2.rs`（续）
+- Modify: `crates/yq-core/src/transport/impair.rs`（只加一个按比特每秒取值的构造器 `Profile::capped_bps(bits_per_s, seed)`，`capped(mbps, seed)` 改为委托给它——R-3A-2）
 
 **Interfaces:**
 - Consumes: Task 4 的 `TIERS/TIER_HOLD_NS/CLIMB_FAIL_*/SCALE_STEPS` 与 `Decision.scale`；Task 5 的 `rebuild_request: Option<(u32, ScaleTier)>`；`PadsNotFollowsEncoder`（Task 5 的测试编码器）。
@@ -572,7 +576,7 @@ impl From<bool> for AdaptMode { /* true → V1, false → Off */ }
 - [ ] **Step 1: 写失败的测试**（`tests/adapt_v2.rs` 续）：
   - `a_clean_link_climbs_to_the_uncapped_top_tier`：干净对、构造 8000：快照序列显示 fps_cap 30 → 0 恰一次，rebuilds == 0（纯帧率档变），此后稳定。
   - `every_post_rebuild_frame_is_a_keyframe_with_the_header_dimensions`：构造 8000 的源逐帧核对（在测试编码器里记录）：每次 rebuild 后的第一帧 keyframe == true 且 width/height == 该次的缩放值（一条 ~700 kbps 链路让 S66 真的发生一次；砍档与砍回的那两次 Full 重建同样核对——干净对的顶档爬升不触发重建，不在核对之列）。
-  - `a_500kbps_link_tiers_down_and_the_receiver_keeps_decoding`：`Profile::capped(0.5, 7)` 级别的链路：adapt_view.scale 到 S50；解码侧 decoded 在档变后继续增长（接收端没断流）；release 断言稳定窗后上屏占比 ≥ 0.85。
+  - `a_500kbps_link_tiers_down_and_the_receiver_keeps_decoding`：`Profile::capped_bps(500_000, 7)` 级别的链路：adapt_view.scale 到 S50；解码侧 decoded 在档变后继续增长（接收端没断流）；release 断言稳定窗后上屏占比 ≥ 0.85。
   - `an_encoder_that_cannot_scale_stays_full`：`PadsNotFollowsEncoder` 的 `scaled_rebuild: false` 变体上同一条 ~500 kbps 链路：adapt_view.scale 恒 Full 而码率照砍——钉住接线的真读数（`caps_scaled` 从 run_sender 的构造前一次读进 `AdaptConfig.scaled_rebuild`；假编码器忘声明 `scaled_rebuild` 会让这条与上一条一起红）。
   - `a_climb_that_the_link_cannot_carry_backs_off`：8 Mbit 链路、`SenderConfig.bitrate_kbps = 16000`（让爬向 (16000, 60) 是一次真码率爬升 = 一次 rebuild）：爬后一次砍把档退回 (8000, 30)；`adapt_view.climbs` 的下一次增长距上一次 ≥ 4 秒（等待翻倍）。
 - [ ] **Step 2: 跑红** → **Step 3: 实现**（若 Task 5 的接线完整，此处只有让档位生效的最小缺角；不许在此引入第二套重建路径） → **Step 4: 跑绿**：`cargo test -p yq-core --test adapt_v2 --test adaptation` → **Step 5: 门禁 + Commit**：`feat(core): v2 tier climbs and resolution tiers through the scaled rebuild`。
@@ -588,7 +592,7 @@ impl From<bool> for AdaptMode { /* true → V1, false → Off */ }
 - Modify: `crates/yq-core/tests/receiver_pipeline.rs`（静止画面 3 条）
 
 **Interfaces:**
-- Consumes: Task 1 的 `EncoderCapabilities`/`set_intra_refresh`；Task 3 的 `StreamReport`；`KEYFRAME_RETRY` 节拍的 stats 任务（send.rs:947-1026）、`keyframe_task`（send.rs:1029-1057——`requested_key_seq` 在它应用 `KeyframeRequest` 时落 `after_seq + 1`）、`writer_task`（send.rs:797-943）、`FreezeMeter`（media/freeze.rs）、`SenderStats.sent_fps`（protocol/control.rs:51-59）。
+- Consumes: Task 1 的 `EncoderCapabilities`/`set_intra_refresh`；Task 3 的 `StreamReport`；`KEYFRAME_RETRY` 节拍的 stats 任务（send.rs:947-1026）、`keyframe_task`（send.rs:1029-1057——`requested_key_seq` 在它应用 `KeyframeRequest` 时落 `after_seq + 1`）、`writer_task`（send.rs:797-943）、`FreezeMeter`（media/freeze.rs）、`SenderStats.sent_fps`（protocol/control.rs:53-61，`sent_fps` 字段在 58）。
 - Produces:
 
 ```rust
@@ -653,7 +657,7 @@ pub const RECOVERY_FLOOR_KBPS: u32 = 500;
 //         now >= deadline → 清 hold_ps（上界到，放行）
 //   清 hold_ps（确认或上界到）且本回合 held > 0 时：force_key_from.fetch_min(最后
 //     写出 seq + 1)——扣压丢掉的 P 帧链在接收端不可解码（accept 任务对 seq 缺口记
-//     断点，recv.rs:649-653），不补关键帧，每次回合都以新一轮断点、跳帧与请求收场；
+//     断点，recv.rs:651-658，`break_sync` 调用在 657），不补关键帧，每次回合都以新一轮断点、跳帧与请求收场；
 //     接收端的下一帧从关键帧重新接上。这条释放补的关键帧不经 keyframe_task，
 //     requested_key_seq 不变——它写完时不满足武装条件，回合就此收场，不自我续期
 ```
@@ -695,11 +699,11 @@ pub const STATS_STALE_NS: u64 = 500_000_000; // 五拍 SenderStats 节拍（100 
 三个修复全在本计划名下文件里，且都沿用仓库自己立过的先例（`32bdb59` 对 `write_input`/`write_clipboard` 的 warn 处理）。
 
 **Files:**
-- Modify: `crates/yq-core/src/protocol/control.rs:238-245`（`write_control`）、`crates/yq-core/src/protocol/frame.rs:32-45`（`FrameHeader::encode`）、`crates/yq-core/src/protocol/input.rs:171-194`（`read_bounded_frame`）、`crates/yq-core/src/input.rs:72-111`（`run_input` 的两个读）
+- Modify: `crates/yq-core/src/protocol/control.rs:450-457`（`write_control`，`expect` 在 455）、`crates/yq-core/src/protocol/frame.rs:32-45`（`FrameHeader::encode`）、`crates/yq-core/src/protocol/input.rs:171-194`（`read_bounded_frame`）、`crates/yq-core/src/input.rs:72-111`（`run_input` 的两个读）
 - Modify: `crates/yq-core/tests/protocol_compat.rs`、`crates/yq-core/tests/input_stream.rs`
 
 **Interfaces:**
-- Consumes: `encode_control` 的 `Result<_, WireError>`（control.rs:188-194）；`read_exact_or_closed`（control.rs:247-259）；`FrameError`（protocol/input.rs:42-48 的既有枚举）；iroh `Connection::read_datagram`（facts §4）。
+- Consumes: `encode_control` 的 `Result<_, WireError>`（control.rs:400-406）；`read_exact_or_closed`（control.rs:459-471）；`FrameError`（protocol/input.rs:95-105 的既有枚举）；iroh `Connection::read_datagram`（facts §4）。
 - Produces:
 
 ```rust
@@ -787,7 +791,7 @@ pub const INPUT_BODY_READ_BOUND: Duration = Duration::from_secs(5); // 事件 �
 
 - 本计划碰过的 crate 的门禁全绿：`cargo fmt --all -- --check`；`cargo clippy -p yq-core -p yq-platform-windows -p yq-app-desktop -p yq-bench --all-targets -- -D warnings`（`yq-core` 另加 `--features testutil` 一遍）；`cargo test -p yq-core -p yq-platform-windows -p yq-app-desktop -p yq-bench`。
 - `tools/check.ps1` 的既有步骤顺序跑通（本计划不改门禁脚本；3C 加 suite 与 release 行）。release 步骤涉及的既有套件（`end_to_end_loopback`、`impaired_stream`、`adaptation`、`keyframe_patience`）不因本计划回归。
-- 协议：`PROTOCOL_VERSION == 2`；`ControlMessage` 只多了末尾一个变体；`stream_report_v1.bin` 快照在位且 `protocol_snapshots`、`protocol_compat`、`parse_fuzz` 全绿；合并时控制器按 2A→2B→2C→3A 的变体序重出全部快照的职责不变（本计划的快照在 3A lane 的基线上生成，基线已含三 lane）。
+- 协议：`PROTOCOL_VERSION == 2`；`ControlMessage` 只多了末尾一个变体；`stream_report_v1.bin` 快照在位且 `protocol_snapshots`、`protocol_compat`、`parse_fuzz` 全绿；合并时控制器按 2A→2B→2C→3A 的变体序重出全部快照的职责不变（按 R-3A-1，本计划的快照生成两次：一次在只合入了 2B 与 2C 的 lane 基线上，合入含 2A 的基线后 `StreamReport` 的线上序号移到 31、重出一次——"祝福一次"读作每种线上布局一次）。
 - 行为：默认配置下（`adapt: Off`、`intra_refresh: false`、构造码率 8000）唯一的新行为是恢复回合（风暴时一次半码率重建）与三个旧问题的修复——测试 `without_adapt_nothing_is_asked`、`v1_keeps_its_existing_law`、`the_sender_config_stays_at_the_step_defaults` 把"默认不变"钉住。
 - `SenderConfig.adapt` 是 `AdaptMode`；`--adapt` 布尔旗标经 `From<bool>` 仍选 V1（bench 与应用侧全部 `SenderConfig` 字面量的机械修正语义不变，workspace 从 Task 5 起编译通过）。
 - `#[ignore]` 的测试全部带理由注释且无人跑 `--ignored`；`YQ_BLESS=1` 全计划恰好一次。
