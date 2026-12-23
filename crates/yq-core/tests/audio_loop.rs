@@ -342,17 +342,21 @@ async fn under_two_percent_loss_the_audio_stays_within_the_m10_bounds() {
     .await;
 
     // The lost frames the assertion is about are the audio stream's own:
-    // frames that were sent and never played, plus the ones that played
-    // only as reconstructions (`concealed_dup`). The link's raw loss counter
-    // also covers ACK and control packets, which are not separable from the
-    // audio datagrams and would only dilute the bound.
-    let audio_losses = run.sent.frames_sent - run.stats.played + run.stats.concealed_dup;
+    // frames that never played as themselves — lost outright, dropped late
+    // or at a full channel/ring — plus the ones that played only as
+    // reconstructions (the prev copy, `concealed_dup`, or the wire-side PLC
+    // fill, `concealed_wire_plc`). The link's raw loss counter also covers
+    // ACK and control packets, which are not separable from the audio
+    // datagrams and would only dilute the bound.
+    let audio_losses = run.sent.frames_sent - run.stats.played
+        + run.stats.concealed_dup
+        + run.stats.concealed_wire_plc;
     assert!(
         audio_losses >= 4,
         "the window lost only {audio_losses} audio frames; the 2% profile did not exercise loss \
          (run: {run:?})"
     );
-    let covered = run.stats.concealed_dup + run.stats.concealed_plc;
+    let covered = run.stats.concealed_dup + run.stats.concealed_wire_plc + run.stats.concealed_plc;
     assert!(
         covered * 20 >= audio_losses * 19,
         "concealed {covered} of {audio_losses} lost audio frames, under the 95% bound (run: {run:?})"

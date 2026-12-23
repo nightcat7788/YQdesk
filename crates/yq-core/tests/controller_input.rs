@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use yq_core::protocol::{
-    ControlMessage, FLAG_KEYFRAME, FrameHeader, InputEvent, InputKind, MouseButton, StreamKind,
-    decode_move_datagram, permission, read_input,
+    ControlMessage, DisplayEntry, DisplayInfo, FLAG_KEYFRAME, FrameHeader, InputEvent, InputKind,
+    MouseButton, StreamKind, decode_move_datagram, permission, read_input,
 };
 use yq_core::testutil::{
     connected_pair, connected_pair_with_permission, settle_clock, start_fake_input, wait_events,
@@ -467,4 +467,123 @@ async fn a_failed_open_can_be_retried_without_already_open() {
     let second = controller.open_input().await.unwrap_err();
     assert!(matches!(&first, SessionError::Open(reason) if !reason.contains("already open")));
     assert!(matches!(&second, SessionError::Open(reason) if !reason.contains("already open")));
+}
+
+/// 只读会话里，裸的 `SetSpeakerMute` 与 `SetClipboardSync` 同一条核心规则：
+/// 不广播、按拒收计数。应用的接线拦不住所有未来订阅者，权威拦口在核心的
+/// 读任务里（Task 8 的评审 SF-C，本 wave 落地）。
+#[tokio::test]
+async fn a_view_only_sessions_raw_set_speaker_mute_is_not_broadcast() {
+    let (controlled, controller) = connected_pair().await;
+    let mut rx = controlled.subscribe_control();
+    controller
+        .send_control(ControlMessage::SetSpeakerMute {
+            muted: true,
+            restore_on_end: true,
+        })
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(800), async {
+            loop {
+                match rx.recv().await {
+                    Ok(ControlMessage::SetSpeakerMute { .. }) => {
+                        panic!("SetSpeakerMute reached a view-only session's subscriber")
+                    }
+                    Ok(_) => continue, // 别的控制消息（时钟、报告）
+                    Err(e) => panic!("the control broadcast ended: {e}"),
+                }
+            }
+        })
+        .await
+        .is_err(),
+        "a view-only session broadcast SetSpeakerMute"
+    );
+    // 被拒的静音计入拒收流。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while controlled.refused_streams() < 1 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        controlled.refused_streams(),
+        1,
+        "the refused mute was not counted"
+    );
+}
+
+/// 可控会话里，`SetSpeakerMute` 照常广播（只读拦口只拦只读会话的）。
+#[tokio::test]
+async fn a_controllable_sessions_set_speaker_mute_is_broadcast() {
+    let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
+    let mut rx = controlled.subscribe_control();
+    controller
+        .send_control(ControlMessage::SetSpeakerMute {
+            muted: true,
+            restore_on_end: false,
+        })
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(left, rx.recv()).await {
+            Ok(Ok(ControlMessage::SetSpeakerMute { muted, .. })) => {
+                assert!(muted);
+                break;
+            }
+            Ok(Ok(_)) => continue, // 别的控制消息（时钟、报告）
+            Ok(Err(e)) => panic!("the control broadcast ended: {e}"),
+            Err(_) => panic!("SetSpeakerMute did not arrive within 2 s"),
+        }
+    }
+    assert_eq!(controlled.refused_streams(), 0);
+}
+
+/// 被控端发的 `DisplayList` 由核心记存，晚来的消费者读
+/// [`ControllerSession::last_display_list`]，不依赖广播有没有赶上订阅
+/// （Task 9 的评审；广播本身照旧投递给已有的订阅者）。
+#[tokio::test]
+async fn the_last_display_list_is_stored_for_late_consumers() {
+    let (controlled, controller) = connected_pair().await;
+    let mut rx = controller.subscribe_control();
+    let entry = DisplayEntry::new(
+        DisplayInfo {
+            display_id: 0,
+            width: 1920,
+            height: 1080,
+        },
+        "YQ test display".to_string(),
+        -1920,
+        0,
+        60_000,
+        1500,
+    );
+    let displays = vec![entry.clone()];
+    controlled
+        .send_control(ControlMessage::DisplayList {
+            displays: displays.clone(),
+        })
+        .await
+        .unwrap();
+    // 已有订阅者照常从广播收到它。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(left, rx.recv()).await {
+            Ok(Ok(ControlMessage::DisplayList { displays: got })) => {
+                assert_eq!(got, displays);
+                break;
+            }
+            Ok(Ok(_)) => continue, // 别的控制消息（时钟、报告）
+            Ok(Err(e)) => panic!("the control broadcast ended: {e}"),
+            Err(_) => panic!("DisplayList did not arrive within 2 s"),
+        }
+    }
+    // 订阅之后才来的消费者读核心记存的最后一份清单。
+    let _ = controller.subscribe_control();
+    assert_eq!(
+        controller.last_display_list(),
+        Some(displays),
+        "the stored list reads the same after the broadcast was consumed"
+    );
 }

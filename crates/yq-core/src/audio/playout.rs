@@ -145,7 +145,17 @@ pub struct AudioStats {
     pub played: u64,
     pub concealed_dup: u64,
     pub concealed_plc: u64,
+    /// Slots the wire side's own PLC filled: the receiver decodes a gap the
+    /// redundancy cannot cover with empty-payload decodes and offers the
+    /// output through the backfill path (Task 6's review SF-2) — counted
+    /// here, where it is filled, not folded into `concealed_dup`.
+    pub concealed_wire_plc: u64,
     pub dropped_late: u64,
+    /// Frames dropped at a full offer channel between the receiver's two
+    /// tasks (Task 6's review N-1): the designed catch-up-by-dropping, made
+    /// visible so `frames_sent − played − dropped_late` has no unexplained
+    /// hole.
+    pub channel_full_drops: u64,
     pub underflows: u64,
     /// Play point − picture presentation point (estimate), median over the
     /// recent window.
@@ -219,6 +229,7 @@ pub struct AudioPlayout {
     played: u64,
     concealed_dup: u64,
     concealed_plc: u64,
+    concealed_wire_plc: u64,
     dropped_late: u64,
     underflows: u64,
     ahead_frames: u64,
@@ -252,6 +263,7 @@ impl AudioPlayout {
             played: 0,
             concealed_dup: 0,
             concealed_plc: 0,
+            concealed_wire_plc: 0,
             dropped_late: 0,
             underflows: 0,
             ahead_frames: 0,
@@ -281,6 +293,25 @@ impl AudioPlayout {
     }
 
     pub fn offer(&mut self, frame: AudioFrame, now_ns: u64) {
+        self.offer_kind(frame, now_ns, false);
+    }
+
+    /// Offers one wire-side PLC reconstruction: the receiver decodes a gap
+    /// slot the redundancy could not cover with an empty-payload decode and
+    /// hands the samples over as a frame (Task 6's review SF-2). The
+    /// mechanics are [`Self::offer`]'s; a backfill counts in
+    /// [`AudioStats::concealed_wire_plc`] instead of `concealed_dup`, so a
+    /// concealed gap is counted where it is filled and the two
+    /// concealment kinds stay distinguishable. Offer these **after** the
+    /// main frame and the prev reconstruction, in descending sequence
+    /// order — ascending would land the first reconstruction on the
+    /// frontier, where the backfill branch (and with it the count) never
+    /// fires.
+    pub fn offer_plc(&mut self, frame: AudioFrame, now_ns: u64) {
+        self.offer_kind(frame, now_ns, true);
+    }
+
+    fn offer_kind(&mut self, frame: AudioFrame, now_ns: u64, wire_plc: bool) {
         self.apply_decay(now_ns);
         let t_ns = self.convert(frame.t_ns);
         // The frame freezes the current target: the arrival deadline below
@@ -335,7 +366,11 @@ impl AudioPlayout {
             self.anchored = true;
         }
         if backfill {
-            self.concealed_dup += 1;
+            if wire_plc {
+                self.concealed_wire_plc += 1;
+            } else {
+                self.concealed_dup += 1;
+            }
             // The ring is ordered, so the walk stops at the first smaller
             // seq: `idx <= len` holds by construction and `idx − 1` stays in
             // range wherever `idx > 0`.
@@ -502,7 +537,11 @@ impl AudioPlayout {
             played: self.played,
             concealed_dup: self.concealed_dup,
             concealed_plc: self.concealed_plc,
+            concealed_wire_plc: self.concealed_wire_plc,
             dropped_late: self.dropped_late,
+            // The offer channel's drops live in the receiver task, not in
+            // this buffer; `run_audio_receiver` folds the shared counter in.
+            channel_full_drops: 0,
             underflows: self.underflows,
             behind_ms_p50: p50_ms(&self.behind_samples),
             ahead_frames: self.ahead_frames,
@@ -1053,6 +1092,44 @@ mod tests {
             "no PLC was needed — the copy concealed it"
         );
         assert_eq!(s.played, 5);
+    }
+
+    /// A gap slot the wire's own PLC reconstructed (the codec's
+    /// empty-payload decode for a double loss) is offered through the
+    /// backfill path and counted where it is filled — its own counter, not
+    /// `concealed_dup` (it is no prev-copy), and never a silent `Missing`
+    /// (Task 6's review SF-2).
+    #[test]
+    fn a_wire_plc_reconstruction_fills_the_gap_and_counts_itself() {
+        let mut p = AudioPlayout::new(PlayoutConfig::default(), format());
+        p.set_video_latency_ns(ms(20));
+        // Frames 0 and 1 flow; datagram 2 and the duplicate that would have
+        // carried it are both lost. Datagram 3 arrives; the receiver decodes
+        // its PLC walk into a reconstruction of seq 2 and offers main, then
+        // the reconstruction.
+        for k in 0..2u32 {
+            p.offer(frame(k, u64::from(k) * 20), ms(u64::from(k) * 20 + 5));
+        }
+        assert_eq!(drain(&mut p, 0, 90).len(), 2);
+        p.offer(frame(3, 60), ms(70));
+        p.offer_plc(frame(2, 40), ms(71));
+        // Play points: f2 at 80 ms, f3 at 100 ms; f2's expiry deadline is
+        // 40 + 40 + 40 = 120 ms, so the drain lands between them.
+        let items = p.due(ms(115));
+        assert_eq!(items.len(), 2);
+        assert!(
+            matches!(&items[0], PlayoutItem::Frame(f) if f.seq == 2),
+            "the wire-side PLC reconstruction plays as audio, not as Missing silence"
+        );
+        assert!(matches!(&items[1], PlayoutItem::Frame(f) if f.seq == 3));
+        let s = p.stats();
+        assert_eq!(
+            s.concealed_wire_plc, 1,
+            "the wire-side PLC fill is counted where it is filled"
+        );
+        assert_eq!(s.concealed_dup, 0, "it was no prev-copy reconstruction");
+        assert_eq!(s.concealed_plc, 0, "nothing was left unfilled");
+        assert_eq!(s.played, 4);
     }
 
     #[test]

@@ -319,8 +319,9 @@ pub async fn connected_pair() -> (Arc<ControlledSession>, Arc<ControllerSession>
 /// chosen: the controller announces `controller_flags`, the controlled end
 /// `controlled_flags`. The feature-gate tests need peers that announce (or
 /// deliberately announce zero on) a given flag — the plain pairs always
-/// announce [`our_features`](crate::protocol::our_features), which is zero
-/// until its own plan turns the flag on. A pure addition: it goes through
+/// announce [`our_features`](crate::protocol::our_features), which carries
+/// both of this plan's optional bits now that their plans have turned them
+/// on. A pure addition: it goes through
 /// the foundation's `accept_controller_within` / `connect_controller_within`
 /// and changes nothing about the existing pairs.
 pub async fn connected_pair_with_permission_with_features(

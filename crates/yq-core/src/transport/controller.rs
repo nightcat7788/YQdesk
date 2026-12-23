@@ -47,10 +47,10 @@ use tracing::{debug, warn};
 use crate::clock::{ClockSync, estimate_offset, monotonic_ns};
 use crate::pin::{PinCheck, PinError, PinStore};
 use crate::protocol::{
-    ALPN, Capabilities, ClipboardMessage, Codec, ControlMessage, ControlReadError, DisplayInfo,
-    FRAME_HEADER_LEN, FrameHeader, InputEvent, InputKind, MOVE_DATAGRAM_LEN, PROTOCOL_VERSION,
-    PeerFeatures, RejectReason, StreamKind, encode_move_datagram, our_features, permission,
-    read_clipboard, read_control, write_clipboard, write_control, write_input,
+    ALPN, Capabilities, ClipboardMessage, Codec, ControlMessage, ControlReadError, DisplayEntry,
+    DisplayInfo, FRAME_HEADER_LEN, FrameHeader, InputEvent, InputKind, MOVE_DATAGRAM_LEN,
+    PROTOCOL_VERSION, PeerFeatures, RejectReason, StreamKind, encode_move_datagram, our_features,
+    permission, read_clipboard, read_control, write_clipboard, write_control, write_input,
 };
 use crate::ticket::{Ticket, TicketError};
 use crate::transport::NodeEndpoint;
@@ -435,11 +435,13 @@ async fn dial_and_handshake(
     let (clipboard_tx, clipboard_rx) = mpsc::channel(CLIPBOARD_QUEUE);
     let clock = Arc::new(Mutex::new(ClockSync::default()));
     let peer_features = Arc::new(AtomicU64::new(0));
+    let last_display_list: Arc<Mutex<Option<Vec<DisplayEntry>>>> = Arc::new(Mutex::new(None));
     tokio::spawn(read_task(
         recv,
         clock.clone(),
         broadcast_tx.clone(),
         Arc::clone(&peer_features),
+        Arc::clone(&last_display_list),
     ));
     tokio::spawn(write_task(control_rx, send));
     tokio::spawn(clock_task(control_tx.clone()));
@@ -462,6 +464,7 @@ async fn dial_and_handshake(
         broadcast_tx,
         clock,
         peer_features,
+        last_display_list,
         frame_rx: tokio::sync::Mutex::new(frame_rx),
         clipboard_rx: tokio::sync::Mutex::new(clipboard_rx),
         input_open: AtomicBool::new(false),
@@ -495,13 +498,16 @@ fn key_string(id: &EndpointId) -> String {
 
 /// Control receive loop: measures every `Pong` into the clock filter,
 /// records the peer's `Features` announcement for
-/// [`ControllerSession::peer_features`], and fans everything else out to
-/// subscribers. Ends with a log line on any stream error.
+/// [`ControllerSession::peer_features`] and the peer's last `DisplayList`
+/// for [`ControllerSession::last_display_list`], and fans everything else
+/// out to subscribers (the recorded `DisplayList` is broadcast too). Ends
+/// with a log line on any stream error.
 async fn read_task(
     mut recv: RecvStream,
     clock: Arc<Mutex<ClockSync>>,
     broadcast_tx: broadcast::Sender<ControlMessage>,
     peer_features: Arc<AtomicU64>,
+    last_display_list: Arc<Mutex<Option<Vec<DisplayEntry>>>>,
 ) {
     loop {
         match read_control(&mut recv).await {
@@ -516,6 +522,17 @@ async fn read_task(
             // read it through `peer_features`.
             Ok(ControlMessage::Features { flags }) => {
                 peer_features.store(flags, Ordering::Relaxed);
+            }
+            // The display inventory is session state like `Welcome` and
+            // `Features`: recorded here, so a consumer that polls
+            // `last_display_list` never depends on a broadcast having been
+            // delivered — and still broadcast to the subscribers that are
+            // listening (Task 9's review).
+            Ok(ControlMessage::DisplayList { displays }) => {
+                *last_display_list
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(displays.clone());
+                let _ = broadcast_tx.send(ControlMessage::DisplayList { displays });
             }
             // Send errors only mean nobody subscribed; keep reading.
             Ok(msg) => {
@@ -940,6 +957,12 @@ pub struct ControllerSession {
     /// zero until one arrives (an older build announces none). Shared with
     /// the reader task behind an `Arc`.
     peer_features: Arc<AtomicU64>,
+    /// The displays of the last `DisplayList` the controlled machine sent,
+    /// recorded beside `Welcome` and `Features` (Task 9's review): a
+    /// consumer that polls never depends on a broadcast having been
+    /// delivered. `None` until one arrives; shared with the reader task
+    /// behind an `Arc`.
+    last_display_list: Arc<Mutex<Option<Vec<DisplayEntry>>>>,
     /// Video streams queued by the uni dispatcher, taken one at a time by
     /// [`next_frame_stream`](Self::next_frame_stream).
     frame_rx: tokio::sync::Mutex<mpsc::Receiver<FrameStream>>,
@@ -975,6 +998,17 @@ impl ControllerSession {
     /// older build — reads as empty, and every optional feature stays off.
     pub fn peer_features(&self) -> PeerFeatures {
         PeerFeatures::from_bits(self.peer_features.load(Ordering::Relaxed))
+    }
+
+    /// The display inventory of the last `DisplayList` the controlled
+    /// machine sent — session state, readable without racing a broadcast:
+    /// a consumer that polls this never depends on having subscribed before
+    /// the list went out. `None` until one arrives.
+    pub fn last_display_list(&self) -> Option<Vec<DisplayEntry>> {
+        self.last_display_list
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Queues a control message for the controlled machine.

@@ -566,10 +566,11 @@ fn tokens_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
 /// Control receive loop: answers `Ping` immediately, records the peer's
 /// `Features` announcement for [`ControlledSession::peer_features`], and
 /// fans everything else out to subscribers. A session whose grant is not
-/// [`permission::CONTROL`] does not broadcast `SetClipboardSync` — the
-/// generic control path must not become the way around the core's
-/// view-only refusals — and counts the message with the refused streams.
-/// Ends with a log line on any stream error.
+/// [`permission::CONTROL`] does not broadcast `SetClipboardSync` or
+/// `SetSpeakerMute` — the generic control path must not become the way
+/// around the core's view-only refusals (Task 8's review SF-C: the mute
+/// joins the clipboard's rule) — and counts the message with the refused
+/// streams. Ends with a log line on any stream error.
 async fn read_task(
     mut recv: RecvStream,
     control_tx: mpsc::Sender<ControlMessage>,
@@ -601,9 +602,16 @@ async fn read_task(
             // Send errors only mean nobody subscribed; keep reading.
             Ok(msg) => {
                 if granted != permission::CONTROL
-                    && matches!(msg, ControlMessage::SetClipboardSync { .. })
+                    && matches!(
+                        msg,
+                        ControlMessage::SetClipboardSync { .. }
+                            | ControlMessage::SetSpeakerMute { .. }
+                    )
                 {
-                    warn!("a view-only controller sent SetClipboardSync; refusing it");
+                    warn!(
+                        "a view-only controller sent SetClipboardSync or SetSpeakerMute; \
+                         refusing it"
+                    );
                     refused.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
@@ -654,8 +662,9 @@ pub struct ControlledSession {
     broadcast_tx: broadcast::Sender<ControlMessage>,
     /// Streams [`next_incoming`](Self::next_incoming) stopped instead of
     /// handing out — view-only input/clipboard streams and unknown kinds —
-    /// plus the `SetClipboardSync` messages the read task refuses for a
-    /// view-only session. Shared with the read task behind an `Arc`.
+    /// plus the `SetClipboardSync` and `SetSpeakerMute` messages the read
+    /// task refuses for a view-only session. Shared with the read task
+    /// behind an `Arc`.
     refused: Arc<AtomicU64>,
     /// The bits the controller announced in its `Features` message; zero
     /// until one arrives (an older build announces none). Shared with the
@@ -788,9 +797,9 @@ impl ControlledSession {
     /// How many streams [`next_incoming`](Self::next_incoming) stopped
     /// instead of handing out — input and clipboard streams of a view-only
     /// session, plus unknown stream kinds — and how many `SetClipboardSync`
-    /// messages the read task refused for a view-only session. Each count is
-    /// one time the controller did not stick to what was granted; for
-    /// logging and stats.
+    /// and `SetSpeakerMute` messages the read task refused for a view-only
+    /// session. Each count is one time the controller did not stick to what
+    /// was granted; for logging and stats.
     pub fn refused_streams(&self) -> u64 {
         self.refused.load(Ordering::Relaxed)
     }

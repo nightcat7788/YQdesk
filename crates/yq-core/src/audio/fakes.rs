@@ -185,8 +185,35 @@ mod tests {
         let mut capture = FakeAudioCapture::new(FORMAT, 5, 1_000);
         let timeout = Duration::from_secs(1);
         let frame_samples = FORMAT.samples_per_frame() * usize::from(FORMAT.channels);
-        let mut first_t_ns = 0;
-        for i in 0..5u64 {
+        // The first chunk stamps the real monotonic timeline: its stamp must
+        // sit on that timeline, contained between two reads of the same
+        // clock. ("Non-zero" is not the property: `monotonic_ns()` can read
+        // exactly 0 on its first call in a fresh process — the clock
+        // origin's granularity — which flaked this test once under machine
+        // load; being on the clock's own timeline is the property, and it
+        // holds at zero too.)
+        let clock_before = monotonic_ns();
+        let first = capture
+            .next_chunk(timeout)
+            .expect("the fake capture never fails")
+            .expect("the constructed frame must arrive");
+        let clock_after = monotonic_ns();
+        let first_t_ns = first.t_ns;
+        assert!(
+            clock_before <= first_t_ns && first_t_ns <= clock_after,
+            "the first chunk stamps the real monotonic timeline \
+             (clock {clock_before}..{clock_after}, stamp {first_t_ns})"
+        );
+        assert_eq!(
+            first.samples.len(),
+            frame_samples,
+            "every chunk carries one full frame of interleaved samples"
+        );
+        assert_eq!(first.sample_rate, 48_000);
+        assert_eq!(first.channels, 2);
+        assert!(!first.silent, "a non-zero amplitude is not a silent chunk");
+        assert!(first.samples.iter().all(|&s| s == 1_000));
+        for i in 1..5u64 {
             let chunk = capture
                 .next_chunk(timeout)
                 .expect("the fake capture never fails")
@@ -200,19 +227,11 @@ mod tests {
             assert_eq!(chunk.channels, 2);
             assert!(!chunk.silent, "a non-zero amplitude is not a silent chunk");
             assert!(chunk.samples.iter().all(|&s| s == 1_000));
-            if i == 0 {
-                first_t_ns = chunk.t_ns;
-                assert!(
-                    first_t_ns > 0,
-                    "the first chunk stamps the real monotonic timeline"
-                );
-            } else {
-                assert_eq!(
-                    chunk.t_ns,
-                    first_t_ns + i * 20_000_000,
-                    "t_ns must advance by exactly frame_ms per chunk"
-                );
-            }
+            assert_eq!(
+                chunk.t_ns,
+                first_t_ns + i * 20_000_000,
+                "t_ns must advance by exactly frame_ms per chunk"
+            );
         }
         assert!(
             capture

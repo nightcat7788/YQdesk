@@ -11,16 +11,21 @@
 //! decoded before its main payload, and a gap in the sequence numbers is
 //! walked with empty-payload decodes (PLC) before the next real decode, so
 //! the codec's view of the stream stays sequential whatever the wire did.
-//! Those PLC decodes keep the codec's state moving; their samples are
-//! dropped — the gap's slots are the playout buffer's business, and it turns
-//! them into `Missing` items at their deadlines, for which the playout task
-//! writes silence to the sink. Offers go out main-frame-first, then the
-//! previous frame, and only when the previous frame is a reconstruction (its
-//! own datagram was lost): an offer below the ring's newest sequence is
-//! exactly what a reconstruction looks like, which is the order under which
-//! the buffer's `concealed_dup` count is right — a normal duplicate
-//! deduplicates silently before that check, so it must not be offered as if
-//! it were one.
+//! Those PLC decodes keep the codec's state moving; their frames now play
+//! (review SF-2): each reconstruction is offered to the buffer through the
+//! backfill path — after the main and prev frames, in descending sequence
+//! order, so every one lands below the ring's newest sequence and counts in
+//! [`AudioStats::concealed_wire_plc`] where it is filled — instead of the
+//! slot playing as the buffer's silent `Missing` fill. A slot whose
+//! reconstruction could not be decoded (a codec refusal) still goes to
+//! `Missing`, and so does anything the wire never covered. Offers go out
+//! main-frame-first, then the previous frame, then the PLC reconstructions
+//! descending; the previous frame is offered only when it is a
+//! reconstruction (its own datagram was lost): an offer below the ring's
+//! newest sequence is exactly what a reconstruction looks like, which is
+//! the order under which the buffer's concealment counts are right — a
+//! normal duplicate deduplicates silently before that check, so it must not
+//! be offered as if it were one.
 //!
 //! Loss is decided by sequence number alone (R-2C-8): a datagram without a
 //! previous payload is not a loss, a time gap is not a loss, and a sender
@@ -53,6 +58,7 @@
 //! the real reason is on the log.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use iroh::endpoint::Connection;
@@ -178,8 +184,16 @@ pub fn run_audio_receiver<K: AudioCodec + 'static>(
     let (stop_tx, stop_rx) = watch::channel(false);
     let (stats_tx, stats_rx) = watch::channel(AudioStats::default());
     let (offer_tx, offer_rx) = mpsc::channel(OFFER_CHANNEL_CAP);
+    let channel_drops = Arc::new(AtomicU64::new(0));
     let conn = session.connection().clone();
-    let reader = tokio::spawn(read_loop(conn, codec, format, offer_tx, stop_rx.clone()));
+    let reader = tokio::spawn(read_loop(
+        conn,
+        codec,
+        format,
+        offer_tx,
+        Arc::clone(&channel_drops),
+        stop_rx.clone(),
+    ));
     let player = tokio::spawn(playout_loop(
         session,
         sink,
@@ -191,6 +205,7 @@ pub fn run_audio_receiver<K: AudioCodec + 'static>(
         stop_rx,
         stop_tx.clone(),
         stats_tx,
+        channel_drops,
         now_ns,
     ));
     Ok(AudioReceiverHandle {
@@ -200,13 +215,27 @@ pub fn run_audio_receiver<K: AudioCodec + 'static>(
     })
 }
 
+/// One decoded frame on its way to the playout buffer, with the wire side's
+/// knowledge of where it came from: a real decode, or a wire-side PLC
+/// reconstruction of a gap slot the redundancy could not cover (SF-2 — the
+/// buffer backfills it as real audio and counts it in
+/// [`AudioStats::concealed_wire_plc`], instead of the slot playing as
+/// silent `Missing`).
+struct WireOffer {
+    frame: AudioFrame,
+    plc: bool,
+}
+
 /// Sequence bookkeeping and the wire-to-buffer decode for one datagram:
 /// which `seq` was processed last (loss is `seq` arithmetic alone), the gap
 /// walk's PLC state decodes, and the decoded frames onto the offer channel
 /// in the buffer's order.
 struct Ingest {
-    offers: mpsc::Sender<AudioFrame>,
+    offers: mpsc::Sender<WireOffer>,
     last_seq: Option<u32>,
+    /// Full-channel drops, folded into [`AudioStats::channel_full_drops`]
+    /// by the playout task (N-1). Shared with it behind an `Arc`.
+    drops: Arc<AtomicU64>,
 }
 
 impl Ingest {
@@ -230,12 +259,29 @@ impl Ingest {
         };
         // The gap's slots the prev copy cannot cover: empty-payload decodes
         // (PLC) before the next real decode, so the codec's frame sequence
-        // stays whole. Their samples are dropped — the buffer plays these
-        // slots as `Missing` (silence) at their deadlines.
+        // stays whole. Their output is a real frame now (SF-2): reconstructed
+        // at this datagram's stamp minus one frame period per slot, offered
+        // to the buffer after the main and prev frames below, in descending
+        // sequence order — the order under which every one of them lands
+        // below the ring's newest sequence and is counted as the backfill it
+        // is.
         let plc = gap.saturating_sub(u32::from(dg.prev.is_some()));
-        for _ in 0..plc.min(GAP_PLC_CAP) {
-            if let Err(e) = codec.decode(&[]) {
-                debug!(error = %e, "the codec refused a loss-concealment decode");
+        let mut plc_frames = Vec::new();
+        let prev_covered = dg.seq.wrapping_sub(1);
+        for slots in 1..=plc.min(GAP_PLC_CAP) {
+            let seq = prev_covered.wrapping_sub(slots);
+            match codec.decode(&[]) {
+                Ok(pcm) => plc_frames.push(Some(AudioFrame {
+                    seq,
+                    t_ns: dg
+                        .t_ns
+                        .saturating_sub(frame_ns.saturating_mul(u64::from(slots + 1))),
+                    pcm,
+                })),
+                Err(e) => {
+                    debug!(seq, error = %e, "the codec refused a loss-concealment decode");
+                    plc_frames.push(None);
+                }
             }
         }
         // The previous payload first (it names seq − 1, the frame before the
@@ -267,31 +313,43 @@ impl Ingest {
             }
         };
         // Offers: the main frame first, then the prev copy only when it is a
-        // reconstruction (its own datagram was lost). A normal duplicate was
-        // already offered with its own datagram; the decode above was for the
-        // codec's state, not for the buffer.
-        offer(&self.offers, main_frame);
+        // reconstruction (its own datagram was lost), then the wire-side PLC
+        // reconstructions in descending seq. A normal duplicate was already
+        // offered with its own datagram; the decode above was for the codec's
+        // state, not for the buffer.
+        offer(
+            &self.offers,
+            WireOffer {
+                frame: main_frame,
+                plc: false,
+            },
+            &self.drops,
+        );
         if gap >= 1
             && let Some(frame) = prev_frame
         {
-            offer(&self.offers, frame);
+            offer(&self.offers, WireOffer { frame, plc: false }, &self.drops);
+        }
+        for frame in plc_frames.into_iter().flatten() {
+            offer(&self.offers, WireOffer { frame, plc: true }, &self.drops);
         }
         self.last_seq = Some(dg.seq);
-    }
-}
-
-/// Hands one decoded frame to the playout task. A full channel drops the
-/// frame: the buffer's own deadlines catch up by dropping, and the read
-/// loop never waits on the buffer side.
-fn offer(offers: &mpsc::Sender<AudioFrame>, frame: AudioFrame) {
-    if offers.try_send(frame).is_err() {
-        debug!("the audio offer channel is full; dropping a frame");
     }
 }
 
 /// Sequence order over a wrapping u32: is `a` strictly after `b`?
 fn seq_after(a: u32, b: u32) -> bool {
     a != b && (a.wrapping_sub(b) as i32) > 0
+}
+
+/// Hands one decoded frame to the playout task. A full channel drops the
+/// frame and counts the drop (N-1): the buffer's own deadlines catch up by
+/// dropping, and the read loop never waits on the buffer side.
+fn offer(offers: &mpsc::Sender<WireOffer>, offer: WireOffer, drops: &AtomicU64) {
+    if offers.try_send(offer).is_err() {
+        drops.fetch_add(1, Ordering::Relaxed);
+        debug!("the audio offer channel is full; dropping a frame");
+    }
 }
 
 /// The datagram task: reads audio datagrams off the connection until it is
@@ -302,12 +360,14 @@ async fn read_loop<K: AudioCodec>(
     conn: Connection,
     mut codec: K,
     format: AudioFormat,
-    offers: mpsc::Sender<AudioFrame>,
+    offers: mpsc::Sender<WireOffer>,
+    drops: Arc<AtomicU64>,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut ingest = Ingest {
         offers,
         last_seq: None,
+        drops,
     };
     loop {
         if *stop.borrow() {
@@ -338,12 +398,13 @@ async fn playout_loop(
     mut sink: Box<dyn AudioSink>,
     mut playout: AudioPlayout,
     format: AudioFormat,
-    mut offers: mpsc::Receiver<AudioFrame>,
+    mut offers: mpsc::Receiver<WireOffer>,
     enabled: watch::Receiver<bool>,
     mut video_latency: watch::Receiver<Option<u64>>,
     mut stop: watch::Receiver<bool>,
     stop_tx: watch::Sender<bool>,
     stats_tx: watch::Sender<AudioStats>,
+    channel_drops: Arc<AtomicU64>,
     now_ns: impl Fn() -> u64,
 ) {
     let frame_ns = u64::from(format.frame_ms) * NS_PER_MS;
@@ -365,8 +426,14 @@ async fn playout_loop(
                 }
             }
             _ = session.wait_closed() => break,
-            frame = offers.recv() => match frame {
-                Some(frame) => playout.offer(frame, now_ns()),
+            offer = offers.recv() => match offer {
+                Some(WireOffer { frame, plc }) => {
+                    if plc {
+                        playout.offer_plc(frame, now_ns());
+                    } else {
+                        playout.offer(frame, now_ns());
+                    }
+                }
                 // The datagram side is gone: the path is over.
                 None => break,
             },
@@ -420,14 +487,21 @@ async fn playout_loop(
                         last_write = Some(now);
                     }
                 }
-                stats_tx.send_replace(playout.stats());
+                // The buffer's counters plus the offer channel's drops,
+                // which live in the datagram task and are folded in here
+                // (N-1).
+                let mut stats = playout.stats();
+                stats.channel_full_drops = channel_drops.load(Ordering::Relaxed);
+                stats_tx.send_replace(stats);
             }
         }
         if *stop.borrow() {
             break;
         }
     }
-    stats_tx.send_replace(playout.stats());
+    let mut stats = playout.stats();
+    stats.channel_full_drops = channel_drops.load(Ordering::Relaxed);
+    stats_tx.send_replace(stats);
     // Wake the other unit from its wait, whatever ended this loop.
     let _ = stop_tx.send(true);
 }
@@ -459,6 +533,7 @@ mod tests {
     use super::*;
     use crate::audio::codec::AudioError;
     use crate::protocol::AUDIO_CODEC_OPUS;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     const FORMAT: AudioFormat = AudioFormat {
         sample_rate: 48_000,
@@ -503,11 +578,14 @@ mod tests {
     /// The heart of R-2C-7 and R-2C-8: datagrams 1 and 2 are lost, datagram
     /// 3 arrives carrying payload 2 as its prev. The gap's uncovered slot
     /// (seq 1) is walked with an empty-payload decode BEFORE the real
-    /// decodes, the prev payload is decoded before the main one, the offers
-    /// go out main-first then the reconstruction, and the slot the prev
-    /// could not cover is offered to nobody — the buffer plays it as
-    /// `Missing`. A stale datagram afterwards touches neither the decoder
-    /// nor the channel.
+    /// decodes, the prev payload is decoded before the main one, and the
+    /// offers go out main-first, then the prev reconstruction, then the
+    /// wire-side PLC reconstruction of the uncovered slot in descending
+    /// sequence order (SF-2: the PLC output fills the gap through the
+    /// backfill path, counted where it is filled — descending, so the first
+    /// PLC frame never lands on the frontier and vanishes from the count).
+    /// A stale datagram afterwards touches neither the decoder nor the
+    /// channel.
     #[test]
     fn a_gap_conceals_in_seq_order_and_the_decoder_stays_sequential() {
         let (tx, mut rx) = mpsc::channel(16);
@@ -515,6 +593,7 @@ mod tests {
         let mut ingest = Ingest {
             offers: tx,
             last_seq: None,
+            drops: Arc::new(AtomicU64::new(0)),
         };
         // The first datagram: no gap, nothing before it on this wire.
         ingest.ingest(&mut codec, &FORMAT, datagram(0, b"p0", None));
@@ -531,17 +610,18 @@ mod tests {
             ],
             "the decoder's frames stay sequential across the gap"
         );
-        let offered_seq = |rx: &mut mpsc::Receiver<AudioFrame>| {
+        let offered_seq = |rx: &mut mpsc::Receiver<WireOffer>| {
             let mut seqs = Vec::new();
-            while let Ok(frame) = rx.try_recv() {
-                seqs.push(frame.seq);
+            while let Ok(offer) = rx.try_recv() {
+                seqs.push(offer.frame.seq);
             }
             seqs
         };
         assert_eq!(
             offered_seq(&mut rx),
-            vec![0u32, 3, 2],
-            "main first, then the reconstruction; the uncovered slot is not offered"
+            vec![0u32, 3, 2, 1],
+            "main, then the prev reconstruction, then the wire-side PLC reconstruction \
+             of the uncovered slot, in descending sequence order"
         );
         // A stale duplicate (datagram 2 arriving late, or a transport-level
         // copy): dropped without a decode and without an offer.
@@ -567,5 +647,32 @@ mod tests {
             "a missing duplicate is not a loss"
         );
         assert_eq!(offered_seq(&mut rx), vec![4]);
+    }
+
+    /// A full offer channel drops the frame and counts the drop (Task 6's
+    /// review N-1): a reader comparing `frames_sent` against the played and
+    /// late-dropped counts sees where the rest went, instead of an
+    /// unexplained hole at a `debug!` line.
+    #[test]
+    fn a_full_offer_channel_counts_its_drop() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let drops = Arc::new(AtomicU64::new(0));
+        let mk = || WireOffer {
+            frame: AudioFrame {
+                seq: 0,
+                t_ns: 0,
+                pcm: vec![0; 1920],
+            },
+            plc: false,
+        };
+        offer(&tx, mk(), &drops);
+        assert_eq!(drops.load(Ordering::Relaxed), 0, "the first offer fits");
+        offer(&tx, mk(), &drops);
+        assert_eq!(
+            drops.load(Ordering::Relaxed),
+            1,
+            "the channel-full drop is counted"
+        );
+        let _ = rx.try_recv();
     }
 }
