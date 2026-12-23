@@ -2,6 +2,10 @@
 //! against synthesized `StageStat`s, with no media pipeline involved.
 
 use yq_bench::report::*;
+use yq_bench::weaknet::{Cc, ImpairedProfile, RateMode, WeakNetOpts, check_weaknet};
+use yq_bench::{Detail, Source, proposed_gate_notes};
+use yq_core::media::fec::{FecMode, FecRatio};
+use yq_core::media::send::AdaptMode;
 use yq_core::stats::{Samples, StageStat};
 
 fn report_with(stages: &[(&str, f64)]) -> Report {
@@ -268,4 +272,90 @@ fn the_synth_4k_gate_uses_the_designs_numbers() {
     let misses = check_stream(&spiky_report, &t).unwrap_err();
     assert_eq!(misses.len(), 1, "{misses:?}");
     assert!(misses[0].contains("p99"), "{misses:?}");
+}
+
+#[test]
+fn the_new_mechanism_cells_are_record_only() {
+    let mut r = report_with(&[]);
+    r.extra = Some(serde_json::json!({
+        "receiver": {
+            "presented": 100,
+            "settled_received": 100,
+            "settled_presented": 10,
+            "settled_max_backlog_frames": 99.0,
+            "longest_gap_ms": 999999.0
+        }
+    }));
+    assert_eq!(
+        check_weaknet(&r, ImpairedProfile::M4, AdaptMode::V2, Cc::Cubic),
+        Ok(())
+    );
+    assert_eq!(
+        check_weaknet(&r, ImpairedProfile::Loss2, AdaptMode::Off, Cc::Delay),
+        Ok(())
+    );
+    assert!(check_weaknet(&r, ImpairedProfile::Loss2, AdaptMode::Off, Cc::Cubic).is_err());
+}
+
+#[test]
+fn the_proposed_gate_lines_are_recorded() {
+    let base = WeakNetOpts {
+        seconds: 30,
+        width: 1920,
+        height: 1080,
+        bitrate_kbps: 8000,
+        source: Source::Synth,
+        detail: Detail::Rich,
+        impaired: ImpairedProfile::Loss2,
+        cc: Cc::Cubic,
+        fps_cap: 0,
+        adapt: AdaptMode::Off,
+        fec: FecMode::Off,
+        intra_refresh: false,
+        rc: RateMode::Cbr,
+        seed: 7,
+        out: std::path::PathBuf::from("unused.json"),
+    };
+
+    let delay = proposed_gate_notes(&WeakNetOpts {
+        cc: Cc::Delay,
+        ..base.clone()
+    });
+    assert_eq!(delay.len(), 1);
+    assert!(
+        delay[0].contains("proposed gate (record-only)") && delay[0].contains("700"),
+        "{delay:?}"
+    );
+
+    let fec = proposed_gate_notes(&WeakNetOpts {
+        fec: FecMode::Fixed(FecRatio(2)),
+        ..base.clone()
+    });
+    assert_eq!(fec.len(), 1);
+    assert!(
+        fec[0].contains("proposed gate (record-only)") && fec[0].contains("800"),
+        "{fec:?}"
+    );
+
+    let v2 = proposed_gate_notes(&WeakNetOpts {
+        impaired: ImpairedProfile::Cap4,
+        adapt: AdaptMode::V2,
+        ..base.clone()
+    });
+    assert_eq!(v2.len(), 1);
+    assert!(
+        v2[0].contains("proposed gate (record-only)") && v2[0].contains("90%"),
+        "{v2:?}"
+    );
+
+    assert!(
+        proposed_gate_notes(&WeakNetOpts {
+            impaired: ImpairedProfile::M4,
+            cc: Cc::Delay,
+            fec: FecMode::Fixed(FecRatio(4)),
+            adapt: AdaptMode::V2,
+            ..base
+        })
+        .is_empty()
+    );
 }

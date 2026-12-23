@@ -420,8 +420,10 @@ async fn run_rounds(node: &NodeEndpoint, args: &ControlledArgs) -> Result<(), St
                 // SenderConfig.max_fps 交给采集线程的节拍器；媒体构建
                 // 不设帧率。0 是不设限（两进程场景的默认）。
                 max_fps: args.fps_cap,
-                adapt: false,
+                adapt: yq_core::media::send::AdaptMode::Off,
                 rebuild_shrinks_frames: true,
+                intra_refresh: false,
+                fec: yq_core::media::fec::FecConfig::default(),
             },
         )
         .map_err(|_| "run_sender must be called inside a runtime".to_string())?;

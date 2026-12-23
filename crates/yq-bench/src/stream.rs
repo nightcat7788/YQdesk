@@ -14,6 +14,8 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
+use yq_core::media::fec::FecMode;
+use yq_core::media::send::AdaptMode;
 use yq_core::stats::StageStat;
 
 use crate::quiet_window::{QuietOutcome, wait_for_quiet_window};
@@ -107,7 +109,9 @@ pub struct StreamOpts {
     pub impaired: ImpairedProfile,
     pub cc: Cc,
     pub fps_cap: u32,
-    pub adapt: bool,
+    pub adapt: AdaptMode,
+    pub fec: FecMode,
+    pub intra_refresh: bool,
     pub rc: RateMode,
     pub seed: u64,
     pub no_window_exclusion: bool,

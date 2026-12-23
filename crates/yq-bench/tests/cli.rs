@@ -6,6 +6,8 @@ use std::path::PathBuf;
 
 use clap::{CommandFactory, Parser};
 use yq_bench::{Cli, Command, Source, StreamOpts};
+use yq_core::media::fec::{FecMode, FecRatio};
+use yq_core::media::send::AdaptMode;
 
 #[test]
 fn stream_defaults_match_the_plan() {
@@ -299,7 +301,13 @@ fn weaknet_flags_parse_with_their_defaults() {
     assert_eq!(opts.impaired, yq_bench::ImpairedProfile::None);
     assert_eq!(opts.cc, yq_bench::Cc::Cubic);
     assert_eq!(opts.fps_cap, 0, "no fps cap by default");
-    assert!(!opts.adapt, "the controller is off by default");
+    assert_eq!(
+        opts.adapt,
+        AdaptMode::Off,
+        "the controller is off by default"
+    );
+    assert_eq!(opts.fec, FecMode::Off, "fec defaults to off");
+    assert!(!opts.intra_refresh, "intra-refresh defaults to off");
     assert_eq!(opts.rc, yq_bench::RateMode::Cbr);
     assert_eq!(opts.seed, 7, "the link's default seed");
     assert_eq!(opts.bitrate_kbps, 8000, "the clean default is unchanged");
@@ -336,7 +344,7 @@ fn the_impaired_flags_carry_onto_the_opts_and_the_file_name() {
     assert_eq!(opts.impaired, yq_bench::ImpairedProfile::Loss2);
     assert_eq!(opts.cc, yq_bench::Cc::Bbr3);
     assert_eq!(opts.fps_cap, 30);
-    assert!(opts.adapt);
+    assert_eq!(opts.adapt, AdaptMode::V1);
     assert_eq!(opts.rc, yq_bench::RateMode::Uvbr);
     assert_eq!(opts.seed, 9);
     assert_eq!(
@@ -472,4 +480,100 @@ fn no_window_exclusion_with_impaired_is_rejected() {
         panic!("the stream subcommand should parse into Command::Stream");
     };
     assert!(yq_bench::validate_stream(&StreamOpts::from(args)).is_ok());
+}
+
+#[test]
+fn adapt_bare_flag_means_v1_and_the_value_selects_the_mode() {
+    let parse = |extra: &[&str]| {
+        let mut argv = vec!["yq-bench", "stream"];
+        argv.extend_from_slice(extra);
+        let Command::Stream(args) = Cli::parse_from(argv).command else {
+            panic!("expected stream command");
+        };
+        StreamOpts::from(args).adapt
+    };
+    assert_eq!(parse(&[]), AdaptMode::Off);
+    assert_eq!(parse(&["--adapt"]), AdaptMode::V1);
+    assert_eq!(parse(&["--adapt", "v1"]), AdaptMode::V1);
+    assert_eq!(parse(&["--adapt", "v2"]), AdaptMode::V2);
+    assert_eq!(parse(&["--adapt", "off"]), AdaptMode::Off);
+}
+
+#[test]
+fn fec_flag_parses_off_auto_and_ratios() {
+    for (raw, expected) in [
+        ("off", FecMode::Off),
+        ("auto", FecMode::Auto),
+        ("0", FecMode::Fixed(FecRatio(0))),
+        ("1/32", FecMode::Fixed(FecRatio(1))),
+        ("1/16", FecMode::Fixed(FecRatio(2))),
+        ("1/8", FecMode::Fixed(FecRatio(4))),
+        ("1/4", FecMode::Fixed(FecRatio(8))),
+    ] {
+        let Command::Stream(args) = Cli::parse_from(["yq-bench", "stream", "--fec", raw]).command
+        else {
+            panic!("expected stream command");
+        };
+        assert_eq!(StreamOpts::from(args).fec, expected, "--fec {raw}");
+    }
+}
+
+#[test]
+fn fec_flag_rejects_other_strings() {
+    let err = Cli::try_parse_from(["yq-bench", "stream", "--fec", "1/3"])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("off") && err.contains("auto") && err.contains("1/8"),
+        "expected legal values in error: {err}"
+    );
+}
+
+#[test]
+fn cc_accepts_delay() {
+    let Command::Stream(args) =
+        Cli::parse_from(["yq-bench", "stream", "--impaired", "loss2", "--cc", "delay"]).command
+    else {
+        panic!("expected stream command");
+    };
+    assert_eq!(StreamOpts::from(args).cc, yq_bench::Cc::Delay);
+}
+
+#[test]
+fn intra_refresh_defaults_to_off() {
+    let Command::Stream(args) = Cli::parse_from(["yq-bench", "stream"]).command else {
+        panic!("expected stream command");
+    };
+    assert!(!StreamOpts::from(args).intra_refresh);
+
+    let Command::Stream(args) = Cli::parse_from(["yq-bench", "stream", "--intra-refresh"]).command
+    else {
+        panic!("expected stream command");
+    };
+    assert!(StreamOpts::from(args).intra_refresh);
+}
+
+#[test]
+fn the_default_report_name_names_the_mechanisms() {
+    let Command::Stream(args) = Cli::parse_from([
+        "yq-bench",
+        "stream",
+        "--impaired",
+        "loss2",
+        "--adapt",
+        "v2",
+        "--fec",
+        "1/8",
+        "--cc",
+        "delay",
+        "--intra-refresh",
+    ])
+    .command
+    else {
+        panic!("expected stream command");
+    };
+    assert_eq!(
+        StreamOpts::from(args).out,
+        PathBuf::from("docs/bench/reports/stream-1920x1080-scene-loss2-v2-fec-1-8-delay-ir.json")
+    );
 }

@@ -24,16 +24,17 @@
 //! error: the scenario records and exits non-zero, never hangs.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
 use yq_core::clock::monotonic_ns;
+use yq_core::media::fec::{FecConfig, FecMode};
 use yq_core::media::recv::{FrameTrace, ReceiverConfig, ReceiverSnapshot, run_receiver};
-use yq_core::media::send::{SenderConfig, SenderSnapshot, run_sender};
-use yq_core::platform::RateControl;
-use yq_core::protocol::Codec;
+use yq_core::media::send::{AdaptMode, SenderConfig, SenderSnapshot, run_sender};
+use yq_core::platform::{RateControl, ScaleTier};
+use yq_core::protocol::{Codec, ControlMessage, StreamReport};
 use yq_core::stats::{Samples, StageStat};
 use yq_core::testutil::{FakeDecoder, FakePresenter, connected_pair_on_with};
 use yq_core::transport::CongestionControl;
@@ -129,15 +130,15 @@ pub enum ImpairedProfile {
     Cap4,
 }
 
-/// Which congestion controller the impaired run's endpoints use
-/// (`--cc`; the reference machine's numbers: CUBIC collapses to ~5 Mbit/s
-/// under 2% loss + 30 ms round trip, BBR3 gets ~42 Mbit/s there).
+/// Which congestion controller the impaired run's endpoints use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Cc {
     /// iroh's default.
     Cubic,
     /// BBR3, through `yq-core`'s `CongestionControl::Bbr3`.
     Bbr3,
+    /// GCC-style delay-based controller (`yq-core`'s `CongestionControl::Delay`).
+    Delay,
 }
 
 /// The encoder's rate-control mode (`--rc`; Task 4's `RateControl`).
@@ -188,6 +189,7 @@ impl Cc {
         match self {
             Self::Cubic => "cubic",
             Self::Bbr3 => "bbr3",
+            Self::Delay => "delay",
         }
     }
 }
@@ -197,7 +199,55 @@ impl From<Cc> for CongestionControl {
         match cc {
             Cc::Cubic => CongestionControl::Cubic,
             Cc::Bbr3 => CongestionControl::Bbr3,
+            Cc::Delay => CongestionControl::Delay,
         }
+    }
+}
+
+pub(crate) fn adapt_label(mode: AdaptMode) -> &'static str {
+    match mode {
+        AdaptMode::Off => "off",
+        AdaptMode::V1 => "v1",
+        AdaptMode::V2 => "v2",
+    }
+}
+
+pub(crate) fn fec_label(mode: FecMode) -> String {
+    match mode {
+        FecMode::Off => "off".to_string(),
+        FecMode::Auto => "auto".to_string(),
+        FecMode::Fixed(r) => match r.0 {
+            0 => "fixed-0".to_string(),
+            1 => "fixed-1/32".to_string(),
+            2 => "fixed-1/16".to_string(),
+            4 => "fixed-1/8".to_string(),
+            8 => "fixed-1/4".to_string(),
+            n => format!("fixed-{n}/32"),
+        },
+    }
+}
+
+pub(crate) fn fec_file_label(mode: FecMode) -> String {
+    match mode {
+        FecMode::Off => "off".to_string(),
+        FecMode::Auto => "auto".to_string(),
+        FecMode::Fixed(r) => match r.0 {
+            0 => "0".to_string(),
+            1 => "1-32".to_string(),
+            2 => "1-16".to_string(),
+            4 => "1-8".to_string(),
+            8 => "1-4".to_string(),
+            n => format!("{n}-32"),
+        },
+    }
+}
+
+fn scale_label(tier: ScaleTier) -> &'static str {
+    match tier {
+        ScaleTier::Full => "full",
+        ScaleTier::S85 => "s85",
+        ScaleTier::S66 => "s66",
+        ScaleTier::S50 => "s50",
     }
 }
 
@@ -232,7 +282,9 @@ pub struct WeakNetOpts {
     pub impaired: ImpairedProfile,
     pub cc: Cc,
     pub fps_cap: u32,
-    pub adapt: bool,
+    pub adapt: AdaptMode,
+    pub fec: FecMode,
+    pub intra_refresh: bool,
     pub rc: RateMode,
     pub seed: u64,
     pub out: PathBuf,
@@ -251,6 +303,8 @@ impl From<&StreamOpts> for WeakNetOpts {
             cc: opts.cc,
             fps_cap: opts.fps_cap,
             adapt: opts.adapt,
+            fec: opts.fec,
+            intra_refresh: opts.intra_refresh,
             rc: opts.rc,
             seed: opts.seed,
             out: opts.out.clone(),
@@ -269,15 +323,44 @@ pub struct WeakNetFacts {
     presented_by: &'static str,
     impaired: &'static str,
     cc: &'static str,
+    adapt: &'static str,
+    fec: String,
+    intra_refresh: bool,
     seed: u64,
     /// The link's rule, in whole numbers (loss in percent, the rest in the
     /// unit the design writes).
     profile: ProfileFacts,
+    stream_report: StreamReportFacts,
     sender: SenderFacts,
     receiver: ReceiverFacts,
     link: LinkFacts,
     /// Both ends every 500 ms, in order.
     timeline: Vec<TimelineSample>,
+}
+
+/// Latest cumulative `StreamReport` observed on the sender's control stream.
+#[derive(Serialize)]
+struct StreamReportFacts {
+    completed_bytes: u64,
+    late_holed: u64,
+    late_starved: u64,
+    last_keyframe_seq: u64,
+    fec_recovered: u64,
+    parity_bytes: u64,
+}
+
+#[derive(Serialize)]
+struct AdaptViewFacts {
+    tier: u32,
+    bitrate_kbps: u32,
+    fps_cap: u32,
+    scale: &'static str,
+    capacity_kbps: u32,
+    queue_frames: f32,
+    cuts: u32,
+    climbs: u32,
+    rebuilds: u32,
+    episodes: u32,
 }
 
 #[derive(Serialize)]
@@ -322,6 +405,13 @@ struct SenderFacts {
     probes: u32,
     rebuilds: u32,
     source_fps: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adapt_view: Option<AdaptViewFacts>,
+    held_frames: u64,
+    recovery_episodes: u32,
+    fec_ratio_num: u8,
+    fec_frames: u64,
+    fec_parity_bytes: u64,
 }
 
 #[derive(Serialize)]
@@ -373,6 +463,11 @@ struct ReceiverFacts {
     freeze_meter_count: u64,
     freeze_meter_frozen_ms: u64,
     freeze_meter_longest_ms: u64,
+    fec_frames: u64,
+    fec_recovered: u64,
+    parity_bytes: u64,
+    late_holed: u64,
+    late_starved: u64,
 }
 
 #[derive(Serialize)]
@@ -409,6 +504,14 @@ struct TimelineSample {
     dropped_stale: u64,
     presented: u64,
     freezes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adapt_tier: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adapt_cuts: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adapt_climbs: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adapt_rebuilds: Option<u32>,
 }
 
 /// What one run produced, before it is dressed into a [`Report`].
@@ -520,6 +623,7 @@ fn dress_and_write(opts: &WeakNetOpts, outcome: RunOutcome, load: &str) -> Resul
     } = outcome;
     let mut notes = base_notes;
     notes.insert(0, format!("load: {load}"));
+    notes.extend(proposed_gate_notes(opts));
     notes.push(format!(
         "bitrate: {} kbps (constructed; this MFT reads it once, as a padding budget)",
         opts.bitrate_kbps
@@ -595,6 +699,22 @@ async fn run_pipelines(
     .map_err(|e| RunFailure::bare(format!("starting the receiver pipeline: {e}")))?;
     let snap_rx = receiver.snapshot.clone();
     let first_frame = receiver.first_frame.clone();
+    let mut report_rx = remote.subscribe_control();
+    let latest_report = Arc::new(Mutex::new(StreamReport::default()));
+    let latest_report_task = Arc::clone(&latest_report);
+    let report_task = tokio::spawn(async move {
+        loop {
+            match report_rx.recv().await {
+                Ok(ControlMessage::StreamReport(r)) => {
+                    *latest_report_task
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = r;
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
     let sender = run_sender(
         remote,
         media.capture,
@@ -609,6 +729,11 @@ async fn run_pipelines(
             // lower bitrate makes plain frames no smaller — tell the
             // controller not to ask for one.
             rebuild_shrinks_frames: opts.rc == RateMode::Cbr,
+            intra_refresh: opts.intra_refresh,
+            fec: FecConfig {
+                mode: opts.fec,
+                stripes: 8,
+            },
         },
     )
     .map_err(|_| RunFailure::bare("run_sender must be called inside a runtime".to_string()))?;
@@ -637,7 +762,12 @@ async fn run_pipelines(
                 receiver.running()
             ));
         }
-        timeline.push(TimelineSample::of(at_ms, &sender_snap, &recv_snap));
+        timeline.push(TimelineSample::of(
+            at_ms,
+            opts.adapt,
+            &sender_snap,
+            &recv_snap,
+        ));
         next += SAMPLE_EVERY;
         if next >= deadline {
             break;
@@ -660,6 +790,11 @@ async fn run_pipelines(
         }
     })
     .await;
+    report_task.abort();
+    let stream_report = latest_report
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
     let link_stats = network.stats();
     drop(network);
 
@@ -670,6 +805,7 @@ async fn run_pipelines(
         settle,
         sender_final,
         receiver_final,
+        stream_report,
         traces,
         first_present,
         started_ns,
@@ -724,6 +860,7 @@ fn assemble(
     settle: Option<(SenderSnapshot, ReceiverSnapshot)>,
     sender_final: SenderSnapshot,
     receiver_final: ReceiverSnapshot,
+    stream_report: StreamReport,
     traces: Vec<FrameTrace>,
     first_present: Option<u64>,
     started_ns: u64,
@@ -801,6 +938,9 @@ fn assemble(
         presented_by: "fake-presenter",
         impaired: opts.impaired.as_label(),
         cc: opts.cc.as_label(),
+        adapt: adapt_label(opts.adapt),
+        fec: fec_label(opts.fec),
+        intra_refresh: opts.intra_refresh,
         seed: opts.seed,
         profile: ProfileFacts {
             loss_percent: profile.loss * 100.0,
@@ -809,6 +949,14 @@ fn assemble(
             rate_mbps: profile.rate_bps.map(|bps| bps / 1_000_000),
             buffer_bytes: Some(profile.buffer_bytes as u64),
             correlated_jitter: profile.correlated_jitter,
+        },
+        stream_report: StreamReportFacts {
+            completed_bytes: stream_report.completed_bytes,
+            late_holed: stream_report.late_holed,
+            late_starved: stream_report.late_starved,
+            last_keyframe_seq: stream_report.last_keyframe_seq,
+            fec_recovered: stream_report.fec_recovered,
+            parity_bytes: stream_report.parity_bytes,
         },
         sender: SenderFacts {
             written_frames: sender_final.last_seq_sent + 1,
@@ -828,6 +976,26 @@ fn assemble(
             probes: sender_final.control.probes,
             rebuilds: sender_final.control.rebuilds,
             source_fps: sender_final.source_fps,
+            adapt_view: (opts.adapt == AdaptMode::V2).then(|| {
+                let v = sender_final.adapt_view;
+                AdaptViewFacts {
+                    tier: v.tier,
+                    bitrate_kbps: v.bitrate_kbps,
+                    fps_cap: v.fps_cap,
+                    scale: scale_label(v.scale),
+                    capacity_kbps: v.capacity_kbps,
+                    queue_frames: v.queue_frames,
+                    cuts: v.cuts,
+                    climbs: v.climbs,
+                    rebuilds: v.rebuilds,
+                    episodes: v.episodes,
+                }
+            }),
+            held_frames: sender_final.held_frames,
+            recovery_episodes: sender_final.recovery_episodes,
+            fec_ratio_num: sender_final.fec_ratio_num,
+            fec_frames: sender_final.fec_frames,
+            fec_parity_bytes: sender_final.fec_parity_bytes,
         },
         receiver: ReceiverFacts {
             received: receiver_final.report.received,
@@ -854,6 +1022,11 @@ fn assemble(
             freeze_meter_count: receiver_final.freeze.freeze_count,
             freeze_meter_frozen_ms: receiver_final.freeze.frozen_ms,
             freeze_meter_longest_ms: receiver_final.freeze.longest_freeze_ms,
+            fec_frames: receiver_final.fec_frames,
+            fec_recovered: receiver_final.fec_recovered,
+            parity_bytes: receiver_final.parity_bytes,
+            late_holed: receiver_final.late_holed,
+            late_starved: receiver_final.late_starved,
         },
         link: LinkFacts {
             sent_packets: stats.sent,
@@ -872,15 +1045,42 @@ fn assemble(
     (facts, stages)
 }
 
+/// Record-only proposed gates written to report `notes` (never `misses`).
+pub fn proposed_gate_notes(opts: &WeakNetOpts) -> Vec<String> {
+    let mut notes = Vec::new();
+    if opts.impaired == ImpairedProfile::Loss2 && opts.cc == Cc::Delay {
+        notes.push(
+            "proposed gate (record-only): loss2 + --cc delay: longest_gap_ms <= 700 \
+             (unmeasured; 正式测量时定)"
+                .to_string(),
+        );
+    }
+    if opts.impaired == ImpairedProfile::Loss2 && matches!(opts.fec, FecMode::Fixed(r) if r.0 >= 2)
+    {
+        notes.push(
+            "proposed gate (record-only): loss2 + --fec >=1/16: longest_gap_ms <= 800 \
+             (unmeasured; 正式测量时定)"
+                .to_string(),
+        );
+    }
+    if opts.impaired == ImpairedProfile::Cap4 && opts.adapt == AdaptMode::V2 {
+        notes.push(
+            "proposed gate (record-only): cap4 + --adapt v2: settled_presented >= 90% and \
+             settled_backlog <= 12 (unmeasured; 正式测量时定)"
+                .to_string(),
+        );
+    }
+    notes
+}
+
 /// One percent-free pass over the gate's rules; every threshold lives in
-/// the named constants above. `m4` and `cap4` without `--adapt` record
-/// without a gate: an empty miss list. `presented == 0` is a miss on every
-/// profile: a run that presented nothing (loss2 + CUBIC decoded zero real
-/// frames - the lane measured it) would otherwise pass the gap gate
-/// vacuously at `longest_gap_ms == 0`.
+/// the named constants above. Only the previously measured configurations
+/// (`cap4 + v1` and `loss2 + off + cubic`) are gated; new mechanism cells
+/// are record-only. `presented == 0` stays a miss on every profile.
 fn weaknet_misses(
     impaired: ImpairedProfile,
-    adapt: bool,
+    adapt: AdaptMode,
+    cc: Cc,
     presented: u64,
     settled_fraction: Option<f64>,
     settled_backlog: f32,
@@ -894,7 +1094,7 @@ fn weaknet_misses(
                 .to_string(),
         );
     }
-    if impaired == ImpairedProfile::Cap4 && adapt {
+    if impaired == ImpairedProfile::Cap4 && adapt == AdaptMode::V1 {
         match settled_fraction {
             Some(fraction) if fraction >= SETTLED_PRESENTED_MIN => {}
             Some(fraction) => misses.push(format!(
@@ -916,7 +1116,11 @@ fn weaknet_misses(
             ));
         }
     }
-    if impaired == ImpairedProfile::Loss2 && !adapt && longest_gap_ms > LOSS2_MAX_GAP_MS {
+    if impaired == ImpairedProfile::Loss2
+        && adapt == AdaptMode::Off
+        && cc == Cc::Cubic
+        && longest_gap_ms > LOSS2_MAX_GAP_MS
+    {
         misses.push(format!(
             "the longest presentation gap reached {longest_gap_ms:.0} ms \
              (gate {LOSS2_MAX_GAP_MS:.0} ms)"
@@ -929,7 +1133,8 @@ fn weaknet_misses(
 pub fn check_weaknet(
     report: &Report,
     impaired: ImpairedProfile,
-    adapt: bool,
+    adapt: AdaptMode,
+    cc: Cc,
 ) -> Result<(), Vec<String>> {
     let extra = report.extra.as_ref().ok_or_else(|| {
         vec!["the report carries no weak-net section: cannot judge any gate".to_string()]
@@ -978,6 +1183,7 @@ pub fn check_weaknet(
     let misses = weaknet_misses(
         impaired,
         adapt,
+        cc,
         presented,
         settled_fraction(settled_received, settled_presented),
         settled_backlog as f32,
@@ -1082,7 +1288,13 @@ fn stage_of(name: &'static str, unit: &'static str, values_ms: &[f64]) -> Option
 }
 
 impl TimelineSample {
-    fn of(at_ms: u64, sender: &SenderSnapshot, receiver: &ReceiverSnapshot) -> Self {
+    fn of(
+        at_ms: u64,
+        adapt: AdaptMode,
+        sender: &SenderSnapshot,
+        receiver: &ReceiverSnapshot,
+    ) -> Self {
+        let v2 = (adapt == AdaptMode::V2).then_some(sender.adapt_view);
         Self {
             at_ms,
             sent_fps: sender.stats.sent_fps,
@@ -1100,6 +1312,10 @@ impl TimelineSample {
             dropped_stale: receiver.report.dropped_stale,
             presented: receiver.presented,
             freezes: receiver.freeze.freeze_count,
+            adapt_tier: v2.map(|v| v.tier),
+            adapt_cuts: v2.map(|v| v.cuts),
+            adapt_climbs: v2.map(|v| v.climbs),
+            adapt_rebuilds: v2.map(|v| v.rebuilds),
         }
     }
 }
@@ -1107,10 +1323,10 @@ impl TimelineSample {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cc, Detail, FREEZE_GAP_MS, ImpairedProfile, LOSS2_MAX_GAP_MS, LinkStats, RateMode,
-        ReceiverSnapshot, SETTLE_MS, SETTLED_BACKLOG_MAX, SETTLED_PRESENTED_MIN, SenderSnapshot,
-        Source, WeakNetOpts, assemble, gap_summary, max_backlog_after, settled_fraction,
-        steady_after_ms, weaknet_misses,
+        AdaptMode, Cc, Detail, FREEZE_GAP_MS, FecMode, ImpairedProfile, LOSS2_MAX_GAP_MS,
+        LinkStats, RateMode, ReceiverSnapshot, SETTLE_MS, SETTLED_BACKLOG_MAX,
+        SETTLED_PRESENTED_MIN, SenderSnapshot, Source, StreamReport, WeakNetOpts, assemble,
+        gap_summary, max_backlog_after, settled_fraction, steady_after_ms, weaknet_misses,
     };
 
     /// 间隔统计与卡顿判定用合成的时间戳，不碰显卡。
@@ -1157,37 +1373,92 @@ mod tests {
         assert_eq!(max_backlog_after(&samples, 6_000), 0.0);
     }
 
-    /// 门槛判定：cap4+adapt 两条各自触发；loss2 无 adapt 只有间隔门槛；
-    /// m4 与 cap4 无 adapt 记录不设门槛。
     #[test]
-    fn the_gates_fire_per_profile_and_per_adapt() {
-        // cap4 + adapt: both gates pass.
+    fn the_gates_fire_exactly_on_the_measured_configurations() {
+        // cap4 + V1: both gates pass.
         assert!(
-            weaknet_misses(ImpairedProfile::Cap4, true, 100, Some(0.95), 3.0, 900.0).is_empty()
+            weaknet_misses(
+                ImpairedProfile::Cap4,
+                AdaptMode::V1,
+                Cc::Cubic,
+                100,
+                Some(0.95),
+                3.0,
+                900.0
+            )
+            .is_empty()
         );
-        // The fraction alone misses.
-        let misses = weaknet_misses(ImpairedProfile::Cap4, true, 100, Some(0.89), 3.0, 900.0);
+        // cap4 + V1: fraction alone misses.
+        let misses = weaknet_misses(
+            ImpairedProfile::Cap4,
+            AdaptMode::V1,
+            Cc::Cubic,
+            100,
+            Some(0.89),
+            3.0,
+            900.0,
+        );
         assert_eq!(misses.len(), 1);
         assert!(misses[0].contains("% of the received frames"), "{misses:?}");
-        // The backlog alone misses.
-        let misses = weaknet_misses(ImpairedProfile::Cap4, true, 100, Some(0.95), 13.0, 900.0);
+        // cap4 + V1: backlog alone misses.
+        let misses = weaknet_misses(
+            ImpairedProfile::Cap4,
+            AdaptMode::V1,
+            Cc::Cubic,
+            100,
+            Some(0.95),
+            13.0,
+            900.0,
+        );
         assert_eq!(misses.len(), 1);
         assert!(misses[0].contains("backlog"), "{misses:?}");
-        // Both miss.
+        // cap4 + V1: both miss.
         assert_eq!(
-            weaknet_misses(ImpairedProfile::Cap4, true, 100, Some(0.5), 20.0, 900.0).len(),
+            weaknet_misses(
+                ImpairedProfile::Cap4,
+                AdaptMode::V1,
+                Cc::Cubic,
+                100,
+                Some(0.5),
+                20.0,
+                900.0
+            )
+            .len(),
             2
         );
-        // No frames after the settle: the fraction gate says so.
+        // cap4 + V1: no frames after settle.
         assert_eq!(
-            weaknet_misses(ImpairedProfile::Cap4, true, 100, None, 0.0, 0.0).len(),
+            weaknet_misses(
+                ImpairedProfile::Cap4,
+                AdaptMode::V1,
+                Cc::Cubic,
+                100,
+                None,
+                0.0,
+                0.0
+            )
+            .len(),
             1
         );
-        // loss2 without adapt: only the gap gate, exactly at the bound is no miss.
+        // cap4 + V2 is record-only even with failing metrics.
+        assert!(
+            weaknet_misses(
+                ImpairedProfile::Cap4,
+                AdaptMode::V2,
+                Cc::Cubic,
+                100,
+                Some(0.1),
+                99.0,
+                999_999.0
+            )
+            .is_empty()
+        );
+        // loss2 + Off + Cubic: gap gate fires only above bound.
         assert!(
             weaknet_misses(
                 ImpairedProfile::Loss2,
-                false,
+                AdaptMode::Off,
+                Cc::Cubic,
                 100,
                 None,
                 0.0,
@@ -1197,7 +1468,8 @@ mod tests {
         );
         let misses = weaknet_misses(
             ImpairedProfile::Loss2,
-            false,
+            AdaptMode::Off,
+            Cc::Cubic,
             100,
             None,
             0.0,
@@ -1205,27 +1477,67 @@ mod tests {
         );
         assert_eq!(misses.len(), 1);
         assert!(misses[0].contains("presentation gap"), "{misses:?}");
-        // Record-only combinations.
-        assert!(weaknet_misses(ImpairedProfile::M4, false, 100, None, 99.0, 999_999.0).is_empty());
+        // loss2 + Off + Delay is record-only.
         assert!(
-            weaknet_misses(ImpairedProfile::Cap4, false, 100, None, 99.0, 999_999.0).is_empty()
+            weaknet_misses(
+                ImpairedProfile::Loss2,
+                AdaptMode::Off,
+                Cc::Delay,
+                100,
+                None,
+                99.0,
+                999_999.0
+            )
+            .is_empty()
+        );
+        // Other record-only combinations.
+        assert!(
+            weaknet_misses(
+                ImpairedProfile::M4,
+                AdaptMode::Off,
+                Cc::Cubic,
+                100,
+                None,
+                99.0,
+                999_999.0
+            )
+            .is_empty()
         );
         assert!(
-            weaknet_misses(ImpairedProfile::Loss2, true, 100, None, 99.0, 999_999.0).is_empty()
+            weaknet_misses(
+                ImpairedProfile::Cap4,
+                AdaptMode::Off,
+                Cc::Cubic,
+                100,
+                None,
+                99.0,
+                999_999.0
+            )
+            .is_empty()
         );
-        // A run that presented nothing is a miss on every profile: the lane
-        // measured loss2 + CUBIC decoding zero real frames, and the gap
-        // gate would otherwise pass at 0.0 vacuously.
-        for profile in [
-            ImpairedProfile::Loss2,
-            ImpairedProfile::M4,
-            ImpairedProfile::Cap4,
+        assert!(
+            weaknet_misses(
+                ImpairedProfile::Loss2,
+                AdaptMode::V1,
+                Cc::Cubic,
+                100,
+                None,
+                99.0,
+                999_999.0
+            )
+            .is_empty()
+        );
+        // A run that presented nothing is a miss on every profile/config.
+        for (profile, adapt, cc) in [
+            (ImpairedProfile::Loss2, AdaptMode::Off, Cc::Cubic),
+            (ImpairedProfile::Loss2, AdaptMode::Off, Cc::Delay),
+            (ImpairedProfile::M4, AdaptMode::V2, Cc::Cubic),
+            (ImpairedProfile::Cap4, AdaptMode::V2, Cc::Cubic),
         ] {
-            let misses = weaknet_misses(profile, false, 0, None, 0.0, 0.0);
-            assert_eq!(misses.len(), 1, "{profile:?}: {misses:?}");
+            let misses = weaknet_misses(profile, adapt, cc, 0, None, 0.0, 0.0);
+            assert_eq!(misses.len(), 1, "{profile:?}/{adapt:?}/{cc:?}: {misses:?}");
             assert!(misses[0].contains("presented nothing"), "{misses:?}");
         }
-        // The constants are the documented ones.
         assert_eq!(SETTLED_PRESENTED_MIN, 0.9);
         assert_eq!(SETTLED_BACKLOG_MAX, 12.0);
         assert_eq!(LOSS2_MAX_GAP_MS, 1000.0);
@@ -1304,7 +1616,9 @@ mod tests {
             impaired: ImpairedProfile::Cap4,
             cc: Cc::Cubic,
             fps_cap: 0,
-            adapt: true,
+            adapt: AdaptMode::V1,
+            fec: FecMode::Off,
+            intra_refresh: false,
             rc: RateMode::Cbr,
             seed: 7,
             out: std::path::PathBuf::from("unused.json"),
@@ -1316,6 +1630,7 @@ mod tests {
             None,
             SenderSnapshot::default(),
             ReceiverSnapshot::default(),
+            StreamReport::default(),
             Vec::new(),
             None,
             0,

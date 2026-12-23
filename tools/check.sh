@@ -12,6 +12,7 @@
 #   5. cargo test -p yq-server
 #   6. cargo test --release -p yq-core --test end_to_end_loopback
 #      --test impaired_stream --test adaptation --test keyframe_patience
+#      --test fec_stream
 #   7. cargo test --release -p yq-core --features testutil --lib
 #   8. the parser fuzz with a million rounds (YQ_FUZZ_ROUNDS)
 #
@@ -58,7 +59,7 @@ step "cargo test -p yq-core" cargo test -p yq-core
 step "cargo test -p yq-server" cargo test -p yq-server
 step "cargo test --release -p yq-core (the suites whose bounds are release-only)" \
     cargo test --release -p yq-core --no-fail-fast \
-    --test end_to_end_loopback --test impaired_stream --test adaptation --test keyframe_patience
+    --test end_to_end_loopback --test impaired_stream --test adaptation --test keyframe_patience --test fec_stream
 step "cargo test --release -p yq-core --features testutil --lib (the lib's release-only link bound)" \
     cargo test --release -p yq-core --features testutil --lib
 

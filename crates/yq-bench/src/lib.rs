@@ -31,6 +31,8 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use report::{BenchThresholds, check_click, check_first_frame, check_stream};
+use yq_core::media::fec::{FecMode, FecRatio};
+use yq_core::media::send::AdaptMode;
 use yq_core::transport::NodeEndpoint;
 
 pub use audio::{AudioOpts, check_audio, run_audio};
@@ -39,7 +41,35 @@ pub use directory::DirectoryOpts;
 pub use file::{FileOpts, check_file, run_file};
 pub use first_frame::{FirstFrameOpts, run_first_frame};
 pub use stream::{Detail, Source, StreamOpts, run_stream};
-pub use weaknet::{Cc, ImpairedProfile, RateMode};
+pub use weaknet::{Cc, ImpairedProfile, RateMode, proposed_gate_notes};
+
+/// Parses `--adapt off|v1|v2` (bare `--adapt` maps to `v1` via clap).
+pub fn parse_adapt_mode(s: &str) -> Result<AdaptMode, String> {
+    match s {
+        "off" => Ok(AdaptMode::Off),
+        "v1" => Ok(AdaptMode::V1),
+        "v2" => Ok(AdaptMode::V2),
+        other => Err(format!(
+            "invalid --adapt value {other:?}; expected one of: off, v1, v2"
+        )),
+    }
+}
+
+/// Parses `--fec off|auto|0|1/32|1/16|1/8|1/4` into `yq_core`'s `FecMode`.
+pub fn parse_fec_mode(s: &str) -> Result<FecMode, String> {
+    match s {
+        "off" => Ok(FecMode::Off),
+        "auto" => Ok(FecMode::Auto),
+        "0" => Ok(FecMode::Fixed(FecRatio(0))),
+        "1/32" => Ok(FecMode::Fixed(FecRatio(1))),
+        "1/16" => Ok(FecMode::Fixed(FecRatio(2))),
+        "1/8" => Ok(FecMode::Fixed(FecRatio(4))),
+        "1/4" => Ok(FecMode::Fixed(FecRatio(8))),
+        other => Err(format!(
+            "invalid --fec value {other:?}; expected one of: off, auto, 0, 1/32, 1/16, 1/8, 1/4"
+        )),
+    }
+}
 
 /// The bitrate a source's run defaults to when the command line names no
 /// `--bitrate-kbps`: the middle of the design's M8 band for the synthetic
@@ -102,7 +132,11 @@ pub fn validate_stream(opts: &StreamOpts) -> Result<(), String> {
     // The cap4 gate judges the steady state after the 10 s settle window;
     // a run shorter than that window plus another window of it has nothing
     // the gate can judge.
-    if opts.impaired == ImpairedProfile::Cap4 && opts.adapt && opts.check && opts.seconds < 20 {
+    if opts.impaired == ImpairedProfile::Cap4
+        && matches!(opts.adapt, AdaptMode::V1 | AdaptMode::V2)
+        && opts.check
+        && opts.seconds < 20
+    {
         return Err(format!(
             "--impaired cap4 --adapt --check needs --seconds >= 20: the settle \
              window alone is 10 s, and at least 10 s of steady state after it \
@@ -206,10 +240,21 @@ pub struct StreamArgs {
     /// default) is no cap.
     #[arg(long, default_value_t = 0)]
     pub fps_cap: u32,
-    /// Let the adaptation controller follow the link (fps cap and bitrate
-    /// target from the receiver's reports).
-    #[arg(long)]
-    pub adapt: bool,
+    /// Adaptation mode: bare `--adapt` keeps v1; `--adapt off|v1|v2` selects explicitly.
+    #[arg(
+        long,
+        num_args(0..=1),
+        default_value = "off",
+        default_missing_value = "v1",
+        value_parser = parse_adapt_mode
+    )]
+    pub adapt: AdaptMode,
+    /// Reed-Solomon FEC mode: `off`, `auto`, or fixed ratio `0|1/32|1/16|1/8|1/4`.
+    #[arg(long, value_parser = parse_fec_mode, default_value = "off")]
+    pub fec: FecMode,
+    /// Enable the gradual intra-refresh lever during keyframe-storm recovery.
+    #[arg(long, default_value_t = false)]
+    pub intra_refresh: bool,
     /// The encoder's rate-control mode: cbr pads cheap frames up to the
     /// constructed budget, uvbr does not pad (Task 4's measurement).
     #[arg(long, value_enum, default_value_t = RateMode::Cbr)]
@@ -258,6 +303,8 @@ impl From<StreamArgs> for StreamOpts {
             cc: args.cc,
             fps_cap: args.fps_cap,
             adapt: args.adapt,
+            fec: args.fec,
+            intra_refresh: args.intra_refresh,
             rc: args.rc,
             seed: args.seed,
             no_window_exclusion: args.no_window_exclusion,
@@ -267,16 +314,24 @@ impl From<StreamArgs> for StreamOpts {
                     source.as_label(),
                 )),
                 impaired => {
-                    // The label names everything that changes the run:
-                    // link, the adapt switch, and a non-default controller
-                    // — so Task 13's matrix writes one file per cell.
+                    // The label names everything that changes the run so each
+                    // matrix cell writes its own report file.
                     let mut label = impaired.as_label().to_string();
-                    if args.adapt {
-                        label.push_str("-adapt");
+                    match args.adapt {
+                        AdaptMode::Off => {}
+                        AdaptMode::V1 => label.push_str("-adapt"),
+                        AdaptMode::V2 => label.push_str("-v2"),
+                    }
+                    if args.fec != FecMode::Off {
+                        label.push_str("-fec-");
+                        label.push_str(&weaknet::fec_file_label(args.fec));
                     }
                     if args.cc != Cc::Cubic {
                         label.push('-');
                         label.push_str(args.cc.as_label());
+                    }
+                    if args.intra_refresh {
+                        label.push_str("-ir");
                     }
                     PathBuf::from(format!(
                         "docs/bench/reports/stream-{width}x{height}-{}-{label}.json",
@@ -572,9 +627,8 @@ pub fn run_command(command: Command) -> Result<i32, String> {
                         };
                         check_stream(&report, &thresholds)
                     }
-                    // The impaired gates read the run's own profile and
-                    // adapt flag (weaknet's named constants).
-                    _ => weaknet::check_weaknet(&report, impaired, opts.adapt),
+                    // The impaired gates read the run's own profile, adapt mode, and CC.
+                    _ => weaknet::check_weaknet(&report, impaired, opts.adapt, opts.cc),
                 };
                 match result {
                     Ok(()) => Ok(0),

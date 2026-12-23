@@ -11,6 +11,7 @@
 #   6. cargo test -p yq-core --features opus
 #   7. cargo test --release -p yq-core --test end_to_end_loopback
 #      --test impaired_stream --test adaptation --test keyframe_patience
+#      --test fec_stream
 #   8. cargo test --release -p yq-core --features testutil --lib
 #   9. the parser fuzz with a million rounds (YQ_FUZZ_ROUNDS)
 #
@@ -67,7 +68,7 @@ Invoke-Step "cargo clippy -p yq-core -p yq-server --all-targets --features testu
 Invoke-Step "cargo clippy -p yq-core --all-targets --features opus -- -D warnings" { cargo clippy -p yq-core --all-targets --features opus -- -D warnings }
 Invoke-Step "cargo test --workspace" { cargo test --workspace }
 Invoke-Step "cargo test -p yq-core --features opus" { cargo test -p yq-core --no-fail-fast --features opus }
-Invoke-Step "cargo test --release -p yq-core (the suites whose bounds are release-only)" { cargo test --release -p yq-core --no-fail-fast --test end_to_end_loopback --test impaired_stream --test adaptation --test keyframe_patience }
+Invoke-Step "cargo test --release -p yq-core (the suites whose bounds are release-only)" { cargo test --release -p yq-core --no-fail-fast --test end_to_end_loopback --test impaired_stream --test adaptation --test keyframe_patience --test fec_stream }
 Invoke-Step "cargo test --release -p yq-core --features testutil --lib (the lib's release-only link bound)" { cargo test --release -p yq-core --features testutil --lib }
 $env:YQ_FUZZ_ROUNDS = if ($env:YQ_FUZZ_ROUNDS) { $env:YQ_FUZZ_ROUNDS } else { "1000000" }
 Invoke-Step "parser fuzz, $env:YQ_FUZZ_ROUNDS rounds" { cargo test -p yq-core --test parse_fuzz }

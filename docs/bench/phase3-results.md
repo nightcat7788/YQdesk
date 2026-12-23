@@ -4,22 +4,69 @@
 
 ## 一、命令与环境
 
-未测量。本节等正式测量时填写；到时候环境取自报告的 `env`（同计划 C 的口径：`docs/bench/phase1c-results.md` 第一节）。将来量这些格子的命令与计划 C 的同形——进程内损伤链路、种子 7、1080p 合成源 rich、30 秒：
+未测量（全部命令未执行，供后续正式测量使用）。环境到正式测量时取自报告 JSON 的 `env` 字段（同 `docs/bench/phase1c-results.md` 第一节口径）。构建：
 
-```
+```powershell
 cargo build --release -p yq-bench -p yq-app-desktop -j 6
-target/release/yq-bench.exe stream --source synth --impaired <loss2|cap4|m4> [--cc cubic|bbr3|delay] [--adapt v2] [--fec <auto|off|ratio>] --seconds 30 --out docs/bench/reports/phase3-<名>.json [--check]
 ```
 
-第三档 `--cc delay` 与 `--adapt v2`、`--fec` 是本步给基准新加的开关；各格的开关组合以计划 3C 基准任务定下的场景表为准（`docs/superpowers/plans/2026-12-22-phase3c-cc.md` 的基准任务）。
+基线（3 格）与机制对照（9 格），种子 7、1080p 合成源 rich、30 秒：
+
+```powershell
+target/release/yq-bench.exe stream --source synth --impaired loss2 --seconds 30 --out docs/bench/reports/phase3-loss2-base.json --check
+target/release/yq-bench.exe stream --source synth --impaired m4    --seconds 30 --out docs/bench/reports/phase3-m4-base.json --check
+target/release/yq-bench.exe stream --source synth --impaired cap4  --seconds 30 --out docs/bench/reports/phase3-cap4-base.json --check
+
+target/release/yq-bench.exe stream --source synth --impaired loss2 --adapt v2 --seconds 30 --out docs/bench/reports/phase3-loss2-v2.json --check
+target/release/yq-bench.exe stream --source synth --impaired m4    --adapt v2 --seconds 30 --out docs/bench/reports/phase3-m4-v2.json --check
+target/release/yq-bench.exe stream --source synth --impaired cap4  --adapt v2 --seconds 30 --out docs/bench/reports/phase3-cap4-v2.json --check
+
+target/release/yq-bench.exe stream --source synth --impaired loss2 --fec 1/8 --seconds 30 --out docs/bench/reports/phase3-loss2-fec1-8.json --check
+target/release/yq-bench.exe stream --source synth --impaired m4    --fec 1/8 --seconds 30 --out docs/bench/reports/phase3-m4-fec1-8.json --check
+target/release/yq-bench.exe stream --source synth --impaired cap4  --fec 1/8 --seconds 30 --out docs/bench/reports/phase3-cap4-fec1-8.json --check
+
+target/release/yq-bench.exe stream --source synth --impaired loss2 --cc delay --seconds 30 --out docs/bench/reports/phase3-loss2-delay.json --check
+target/release/yq-bench.exe stream --source synth --impaired m4    --cc delay --seconds 30 --out docs/bench/reports/phase3-m4-delay.json --check
+target/release/yq-bench.exe stream --source synth --impaired cap4  --cc delay --seconds 30 --out docs/bench/reports/phase3-cap4-delay.json --check
+```
+
+旋钮对照（恢复旋钮、渐进刷新与 FEC 比例曲线，均未执行）：
+
+```powershell
+# 渐进刷新（需确认硬件 MFT 实际生效，#[ignore] GPU 测试 + 弱网对照）
+target/release/yq-bench.exe stream --source synth --impaired loss2 --intra-refresh --seconds 30 --out docs/bench/reports/phase3-loss2-ir.json
+# FEC 比例曲线（1/32, 1/16, 1/8, 1/4）
+target/release/yq-bench.exe stream --source synth --impaired loss2 --fec <1/32|1/16|1/8|1/4> --seconds 30 --out docs/bench/reports/phase3-loss2-fec-<ratio>.json
+target/release/yq-bench.exe stream --source synth --impaired cap4  --fec <1/32|1/16|1/8|1/4> --seconds 30 --out docs/bench/reports/phase3-cap4-fec-<ratio>.json
+# BBR3 对比（与第四节源码诊断互证）
+target/release/yq-bench.exe stream --source synth --impaired loss2 --cc bbr3 --seconds 30 --out docs/bench/reports/phase3-loss2-bbr3.json
+```
 
 ## 二、结果表
 
-未测量。每一格"未测量"，旁边写量它的命令——上面的模板代入具体的链路、拥塞控制、自适应、冗余组合。本计划的收尾任务按场景表把格子排满（三条链路 × 三个机制，加三条基线格，见计划文档"留给正式测量的清单"）；现在一格数字都没有，本步没有产生任何测量。
+未测量——本步没有产生任何测量数字，每格均写明对应命令：
+
+| 链路 | 基线（CUBIC, adapt off, fec off） | `--adapt v2` | `--fec 1/8` | `--cc delay` |
+|---|---|---|---|---|
+| `loss2`（2% 丢包, 15 ms, 无抖动） | 未测量（`phase3-loss2-base.json`） | 未测量（`phase3-loss2-v2.json`） | 未测量（`phase3-loss2-fec1-8.json`） | 未测量（`phase3-loss2-delay.json`） |
+| `m4`（2% 丢包, 15 ms, ±30 ms 抖动） | 未测量（`phase3-m4-base.json`） | 未测量（`phase3-m4-v2.json`） | 未测量（`phase3-m4-fec1-8.json`） | 未测量（`phase3-m4-delay.json`） |
+| `cap4`（4 Mbit/s 限速, 100 ms 缓冲） | 未测量（`phase3-cap4-base.json`） | 未测量（`phase3-cap4-v2.json`） | 未测量（`phase3-cap4-fec1-8.json`） | 未测量（`phase3-cap4-delay.json`） |
+
+提议门槛（只写入报告 `notes`，不进入 `misses`，均为未测量建议值）：
+- `loss2 + --cc delay`：`longest_gap_ms <= 700`（正式测量时定）
+- `loss2 + --fec >=1/16`：`longest_gap_ms <= 800`（正式测量时定）
+- `cap4 + --adapt v2`：`settled_presented >= 90%` 且 `settled_backlog <= 12`（正式测量时定）
 
 ## 三、每个数字的来源
 
-未测量——本步没有产出任何数字。将来的口径沿用计划 C 的（`docs/bench/phase1c-results.md` 第一节"口径"）：每个数字后面写它来自哪一份报告。唯一的例外是第四节：它的每个出处是源码行号或计划 C 已入库的测量，不是本步的运行。
+未测量——本步没有产出任何实测数字。正式测量后，第二节每格读自对应 JSON 的以下字段路径：
+- `extra.receiver.presented`、`extra.receiver.settled_received`、`extra.receiver.settled_presented`、`extra.receiver.settled_max_backlog_frames`
+- `extra.receiver.longest_gap_ms`、`extra.receiver.freeze_meter_count`、`extra.receiver.freeze_meter_frozen_ms`、`extra.receiver.steady_after_ms`
+- `extra.receiver.fec_frames`、`extra.receiver.fec_recovered`、`extra.receiver.parity_bytes`、`extra.receiver.late_holed`、`extra.receiver.late_starved`
+- `extra.sender.adapt_view`、`extra.sender.held_frames`、`extra.sender.recovery_episodes`、`extra.sender.fec_ratio_num`、`extra.sender.fec_frames`、`extra.sender.fec_parity_bytes`
+- `extra.stream_report`（发送侧控制广播收到的最新累计 `StreamReport`）
+
+唯一的例外是第四节：其出处均为 `noq-proto-1.7.0` 源码行号或 `docs/bench/phase1c-results.md` 已入库测量。
 
 ## 四、BBR3 在 2% 丢包下的塌缩（读源码的诊断，非测量）
 
@@ -76,8 +123,17 @@ target/release/yq-bench.exe stream --source synth --impaired <loss2|cap4|m4> [--
 
 ## 五、未验证项和原因
 
-未测量。由本计划的收尾任务收口时填写。与本节已知相关的：第四节机理链的推断部分（触发频率、停段的因果对接）没有插桩运行可证；恢复时长只有源码给出的时间量级（探测等待 2–3 秒、共存出口的几轮、ProbeRTT 周期 5 秒），既无严格下界也没有上界，共存出口的轮数没有仿真；第三节的 BBR3 对照在写端修复（`916a444`）之前的树上量成，修复之后的样子未量（`docs/bench/phase1c-results.md` 第七节第 2 条）。
+- **九格弱网基准与三条基线**（未测量）：按用户开发优先决定推迟到 Stage 5 统一测量（需要安静窗口，无需桌面）。
+- **M4 弱网卡顿（≤ 1 s/小时）与真实网络/netem 对照**（未测量）：同上；且最终口径需第二台电脑 + 真实丢包/抖动链路。
+- **M2（连接失败率 ≤ 0.1%）、M1（换网保持）、M3/M5/M9/CrossDesk 基线**（未测量）：需要第二台电脑、自托管 `yq-server`、双网卡或 CrossDesk。
+- **恢复旋钮毫秒增益、FEC 各比例代价曲线**（未测量）：同九格基准。
+- **渐进刷新真实硬件效果**（未测量）：`#[ignore]` 的 GPU 测试需要桌面会话 + GPU；Intel MFT 是否真实履行属性尚未证实。
+- **BBR3 第四节诊断的推断部分**（触发频率、停段因果对接）与共存出口轮数：无插桩运行，保持标注为源码推断。
+- **CI（`.github/workflows/ci.yml`）**（未验证）：经核对 CI 调用 `tools/check.ps1` 与 `tools/check.sh`，未新增 crate，无需修改；因无远端仓库，CI 尚未运行。
+- **Linux / macOS 编译与运行**（未验证）：开发机仅 Windows MSVC 环境。
 
 ## 六、给下一步的输入
 
-未测量。由本计划的收尾任务收口时填写。将来的输入至少包括：拥塞控制默认值的待决（第四节第 6 条的选项）、真实网络（netem、第二台机器）上 BBR3 塌缩形状的核验、以及计划文档"留给正式测量的清单"里各格的命令。
+- **默认值复核（均未变）**：拥塞控制 `CongestionControl::Cubic`（`endpoint.rs`）、自适应 `AdaptMode::Off`（`send.rs`）、构造码率 `8000` kbps（`send.rs`）、渐进刷新 `intra_refresh: false`（`send.rs`）、FEC `FecMode::Auto` 起始比例 `0`（`fec.rs`）。是否切换默认值留待正式测量后由所有者决策。
+- **读表法**：九格报告先对比同链路基线与各机制的 `presented`、`longest_gap_ms`、`freeze_meter_frozen_ms` 与 `steady_after_ms`；`cap4` 重点看 `settled_presented`、`settled_max_backlog_frames` 与 `adapt_view.rebuilds`；`loss2` 重点看 `fec_recovered`、`parity_bytes`、`late_holed`、`late_starved` 与 `stream_report` 账目差异。
+- **正式测量清单**：见 `docs/superpowers/plans/2026-12-22-phase3c-cc.md`“留给正式测量的清单”（10 项）。

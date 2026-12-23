@@ -17,7 +17,9 @@ fn short_stream_run_produces_a_report() {
         impaired: yq_bench::ImpairedProfile::None,
         cc: yq_bench::Cc::Cubic,
         fps_cap: 0,
-        adapt: false,
+        adapt: yq_core::media::send::AdaptMode::Off,
+        fec: yq_core::media::fec::FecMode::Off,
+        intra_refresh: false,
         rc: yq_bench::RateMode::Cbr,
         seed: 7,
         no_window_exclusion: false, // 测量恒为假：只看画面走 CLI 的 --no-window-exclusion
