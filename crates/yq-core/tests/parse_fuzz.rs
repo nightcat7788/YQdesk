@@ -13,9 +13,9 @@ use iroh::SecretKey;
 use yq_core::protocol::{
     AudioDatagram, CONTROL_MAX_LEN, ClipboardMessage, Codec, ControlMessage, FRAME_HEADER_LEN,
     FrameHeader, InputEvent, InputKind, MouseButton, MoveDatagram, ReceiverReport, SenderStats,
-    decode_audio_datagram, decode_clipboard, decode_control, decode_input, decode_move_datagram,
-    encode_audio_datagram, encode_clipboard, encode_control, encode_input, encode_move_datagram,
-    wire::decode,
+    StreamReport, decode_audio_datagram, decode_clipboard, decode_control, decode_input,
+    decode_move_datagram, encode_audio_datagram, encode_clipboard, encode_control, encode_input,
+    encode_move_datagram, wire::decode,
 };
 use yq_core::ticket::{TICKET_TTL, Ticket, new_ticket};
 
@@ -134,6 +134,15 @@ fn control_frames_take_broken_and_lying_input() {
             sent_fps: 59.5,
             dropped_unsent: 1,
             uni_open_waits: 0,
+        }),
+        // 计划 3A：接收端的流级账目（六个字段都取非零值）。
+        ControlMessage::StreamReport(StreamReport {
+            completed_bytes: 1_234_567,
+            late_holed: 3,
+            late_starved: 11,
+            last_keyframe_seq: 900,
+            fec_recovered: 5,
+            parity_bytes: 4096,
         }),
     ];
     let honest: Vec<Vec<u8>> = messages

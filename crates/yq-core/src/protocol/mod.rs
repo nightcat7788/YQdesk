@@ -18,7 +18,8 @@ pub use audio::{
 };
 pub use control::{
     CONTROL_MAX_LEN, Capabilities, ControlMessage, ControlReadError, DisplayInfo, ReceiverReport,
-    RejectReason, SenderStats, decode_control, encode_control, read_control, write_control,
+    RejectReason, SenderStats, StreamReport, decode_control, encode_control, read_control,
+    write_control,
 };
 pub use features::{
     FEATURE_AUDIO, FEATURE_FILE_TRANSFER, FEATURE_MULTI_DISPLAY, PeerFeatures, our_features,

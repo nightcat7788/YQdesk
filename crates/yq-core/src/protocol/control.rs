@@ -60,6 +60,31 @@ pub struct SenderStats {
     pub uni_open_waits: u64,
 }
 
+/// The receiver's stream-level account, sent back with every `ReceiverReport`.
+/// Every field is cumulative since the session began, so losing a report costs
+/// time resolution and never correctness (plan 3A's controller reads capacity
+/// as a difference between two reports). Until plan 3B lands its forward-error
+/// correction, `fec_recovered` and `parity_bytes` are always 0.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamReport {
+    /// Payload bytes of the frames received whole (where the capacity reading
+    /// comes from; it does not say whether a frame was presented).
+    pub completed_bytes: u64,
+    /// Frames dropped at their deadline with at least half of their bytes
+    /// readable (the loss shape: holes).
+    pub late_holed: u64,
+    /// Frames dropped at their deadline with less than half of their bytes
+    /// readable (the capacity shape: starvation).
+    pub late_starved: u64,
+    /// The sequence number of the latest keyframe that decoded.
+    pub last_keyframe_seq: u64,
+    /// Frames completed by parity shards (plan 3B fills this; always 0 until
+    /// then).
+    pub fec_recovered: u64,
+    /// Parity shard bytes received (plan 3B fills this; always 0 until then).
+    pub parity_bytes: u64,
+}
+
 /// Append-only: never renumber, only add at the end. Peers that only know a
 /// prefix of these variants stay compatible: unknown bodies decode to
 /// [`ControlReadError::Unknown`] and are skipped.
@@ -233,6 +258,9 @@ pub enum ControlMessage {
         client_nonce: [u8; 16],
         proof: [u8; 32],
     },
+    /// The receiver's stream-level account, sent with every `ReceiverReport`
+    /// (plan 3A). A peer from before plan 3A skips it as an unknown message.
+    StreamReport(StreamReport),
 }
 
 /// Hand-written `Debug`: the derived one prints `Hello`'s 32-byte token — a
@@ -404,6 +432,7 @@ impl std::fmt::Debug for ControlMessage {
                 .field("client_nonce", client_nonce)
                 .field("proof", proof)
                 .finish(),
+            Self::StreamReport(report) => f.debug_tuple("StreamReport").field(report).finish(),
         }
     }
 }
