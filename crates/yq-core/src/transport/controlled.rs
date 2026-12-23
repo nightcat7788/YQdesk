@@ -641,7 +641,7 @@ async fn accept_inner(
         // the composition mistake too, so this is not a debug_assert
         // (review round 1, S1).
         warn!(
-            "the authorization ladder has no admitting hook: AuthHooks.password is None \
+            "the authorization ladder has no admitting hook: nothing granted the peer \
              and AuthHooks.prompt is None; refusing the peer"
         );
         reply_and_close(&conn, &mut send, &rejected(RejectReason::Unauthorized)).await;

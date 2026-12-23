@@ -80,7 +80,10 @@ impl HttpDirectory {
     }
 
     /// Sends `wire` with the given signature headers (`X-YQ-Id`/`-Ts`/
-    /// `-Nonce`/`-Sig`). Rejects any non-2xx status.
+    /// `-Nonce`/`-Sig`). Rejects any non-2xx status. The client speaks only
+    /// GET and POST: any other method is refused (`Config`) instead of
+    /// silently going out as a GET whose signature names a different verb
+    /// (the server lane's Task 6 review, Should-fix 1).
     async fn send_with_headers(
         &self,
         method: &str,
@@ -89,10 +92,14 @@ impl HttpDirectory {
         wire: Vec<u8>,
     ) -> Result<reqwest::Response, DirectoryError> {
         let url = format!("{}{path}", self.base_url);
-        let mut request = if method == "POST" {
-            self.client.post(&url)
-        } else {
-            self.client.get(&url)
+        let mut request = match method {
+            "POST" => self.client.post(&url),
+            "GET" => self.client.get(&url),
+            other => {
+                return Err(DirectoryError::Config(format!(
+                    "the directory client speaks only GET and POST, not {other:?}"
+                )));
+            }
         };
         request = request
             .header("X-YQ-Id", &signed.id)

@@ -255,16 +255,28 @@ impl AuthStateFile {
         Ok(read_json(&self.path)?.unwrap_or_default())
     }
 
-    /// Persists the table, pruned and bounded first (ruling R-2A-12):
-    /// entries whose lockout expired and whose failure window closed are
-    /// dropped, then the oldest, until at most [`AUTH_STATE_MAX_ENTRIES`]
-    /// entries are written — a flood of fresh keys must not grow
-    /// `auth_state.json` without bound. The failure window is the default
-    /// limiter's: the persisted format is owned here and the shipped
-    /// configuration is the default one.
+    /// Persists the table, pruned and bounded first (ruling R-2A-12), with
+    /// the default limiter's window. A caller whose limiter runs a custom
+    /// configuration must use [`AuthStateFile::save_with_config`] with
+    /// [`RateLimiterState::config`] instead (ruling R-2A-13): pruning a
+    /// longer window by the default's 10 minutes would silently drop a
+    /// partial failure count that would still escalate into a lockout.
     pub fn save(&self, entries: &BTreeMap<String, FailureEntry>) -> Result<(), SettingsError> {
+        self.save_with_config(entries, RateLimitConfig::default())
+    }
+
+    /// [`AuthStateFile::save`] with the limiter's own configuration (ruling
+    /// R-2A-13): the pruning keeps an entry while its lockout is live or its
+    /// failure window — measured against *this* config — is still open, then
+    /// bounds at [`AUTH_STATE_MAX_ENTRIES`] entries, expired-window ones
+    /// first. A live lockout is never pruned whatever the window is.
+    pub fn save_with_config(
+        &self,
+        entries: &BTreeMap<String, FailureEntry>,
+        config: RateLimitConfig,
+    ) -> Result<(), SettingsError> {
         let now = unix_ms_now();
-        let window_ms = RateLimitConfig::default().window.as_millis() as u64;
+        let window_ms = config.window.as_millis() as u64;
         let mut kept: BTreeMap<String, FailureEntry> = entries
             .iter()
             .filter(|(_, entry)| {
@@ -295,7 +307,7 @@ impl AuthStateFile {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use iroh::EndpointId;
     use tempfile::tempdir;
@@ -541,6 +553,72 @@ mod tests {
         let loaded = auth.load()?;
         assert!(!loaded.contains_key("dead"), "the dead entry was persisted");
         assert!(loaded.contains_key("live"), "the live entry was pruned");
+        Ok(())
+    }
+
+    /// Ruling R-2A-13 (Task 3's review S1): the save prunes with the
+    /// limiter's own configuration. With a window longer than the default's
+    /// 10 minutes, a partial failure count whose window is still open under
+    /// the real config must survive save → load — and still escalate into a
+    /// lockout on the next failures. A live lockout survives either way
+    /// (the retention keeps an unexpired `locked_until` regardless of the
+    /// window); the default-window save is what would lose the count.
+    #[test]
+    fn a_custom_longer_window_keeps_the_partial_count_across_a_save() -> Result<(), SettingsError> {
+        let dir = tempdir().unwrap();
+        let auth = AuthStateFile::open(dir.path())?;
+        // Real wall-clock time: the store prunes against the same clock.
+        let now = now_unix_ms();
+        // The custom assembly: the same attempts and lockouts, a 20-minute
+        // window (twice the default's).
+        let custom = RateLimitConfig {
+            window: Duration::from_secs(20 * 60),
+            ..RateLimitConfig::default()
+        };
+        let mut limiter = RateLimiterState::new(custom);
+        // Three failures 11 minutes ago: outside the default window (which
+        // would prune the count away), inside the custom one.
+        let first = now - 11 * 60_000;
+        for i in 0..3u64 {
+            limiter.record_failure("attacker", first + i);
+        }
+        // A live lockout: the fifth failure of another peer, still locked.
+        let locked_at = now - 1_000;
+        for i in 0..5u64 {
+            limiter.record_failure("locker", locked_at + i);
+        }
+        let snapshot = limiter.snapshot();
+        assert_eq!(snapshot["attacker"].count, 3);
+        assert_eq!(snapshot["locker"].locked_until_unix_ms, locked_at + 30_004);
+
+        // Saved with the limiter's own configuration: both entries survive.
+        auth.save_with_config(&snapshot, limiter.config())?;
+        let loaded = auth.load()?;
+        assert_eq!(
+            loaded.get("attacker").map(|entry| entry.count),
+            Some(3),
+            "the partial count inside the custom window was pruned"
+        );
+        assert!(loaded.contains_key("locker"), "the live lockout was pruned");
+
+        // The count still escalates after the round trip: the next two
+        // failures reach the custom limiter's fifth and lock.
+        let mut restored = RateLimiterState::restore(loaded, custom);
+        assert_eq!(restored.record_failure("attacker", now), 0);
+        assert_eq!(restored.record_failure("attacker", now + 1), 30_000);
+
+        // The default-window save drops the same partial count (its window
+        // closed 11 minutes ago against the default's 10) while keeping the
+        // live lockout — the distinction the custom save exists for.
+        let default_dir = tempdir().unwrap();
+        let default_auth = AuthStateFile::open(default_dir.path())?;
+        default_auth.save(&snapshot)?;
+        let default_loaded = default_auth.load()?;
+        assert!(
+            !default_loaded.contains_key("attacker"),
+            "the default-window save must prune the closed-window count"
+        );
+        assert!(default_loaded.contains_key("locker"));
         Ok(())
     }
 

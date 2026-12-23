@@ -47,6 +47,9 @@ const SHORT_TEST_BOUND: Duration = Duration::from_secs(30);
 /// The reconnect bound the brief pins: the second `Connected` must arrive
 /// within 45 s of the blackout (30 s idle timeout + backoff + one dial).
 const RECONNECT_BOUND: Duration = Duration::from_secs(45);
+/// The give-up bound: the final error travels one dial after the `Down`
+/// (a 1 s backoff sleep, then the immediate `GivenUp`), so 10 s is generous.
+const GIVEUP_BOUND: Duration = Duration::from_secs(10);
 
 /// The controlled side's offer (size is arbitrary: the handshake only
 /// negotiates the codec).
@@ -359,6 +362,125 @@ async fn a_lost_connection_reconnects_within_the_grace_window_without_a_prompt()
     })
     .await
     .expect("the grace reconnect test did not finish within its bound");
+}
+
+/// Ruling R-2A-22 (Task 13's review R-13-1): after a session lived, a final
+/// answer from a peer or a store ends supervision — a changed identity (the
+/// cancelled pin alert's `ConnectError::IdentityChanged`) is not retried. The
+/// events run `Connected`, `Down`, `GivenUp`, and the connect closure is not
+/// dialed a third time: the wait below spans more than two backoff steps.
+#[tokio::test]
+async fn a_changed_identity_after_a_session_lived_gives_up_instead_of_retrying() {
+    tokio::time::timeout(SHORT_TEST_BOUND, async {
+        let (controlled, controller, _network) = pair_on_link().await;
+        let grace = Arc::new(GraceTrust::new());
+        let prompts = Arc::new(AtomicU64::new(0));
+        // The first visit goes through the trusted arm, like the reconnect
+        // tests: only the closure's second answer is what this test rules on.
+        grace.remember(&controller.addr.id, permission::CONTROL, RESUME_GRACE);
+
+        let accept = tokio::spawn({
+            let controlled = controlled.clone();
+            let hooks = hooks_for(&grace, &prompts);
+            async move {
+                accept_controller_auth(
+                    &controlled,
+                    offer(),
+                    false,
+                    TicketTokens::default(),
+                    hooks,
+                    our_features(),
+                )
+                .await
+            }
+        });
+
+        // The supervisor's dial: the first call really connects, every later
+        // call answers `IdentityChanged` — the cancelled pin alert's error.
+        let dials = Arc::new(AtomicU64::new(0));
+        let dials_seen = Arc::clone(&dials);
+        let (controller_ep, addr) = (controller.clone(), controlled.addr.clone());
+        let connect = move || {
+            let n = dials_seen.fetch_add(1, Ordering::SeqCst) + 1;
+            let (controller_ep, addr) = (controller_ep.clone(), addr.clone());
+            Box::pin(async move {
+                if n > 1 {
+                    return Err(ConnectError::IdentityChanged {
+                        pinned: "\"the-pinned-key\"".into(),
+                        presented: "\"the-presented-key\"".into(),
+                    });
+                }
+                connect_controller_addr_within(
+                    &controller_ep,
+                    &addr,
+                    caps(),
+                    permission::CONTROL,
+                    None,
+                    None,
+                    || {},
+                    DIAL_BOUND,
+                    DIAL_BOUND,
+                    our_features(),
+                )
+                .await
+            })
+                as Pin<Box<dyn Future<Output = Result<ControllerSession, ConnectError>> + Send>>
+        };
+        let (events_tx, mut events_rx) = mpsc::channel(8);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        supervise_sessions(connect, events_tx, shutdown_rx);
+
+        let SessionEvent::Connected(_first) = tokio::time::timeout(ROUND_BOUND, events_rx.recv())
+            .await
+            .expect("test: no Connected event within its bound")
+            .expect("test: the supervisor ended before the first connect")
+        else {
+            panic!("the first event must be Connected");
+        };
+        let remote = match accept
+            .await
+            .expect("test: the accept task panicked")
+            .expect("test: the accept round failed")
+        {
+            AcceptOutcome::Session(session) => session,
+            other => panic!("expected a session, got {other:?}"),
+        };
+
+        // The connection dies: Down, then the supervisor's first retry. That
+        // dial answers `IdentityChanged` — final, so supervision ends.
+        remote.close().await;
+        let SessionEvent::Down { .. } = tokio::time::timeout(ROUND_BOUND, events_rx.recv())
+            .await
+            .expect("test: no Down event within its bound")
+            .expect("test: the supervisor ended instead of reporting Down")
+        else {
+            panic!("the second event must be Down");
+        };
+        let SessionEvent::GivenUp(error) = tokio::time::timeout(GIVEUP_BOUND, events_rx.recv())
+            .await
+            .expect("test: no GivenUp event within its bound")
+            .expect("test: the event channel closed before GivenUp")
+        else {
+            panic!("the third event must be GivenUp");
+        };
+        assert!(
+            matches!(error, ConnectError::IdentityChanged { .. }),
+            "GivenUp must carry the final error, got {error:?}"
+        );
+
+        // Longer than two backoff steps (1 s, then 2 s): the loop must be
+        // over, not asleep between retries. Exactly two dials happened.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            2,
+            "the closure must not be dialed again after the final IdentityChanged"
+        );
+
+        let _ = shutdown_tx.send(true);
+    })
+    .await
+    .expect("the give-up test did not finish within its bound");
 }
 
 /// The real network switch (design section 8's M1, the real judgment the
