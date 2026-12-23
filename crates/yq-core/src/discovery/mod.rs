@@ -67,6 +67,28 @@ impl std::fmt::Debug for Announcer {
     }
 }
 
+/// The exact `ServiceInfo` the announcer registers: host from the id
+/// ([`host_record`]), the TXT record carrying the id ([`txt_id`]), addresses
+/// auto (`enable_addr_auto`). Pure — no daemon, no sockets — so the pure test
+/// pins the registered form against the daemon's own validation (R-T12-1).
+fn announced_info(
+    instance: &str,
+    id: &EndpointId,
+    addr: SocketAddr,
+) -> Result<ServiceInfo, DiscoveryError> {
+    let properties = HashMap::from([(TXT_KEY_ID.to_string(), txt_id(id))]);
+    Ok(ServiceInfo::new(
+        SERVICE_TYPE,
+        instance,
+        &host_record(id),
+        "", // `enable_addr_auto`: the daemon fills in the interfaces' addresses.
+        addr.port(),
+        properties,
+    )
+    .map_err(DiscoveryError::config)?
+    .enable_addr_auto())
+}
+
 impl Announcer {
     /// Announces `instance` on [`SERVICE_TYPE`]. The caller picks the instance
     /// name — "YQdesk-<directory short id, or the id's first 6 hex>" — and the
@@ -76,25 +98,22 @@ impl Announcer {
     /// instance name. The SRV port is `addr.port()`; the announced addresses
     /// follow the host's interfaces (`enable_addr_auto`), which is what makes
     /// the machine reachable on every LAN interface it has. An empty port
-    /// ([`SERVICE_PORT_FALLBACK`]) means the caller has no address yet and
-    /// must not call this at all.
+    /// ([`SERVICE_PORT_FALLBACK`]) is refused here (N-T12-2): the caller has
+    /// no address yet.
     pub fn announce(
         instance: &str,
         id: &EndpointId,
         addr: SocketAddr,
     ) -> Result<Announcer, DiscoveryError> {
+        // N-T12-2: the no-port contract is enforced here, not only documented
+        // — port 0 is never a registered SRV port.
+        if addr.port() == SERVICE_PORT_FALLBACK {
+            return Err(DiscoveryError::Config(format!(
+                "no announceable port ({SERVICE_PORT_FALLBACK} is the no-port value)"
+            )));
+        }
         let daemon = daemon()?;
-        let properties = HashMap::from([(TXT_KEY_ID.to_string(), txt_id(id))]);
-        let info = ServiceInfo::new(
-            SERVICE_TYPE,
-            instance,
-            &host_record(id),
-            "", // `enable_addr_auto`: the daemon fills in the interfaces' addresses.
-            addr.port(),
-            properties,
-        )
-        .map_err(DiscoveryError::config)?
-        .enable_addr_auto();
+        let info = announced_info(instance, id, addr)?;
         let fullname = info.get_fullname().to_string();
         daemon.register(info).map_err(DiscoveryError::mdns)?;
         Ok(Announcer {
@@ -248,11 +267,21 @@ pub fn id_from_txt(value: &str) -> Option<EndpointId> {
     EndpointId::from_bytes(&bytes).ok()
 }
 
+/// The id's first 6 hex characters — the prefix both the announced host
+/// record and the instance-name fallback derive from (one helper, so the two
+/// derivations cannot drift; N-T12-3).
+pub fn id_hex_prefix(id: &EndpointId) -> String {
+    id.to_string()[..ID_PREFIX_LEN].to_string()
+}
+
 /// The mDNS host record announced for a node id, and the name
 /// [`resolve_input`] matches a typed host name against: derived from the id's
 /// first 6 hex characters, independent of the (caller-chosen) instance name.
+/// The `.local.` suffix is what mdns-sd 0.23.1's `register` demands
+/// (`check_hostname`: "Hostname must end with '.local.'") — without it every
+/// announce fails (R-T12-1).
 fn host_record(id: &EndpointId) -> String {
-    format!("YQdesk-{}.", &id.to_string()[..ID_PREFIX_LEN])
+    format!("YQdesk-{}.local.", id_hex_prefix(id))
 }
 
 /// The host record a cache entry was announced under, when its id decodes.
@@ -328,8 +357,9 @@ mod tests {
             Some(device.clone())
         );
         // The announced host name matches ASCII-case-insensitively, with or
-        // without its trailing dot.
-        let host = format!("YQdesk-{}.", &id.to_string()[..6]);
+        // without its trailing dot. Built through `host_record` (the one
+        // derivation the announcer and the matcher share) — N-T12-1.
+        let host = host_record(&id);
         assert_eq!(
             resolve_input(&host.to_ascii_uppercase(), &known),
             Some(device.clone())
@@ -370,6 +400,42 @@ mod tests {
             lan_endpoint_addr(&broken),
             Err(DiscoveryError::Config(_))
         ));
+    }
+
+    /// R-T12-1: the `ServiceInfo` the announcer registers must be one the
+    /// daemon accepts. `ServiceInfo::new` is a pure constructor (no network);
+    /// mdns-sd 0.23.1 validates the host only at `register` time
+    /// (`service_daemon.rs`'s `check_hostname`: "Hostname must end with
+    /// '.local.'") — so the two assertions pin what the wire would see: the
+    /// constructor accepts the announcer's exact arguments, and the host
+    /// record carries the suffix the daemon's check demands. Red before the
+    /// `host_record` fix: the host was `YQdesk-<hex>.`, which is precisely
+    /// the form `check_hostname` refuses.
+    #[test]
+    fn announce_builds_a_service_info_the_daemon_accepts() {
+        let id = iroh::SecretKey::from([2u8; 32]).public();
+        let addr: std::net::SocketAddr = "192.168.1.20:48123".parse().unwrap();
+        // Through the announcer's own construction path: what the test pins
+        // is what `register` would receive.
+        let info = announced_info("YQdesk-a1b2c3", &id, addr)
+            .expect("the announced ServiceInfo must build");
+        assert!(
+            info.get_hostname().ends_with(".local."),
+            "mdns-sd 0.23.1's register refuses a host without the '.local.' suffix (check_hostname: \"Hostname must end with '.local.'\"); got {:?}",
+            info.get_hostname()
+        );
+        // The TXT record carries the node id and the fullname is the
+        // instance against the service type.
+        assert_eq!(
+            id_from_txt(info.get_property_val_str(TXT_KEY_ID).unwrap_or("")).as_ref(),
+            Some(&id)
+        );
+        assert!(
+            info.get_fullname()
+                .starts_with("YQdesk-a1b2c3._yqdesk._udp"),
+            "fullname: {:?}",
+            info.get_fullname()
+        );
     }
 
     // Real multicast announce + browse: prove that ANOTHER PROCESS can browse

@@ -234,15 +234,24 @@ fn dispatch_connect(
             let input = partner_id.trim().to_owned();
             let hint_window = window.clone();
             spawn_runtime.spawn(async move {
-                let resolved =
-                    match yq_core::discovery::browse(crate::controller::LAN_BROWSE_WINDOW) {
-                        Ok(found) => yq_core::discovery::resolve_input(&input, &found),
-                        Err(error) => {
-                            tracing::warn!(error = %error, "局域网浏览没有成功");
-                            hint_window.set_assist_hint(format!("局域网浏览失败：{error}"));
-                            return;
-                        }
-                    };
+                // 浏览占着线程等满一个窗口期（评审 S-T12-1）：放阻塞池，不
+                // 停住跑 presence 与会话流程的 async 工作线程。
+                let browsed = tokio::task::spawn_blocking(|| {
+                    yq_core::discovery::browse(crate::controller::LAN_BROWSE_WINDOW)
+                })
+                .await;
+                let resolved = match browsed {
+                    Ok(Ok(found)) => yq_core::discovery::resolve_input(&input, &found),
+                    Ok(Err(error)) => {
+                        tracing::warn!(error = %error, "局域网浏览没有成功");
+                        hint_window.set_assist_hint(format!("局域网浏览失败：{error}"));
+                        return;
+                    }
+                    Err(error) => {
+                        hint_window.set_assist_hint(format!("局域网浏览失败：{error}"));
+                        return;
+                    }
+                };
                 let Some(device) = resolved else {
                     hint_window.set_assist_hint(crate::controller::LAN_NOT_FOUND_HINT.into());
                     return;

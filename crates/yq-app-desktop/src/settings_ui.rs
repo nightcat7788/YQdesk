@@ -453,7 +453,10 @@ pub(crate) async fn run_lan_announcer(
 ) {
     let mut watcher = endpoint.watch_addr();
     let mut announcer: Option<yq_core::discovery::Announcer> = None;
-    let mut announced: Option<std::net::SocketAddr> = None;
+    // 在宣告的是哪个 (instance, 地址) 对（评审 R-T12-3）：注册缓存进短 ID
+    // 不动端点地址，只比地址会漏掉 instance 名的更新——两个都记，哪个变
+    // 了都重宣告。
+    let mut announced: Option<(String, std::net::SocketAddr)> = None;
     let mut status = String::new();
     // interval 的首拍立即到期：循环首轮就按当前状态处理，不必再等。
     let mut ticker = tokio::time::interval(ANNOUNCE_POLL);
@@ -468,9 +471,12 @@ pub(crate) async fn run_lan_announcer(
             }
             _ = shutdown.changed() => break,
         }
-        // 开关现读；读失败按关处理——宣告不出来比多宣告出去安全。
-        let file = settings.load().unwrap_or_default();
-        let enabled = file.lan_discovery;
+        // 开关现读（评审 R-T12-2 的修法）：读失败按关处理——宣告不出来比
+        // 多宣告出去安全。原来的 unwrap_or_default 撞上
+        // SettingsFile::default 的「开」，存储读坏时会把宣告翻亮。
+        let file = settings.load();
+        let enabled = announce_switch(&settings);
+        let file = file.unwrap_or_default();
         // 首个带端口的直连地址；SERVICE_PORT_FALLBACK（0）是「没有端口」，
         // 拿不到端口就不宣告。
         let direct = watcher
@@ -480,19 +486,35 @@ pub(crate) async fn run_lan_announcer(
             .find(|addr| addr.port() != yq_core::discovery::SERVICE_PORT_FALLBACK);
         match (enabled, direct) {
             (true, Some(direct)) => {
-                if announced.as_ref() != Some(&direct) {
-                    // 地址变了（或还没有宣告）：先停旧的再重宣告。
-                    stop_announcer(&mut announcer, &mut announced);
-                    let instance = lan_instance_name(&file, &id);
-                    match yq_core::discovery::Announcer::announce(&instance, &id, direct) {
-                        Ok(new) => {
+                let instance = lan_instance_name(&file, &id);
+                if announced.as_ref() != Some(&(instance.clone(), direct)) {
+                    // 名字或地址变了（或还没有宣告）：先停旧的再重宣告。
+                    stop_announcer(&mut announcer, &mut announced).await;
+                    match tokio::task::spawn_blocking({
+                        // instance 还要进 announced（Ok 臂），闭包拿克隆；
+                        // id 是 Copy 随取随用。
+                        let instance = instance.clone();
+                        move || yq_core::discovery::Announcer::announce(&instance, &id, direct)
+                    })
+                    .await
+                    {
+                        Ok(Ok(new)) => {
                             announcer = Some(new);
-                            announced = Some(direct);
+                            announced = Some((instance, direct));
                             set_status(
                                 &window,
                                 &mut status,
                                 "局域网发现开启中：本机正在局域网里宣告，其他设备输入 IP 就能直连"
                                     .into(),
+                            );
+                        }
+                        Ok(Err(error)) => {
+                            set_status(
+                                &window,
+                                &mut status,
+                                format!(
+                                    "局域网发现开启中，但宣告没有成功：{error}（稍后自动重试）"
+                                ),
                             );
                         }
                         Err(error) => {
@@ -509,7 +531,7 @@ pub(crate) async fn run_lan_announcer(
             }
             _ => {
                 // 开关关了 / 没有带端口的地址：不宣告，已有的注销。
-                if stop_announcer(&mut announcer, &mut announced) {
+                if stop_announcer(&mut announcer, &mut announced).await {
                     set_status(
                         &window,
                         &mut status,
@@ -524,20 +546,22 @@ pub(crate) async fn run_lan_announcer(
         }
     }
     // 收尾：注销还挂着的宣告（Announcer 的 Drop 兜底，这里显式等确认）。
-    stop_announcer(&mut announcer, &mut announced);
+    stop_announcer(&mut announcer, &mut announced).await;
 }
 
-/// 停掉还挂着的宣告，返回是否真的停了一个（状态行只在状态真的变化时更新）。
-fn stop_announcer(
+/// 停掉还挂着的宣告，返回是否真的停了一个（状态行只在状态真的变化时更
+/// 新）。注销的确认最多等 500 ms——占着 async 工作线程等它不合算，放
+/// `spawn_blocking`（评审 S-T12-1）。
+async fn stop_announcer(
     announcer: &mut Option<yq_core::discovery::Announcer>,
-    announced: &mut Option<std::net::SocketAddr>,
+    announced: &mut Option<(String, std::net::SocketAddr)>,
 ) -> bool {
     let Some(old) = announcer.take() else {
         *announced = None;
         return false;
     };
     *announced = None;
-    if let Err(error) = old.stop() {
+    if let Ok(Err(error)) = tokio::task::spawn_blocking(move || old.stop()).await {
         tracing::warn!(error = %error, "局域网宣告没有注销干净");
     }
     true
@@ -548,7 +572,9 @@ fn stop_announcer(
 fn lan_instance_name(file: &yq_core::settings::SettingsFile, id: &iroh::EndpointId) -> String {
     match file.short_id.as_deref() {
         Some(short_id) if !short_id.trim().is_empty() => format!("YQdesk-{short_id}"),
-        _ => format!("YQdesk-{}", &id.to_string()[..6]),
+        // 前缀派生与核心的 host record 同源（评审 N-T12-3：两处各写一个
+        // 字面量会漂移）。
+        _ => format!("YQdesk-{}", yq_core::discovery::id_hex_prefix(id)),
     }
 }
 
@@ -557,5 +583,50 @@ fn set_status(window: &MainWindowHandle, current: &mut String, next: String) {
     if *current != next {
         *current = next.clone();
         window.set_discovery_status(next);
+    }
+}
+
+/// 宣告开关的一次现读（评审 R-T12-2 的修法）：settings.json 读得出来就看
+/// 开关，读不出来一律按「关」——存储坏了绝不把宣告翻亮（fail-closed）。
+/// `run_lan_announcer` 的轮询走这里，测试也钉这里。
+fn announce_switch(settings: &SettingsStore) -> bool {
+    match settings.load() {
+        Ok(file) => file.lan_discovery,
+        Err(error) => {
+            tracing::warn!(error = %error, "settings.json 读不出来，局域网宣告按关闭处理");
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 存储读坏时宣告开关按「关」——一个坏掉的 settings.json 绝不把局域
+    /// 网宣告翻亮（评审 R-T12-2：fail-closed；原实现 unwrap_or_default 撞
+    /// 上 SettingsFile::default 的「开」）。
+    #[test]
+    fn an_unreadable_settings_file_never_turns_announcement_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(dir.path()).unwrap();
+        std::fs::write(dir.path().join("settings.json"), "{ broken json").unwrap();
+        assert!(
+            !announce_switch(&store),
+            "损坏的 settings.json 绝不能把宣告翻亮"
+        );
+        // 显式写「开」的完整文件照常读到「开」；写「关」读到「关」
+        // （SettingsFile 的字段没有 serde 级的缺省：写完整的 JSON）。
+        let full = |discovery: bool| {
+            format!(
+                "{{\"server_url\":\"\",\"registration_code\":\"\",\"device_alias\":\"\",\
+                 \"short_id\":null,\"lan_discovery\":{discovery},\
+                 \"auth_code\":true,\"auth_prompt\":true,\"auth_dual\":false}}"
+            )
+        };
+        std::fs::write(dir.path().join("settings.json"), full(true)).unwrap();
+        assert!(announce_switch(&store), "开关开着就要宣告");
+        std::fs::write(dir.path().join("settings.json"), full(false)).unwrap();
+        assert!(!announce_switch(&store), "开关关着就不宣告");
     }
 }

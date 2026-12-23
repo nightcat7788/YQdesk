@@ -726,9 +726,19 @@ pub async fn controller_flow(
             // 不经服务器、无中继（目标在本地网段：中继关着，直连不成就是
             // 不成，不悄悄绕公共中继）。主窗口分发半边已用同一缓存挡过一
             // 次「未找到局域网设备」；这里再浏览一次——两次之间缓存可能刚
-            // 变，与目录目标「再 lookup 一次」同一道理。
-            let found = discovery::browse(LAN_BROWSE_WINDOW)
-                .map_err(|error| AppError::Startup(format!("局域网浏览失败：{error}")))?;
+            // 变，与目录目标「再 lookup 一次」同一道理。浏览占着线程等满
+            // 一个窗口期（评审 S-T12-1）：放阻塞池，不停住 async 工作线程。
+            let browsed =
+                tokio::task::spawn_blocking(|| discovery::browse(LAN_BROWSE_WINDOW)).await;
+            let found = match browsed {
+                Ok(Ok(found)) => found,
+                Ok(Err(error)) => {
+                    return Err(AppError::Startup(format!("局域网浏览失败：{error}")));
+                }
+                Err(error) => {
+                    return Err(AppError::Startup(format!("局域网浏览失败：{error}")));
+                }
+            };
             let Some(device) = discovery::resolve_input(addr.trim(), &found) else {
                 window.set_status(LAN_NOT_FOUND_HINT.into());
                 return Err(AppError::Startup(LAN_NOT_FOUND_HINT.into()));
