@@ -56,7 +56,9 @@ use yq_platform_windows::audio_mute::EndpointMute;
 use yq_platform_windows::clipboard::WinClipboard;
 use yq_platform_windows::dpapi::DpapiFileStore;
 use yq_platform_windows::gpu::{Gpu, pick_render_gpu};
-use yq_platform_windows::input::{DisplayMap, DisplayRect, SendInputInjector};
+use yq_platform_windows::input::{
+    DisplayMap, DisplayRect, SendInputInjector, virtual_desktop_bounds,
+};
 use yq_platform_windows::media::{ControlledMedia, controlled_media, enumerate_displays};
 use yq_platform_windows::slint_ui::{UiGlobals, UiHandle, UiThread, spawn_ui_thread};
 
@@ -637,7 +639,7 @@ async fn stream(
     // 行为工作，填入后的下一个绝对事件就走映射。
     if let (Some(rect), Some(desktop)) = (
         display_rect(opts.display, &entries),
-        desktop_bounds(&entries),
+        injector_desktop_bounds(&entries),
     ) {
         display_map.set(rect, desktop);
     }
@@ -1246,6 +1248,16 @@ fn desktop_bounds(displays: &[DisplayEntry]) -> Option<DisplayRect> {
     })
 }
 
+/// 注入器映射要用的桌面矩形（Task 10 的评审 SF-1，裁定 R-2C-9）：系统的
+/// 虚拟桌面（`GetSystemMetrics` 的 `SM_*VIRTUALSCREEN`）才是
+/// `MOUSEEVENTF_VIRTUALDESK` 坐标归一化的真实范围——清单的并集只是采集
+/// 适配器自己的输出，多适配器的机器上它小于真实桌面，按它归一化会把
+/// 坐标压进子矩形再被系统拉伸。系统度量读得到就用它（度量与并集不一致
+/// 时度量赢）；读不到（理论上有）退回清单的并集。
+fn injector_desktop_bounds(entries: &[DisplayEntry]) -> Option<DisplayRect> {
+    virtual_desktop_bounds().or_else(|| desktop_bounds(entries))
+}
+
 /// 一条 `SelectDisplay` 的全重建路径（R-2C-5）：对端没宣布
 /// `FEATURE_MULTI_DISPLAY` 一律拒绝（本端在 Task 10 置位并宣布）；id 校验过清单后，
 /// 停旧**视频**发送管线（stop + 有界 join；音频管线与显示器无关，不动）→
@@ -1354,7 +1366,10 @@ async fn switch_display(
     // 注入器的映射跟着换（Task 10）：新所选显示器的矩形 + 桌面包围矩形，
     // 之后的绝对事件就落在新显示器上。清单里的数据足够时才换；换不成
     // （理论上有：清单被换掉）注入器保持旧映射并记一句。
-    match (display_rect(target, displays), desktop_bounds(displays)) {
+    match (
+        display_rect(target, displays),
+        injector_desktop_bounds(displays),
+    ) {
         (Some(rect), Some(desktop)) => display_map.set(rect, desktop),
         _ => tracing::warn!(display = target, "切换后的注入器映射没有换成：清单缺数据"),
     }
