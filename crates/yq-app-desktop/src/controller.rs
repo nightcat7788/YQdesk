@@ -61,8 +61,8 @@ use yq_core::panel::{Action, Effect, PanelNumbers, PanelState, format_panel};
 use yq_core::pin::PinStore;
 use yq_core::platform::PlatformError;
 use yq_core::protocol::{
-    Capabilities, Codec, ControlMessage, DisplayEntry, FEATURE_AUDIO, FEATURE_MULTI_DISPLAY,
-    InputEvent, InputKind,
+    Capabilities, Codec, ControlMessage, DisplayEntry, FEATURE_AUDIO, FEATURE_FILE_TRANSFER,
+    FEATURE_MULTI_DISPLAY, InputEvent, InputKind, PeerFeatures,
 };
 use yq_core::ticket::Ticket;
 use yq_core::transport::RelayOpt;
@@ -108,6 +108,8 @@ pub(crate) enum CenterAction {
     Panel(Action),
     ToggleRelative,
     TextBar,
+    /// 「更多 › 文件传输」（Task 10）：装配/亮出这条会话的文件窗口。
+    FileTransfer,
     Disconnect,
     Sound(SoundLeaf),
     /// 显示屏行的一个叶：要切到哪一台（display_id）。
@@ -126,6 +128,9 @@ pub(crate) fn center_action(row: &str, leaf: &str) -> Option<CenterAction> {
         ("more", "stats-panel") => Some(CenterAction::Panel(Action::ToggleStats)),
         ("more", "relative-mouse") => Some(CenterAction::ToggleRelative),
         ("more", "send-text") => Some(CenterAction::TextBar),
+        // 文件传输（设计 7.10 工具栏入口的落点，外壳 3a 的读法）：装配在
+        // file_transfer.rs（可用位与重复点击它自己把关）。
+        ("more", "file-transfer") => Some(CenterAction::FileTransfer),
         ("more", "about") => Some(CenterAction::Panel(Action::ShowAbout)),
         ("exit", "") => Some(CenterAction::Disconnect),
         ("sound", "sound-on") => Some(CenterAction::Sound(SoundLeaf::SoundOn)),
@@ -447,6 +452,19 @@ pub fn center_items(ui: &StreamWindow) -> Vec<CenterItem> {
                     shortcut: no_shortcut.clone(),
                     note: no_note.clone(),
                 },
+                // 文件传输（Task 10，设计 7.10 的工具栏入口落在这里）。可
+                // 用位由接线在会话建立后定（本端拿到 CONTROL 授予且对端宣
+                // 告了特性位才亮，file_transfer.rs 的中心条目）——拿不到
+                // 真值时先灰着。装配失败的原因写在叶子的 note 里（Task 10
+                // 复审 SF2：人得知道为什么什么都打不开）。
+                CenterLeaf {
+                    id: "file-transfer".into(),
+                    label: "文件传输".into(),
+                    enabled: crate::file_transfer::center_leaf_available(),
+                    checked: false,
+                    shortcut: no_shortcut.clone(),
+                    note: crate::file_transfer::center_leaf_note().into(),
+                },
             ]),
         },
         CenterItem {
@@ -624,6 +642,23 @@ pub fn run(opts: ControllerOpts) -> Result<(), AppError> {
     outcome
 }
 
+/// 等对端的特性宣告记到账（最多 5 s，20 ms 一轮——被控端接线 Task 11 的
+/// 同一形状）：握手把 Features 放上了线，读任务异步记账，接上就读会竞出
+/// 空。宣告一到（任何位都算）就返回快照；超时把空快照交回去（老构建，
+/// 文件叶子灰着）。
+async fn wait_peer_features(session: &Arc<ControllerSession>) -> PeerFeatures {
+    const FEATURES_WAIT: Duration = Duration::from_secs(5);
+    const FEATURES_POLL: Duration = Duration::from_millis(20);
+    let deadline = std::time::Instant::now() + FEATURES_WAIT;
+    loop {
+        let peer = session.peer_features();
+        if !peer.is_empty() || std::time::Instant::now() >= deadline {
+            return peer;
+        }
+        tokio::time::sleep(FEATURES_POLL).await;
+    }
+}
+
 /// 主流程：建端点 → 连接 → 解码器（优先取预建）和 presenter → 接收管线 →
 /// 等离开条件。`gpu` 就是窗口所用（`run` 里挑好）的那块渲染 GPU：解码器
 /// 也建在它上面，一个主控端只有一块 D3D11 设备（界面线程只从它读适配器
@@ -750,7 +785,7 @@ async fn flow(
     // 三个 watch 驱动 center_items 的勾选（center_items 经 SOUND_W 读现值），
     // 装在窗口接线之前：attach_panel 的首次重排就要读到正确的行。对端的
     // 特性宣布先等它到账（握手返回在记账之前），只读会话的行也在这里定形。
-    let peer_audio = wait_peer_features(&session).await;
+    let peer_audio = wait_peer_audio(&session).await;
     let (sound_on_tx, sound_on_rx) = watch::channel(false);
     let (muted_tx, muted_rx) = watch::channel(false);
     let (restore_tx, restore_rx) = watch::channel(true);
@@ -930,6 +965,44 @@ async fn flow(
         });
     });
 
+    // 文件传输叶子的可用位（Task 10，裁决 R-2B-12 的等待形状）：等对端的
+    // 特性宣告记到账（握手把它放上了线，读任务异步记账），然后按「本端拿
+    // 到 CONTROL 授予且对端宣告了」点亮控制中心的叶子并重排；`--files`
+    // （设备页的文件传输入口）时顺带装配并打开文件窗口。老构建安静超时，
+    // 叶子保持灰。真正的引擎装配在点叶子的那一刻（file_transfer.rs）。
+    {
+        let file_session = Arc::clone(&session);
+        let file_window_handle = window.clone();
+        let entry_window = window.clone();
+        let file_runtime = tokio::runtime::Handle::current();
+        let file_auto_open = opts.files;
+        tokio::spawn(async move {
+            let peer = wait_peer_features(&file_session).await;
+            let available = control && peer.has(FEATURE_FILE_TRANSFER);
+            if !available {
+                tracing::debug!("对端没有宣告文件传输或本端只读，控制中心的叶子保持灰");
+            }
+            file_window_handle.with_component(move |ui| {
+                if available {
+                    crate::file_transfer::install_center_entry(
+                        Arc::clone(&file_session),
+                        peer,
+                        file_runtime,
+                        entry_window,
+                    );
+                }
+                crate::stream_panel::refresh_center(ui);
+                // 自动打开也在界面线程上（Task 10 复审 R1）：CENTER_ENTRY
+                // 是界面线程的 thread-local，工作线程上的调用读到的是这条
+                // 线程自己的空槽，设备页的入口永远打不开。装条目、点叶子
+                // 与打开窗口落在同一条线程上，入口才是活的。
+                if available && file_auto_open {
+                    crate::file_transfer::open_from_center();
+                }
+            });
+        });
+    }
+
     // 剪贴板同步，只在可控制会话里：本机剪贴板 ↔ 会话的三件套，然后把
     // 开关打开（基线取在打开那一刻，并告诉被控端也开始同步）。
     let mut clipboard_tasks = Vec::new();
@@ -1020,6 +1093,9 @@ async fn flow(
     for task in clipboard_tasks {
         task.abort();
     }
+    // 文件会话随会话收（Task 10）：泵中止、文件窗口藏起、串流窗口的拖放
+    // 处理器摘掉，控制中心的条目清掉。
+    window.with_component(|_| crate::file_transfer::teardown_center_entry());
 
     // 声音接线随会话收：请求退出（任务在退出路上 stop + join 声音接收端），
     // 限时等它；到时没停就中止——取消路径上接收端句柄的 Drop 自己会再发
@@ -1434,7 +1510,7 @@ async fn teardown(receiver: ReceiverHandle) -> Result<(), String> {
 /// 控制中心有一行的读数变了（声音的勾选、显示屏的清单/当前）：请求一次
 /// 等被控端的 `Features` 到账（握手返回在读取任务记账之前——零也可能是
 /// "还没到"）：上界内读到非零就按位判断，超时按没宣布算（老构建对端）。
-async fn wait_peer_features(session: &ControllerSession) -> bool {
+async fn wait_peer_audio(session: &ControllerSession) -> bool {
     let settled = tokio::time::timeout(PEER_FEATURES_BOUND, async {
         while session.peer_features().bits() == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;

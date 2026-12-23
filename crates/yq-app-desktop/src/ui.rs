@@ -5,11 +5,12 @@
 use std::cell::RefCell;
 use std::thread::ThreadId;
 
-// build.rs 分别编译两个 .slint 文件；`slint::include_modules!()` 只包含
+// build.rs 分别编译三个 .slint 文件；`slint::include_modules!()` 只包含
 // 最后一次 compile 的输出（`SLINT_INCLUDE_GENERATED` 只有一份），所以按
 // 文件名逐个包含生成的代码。
 include!(concat!(env!("OUT_DIR"), "/main_window.rs"));
 include!(concat!(env!("OUT_DIR"), "/stream_window.rs"));
+include!(concat!(env!("OUT_DIR"), "/file_window.rs"));
 
 // Slint 在最后一个强引用释放时销毁组件，而句柄按约定只持有 `slint::Weak`
 // （组件句柄不是 `Send`，不能放进可跨线程 move 的句柄里）。把强引用留在
@@ -18,6 +19,10 @@ include!(concat!(env!("OUT_DIR"), "/stream_window.rs"));
 thread_local! {
     static MAIN_WINDOW_KEEP_ALIVE: RefCell<Vec<MainWindow>> = const { RefCell::new(Vec::new()) };
     static STREAM_WINDOW_KEEP_ALIVE: RefCell<Vec<StreamWindow>> = const { RefCell::new(Vec::new()) };
+    // 文件窗口是每会话一个（Task 10 的 attach/close 生命周期），不是单例：
+    // 只攥着最近的一个（评审 S3），新会话建窗时顶掉旧的，关闭的会话不再
+    // 攒着看不见的活组件。
+    static FILE_WINDOW_KEEP_ALIVE: RefCell<Option<FileWindow>> = const { RefCell::new(None) };
 }
 
 /// 被控端主窗口的句柄。`Send`：只持有 `slint::Weak` 和界面线程 id，
@@ -507,6 +512,275 @@ impl StreamWindowHandle {
     }
 
     fn dispatch(&self, apply: impl FnOnce(&StreamWindow) + Send + 'static) {
+        if std::thread::current().id() == self.ui_thread {
+            if let Some(window) = self.weak.upgrade() {
+                apply(&window);
+            } else {
+                tracing::debug!("UI update skipped: the window is already closed");
+            }
+        } else {
+            let weak = self.weak.clone();
+            // 事件循环未运行或已退出时更新会被丢弃；必须留下日志，否则丢更新无法排查。
+            if let Err(error) = slint::invoke_from_event_loop(move || {
+                if let Some(window) = weak.upgrade() {
+                    apply(&window);
+                }
+            }) {
+                tracing::warn!(error = %error, "UI update dropped: the event loop is not running");
+            }
+        }
+    }
+}
+
+/// 文件传输窗口的句柄（Task 9）。`Send`：只持有 `slint::Weak` 和界面线程 id，
+/// 与 [`StreamWindowHandle`] 同一套 dispatch/register 模式——`set_*` 可以从
+/// 任意线程调用，`on_*` 在界面线程上注册。
+#[derive(Clone)]
+pub struct FileWindowHandle {
+    weak: slint::Weak<FileWindow>,
+    ui_thread: ThreadId,
+}
+
+impl FileWindowHandle {
+    /// 在界面线程上创建组件并返回句柄。keep-alive 只攥最近一个
+    /// （评审 S3）：文件窗口随会话生灭，新窗顶掉旧窗。
+    pub fn new() -> Result<Self, slint::PlatformError> {
+        let component = FileWindow::new()?;
+        let weak = component.as_weak();
+        FILE_WINDOW_KEEP_ALIVE.with(|keep_alive| *keep_alive.borrow_mut() = Some(component));
+        Ok(Self {
+            weak,
+            ui_thread: std::thread::current().id(),
+        })
+    }
+
+    /// 返回组件的弱引用（测试与回调里要读属性时从这里 upgrade）。
+    pub fn component(&self) -> slint::Weak<FileWindow> {
+        self.weak.clone()
+    }
+
+    // ---- in 属性：每个一个 setter（模型集合收 Vec，模型在界面线程上现建）----
+
+    /// 设置窗口标题行的文字。
+    pub fn set_title_text(&self, value: String) {
+        self.dispatch(move |window| window.set_title_text(value.into()));
+    }
+
+    /// 设置本机浏览器的条目列表。
+    pub fn set_local_entries(&self, value: Vec<BrowserEntry>) {
+        self.dispatch(move |window| {
+            window.set_local_entries(slint::ModelRc::from(std::rc::Rc::new(
+                slint::VecModel::from(value),
+            )));
+        });
+    }
+
+    /// 设置本机当前路径（输入框的显示值）。
+    pub fn set_local_path(&self, value: String) {
+        self.dispatch(move |window| window.set_local_path(value.into()));
+    }
+
+    /// 设置本机列表的加载中标记。
+    pub fn set_local_loading(&self, value: bool) {
+        self.dispatch(move |window| window.set_local_loading(value));
+    }
+
+    /// 设置远程浏览器的条目列表。
+    pub fn set_remote_entries(&self, value: Vec<BrowserEntry>) {
+        self.dispatch(move |window| {
+            window.set_remote_entries(slint::ModelRc::from(std::rc::Rc::new(
+                slint::VecModel::from(value),
+            )));
+        });
+    }
+
+    /// 设置远程当前路径（输入框的显示值）。
+    pub fn set_remote_path(&self, value: String) {
+        self.dispatch(move |window| window.set_remote_path(value.into()));
+    }
+
+    /// 设置远程列表的加载中标记。
+    pub fn set_remote_loading(&self, value: bool) {
+        self.dispatch(move |window| window.set_remote_loading(value));
+    }
+
+    /// 设置传输列表的行。
+    pub fn set_transfers(&self, value: Vec<TransferRow>) {
+        self.dispatch(move |window| {
+            window.set_transfers(slint::ModelRc::from(std::rc::Rc::new(
+                slint::VecModel::from(value),
+            )));
+        });
+    }
+
+    /// 设置传输列表的汇总句（"已发送 N 个文件"）。
+    pub fn set_transfer_summary(&self, value: String) {
+        self.dispatch(move |window| window.set_transfer_summary(value.into()));
+    }
+
+    /// 设置「本机有勾选」（发送 → 按钮的可用位）。
+    pub fn set_sending_possible(&self, value: bool) {
+        self.dispatch(move |window| window.set_sending_possible(value));
+    }
+
+    /// 设置「远程有勾选」（← 发送 按钮的可用位）。
+    pub fn set_pulling_possible(&self, value: bool) {
+        self.dispatch(move |window| window.set_pulling_possible(value));
+    }
+
+    /// 设置本机「返回」按钮的可用位（历史非空才算可用，裁决 R-2B-13）。
+    pub fn set_local_can_back(&self, value: bool) {
+        self.dispatch(move |window| window.set_local_can_back(value));
+    }
+
+    /// 设置远程「返回」按钮的可用位（历史非空才算可用，裁决 R-2B-13）。
+    pub fn set_remote_can_back(&self, value: bool) {
+        self.dispatch(move |window| window.set_remote_can_back(value));
+    }
+
+    // ---- 回调：每个一个 on_*，在界面线程上注册 ----
+
+    /// 注册本机「⟳ 刷新」的回调。在界面线程上调用。
+    pub fn on_local_refresh(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_local_refresh(callback));
+    }
+
+    /// 注册本机「返回」（沿历史后退）的回调。在界面线程上调用。
+    pub fn on_local_back(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_local_back(callback));
+    }
+
+    /// 注册本机「上级」的回调。在界面线程上调用。
+    pub fn on_local_up(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_local_up(callback));
+    }
+
+    /// 注册本机进入目录的回调（参数是行索引）。在界面线程上调用。
+    pub fn on_local_enter(&self, callback: impl Fn(i32) + 'static) {
+        self.register(move |window| window.on_local_enter(callback));
+    }
+
+    /// 注册本机路径输入框编辑的回调。在界面线程上调用。
+    pub fn on_local_path_edited(&self, callback: impl Fn(slint::SharedString) + 'static) {
+        self.register(move |window| window.on_local_path_edited(callback));
+    }
+
+    /// 注册本机「新建文件夹」的回调。在界面线程上调用。
+    pub fn on_local_new_folder(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_local_new_folder(callback));
+    }
+
+    /// 注册本机勾选切换的回调（参数是行索引）。在界面线程上调用。
+    pub fn on_local_toggle(&self, callback: impl Fn(i32) + 'static) {
+        self.register(move |window| window.on_local_toggle(callback));
+    }
+
+    /// 注册远程「⟳ 刷新」的回调。在界面线程上调用。
+    pub fn on_remote_refresh(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_remote_refresh(callback));
+    }
+
+    /// 注册远程「返回」（沿历史后退）的回调。在界面线程上调用。
+    pub fn on_remote_back(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_remote_back(callback));
+    }
+
+    /// 注册远程「上级」的回调。在界面线程上调用。
+    pub fn on_remote_up(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_remote_up(callback));
+    }
+
+    /// 注册远程进入目录的回调（参数是行索引）。在界面线程上调用。
+    pub fn on_remote_enter(&self, callback: impl Fn(i32) + 'static) {
+        self.register(move |window| window.on_remote_enter(callback));
+    }
+
+    /// 注册远程路径输入框编辑的回调。在界面线程上调用。
+    pub fn on_remote_path_edited(&self, callback: impl Fn(slint::SharedString) + 'static) {
+        self.register(move |window| window.on_remote_path_edited(callback));
+    }
+
+    /// 注册远程「新建文件夹」的回调。在界面线程上调用。
+    pub fn on_remote_new_folder(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_remote_new_folder(callback));
+    }
+
+    /// 注册远程勾选切换的回调（参数是行索引）。在界面线程上调用。
+    pub fn on_remote_toggle(&self, callback: impl Fn(i32) + 'static) {
+        self.register(move |window| window.on_remote_toggle(callback));
+    }
+
+    /// 注册「发送 →」的回调。在界面线程上调用。
+    pub fn on_send_to_remote(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_send_to_remote(callback));
+    }
+
+    /// 注册「← 发送」的回调。在界面线程上调用。
+    pub fn on_send_to_local(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_send_to_local(callback));
+    }
+
+    /// 注册行内「暂停/继续」的回调（参数是行索引）。在界面线程上调用。
+    pub fn on_transfer_pause(&self, callback: impl Fn(i32) + 'static) {
+        self.register(move |window| window.on_transfer_pause(callback));
+    }
+
+    /// 注册行内「取消」的回调（参数是行索引）。在界面线程上调用。
+    pub fn on_transfer_cancel(&self, callback: impl Fn(i32) + 'static) {
+        self.register(move |window| window.on_transfer_cancel(callback));
+    }
+
+    /// 注册行内「打开位置」的回调（参数是行索引）。在界面线程上调用。
+    pub fn on_transfer_open_location(&self, callback: impl Fn(i32) + 'static) {
+        self.register(move |window| window.on_transfer_open_location(callback));
+    }
+
+    /// 注册「清除完任务」的回调。在界面线程上调用。
+    pub fn on_transfer_clear_done(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_transfer_clear_done(callback));
+    }
+
+    /// 注册「全部开始」的回调。在界面线程上调用。
+    pub fn on_resume_all(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_resume_all(callback));
+    }
+
+    /// 注册「全部暂停」的回调。在界面线程上调用。
+    pub fn on_pause_all(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_pause_all(callback));
+    }
+
+    /// 注册「全部取消」的回调。在界面线程上调用。
+    pub fn on_cancel_all(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_cancel_all(callback));
+    }
+
+    /// 注册标题行「关闭」的回调。在界面线程上调用。
+    pub fn on_close_requested(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_close_requested(callback));
+    }
+
+    /// 显示窗口。窗口已被丢弃时返回错误。
+    pub fn show(&self) -> Result<(), slint::PlatformError> {
+        let window = self.weak.upgrade().ok_or_else(closed_window)?;
+        window.show()
+    }
+
+    /// 隐藏窗口。窗口已被丢弃时返回错误。
+    pub fn hide(&self) -> Result<(), slint::PlatformError> {
+        let window = self.weak.upgrade().ok_or_else(closed_window)?;
+        window.hide()
+    }
+
+    fn register(&self, apply: impl FnOnce(&FileWindow)) {
+        if let Some(window) = self.weak.upgrade() {
+            apply(&window);
+        }
+    }
+
+    /// 把闭包排到界面线程上执行：同线程直接调，跨线程走事件循环；窗口已
+    /// 关或事件循环没在跑时更新被丢弃并记一条日志。
+    fn dispatch(&self, apply: impl FnOnce(&FileWindow) + Send + 'static) {
         if std::thread::current().id() == self.ui_thread {
             if let Some(window) = self.weak.upgrade() {
                 apply(&window);

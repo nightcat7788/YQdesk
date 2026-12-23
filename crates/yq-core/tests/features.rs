@@ -24,15 +24,22 @@ fn offer() -> VideoOffer {
     }
 }
 
-/// This build speaks audio (plan 2C's Task 6 turned the bit on once the
-/// controller's receive path, the sender, and the in-process loop over a
-/// real session all worked, `tests/audio_loop.rs`) and multi-display
-/// (Task 10: the mixed-DPI mapping and the switch paths work — the pure
-/// geometry tests in the platform's `input.rs` and the app's switch
-/// wiring). Every other feature stays off until its own plan turns it on,
-/// the same rule.
+/// This build speaks file transfer: plan 2B's Task 8 turned the bit on once
+/// an end-to-end transfer, pause, cancel, the queue, resume after a
+/// reconnect, the controlled side's wiring and the priority on a rate-capped
+/// link all worked (`tests/file_engine.rs`, `tests/file_priority.rs`). It
+/// speaks audio (plan 2C's Task 6 turned the bit on once the controller's
+/// receive path, the sender, and the in-process loop over a real session
+/// all worked, `tests/audio_loop.rs`) and multi-display (Task 10: the
+/// mixed-DPI mapping and the switch paths work — the pure geometry tests in
+/// the platform's `input.rs` and the app's switch wiring). Every other
+/// feature stays off until its own plan turns it on, the same rule.
 #[test]
-fn the_product_announces_audio_and_multi_display() {
+fn the_product_announces_file_transfer_audio_and_multi_display() {
+    assert!(
+        our_features() & FEATURE_FILE_TRANSFER != 0,
+        "file transfer works end to end; the bit must be on"
+    );
     assert!(
         our_features() & FEATURE_AUDIO != 0,
         "audio works end to end; the bit must be on"
@@ -43,7 +50,7 @@ fn the_product_announces_audio_and_multi_display() {
     );
     assert_eq!(
         our_features(),
-        FEATURE_AUDIO | FEATURE_MULTI_DISPLAY,
+        FEATURE_FILE_TRANSFER | FEATURE_AUDIO | FEATURE_MULTI_DISPLAY,
         "no other feature's plan has turned its bit on yet"
     );
 }
@@ -106,9 +113,9 @@ async fn each_end_sees_the_other_ends_announced_flags() {
     remote.close().await;
 }
 
-/// The product entry points announce `our_features()` — audio and
-/// multi-display, since plan 2C's Tasks 6 and 10 — and each end reads back
-/// exactly the other end's bits.
+/// The product entry points announce `our_features()` — file transfer, audio
+/// and multi-display, since plan 2B's Task 8 and plan 2C's Tasks 6 and 10 —
+/// and each end reads back exactly the other end's bits.
 #[tokio::test]
 async fn the_product_announcement_reads_back_on_both_ends() {
     let (controlled_ep, controller_ep) = build_pair().await;
@@ -140,10 +147,10 @@ async fn the_product_announcement_reads_back_on_both_ends() {
             our_features(),
             "each end reads exactly the other end's announcement"
         );
+        assert!(peer.has(FEATURE_FILE_TRANSFER));
         assert!(peer.has(FEATURE_AUDIO));
         assert!(peer.has(FEATURE_MULTI_DISPLAY));
         assert!(!peer.is_empty());
-        assert!(!peer.has(FEATURE_FILE_TRANSFER));
     }
     remote.close().await;
 }

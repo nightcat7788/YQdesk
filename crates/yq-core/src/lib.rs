@@ -3,6 +3,7 @@
 pub mod audio;
 pub mod clipboard;
 pub mod clock;
+pub mod file;
 pub mod input;
 pub mod media;
 pub mod panel;

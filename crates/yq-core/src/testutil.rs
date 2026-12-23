@@ -16,7 +16,9 @@ use crate::platform::{
 };
 #[cfg(feature = "testutil")]
 use crate::protocol::ALPN;
-use crate::protocol::{Capabilities, Codec, ControlMessage, DisplayInfo, InputKind, permission};
+use crate::protocol::{
+    Capabilities, Codec, ControlMessage, DisplayInfo, InputKind, our_features, permission,
+};
 use crate::ticket::{TICKET_TTL, new_ticket};
 use crate::transport::Incoming;
 use crate::transport::controlled::{
@@ -275,8 +277,21 @@ fn pair_caps() -> Capabilities {
 /// 必须活到连接建立为止：这里先把它 spawn 出去，票据连上后再 await 会话。
 /// 返回（被控端, 主控端）两条会话，供发送/接收管线的测试共用。
 /// 主控端以 `permission` 请求控制权，被控端照单全收（granted == 请求值）。
+/// 两端各宣告本构建的 [`our_features`]（与产品入口相同）。
 pub async fn connected_pair_with_permission(
     permission: u8,
+) -> (Arc<ControlledSession>, Arc<ControllerSession>) {
+    connected_pair_announcing(permission, our_features(), our_features()).await
+}
+
+/// [`connected_pair_with_permission`] 带两端手工指定的特性宣告。产品入口
+/// （[`connected_pair_with_permission`]）宣告的是本构建的
+/// [`our_features`]，所以"对端什么都不宣告"（旧构建）的会话只能在这里组：
+/// 两端都传 0。
+pub async fn connected_pair_announcing(
+    permission: u8,
+    controller_flags: u64,
+    controlled_flags: u64,
 ) -> (Arc<ControlledSession>, Arc<ControllerSession>) {
     let controlled = build_endpoint(&EndpointConfig {
         bind: Some("127.0.0.1:0".parse().unwrap()),
@@ -294,16 +309,35 @@ pub async fn connected_pair_with_permission(
 
     let addr = controlled.addr.clone();
     let accept = tokio::spawn(async move {
-        match accept_controller(&controlled, PAIR_TOKEN, pair_offer(), false).await {
+        match accept_controller_within(
+            &controlled,
+            PAIR_TOKEN,
+            pair_offer(),
+            false,
+            HANDSHAKE_TIMEOUT,
+            controlled_flags,
+        )
+        .await
+        {
             Ok(AcceptOutcome::Session(session)) => Arc::new(session),
             Ok(_) => panic!("testutil: the loopback controller was refused"),
             Err(err) => panic!("testutil: the loopback accept failed: {err}"),
         }
     });
     let ticket = new_ticket(addr, PAIR_TOKEN, TICKET_TTL).expect("testutil: creating the ticket");
-    let session = connect_controller(&controller, &ticket, pair_caps(), permission, None)
-        .await
-        .expect("testutil: the loopback connect failed");
+    let session = connect_controller_within(
+        &controller,
+        &ticket,
+        pair_caps(),
+        permission,
+        None,
+        CONNECT_TIMEOUT,
+        AUTHORIZE_WAIT,
+        || {},
+        controller_flags,
+    )
+    .await
+    .expect("testutil: the loopback connect failed");
     let remote = accept
         .await
         .expect("testutil: the loopback accept task panicked");
@@ -443,11 +477,33 @@ pub async fn connected_pair_on(
 }
 
 /// [`connected_pair_on`] 带拥塞控制的选择：两端用同一个控制器，其余与
-/// [`connected_pair_on`] 逐字节相同。
+/// [`connected_pair_on`] 逐字节相同。主控端以 VIEW 请求（不需要授权的
+/// 损伤链路用例的默认）；要真实授权的用例走
+/// [`connected_pair_on_with_grant`]。
 #[cfg(feature = "testutil")]
 pub async fn connected_pair_on_with(
     profile: Profile,
     cc: CongestionControl,
+) -> (
+    Arc<ControlledSession>,
+    Arc<ControllerSession>,
+    Arc<ImpairNetwork>,
+) {
+    connected_pair_on_with_grant(profile, cc, permission::VIEW).await
+}
+
+/// [`connected_pair_on_with`] 带授权的选择：主控端以 `permission` 请求，
+/// 被控端照单全收（granted == 请求值，与回环的
+/// [`connected_pair_with_permission`] 同一约定），其余逐字节相同。文件等
+/// 要真实授权的用例在它上面测：`FileEngineConfig.granted_control` 由用例
+/// 镜像会话的真实授予，与产品的推导
+/// （`cfg.granted_control = granted == CONTROL`）一致，而不是把 VIEW 会话
+/// 强行开门。
+#[cfg(feature = "testutil")]
+pub async fn connected_pair_on_with_grant(
+    profile: Profile,
+    cc: CongestionControl,
+    permission: u8,
 ) -> (
     Arc<ControlledSession>,
     Arc<ControllerSession>,
@@ -466,7 +522,7 @@ pub async fn connected_pair_on_with(
         }
     });
     let ticket = new_ticket(addr, PAIR_TOKEN, TICKET_TTL).expect("testutil: creating the ticket");
-    let session = connect_controller(&controller, &ticket, pair_caps(), permission::VIEW, None)
+    let session = connect_controller(&controller, &ticket, pair_caps(), permission, None)
         .await
         .expect("testutil: the connect on the link failed");
     let remote = accept

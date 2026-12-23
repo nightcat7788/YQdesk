@@ -12,6 +12,10 @@ pub enum StreamKind {
     Video = 1,
     Input = 2,
     Clipboard = 3,
+    /// File-transfer chunks: four one-way streams per transfer, at the
+    /// lowest priority, each chunk prefixed by the frozen header in
+    /// [`super::file`].
+    File = 4,
 }
 
 /// Append-only: never renumber, only add at the end.

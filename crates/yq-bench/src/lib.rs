@@ -1,7 +1,8 @@
 //! The `yq-bench` measurement tool: the JSON report with its pass/fail
 //! thresholds, the quiet-machine wait, the display guard, the animated
 //! scene window, the capture-exclusion helper, and the `stream` /
-//! `first-frame` scenarios that run the real two-process loop (Task 16b).
+//! `first-frame` scenarios that run the real two-process loop (Task 16b),
+//! plus the `file` scenario and its M3 gate (Task 12).
 //!
 //! The command line only parses arguments; all logic lives here so
 //! integration tests can call into it directly. The two hidden
@@ -10,6 +11,7 @@
 
 pub mod audio;
 pub mod capture_exclude;
+pub mod file;
 pub mod first_frame;
 pub mod quiet_window;
 pub mod report;
@@ -32,6 +34,7 @@ use yq_core::transport::NodeEndpoint;
 
 pub use audio::{AudioOpts, check_audio, run_audio};
 pub use click::{ClickOpts, run_click};
+pub use file::{FileOpts, check_file, run_file};
 pub use first_frame::{FirstFrameOpts, run_first_frame};
 pub use stream::{Detail, Source, StreamOpts, run_stream};
 pub use weaknet::{Cc, ImpairedProfile, RateMode};
@@ -137,6 +140,20 @@ pub enum Command {
     /// seeded loss/jitter shim standing in for the link. No window, no
     /// audio device, no session — nothing here touches the machine.
     Audio(AudioArgs),
+    /// Measure the file transfer's throughput and judge the design's M3
+    /// gate (at least 90% of the link's bandwidth). With `--cap-mbps N`
+    /// the run is one process over the capped testutil link (gated);
+    /// without it the two-process loopback scenario runs (recorded, never
+    /// gated — loopback has no link bandwidth).
+    File(FileArgs),
+    /// The controlled-side child role of the file scenario (spawned by
+    /// `file`).
+    #[command(name = "_file_controlled", hide = true)]
+    FileControlled(FileChildArgs),
+    /// The controller-side child role of the file scenario (spawned by
+    /// `file`).
+    #[command(name = "_file_controller", hide = true)]
+    FileController(FileChildArgs),
     /// The controlled-side child role (spawned by the scenarios).
     #[command(name = "_controlled", hide = true)]
     Controlled(ControlledArgs),
@@ -353,6 +370,68 @@ impl From<AudioArgs> for AudioOpts {
 }
 
 #[derive(Debug, Args)]
+pub struct FileArgs {
+    /// Sampling window of the report, seconds (the transfer itself runs to
+    /// completion inside the scenario's bound).
+    #[arg(long, default_value_t = 10)]
+    pub seconds: u64,
+    /// The synthetic file's size in MiB.
+    #[arg(long, default_value_t = 256)]
+    pub size_mb: u64,
+    /// The capped link's rate in Mbps; the run is then one in-process
+    /// scenario over `Profile::capped` and `--check` judges M3. Without it
+    /// the two-process loopback scenario runs, recorded without a gate.
+    #[arg(long)]
+    pub cap_mbps: Option<u64>,
+    /// Report file; defaults to
+    /// docs/bench/reports/file-<loopback|capped-N>.json.
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// Check the report against the M3 gate; needs `--cap-mbps` (loopback
+    /// has no link bandwidth to divide by); exit 1 on a miss.
+    #[arg(long)]
+    pub check: bool,
+}
+
+impl From<FileArgs> for FileOpts {
+    fn from(args: FileArgs) -> Self {
+        let cap_mbps = args.cap_mbps;
+        Self {
+            seconds: args.seconds,
+            size_mb: args.size_mb,
+            cap_mbps,
+            out: args.out.unwrap_or_else(|| match cap_mbps {
+                None => PathBuf::from("docs/bench/reports/file-loopback.json"),
+                Some(cap) => PathBuf::from(format!("docs/bench/reports/file-capped-{cap}.json")),
+            }),
+            check: args.check,
+        }
+    }
+}
+
+/// The file scenario's child-role arguments: the ticket hand-off, the run
+/// shape, and where the controller child puts its intermediate report.
+#[derive(Debug, Args)]
+pub struct FileChildArgs {
+    /// Where the connection ticket is published (written via a .tmp file
+    /// first, then renamed into place).
+    #[arg(long)]
+    pub ticket_file: PathBuf,
+    /// Sampling window, seconds; the transfer runs to completion inside
+    /// the scenario's bound.
+    #[arg(long, default_value_t = 10)]
+    pub seconds: u64,
+    /// The synthetic file's size in MiB.
+    #[arg(long, default_value_t = 256)]
+    pub size_mb: u64,
+    /// Where the controller child writes its intermediate report (the
+    /// parent picks the throughput stage out of it and writes the final
+    /// one). Unused by the controlled child.
+    #[arg(long)]
+    pub report: PathBuf,
+}
+
+#[derive(Debug, Args)]
 pub struct ControlledArgs {
     /// Where the connection ticket is published (written via a .tmp file
     /// first, then renamed into place).
@@ -519,6 +598,36 @@ pub fn run_command(command: Command) -> Result<i32, String> {
                 Ok(0)
             }
         }
+        Command::File(args) => {
+            let opts = FileOpts::from(args);
+            // --check 没有限速值就报错退出（回环没有"链路带宽"可除）：
+            // 在起任何子进程之前拦下。
+            if opts.check && opts.cap_mbps.is_none() {
+                return Err("`file --check` needs `--cap-mbps N`: the gate judges \
+                            a run against 90% of its capped link, and the \
+                            two-process loopback scenario has no link bandwidth \
+                            to divide by"
+                    .to_string());
+            }
+            let report = run_file(&opts)?;
+            stream::print_table(&report);
+            if opts.check {
+                let cap = opts.cap_mbps.unwrap_or_default();
+                match check_file(&report, cap) {
+                    Ok(()) => Ok(0),
+                    Err(misses) => {
+                        for miss in misses {
+                            println!("{miss}");
+                        }
+                        Ok(1)
+                    }
+                }
+            } else {
+                Ok(0)
+            }
+        }
+        Command::FileControlled(args) => file::run_file_controlled(args).map(|()| 0),
+        Command::FileController(args) => file::run_file_controller(args).map(|()| 0),
         Command::Controlled(args) => controlled::run(args).map(|()| 0),
         Command::Controller(args) => controller::run(args).map(|()| 0),
     }

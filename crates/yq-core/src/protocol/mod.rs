@@ -6,6 +6,7 @@
 pub mod audio;
 pub mod control;
 pub mod features;
+pub mod file;
 pub mod frame;
 pub mod input;
 pub mod stream;
@@ -21,6 +22,11 @@ pub use control::{
 };
 pub use features::{
     FEATURE_AUDIO, FEATURE_FILE_TRANSFER, FEATURE_MULTI_DISPLAY, PeerFeatures, our_features,
+};
+pub use file::{
+    ChunkHeaderError, FILE_CHUNK_HEADER_LEN, FILE_CHUNK_LEN, FILE_CHUNK_MAX_LEN,
+    FILE_LIST_MAX_ENTRIES, FILE_MAX_SIZE, FILE_NAME_MAX, FILE_STREAMS, FileEntry, FileListing,
+    FileReject, TransferId, decode_chunk_header, encode_chunk_header,
 };
 pub use frame::{FLAG_KEYFRAME, FRAME_HEADER_LEN, FrameHeader};
 pub use input::{

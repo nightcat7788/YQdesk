@@ -436,6 +436,11 @@ async fn run_rounds(node: &NodeEndpoint, args: &ControlledArgs) -> Result<(), St
                     Ok(Some(Incoming::Input(recv))) => break recv,
                     // 基准的控制器不发剪贴板；真来了也不是本通道的事，跳过。
                     Ok(Some(Incoming::Clipboard(_))) => continue,
+                    // Unreachable today: the bench's controller never
+                    // announces FEATURE_FILE_TRANSFER, so no file stream can
+                    // surface here. Skip it like the clipboard arm if one
+                    // ever did.
+                    Ok(Some(Incoming::File(_))) => continue,
                     Ok(None) => {
                         return Err(format!(
                             "the controller closed the session before its input stream \

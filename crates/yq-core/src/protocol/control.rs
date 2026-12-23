@@ -4,6 +4,7 @@ use iroh::endpoint::{ReadError, ReadExactError, RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 
 use super::audio::{AudioFormat, DisplayEntry};
+use super::file::{FileListing, FileReject, TransferId};
 use super::wire::{WireError, decode, encode};
 
 /// Upper bound for one control frame's body. Checked before any allocation.
@@ -151,6 +152,75 @@ pub enum ControlMessage {
         muted: bool,
         restore_on_end: bool,
     },
+    /// Controller ↔ controlled: start one file's transfer. `sha256` is the
+    /// hash the sender computed by reading the whole file once; the
+    /// receiver re-reads and verifies after the last chunk. `chunk_len` and
+    /// `streams` tell the receiver the shape of its write side.
+    /// `transfer_id` routes the messages within this session only;
+    /// resumption matches by `(sha256, size)`.
+    FileOffer {
+        transfer_id: TransferId,
+        name: String,
+        size: u64,
+        sha256: [u8; 32],
+        chunk_len: u32,
+        streams: u8,
+    },
+    /// The answer to a `FileOffer`. `reason` is always present when
+    /// `accepted` is false; a `resume_offset` above zero means the receiver
+    /// holds a half-written file with the same `(sha256, size)` and the
+    /// sender skips the chunks already there.
+    FileAnswer {
+        transfer_id: TransferId,
+        accepted: bool,
+        resume_offset: u64,
+        reason: Option<FileReject>,
+    },
+    /// Either side: cancel a transfer. Both stop writing, RESET their own
+    /// streams and drop the state at once.
+    FileCancel {
+        transfer_id: TransferId,
+    },
+    /// Receiver → sender: the file is complete, the hash verified and it is
+    /// on disk.
+    FileDone {
+        transfer_id: TransferId,
+    },
+    /// A mid-transfer failure (reading or writing the disk, the connection,
+    /// chunks that never arrive). `reason` says why.
+    FileError {
+        transfer_id: TransferId,
+        reason: FileReject,
+    },
+    /// Browse a directory of the peer. An empty `path` means the peer's
+    /// home directory; `request_id` correlates the reply.
+    FileBrowse {
+        request_id: u32,
+        path: String,
+    },
+    /// The reply to a `FileBrowse`: when the directory itself fails,
+    /// `error` is non-empty and `entries` is empty; above
+    /// [`FILE_LIST_MAX_ENTRIES`](super::file::FILE_LIST_MAX_ENTRIES)
+    /// `truncated` is true.
+    FileListing(FileListing),
+    /// Create a directory on the peer; a `FileOpResult` answers.
+    FileMkdir {
+        request_id: u32,
+        path: String,
+    },
+    /// Ask the peer to send one of its files over (the window's ← send). On
+    /// success the peer replies with a `FileOffer` (a transfer of its own
+    /// making), on failure with a `FileOpResult`.
+    FilePull {
+        request_id: u32,
+        path: String,
+    },
+    /// The failure answer to `FileMkdir` / `FilePull`; an empty `error`
+    /// string means success.
+    FileOpResult {
+        request_id: u32,
+        error: String,
+    },
 }
 
 /// Hand-written `Debug`: the derived one prints `Hello`'s 32-byte token — a
@@ -243,6 +313,71 @@ impl std::fmt::Debug for ControlMessage {
                 .debug_struct("SetSpeakerMute")
                 .field("muted", muted)
                 .field("restore_on_end", restore_on_end)
+                .finish(),
+            Self::FileOffer {
+                transfer_id,
+                name,
+                size,
+                sha256,
+                chunk_len,
+                streams,
+            } => f
+                .debug_struct("FileOffer")
+                .field("transfer_id", transfer_id)
+                .field("name", name)
+                .field("size", size)
+                .field("sha256", sha256)
+                .field("chunk_len", chunk_len)
+                .field("streams", streams)
+                .finish(),
+            Self::FileAnswer {
+                transfer_id,
+                accepted,
+                resume_offset,
+                reason,
+            } => f
+                .debug_struct("FileAnswer")
+                .field("transfer_id", transfer_id)
+                .field("accepted", accepted)
+                .field("resume_offset", resume_offset)
+                .field("reason", reason)
+                .finish(),
+            Self::FileCancel { transfer_id } => f
+                .debug_struct("FileCancel")
+                .field("transfer_id", transfer_id)
+                .finish(),
+            Self::FileDone { transfer_id } => f
+                .debug_struct("FileDone")
+                .field("transfer_id", transfer_id)
+                .finish(),
+            Self::FileError {
+                transfer_id,
+                reason,
+            } => f
+                .debug_struct("FileError")
+                .field("transfer_id", transfer_id)
+                .field("reason", reason)
+                .finish(),
+            Self::FileBrowse { request_id, path } => f
+                .debug_struct("FileBrowse")
+                .field("request_id", request_id)
+                .field("path", path)
+                .finish(),
+            Self::FileListing(listing) => f.debug_tuple("FileListing").field(listing).finish(),
+            Self::FileMkdir { request_id, path } => f
+                .debug_struct("FileMkdir")
+                .field("request_id", request_id)
+                .field("path", path)
+                .finish(),
+            Self::FilePull { request_id, path } => f
+                .debug_struct("FilePull")
+                .field("request_id", request_id)
+                .field("path", path)
+                .finish(),
+            Self::FileOpResult { request_id, error } => f
+                .debug_struct("FileOpResult")
+                .field("request_id", request_id)
+                .field("error", error)
                 .finish(),
         }
     }

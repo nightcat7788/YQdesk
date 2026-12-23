@@ -155,6 +155,73 @@ fn a_decoder_that_knows_only_the_prefix_skips_the_audio_and_display_variants_as_
     }
 }
 
+/// 2B 追加的十个文件变体：只认识前 11 个变体的旧解码器照旧把它们按
+/// `Unknown` 跳过——机制与 `Features` 那条相同。十个变体号（19–28）在此
+/// 逐个钉死：永远追加在末尾、不许重排；真正的线上字节在旧解码器下解不
+/// 开，而新构建自己能解回来。
+#[test]
+fn a_decoder_that_knows_only_the_prefix_skips_the_file_variants_as_unknown() {
+    let transfer_id = [0x11u8; 16];
+    let messages = [
+        ControlMessage::FileOffer {
+            transfer_id,
+            name: "a.txt".into(),
+            size: 3,
+            sha256: [0; 32],
+            chunk_len: 64 * 1024,
+            streams: 4,
+        },
+        ControlMessage::FileAnswer {
+            transfer_id,
+            accepted: false,
+            resume_offset: 0,
+            reason: Some(FileReject::Busy),
+        },
+        ControlMessage::FileCancel { transfer_id },
+        ControlMessage::FileDone { transfer_id },
+        ControlMessage::FileError {
+            transfer_id,
+            reason: FileReject::IoFailed,
+        },
+        ControlMessage::FileBrowse {
+            request_id: 1,
+            path: String::new(),
+        },
+        ControlMessage::FileListing(FileListing {
+            path: String::new(),
+            error: String::new(),
+            truncated: false,
+            entries: Vec::new(),
+        }),
+        ControlMessage::FileMkdir {
+            request_id: 2,
+            path: String::new(),
+        },
+        ControlMessage::FilePull {
+            request_id: 3,
+            path: String::new(),
+        },
+        ControlMessage::FileOpResult {
+            request_id: 4,
+            error: String::new(),
+        },
+    ];
+    for (i, message) in messages.iter().enumerate() {
+        let frame = encode_control(message).unwrap();
+        // 第 20–29 个变体：线上变体号 19–28，紧跟在计划 2C 的七个（12–18）之后。
+        assert_eq!(&frame[4..8], &((i + 19) as u32).to_le_bytes());
+        assert!(
+            matches!(
+                prefix_decode_control(&frame),
+                Err(ControlReadError::Unknown)
+            ),
+            "a prefix-only decoder must report Unknown for file variant {i}"
+        );
+        // 新构建自己照常解回。
+        assert_eq!(decode_control(&frame).unwrap(), *message);
+    }
+}
+
 #[test]
 fn control_frame_length_is_bounded() {
     let frame = ((CONTROL_MAX_LEN + 1) as u32).to_le_bytes();
@@ -248,6 +315,8 @@ fn enum_values_are_stable() {
     assert_eq!(StreamKind::Input as u8, 2);
     assert_eq!(StreamKind::Clipboard as u8, 3);
     assert_eq!(MouseButton::X2 as u8, 4);
+    // 计划 2B：文件流的值冻结（音频流的 5 留给计划 2C）。
+    assert_eq!(StreamKind::File as u8, 4);
 }
 
 #[test]

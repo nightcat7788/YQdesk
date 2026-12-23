@@ -2,9 +2,15 @@ use std::path::PathBuf;
 
 use yq_core::protocol::{
     AUDIO_CODEC_OPUS, AudioFormat, Capabilities, ControlMessage, DisplayEntry, DisplayInfo,
-    FEATURE_AUDIO, FEATURE_FILE_TRANSFER, FEATURE_MULTI_DISPLAY, FLAG_KEYFRAME, FrameHeader,
-    PROTOCOL_VERSION, ReceiverReport, encode_control, permission,
+    FEATURE_AUDIO, FEATURE_FILE_TRANSFER, FEATURE_MULTI_DISPLAY, FILE_CHUNK_LEN, FILE_STREAMS,
+    FLAG_KEYFRAME, FileEntry, FileListing, FileReject, FrameHeader, PROTOCOL_VERSION,
+    ReceiverReport, TransferId, encode_control, permission,
 };
+
+/// 计划 2B 的十个文件用例共用的 transfer_id：随意但固定，与 file_protocol.rs 相同。
+const TRANSFER_ID: TransferId = [
+    0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+];
 
 #[test]
 fn frame_header_layout_is_frozen() {
@@ -52,7 +58,7 @@ fn control_messages_match_their_snapshots() {
         width: 1920,
         height: 1080,
     };
-    let cases: [(&str, ControlMessage); 14] = [
+    let cases: [(&str, ControlMessage); 24] = [
         // 版本 1 的 Hello 留着：它钉住"版本 1 的对端被拒绝"的测试用的就是这些字节。
         (
             "hello_v1.bin",
@@ -105,8 +111,8 @@ fn control_messages_match_their_snapshots() {
                 flags: FEATURE_FILE_TRANSFER | FEATURE_AUDIO | FEATURE_MULTI_DISPLAY,
             },
         ),
-        // 计划 2C：显示器与音频。七个变体按追加顺序钉死；合并时控制者按
-        // 2A→2B→2C 重出全部快照。
+        // 计划 2C：显示器与音频。七个变体按追加顺序钉死；合并后的次序是
+        // 2C 的七个在前、2B 的十个在后，重出的快照按这个次序。
         (
             "display_list_v1.bin",
             ControlMessage::DisplayList {
@@ -162,6 +168,98 @@ fn control_messages_match_their_snapshots() {
             ControlMessage::SetSpeakerMute {
                 muted: true,
                 restore_on_end: true,
+            },
+        ),
+        // 计划 2B：文件传输的十个变体，接在计划 2C 的七个之后；合并把 2B
+        // 的索引推后了七位，快照已用 YQ_BLESS=1 重出（值与 file_protocol.rs
+        // 相同）。
+        (
+            "file_offer_v1.bin",
+            ControlMessage::FileOffer {
+                transfer_id: TRANSFER_ID,
+                name: "报告.docx".into(),
+                size: 0x0102_0304_0506_0708,
+                sha256: [0xA5; 32],
+                chunk_len: FILE_CHUNK_LEN,
+                streams: FILE_STREAMS,
+            },
+        ),
+        (
+            "file_answer_v1.bin",
+            ControlMessage::FileAnswer {
+                transfer_id: TRANSFER_ID,
+                accepted: false,
+                resume_offset: 0x0000_0000_0001_0000,
+                reason: Some(FileReject::Busy),
+            },
+        ),
+        (
+            "file_cancel_v1.bin",
+            ControlMessage::FileCancel {
+                transfer_id: TRANSFER_ID,
+            },
+        ),
+        (
+            "file_done_v1.bin",
+            ControlMessage::FileDone {
+                transfer_id: TRANSFER_ID,
+            },
+        ),
+        (
+            "file_error_v1.bin",
+            ControlMessage::FileError {
+                transfer_id: TRANSFER_ID,
+                reason: FileReject::HashMismatch,
+            },
+        ),
+        (
+            "file_browse_v1.bin",
+            ControlMessage::FileBrowse {
+                request_id: 0x0102_0304,
+                path: "文档".into(),
+            },
+        ),
+        (
+            "file_listing_v1.bin",
+            ControlMessage::FileListing(FileListing {
+                path: "文档".into(),
+                error: String::new(),
+                truncated: false,
+                entries: vec![
+                    FileEntry {
+                        name: "报告.docx".into(),
+                        is_dir: false,
+                        size: 0x0102_0304_0506_0708,
+                        modified_ms: 0x1122_3344_5566_7788,
+                    },
+                    FileEntry {
+                        name: "照片".into(),
+                        is_dir: true,
+                        size: 0,
+                        modified_ms: 0,
+                    },
+                ],
+            }),
+        ),
+        (
+            "file_mkdir_v1.bin",
+            ControlMessage::FileMkdir {
+                request_id: 0x1122_3344,
+                path: "新建文件夹".into(),
+            },
+        ),
+        (
+            "file_pull_v1.bin",
+            ControlMessage::FilePull {
+                request_id: 0x5566_7788,
+                path: "文档/报告.docx".into(),
+            },
+        ),
+        (
+            "file_op_result_v1.bin",
+            ControlMessage::FileOpResult {
+                request_id: 0x0102_0304,
+                error: "磁盘已满".into(),
             },
         ),
     ];

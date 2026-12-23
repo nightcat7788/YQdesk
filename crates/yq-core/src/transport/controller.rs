@@ -26,7 +26,9 @@
 //! unidirectional stream the controlled machine opens and routes it by its
 //! kind byte: video frames are queued for
 //! [`ControllerSession::next_frame_stream`], clipboard messages for
-//! [`ControllerSession::next_clipboard`], and unknown kinds are stopped. On
+//! [`ControllerSession::next_clipboard`], file streams (while the peer has
+//! announced `FEATURE_FILE_TRANSFER`) for
+//! [`ControllerSession::next_file_stream`], and unknown kinds are stopped. On
 //! the controller's own sending side,
 //! [`ControllerSession::open_input`] hands out an [`InputSender`] whose
 //! events go to a [`priority::HIGH`] input stream — absolute mouse moves as
@@ -48,9 +50,10 @@ use crate::clock::{ClockSync, estimate_offset, monotonic_ns};
 use crate::pin::{PinCheck, PinError, PinStore};
 use crate::protocol::{
     ALPN, Capabilities, ClipboardMessage, Codec, ControlMessage, ControlReadError, DisplayEntry,
-    DisplayInfo, FRAME_HEADER_LEN, FrameHeader, InputEvent, InputKind, MOVE_DATAGRAM_LEN,
-    PROTOCOL_VERSION, PeerFeatures, RejectReason, StreamKind, encode_move_datagram, our_features,
-    permission, read_clipboard, read_control, write_clipboard, write_control, write_input,
+    DisplayInfo, FEATURE_FILE_TRANSFER, FRAME_HEADER_LEN, FrameHeader, InputEvent, InputKind,
+    MOVE_DATAGRAM_LEN, PROTOCOL_VERSION, PeerFeatures, RejectReason, StreamKind,
+    encode_move_datagram, our_features, permission, read_clipboard, read_control, write_clipboard,
+    write_control, write_input,
 };
 use crate::ticket::{Ticket, TicketError};
 use crate::transport::NodeEndpoint;
@@ -94,6 +97,12 @@ const FRAME_QUEUE: usize = 64;
 /// [`ControllerSession::next_clipboard`]. A message that arrives into a full
 /// queue is dropped: the clipboard must never hold up video.
 const CLIPBOARD_QUEUE: usize = 16;
+
+/// Queue capacity for file streams between the uni dispatcher and
+/// [`ControllerSession::next_file_stream`]. A stream that arrives into a full
+/// queue is stopped instead of parking the dispatcher — the receiver is not
+/// taking files right now, and files must never hold up video.
+const FILE_STREAM_QUEUE: usize = 16;
 
 /// How long the uni dispatcher waits for one stream's header bytes — the
 /// kind byte, or a video frame's header. Headers are tiny, so a few seconds
@@ -433,6 +442,7 @@ async fn dial_and_handshake(
     let (broadcast_tx, _) = broadcast::channel(CONTROL_QUEUE);
     let (frame_tx, frame_rx) = mpsc::channel(FRAME_QUEUE);
     let (clipboard_tx, clipboard_rx) = mpsc::channel(CLIPBOARD_QUEUE);
+    let (file_tx, file_rx) = mpsc::channel(FILE_STREAM_QUEUE);
     let clock = Arc::new(Mutex::new(ClockSync::default()));
     let peer_features = Arc::new(AtomicU64::new(0));
     let last_display_list: Arc<Mutex<Option<Vec<DisplayEntry>>>> = Arc::new(Mutex::new(None));
@@ -445,7 +455,13 @@ async fn dial_and_handshake(
     ));
     tokio::spawn(write_task(control_rx, send));
     tokio::spawn(clock_task(control_tx.clone()));
-    tokio::spawn(uni_dispatcher(conn.clone(), frame_tx, clipboard_tx));
+    tokio::spawn(uni_dispatcher(
+        conn.clone(),
+        frame_tx,
+        clipboard_tx,
+        file_tx,
+        Arc::clone(&peer_features),
+    ));
 
     Ok(ControllerSession {
         // Keep an endpoint handle for as long as the session lives: dropping
@@ -467,6 +483,7 @@ async fn dial_and_handshake(
         last_display_list,
         frame_rx: tokio::sync::Mutex::new(frame_rx),
         clipboard_rx: tokio::sync::Mutex::new(clipboard_rx),
+        file_rx: tokio::sync::Mutex::new(file_rx),
         input_open: AtomicBool::new(false),
     })
 }
@@ -585,22 +602,29 @@ async fn clock_task(control_tx: mpsc::Sender<ControlMessage>) {
 /// controlled machine opens and routes it by its kind byte — video frames to
 /// [`next_frame_stream`](ControllerSession::next_frame_stream)'s queue,
 /// clipboard messages to
-/// [`next_clipboard`](ControllerSession::next_clipboard)'s queue, and every
+/// [`next_clipboard`](ControllerSession::next_clipboard)'s queue, file
+/// streams to
+/// [`next_file_stream`](ControllerSession::next_file_stream)'s queue (only
+/// while the peer has announced [`FEATURE_FILE_TRANSFER`]), and every
 /// other kind stopped and skipped. Header reads are bounded by
 /// [`HEADER_READ_TIMEOUT`] and a clipboard message is read by its own spawned
 /// task under [`CLIPBOARD_READ_TIMEOUT`], so one silent stream cannot park
 /// stream routing (see [`uni_dispatcher_within`]). `accept_uni` failing means
 /// the connection is finished: the task ends, its senders drop with it, and
-/// both queues report `None` from then on.
+/// all queues report `None` from then on.
 async fn uni_dispatcher(
     conn: Connection,
     frame_tx: mpsc::Sender<FrameStream>,
     clipboard_tx: mpsc::Sender<ClipboardMessage>,
+    file_tx: mpsc::Sender<RecvStream>,
+    peer: Arc<AtomicU64>,
 ) {
     uni_dispatcher_within(
         conn,
         frame_tx,
         clipboard_tx,
+        file_tx,
+        peer,
         HEADER_READ_TIMEOUT,
         CLIPBOARD_READ_TIMEOUT,
     )
@@ -625,6 +649,8 @@ async fn uni_dispatcher_within(
     conn: Connection,
     frame_tx: mpsc::Sender<FrameStream>,
     clipboard_tx: mpsc::Sender<ClipboardMessage>,
+    file_tx: mpsc::Sender<RecvStream>,
+    peer: Arc<AtomicU64>,
     header_timeout: Duration,
     clipboard_timeout: Duration,
 ) {
@@ -721,6 +747,21 @@ async fn uni_dispatcher_within(
                     }
                 }
             });
+        } else if kind[0] == StreamKind::File as u8
+            && peer.load(Ordering::Relaxed) & FEATURE_FILE_TRANSFER != 0
+        {
+            // The feature bit is checked here, at the hook: the announcement
+            // arrives after the session — and this dispatcher — exist, so the
+            // current value must be read when the stream shows up.
+            // A full queue means the receiving end is not taking files: stop
+            // the stream rather than park the dispatcher (the clipboard's
+            // trade-off); a closed queue is the session ending, where the
+            // stop is equally right. (`try_send` hands the stream back
+            // inside the error, so it can still be stopped there.)
+            if let Err(e) = file_tx.try_send(recv) {
+                let mut recv = e.into_inner();
+                let _ = recv.stop(0u32.into());
+            }
         } else {
             debug!(kind = kind[0], "stopping a stream of an unknown kind");
             let _ = recv.stop(0u32.into());
@@ -969,6 +1010,9 @@ pub struct ControllerSession {
     /// Clipboard messages queued by the uni dispatcher, taken one at a time
     /// by [`next_clipboard`](Self::next_clipboard).
     clipboard_rx: tokio::sync::Mutex<mpsc::Receiver<ClipboardMessage>>,
+    /// File streams queued by the uni dispatcher, taken one at a time by
+    /// [`next_file_stream`](Self::next_file_stream).
+    file_rx: tokio::sync::Mutex<mpsc::Receiver<RecvStream>>,
     /// Guards the session's one input stream
     /// ([`open_input_with`](Self::open_input_with)).
     input_open: AtomicBool,
@@ -1159,6 +1203,16 @@ impl ControllerSession {
         self.clipboard_rx.lock().await.recv().await
     }
 
+    /// Waits for the next file stream the controlled machine opened, queued
+    /// by the uni dispatcher; `None` = the session is over. Streams are only
+    /// routed here while the peer has announced
+    /// [`FEATURE_FILE_TRANSFER`] — the dispatcher checks the announcement at
+    /// the moment the stream arrives — and a stream that arrives into a full
+    /// queue ([`FILE_STREAM_QUEUE`]) is stopped instead of parked there.
+    pub async fn next_file_stream(&self) -> Option<RecvStream> {
+        self.file_rx.lock().await.recv().await
+    }
+
     /// Tells the controlled machine whether this controller syncs the
     /// clipboard. A view-only session is refused before the message is
     /// queued — it has no clipboard stream to sync.
@@ -1178,7 +1232,9 @@ impl ControllerSession {
     /// The queue is filled by the uni dispatcher, which accepts every
     /// unidirectional stream the controlled machine opens and routes it by
     /// its kind byte: video streams are queued here, clipboard messages go
-    /// to [`next_clipboard`](Self::next_clipboard), and every other kind
+    /// to [`next_clipboard`](Self::next_clipboard), file streams (while the
+    /// peer has announced [`FEATURE_FILE_TRANSFER`]) go to
+    /// [`next_file_stream`](Self::next_file_stream), and every other kind
     /// (known kinds included) is stopped and skipped there. When the
     /// connection is finished the dispatcher ends and this returns
     /// `Ok(None)`.
@@ -1370,10 +1426,15 @@ mod tests {
         let (conn, _mine, _peer, peer_conn) = loopback_pair().await;
         let (frame_tx, mut frame_rx) = mpsc::channel(4);
         let (clipboard_tx, mut clipboard_rx) = mpsc::channel(4);
+        let (file_tx, _file_rx) = mpsc::channel(4);
+        // 特性位全零：这些用例里 File 分支不该被走到。
+        let peer = Arc::new(AtomicU64::new(0));
         tokio::spawn(uni_dispatcher_within(
             conn,
             frame_tx,
             clipboard_tx,
+            file_tx,
+            peer,
             Duration::from_millis(200),
             Duration::from_millis(400),
         ));
@@ -1413,10 +1474,15 @@ mod tests {
         let (frame_tx, mut frame_rx) = mpsc::channel(4);
         // 队列的接收端要活着：掉接收端会让 try_send 报 Closed。
         let (clipboard_tx, _clipboard_rx) = mpsc::channel(4);
+        let (file_tx, _file_rx) = mpsc::channel(4);
+        // 特性位全零：这些用例里 File 分支不该被走到。
+        let peer = Arc::new(AtomicU64::new(0));
         tokio::spawn(uni_dispatcher_within(
             conn,
             frame_tx,
             clipboard_tx,
+            file_tx,
+            peer,
             Duration::from_millis(200),
             Duration::from_secs(60),
         ));
@@ -1446,10 +1512,15 @@ mod tests {
         let (conn, _mine, _peer, peer_conn) = loopback_pair().await;
         let (frame_tx, mut frame_rx) = mpsc::channel(4);
         let (clipboard_tx, mut clipboard_rx) = mpsc::channel(4);
+        let (file_tx, _file_rx) = mpsc::channel(4);
+        // 特性位全零：这些用例里 File 分支不该被走到。
+        let peer = Arc::new(AtomicU64::new(0));
         tokio::spawn(uni_dispatcher_within(
             conn,
             frame_tx,
             clipboard_tx,
+            file_tx,
+            peer,
             Duration::from_millis(200),
             Duration::from_secs(10),
         ));
@@ -1481,12 +1552,17 @@ mod tests {
         // 队列的接收端要活着：掉接收端会让 try_send 报 Closed。
         let (frame_tx, _frame_rx) = mpsc::channel(4);
         let (clipboard_tx, mut clipboard_rx) = mpsc::channel(4);
+        let (file_tx, _file_rx) = mpsc::channel(4);
+        // 特性位全零：这些用例里 File 分支不该被走到。
+        let peer = Arc::new(AtomicU64::new(0));
         // 头部上限 150 ms、剪贴板上限 3 s：慢投递（约 0.5 s）卡在两者之间，
         // 证明两条上限没有被弄混——剪贴板的正文不受头部上限约束。
         tokio::spawn(uni_dispatcher_within(
             conn,
             frame_tx,
             clipboard_tx,
+            file_tx,
+            peer,
             Duration::from_millis(150),
             Duration::from_secs(3),
         ));

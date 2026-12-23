@@ -44,8 +44,8 @@ use tracing::{debug, warn};
 use crate::clock::monotonic_ns;
 use crate::protocol::{
     Capabilities, ClipboardMessage, Codec, ControlMessage, ControlReadError, DisplayInfo,
-    FrameHeader, PROTOCOL_VERSION, PeerFeatures, RejectReason, StreamKind, our_features,
-    permission, read_control, write_clipboard, write_control,
+    FEATURE_FILE_TRANSFER, FrameHeader, PROTOCOL_VERSION, PeerFeatures, RejectReason, StreamKind,
+    our_features, permission, read_control, write_clipboard, write_control,
 };
 use crate::transport::NodeEndpoint;
 use crate::transport::priority;
@@ -153,6 +153,11 @@ pub enum Incoming {
     Input(RecvStream),
     /// One clipboard message from the controller.
     Clipboard(RecvStream),
+    /// The controller's file stream; handed out only while the controller has
+    /// announced [`FEATURE_FILE_TRANSFER`] and this session's grant is
+    /// [`permission::CONTROL`] — the same gate input and clipboard sit
+    /// behind.
+    File(RecvStream),
 }
 
 /// What the controlled side shows its user when a controller knocks:
@@ -736,8 +741,11 @@ impl ControlledSession {
     /// [`refused_streams`](Self::refused_streams) and skipped here, so the
     /// caller — and behind it the injector and the clipboard — never sees
     /// them. Streams of an unknown kind are stopped and skipped the same
-    /// way. A connection error means the connection is finished, reported
-    /// as `Ok(None)`.
+    /// way. File streams are handed out as
+    /// [`Incoming::File`](Incoming::File) only while the controller has
+    /// announced [`FEATURE_FILE_TRANSFER`] and the grant is `CONTROL` —
+    /// otherwise they are stopped and counted too. A connection error means
+    /// the connection is finished, reported as `Ok(None)`.
     pub async fn next_incoming(&self) -> Result<Option<Incoming>, SessionError> {
         self.next_incoming_within(HEADER_READ_TIMEOUT).await
     }
@@ -771,11 +779,32 @@ impl ControlledSession {
             }
             let is_input = kind[0] == StreamKind::Input as u8;
             let is_clipboard = kind[0] == StreamKind::Clipboard as u8;
-            if !is_input && !is_clipboard {
+            let is_file = kind[0] == StreamKind::File as u8;
+            if !is_input && !is_clipboard && !is_file {
                 debug!(kind = kind[0], "stopping a stream of an unknown kind");
                 let _ = recv.stop(0u32.into());
                 self.refused.fetch_add(1, Ordering::Relaxed);
                 continue;
+            }
+            if is_file {
+                // The feature bit is checked here, at the hook: the
+                // announcement arrives after the session exists, so the
+                // current value must be read when the stream shows up.
+                // A file stream additionally needs the CONTROL grant — the
+                // same gate input and clipboard sit behind, so a view-only
+                // session never gets one no matter what the app does.
+                if self.granted != permission::CONTROL
+                    || !self.peer_features().has(FEATURE_FILE_TRANSFER)
+                {
+                    warn!(
+                        "a controller opened a file stream without the announced \
+                         feature or the CONTROL grant; refusing it"
+                    );
+                    let _ = recv.stop(0u32.into());
+                    self.refused.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                return Ok(Some(Incoming::File(recv)));
             }
             if self.granted != permission::CONTROL {
                 // A view-only controller does not get to inject input or
@@ -796,10 +825,12 @@ impl ControlledSession {
 
     /// How many streams [`next_incoming`](Self::next_incoming) stopped
     /// instead of handing out — input and clipboard streams of a view-only
-    /// session, plus unknown stream kinds — and how many `SetClipboardSync`
-    /// and `SetSpeakerMute` messages the read task refused for a view-only
-    /// session. Each count is one time the controller did not stick to what
-    /// was granted; for logging and stats.
+    /// session, file streams without the announced
+    /// [`FEATURE_FILE_TRANSFER`] or the `CONTROL` grant, plus unknown stream
+    /// kinds — and how many `SetClipboardSync` and `SetSpeakerMute` messages
+    /// the read task refused for a view-only session. Each count is one time
+    /// the controller did not stick to what was granted; for logging and
+    /// stats.
     pub fn refused_streams(&self) -> u64 {
         self.refused.load(Ordering::Relaxed)
     }

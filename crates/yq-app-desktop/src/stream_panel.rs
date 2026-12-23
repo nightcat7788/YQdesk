@@ -192,6 +192,11 @@ pub fn attach_panel(
                 }
                 // 发送文字的浮条：显示与收起是窗口自己的状态。
                 Some(crate::controller::CenterAction::TextBar) => ui.set_text_shown(true),
+                // 文件传输（Task 10）：装配/亮出这条会话的文件窗口；会话
+                // 不在或不可用时 file_transfer.rs 自己静默把关。
+                Some(crate::controller::CenterAction::FileTransfer) => {
+                    crate::file_transfer::open_from_center();
+                }
                 // 退出远控走窗口的 disconnect 回调（controller.rs 接线）。
                 Some(crate::controller::CenterAction::Disconnect) => {
                     ui.invoke_disconnect();

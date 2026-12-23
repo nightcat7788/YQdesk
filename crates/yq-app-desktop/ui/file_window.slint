@@ -1,0 +1,693 @@
+// 文件传输窗口（参考 §5 的版式）：上区两个并排的文件浏览器（本机 | 远程），
+// 中间竖排两个发送按钮，下区一张传输列表卡。所有状态由 Rust 供给（数据驱动，
+// 网络与引擎逻辑都不在这里）；用词与色值按参考 §5/§7（✓ 已发送 = 主色蓝、
+// ✓ 已接收 = 在线绿）。控件与颜色一律取外壳的 theme.slint / widgets.slint；
+// 图标用 Slint 基本图形自己画（参考 §1 的边界：不复制参考产品的素材）。
+//
+// 版式里写死的几何（tests/ui_file_window.rs 的断言区域与此互为镜像）：
+// 窗口 1000×700，根布局内边距 12、行距 10；标题行 32、浏览器区 340，
+// 传输卡从 y=404 起；卡内边距上 8 左右 10 下 8；传输卡标题行 40、表头 24、
+// 行高 40，传输行从 y=488 起每行 40；传输表列宽 名称 150、状态 120
+// （状态列 x=178..298）；发送按钮的中列 x=440..560。
+import { ListView, LineEdit } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Card, PrimaryButton, SecondaryButton, TitleBarButton } from "widgets.slint";
+
+// 浏览器的一个条目。selected 由 Rust 维护（勾选只交回索引，不在此改）。
+export struct BrowserEntry {
+    name: string,
+    is-dir: bool,
+    size: string,
+    modified: string,
+    selected: bool,
+}
+
+// 传输列表的一行。state 是 "等待中"|"传输中"|"已暂停"|"已发送"|"已接收"|"失败"
+// 之一；progress 0..1（完了不用）；done 决定画 ✓，ok 决定 ✓ 的颜色
+// （蓝 = 已发送、绿 = 已接收）；running 使行内 暂停/取消 可用，
+// has-location 使行内 打开位置 可用。
+export struct TransferRow {
+    name: string,
+    state: string,
+    progress: float,
+    done: bool,
+    ok: bool,
+    size: string,
+    send-path: string,
+    recv-path: string,
+    running: bool,
+    has-location: bool,
+}
+
+// 文件窗口里的小图标按钮（行内 暂停/取消/打开位置）：外壳没有这一档控件，
+// 图形按 §1 用基本图形画，颜色只取 Theme；禁用时图形用离线灰。
+component RowIconButton inherits Rectangle {
+    in property <bool> enabled: true;
+    in property <string> kind; // "pause" | "cancel" | "location"
+    callback clicked();
+    width: 26px;
+    height: 26px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 4px;
+    background: root.enabled && touch.has-hover ? Theme.hover-bg : transparent;
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+    // 暂停：两根竖条。
+    if root.kind == "pause": Rectangle {
+        width: 10px;
+        height: 12px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: transparent;
+        Rectangle { x: 0; y: 0; width: 3px; height: 12px; border-radius: 1px; background: root.enabled ? Theme.text-secondary : Theme.offline; }
+        Rectangle { x: 7px; y: 0; width: 3px; height: 12px; border-radius: 1px; background: root.enabled ? Theme.text-secondary : Theme.offline; }
+    }
+    // 取消：两条对角线。
+    if root.kind == "cancel": Path {
+        width: 14px;
+        height: 14px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        viewbox-width: 14;
+        viewbox-height: 14;
+        commands: "M 3 3 L 11 11 M 11 3 L 3 11";
+        fill: transparent;
+        stroke: root.enabled ? Theme.text-secondary : Theme.offline;
+        stroke-width: 1.6px;
+        stroke-line-cap: round;
+    }
+    // 打开位置：一个文件夹轮廓。
+    if root.kind == "location": Path {
+        width: 14px;
+        height: 14px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        viewbox-width: 14;
+        viewbox-height: 14;
+        commands: "M 2 4 L 5.5 4 L 7 6 L 12 6 L 12 11.5 L 2 11.5 Z";
+        fill: transparent;
+        stroke: root.enabled ? Theme.text-secondary : Theme.offline;
+        stroke-width: 1.4px;
+        stroke-line-join: round;
+    }
+}
+
+// 一半的文件浏览器：标签行、工具栏（返回、上级、刷新、新建文件夹、路径）
+// 和一张四列表（勾选、名称、修改日期、类型、大小）。本机/远程两份实例靠
+// 回调区分；行点击目录交给 Rust 进去（v1 用单击，双击留给后续）。
+component BrowserPanel inherits Card {
+    in property <string> label;
+    in property <[BrowserEntry]> entries;
+    // 路径框的镜子（评审 R1）：LineEdit 与它两向绑定，真值仍在 Rust 的
+    // current-path 侧（FileWindow 的 changed 回调写进来）。两向绑定的意义：
+    // 用户打字时 TextInput 就地写 text，若只是一向绑定，第一次打字就把
+    // `text: ...` 的绑定摧毁，之后 setter 再也画不进框里。
+    in-out property <string> path-box;
+    // 历史是否可后退（R-2B-13）：空历史时「返回」是灰的；真值在 Rust。
+    in property <bool> can-back;
+    in property <bool> loading;
+    callback refresh();
+    callback back();
+    callback up();
+    callback enter(int);
+    callback path-edited(string);
+    callback new-folder();
+    callback toggle(int);
+
+    VerticalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 6px;
+
+        // 标签行：本机 / 远程；列表在刷新时右侧显示「加载中…」。
+        Rectangle {
+            height: 22px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.label;
+                    font-size: 16px;
+                    font-weight: 700;
+                    color: Theme.text-main;
+                    vertical-alignment: center;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                if root.loading: Text {
+                    text: "加载中…";
+                    font-size: Theme.small-size;
+                    color: Theme.text-secondary;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // 工具栏：四个次按钮加路径输入框。按钮宽度写死（次按钮自带 96px 的
+        // 下限，一行放不下五个控件）。两个箭头是两个动作（裁决 R-2B-13）：
+        // 「返回」沿历史后退（空历史时禁用，真值在 Rust），「上级」翻一层。
+        Rectangle {
+            height: 32px;
+            HorizontalLayout {
+                spacing: 6px;
+                SecondaryButton {
+                    text: "返回";
+                    min-width: 68px;
+                    height: 32px;
+                    enabled: root.can-back;
+                    clicked => { root.back(); }
+                }
+                SecondaryButton {
+                    text: "↑ 上级";
+                    min-width: 56px;
+                    height: 32px;
+                    clicked => { root.up(); }
+                }
+                SecondaryButton {
+                    text: "⟳ 刷新";
+                    min-width: 56px;
+                    height: 32px;
+                    clicked => { root.refresh(); }
+                }
+                SecondaryButton {
+                    text: "新建文件夹";
+                    min-width: 78px;
+                    height: 32px;
+                    clicked => { root.new-folder(); }
+                }
+                LineEdit {
+                    // 两向绑定（评审 R1 的镜子）；Rust 的真值经 FileWindow 的
+                    // changed 回调流进 path-box，打字经两向绑定留在框里。
+                    text <=> root.path-box;
+                    font-size: Theme.small-size;
+                    horizontal-stretch: 1;
+                    // 回车才算提交（评审 S1）：回调名里的 "edited" 读作
+                    // "用户提交了一个路径"；逐键浏览会打爆对端的浏览回路。
+                    accepted(text) => { root.path-edited(text); }
+                }
+            }
+        }
+
+        // 表头：勾选列不设标题（列头留空），其余四列照参考。
+        Rectangle {
+            height: 24px;
+            HorizontalLayout {
+                spacing: 6px;
+                Rectangle { width: 24px; }
+                Text {
+                    text: "名称";
+                    font-size: Theme.small-size;
+                    color: Theme.text-secondary;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Text {
+                    text: "修改日期";
+                    width: 104px;
+                    font-size: Theme.small-size;
+                    color: Theme.text-secondary;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: "类型";
+                    width: 48px;
+                    font-size: Theme.small-size;
+                    color: Theme.text-secondary;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: "大小";
+                    width: 60px;
+                    font-size: Theme.small-size;
+                    color: Theme.text-secondary;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        ListView {
+            for entry[index] in root.entries: Rectangle {
+                height: 32px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    // 勾选：小方框，选中主色底白勾；点击把索引交回 Rust。
+                    Rectangle {
+                        width: 24px;
+                        Rectangle {
+                            width: 14px;
+                            height: 14px;
+                            x: 5px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 3px;
+                            border-width: 1.5px;
+                            border-color: entry.selected ? Theme.primary : Theme.input-border;
+                            background: entry.selected ? Theme.primary : Theme.card-bg;
+                            if entry.selected: Path {
+                                width: 12px;
+                                height: 12px;
+                                x: 1px;
+                                y: 1px;
+                                viewbox-width: 12;
+                                viewbox-height: 12;
+                                commands: "M 3 6.5 L 5.6 9 L 9.5 3.5";
+                                fill: transparent;
+                                stroke: white;
+                                stroke-width: 1.8px;
+                                stroke-line-cap: round;
+                                stroke-line-join: round;
+                            }
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.toggle(index); }
+                        }
+                    }
+                    // 名称：目录可点进去（enter 交回索引），文件不响应。
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        TouchArea {
+                            enabled: entry.is-dir;
+                            mouse-cursor: entry.is-dir ? pointer : default;
+                            clicked => { root.enter(index); }
+                        }
+                        Text {
+                            text: entry.name;
+                            font-size: 13px;
+                            color: Theme.text-main;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                    Text {
+                        text: entry.modified;
+                        width: 104px;
+                        font-size: Theme.small-size;
+                        color: Theme.text-label;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: entry.is-dir ? "文件夹" : "文件";
+                        width: 48px;
+                        font-size: Theme.small-size;
+                        color: Theme.text-label;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: entry.size;
+                        width: 60px;
+                        font-size: Theme.small-size;
+                        color: Theme.text-label;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+    }
+
+    // 空目录的提示（盖在列表上，不挡表头与工具栏）。
+    if root.entries.length == 0: Text {
+        text: "空目录";
+        font-size: Theme.small-size;
+        color: Theme.text-placeholder;
+        y: 96px;
+        width: 100%;
+        horizontal-alignment: center;
+    }
+}
+
+export component FileWindow inherits Window {
+    title: "YQdesk";
+    // 无边框：与主窗口同一套自绘标题（本行只有标题与关闭，文件窗口不设
+    // 最小化——参考 §5 只有上下两区）。
+    no-frame: true;
+    width: 1000px;
+    height: 700px;
+    background: Theme.window-bg;
+    default-font-family: Theme.font-family;
+
+    // —— 接口（brief 定死，勿改名）——
+    in property <string> title-text;
+    in property <[BrowserEntry]> local-entries;
+    in property <string> local-path;
+    in property <bool> local-loading;
+    in property <[BrowserEntry]> remote-entries;
+    in property <string> remote-path;
+    in property <bool> remote-loading;
+    in property <[TransferRow]> transfers;
+    // "已发送 N 个文件" 一类的汇总句。
+    in property <string> transfer-summary;
+    // 本机有勾选（发送 → 可用）。
+    in property <bool> sending-possible;
+    // 远程有勾选（← 发送 可用）。
+    in property <bool> pulling-possible;
+    // 历史可后退旗（裁决 R-2B-13，附加接口）：空历史时「返回」禁用。
+    in property <bool> local-can-back;
+    in property <bool> remote-can-back;
+    // 路径框的镜子（评审 R1，附加接口）：Rust 写 current-path，changed 把它
+    // 流进框；用户打字留在框里，回车提交时走 path-edited 回 Rust。
+    in-out property <string> local-path-box;
+    in-out property <string> remote-path-box;
+    changed local-path => { local-path-box = root.local-path; }
+    changed remote-path => { remote-path-box = root.remote-path; }
+
+    callback local-refresh();
+    callback local-back();
+    callback local-up();
+    callback local-enter(int);
+    callback local-path-edited(string);
+    callback local-new-folder();
+    callback local-toggle(int);
+    callback remote-refresh();
+    callback remote-back();
+    callback remote-up();
+    callback remote-enter(int);
+    callback remote-path-edited(string);
+    callback remote-new-folder();
+    callback remote-toggle(int);
+    callback send-to-remote();
+    callback send-to-local();
+    callback transfer-pause(int);
+    callback transfer-cancel(int);
+    callback transfer-open-location(int);
+    callback transfer-clear-done();
+    callback pause-all();
+    callback resume-all();
+    callback cancel-all();
+    callback close-requested();
+
+    VerticalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 12px;
+        padding-bottom: 12px;
+        spacing: 10px;
+
+        // 自绘标题行：标题文字加关闭（无边框窗口没有原生 X）。
+        Rectangle {
+            height: 32px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.title-text;
+                    font-size: Theme.card-title-size;
+                    font-weight: 700;
+                    color: Theme.text-main;
+                    vertical-alignment: center;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                TitleBarButton {
+                    icon: "close";
+                    clicked => { root.close-requested(); }
+                }
+            }
+        }
+
+        // 上区：本机 | 发送按钮 | 远程。
+        Rectangle {
+            height: 340px;
+            HorizontalLayout {
+                spacing: 10px;
+                BrowserPanel {
+                    label: "本机";
+                    entries: root.local-entries;
+                    path-box <=> root.local-path-box;
+                    can-back: root.local-can-back;
+                    loading: root.local-loading;
+                    horizontal-stretch: 1;
+                    refresh() => { root.local-refresh(); }
+                    back() => { root.local-back(); }
+                    up() => { root.local-up(); }
+                    enter(row) => { root.local-enter(row); }
+                    path-edited(text) => { root.local-path-edited(text); }
+                    new-folder() => { root.local-new-folder(); }
+                    toggle(row) => { root.local-toggle(row); }
+                }
+                // 中列：两个发送按钮，各自由勾选旗子使能（§7 的禁用灰由
+                // PrimaryButton 自带）。
+                Rectangle {
+                    width: 120px;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 10px;
+                        PrimaryButton {
+                            text: "发送 →";
+                            enabled: root.sending-possible;
+                            clicked => { root.send-to-remote(); }
+                        }
+                        PrimaryButton {
+                            text: "← 发送";
+                            enabled: root.pulling-possible;
+                            clicked => { root.send-to-local(); }
+                        }
+                    }
+                }
+                BrowserPanel {
+                    label: "远程";
+                    entries: root.remote-entries;
+                    path-box <=> root.remote-path-box;
+                    can-back: root.remote-can-back;
+                    loading: root.remote-loading;
+                    horizontal-stretch: 1;
+                    refresh() => { root.remote-refresh(); }
+                    back() => { root.remote-back(); }
+                    up() => { root.remote-up(); }
+                    enter(row) => { root.remote-enter(row); }
+                    path-edited(text) => { root.remote-path-edited(text); }
+                    new-folder() => { root.remote-new-folder(); }
+                    toggle(row) => { root.remote-toggle(row); }
+                }
+            }
+        }
+
+        // 下区：传输列表。
+        Card {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 6px;
+
+                // 标题行：传输列表 + 汇总句 + 右侧四个全局操作。
+                Rectangle {
+                    height: 40px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "传输列表";
+                            font-size: 16px;
+                            font-weight: 700;
+                            color: Theme.text-main;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: root.transfer-summary;
+                            font-size: Theme.small-size;
+                            color: Theme.text-secondary;
+                            vertical-alignment: center;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        SecondaryButton {
+                            text: "全部开始";
+                            height: 28px;
+                            clicked => { root.resume-all(); }
+                        }
+                        SecondaryButton {
+                            text: "全部暂停";
+                            height: 28px;
+                            clicked => { root.pause-all(); }
+                        }
+                        SecondaryButton {
+                            text: "全部取消";
+                            height: 28px;
+                            clicked => { root.cancel-all(); }
+                        }
+                        SecondaryButton {
+                            text: "清除完任务";
+                            height: 28px;
+                            clicked => { root.transfer-clear-done(); }
+                        }
+                    }
+                }
+
+                // 表头：名称、状态、大小、发送路径、接收路径、操作。
+                Rectangle {
+                    height: 24px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "名称";
+                            width: 150px;
+                            font-size: Theme.small-size;
+                            color: Theme.text-secondary;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: "状态";
+                            width: 120px;
+                            font-size: Theme.small-size;
+                            color: Theme.text-secondary;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: "大小";
+                            width: 70px;
+                            font-size: Theme.small-size;
+                            color: Theme.text-secondary;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: "发送路径";
+                            font-size: Theme.small-size;
+                            color: Theme.text-secondary;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        Text {
+                            text: "接收路径";
+                            font-size: Theme.small-size;
+                            color: Theme.text-secondary;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        Text {
+                            text: "操作";
+                            width: 110px;
+                            font-size: Theme.small-size;
+                            color: Theme.text-secondary;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                ListView {
+                    for row[index] in root.transfers: Rectangle {
+                        height: 40px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: row.name;
+                                width: 150px;
+                                font-size: 13px;
+                                color: Theme.text-main;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            // 状态：完了的画 ✓ 加状态字（颜色按 ok：蓝 = 已发送、
+                            // 绿 = 已接收）；没完的画状态字加进度条（失败的红）。
+                            Rectangle {
+                                width: 120px;
+                                if row.done: HorizontalLayout {
+                                    spacing: 4px;
+                                    Rectangle {
+                                        width: 16px;
+                                        Path {
+                                            width: 14px;
+                                            height: 14px;
+                                            x: 1px;
+                                            y: (parent.height - self.height) / 2;
+                                            viewbox-width: 14;
+                                            viewbox-height: 14;
+                                            commands: "M 2.5 7.5 L 5.8 10.5 L 11.5 3.5";
+                                            fill: transparent;
+                                            stroke: row.ok ? Theme.primary : Theme.online;
+                                            stroke-width: 2px;
+                                            stroke-line-cap: round;
+                                            stroke-line-join: round;
+                                        }
+                                    }
+                                    Text {
+                                        text: row.state;
+                                        font-size: Theme.small-size;
+                                        color: row.ok ? Theme.primary : Theme.online;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                if !row.done: HorizontalLayout {
+                                    spacing: 6px;
+                                    Text {
+                                        text: row.state;
+                                        font-size: Theme.small-size;
+                                        color: row.state == "失败" ? Theme.danger : Theme.text-label;
+                                        vertical-alignment: center;
+                                    }
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        height: 40px;
+                                        Rectangle {
+                                            height: 10px;
+                                            y: (parent.height - self.height) / 2;
+                                            border-radius: 5px;
+                                            background: Theme.hover-bg;
+                                            clip: true;
+                                            Rectangle {
+                                                width: parent.width * Math.clamp(row.progress, 0, 1);
+                                                height: 10px;
+                                                border-radius: 5px;
+                                                background: row.state == "失败" ? Theme.danger : Theme.primary;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Text {
+                                text: row.size;
+                                width: 70px;
+                                font-size: Theme.small-size;
+                                color: Theme.text-label;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: row.send-path;
+                                font-size: Theme.small-size;
+                                color: Theme.text-secondary;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                            Text {
+                                text: row.recv-path;
+                                font-size: Theme.small-size;
+                                color: Theme.text-secondary;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                            // 操作：暂停/取消（running 才可用）与打开位置
+                            // （has-location 才可用）。
+                            Rectangle {
+                                width: 110px;
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    RowIconButton {
+                                        enabled: row.running;
+                                        kind: "pause";
+                                        clicked => { root.transfer-pause(index); }
+                                    }
+                                    RowIconButton {
+                                        enabled: row.running;
+                                        kind: "cancel";
+                                        clicked => { root.transfer-cancel(index); }
+                                    }
+                                    RowIconButton {
+                                        enabled: row.has-location;
+                                        kind: "location";
+                                        clicked => { root.transfer-open-location(index); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
