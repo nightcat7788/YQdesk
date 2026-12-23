@@ -4,7 +4,8 @@ use yq_core::protocol::{
     AUDIO_CODEC_OPUS, AudioFormat, Capabilities, ControlMessage, DisplayEntry, DisplayInfo,
     FEATURE_AUDIO, FEATURE_FILE_TRANSFER, FEATURE_MULTI_DISPLAY, FILE_CHUNK_LEN, FILE_STREAMS,
     FLAG_KEYFRAME, FileEntry, FileListing, FileReject, FrameHeader, PROTOCOL_VERSION,
-    ReceiverReport, StreamReport, TransferId, encode_control, permission,
+    ReceiverReport, SHARD_HEADER_LEN, ShardHeader, StreamReport, TransferId, encode_control,
+    permission,
 };
 
 /// 计划 2B 的十个文件用例共用的 transfer_id：随意但固定，与 file_protocol.rs 相同。
@@ -37,6 +38,30 @@ fn frame_header_layout_is_frozen() {
     ];
     assert_eq!(h.encode(), expected);
     assert_eq!(FrameHeader::decode(&expected).unwrap(), h);
+}
+
+#[test]
+fn shard_header_layout_is_frozen() {
+    let h = ShardHeader {
+        stripe: 3,
+        stripes: 8,
+        k: 16,
+        m: 4,
+        shard_bytes: 1024,
+        last_bytes: 700,
+    };
+    // 手写的小端布局：这就是线上格式，改它就是改协议。不引入 .bin 快照，
+    // 12 个字节逐个断言。
+    let expected: [u8; SHARD_HEADER_LEN] = [
+        3, // stripe
+        8, // stripes
+        16, 0, // k
+        4, 0, // m
+        0, 4, // shard_bytes：1024 的小端
+        188, 2, 0, 0, // last_bytes：700 的小端
+    ];
+    assert_eq!(h.encode(), expected);
+    assert_eq!(ShardHeader::decode(&expected), h);
 }
 
 fn snapshot_path(name: &str) -> PathBuf {

@@ -1,8 +1,11 @@
 //! Media pipeline building blocks shared by the sender and receiver loops.
 
 pub mod control;
+pub mod fec;
 pub mod freeze;
 pub mod pacer;
 pub mod recv;
 pub mod send;
 pub mod slot;
+
+pub use fec::{FecCodec, FecConfig, FecError, FecMode, FecRatio, FecReport, RatioController};

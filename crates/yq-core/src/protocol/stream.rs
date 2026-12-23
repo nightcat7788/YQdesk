@@ -16,6 +16,15 @@ pub enum StreamKind {
     /// lowest priority, each chunk prefixed by the frozen header in
     /// [`super::file`].
     File = 4,
+    /// Video frame shards (plan 3B): one frame spread over several
+    /// interleaved streams at the lowest priority, each shard prefixed by the
+    /// frozen [`ShardHeader`](super::shard::ShardHeader). Sent by the
+    /// controlled side only, on the first number free after `File` (audio
+    /// carries no kind byte). The controller assembles them behind the FEC
+    /// feature bit; the controlled side never opens one, and stops a stream
+    /// of this kind coming from a controller as a stream of an unknown
+    /// kind — which is exactly what a build from before plan 3B does with it.
+    VideoShard = 5,
 }
 
 /// Append-only: never renumber, only add at the end.

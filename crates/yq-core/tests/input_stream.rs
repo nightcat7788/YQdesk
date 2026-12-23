@@ -177,6 +177,62 @@ async fn a_view_only_session_refuses_input_and_clipboard_streams_both_ways() {
 }
 
 #[tokio::test]
+async fn the_controlled_side_stops_a_video_shard_stream_as_an_old_peer_would() {
+    let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
+    // 被控端这边有人在收流。
+    let watcher = tokio::spawn({
+        let controlled = Arc::clone(&controlled);
+        async move {
+            while let Ok(Some(_)) =
+                tokio::time::timeout(Duration::from_secs(10), controlled.next_incoming())
+                    .await
+                    .expect("next_incoming did not return within 10s")
+            {}
+        }
+    });
+    // 分片流只从被控端发往主控端。主控端开出来的一条，被控端当成不认识的种类
+    // 停掉并记一笔——旧构建就是这样，新构建对这条方向的流必须一样。
+    let mut shards = controller
+        .open_raw_uni(StreamKind::VideoShard as u8)
+        .await
+        .unwrap();
+    shards.write_all(b"junk").await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while controlled.refused_streams() < 1 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        controlled.refused_streams(),
+        1,
+        "the shard stream was not refused"
+    );
+    let stopped = tokio::time::timeout(Duration::from_secs(2), shards.stopped()).await;
+    assert!(
+        matches!(stopped, Ok(Ok(Some(_)))),
+        "the shard stream was not stopped: {stopped:?}"
+    );
+    // 停掉它不碍事：后面一条正常的输入流照常到达。收流的人先退干净，免得
+    // 抢走输入流。
+    watcher.abort();
+    let _ = watcher.await;
+    let (injector, _task) = start_fake_input(&controlled);
+    let mut input = controller
+        .open_raw_uni(StreamKind::Input as u8)
+        .await
+        .unwrap();
+    write_input(&mut input, &key(1, true)).await.unwrap();
+    wait_events(&injector, 1).await;
+    assert_eq!(
+        injector.events(),
+        [InputKind::KeyDown {
+            scan: 0x1E,
+            extended: false
+        }]
+    );
+    assert_eq!(controlled.refused_streams(), 1);
+}
+
+#[tokio::test]
 async fn oversized_clipboard_frame_is_refused_without_allocating() {
     let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
     let mut bad = controller

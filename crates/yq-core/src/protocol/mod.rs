@@ -9,6 +9,7 @@ pub mod features;
 pub mod file;
 pub mod frame;
 pub mod input;
+pub mod shard;
 pub mod stream;
 pub mod wire;
 
@@ -35,6 +36,10 @@ pub use input::{
     MOVE_DATAGRAM_LEN, MOVE_MARKER, MouseButton, MoveDatagram, decode_clipboard, decode_input,
     decode_move_datagram, encode_clipboard, encode_input, encode_move_datagram, read_clipboard,
     read_input, write_clipboard, write_input,
+};
+pub use shard::{
+    FEC_RATIO_DEN, FramePlan, MAX_DATA_SHARDS, MAX_TOTAL_SHARDS, SHARD_HEADER_LEN,
+    SHARD_TARGET_BYTES, ShardHeader, shards_on_stripe, stripe_of_shard,
 };
 pub use stream::{ALPN, Codec, PROTOCOL_VERSION, StreamKind, permission};
 pub use wire::{WireError, decode, encode, wire_config};

@@ -12,10 +12,11 @@ use std::time::Instant;
 use iroh::SecretKey;
 use yq_core::protocol::{
     AudioDatagram, CONTROL_MAX_LEN, ClipboardMessage, Codec, ControlMessage, FRAME_HEADER_LEN,
-    FrameHeader, InputEvent, InputKind, MouseButton, MoveDatagram, ReceiverReport, SenderStats,
-    StreamReport, decode_audio_datagram, decode_clipboard, decode_control, decode_input,
-    decode_move_datagram, encode_audio_datagram, encode_clipboard, encode_control, encode_input,
-    encode_move_datagram, wire::decode,
+    FrameHeader, InputEvent, InputKind, MAX_TOTAL_SHARDS, MouseButton, MoveDatagram,
+    ReceiverReport, SHARD_HEADER_LEN, SenderStats, ShardHeader, StreamReport,
+    decode_audio_datagram, decode_clipboard, decode_control, decode_input, decode_move_datagram,
+    encode_audio_datagram, encode_clipboard, encode_control, encode_input, encode_move_datagram,
+    wire::decode,
 };
 use yq_core::ticket::{TICKET_TTL, Ticket, new_ticket};
 
@@ -327,6 +328,64 @@ fn move_datagrams_take_any_bytes() {
             rng.mutate(&mut bytes);
         }
         let _ = decode_move_datagram(&bytes);
+    });
+}
+
+/// The gate, written out field by field straight from the documented rules:
+/// on any bytes a peer sends, `is_valid` must be exactly this conjunction —
+/// it either accepts the whole shape or refuses it, never half.
+fn assert_gate_matches_the_written_rules(header: &ShardHeader) {
+    let lawful = header.stripes >= 1
+        && header.stripe < header.stripes
+        && header.k >= 1
+        && header.m >= 1
+        && header.k as usize + header.m as usize <= MAX_TOTAL_SHARDS
+        && header.shard_bytes >= 1
+        && header.last_bytes >= 1
+        && header.last_bytes <= header.shard_bytes as u32;
+    assert_eq!(
+        header.is_valid(),
+        lawful,
+        "is_valid disagrees with the documented rules: {header:?}"
+    );
+}
+
+#[test]
+fn shard_header_decode_never_panics() {
+    let honest = ShardHeader {
+        stripe: 3,
+        stripes: 8,
+        k: 16,
+        m: 4,
+        shard_bytes: 1024,
+        last_bytes: 700,
+    };
+    let honest_bytes = honest.encode();
+    assert_eq!(ShardHeader::decode(&honest_bytes), honest);
+    // Byte-for-byte mutation: every one of the 12 bytes at every one of its
+    // 256 values, exhaustively — no single flipped field may pass the gate.
+    for at in 0..SHARD_HEADER_LEN {
+        for value in 0..=255u8 {
+            let mut bytes = honest_bytes;
+            bytes[at] = value;
+            assert_gate_matches_the_written_rules(&ShardHeader::decode(&bytes));
+        }
+    }
+    fuzz("ShardHeader::decode", 0x5951_0009, |rng| {
+        let mut bytes = [0u8; SHARD_HEADER_LEN];
+        match rng.below(2) {
+            0 => {
+                for byte in &mut bytes {
+                    *byte = rng.byte();
+                }
+            }
+            _ => {
+                bytes = honest_bytes;
+                let at = rng.below(SHARD_HEADER_LEN);
+                bytes[at] ^= 1 << rng.below(8);
+            }
+        }
+        assert_gate_matches_the_written_rules(&ShardHeader::decode(&bytes));
     });
 }
 
