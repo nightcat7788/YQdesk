@@ -308,6 +308,43 @@ async fn unknown_stream_kind_is_skipped() {
 }
 
 #[tokio::test]
+async fn a_kind_beyond_video_shard_is_stopped() {
+    let (controlled, controller) = build_pair().await;
+    let (accepted, text) = accept_and_ticket(&controlled).await;
+    let ticket = Ticket::decode_from_string(&text).unwrap();
+    let session = connect_controller(&controller, &ticket, test_caps(), permission::VIEW, None)
+        .await
+        .unwrap();
+    let AcceptOutcome::Session(remote) = accepted.await.unwrap() else {
+        panic!("expected a session")
+    };
+
+    // 一条首字节比分片流（5）更后（6）的流，后面跟着一条正常的视频流
+    let mut raw = remote.open_raw_uni(6).await.unwrap();
+    raw.write_all(b"junk").await.unwrap();
+    push_frame(&remote, 8, FLAG_KEYFRAME, 8).await;
+
+    let stopped = tokio::time::timeout(Duration::from_secs(2), raw.stopped()).await;
+    assert!(
+        matches!(stopped, Ok(Ok(Some(_)))),
+        "the stream of kind 6 was not stopped: {stopped:?}"
+    );
+    let frame = session
+        .next_frame_stream()
+        .await
+        .unwrap()
+        .expect("video stream");
+    assert_eq!(frame.header.seq, 8);
+    assert_eq!(
+        frame
+            .read_payload(Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap(),
+        vec![8]
+    );
+}
+
+#[tokio::test]
 async fn late_frame_is_stopped() {
     let (controlled, controller) = build_pair().await;
     let (accepted, text) = accept_and_ticket(&controlled).await;
