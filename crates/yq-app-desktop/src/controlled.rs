@@ -33,8 +33,8 @@ use yq_core::settings::{
 use yq_core::ticket::{TICKET_TTL, Ticket, generate_token, new_ticket};
 use yq_core::transport::Incoming;
 use yq_core::transport::controlled::{
-    AUTHORIZE_TIMEOUT, AcceptError, AcceptOutcome, ConnectRequest, ControlledSession, Decision,
-    TicketTokens, VideoOffer, accept_controller_auth,
+    AUTHORIZE_TIMEOUT, AcceptError, AcceptOutcome, AuthHooks, ConnectRequest, ControlledSession,
+    Decision, TicketTokens, VideoOffer, accept_controller_auth,
 };
 use yq_core::transport::controller::ConnectError;
 use yq_core::transport::endpoint::{EndpointConfig, NodeEndpoint, build_endpoint};
@@ -159,6 +159,36 @@ pub(crate) struct LaunchShared {
     controlling: Arc<Mutex<Option<String>>>,
 }
 
+/// 目录短 ID 的预解析（分发半边；评审 N-T10-3 之后依赖只建一次、随发起交给
+/// 流程）：查一次目录，离线/未知/没有配置服务器都在 `hint` 里写好提示并回
+/// `None`（发起就此打住）。**借**依赖里的目录句柄，不拿走——流程
+/// （`controller_flow` 第 1 步）自己还要再 lookup 一次，句柄必须原样留在交给
+/// 流程的依赖里（第一次实现把它 `take()` 走了，每一场按设备 ID 的连接都栽在
+/// 流程的「还没有配置服务器」上；回归钉在 `tests/auth_flow.rs`）。
+/// `#[doc(hidden)] pub` 是本 crate 对测试缝的既有形状。
+#[doc(hidden)]
+pub async fn resolve_short_id(
+    deps: &crate::controller::ControllerDeps,
+    short_id: &str,
+    code: Option<String>,
+    hint: &mut (dyn FnMut(String) + Send),
+) -> Option<Option<yq_core::transport::controller::PasswordInput>> {
+    let Some(handle) = deps.directory.as_ref() else {
+        // 没有配置服务器（裁决 R-2A-2）：按设备 ID 连接无从谈起。
+        hint(crate::settings_ui::NO_SERVER_HINT.into());
+        return None;
+    };
+    let (_, password) = crate::settings_ui::resolve_directory_target(
+        handle.dir.as_ref(),
+        &handle.secret,
+        short_id,
+        code,
+        hint,
+    )
+    .await?;
+    Some(password)
+}
+
 /// 按分类发起一次连接（Task 10 的 connect 分发）：票据就地起进程内流程；
 /// 短 ID 先在运行时任务里解析目录（离线/未知写提示），解析成功再回界面
 /// 线程起流程；局域网地址提示未接（Task 12）；不认的输入写提示。
@@ -174,60 +204,55 @@ fn dispatch_connect(
                 window,
                 crate::controller::ConnectTarget::Ticket(partner_id.to_owned()),
                 shared,
+                None,
             );
         }
         crate::controller::TargetKind::ShortId => {
             // 目录解析是异步的（lookup .await）：运行时任务里做，提示与发
-            // 起按结果派发回界面线程。
+            // 起按结果派发回界面线程。依赖（节点密钥/pin/设置）也在这里建
+            // 一次（评审 N-T10-3：原来分发半边建一遍、start_controller_
+            // flow 再建一遍——两轮文件读，第一轮还在界面线程上），建好的
+            // 随发起传进去，launch 不再重建。
             let shared = Arc::clone(shared);
+            let spawn_runtime = shared.runtime.clone();
+            let shared_for_launch = Arc::clone(&shared);
+            let hint_window = window.clone();
             let short_id = partner_id.trim().to_owned();
-            match crate::controller::ControllerDeps::from_data_dir(false) {
-                Ok(deps) => match deps.directory {
-                    Some(handle) => {
-                        // spawn 的句柄先取（async move 块只捕获它要的克隆，
-                        // 不搬走整个 shared）。
-                        let spawn_runtime = shared.runtime.clone();
-                        let shared_for_launch = Arc::clone(&shared);
-                        let hint_window = window.clone();
-                        spawn_runtime.spawn(async move {
-                            let mut hint = |text: String| hint_window.set_assist_hint(text);
-                            let resolved = crate::settings_ui::resolve_directory_target(
-                                handle.dir.as_ref(),
-                                &handle.secret,
-                                &short_id,
-                                code,
-                                &mut hint,
-                            )
-                            .await;
-                            let Some((_, password)) = resolved else {
-                                return; // 提示已写（对方不在线 / 未找到设备）。
-                            };
-                            // 验证码载体只在这里存在：把明文随目标带给流程
-                            // （PasswordInput 的 Debug 打 <redacted>，不经日志）。
-                            let code = password.map(|input| input.expose().to_owned());
-                            let launch_window = hint_window.clone();
-                            hint_window.dispatch(move |ui| {
-                                let _ = ui;
-                                start_controller_flow(
-                                    &launch_window,
-                                    crate::controller::ConnectTarget::Directory { short_id, code },
-                                    &shared_for_launch,
-                                );
-                            });
-                        });
+            spawn_runtime.spawn(async move {
+                let mut hint = |text: String| hint_window.set_assist_hint(text);
+                let deps = match crate::controller::ControllerDeps::from_data_dir(false) {
+                    Ok(deps) => deps,
+                    Err(error) => {
+                        hint(format!("无法发起连接：{error}"));
+                        return;
                     }
-                    // 没有配置服务器（裁决 R-2A-2）：按设备 ID 连接无从谈起。
-                    None => window.set_assist_hint(crate::settings_ui::NO_SERVER_HINT.into()),
-                },
-                Err(error) => window.set_assist_hint(format!("无法发起连接：{error}")),
-            }
+                };
+                let Some(password) = resolve_short_id(&deps, &short_id, code, &mut hint).await
+                else {
+                    return; // 提示已写（没有配置服务器 / 对方不在线 / 未找到设备）。
+                };
+                // 验证码载体只在这里存在：把明文随目标带给流程
+                // （PasswordInput 的 Debug 打 <redacted>，不经日志）。
+                let code = password.map(|input| input.expose().to_owned());
+                let launch_window = hint_window.clone();
+                hint_window.dispatch(move |ui| {
+                    let _ = ui;
+                    start_controller_flow(
+                        &launch_window,
+                        crate::controller::ConnectTarget::Directory { short_id, code },
+                        &shared_for_launch,
+                        Some(deps),
+                    );
+                });
+            });
         }
         crate::controller::TargetKind::LanAddress => {
             // Task 12：局域网直连的分发半边。浏览在运行时任务里跑（2 s 的
             // 窗口不能占界面线程）：输入命中本机浏览缓存 → 回界面线程起进
             // 程内流程（裁决 R-2A-8，直拨的验证阶梯照旧：可信/验证码/弹窗，
-            // 伙伴验证码非空就随目标带上）；未命中写 brief 的提示。流程里
-            // 还会再浏览一次，缓存刚变的窗口期靠那一次兜住。
+            // 伙伴验证码非空就随目标带上）；未命中写 brief 的提示。这是这
+            // 场连接唯一的一次浏览（裁决 R-2A-20）：命中把解析好的设备随
+            // 目标交给流程，流程不再浏览。
             let shared = Arc::clone(shared);
             let spawn_runtime = shared.runtime.clone();
             let shared_for_launch = Arc::clone(&shared);
@@ -248,6 +273,9 @@ fn dispatch_connect(
                         return;
                     }
                     Err(error) => {
+                        // 阻塞任务没跑完（panic/运行时收尾）：与旁边 Ok(Err)
+                        // 的浏览失败同一级响（评审 N-13-3），再给同一句提示。
+                        tracing::warn!(error = %error, "局域网浏览任务没有跑完");
                         hint_window.set_assist_hint(format!("局域网浏览失败：{error}"));
                         return;
                     }
@@ -261,11 +289,9 @@ fn dispatch_connect(
                     let _ = ui;
                     start_controller_flow(
                         &launch_window,
-                        crate::controller::ConnectTarget::Lan {
-                            addr: device.addr.ip().to_string(),
-                            code,
-                        },
+                        crate::controller::ConnectTarget::Lan { device, code },
                         &shared_for_launch,
+                        None,
                     );
                 });
             });
@@ -281,11 +307,14 @@ fn dispatch_connect(
 /// 就地起一次进程内连接（裁决 R-2A-8）：本函数必须在界面线程上调用——
 /// 串流窗口在当前（已运行的）事件循环上创建，`controller_flow` 交给应用
 /// 的运行时，收场时放行 single-flight、清掉仍挂着的「已发起」提示与
-/// `controlling` 标记。失败把原因摆到提示条上。
+/// `controlling` 标记。失败把原因摆到提示条上。`deps` 是调用方已经建好
+/// 的依赖（目录短 ID 路径在运行时任务里建好带过来，评审 N-T10-3——不在
+/// 界面线程上做第二遍文件读）；`None` 就地建（票据与局域网路径）。
 fn start_controller_flow(
     window: &MainWindowHandle,
     target: crate::controller::ConnectTarget,
     shared: &Arc<LaunchShared>,
+    deps: Option<crate::controller::ControllerDeps>,
 ) {
     if shared.flight.load(Ordering::Acquire) {
         window.set_assist_hint(CONNECT_BUSY_HINT.into());
@@ -325,12 +354,15 @@ fn start_controller_flow(
             return;
         }
     };
-    let deps = match crate::controller::ControllerDeps::from_data_dir(false) {
-        Ok(deps) => deps,
-        Err(error) => {
-            window.set_assist_hint(format!("无法发起连接：{error}"));
-            return;
-        }
+    let deps = match deps {
+        Some(deps) => deps,
+        None => match crate::controller::ControllerDeps::from_data_dir(false) {
+            Ok(deps) => deps,
+            Err(error) => {
+                window.set_assist_hint(format!("无法发起连接：{error}"));
+                return;
+            }
+        },
     };
     // 目录目标：这一场会话的对方短 ID 进 `controlling`（设备行的
     // controlled 位）；会话收场清掉。
@@ -981,6 +1013,21 @@ struct LadderDeps {
 // 径（评审 R-T11-1 的搬家，路径不变）。
 pub use crate::security_ui::build_security_hooks;
 
+/// 关门应客回合的芯（评审 S1 的分支；Task 11 评审留给修复波的无头钉子在
+/// 这里落）：`busy = true` 直通核心——Hello 之后立刻回 Busy 并收线，阶梯
+/// 与提示都不跑（钩子只是形参）。`accept_round` 的关门臂与无头测试都走
+/// 这一颗（同一芯，不是平行装配）；`#[doc(hidden)] pub` 是本 crate 对测
+/// 试缝的既有形状。
+#[doc(hidden)]
+pub async fn accept_busy_round(
+    node: &NodeEndpoint,
+    offer: VideoOffer,
+    tokens: TicketTokens,
+    hooks: AuthHooks,
+) -> Result<AcceptOutcome, AcceptError> {
+    accept_controller_auth(node, offer, true, tokens, hooks, our_features()).await
+}
+
 /// 一轮接受连接（Task 9 起走核心的授权阶梯）：默认装配按设置 › 安全现读
 /// 的三档开关与访问密码记录把三源钩子交给阶梯——可信名单/会话宽限先放，
 /// 「验证码连接」开着才有挑战档，「免密连接」开着才有弹窗档，双重验证时
@@ -1037,6 +1084,12 @@ async fn accept_round(
             )
         }
     };
+    if busy {
+        // 关门臂走 [`accept_busy_round`] 这颗芯（Task 11 评审留给修复波的
+        // 无头钉子把它抽了出来）：Hello 之后立刻回 Busy——钩子照装配（Off
+        // 臂的设置读失败仍按一次握手失败收口，fail-closed），核心不碰它。
+        return accept_busy_round(node, offer, ladder.tokens.clone(), hooks).await;
+    }
     accept_controller_auth(
         node,
         offer,

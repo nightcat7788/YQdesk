@@ -422,12 +422,16 @@ pub fn relay_mode_for(ticket: &Ticket) -> RelayOpt {
 /// （`classify_target` 的结果）。`Directory` 携带的注册码非空时随
 /// `PasswordInput` 走（被控端挑战时作答）。`Lan` 同理带伙伴验证码（Task
 /// 12）：局域网对端走与其他对端同一架验证阶梯，挑战要能应答就得把验证
-/// 码带到 `connect_controller_addr`。
+/// 码带到 `connect_controller_addr`。`Lan` 还带着分发半边解析好的设备
+/// （裁决 R-2A-20：浏览的命中随目标交给流程，流程不再浏览——一场连接
+/// 至多一个 2 s 的浏览窗口，在分发半边；未命中的输入在那里就地收到提示，
+/// 起不了流程）。
 ///
 /// `Debug` 手写（评审 N-T10-1）：`Ticket(..)` 与 `code` 带着票据文本和伙
 /// 伴验证码的明文——机密不进任何日志或断言消息，与 `PasswordInput` 的手
-/// 写 Debug 同一纪律。`PartialEq` 供 cli.rs 的断言用。
-#[derive(Clone, PartialEq, Eq)]
+/// 写 Debug 同一纪律。`PartialEq` 供 cli.rs 的断言用（`LanDevice` 只有
+/// `PartialEq` 没有 `Eq`，这个枚举也就到 PartialEq 为止）。
+#[derive(Clone, PartialEq)]
 pub enum ConnectTarget {
     Ticket(String),
     Directory {
@@ -435,7 +439,7 @@ pub enum ConnectTarget {
         code: Option<String>,
     },
     Lan {
-        addr: String,
+        device: discovery::LanDevice,
         code: Option<String>,
     },
 }
@@ -447,14 +451,19 @@ impl std::fmt::Debug for ConnectTarget {
             Self::Directory { short_id, .. } => {
                 write!(f, "Directory {{ short_id: {short_id}, code: <redacted> }}")
             }
-            Self::Lan { addr, .. } => write!(f, "Lan {{ addr: {addr}, code: <redacted> }}"),
+            // id_b64 与地址是公开材料（公告在 mDNS 里的就是它们）。
+            Self::Lan { device, .. } => write!(
+                f,
+                "Lan {{ device: {}@{}, code: <redacted> }}",
+                device.id_b64, device.addr
+            ),
         }
     }
 }
 
 /// `connect()`/`enter-desktop` 输入的分发结果（Task 10）：`YQ1.` 前缀走
-/// 票据、恰好 9 位数字走目录、带点的地址当局域网（Task 12 接手），其余
-/// 不认。
+/// 票据、恰好 9 位数字走目录、带点的地址或 IPv6 字面量当局域网（Task 12
+/// 接手；裁决 R-2A-21），其余不认。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetKind {
     Ticket,
@@ -465,16 +474,20 @@ pub enum TargetKind {
 
 /// connect() 的分发（Task 10）：`partner-id` 以 "YQ1." 开头 → 既有票据
 /// 路径；9 位数字 → 目录 lookup + `connect_controller_addr`；带点的地址
-/// → 局域网（Task 12 接手，之前 assist-hint 提示未找到局域网设备）；其余
-/// → 不认。前后空白先去掉（用户粘贴的常见形态）。
+/// 或 IPv6 字面量（裸写、方括号、方括号带端口——裁决 R-2A-21，判定与核
+/// 心的 [`discovery::is_ipv6_literal`] 共用，两边规则不会漂移）→ 局域网
+/// （Task 12 接手，之前 assist-hint 提示未找到局域网设备）；其余（裸主
+/// 机名等）→ 不认。前后空白先去掉（用户粘贴的常见形态）。
 pub fn classify_target(partner_id: &str) -> TargetKind {
     let trimmed = partner_id.trim();
     if trimmed.starts_with("YQ1.") {
         TargetKind::Ticket
     } else if trimmed.len() == 9 && trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
         TargetKind::ShortId
-    } else if !trimmed.is_empty() && trimmed.contains('.') {
-        // IPv4 或带域后缀的主机名：当局域网地址交给 Task 12。
+    } else if !trimmed.is_empty() && (trimmed.contains('.') || discovery::is_ipv6_literal(trimmed))
+    {
+        // IPv4、带域后缀的主机名，或 IPv6 字面量（R-2A-21）：当局域网
+        // 地址交给 Task 12。
         TargetKind::LanAddress
     } else {
         TargetKind::Invalid
@@ -489,7 +502,8 @@ pub const LAN_NOT_FOUND_HINT: &str = "未找到局域网设备";
 
 /// 主流程的依赖（Task 10）：节点密钥、设置、目录句柄（没配置服务器 =
 /// `None`，裁决 R-2A-2）、pin 库。pin 标签按目标算（票据 = 被控端公钥的
-/// JSON；目录 = 目录回的公钥字符串）。pin 库在 `Arc` 里：守护路径的
+/// JSON；地址路径 = 对端节点 id 的 `to_string()`，见下面 label 的注释）。
+/// pin 库在 `Arc` 里：守护路径的
 /// connect 闭包要跨多次拨号持有它（Task 13）。
 pub struct ControllerDeps {
     pub node_key: yq_core::transport::keys::NodeKey,
@@ -687,8 +701,8 @@ pub async fn controller_flow(
     // 1. 目标解析（票据解码错误走 AppError::Connect(Ticket(..))；票据文本
     //    常从聊天窗口粘贴而来，先 trim 再解码，评审 A-M5）。目录目标在这
     //    里再 lookup 一次（主窗口分发已把离线/未知挡在前面——人手快过目录
-    //    的窗口期里对端可能刚掉线）；局域网目标在这里再浏览一次（Task
-    //    12），同一道理。
+    //    的窗口期里对端可能刚掉线）。局域网目标不再解析（裁决 R-2A-20）：
+    //    分发的命中把设备随目标带来，这里没有浏览。
     let (relay, dial) = match &opts.target {
         ConnectTarget::Ticket(text) => {
             let ticket = Ticket::decode_from_string(text.trim())
@@ -720,38 +734,19 @@ pub async fn controller_flow(
             let password = code.clone().filter(|code| !code.trim().is_empty());
             (RelayOpt::Default, Dial::Addr(addr, password))
         }
-        ConnectTarget::Lan { addr, code } => {
-            // Task 12：局域网直连（设计 7.2）。浏览一个窗口期 → 输入命中
-            // 本机浏览缓存 → 缓存里的节点 id + 地址组装 EndpointAddr 直拨。
-            // 不经服务器、无中继（目标在本地网段：中继关着，直连不成就是
-            // 不成，不悄悄绕公共中继）。主窗口分发半边已用同一缓存挡过一
-            // 次「未找到局域网设备」；这里再浏览一次——两次之间缓存可能刚
-            // 变，与目录目标「再 lookup 一次」同一道理。浏览占着线程等满
-            // 一个窗口期（评审 S-T12-1）：放阻塞池，不停住 async 工作线程。
-            let browsed =
-                tokio::task::spawn_blocking(|| discovery::browse(LAN_BROWSE_WINDOW)).await;
-            let found = match browsed {
-                Ok(Ok(found)) => found,
-                Ok(Err(error)) => {
-                    return Err(AppError::Startup(format!("局域网浏览失败：{error}")));
-                }
-                Err(error) => {
-                    return Err(AppError::Startup(format!("局域网浏览失败：{error}")));
-                }
-            };
-            let Some(device) = discovery::resolve_input(addr.trim(), &found) else {
-                window.set_status(LAN_NOT_FOUND_HINT.into());
-                return Err(AppError::Startup(LAN_NOT_FOUND_HINT.into()));
-            };
-            let dial_addr = discovery::lan_endpoint_addr(&device)
-                .map_err(|error| AppError::Startup(format!("局域网地址没有组装出来：{error}")))?;
-            // partner-code 非空 → 随目标带给流程（拨号时现包 PasswordInput）。
-            let password = code.clone().filter(|code| !code.trim().is_empty());
-            (RelayOpt::Disabled, Dial::Addr(dial_addr, password))
+        ConnectTarget::Lan { device, code } => {
+            // Task 12 的局域网直连（设计 7.2），R-2A-20 之后流程半边没有
+            // 浏览：分发的命中把解析好的设备随目标带来，拨号地址直接从它
+            // 组装。不经服务器、无中继（目标在本地网段：中继关着，直连不
+            // 成就是不成，不悄悄绕公共中继）。
+            lan_dial(device, code.as_deref())?
         }
     };
-    // pin 标签按目标算：票据 = 被控端公钥的 JSON（既有形式）；目录 =
-    // 目录回的公钥字符串（同一台设备永远同一个串，TOFU 认的就是它）。
+    // pin 标签按目标算：票据 = 被控端公钥的 JSON（既有形式）；地址路径
+    // （目录/局域网）= 对端节点 id 的字符串形式，`addr.id.to_string()`。
+    // 注意这不是目录回包里的 `public_key` 字符串（评审 N-T10-4 的措辞）：
+    // 两者从同一把节点私钥派生、同一台设备永远同一个值，TOFU 认的就是
+    // `to_string()` 这个形式——别把它「改」回公钥串，那是另一个条目形状。
     let label = match &dial {
         Dial::Ticket(ticket) => serde_json::to_string(&ticket.addr.id)
             .map_err(|e| AppError::Startup(format!("序列化节点公钥：{e}")))?,
@@ -1187,6 +1182,24 @@ pub async fn controller_flow(
         ReceiverEnd::ConnectionEnded => Ok(()),
         ReceiverEnd::Failed(reason) => Err(AppError::Stream(reason)),
     }
+}
+
+/// LAN 目标的拨号决策（裁决 R-2A-20 的可测芯）：目标带着分发半边解析好
+/// 的设备（浏览的命中），拨号地址就从它组装——LAN 连接的流程半边没有浏
+/// 览可调，一场连接至多一个 2 s 的浏览窗口，在分发半边；未命中的输入在
+/// 那里就地收到「未找到局域网设备」，起不了流程。中继关着（目标在本地
+/// 网段：直连不成就是不成，不悄悄绕公共中继）；验证码非空才随行（拨号
+/// 时才包进 `PasswordInput`）。
+fn lan_dial(
+    device: &discovery::LanDevice,
+    code: Option<&str>,
+) -> Result<(RelayOpt, Dial), AppError> {
+    let dial_addr = discovery::lan_endpoint_addr(device)
+        .map_err(|error| AppError::Startup(format!("局域网地址没有组装出来：{error}")))?;
+    let password = code
+        .filter(|code| !code.trim().is_empty())
+        .map(str::to_owned);
+    Ok((RelayOpt::Disabled, Dial::Addr(dial_addr, password)))
 }
 
 /// 拨号目标（内部）：票据（`connect_controller_report`）或目录地址
@@ -1682,5 +1695,93 @@ mod tests {
         assert!(center_action("display", "").is_none());
         assert!(center_action("more", "nope").is_none());
         assert!(center_action("", "").is_none());
+    }
+
+    /// LAN 目标的拨号决策（裁决 R-2A-20 的可测芯）：分发的浏览命中把解析
+    /// 好的设备随目标带来，流程的拨号地址就从它组装——一场 LAN 连接只有
+    /// 分发半边的那一次浏览（2 s 窗口），流程半边没有浏览可调（未命中的
+    /// 输入在那里就地收到「未找到局域网设备」，起不了流程）。
+    #[test]
+    fn a_lan_target_dials_the_handed_over_device_without_browsing() {
+        let id = iroh::SecretKey::generate().public();
+        let device = discovery::LanDevice {
+            id_b64: discovery::txt_id(&id),
+            addr: "192.0.2.10:48120".parse().expect("测试：文档地址"),
+        };
+        let (relay, dial) = lan_dial(&device, Some(" 6 6 6 6 ")).expect("测试：LAN 拨号决策");
+        assert_eq!(
+            relay,
+            RelayOpt::Disabled,
+            "LAN 目标不开中继（brief：不经服务器、无中继）"
+        );
+        match dial {
+            Dial::Addr(addr, password) => {
+                assert_eq!(
+                    addr,
+                    discovery::lan_endpoint_addr(&device).expect("测试：端点地址"),
+                    "拨号地址就是分发的命中带过来的那台设备的地址"
+                );
+                assert_eq!(
+                    password.expect("非空验证码要进载体"),
+                    " 6 6 6 6 ",
+                    "非空验证码原样随行（拨号时才包 PasswordInput）"
+                );
+            }
+            _ => panic!("LAN 目标必须直拨地址"),
+        }
+        // 空白验证码与没有验证码都不进载体（与目录路径同一语义）。
+        let (_, dial) = lan_dial(&device, Some("   ")).expect("测试：LAN 拨号决策");
+        assert!(matches!(dial, Dial::Addr(_, None)), "空白验证码不进载体");
+        let (_, dial) = lan_dial(&device, None).expect("测试：LAN 拨号决策");
+        assert!(matches!(dial, Dial::Addr(_, None)), "没有验证码不进载体");
+    }
+
+    /// R-2A-22（应用侧核实，绿钉）：守护的重连闭包（本文件 4a 的 connect
+    /// 闭包）没有目录查询——它拨的是起程时解析好的地址。网络断掉时这一
+    /// 拨必须落在「重试」的两档里（Transport / Timeout），不能是终局档：
+    /// 换网恰恰是必须继续重试的情形。回环上一个没有监听者的端口就是最短
+    /// 的死路——当场失败按 Transport、到点超时按 Timeout。绿钉：这个性
+    /// 质今天成立（拨号失败映射在核心的 dial_and_handshake 里），钉住它
+    /// 是让核心那半边的分类收紧之后它保持成立。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dial_over_a_dead_path_stays_a_retryable_error() {
+        let node = build_endpoint(&EndpointConfig {
+            relay: RelayOpt::Disabled,
+            bind: Some("127.0.0.1:0".parse().expect("测试：解析回环地址")),
+            accept: false,
+            secret_key: Some(iroh::SecretKey::generate()),
+            cc: Default::default(),
+        })
+        .await
+        .expect("测试：绑定回环端点");
+        let dead = iroh::EndpointAddr::from_parts(
+            iroh::SecretKey::generate().public(),
+            [iroh::TransportAddr::Ip(
+                "127.0.0.1:9".parse().expect("测试：回环死端口"),
+            )],
+        );
+        let caps = Capabilities {
+            codecs: vec![Codec::H264.as_u8()],
+            max_width: 3840,
+            max_height: 2160,
+        };
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(30),
+            dial_once(
+                &node,
+                &Dial::Addr(dead, None),
+                &caps,
+                permission::CONTROL,
+                None,
+                || {},
+            ),
+        )
+        .await
+        .expect("测试：死路拨号要在界内给回结果");
+        let error = outcome.expect_err("死路拨号必须失败");
+        assert!(
+            matches!(error, ConnectError::Transport(_) | ConnectError::Timeout),
+            "死路拨号必须是重试档（Transport/Timeout），实际：{error}"
+        );
     }
 }

@@ -262,14 +262,18 @@ impl PasswordVerifier for AssembledVerifier {
             limiter.record_failure(&key, unix_ms())
         };
         // 快照落盘——锁定触发的这一次也要写进去（重启不清零，Review
-        // Focus 1）。写失败只记日志：内存里的计数照常生效，重启后从上
-        // 一次成功的快照继续。这是同步 verify 里的一次小 JSON 落盘（既有
-        // 代码库形态）；它要真长大了，spawn_blocking 的搬家点就在这。
-        // （评审 N4：现状可接受，搬家点在此备案。）
+        // Focus 1）。剪枝跟着限流器自己的窗口走（裁决 R-2A-13 的应用半
+        // 边：save_with_config(.., limiter.config())），不是默认窗口——
+        // 自定义更长窗口下的部分计数跨重启才接得上。写失败只记日志：内
+        // 存里的计数照常生效，重启后从上一次成功的快照继续。这是同步
+        // verify 里的一次小 JSON 落盘（既有代码库形态）；它要真长大了，
+        // spawn_blocking 的搬家点就在这。（评审 N4：现状可接受，搬家点
+        // 在此备案。）
+        let config = limiter.config();
         let snapshot = limiter.snapshot();
         drop(limiter);
         let auth_state = AuthStateFile::open(&self.store_dir);
-        if let Err(error) = auth_state.and_then(|file| file.save(&snapshot)) {
+        if let Err(error) = auth_state.and_then(|file| file.save_with_config(&snapshot, config)) {
             tracing::warn!(error = %error, "限流快照没有写进 auth_state.json");
         }
         if matched {
