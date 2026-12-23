@@ -16,9 +16,10 @@
 //! aborted run — the future dropped at an await — releases too.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use iroh::endpoint::{Connection, RecvStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
 
 use crate::platform::{InputInjector, PlatformError};
@@ -27,6 +28,10 @@ use crate::transport::controlled::ControlledSession;
 
 /// Queue capacity for both event paths feeding the consumer loop.
 const INPUT_QUEUE: usize = 64;
+
+/// How often the datagram reader wakes when no datagram arrives, bounding
+/// teardown when the input stream ends on an otherwise open connection.
+pub const DATAGRAM_POLL: Duration = Duration::from_secs(5);
 
 /// What one input run did: events handed to the injector, stale moves
 /// dropped by the ordering rule, and events the injector refused.
@@ -89,11 +94,20 @@ pub async fn run_input(
     });
 
     // Datagram reader: mouse moves arrive lossy and unordered; undecodable
-    // datagrams (unknown marker, wrong length) are dropped. The connection
-    // ending (the loop's `while let` failing) is this task's only other exit.
+    // datagrams (unknown marker, wrong length) are dropped. A stop watch and
+    // bounded poll let the task exit promptly when the input stream closes.
+    let (stop_tx, mut stop_rx) = watch::channel(false);
     let conn: Connection = session.connection().clone();
-    tokio::spawn(async move {
-        while let Ok(bytes) = conn.read_datagram().await {
+    let datagram_task = tokio::spawn(async move {
+        loop {
+            let received = tokio::select! {
+                res = conn.read_datagram() => res,
+                _ = stop_rx.changed() => break,
+                _ = tokio::time::sleep(DATAGRAM_POLL) => continue,
+            };
+            let Ok(bytes) = received else {
+                break;
+            };
             if let Some(moved) = decode_move_datagram(&bytes) {
                 let event = InputEvent {
                     seq: moved.seq,
@@ -162,6 +176,8 @@ pub async fn run_input(
     // injector's held record is empty after a first `release_all` — there is
     // nothing left to lift — but the drop path only exists for the cancelled
     // run, and here it is already disarmed.)
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(DATAGRAM_POLL * 2, datagram_task).await;
     injector.release_now();
     Ok(stats)
 }

@@ -86,6 +86,8 @@ use tokio::sync::watch;
 use tracing::{debug, warn};
 
 use crate::clock::monotonic_ns;
+use crate::media::assembly::assembly_task;
+use crate::media::fec::FecCodec;
 use crate::media::freeze::{FreezeMeter, FreezeReport};
 use crate::media::slot::LatestSlot;
 use crate::platform::{CodedFrame, Decoder, Presenter};
@@ -134,6 +136,10 @@ const KEYFRAME_RETRY: Duration = Duration::from_millis(200);
 /// 链路载不动一条关键帧时每条请求都是一帧全尺寸的浪费，倍增把浪费压住；
 /// 关键帧一解码立即回 KEYFRAME_RETRY。
 const KEYFRAME_RETRY_MAX: Duration = Duration::from_millis(1600);
+
+/// Five `SenderStats` ticks (100 ms each): if sender stats stop arriving,
+/// the idle-screen freeze suppression expires so a dead link still counts.
+pub const STATS_STALE_NS: u64 = 500_000_000;
 
 /// Receiver configuration; see [`ReceiverConfig::default`] for the shipped values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,6 +241,16 @@ pub struct ReceiverSnapshot {
     /// Frames counted as presented: confirmed renders, plus frames whose
     /// confirmation never came (counted at their submission instead).
     pub presented: u64,
+    /// FEC-protected frames completed by the shard assembler (plan 3B).
+    pub fec_frames: u64,
+    /// Frames reconstructed from parity shards (plan 3B).
+    pub fec_recovered: u64,
+    /// Parity shard bytes received on completed frames (plan 3B).
+    pub parity_bytes: u64,
+    /// Overdue frames abandoned with at least half their payload/shards present.
+    pub late_holed: u64,
+    /// Overdue frames abandoned with less than half their payload/shards present.
+    pub late_starved: u64,
 }
 
 /// [`run_receiver`] was called outside any Tokio runtime.
@@ -244,16 +260,16 @@ pub struct NoRuntime;
 
 /// A complete frame in the decode slot, carrying the header and the arrival
 /// stamps along.
-struct CompleteFrame {
-    coded: CodedFrame,
+pub(crate) struct CompleteFrame {
+    pub(crate) coded: CodedFrame,
     /// When the accept task read the frame's header.
-    header_ns: u64,
+    pub(crate) header_ns: u64,
     /// When the frame's payload was complete.
-    recv_done_ns: u64,
+    pub(crate) recv_done_ns: u64,
 }
 
-/// State shared by the five execution units.
-struct Pipeline {
+/// State shared by the six execution units.
+pub(crate) struct Pipeline {
     stop_tx: watch::Sender<bool>,
     /// False once the stop flag fired — via [`Pipeline::signal_stop`], i.e.
     /// `stop()`, a unit giving up, or the accept task stopping the pipeline
@@ -266,20 +282,28 @@ struct Pipeline {
     first_frame_tx: watch::Sender<Option<u64>>,
     /// Complete frames waiting for the decoder; capacity 1, newest wins. Its
     /// eviction counter IS the `dropped_stale` statistic.
-    complete: Arc<LatestSlot<CompleteFrame>>,
-    received: AtomicU64,
+    pub(crate) complete: Arc<LatestSlot<CompleteFrame>>,
+    pub(crate) received: AtomicU64,
     decoded: AtomicU64,
     /// 解码成功的帧负载字节累计：接收码率按报告周期之间的差值折算成每秒。
     decoded_bytes: AtomicU64,
-    late: AtomicU64,
+    pub(crate) late: AtomicU64,
     /// 计划 3A：完整收齐的帧的载荷字节累计（`StreamReport.completed_bytes`）。
-    completed_bytes: AtomicU64,
+    pub(crate) completed_bytes: AtomicU64,
     /// 截止弃帧的两类（`StreamReport.late_holed` / `late_starved`）：截止时
     /// 已读到至少一半的是洞，不足一半的是饥饿。
-    late_holed: AtomicU64,
-    late_starved: AtomicU64,
+    pub(crate) late_holed: AtomicU64,
+    pub(crate) late_starved: AtomicU64,
+    /// 计划 3B：分片帧完成数、靠校验补全的帧数、已完成帧的校验字节累计。
+    pub(crate) fec_frames: AtomicU64,
+    pub(crate) fec_recovered: AtomicU64,
+    pub(crate) parity_bytes: AtomicU64,
+    /// 计划 3A Task 7：发送端报告 `sent_fps == 0.0` 的起点（`monotonic_ns`）；
+    /// `None` = 正在发帧或统计已断流。
+    sender_silent_since: Mutex<Option<u64>>,
+    last_stats_ns: AtomicU64,
     /// Sequence number of the newest accepted frame header.
-    last_seq: AtomicU64,
+    pub(crate) last_seq: AtomicU64,
     /// Sequence number of the newest frame handed to the presenter.
     last_decoded_seq: AtomicU64,
     /// 解码并呈现成功的关键帧里最新的 seq（`StreamReport.last_keyframe_seq`）。
@@ -345,7 +369,7 @@ impl Pipeline {
     /// the break point advanced in this call (including the first break ever)
     /// — when it did, the request path is woken so the report task asks for a
     /// keyframe; it never sends anything itself.
-    fn break_sync(&self, after_seq: u64) -> bool {
+    pub(crate) fn break_sync(&self, after_seq: u64) -> bool {
         // 断点钳到两个哨兵之下：对端送来的 after_seq 不得伪装成“无断点”，
         // 也不能与已同步态相撞
         let point = after_seq.min(SYNCED - 1);
@@ -469,6 +493,11 @@ pub fn run_receiver<D: Decoder + 'static, P: Presenter + 'static>(
         completed_bytes: AtomicU64::new(0),
         late_holed: AtomicU64::new(0),
         late_starved: AtomicU64::new(0),
+        fec_frames: AtomicU64::new(0),
+        fec_recovered: AtomicU64::new(0),
+        parity_bytes: AtomicU64::new(0),
+        sender_silent_since: Mutex::new(None),
+        last_stats_ns: AtomicU64::new(0),
         last_seq: AtomicU64::new(0),
         last_decoded_seq: AtomicU64::new(0),
         last_decoded_keyframe_seq: AtomicU64::new(0),
@@ -512,6 +541,16 @@ pub fn run_receiver<D: Decoder + 'static, P: Presenter + 'static>(
         }
     };
 
+    // Unit 6: FEC shard assembly task (plan 3B).
+    let assembly = tokio::spawn(assembly_task(
+        Arc::clone(&session),
+        Arc::clone(&pipeline),
+        Arc::new(FecCodec::new()),
+        stop_rx.clone(),
+        cfg.frame_deadline,
+        cfg.keyframe_deadline,
+    ));
+
     // Unit 5: report task; it is also the one unit that sends KeyframeRequests.
     let report = tokio::spawn(report_task(
         Arc::clone(&session),
@@ -527,6 +566,7 @@ pub fn run_receiver<D: Decoder + 'static, P: Presenter + 'static>(
         pipeline,
         units: Some(Units {
             accept,
+            assembly,
             report,
             decode: decode_thread,
         }),
@@ -536,6 +576,7 @@ pub fn run_receiver<D: Decoder + 'static, P: Presenter + 'static>(
 /// The join handles of every unit (read tasks live in [`Pipeline::reads`]).
 struct Units {
     accept: tokio::task::JoinHandle<()>,
+    assembly: tokio::task::JoinHandle<()>,
     report: tokio::task::JoinHandle<()>,
     decode: Option<std::thread::JoinHandle<()>>,
 }
@@ -614,6 +655,9 @@ impl ReceiverHandle {
         };
         if let Err(err) = units.accept.await {
             return Err(format!("accept task: {err}"));
+        }
+        if let Err(err) = units.assembly.await {
+            return Err(format!("assembly task: {err}"));
         }
         if let Err(err) = units.report.await {
             return Err(format!("report task: {err}"));
@@ -975,7 +1019,17 @@ fn reclaim_rendered<P: Presenter>(
 /// session-wide longest-gap tracking (inside the meter).
 fn feed_freeze(pipeline: &Pipeline, presented_ns: u64) {
     pipeline.presented.fetch_add(1, Ordering::Relaxed);
+    let silent = {
+        let guard = lock_shared(&pipeline.sender_silent_since);
+        let last = pipeline.last_stats_ns.load(Ordering::Relaxed);
+        guard.is_some() && monotonic_ns().saturating_sub(last) <= STATS_STALE_NS
+    };
     let mut meter = lock_shared(&pipeline.freeze_meter);
+    if silent {
+        // Drop the open baseline: the sender explicitly reported sent_fps == 0
+        // and stats are still fresh, so this gap is an idle screen, not a freeze.
+        meter.set_live(false);
+    }
     meter.set_live(true);
     meter.feed(presented_ns);
 }
@@ -1022,9 +1076,16 @@ async fn report_task(
     // 接收码率的上一轮读数：decoded_bytes 与那一轮的时刻。第一轮没有上一轮，
     // 码率是 0；之后每轮按两轮的差值与经过的时间折算成每秒。
     let mut last_decoded: Option<(u64, Instant)> = None;
+    let mut control_rx = session.subscribe_control();
+    let mut control_open = true;
     while !closed && !stopping {
         tokio::select! {
             _ = ticker.tick() => {
+                // 统计断流即作废静止判据，避免死链被误判成静态画面。
+                let last_stats = pipeline.last_stats_ns.load(Ordering::Relaxed);
+                if last_stats != 0 && monotonic_ns().saturating_sub(last_stats) > STATS_STALE_NS {
+                    *lock_shared(&pipeline.sender_silent_since) = None;
+                }
                 // 每次报告前都跑一遍请求步骤：被下限压住的点在下一个 tick 再问
                 request_keyframes(
                     &session,
@@ -1034,6 +1095,27 @@ async fn report_task(
                     &mut keyframe_at_request,
                 )
                 .await;
+            }
+            msg = control_rx.recv(), if control_open => {
+                match msg {
+                    Ok(ControlMessage::SenderStats(stats)) => {
+                        let now_ns = monotonic_ns();
+                        pipeline.last_stats_ns.store(now_ns, Ordering::Relaxed);
+                        let mut silent = lock_shared(&pipeline.sender_silent_since);
+                        if stats.sent_fps == 0.0 {
+                            if silent.is_none() {
+                                *silent = Some(now_ns);
+                            }
+                        } else {
+                            *silent = None;
+                        }
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        control_open = false;
+                    }
+                }
+                continue;
             }
             _ = session.wait_closed(), if !closed => {
                 closed = true;
@@ -1138,9 +1220,8 @@ async fn report_task(
             late_holed: pipeline.late_holed.load(Ordering::Relaxed),
             late_starved: pipeline.late_starved.load(Ordering::Relaxed),
             last_keyframe_seq: pipeline.last_decoded_keyframe_seq.load(Ordering::Relaxed),
-            // 计划 3B 的前向纠错落地前恒 0
-            fec_recovered: 0,
-            parity_bytes: 0,
+            fec_recovered: pipeline.fec_recovered.load(Ordering::Relaxed),
+            parity_bytes: pipeline.parity_bytes.load(Ordering::Relaxed),
         };
         if let Err(err) = session
             .send_control(ControlMessage::StreamReport(stream_report))
@@ -1185,6 +1266,11 @@ async fn report_task(
             longest_gap_ns,
             keyframe_requests: pipeline.keyframe_requests.load(Ordering::Relaxed),
             presented: pipeline.presented.load(Ordering::Relaxed),
+            fec_frames: pipeline.fec_frames.load(Ordering::Relaxed),
+            fec_recovered: pipeline.fec_recovered.load(Ordering::Relaxed),
+            parity_bytes: pipeline.parity_bytes.load(Ordering::Relaxed),
+            late_holed: pipeline.late_holed.load(Ordering::Relaxed),
+            late_starved: pipeline.late_starved.load(Ordering::Relaxed),
         });
     }
 }

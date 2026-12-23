@@ -114,7 +114,12 @@ impl Profile {
     /// A link capped at `mbps` megabits per second, nothing else impaired,
     /// with a buffer of 100 ms of the link.
     pub const fn capped(mbps: u64, seed: u64) -> Profile {
-        let rate_bps = mbps * 1_000_000;
+        Self::capped_bps(mbps * 1_000_000, seed)
+    }
+
+    /// A link capped at `rate_bps` bits per second, nothing else impaired,
+    /// with a buffer of 100 ms of the link.
+    pub const fn capped_bps(rate_bps: u64, seed: u64) -> Profile {
         Profile {
             loss: 0.0,
             delay: Duration::ZERO,

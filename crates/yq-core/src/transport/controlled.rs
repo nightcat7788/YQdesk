@@ -1417,6 +1417,36 @@ impl ControlledSession {
         Ok(VideoWriter { send })
     }
 
+    /// Opens one stripe stream for a FEC-protected video frame (plan 3B),
+    /// writes `[VideoShard][FrameHeader]`, and returns the raw stream so the
+    /// caller can write the `ShardHeader` once the opened stripe count is
+    /// finalized.
+    pub(crate) async fn open_shard_prefix(
+        &self,
+        frame: &FrameHeader,
+    ) -> Result<SendStream, SessionError> {
+        let mut send = self
+            .conn
+            .open_uni()
+            .await
+            .map_err(|e| SessionError::Open(e.to_string()))?;
+        priority::apply(&send, priority::for_frame(frame.is_keyframe()));
+        send.write_all(&[StreamKind::VideoShard as u8])
+            .await
+            .map_err(write_error)?;
+        send.write_all(&frame.encode()).await.map_err(write_error)?;
+        Ok(send)
+    }
+
+    /// Writes the finalized 12-byte shard header onto a stripe stream opened
+    /// by [`open_shard_prefix`](Self::open_shard_prefix).
+    pub(crate) async fn write_shard_header(
+        send: &mut SendStream,
+        shard: &crate::protocol::ShardHeader,
+    ) -> Result<(), SessionError> {
+        send.write_all(&shard.encode()).await.map_err(write_error)
+    }
+
     /// Closes the connection with the controller gracefully.
     pub async fn close(&self) {
         self.conn.close(0u32.into(), b"bye");

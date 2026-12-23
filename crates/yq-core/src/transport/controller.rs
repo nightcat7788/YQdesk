@@ -68,9 +68,9 @@ use crate::pin::{PinCheck, PinError, PinStore};
 use crate::protocol::{
     ALPN, Capabilities, ClipboardMessage, Codec, ControlMessage, ControlReadError, DisplayEntry,
     DisplayInfo, FEATURE_FILE_TRANSFER, FRAME_HEADER_LEN, FrameHeader, InputEvent, InputKind,
-    MOVE_DATAGRAM_LEN, PROTOCOL_VERSION, PeerFeatures, RejectReason, StreamKind,
-    encode_move_datagram, our_features, permission, read_clipboard, read_control, write_clipboard,
-    write_control, write_input,
+    MOVE_DATAGRAM_LEN, PROTOCOL_VERSION, PeerFeatures, RejectReason, SHARD_HEADER_LEN, ShardHeader,
+    StreamKind, encode_move_datagram, our_features, permission, read_clipboard, read_control,
+    write_clipboard, write_control, write_input,
 };
 use crate::ticket::{Ticket, TicketError};
 use crate::transport::NodeEndpoint;
@@ -652,6 +652,7 @@ async fn dial_and_handshake(
     let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE);
     let (broadcast_tx, _) = broadcast::channel(CONTROL_QUEUE);
     let (frame_tx, frame_rx) = mpsc::channel(FRAME_QUEUE);
+    let (shard_tx, shard_rx) = mpsc::channel(SHARD_QUEUE);
     let (clipboard_tx, clipboard_rx) = mpsc::channel(CLIPBOARD_QUEUE);
     let (file_tx, file_rx) = mpsc::channel(FILE_STREAM_QUEUE);
     let clock = Arc::new(Mutex::new(ClockSync::default()));
@@ -669,6 +670,7 @@ async fn dial_and_handshake(
     tokio::spawn(uni_dispatcher(
         conn.clone(),
         frame_tx,
+        shard_tx,
         clipboard_tx,
         file_tx,
         Arc::clone(&peer_features),
@@ -693,6 +695,7 @@ async fn dial_and_handshake(
         peer_features,
         last_display_list,
         frame_rx: tokio::sync::Mutex::new(frame_rx),
+        shard_rx: tokio::sync::Mutex::new(shard_rx),
         clipboard_rx: tokio::sync::Mutex::new(clipboard_rx),
         file_rx: tokio::sync::Mutex::new(file_rx),
         input_open: AtomicBool::new(false),
@@ -863,9 +866,21 @@ async fn clock_task(control_tx: mpsc::Sender<ControlMessage>) {
 /// stream routing (see [`uni_dispatcher_within`]). `accept_uni` failing means
 /// the connection is finished: the task ends, its senders drop with it, and
 /// all queues report `None` from then on.
+/// Queue capacity for incoming FEC shard streams (plan 3B).
+pub const SHARD_QUEUE: usize = 64;
+
+/// One incoming stripe stream carrying one or more shards of a video frame.
+#[derive(Debug)]
+pub struct ShardStream {
+    pub frame: FrameHeader,
+    pub shard: ShardHeader,
+    pub recv: RecvStream,
+}
+
 async fn uni_dispatcher(
     conn: Connection,
     frame_tx: mpsc::Sender<FrameStream>,
+    shard_tx: mpsc::Sender<ShardStream>,
     clipboard_tx: mpsc::Sender<ClipboardMessage>,
     file_tx: mpsc::Sender<RecvStream>,
     peer: Arc<AtomicU64>,
@@ -873,6 +888,7 @@ async fn uni_dispatcher(
     uni_dispatcher_within(
         conn,
         frame_tx,
+        shard_tx,
         clipboard_tx,
         file_tx,
         peer,
@@ -896,9 +912,11 @@ async fn uni_dispatcher(
 /// starts at its own kind byte. A spawned reader parked on a stalled peer
 /// ends at its bound, and earlier still when the session ends and the
 /// connection closes under the read — it cannot outlive either.
+#[allow(clippy::too_many_arguments)]
 async fn uni_dispatcher_within(
     conn: Connection,
     frame_tx: mpsc::Sender<FrameStream>,
+    shard_tx: mpsc::Sender<ShardStream>,
     clipboard_tx: mpsc::Sender<ClipboardMessage>,
     file_tx: mpsc::Sender<RecvStream>,
     peer: Arc<AtomicU64>,
@@ -962,6 +980,61 @@ async fn uni_dispatcher_within(
             // Waiting here when the receiver pipeline is not taking frames
             // keeps the backpressure where it was before the dispatcher.
             if frame_tx.send(FrameStream { header, recv }).await.is_err() {
+                return;
+            }
+        } else if kind[0] == StreamKind::VideoShard as u8 {
+            let mut frame_bytes = [0u8; FRAME_HEADER_LEN];
+            match tokio::time::timeout(header_timeout, recv.read_exact(&mut frame_bytes)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    warn!("a video shard stream ended before its frame header");
+                    continue;
+                }
+                Err(_) => {
+                    warn!("a video shard stream stalled before its frame header; skipping it");
+                    let _ = recv.stop(0u32.into());
+                    continue;
+                }
+            }
+            let mut shard_bytes = [0u8; SHARD_HEADER_LEN];
+            match tokio::time::timeout(header_timeout, recv.read_exact(&mut shard_bytes)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    warn!("a video shard stream ended before its shard header");
+                    continue;
+                }
+                Err(_) => {
+                    warn!("a video shard stream stalled before its shard header; skipping it");
+                    let _ = recv.stop(0u32.into());
+                    continue;
+                }
+            }
+            let frame = match FrameHeader::decode(&frame_bytes) {
+                Ok(frame) => frame,
+                Err(e) => {
+                    warn!(error = %e, "a video shard stream carried an undecodable frame header");
+                    let _ = recv.stop(0u32.into());
+                    continue;
+                }
+            };
+            let shard = ShardHeader::decode(&shard_bytes);
+            if frame.payload_len > MAX_PAYLOAD_LEN
+                || !shard.is_valid()
+                || !shard.matches_frame(&frame)
+            {
+                warn!(
+                    seq = frame.seq,
+                    payload_len = frame.payload_len,
+                    "refusing a video shard stream with invalid or inconsistent headers"
+                );
+                let _ = recv.stop(0u32.into());
+                continue;
+            }
+            if shard_tx
+                .send(ShardStream { frame, shard, recv })
+                .await
+                .is_err()
+            {
                 return;
             }
         } else if kind[0] == StreamKind::Clipboard as u8 {
@@ -1258,6 +1331,9 @@ pub struct ControllerSession {
     /// Video streams queued by the uni dispatcher, taken one at a time by
     /// [`next_frame_stream`](Self::next_frame_stream).
     frame_rx: tokio::sync::Mutex<mpsc::Receiver<FrameStream>>,
+    /// FEC shard streams queued by the uni dispatcher, taken by
+    /// [`next_shard_stream`](Self::next_shard_stream).
+    shard_rx: tokio::sync::Mutex<mpsc::Receiver<ShardStream>>,
     /// Clipboard messages queued by the uni dispatcher, taken one at a time
     /// by [`next_clipboard`](Self::next_clipboard).
     clipboard_rx: tokio::sync::Mutex<mpsc::Receiver<ClipboardMessage>>,
@@ -1491,6 +1567,12 @@ impl ControllerSession {
     /// `Ok(None)`.
     pub async fn next_frame_stream(&self) -> Result<Option<FrameStream>, SessionError> {
         Ok(self.frame_rx.lock().await.recv().await)
+    }
+
+    /// Waits for the next incoming FEC stripe stream. Returns `Ok(None)` when
+    /// the connection finishes.
+    pub async fn next_shard_stream(&self) -> Result<Option<ShardStream>, SessionError> {
+        Ok(self.shard_rx.lock().await.recv().await)
     }
 
     /// The current clock view: latest filtered offset and best round trip.
@@ -1822,6 +1904,7 @@ mod tests {
     async fn a_stalled_clipboard_stream_is_stopped_at_the_bound_and_video_flows() {
         let (conn, _mine, _peer, peer_conn) = loopback_pair().await;
         let (frame_tx, mut frame_rx) = mpsc::channel(4);
+        let (shard_tx, _shard_rx) = mpsc::channel(4);
         let (clipboard_tx, mut clipboard_rx) = mpsc::channel(4);
         let (file_tx, _file_rx) = mpsc::channel(4);
         // 特性位全零：这些用例里 File 分支不该被走到。
@@ -1829,6 +1912,7 @@ mod tests {
         tokio::spawn(uni_dispatcher_within(
             conn,
             frame_tx,
+            shard_tx,
             clipboard_tx,
             file_tx,
             peer,
@@ -1869,6 +1953,7 @@ mod tests {
     async fn a_video_stream_whose_header_stalls_is_skipped_and_the_next_is_routed() {
         let (conn, _mine, _peer, peer_conn) = loopback_pair().await;
         let (frame_tx, mut frame_rx) = mpsc::channel(4);
+        let (shard_tx, _shard_rx) = mpsc::channel(4);
         // 队列的接收端要活着：掉接收端会让 try_send 报 Closed。
         let (clipboard_tx, _clipboard_rx) = mpsc::channel(4);
         let (file_tx, _file_rx) = mpsc::channel(4);
@@ -1877,6 +1962,7 @@ mod tests {
         tokio::spawn(uni_dispatcher_within(
             conn,
             frame_tx,
+            shard_tx,
             clipboard_tx,
             file_tx,
             peer,
@@ -1908,6 +1994,7 @@ mod tests {
     async fn a_large_clipboard_message_still_arrives_whole() {
         let (conn, _mine, _peer, peer_conn) = loopback_pair().await;
         let (frame_tx, mut frame_rx) = mpsc::channel(4);
+        let (shard_tx, _shard_rx) = mpsc::channel(4);
         let (clipboard_tx, mut clipboard_rx) = mpsc::channel(4);
         let (file_tx, _file_rx) = mpsc::channel(4);
         // 特性位全零：这些用例里 File 分支不该被走到。
@@ -1915,6 +2002,7 @@ mod tests {
         tokio::spawn(uni_dispatcher_within(
             conn,
             frame_tx,
+            shard_tx,
             clipboard_tx,
             file_tx,
             peer,
@@ -1948,6 +2036,7 @@ mod tests {
         let (conn, _mine, _peer, peer_conn) = loopback_pair().await;
         // 队列的接收端要活着：掉接收端会让 try_send 报 Closed。
         let (frame_tx, _frame_rx) = mpsc::channel(4);
+        let (shard_tx, _shard_rx) = mpsc::channel(4);
         let (clipboard_tx, mut clipboard_rx) = mpsc::channel(4);
         let (file_tx, _file_rx) = mpsc::channel(4);
         // 特性位全零：这些用例里 File 分支不该被走到。
@@ -1957,6 +2046,7 @@ mod tests {
         tokio::spawn(uni_dispatcher_within(
             conn,
             frame_tx,
+            shard_tx,
             clipboard_tx,
             file_tx,
             peer,

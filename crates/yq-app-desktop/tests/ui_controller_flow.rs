@@ -383,8 +383,10 @@ async fn the_stream_window_rides_the_main_process() {
             bitrate_kbps: 2000,
             keyframe_interval: 30,
             max_fps: 0,
-            adapt: false,
+            adapt: yq_core::media::send::AdaptMode::Off,
             rebuild_shrinks_frames: true,
+            intra_refresh: false,
+            fec: yq_core::media::fec::FecConfig::default(),
         },
     )
     .expect("测试：发送管线");
@@ -519,8 +521,10 @@ async fn the_in_process_flow_ends_when_the_stream_window_closes() {
             bitrate_kbps: 2000,
             keyframe_interval: 30,
             max_fps: 0,
-            adapt: false,
+            adapt: yq_core::media::send::AdaptMode::Off,
             rebuild_shrinks_frames: true,
+            intra_refresh: false,
+            fec: yq_core::media::fec::FecConfig::default(),
         },
     )
     .expect("测试：发送管线");

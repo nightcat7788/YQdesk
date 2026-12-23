@@ -35,7 +35,7 @@ fn offer() -> VideoOffer {
 /// the platform's `input.rs` and the app's switch wiring). Every other
 /// feature stays off until its own plan turns it on, the same rule.
 #[test]
-fn the_product_announces_file_transfer_audio_and_multi_display() {
+fn the_product_announces_all_the_bits_we_speak() {
     assert!(
         our_features() & FEATURE_FILE_TRANSFER != 0,
         "file transfer works end to end; the bit must be on"
@@ -48,9 +48,13 @@ fn the_product_announces_file_transfer_audio_and_multi_display() {
         our_features() & FEATURE_MULTI_DISPLAY != 0,
         "multi-display works end to end; the bit must be on"
     );
+    assert!(
+        our_features() & FEATURE_FEC != 0,
+        "FEC works end to end; the bit must be on"
+    );
     assert_eq!(
         our_features(),
-        FEATURE_FILE_TRANSFER | FEATURE_AUDIO | FEATURE_MULTI_DISPLAY,
+        FEATURE_FILE_TRANSFER | FEATURE_AUDIO | FEATURE_MULTI_DISPLAY | FEATURE_FEC,
         "no other feature's plan has turned its bit on yet"
     );
 }
@@ -150,6 +154,7 @@ async fn the_product_announcement_reads_back_on_both_ends() {
         assert!(peer.has(FEATURE_FILE_TRANSFER));
         assert!(peer.has(FEATURE_AUDIO));
         assert!(peer.has(FEATURE_MULTI_DISPLAY));
+        assert!(peer.has(FEATURE_FEC));
         assert!(!peer.is_empty());
     }
     remote.close().await;

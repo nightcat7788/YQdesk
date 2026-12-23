@@ -164,13 +164,20 @@ fn unframe<const MAX_LEN: usize, T: DeserializeOwned>(frame: &[u8]) -> Result<T,
     decode::<MAX_LEN, _>(body).map_err(|_| FrameError::Unknown)
 }
 
+/// Upper bound for waiting on an input frame's body once its length prefix
+/// has arrived: input frames are at most [`INPUT_MAX_LEN`] (4 KiB), so a
+/// sender that stalls mid-frame is treated as closing the channel.
+pub const INPUT_BODY_READ_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Reads one length-prefixed body of at most `max_len` bytes. Shared by
-/// [`read_input`] and [`read_clipboard`]: the 4-byte prefix and the body are
-/// each read with `read_exact`; a stream or connection that ends or is reset
-/// maps to [`FrameError::Closed`], anything else to [`FrameError::Read`].
+/// [`read_input`] and [`read_clipboard`]: the 4-byte prefix is read without
+/// a bound (idle waits are normal); once the prefix arrives, `body_bound`
+/// bounds the body read so a frame that starts and stalls closes the
+/// channel instead of parking the reader forever.
 pub(crate) async fn read_bounded_frame(
     recv: &mut RecvStream,
     max_len: usize,
+    body_bound: Option<std::time::Duration>,
 ) -> Result<Vec<u8>, FrameError> {
     let mut len_bytes = [0u8; 4];
     read_exact_or_closed(recv, &mut len_bytes)
@@ -181,9 +188,24 @@ pub(crate) async fn read_bounded_frame(
         return Err(FrameError::TooLarge);
     }
     let mut body = vec![0u8; len];
-    read_exact_or_closed(recv, &mut body)
-        .await
-        .map_err(read_error)?;
+    match body_bound {
+        Some(bound) => {
+            match tokio::time::timeout(bound, read_exact_or_closed(recv, &mut body)).await {
+                Ok(res) => res.map_err(read_error)?,
+                Err(_) => {
+                    warn!(
+                        len,
+                        bound_ms = bound.as_millis() as u64,
+                        "input frame body stalled; closing stream"
+                    );
+                    return Err(FrameError::Closed);
+                }
+            }
+        }
+        None => read_exact_or_closed(recv, &mut body)
+            .await
+            .map_err(read_error)?,
+    }
     Ok(body)
 }
 
@@ -199,7 +221,7 @@ fn read_error(e: ControlReadError) -> FrameError {
 }
 
 pub async fn read_input(recv: &mut RecvStream) -> Result<InputEvent, FrameError> {
-    let body = read_bounded_frame(recv, INPUT_MAX_LEN).await?;
+    let body = read_bounded_frame(recv, INPUT_MAX_LEN, Some(INPUT_BODY_READ_BOUND)).await?;
     // The body was read to its declared length; a decode failure means an
     // unknown event.
     decode::<INPUT_MAX_LEN, _>(&body).map_err(|_| FrameError::Unknown)
@@ -224,7 +246,7 @@ pub async fn write_input(
 }
 
 pub async fn read_clipboard(recv: &mut RecvStream) -> Result<ClipboardMessage, FrameError> {
-    let body = read_bounded_frame(recv, CLIPBOARD_MAX_LEN).await?;
+    let body = read_bounded_frame(recv, CLIPBOARD_MAX_LEN, None).await?;
     decode::<CLIPBOARD_MAX_LEN, _>(&body).map_err(|_| FrameError::Unknown)
 }
 

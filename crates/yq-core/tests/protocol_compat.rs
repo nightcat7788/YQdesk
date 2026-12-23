@@ -575,3 +575,194 @@ fn keyframe_flag_round_trips() {
     h.flags |= FLAG_KEYFRAME;
     assert!(FrameHeader::decode(&h.encode()).unwrap().is_keyframe());
 }
+
+/// 计划 3A Task 8：`write_control` 改走 warn 兜底后，穷举匹配保证每个
+/// `ControlMessage` 变体都能编码且落在 `CONTROL_MAX_LEN` 内——新增变体不补
+/// 臂就编译不过。
+#[test]
+fn every_control_message_variant_encodes_within_the_bound() {
+    fn encode_by_match(msg: &ControlMessage) -> Result<Vec<u8>, WireError> {
+        match msg {
+            ControlMessage::Hello { .. }
+            | ControlMessage::Welcome { .. }
+            | ControlMessage::Busy
+            | ControlMessage::Reject { .. }
+            | ControlMessage::Ping { .. }
+            | ControlMessage::Pong { .. }
+            | ControlMessage::KeyframeRequest { .. }
+            | ControlMessage::ReceiverReport(_)
+            | ControlMessage::SenderStats(_)
+            | ControlMessage::Authorizing
+            | ControlMessage::SetClipboardSync { .. }
+            | ControlMessage::Features { .. }
+            | ControlMessage::DisplayList { .. }
+            | ControlMessage::SelectDisplay { .. }
+            | ControlMessage::DisplaySwitched { .. }
+            | ControlMessage::AudioRequest { .. }
+            | ControlMessage::AudioStarted { .. }
+            | ControlMessage::AudioRefused { .. }
+            | ControlMessage::SetSpeakerMute { .. }
+            | ControlMessage::FileOffer { .. }
+            | ControlMessage::FileAnswer { .. }
+            | ControlMessage::FileCancel { .. }
+            | ControlMessage::FileDone { .. }
+            | ControlMessage::FileError { .. }
+            | ControlMessage::FileBrowse { .. }
+            | ControlMessage::FileListing(_)
+            | ControlMessage::FileMkdir { .. }
+            | ControlMessage::FilePull { .. }
+            | ControlMessage::FileOpResult { .. }
+            | ControlMessage::PasswordChallenge { .. }
+            | ControlMessage::PasswordProof { .. }
+            | ControlMessage::StreamReport(_) => encode_control(msg),
+        }
+    }
+    let samples = [
+        ControlMessage::Hello {
+            version: PROTOCOL_VERSION,
+            token: [1; 32],
+            capabilities: Capabilities {
+                codecs: vec![0],
+                max_width: 3840,
+                max_height: 2160,
+            },
+            permission: permission::CONTROL,
+        },
+        ControlMessage::Welcome {
+            version: PROTOCOL_VERSION,
+            display: DisplayInfo {
+                display_id: 0,
+                width: 1920,
+                height: 1080,
+            },
+            codec: 0,
+            width: 1920,
+            height: 1080,
+            granted: permission::CONTROL,
+        },
+        ControlMessage::Busy,
+        ControlMessage::Reject {
+            reason: RejectReason::BadToken,
+        },
+        ControlMessage::Ping { t1: 1 },
+        ControlMessage::Pong {
+            t1: 1,
+            t2: 2,
+            t3: 3,
+        },
+        ControlMessage::KeyframeRequest { after_seq: 4 },
+        ControlMessage::ReceiverReport(ReceiverReport::default()),
+        ControlMessage::SenderStats(SenderStats {
+            target_bitrate_kbps: 8000,
+            encode_us_p50: 1000,
+            queue_us_p50: 500,
+            sent_fps: 60.0,
+            dropped_unsent: 0,
+            uni_open_waits: 0,
+        }),
+        ControlMessage::Authorizing,
+        ControlMessage::SetClipboardSync { enabled: true },
+        ControlMessage::Features { flags: 0 },
+        ControlMessage::DisplayList { displays: vec![] },
+        ControlMessage::SelectDisplay { display_id: 0 },
+        ControlMessage::DisplaySwitched {
+            display_id: 0,
+            width: 1920,
+            height: 1080,
+        },
+        ControlMessage::AudioRequest { on: true },
+        ControlMessage::AudioStarted {
+            format: AudioFormat {
+                codec: AUDIO_CODEC_OPUS,
+                sample_rate: 48_000,
+                channels: 2,
+                frame_ms: 20,
+            },
+        },
+        ControlMessage::AudioRefused {
+            reason: "off".into(),
+        },
+        ControlMessage::SetSpeakerMute {
+            muted: true,
+            restore_on_end: true,
+        },
+        ControlMessage::FileOffer {
+            transfer_id: [1; 16],
+            name: "a.bin".into(),
+            size: 10,
+            sha256: [2; 32],
+            chunk_len: FILE_CHUNK_LEN,
+            streams: FILE_STREAMS,
+        },
+        ControlMessage::FileAnswer {
+            transfer_id: [1; 16],
+            accepted: true,
+            resume_offset: 0,
+            reason: None,
+        },
+        ControlMessage::FileCancel {
+            transfer_id: [1; 16],
+        },
+        ControlMessage::FileDone {
+            transfer_id: [1; 16],
+        },
+        ControlMessage::FileError {
+            transfer_id: [1; 16],
+            reason: FileReject::IoFailed,
+        },
+        ControlMessage::FileBrowse {
+            request_id: 1,
+            path: String::new(),
+        },
+        ControlMessage::FileListing(FileListing {
+            path: String::new(),
+            entries: vec![],
+            truncated: false,
+            error: String::new(),
+        }),
+        ControlMessage::FileMkdir {
+            request_id: 1,
+            path: "dir".into(),
+        },
+        ControlMessage::FilePull {
+            request_id: 1,
+            path: "a".into(),
+        },
+        ControlMessage::FileOpResult {
+            request_id: 1,
+            error: String::new(),
+        },
+        ControlMessage::PasswordChallenge {
+            salt: [1; 16],
+            nonce: [2; 32],
+        },
+        ControlMessage::PasswordProof {
+            client_nonce: [3; 16],
+            proof: [4; 32],
+        },
+        ControlMessage::StreamReport(StreamReport::default()),
+    ];
+    for msg in &samples {
+        let frame = encode_by_match(msg).expect("every ControlMessage variant must encode");
+        assert!(
+            frame.len() - 4 <= CONTROL_MAX_LEN,
+            "control frame exceeds CONTROL_MAX_LEN: {msg:?}"
+        );
+    }
+}
+
+#[test]
+fn frame_header_encode_round_trips_extreme_values() {
+    let h = FrameHeader {
+        seq: u64::MAX,
+        capture_ns: u64::MAX,
+        codec: u8::MAX,
+        flags: u8::MAX,
+        display_id: u8::MAX,
+        width: u16::MAX,
+        height: u16::MAX,
+        payload_len: u32::MAX,
+    };
+    let encoded = h.encode();
+    assert_eq!(FrameHeader::decode(&encoded).unwrap(), h);
+}

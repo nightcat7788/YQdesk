@@ -49,13 +49,14 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
-    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
-    IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
-    METransformDrainComplete, METransformHaveOutput, METransformNeedInput,
-    MF_E_DXGI_VIDEO_DEVICE_LOCKED, MF_E_NO_EVENTS_AVAILABLE, MF_E_NO_MORE_TYPES,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_E_VIDEO_DEVICE_LOCKED,
-    MF_EVENT_FLAG_NO_WAIT, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE,
+    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoGradualIntraRefresh,
+    CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFDXGIDeviceManager,
+    IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, METransformDrainComplete,
+    METransformHaveOutput, METransformNeedInput, MF_E_DXGI_VIDEO_DEVICE_LOCKED,
+    MF_E_NO_EVENTS_AVAILABLE, MF_E_NO_MORE_TYPES, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_E_VIDEO_DEVICE_LOCKED, MF_EVENT_FLAG_NO_WAIT,
+    MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE,
     MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateAttributes, MFCreateDXGIDeviceManager,
     MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
     MFMediaType_Video, MFSTARTUP_LITE, MFSampleExtension_CleanPoint, MFStartup,
@@ -77,7 +78,10 @@ use crate::gpu::{Gpu, create_nv12_texture};
 use crate::gpu_wait::gpu_flush_and_wait;
 use crate::texture::WinTexture;
 use yq_core::clock::monotonic_ns;
-use yq_core::platform::{CapturedFrame, EncodedBytes, Encoder, PlatformError, RateControl};
+use yq_core::platform::{
+    CapturedFrame, EncodedBytes, Encoder, EncoderCapabilities, PlatformError, RateControl,
+    ScaleTier,
+};
 use yq_core::protocol::Codec;
 
 /// Adapter enumeration works through `MFTEnum2` with the
@@ -279,9 +283,17 @@ pub struct MfEncoder {
     transform: IMFTransform,
     events: IMFMediaEventGenerator,
     codec: Codec,
+    /// Negotiated source size; [`Encoder::rebuild_scaled`] always computes
+    /// scaled sizes from these values so successive rebuilds cannot drift.
+    source_width: u16,
+    source_height: u16,
     width: u16,
     height: u16,
     bitrate_kbps: u32,
+    /// Capability declaration read once at construction.
+    caps: EncoderCapabilities,
+    /// Last period accepted by [`Encoder::set_intra_refresh`].
+    intra_refresh_period: Option<u32>,
     /// GOP size the encoder was constructed with; kept so [`Encoder::rebuild_at`]
     /// can reconstruct an identical encoder at a new bitrate.
     gop: u32,
@@ -545,13 +557,30 @@ impl MfEncoder {
                 create_nv12_texture(&gpu.device, w, h, render, misc)?,
             ];
 
+            // Probe gradual intra-refresh once at construction; only a claim
+            // (`IsSupported == S_OK`) — real MFT behaviour stays on the debt list.
+            let intra_refresh = codec_api.as_ref().is_some_and(|api| {
+                api.IsSupported(&CODECAPI_AVEncVideoGradualIntraRefresh)
+                    .is_ok()
+            });
+            let caps = EncoderCapabilities {
+                // Measured: SetValue is accepted and ignored on this MFT.
+                bitrate_honoured: false,
+                scaled_rebuild: true,
+                intra_refresh,
+            };
+
             Ok(Self {
                 transform,
                 events,
                 codec,
+                source_width: width,
+                source_height: height,
                 width,
                 height,
                 bitrate_kbps,
+                caps,
+                intra_refresh_period: None,
                 gop,
                 rate_control,
                 gpu: gpu.clone(),
@@ -1124,6 +1153,51 @@ impl Encoder for MfEncoder {
         *self = rebuilt;
         self.force_next_keyframe = true;
         Ok(())
+    }
+
+    fn rebuild_scaled(&mut self, bitrate_kbps: u32, scale: ScaleTier) -> Result<(), PlatformError> {
+        let (source_width, source_height) = (self.source_width, self.source_height);
+        let (w, h) = scale.scaled(source_width, source_height);
+        let mut rebuilt = Self::with_rate_control(
+            &self.gpu,
+            self.codec,
+            w,
+            h,
+            bitrate_kbps,
+            self.gop,
+            self.rate_control,
+        )?;
+        rebuilt.source_width = source_width;
+        rebuilt.source_height = source_height;
+        rebuilt.force_next_keyframe = true;
+        *self = rebuilt;
+        Ok(())
+    }
+
+    fn set_intra_refresh(&mut self, period: Option<u32>) -> Result<bool, PlatformError> {
+        let Some(api) = &self.codec_api else {
+            return Ok(false);
+        };
+        let value = period.unwrap_or(0);
+        match codec_set_ui4_checked(
+            api,
+            &CODECAPI_AVEncVideoGradualIntraRefresh,
+            value,
+            "gradual intra refresh",
+        ) {
+            Ok(()) => {
+                self.intra_refresh_period = period;
+                Ok(true)
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, period = ?period, "gradual intra refresh refused; degrading");
+                Ok(false)
+            }
+        }
+    }
+
+    fn capabilities(&self) -> EncoderCapabilities {
+        self.caps
     }
 }
 

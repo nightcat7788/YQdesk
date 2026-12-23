@@ -1334,8 +1334,10 @@ async fn stream(
             bitrate_kbps: supervise::capped_bitrate_kbps(opts.bitrate_kbps, session.path_kind()),
             keyframe_interval: 120,
             max_fps: 0,
-            adapt: false,
+            adapt: yq_core::media::send::AdaptMode::Off,
             rebuild_shrinks_frames: true,
+            intra_refresh: false,
+            fec: yq_core::media::fec::FecConfig::default(),
         },
     )
     .map_err(|e| AppError::Startup(format!("发送管线：{e}")))?;
@@ -2279,8 +2281,10 @@ async fn switch_display(
             bitrate_kbps: opts.bitrate_kbps,
             keyframe_interval: 120,
             max_fps: 0,
-            adapt: false,
+            adapt: yq_core::media::send::AdaptMode::Off,
             rebuild_shrinks_frames: true,
+            intra_refresh: false,
+            fec: yq_core::media::fec::FecConfig::default(),
         },
     ) {
         Ok(handle) => handle,
@@ -2968,5 +2972,15 @@ mod tests {
         let second = notice.split_once('\n').expect("通知与等待提示分两行").1;
         assert_eq!(second, WAITING_DETAIL, "第二行必须是普通的等待提示");
         assert_eq!(waiting_detail(false), WAITING_DETAIL);
+    }
+
+    #[test]
+    fn the_sender_config_stays_at_the_step_defaults() {
+        let cfg = SenderConfig::default();
+        assert_eq!(cfg.adapt, yq_core::media::send::AdaptMode::Off);
+        assert!(!cfg.intra_refresh);
+        assert_eq!(cfg.bitrate_kbps, 8000);
+        assert!(cfg.rebuild_shrinks_frames);
+        assert_eq!(cfg.fec, yq_core::media::fec::FecConfig::default());
     }
 }

@@ -59,20 +59,27 @@
 //! encoder objects it owns. This is what makes a panic unwinding through a
 //! dropped handle safe.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, watch};
+use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
 use crate::clock::monotonic_ns;
+use crate::media::adapt::{AdaptConfig, AdaptController, AdaptView, Report as AdaptReport};
 use crate::media::control::{ControlConfig, ControlView, Controller, Report};
+use crate::media::fec::{FecCodec, FecConfig, FecMode, FecReport, RatioController};
 use crate::media::pacer::FramePacer;
+use crate::media::recovery::Recovery;
 use crate::media::slot::LatestSlot;
-use crate::platform::{Capture, CapturedFrame, CodedFrame, Encoder, PlatformError};
-use crate::protocol::{Codec, ControlMessage, FLAG_KEYFRAME, FrameHeader, SenderStats};
+use crate::platform::{Capture, CapturedFrame, CodedFrame, Encoder, PlatformError, ScaleTier};
+use crate::protocol::{
+    Codec, ControlMessage, FEATURE_FEC, FLAG_KEYFRAME, FrameHeader, FramePlan, SenderStats,
+    shards_on_stripe,
+};
 use crate::stats::Samples;
 use crate::transport::controlled::{ControlledSession, SessionError};
 use crate::transport::controller::MAX_PAYLOAD_LEN;
@@ -138,6 +145,35 @@ const MAX_CONSECUTIVE_FAILURES: u32 = 30;
 /// The trailing one-second window the per-second statistics are computed over.
 const WINDOW_NS: u64 = 1_000_000_000;
 
+/// Gradual intra-refresh period enabled during a recovery episode when opted in.
+pub const INTRA_REFRESH_PERIOD: u32 = 60;
+/// Hard upper bound on P-frame holding after a requested keyframe (two 1 s deadlines).
+pub const HOLD_BOUND_NS: u64 = 2_000_000_000;
+/// Floor for the recovery episode's one-shot half-bitrate rebuild (kbps).
+pub const RECOVERY_FLOOR_KBPS: u32 = 500;
+
+/// Adaptation controller mode. `Off` (default) leaves the pipeline unchanged;
+/// `V1` is the existing fps-first controller; `V2` is the bitrate-first
+/// controller ([`crate::media::adapt`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AdaptMode {
+    #[default]
+    Off,
+    V1,
+    V2,
+}
+
+impl From<bool> for AdaptMode {
+    fn from(on: bool) -> Self {
+        if on { Self::V1 } else { Self::Off }
+    }
+}
+
+enum Controllers {
+    V1(Controller),
+    V2(AdaptController),
+}
+
 /// Sender configuration; see [`SenderConfig::default`] for the shipped values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SenderConfig {
@@ -148,15 +184,16 @@ pub struct SenderConfig {
     /// (the design's 120/60/30 levels); `0` — the default — means no cap
     /// and today's behavior.
     pub max_fps: u32,
-    /// Let the adaptation controller set the fps cap and the bitrate target
-    /// from the receiver's reports (`crate::media::control`). Off by
-    /// default: without it the pipeline is the one that existed before the
-    /// controller did.
-    pub adapt: bool,
+    /// Adaptation controller mode (`Off` by default).
+    pub adapt: AdaptMode,
     /// Whether an encoder rebuilt at a lower bitrate makes plain frames
     /// smaller (one that pads does); only then does the controller ever ask
     /// for a rebuild.
     pub rebuild_shrinks_frames: bool,
+    /// Opt-in gradual intra-refresh lever during keyframe-storm recovery.
+    pub intra_refresh: bool,
+    /// Reed-Solomon video shard redundancy configuration (default: Auto, 8 stripes).
+    pub fec: FecConfig,
 }
 
 impl Default for SenderConfig {
@@ -166,8 +203,10 @@ impl Default for SenderConfig {
             bitrate_kbps: 8000,
             keyframe_interval: 120,
             max_fps: 0,
-            adapt: false,
+            adapt: AdaptMode::Off,
             rebuild_shrinks_frames: true,
+            intra_refresh: false,
+            fec: FecConfig::default(),
         }
     }
 }
@@ -221,6 +260,18 @@ pub struct SenderSnapshot {
     /// The adaptation controller's view of the link; all zeros while
     /// `SenderConfig::adapt` is off.
     pub control: ControlView,
+    /// The v2 adaptation controller's view; default while not in `AdaptMode::V2`.
+    pub adapt_view: AdaptView,
+    /// P-frames held back after a requested keyframe during recovery (plan 3A).
+    pub held_frames: u64,
+    /// Recovery episodes entered via keyframe-storm detection (plan 3A).
+    pub recovery_episodes: u32,
+    /// Frames transmitted over FEC shard streams (plan 3B).
+    pub fec_frames: u64,
+    /// Current FEC ratio numerator (over 32).
+    pub fec_ratio_num: u8,
+    /// Cumulative parity shard bytes written (plan 3B).
+    pub fec_parity_bytes: u64,
     /// Frames the capture delivered in the trailing second, as the adapt
     /// task last measured it; `0` while `SenderConfig::adapt` is off.
     pub source_fps: u32,
@@ -245,6 +296,12 @@ impl Default for SenderSnapshot {
             keyframes: 0,
             keyframe_requests: 0,
             control: ControlView::default(),
+            adapt_view: AdaptView::default(),
+            held_frames: 0,
+            recovery_episodes: 0,
+            fec_frames: 0,
+            fec_ratio_num: 0,
+            fec_parity_bytes: 0,
             source_fps: 0,
             running: false,
         }
@@ -291,12 +348,36 @@ struct Pipeline {
     captured_times: Mutex<Vec<u64>>,
     /// The adaptation controller; `None` while `SenderConfig::adapt` is
     /// off. The adapt task steps it, the stats task reads its view.
-    controller: Mutex<Option<Controller>>,
-    /// The bitrate target the adapt task left for the encode thread, and a
-    /// rebuild at a bitrate; each is served before the next frame is
-    /// encoded, and only once.
+    controller: Mutex<Option<Controllers>>,
+    /// The bitrate target the adapt task left for the encode thread, a
+    /// parameterised rebuild request, and an intra-refresh toggle; each is
+    /// served before the next frame is encoded, and only once.
     bitrate_request: Mutex<Option<u32>>,
-    rebuild_request: Mutex<Option<u32>>,
+    rebuild_request: Mutex<Option<(u32, ScaleTier)>>,
+    /// Encoder's answer (`Some(true)` accepted, `Some(false)` refused) to the
+    /// latest rebuild request; consumed by the v2 adapt task.
+    rebuild_answer: Mutex<Option<bool>>,
+    intra_refresh_request: Mutex<Option<Option<u32>>>,
+    /// Capability flags read once from the encoder before spawning its thread.
+    caps_intra_refresh: AtomicBool,
+    /// Recovery P-frame holding state (plan 3A Task 7).
+    requested_key_seq: AtomicU64,
+    hold_ps: AtomicU64,
+    hold_deadline_ns: AtomicU64,
+    hold_episode_held: AtomicU64,
+    stream_report_seen: AtomicBool,
+    stream_last_keyframe_seq: AtomicU64,
+    held_frames: AtomicU64,
+    recovery_episodes: AtomicU32,
+    /// FEC state and codec (plan 3B Task 3).
+    fec_ratio_num: AtomicU8,
+    fec_frames: AtomicU64,
+    fec_parity_bytes: AtomicU64,
+    fec_codec: Arc<FecCodec>,
+    /// Latest cumulative values seen in `StreamReport`, fed into v2.
+    stream_completed_bytes: AtomicU64,
+    stream_late_starved: AtomicU64,
+    stream_parity_bytes: AtomicU64,
     /// The encoder's latest answer to `Encoder::set_bitrate_kbps`.
     bitrate_honoured: AtomicBool,
     /// The source rate as the adapt task last measured it.
@@ -360,12 +441,18 @@ pub fn run_sender<C: Capture + 'static, E: Encoder + 'static>(
     // back to 0), so a configured max_fps is lost until the first cut. No
     // caller combines them today; warn once at pipeline start and change
     // nothing.
-    if cfg.adapt && cfg.max_fps != 0 {
+    if cfg.adapt != AdaptMode::Off && cfg.max_fps != 0 {
         warn!(
             max_fps = cfg.max_fps,
             "SenderConfig sets max_fps together with adapt; the adaptation controller owns the fps cap and overrides max_fps"
         );
     }
+    let enc_caps = encoder.capabilities();
+    let adapt_on = cfg.adapt != AdaptMode::Off;
+    let initial_fec_ratio = match cfg.fec.mode {
+        FecMode::Off | FecMode::Auto => 0,
+        FecMode::Fixed(ratio) => ratio.0,
+    };
     let captured = Arc::new(LatestSlot::new(1));
     let encoded = Arc::new(LatestSlot::new(1));
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -385,10 +472,28 @@ pub fn run_sender<C: Capture + 'static, E: Encoder + 'static>(
         keyframes: 0,
         keyframe_requests: 0,
         control: ControlView::default(),
+        adapt_view: AdaptView::default(),
+        held_frames: 0,
+        recovery_episodes: 0,
+        fec_frames: 0,
+        fec_ratio_num: initial_fec_ratio,
+        fec_parity_bytes: 0,
         source_fps: 0,
         running: true,
     };
     let (snapshot_tx, snapshot_rx) = watch::channel(initial);
+    let controller = match cfg.adapt {
+        AdaptMode::Off => None,
+        AdaptMode::V1 => Some(Controllers::V1(Controller::new(ControlConfig {
+            bitrate_kbps: cfg.bitrate_kbps,
+            bitrate_honoured: false,
+            rebuild_shrinks_frames: cfg.rebuild_shrinks_frames,
+        }))),
+        AdaptMode::V2 => Some(Controllers::V2(AdaptController::new(AdaptConfig {
+            bitrate_kbps: cfg.bitrate_kbps,
+            scaled_rebuild: enc_caps.scaled_rebuild,
+        }))),
+    };
     let pipeline = Arc::new(Pipeline {
         stop_tx,
         snapshot_tx,
@@ -405,16 +510,28 @@ pub fn run_sender<C: Capture + 'static, E: Encoder + 'static>(
         written_frames: AtomicU64::new(0),
         written_bytes: AtomicU64::new(0),
         captured_times: Mutex::new(Vec::new()),
-        controller: Mutex::new(cfg.adapt.then(|| {
-            Controller::new(ControlConfig {
-                bitrate_kbps: cfg.bitrate_kbps,
-                bitrate_honoured: false,
-                rebuild_shrinks_frames: cfg.rebuild_shrinks_frames,
-            })
-        })),
+        controller: Mutex::new(controller),
         bitrate_request: Mutex::new(None),
         rebuild_request: Mutex::new(None),
-        bitrate_honoured: AtomicBool::new(false),
+        rebuild_answer: Mutex::new(None),
+        intra_refresh_request: Mutex::new(None),
+        caps_intra_refresh: AtomicBool::new(enc_caps.intra_refresh),
+        requested_key_seq: AtomicU64::new(u64::MAX),
+        hold_ps: AtomicU64::new(u64::MAX),
+        hold_deadline_ns: AtomicU64::new(0),
+        hold_episode_held: AtomicU64::new(0),
+        stream_report_seen: AtomicBool::new(false),
+        stream_last_keyframe_seq: AtomicU64::new(0),
+        held_frames: AtomicU64::new(0),
+        recovery_episodes: AtomicU32::new(0),
+        fec_ratio_num: AtomicU8::new(initial_fec_ratio),
+        fec_frames: AtomicU64::new(0),
+        fec_parity_bytes: AtomicU64::new(0),
+        fec_codec: Arc::new(FecCodec::new()),
+        stream_completed_bytes: AtomicU64::new(0),
+        stream_late_starved: AtomicU64::new(0),
+        stream_parity_bytes: AtomicU64::new(0),
+        bitrate_honoured: AtomicBool::new(enc_caps.bitrate_honoured),
         source_fps: AtomicU32::new(0),
         write_times: Mutex::new(Vec::new()),
         stage: Mutex::new(Vec::new()),
@@ -428,7 +545,7 @@ pub fn run_sender<C: Capture + 'static, E: Encoder + 'static>(
         let stop_rx = stop_rx.clone();
         std::thread::Builder::new()
             .name("yq-send-capture".into())
-            .spawn(move || capture_loop(capture, captured, pipeline, stop_rx, cfg.adapt))
+            .spawn(move || capture_loop(capture, captured, pipeline, stop_rx, adapt_on))
     };
     let capture_thread = match capture_thread {
         Ok(handle) => Some(handle),
@@ -463,10 +580,11 @@ pub fn run_sender<C: Capture + 'static, E: Encoder + 'static>(
         }
     };
 
-    // Units 3–5: writer, stats, keyframe request.
+    // Units 3–7: writer, stats, keyframe request, optional adapt, optional fec.
     let writer = tokio::spawn(writer_task(
         Arc::clone(&session),
         Arc::clone(&pipeline),
+        cfg.fec,
         stop_rx.clone(),
     ));
     let keyframes = tokio::spawn(keyframe_task(
@@ -474,19 +592,21 @@ pub fn run_sender<C: Capture + 'static, E: Encoder + 'static>(
         Arc::clone(&pipeline),
         stop_rx.clone(),
     ));
-    let adapt = cfg.adapt.then(|| {
+    let adapt = adapt_on.then(|| {
         tokio::spawn(adapt_task(
             Arc::clone(&session),
             Arc::clone(&pipeline),
             stop_rx.clone(),
         ))
     });
-    let stats = tokio::spawn(stats_task(
-        session,
-        Arc::clone(&pipeline),
-        stop_rx,
-        cfg.bitrate_kbps,
-    ));
+    let fec = (cfg.fec.mode == FecMode::Auto).then(|| {
+        tokio::spawn(fec_task(
+            Arc::clone(&session),
+            Arc::clone(&pipeline),
+            stop_rx.clone(),
+        ))
+    });
+    let stats = tokio::spawn(stats_task(session, Arc::clone(&pipeline), stop_rx, cfg));
 
     Ok(SenderHandle {
         snapshot: snapshot_rx,
@@ -498,19 +618,22 @@ pub fn run_sender<C: Capture + 'static, E: Encoder + 'static>(
             stats,
             keyframes,
             adapt,
+            fec,
         }),
     })
 }
 
-/// The join handles of all six units.
+/// The join handles of all units.
 struct Units {
     capture: Option<std::thread::JoinHandle<()>>,
     encode: Option<std::thread::JoinHandle<()>>,
     writer: tokio::task::JoinHandle<()>,
     stats: tokio::task::JoinHandle<()>,
     keyframes: tokio::task::JoinHandle<()>,
-    /// `None` while `SenderConfig::adapt` is off.
+    /// `None` while `SenderConfig::adapt` is `Off`.
     adapt: Option<tokio::task::JoinHandle<()>>,
+    /// `None` while `SenderConfig::fec.mode` is not `Auto`.
+    fec: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// Controls one running sender pipeline.
@@ -584,6 +707,11 @@ impl SenderHandle {
             && let Err(err) = adapt.await
         {
             return Err(format!("adapt task: {err}"));
+        }
+        if let Some(fec) = units.fec
+            && let Err(err) = fec.await
+        {
+            return Err(format!("fec task: {err}"));
         }
         if let Err(err) = units.keyframes.await {
             return Err(format!("keyframe task: {err}"));
@@ -773,15 +901,24 @@ fn encode_loop<E: Encoder>(
 /// request the encoder refuses is not retried: the pipeline goes on at the
 /// bitrate it has.
 fn apply_encoder_requests<E: Encoder>(encoder: &mut E, pipeline: &Pipeline, seq: u64) {
+    if let Some(period) = lock_shared(&pipeline.intra_refresh_request).take()
+        && let Err(err) = encoder.set_intra_refresh(period)
+    {
+        warn!(error = %err, period = ?period, "setting intra refresh failed");
+    }
     let rebuild = lock_shared(&pipeline.rebuild_request).take();
     let bitrate = lock_shared(&pipeline.bitrate_request).take();
     match (rebuild, bitrate) {
-        (Some(kbps), _) => match encoder.rebuild_at(kbps) {
+        (Some((kbps, scale)), _) => match encoder.rebuild_scaled(kbps, scale) {
             Ok(()) => {
                 pipeline.force_key_from.fetch_min(seq, Ordering::Relaxed);
-                debug!(seq, kbps, "the encoder was rebuilt at a new bitrate");
+                *lock_shared(&pipeline.rebuild_answer) = Some(true);
+                debug!(seq, kbps, scale = ?scale, "the encoder was rebuilt");
             }
-            Err(err) => warn!(error = %err, kbps, "rebuilding the encoder failed"),
+            Err(err) => {
+                *lock_shared(&pipeline.rebuild_answer) = Some(false);
+                warn!(error = %err, kbps, scale = ?scale, "rebuilding the encoder failed");
+            }
         },
         (None, Some(kbps)) => match encoder.set_bitrate_kbps(kbps) {
             Ok(honoured) => {
@@ -793,10 +930,12 @@ fn apply_encoder_requests<E: Encoder>(encoder: &mut E, pipeline: &Pipeline, seq:
     }
 }
 
-/// Unit 3: writes one frame per unidirectional stream.
+/// Unit 3: writes one frame per unidirectional stream (or interleaved FEC
+/// shard streams when the peer announced `FEATURE_FEC` and the ratio > 0).
 async fn writer_task(
     session: Arc<ControlledSession>,
     pipeline: Arc<Pipeline>,
+    fec_cfg: FecConfig,
     stop_rx: watch::Receiver<bool>,
 ) {
     let mut consecutive: u32 = 0;
@@ -834,6 +973,63 @@ async fn writer_task(
                 return;
             }
         };
+
+        // Recovery P-frame holding (plan 3A Task 7): after a requested
+        // keyframe leaves, hold P-frames until confirmed or two deadlines pass.
+        let hold_ps = pipeline.hold_ps.load(Ordering::Relaxed);
+        if hold_ps != u64::MAX {
+            let now_ns = monotonic_ns();
+            let deadline = pipeline.hold_deadline_ns.load(Ordering::Relaxed);
+            if !frame.header.is_keyframe() && now_ns < deadline {
+                pipeline.held_frames.fetch_add(1, Ordering::Relaxed);
+                pipeline.hold_episode_held.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            if now_ns >= deadline {
+                pipeline.hold_ps.store(u64::MAX, Ordering::Relaxed);
+                if pipeline.hold_episode_held.swap(0, Ordering::Relaxed) > 0
+                    && !frame.header.is_keyframe()
+                {
+                    pipeline
+                        .force_key_from
+                        .fetch_min(frame.header.seq.saturating_add(1), Ordering::Relaxed);
+                }
+            }
+        }
+
+        // Plan 3B FEC shard branch: taken only when the peer announced
+        // FEATURE_FEC, the effective ratio > 0, and a valid plan exists.
+        let ratio_num = match fec_cfg.mode {
+            FecMode::Off => 0,
+            FecMode::Fixed(ratio) => ratio.0,
+            FecMode::Auto => pipeline.fec_ratio_num.load(Ordering::Relaxed),
+        };
+        if ratio_num > 0
+            && session.peer_features().has(FEATURE_FEC)
+            && let Some(plan) =
+                FramePlan::for_payload(frame.header.payload_len, ratio_num, fec_cfg.stripes)
+        {
+            match write_sharded_frame(&session, &pipeline, &frame, plan).await {
+                ShardWrite::Sent => {
+                    arm_hold_if_requested(&pipeline, &frame.header);
+                    consecutive = 0;
+                    continue;
+                }
+                ShardWrite::Dropped => continue,
+                ShardWrite::Failed(err) => {
+                    consecutive += 1;
+                    last_error = Some(err);
+                    if consecutive >= MAX_CONSECUTIVE_FAILURES {
+                        let last = last_error.as_deref().unwrap_or("no error recorded");
+                        pipeline.give_up(format!(
+                            "writer gave up after {MAX_CONSECUTIVE_FAILURES} consecutive failures; last error: {last}"
+                        ));
+                        return;
+                    }
+                    continue;
+                }
+            }
+        }
 
         // 两段有界的等待（STREAM_OPEN_BOUND / STREAM_WRITE_BOUND）：传输层
         // 接不走的帧按“最新一帧优先”丢掉，写单元绝不在旧帧后面停上几秒
@@ -902,6 +1098,7 @@ async fn writer_task(
                             .written_bytes
                             .fetch_add(u64::from(frame.header.payload_len), Ordering::Relaxed);
                         lock_shared(&pipeline.write_times).push(monotonic_ns());
+                        arm_hold_if_requested(&pipeline, &frame.header);
                         consecutive = 0;
                     }
                     Err(err @ SessionError::Stopped(_)) => {
@@ -942,20 +1139,209 @@ async fn writer_task(
     }
 }
 
-/// Unit 4: summarizes the trailing second, reports it, refreshes the
-/// snapshot, and stops everything when the connection closes.
+enum ShardWrite {
+    Sent,
+    Dropped,
+    Failed(String),
+}
+
+fn arm_hold_if_requested(pipeline: &Pipeline, header: &FrameHeader) {
+    if !header.is_keyframe() {
+        return;
+    }
+    if !pipeline.stream_report_seen.load(Ordering::Relaxed) {
+        return;
+    }
+    let req = pipeline.requested_key_seq.load(Ordering::Relaxed);
+    if req != u64::MAX && header.seq >= req {
+        let _ = pipeline.requested_key_seq.compare_exchange(
+            req,
+            u64::MAX,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        pipeline
+            .hold_ps
+            .store(header.seq.saturating_add(1), Ordering::Relaxed);
+        pipeline.hold_deadline_ns.store(
+            monotonic_ns().saturating_add(HOLD_BOUND_NS),
+            Ordering::Relaxed,
+        );
+        pipeline.hold_episode_held.store(0, Ordering::Relaxed);
+    }
+}
+
+async fn write_sharded_frame(
+    session: &Arc<ControlledSession>,
+    pipeline: &Arc<Pipeline>,
+    frame: &CodedFrame,
+    plan: FramePlan,
+) -> ShardWrite {
+    let k = plan.k as usize;
+    let m = plan.m as usize;
+    let sb = plan.shard_bytes as usize;
+    let payload_len = frame.header.payload_len;
+    let mut shards = vec![vec![0u8; sb]; k + m];
+    for (i, slot) in shards.iter_mut().take(k).enumerate() {
+        let start = i * sb;
+        let end = (start + sb).min(frame.data.len());
+        if start < end {
+            slot[..(end - start)].copy_from_slice(&frame.data[start..end]);
+        }
+    }
+    let codec = Arc::clone(&pipeline.fec_codec);
+    let encoded = tokio::task::spawn_blocking(move || {
+        codec.encode(k, m, &mut shards)?;
+        Ok::<_, crate::media::fec::FecError>(shards)
+    })
+    .await;
+    let Ok(Ok(shards)) = encoded else {
+        return ShardWrite::Failed("fec shard encoding failed".into());
+    };
+
+    let want = plan.stripe_count() as usize;
+    let wait_started = Instant::now();
+    let mut opens = JoinSet::new();
+    for _ in 0..want {
+        let s = Arc::clone(session);
+        let h = frame.header.clone();
+        opens.spawn(async move { s.open_shard_prefix(&h).await });
+    }
+    let mut streams = Vec::with_capacity(want);
+    let open_deadline = tokio::time::Instant::now() + STREAM_OPEN_BOUND;
+    let mut last_err = None;
+    while streams.len() < want {
+        match tokio::time::timeout_at(open_deadline, opens.join_next()).await {
+            Ok(Some(Ok(Ok(stream)))) => streams.push(stream),
+            Ok(Some(Ok(Err(err)))) => last_err = Some(err.to_string()),
+            Ok(Some(Err(join_err))) => last_err = Some(join_err.to_string()),
+            Ok(None) | Err(_) => break,
+        }
+    }
+    opens.abort_all();
+    if wait_started.elapsed() > OPEN_WAIT_THRESHOLD {
+        pipeline.uni_open_waits.fetch_add(1, Ordering::Relaxed);
+    }
+    if streams.is_empty() {
+        pipeline.open_bound_drops.fetch_add(1, Ordering::Relaxed);
+        return if let Some(err) = last_err {
+            ShardWrite::Failed(err)
+        } else {
+            ShardWrite::Dropped
+        };
+    }
+
+    let opened = streams.len() as u8;
+    let write_bound = if frame.header.is_keyframe() {
+        KEYFRAME_STREAM_WRITE_BOUND
+    } else {
+        STREAM_WRITE_BOUND
+    };
+    let write_result = tokio::time::timeout(write_bound, async {
+        let mut stripe_indices = Vec::with_capacity(streams.len());
+        for (i, stream) in streams.iter_mut().enumerate() {
+            let shard_header = plan.header(i as u8, opened, payload_len);
+            ControlledSession::write_shard_header(stream, &shard_header).await?;
+            stripe_indices.push(shards_on_stripe(plan.total_shards(), opened, i as u8));
+        }
+        let max_rounds = stripe_indices.iter().map(Vec::len).max().unwrap_or(0);
+        for round in 0..max_rounds {
+            for (i, stream) in streams.iter_mut().enumerate() {
+                let Some(&shard_idx) = stripe_indices[i].get(round) else {
+                    continue;
+                };
+                let slice_len = if shard_idx + 1 == k {
+                    plan.header(i as u8, opened, payload_len).last_bytes as usize
+                } else {
+                    sb
+                };
+                stream
+                    .write_all(&shards[shard_idx][..slice_len])
+                    .await
+                    .map_err(|e| match e {
+                        iroh::endpoint::WriteError::Stopped(code) => SessionError::Stopped(code),
+                        other => SessionError::Write(other.to_string()),
+                    })?;
+            }
+        }
+        Ok::<(), SessionError>(())
+    })
+    .await;
+
+    match write_result {
+        Ok(Ok(())) => {
+            for mut stream in streams {
+                let _ = stream.finish();
+            }
+            let parity = plan.parity_bytes();
+            pipeline
+                .last_seq_sent
+                .store(frame.header.seq, Ordering::Relaxed);
+            pipeline.written_frames.fetch_add(1, Ordering::Relaxed);
+            pipeline
+                .written_bytes
+                .fetch_add(u64::from(payload_len) + parity, Ordering::Relaxed);
+            pipeline.fec_frames.fetch_add(1, Ordering::Relaxed);
+            pipeline
+                .fec_parity_bytes
+                .fetch_add(parity, Ordering::Relaxed);
+            lock_shared(&pipeline.write_times).push(monotonic_ns());
+            ShardWrite::Sent
+        }
+        Ok(Err(SessionError::Stopped(_))) => {
+            pipeline.stopped_writes.fetch_add(1, Ordering::Relaxed);
+            ShardWrite::Dropped
+        }
+        Ok(Err(err)) => {
+            warn!(error = %err, seq = frame.header.seq, "writing a sharded frame failed");
+            ShardWrite::Failed(err.to_string())
+        }
+        Err(_) => {
+            pipeline.write_bound_drops.fetch_add(1, Ordering::Relaxed);
+            ShardWrite::Dropped
+        }
+    }
+}
+
+/// Unit 4: summarizes the trailing second, reports it, drives recovery
+/// episodes, refreshes the snapshot, and stops everything when the connection closes.
 async fn stats_task(
     session: Arc<ControlledSession>,
     pipeline: Arc<Pipeline>,
     mut stop_rx: watch::Receiver<bool>,
-    bitrate_kbps: u32,
+    cfg: SenderConfig,
 ) {
     let mut ticker = tokio::time::interval(STATS_INTERVAL);
+    let mut control = session.subscribe_control();
+    let mut control_open = true;
+    let mut recovery = Recovery::new();
     let mut closed = false;
     let mut stopping = false;
     while !closed && !stopping {
         tokio::select! {
             _ = ticker.tick() => {}
+            msg = control.recv(), if control_open => {
+                match msg {
+                    Ok(ControlMessage::StreamReport(sr)) => {
+                        pipeline.stream_report_seen.store(true, Ordering::Relaxed);
+                        pipeline.stream_completed_bytes.store(sr.completed_bytes, Ordering::Relaxed);
+                        pipeline.stream_late_starved.store(sr.late_starved, Ordering::Relaxed);
+                        pipeline.stream_parity_bytes.store(sr.parity_bytes, Ordering::Relaxed);
+                        pipeline.stream_last_keyframe_seq.store(sr.last_keyframe_seq, Ordering::Relaxed);
+                        let hold_ps = pipeline.hold_ps.load(Ordering::Relaxed);
+                        if hold_ps != u64::MAX && sr.last_keyframe_seq >= hold_ps.saturating_sub(1) {
+                            pipeline.hold_ps.store(u64::MAX, Ordering::Relaxed);
+                            if pipeline.hold_episode_held.swap(0, Ordering::Relaxed) > 0 {
+                                let last = pipeline.last_seq_sent.load(Ordering::Relaxed);
+                                pipeline.force_key_from.fetch_min(last.saturating_add(1), Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => control_open = false,
+                }
+                continue;
+            }
             _ = session.wait_closed(), if !closed => {
                 closed = true;
                 // 连接一关，所有单元都要停下来
@@ -967,6 +1353,35 @@ async fn stats_task(
         }
 
         let now_ns = monotonic_ns();
+        let was_active = recovery.is_active();
+        let is_active = recovery.step(now_ns, pipeline.keyframe_requests.load(Ordering::Relaxed));
+        if !was_active && is_active {
+            pipeline.recovery_episodes.fetch_add(1, Ordering::Relaxed);
+            if cfg.intra_refresh && pipeline.caps_intra_refresh.load(Ordering::Relaxed) {
+                *lock_shared(&pipeline.intra_refresh_request) = Some(Some(INTRA_REFRESH_PERIOD));
+            }
+            let mut controller = lock_shared(&pipeline.controller);
+            match controller.as_mut() {
+                Some(Controllers::V2(v2)) => {
+                    let cur = v2.decision_now().bitrate_kbps;
+                    let target = (cur / 2).max(RECOVERY_FLOOR_KBPS);
+                    v2.recovery_cut(now_ns, target);
+                    let d = v2.decision_now();
+                    *lock_shared(&pipeline.rebuild_request) = Some((d.bitrate_kbps, d.scale));
+                }
+                Some(Controllers::V1(_)) | None => {
+                    let target = (cfg.bitrate_kbps / 2).max(RECOVERY_FLOOR_KBPS);
+                    *lock_shared(&pipeline.rebuild_request) = Some((target, ScaleTier::Full));
+                }
+            }
+        } else if was_active
+            && !is_active
+            && cfg.intra_refresh
+            && pipeline.caps_intra_refresh.load(Ordering::Relaxed)
+        {
+            *lock_shared(&pipeline.intra_refresh_request) = Some(None);
+        }
+
         // p50 用 crate 里现成的 Samples（线性插值百分位）计算；窗口里没有
         // 样本就是 0。字段单位保持微秒。
         let (encode_us_p50, queue_us_p50) = {
@@ -988,12 +1403,25 @@ async fn stats_task(
             times.retain(|t| now_ns.saturating_sub(*t) <= WINDOW_NS);
             times.len() as f32
         };
-        let (control, target_bitrate_kbps) = {
+        let (control, adapt_view, target_bitrate_kbps) = {
             let controller = lock_shared(&pipeline.controller);
             match controller.as_ref() {
                 // 自适应关着时目标就是配置的码率；开着时随控制器
-                None => (ControlView::default(), bitrate_kbps),
-                Some(controller) => (controller.view(), controller.decision_now().bitrate_kbps),
+                None => (
+                    ControlView::default(),
+                    AdaptView::default(),
+                    cfg.bitrate_kbps,
+                ),
+                Some(Controllers::V1(c)) => (
+                    c.view(),
+                    AdaptView::default(),
+                    c.decision_now().bitrate_kbps,
+                ),
+                Some(Controllers::V2(c)) => (
+                    ControlView::default(),
+                    c.view(),
+                    c.decision_now().bitrate_kbps,
+                ),
             }
         };
         let stats = SenderStats {
@@ -1019,6 +1447,12 @@ async fn stats_task(
             keyframes: pipeline.keyframes.load(Ordering::Relaxed),
             keyframe_requests: pipeline.keyframe_requests.load(Ordering::Relaxed),
             control,
+            adapt_view,
+            held_frames: pipeline.held_frames.load(Ordering::Relaxed),
+            recovery_episodes: pipeline.recovery_episodes.load(Ordering::Relaxed),
+            fec_frames: pipeline.fec_frames.load(Ordering::Relaxed),
+            fec_ratio_num: pipeline.fec_ratio_num.load(Ordering::Relaxed),
+            fec_parity_bytes: pipeline.fec_parity_bytes.load(Ordering::Relaxed),
             source_fps: pipeline.source_fps.load(Ordering::Relaxed),
             running: !closed && !stopping,
         });
@@ -1040,10 +1474,10 @@ async fn keyframe_task(
         };
         match message {
             Ok(ControlMessage::KeyframeRequest { after_seq }) => {
+                let target = after_seq.saturating_add(1);
                 debug!(after_seq, "the controller asked for a keyframe");
-                pipeline
-                    .force_key_from
-                    .store(after_seq.saturating_add(1), Ordering::Relaxed);
+                pipeline.force_key_from.store(target, Ordering::Relaxed);
+                pipeline.requested_key_seq.store(target, Ordering::Relaxed);
                 pipeline.keyframe_requests.fetch_add(1, Ordering::Relaxed);
             }
             Ok(_) => {}
@@ -1056,24 +1490,18 @@ async fn keyframe_task(
     }
 }
 
-/// Unit 6: steps the adaptation controller on every receiver report and
-/// applies its decision. The receiver's counters in a report were made half
-/// a round trip before it arrives; the sender's own are read as it does —
-/// the controller allows for the frames on the wire.
+/// Unit 6: steps the adaptation controller (v1 or v2) on every receiver report
+/// and applies its decision.
 async fn adapt_task(
     session: Arc<ControlledSession>,
     pipeline: Arc<Pipeline>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
     let mut control = session.subscribe_control();
-    // The bitrate the encoder was last asked for. Nothing yet: the first
-    // report asks for the construction bitrate once, which is how the
-    // controller learns whether this encoder follows requests at all.
     let mut asked_kbps: Option<u32> = None;
     loop {
         let message = tokio::select! {
             received = control.recv() => received,
-            // Any change is stop (the flag only goes false → true).
             _ = stop_rx.changed() => return,
         };
         let report = match message {
@@ -1083,40 +1511,189 @@ async fn adapt_task(
                 warn!(missed, "the adapt task fell behind the control stream");
                 continue;
             }
-            // Closed: the session is gone; the stats task stops the rest.
             Err(_) => return,
         };
+        let now_ns = monotonic_ns();
         let source_fps = {
             let mut times = lock_shared(&pipeline.captured_times);
-            let now_ns = monotonic_ns();
             times.retain(|at| now_ns.saturating_sub(*at) <= WINDOW_NS);
             times.len() as u32
         };
         pipeline.source_fps.store(source_fps, Ordering::Relaxed);
-        let input = Report {
-            now_ns: monotonic_ns(),
-            written: pipeline.written_frames.load(Ordering::Relaxed),
-            written_bytes: pipeline.written_bytes.load(Ordering::Relaxed),
-            received: report.received,
-            keyframe_requests: pipeline.keyframe_requests.load(Ordering::Relaxed),
-            rtt_ns: session.rtt().map_or(0, |rtt| rtt.as_nanos() as u64),
-            source_fps,
-        };
-        let decision = {
-            let mut controller = lock_shared(&pipeline.controller);
-            let Some(controller) = controller.as_mut() else {
-                return;
-            };
-            controller.set_bitrate_honoured(pipeline.bitrate_honoured.load(Ordering::Relaxed));
-            controller.step(&input)
-        };
-        pipeline.set_fps_cap(decision.fps_cap);
-        if asked_kbps != Some(decision.bitrate_kbps) {
-            asked_kbps = Some(decision.bitrate_kbps);
-            *lock_shared(&pipeline.bitrate_request) = Some(decision.bitrate_kbps);
+        let written = pipeline.written_frames.load(Ordering::Relaxed);
+        let written_bytes = pipeline.written_bytes.load(Ordering::Relaxed);
+        let keyframe_requests = pipeline.keyframe_requests.load(Ordering::Relaxed);
+        let rtt_ns = session.rtt().map_or(0, |rtt| rtt.as_nanos() as u64);
+        let answer = lock_shared(&pipeline.rebuild_answer).take();
+
+        enum StepOut {
+            V1 {
+                bitrate_kbps: u32,
+                fps_cap: u32,
+                rebuild: bool,
+            },
+            V2 {
+                bitrate_kbps: u32,
+                fps_cap: u32,
+                rebuild: bool,
+                scale: ScaleTier,
+            },
         }
-        if decision.rebuild {
-            *lock_shared(&pipeline.rebuild_request) = Some(decision.bitrate_kbps);
+        let step_out = {
+            let mut controller = lock_shared(&pipeline.controller);
+            match controller.as_mut() {
+                None => return,
+                Some(Controllers::V1(v1)) => {
+                    v1.set_bitrate_honoured(pipeline.bitrate_honoured.load(Ordering::Relaxed));
+                    let d = v1.step(&Report {
+                        now_ns,
+                        written,
+                        written_bytes,
+                        received: report.received,
+                        keyframe_requests,
+                        rtt_ns,
+                        source_fps,
+                    });
+                    StepOut::V1 {
+                        bitrate_kbps: d.bitrate_kbps,
+                        fps_cap: d.fps_cap,
+                        rebuild: d.rebuild,
+                    }
+                }
+                Some(Controllers::V2(v2)) => {
+                    if let Some(done) = answer {
+                        v2.on_encoder_answer(now_ns, done);
+                    }
+                    let d = v2.step(&AdaptReport {
+                        now_ns,
+                        written,
+                        written_bytes,
+                        received: report.received,
+                        completed_bytes: pipeline.stream_completed_bytes.load(Ordering::Relaxed),
+                        late_starved: pipeline.stream_late_starved.load(Ordering::Relaxed),
+                        parity_bytes: pipeline.stream_parity_bytes.load(Ordering::Relaxed),
+                        keyframe_requests,
+                        rtt_ns,
+                        source_fps,
+                    });
+                    StepOut::V2 {
+                        bitrate_kbps: d.bitrate_kbps,
+                        fps_cap: d.fps_cap,
+                        rebuild: d.rebuild,
+                        scale: d.scale,
+                    }
+                }
+            }
+        };
+        match step_out {
+            StepOut::V1 {
+                bitrate_kbps,
+                fps_cap,
+                rebuild,
+            } => {
+                pipeline.set_fps_cap(fps_cap);
+                if asked_kbps != Some(bitrate_kbps) {
+                    asked_kbps = Some(bitrate_kbps);
+                    *lock_shared(&pipeline.bitrate_request) = Some(bitrate_kbps);
+                }
+                if rebuild {
+                    *lock_shared(&pipeline.rebuild_request) = Some((bitrate_kbps, ScaleTier::Full));
+                }
+            }
+            StepOut::V2 {
+                bitrate_kbps,
+                fps_cap,
+                rebuild,
+                scale,
+            } => {
+                pipeline.set_fps_cap(fps_cap);
+                if asked_kbps != Some(bitrate_kbps) {
+                    asked_kbps = Some(bitrate_kbps);
+                    *lock_shared(&pipeline.bitrate_request) = Some(bitrate_kbps);
+                }
+                if rebuild {
+                    *lock_shared(&pipeline.rebuild_request) = Some((bitrate_kbps, scale));
+                }
+            }
+        }
+    }
+}
+
+/// Unit 7 (plan 3B, only when `FecMode::Auto`): steps the FEC ratio controller
+/// from `StreamReport` holes/recoveries and current backlog.
+async fn fec_task(
+    session: Arc<ControlledSession>,
+    pipeline: Arc<Pipeline>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let mut control = session.subscribe_control();
+    let mut ratio = RatioController::new();
+    let mut last_holed = 0u64;
+    let mut last_recovered = 0u64;
+    let mut last_starved = 0u64;
+    let mut last_open_drops = 0u64;
+    let mut last_write_drops = 0u64;
+    let mut last_dropped_unsent = 0u64;
+    let mut last_held = 0u64;
+    let mut last_received = 0u64;
+    loop {
+        let message = tokio::select! {
+            received = control.recv() => received,
+            _ = stop_rx.changed() => return,
+        };
+        match message {
+            Ok(ControlMessage::ReceiverReport(rr)) => {
+                last_received = rr.received;
+            }
+            Ok(ControlMessage::StreamReport(sr)) => {
+                let late_holed_delta = sr.late_holed.saturating_sub(last_holed);
+                let fec_recovered_delta = sr.fec_recovered.saturating_sub(last_recovered);
+                let starved_delta = sr.late_starved.saturating_sub(last_starved);
+                last_holed = sr.late_holed;
+                last_recovered = sr.fec_recovered;
+                last_starved = sr.late_starved;
+                let open_drops = pipeline.open_bound_drops.load(Ordering::Relaxed);
+                let write_drops = pipeline.write_bound_drops.load(Ordering::Relaxed);
+                let dropped_unsent = pipeline.encoded.evicted();
+                let held = pipeline.held_frames.load(Ordering::Relaxed);
+                let congested = starved_delta > 0
+                    || open_drops > last_open_drops
+                    || write_drops > last_write_drops
+                    || dropped_unsent > last_dropped_unsent
+                    || held > last_held;
+                last_open_drops = open_drops;
+                last_write_drops = write_drops;
+                last_dropped_unsent = dropped_unsent;
+                last_held = held;
+                let mut backlog_frames = {
+                    let ctrl = lock_shared(&pipeline.controller);
+                    match ctrl.as_ref() {
+                        Some(Controllers::V1(c)) => c.view().queue_frames.max(0.0) as u64,
+                        Some(Controllers::V2(c)) => c.view().queue_frames.max(0.0) as u64,
+                        None => pipeline
+                            .written_frames
+                            .load(Ordering::Relaxed)
+                            .saturating_sub(last_received),
+                    }
+                };
+                if congested {
+                    // Drops, starvation, or P-frame holding hide true queue depth from written-received.
+                    backlog_frames = backlog_frames.max(3);
+                }
+                let next = ratio.step(&FecReport {
+                    now_ns: monotonic_ns(),
+                    late_holed_delta,
+                    fec_recovered_delta,
+                    backlog_frames,
+                    report_seen: true,
+                });
+                pipeline.fec_ratio_num.store(next.0, Ordering::Relaxed);
+            }
+            Ok(_) => {}
+            Err(RecvError::Lagged(missed)) => {
+                warn!(missed, "the fec task fell behind the control stream");
+            }
+            Err(_) => return,
         }
     }
 }

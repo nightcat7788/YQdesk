@@ -1,0 +1,291 @@
+//! Integration tests for recovery episodes and P-frame holding (plan 3A Task 7).
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use yq_core::clock::monotonic_ns;
+use yq_core::media::send::{
+    HOLD_BOUND_NS, INTRA_REFRESH_PERIOD, RECOVERY_FLOOR_KBPS, SenderConfig, run_sender,
+};
+use yq_core::platform::{
+    CapturedFrame, EncodedBytes, Encoder, EncoderCapabilities, PlatformError, ScaleTier,
+};
+use yq_core::protocol::{Codec, ControlMessage, StreamReport};
+use yq_core::testutil::{FakeCapture, connected_pair};
+
+#[derive(Default)]
+struct EncLedger {
+    rebuilds: Vec<(u32, ScaleTier)>,
+    intra_refresh: Vec<Option<u32>>,
+}
+
+struct RecordingIrEncoder {
+    caps: EncoderCapabilities,
+    ledger: Arc<Mutex<EncLedger>>,
+}
+
+impl Encoder for RecordingIrEncoder {
+    fn encode(
+        &mut self,
+        frame: CapturedFrame,
+        force_keyframe: bool,
+    ) -> Result<EncodedBytes, PlatformError> {
+        Ok(EncodedBytes {
+            width: frame.display.width,
+            height: frame.display.height,
+            keyframe: force_keyframe,
+            codec: Codec::H264,
+            data: vec![1u8; 2048],
+            encode_done_ns: monotonic_ns(),
+        })
+    }
+
+    fn rebuild_scaled(&mut self, bitrate_kbps: u32, scale: ScaleTier) -> Result<(), PlatformError> {
+        self.ledger
+            .lock()
+            .unwrap()
+            .rebuilds
+            .push((bitrate_kbps, scale));
+        Ok(())
+    }
+
+    fn set_intra_refresh(&mut self, period: Option<u32>) -> Result<bool, PlatformError> {
+        self.ledger.lock().unwrap().intra_refresh.push(period);
+        Ok(self.caps.intra_refresh)
+    }
+
+    fn capabilities(&self) -> EncoderCapabilities {
+        self.caps
+    }
+}
+
+#[tokio::test]
+async fn a_keyframe_storm_rebuilds_once_at_half_the_constructed_bitrate() {
+    let (remote, session) = connected_pair().await;
+    let (capture, control) = FakeCapture::new(1920, 1080);
+    let ledger = Arc::new(Mutex::new(EncLedger::default()));
+    let sender = run_sender(
+        remote,
+        capture,
+        RecordingIrEncoder {
+            caps: EncoderCapabilities {
+                bitrate_honoured: false,
+                scaled_rebuild: true,
+                intra_refresh: true,
+            },
+            ledger: Arc::clone(&ledger),
+        },
+        SenderConfig {
+            bitrate_kbps: 4000,
+            ..SenderConfig::default()
+        },
+    )
+    .unwrap();
+    for i in 0..3u64 {
+        session
+            .send_control(ControlMessage::KeyframeRequest { after_seq: i })
+            .await
+            .unwrap();
+    }
+    let end = tokio::time::Instant::now() + Duration::from_millis(600);
+    while tokio::time::Instant::now() < end {
+        control.push_frame();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let snap = sender.snapshot.borrow().clone();
+    sender.stop();
+    let _ = sender.join().await;
+    let guard = ledger.lock().unwrap();
+    assert_eq!(snap.recovery_episodes, 1);
+    assert_eq!(
+        guard.rebuilds,
+        vec![((4000 / 2).max(RECOVERY_FLOOR_KBPS), ScaleTier::Full)]
+    );
+    assert!(
+        guard.intra_refresh.is_empty(),
+        "intra_refresh defaults off; lever must not fire"
+    );
+}
+
+#[tokio::test]
+async fn the_intra_refresh_lever_follows_the_config_and_the_episode() {
+    let (remote, session) = connected_pair().await;
+    let (capture, control) = FakeCapture::new(1920, 1080);
+    let ledger = Arc::new(Mutex::new(EncLedger::default()));
+    let sender = run_sender(
+        remote,
+        capture,
+        RecordingIrEncoder {
+            caps: EncoderCapabilities {
+                bitrate_honoured: false,
+                scaled_rebuild: true,
+                intra_refresh: true,
+            },
+            ledger: Arc::clone(&ledger),
+        },
+        SenderConfig {
+            intra_refresh: true,
+            ..SenderConfig::default()
+        },
+    )
+    .unwrap();
+    for i in 0..3u64 {
+        session
+            .send_control(ControlMessage::KeyframeRequest { after_seq: i })
+            .await
+            .unwrap();
+    }
+    let end = tokio::time::Instant::now() + Duration::from_millis(2600);
+    while tokio::time::Instant::now() < end {
+        control.push_frame();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    sender.stop();
+    let _ = sender.join().await;
+    let ir = ledger.lock().unwrap().intra_refresh.clone();
+    assert_eq!(ir.first(), Some(&Some(INTRA_REFRESH_PERIOD)));
+    assert_eq!(ir.last(), Some(&None));
+}
+
+#[tokio::test]
+async fn an_old_receiver_is_never_held() {
+    let (remote, session) = connected_pair().await;
+    let (capture, control) = FakeCapture::new(1920, 1080);
+    let ledger = Arc::new(Mutex::new(EncLedger::default()));
+    let sender = run_sender(
+        remote,
+        capture,
+        RecordingIrEncoder {
+            caps: EncoderCapabilities::default(),
+            ledger,
+        },
+        SenderConfig::default(),
+    )
+    .unwrap();
+    for i in 0..3u64 {
+        session
+            .send_control(ControlMessage::KeyframeRequest { after_seq: i })
+            .await
+            .unwrap();
+    }
+    let end = tokio::time::Instant::now() + Duration::from_millis(600);
+    while tokio::time::Instant::now() < end {
+        control.push_frame();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let snap = sender.snapshot.borrow().clone();
+    sender.stop();
+    let _ = sender.join().await;
+    assert_eq!(snap.held_frames, 0);
+}
+
+#[tokio::test]
+async fn p_frames_are_held_until_stream_report_confirms_then_release_cleanly() {
+    let (remote, session) = connected_pair().await;
+    let (capture, control) = FakeCapture::new(1920, 1080);
+    let ledger = Arc::new(Mutex::new(EncLedger::default()));
+    let sender = run_sender(
+        remote,
+        capture,
+        RecordingIrEncoder {
+            caps: EncoderCapabilities::default(),
+            ledger,
+        },
+        SenderConfig::default(),
+    )
+    .unwrap();
+    // Arm StreamReport awareness first.
+    session
+        .send_control(ControlMessage::StreamReport(StreamReport {
+            completed_bytes: 1,
+            ..StreamReport::default()
+        }))
+        .await
+        .unwrap();
+    // Request a keyframe after seq 0.
+    session
+        .send_control(ControlMessage::KeyframeRequest { after_seq: 0 })
+        .await
+        .unwrap();
+    let hold_end = tokio::time::Instant::now() + Duration::from_millis(450);
+    while tokio::time::Instant::now() < hold_end {
+        control.push_frame();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let held_during = sender.snapshot.borrow().held_frames;
+    assert!(
+        held_during >= 1,
+        "expected P-frames to be held until confirm"
+    );
+    // Confirm a newer keyframe decoded -> release hold and stop growing.
+    session
+        .send_control(ControlMessage::StreamReport(StreamReport {
+            completed_bytes: 4096,
+            last_keyframe_seq: 100,
+            ..StreamReport::default()
+        }))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let held_at_release = sender.snapshot.borrow().held_frames;
+    let post_end = tokio::time::Instant::now() + Duration::from_millis(400);
+    while tokio::time::Instant::now() < post_end {
+        control.push_frame();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let held_after = sender.snapshot.borrow().held_frames;
+    sender.stop();
+    let _ = sender.join().await;
+    assert_eq!(
+        held_after, held_at_release,
+        "confirmed hold must not re-arm"
+    );
+}
+
+#[tokio::test]
+async fn a_hold_never_outlives_two_keyframe_deadlines() {
+    let (remote, session) = connected_pair().await;
+    let (capture, control) = FakeCapture::new(1920, 1080);
+    let ledger = Arc::new(Mutex::new(EncLedger::default()));
+    let sender = run_sender(
+        remote,
+        capture,
+        RecordingIrEncoder {
+            caps: EncoderCapabilities::default(),
+            ledger,
+        },
+        SenderConfig::default(),
+    )
+    .unwrap();
+    session
+        .send_control(ControlMessage::StreamReport(StreamReport {
+            completed_bytes: 1,
+            ..StreamReport::default()
+        }))
+        .await
+        .unwrap();
+    session
+        .send_control(ControlMessage::KeyframeRequest { after_seq: 0 })
+        .await
+        .unwrap();
+    let bound = Duration::from_nanos(HOLD_BOUND_NS) + Duration::from_millis(700);
+    let end = tokio::time::Instant::now() + bound;
+    let mut seq_before_expire = 0u64;
+    let mut captured_mid = false;
+    while tokio::time::Instant::now() < end {
+        control.push_frame();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        if !captured_mid && sender.snapshot.borrow().held_frames >= 2 {
+            seq_before_expire = sender.snapshot.borrow().last_seq_sent;
+            captured_mid = true;
+        }
+    }
+    let seq_after = sender.snapshot.borrow().last_seq_sent;
+    sender.stop();
+    let _ = sender.join().await;
+    assert!(captured_mid, "hold should have engaged");
+    assert!(
+        seq_after > seq_before_expire,
+        "frames must flow again after hold bound expires: {seq_before_expire} -> {seq_after}"
+    );
+}

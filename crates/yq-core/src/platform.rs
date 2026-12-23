@@ -153,6 +153,37 @@ pub trait Encoder: Send {
             "this encoder cannot be rebuilt at a new bitrate".into(),
         ))
     }
+
+    /// The parameterised rebuild: reopens the encoder at `bitrate_kbps` on
+    /// the size `scale` scales the stream's size to; the next frame is a
+    /// keyframe (inheriting [`Encoder::rebuild_at`]'s contract). The scaled
+    /// size is always computed from the size the stream was first negotiated
+    /// at, never multiplied on the current one, so successive scaled
+    /// rebuilds cannot compound. The default delegates `Full` to
+    /// [`Encoder::rebuild_at`] and refuses every other tier.
+    fn rebuild_scaled(&mut self, bitrate_kbps: u32, scale: ScaleTier) -> Result<(), PlatformError> {
+        match scale {
+            ScaleTier::Full => self.rebuild_at(bitrate_kbps),
+            other => Err(PlatformError::Unsupported(format!(
+                "this encoder cannot rebuild at scale tier {other:?}"
+            ))),
+        }
+    }
+
+    /// Gradual intra refresh: `Some(period)` enables it with a full-frame
+    /// refresh spread over every `period` frames, `None` turns it off.
+    /// `Ok(true)`: accepted. `Ok(false)`: the encoder does not provide it or
+    /// refused it - a degradation the caller adapts to, not an error.
+    fn set_intra_refresh(&mut self, _period: Option<u32>) -> Result<bool, PlatformError> {
+        Ok(false)
+    }
+
+    /// The capability report, read once at construction; the default claims
+    /// nothing, so a caller that believes it falls back to "bitrate changes
+    /// only" behaviour for any encoder that does not override it.
+    fn capabilities(&self) -> EncoderCapabilities {
+        EncoderCapabilities::default()
+    }
 }
 
 /// Turns [`CodedFrame`]s back into textures; `Ok(None)` while buffering.
@@ -241,6 +272,62 @@ impl<T: Clipboard + ?Sized> Clipboard for Box<T> {
     }
 }
 
+/// The output scaling tier (design 7.4: original, 0.85, 0.66, 0.5). The v2
+/// adaptation's resolution tiers and [`Encoder::rebuild_scaled`] share this
+/// one type, so a tier chosen by the controller is exactly the tier the
+/// encoder rebuilds at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScaleTier {
+    /// The negotiated size, unscaled.
+    #[default]
+    Full,
+    /// 85 % of the negotiated size, per side.
+    S85,
+    /// 66 % of the negotiated size, per side.
+    S66,
+    /// Half the negotiated size, per side.
+    S50,
+}
+
+impl ScaleTier {
+    /// The per-side scale factor: 1.0, 0.85, 0.66, 0.5.
+    pub fn factor(self) -> f32 {
+        match self {
+            ScaleTier::Full => 1.0,
+            ScaleTier::S85 => 0.85,
+            ScaleTier::S66 => 0.66,
+            ScaleTier::S50 => 0.5,
+        }
+    }
+
+    /// The scaled `(width, height)`: `floor(w x factor)` floored to the next
+    /// even value, each clamped at 2. Even dimensions are what the 4:2:0
+    /// chroma format needs; flooring to even keeps one tier's answer
+    /// deterministic for a given size, so successive scaled rebuilds cannot
+    /// drift.
+    pub fn scaled(self, width: u16, height: u16) -> (u16, u16) {
+        let shrink = |v: u16| -> u16 {
+            let scaled = (f32::from(v) * self.factor()).floor();
+            ((scaled as u16) & !1).max(2)
+        };
+        (shrink(width), shrink(height))
+    }
+}
+
+/// The encoder's capability report, read once at construction. It is only a
+/// declaration: `intra_refresh` is the encoder's own `IsSupported` answer,
+/// whether the knob really changes the stream stays on the debt list until
+/// it is measured on real hardware.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EncoderCapabilities {
+    /// Requests through [`Encoder::set_bitrate_kbps`] are really followed.
+    pub bitrate_honoured: bool,
+    /// [`Encoder::rebuild_scaled`] holds at the non-Full tiers too.
+    pub scaled_rebuild: bool,
+    /// The encoder claims to provide gradual intra refresh.
+    pub intra_refresh: bool,
+}
+
 /// One capture period of decoded system audio: s16 interleaved samples, with
 /// the capture timestamp on the controlled machine's `monotonic_ns` timeline.
 pub struct AudioChunk {
@@ -324,6 +411,71 @@ mod tests {
         assert!(
             matches!(err, PlatformError::Unsupported(_)),
             "the default rebuild must be Unsupported, got: {err}"
+        );
+    }
+
+    #[test]
+    fn scaled_sizes_floor_to_even_and_clamp_at_two() {
+        // 1080p across the four tiers (design 7.4: original, 0.85, 0.66,
+        // 0.5); 1920 x 0.66 floors to 1267, which floors to the even 1266.
+        assert_eq!(ScaleTier::Full.scaled(1920, 1080), (1920, 1080));
+        assert_eq!(ScaleTier::S85.scaled(1920, 1080), (1632, 918));
+        assert_eq!(ScaleTier::S66.scaled(1920, 1080), (1266, 712));
+        assert_eq!(ScaleTier::S50.scaled(1920, 1080), (960, 540));
+        // 3 x 0.5 floors to 1, floors to the even 0, clamps at 2: the 4:2:0
+        // chroma format needs even dimensions of at least 2.
+        assert_eq!(ScaleTier::S50.scaled(3, 3), (2, 2));
+    }
+
+    #[test]
+    fn the_default_encoder_claims_nothing_and_refuses_scaled_rebuilds() {
+        let mut enc = MinimalEncoder;
+        let caps = enc.capabilities();
+        assert!(
+            !caps.bitrate_honoured && !caps.scaled_rebuild && !caps.intra_refresh,
+            "the default capability report must claim nothing, got: {caps:?}"
+        );
+        let err = enc.rebuild_scaled(2000, ScaleTier::S85).unwrap_err();
+        assert!(
+            matches!(err, PlatformError::Unsupported(_)),
+            "the default scaled rebuild off Full must be Unsupported, got: {err}"
+        );
+        assert!(
+            !enc.set_intra_refresh(Some(60)).unwrap(),
+            "the default must answer Ok(false): intra refresh not provided"
+        );
+    }
+
+    /// An implementor that overrides only `rebuild_at`, recording the bitrate
+    /// it was handed: a `rebuild_scaled(.., Full)` call must land on it, so
+    /// the Full tier inherits `rebuild_at`'s contract for free.
+    struct RebuildAtRecorder {
+        rebuilt_at: Option<u32>,
+    }
+
+    impl Encoder for RebuildAtRecorder {
+        fn encode(
+            &mut self,
+            _frame: CapturedFrame,
+            _force_keyframe: bool,
+        ) -> Result<EncodedBytes, PlatformError> {
+            Err(PlatformError::Unsupported("not a real encoder".into()))
+        }
+
+        fn rebuild_at(&mut self, bitrate_kbps: u32) -> Result<(), PlatformError> {
+            self.rebuilt_at = Some(bitrate_kbps);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_full_scale_rebuild_delegates_to_rebuild_at() {
+        let mut enc = RebuildAtRecorder { rebuilt_at: None };
+        enc.rebuild_scaled(1500, ScaleTier::Full).unwrap();
+        assert_eq!(
+            enc.rebuilt_at,
+            Some(1500),
+            "rebuild_scaled(Full) must delegate to rebuild_at with the bitrate"
         );
     }
 

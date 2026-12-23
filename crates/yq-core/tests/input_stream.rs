@@ -423,3 +423,50 @@ async fn a_control_session_sends_one_clipboard_stream_per_message() {
         );
     }
 }
+
+/// 计划 3A Task 8：起了头却到不了底的输入帧必须在 `INPUT_BODY_READ_BOUND`
+/// 内收场，不能让输入循环永远停在 `read_exact` 里。
+#[tokio::test]
+async fn a_frame_that_starts_but_never_finishes_ends_the_run_within_the_bound() {
+    let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
+    let (injector, task) = start_fake_input(&controlled);
+    let mut stream = controller
+        .open_raw_uni(StreamKind::Input as u8)
+        .await
+        .unwrap();
+    write_input(&mut stream, &key(1, true)).await.unwrap();
+    wait_events(&injector, 1).await;
+    // 声明 100 字节却不发帧体，保持流打开。
+    stream.write_all(&100u32.to_le_bytes()).await.unwrap();
+    let stats = tokio::time::timeout(
+        yq_core::protocol::INPUT_BODY_READ_BOUND + Duration::from_secs(2),
+        task,
+    )
+    .await
+    .expect("run_input stalled on a truncated input frame")
+    .unwrap()
+    .unwrap();
+    assert_eq!(stats.injected, 1);
+    assert!(injector.events().contains(&InputKind::ReleaseAll));
+}
+
+/// 计划 3A Task 8：流结束后即使连接保持打开、没有任何数据报，
+/// `run_input` 也必须在有界时间内收尾退出。
+#[tokio::test]
+async fn the_input_run_ends_promptly_even_while_datagrams_park() {
+    let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
+    let (_injector, task) = start_fake_input(&controlled);
+    let mut stream = controller
+        .open_raw_uni(StreamKind::Input as u8)
+        .await
+        .unwrap();
+    stream.finish().unwrap();
+    let _stats = tokio::time::timeout(
+        yq_core::input::DATAGRAM_POLL * 2 + Duration::from_secs(2),
+        task,
+    )
+    .await
+    .expect("run_input did not exit promptly after the input stream closed")
+    .unwrap()
+    .unwrap();
+}

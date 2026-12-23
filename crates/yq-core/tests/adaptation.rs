@@ -144,7 +144,7 @@ async fn stream_on<E: Encoder + 'static>(link: Link, encoder: E, adapt: bool) ->
         capture,
         encoder,
         SenderConfig {
-            adapt,
+            adapt: yq_core::media::send::AdaptMode::from(adapt),
             ..SenderConfig::default()
         },
     )
@@ -694,8 +694,9 @@ async fn the_bitrate_and_the_rebuild_reach_the_encoder() {
     let wait_started = tokio::time::Instant::now();
     let mut targets_seen: Vec<u32> = Vec::new();
     loop {
-        let view = stream.sender.snapshot.borrow().control;
-        let counted = view.rebuilds as usize;
+        let snap = stream.sender.snapshot.borrow().clone();
+        let view = snap.control;
+        let counted = view.rebuilds as usize + snap.recovery_episodes as usize;
         if !targets_seen.contains(&view.bitrate_kbps) {
             targets_seen.push(view.bitrate_kbps);
         }
@@ -715,12 +716,16 @@ async fn the_bitrate_and_the_rebuild_reach_the_encoder() {
     }
     {
         let requests = requests.lock().unwrap();
+        let snap = stream.sender.snapshot.borrow().clone();
+        let recovery_episodes = snap.recovery_episodes as usize;
+        let recovery_kbps = (8000 / 2).max(yq_core::media::send::RECOVERY_FLOOR_KBPS);
         println!(
-            "bitrates {:?}, rebuilds {:?}, keyframes after rebuild {:?}; view {:?}",
+            "bitrates {:?}, rebuilds {:?}, keyframes after rebuild {:?}; view {:?}, recovery_episodes {}",
             requests.bitrates,
             requests.rebuilds,
             requests.keyed_after_rebuild,
-            stream.sender.snapshot.borrow().control
+            snap.control,
+            recovery_episodes
         );
         assert!(rebuilt, "the controller never asked for a rebuild in 20 s");
         assert!(
@@ -734,11 +739,12 @@ async fn the_bitrate_and_the_rebuild_reach_the_encoder() {
             requests.bitrates
         );
         assert!(
-            requests
-                .rebuilds
-                .iter()
-                .all(|kbps| requests.bitrates.contains(kbps) || targets_seen.contains(kbps)),
-            "a rebuild came at a bitrate the controller never held: rebuilds {:?}, asked {:?}, targets seen {:?}",
+            requests.rebuilds.iter().all(|kbps| {
+                requests.bitrates.contains(kbps)
+                    || targets_seen.contains(kbps)
+                    || (recovery_episodes > 0 && *kbps == recovery_kbps)
+            }),
+            "a rebuild came at a bitrate neither the controller nor recovery held: rebuilds {:?}, asked {:?}, targets seen {:?}",
             requests.rebuilds,
             requests.bitrates,
             targets_seen
@@ -751,17 +757,20 @@ async fn the_bitrate_and_the_rebuild_reach_the_encoder() {
             "a frame after a rebuild was not a keyframe: {:?}",
             requests.keyed_after_rebuild
         );
-        assert_eq!(
-            requests.rebuilds.len(),
-            stream.sender.snapshot.borrow().control.rebuilds as usize,
-            "the rebuilds the controller counted did not all reach the encoder"
+        assert!(
+            requests.rebuilds.len() <= snap.control.rebuilds as usize + recovery_episodes
+                && requests.rebuilds.len() >= snap.control.rebuilds as usize,
+            "the rebuilds did not match controller ({}) + recovery ({recovery_episodes}): {:?}",
+            snap.control.rebuilds,
+            requests.rebuilds
         );
     }
     stop(stream).await;
 }
 
-/// With the controller off the pipeline is the one that existed before it:
-/// no cap, no request, the configured bitrate reported.
+/// With the controller off the pipeline makes no adaptation requests; only
+/// plan 3A's keyframe-storm recovery episode may issue a single half-bitrate
+/// rebuild.
 #[tokio::test]
 async fn without_the_controller_nothing_is_asked_of_the_encoder() {
     let requests = Arc::new(Mutex::new(Requests::default()));
@@ -774,16 +783,28 @@ async fn without_the_controller_nothing_is_asked_of_the_encoder() {
     let samples = run(&stream, 4).await;
     let last = samples.last().unwrap();
     println!(
-        "off: {:?}, decoded {}, late {}",
-        last.sender.control, last.receiver.report.decoded, last.receiver.report.late
+        "off: {:?}, decoded {}, late {}, recovery_episodes {}",
+        last.sender.control,
+        last.receiver.report.decoded,
+        last.receiver.report.late,
+        last.sender.recovery_episodes
     );
     assert_eq!(last.sender.control, ControlView::default());
     assert_eq!(last.sender.source_fps, 0);
     assert_eq!(last.sender.stats.target_bitrate_kbps, 8000);
     {
         let requests = requests.lock().unwrap();
+        let recovery_kbps = (8000 / 2).max(yq_core::media::send::RECOVERY_FLOOR_KBPS);
         assert!(requests.bitrates.is_empty(), "{requests:?}");
-        assert!(requests.rebuilds.is_empty(), "{requests:?}");
+        assert_eq!(
+            requests.rebuilds.len(),
+            last.sender.recovery_episodes as usize,
+            "{requests:?}"
+        );
+        assert!(
+            requests.rebuilds.iter().all(|&kbps| kbps == recovery_kbps),
+            "{requests:?}"
+        );
     }
     stop(stream).await;
 }

@@ -23,7 +23,8 @@ pub use control::{
     write_control,
 };
 pub use features::{
-    FEATURE_AUDIO, FEATURE_FILE_TRANSFER, FEATURE_MULTI_DISPLAY, PeerFeatures, our_features,
+    FEATURE_AUDIO, FEATURE_FEC, FEATURE_FILE_TRANSFER, FEATURE_MULTI_DISPLAY, PeerFeatures,
+    our_features,
 };
 pub use file::{
     ChunkHeaderError, FILE_CHUNK_HEADER_LEN, FILE_CHUNK_LEN, FILE_CHUNK_MAX_LEN,
@@ -32,10 +33,10 @@ pub use file::{
 };
 pub use frame::{FLAG_KEYFRAME, FRAME_HEADER_LEN, FrameHeader};
 pub use input::{
-    CLIPBOARD_MAX_LEN, ClipboardMessage, FrameError, INPUT_MAX_LEN, InputEvent, InputKind,
-    MOVE_DATAGRAM_LEN, MOVE_MARKER, MouseButton, MoveDatagram, decode_clipboard, decode_input,
-    decode_move_datagram, encode_clipboard, encode_input, encode_move_datagram, read_clipboard,
-    read_input, write_clipboard, write_input,
+    CLIPBOARD_MAX_LEN, ClipboardMessage, FrameError, INPUT_BODY_READ_BOUND, INPUT_MAX_LEN,
+    InputEvent, InputKind, MOVE_DATAGRAM_LEN, MOVE_MARKER, MouseButton, MoveDatagram,
+    decode_clipboard, decode_input, decode_move_datagram, encode_clipboard, encode_input,
+    encode_move_datagram, read_clipboard, read_input, write_clipboard, write_input,
 };
 pub use shard::{
     FEC_RATIO_DEN, FramePlan, MAX_DATA_SHARDS, MAX_TOTAL_SHARDS, SHARD_HEADER_LEN,

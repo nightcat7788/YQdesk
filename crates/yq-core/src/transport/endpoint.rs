@@ -170,6 +170,11 @@ pub(crate) fn transport_config(
     Ok(QuicTransportConfig::builder()
         .keep_alive_interval(Duration::from_secs(5))
         .max_idle_timeout(Some(idle))
+        // Eight stripes per video frame amplify uni-stream slot pressure
+        // (plan 3B); the grant is fixed per endpoint ahead of feature
+        // negotiation. Per-stream receive buffers still grow only with data
+        // that actually arrives.
+        .max_concurrent_uni_streams(VarInt::from_u32(256))
         // Recovery knobs (design 7.11's weak-net goal; brief §3.6.4): ask the
         // peer to acknowledge every ack-eliciting packet at once — both ends
         // are our builds — and start the RTT estimate at 100 ms instead of

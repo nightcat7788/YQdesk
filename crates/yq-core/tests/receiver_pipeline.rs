@@ -1578,3 +1578,114 @@ async fn the_stream_report_rides_with_every_receiver_report() {
     }
     receiver.stop();
 }
+
+async fn send_sender_stats(
+    remote: &yq_core::transport::controlled::ControlledSession,
+    sent_fps: f32,
+) {
+    remote
+        .send_control(ControlMessage::SenderStats(
+            yq_core::protocol::SenderStats {
+                target_bitrate_kbps: 8000,
+                encode_us_p50: 0,
+                queue_us_p50: 0,
+                sent_fps,
+                dropped_unsent: 0,
+                uni_open_waits: 0,
+            },
+        ))
+        .await
+        .unwrap();
+}
+
+/// 计划 3A Task 7：发送端持续报告 `sent_fps == 0.0` 时，静止画面的间隙不计冻结。
+#[tokio::test]
+async fn an_idle_screen_is_not_a_freeze() {
+    let (remote, session) = connected_pair().await;
+    let receiver = run_receiver(
+        session,
+        decoder(),
+        FakePresenter::default(),
+        ReceiverConfig::default(),
+    )
+    .unwrap();
+    for seq in 0..20u64 {
+        send(&remote, seq, seq == 0).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for _ in 0..10 {
+        send_sender_stats(&remote, 0.0).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    send(&remote, 20, true).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let snap = receiver.snapshot.borrow().clone();
+    receiver.stop();
+    let _ = receiver.join().await;
+    assert_eq!(
+        snap.freeze.freeze_count, 0,
+        "idle screen must not count as freeze: {snap:?}"
+    );
+}
+
+/// 统计断流（> 500 ms 无新 SenderStats）后，静止判据作废，间隙仍计为冻结。
+#[tokio::test]
+async fn a_dead_link_still_counts_freezes() {
+    let (remote, session) = connected_pair().await;
+    let receiver = run_receiver(
+        session,
+        decoder(),
+        FakePresenter::default(),
+        ReceiverConfig::default(),
+    )
+    .unwrap();
+    for seq in 0..10u64 {
+        send(&remote, seq, seq == 0).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for _ in 0..3 {
+        send_sender_stats(&remote, 0.0).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // 超过 STATS_STALE_NS 不再发统计，让静止判据作废。
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    send(&remote, 10, true).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let snap = receiver.snapshot.borrow().clone();
+    receiver.stop();
+    let _ = receiver.join().await;
+    assert!(
+        snap.freeze.freeze_count >= 1,
+        "stale stats must count freeze: {snap:?}"
+    );
+}
+
+/// 发送端仍在报 `sent_fps == 60.0` 时的空窗照常计为冻结。
+#[tokio::test]
+async fn a_gap_with_frames_sent_is_still_a_freeze() {
+    let (remote, session) = connected_pair().await;
+    let receiver = run_receiver(
+        session,
+        decoder(),
+        FakePresenter::default(),
+        ReceiverConfig::default(),
+    )
+    .unwrap();
+    for seq in 0..10u64 {
+        send(&remote, seq, seq == 0).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for _ in 0..8 {
+        send_sender_stats(&remote, 60.0).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    send(&remote, 10, true).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let snap = receiver.snapshot.borrow().clone();
+    receiver.stop();
+    let _ = receiver.join().await;
+    assert!(
+        snap.freeze.freeze_count >= 1,
+        "active gap must count freeze: {snap:?}"
+    );
+}

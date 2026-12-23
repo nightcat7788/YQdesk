@@ -505,8 +505,17 @@ pub async fn write_control(
     send: &mut SendStream,
     msg: &ControlMessage,
 ) -> Result<(), iroh::endpoint::WriteError> {
-    // ControlMessage is small POD plus short Vecs; encoding cannot fail.
-    let frame = encode_control(msg).expect("encoding a ControlMessage cannot fail");
+    // Same stance as `write_input`: encoding a plain enum without a size
+    // limit is statically infallible (pinned by
+    // `every_control_message_variant_encodes_within_the_bound`), a control
+    // message is droppable and a panic is not.
+    let frame = match encode_control(msg) {
+        Ok(frame) => frame,
+        Err(err) => {
+            tracing::warn!(error = %err, "encoding a control message failed; dropping it");
+            return Ok(());
+        }
+    };
     send.write_all(&frame).await
 }
 
