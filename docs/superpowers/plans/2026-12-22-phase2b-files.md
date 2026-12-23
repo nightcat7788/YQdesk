@@ -897,7 +897,8 @@ Expected: FAIL——`our_features()` 尚不含本位。
 - [ ] **Step 4: 全量回归**
 
 Run: `cargo test -p yq-core`
-Expected: 全绿（Task 4 的"静默对端停流"测试不受影响——它手工构造无宣告的对端）。
+Expected: 全绿。
+勘误（执行时发现）：原稿写"Task 4 的『静默对端停流』测试不受影响——它手工构造无宣告的对端"，这是错的。`connected_pair()` 的两端都宣告 `our_features()`，位一打开，`a_file_stream_from_a_silent_peer_is_stopped`（Task 4）与 `a_session_without_the_feature_starts_no_engine`（Task 11）就红了，`an_offer_without_the_feature_is_refused_locally` 只是碰巧在宣告被记下之前读了位才过。执行时给 `testutil` 加了 `connected_pair_announcing(permission, controller_flags, controlled_flags)`（共享测试模块的加性改动），`connected_pair_with_permission` 委托给它并带产品的宣告，前两个测试用两个零构造真正静默的一对。
 
 - [ ] **Step 5: 门禁与提交**
 
