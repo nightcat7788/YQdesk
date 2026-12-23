@@ -394,12 +394,14 @@ impl AdaptController {
                 let desired = (CAPACITY_MARGIN * net_kbps) as u32;
                 let desired_clamped = desired.min(self.constructed_kbps);
                 let new_scale = self.pick_scale(desired_clamped, self.scale);
+                let shortfall =
+                    (self.bitrate_kbps as f32) > (desired_clamped as f32 * REBUILD_ABOVE_RATIO);
                 let app_limited = self.cuts == 0
-                    && scale_rank(new_scale) > scale_rank(self.scale)
+                    && (scale_rank(new_scale) > scale_rank(self.scale) || shortfall)
                     && self
                         .offered_ewma_kbps
                         .is_some_and(|off| cap_kbps >= off * APP_LIMITED_RATIO);
-                if new_scale != self.scale && !app_limited {
+                if (new_scale != self.scale || shortfall) && !app_limited {
                     let since = *self.clean_scale_since_ns.get_or_insert(report.now_ns);
                     if report.now_ns.saturating_sub(since) >= CLEAN_SCALE_HOLD_NS {
                         self.clean_scale_since_ns = None;
@@ -411,7 +413,12 @@ impl AdaptController {
                         } else {
                             0
                         };
-                        want_rebuild = true;
+                        if new_scale != self.built_scale
+                            || (self.built_kbps as f32)
+                                > (self.bitrate_kbps as f32 * REBUILD_ABOVE_RATIO)
+                        {
+                            want_rebuild = true;
+                        }
                         self.tier_entered_ns = Some(report.now_ns);
                     }
                 } else {

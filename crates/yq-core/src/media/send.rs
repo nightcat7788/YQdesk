@@ -369,6 +369,8 @@ struct Pipeline {
     stream_last_keyframe_seq: AtomicU64,
     held_frames: AtomicU64,
     recovery_episodes: AtomicU32,
+    recovery_active: AtomicBool,
+    hold_used_in_episode: AtomicBool,
     /// FEC state and codec (plan 3B Task 3).
     fec_ratio_num: AtomicU8,
     fec_frames: AtomicU64,
@@ -524,6 +526,8 @@ pub fn run_sender<C: Capture + 'static, E: Encoder + 'static>(
         stream_last_keyframe_seq: AtomicU64::new(0),
         held_frames: AtomicU64::new(0),
         recovery_episodes: AtomicU32::new(0),
+        recovery_active: AtomicBool::new(false),
+        hold_used_in_episode: AtomicBool::new(false),
         fec_ratio_num: AtomicU8::new(initial_fec_ratio),
         fec_frames: AtomicU64::new(0),
         fec_parity_bytes: AtomicU64::new(0),
@@ -1152,23 +1156,28 @@ fn arm_hold_if_requested(pipeline: &Pipeline, header: &FrameHeader) {
     if !pipeline.stream_report_seen.load(Ordering::Relaxed) {
         return;
     }
-    let req = pipeline.requested_key_seq.load(Ordering::Relaxed);
-    if req != u64::MAX && header.seq >= req {
-        let _ = pipeline.requested_key_seq.compare_exchange(
-            req,
-            u64::MAX,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
-        pipeline
-            .hold_ps
-            .store(header.seq.saturating_add(1), Ordering::Relaxed);
-        pipeline.hold_deadline_ns.store(
-            monotonic_ns().saturating_add(HOLD_BOUND_NS),
-            Ordering::Relaxed,
-        );
-        pipeline.hold_episode_held.store(0, Ordering::Relaxed);
+    // Hold P-frames only during an active keyframe-storm recovery episode,
+    // and at most once per episode (a single late frame or sustained storm
+    // must never stall P-frames repeatedly). Any keyframe leaving during the
+    // episode arms it (a rebuild keyframe clears `force_key_from` below the
+    // original `requested_key_seq`).
+    if !pipeline.recovery_active.load(Ordering::Relaxed) {
+        return;
     }
+    if pipeline.hold_used_in_episode.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    pipeline
+        .requested_key_seq
+        .store(u64::MAX, Ordering::Relaxed);
+    pipeline
+        .hold_ps
+        .store(header.seq.saturating_add(1), Ordering::Relaxed);
+    pipeline.hold_deadline_ns.store(
+        monotonic_ns().saturating_add(HOLD_BOUND_NS),
+        Ordering::Relaxed,
+    );
+    pipeline.hold_episode_held.store(0, Ordering::Relaxed);
 }
 
 async fn write_sharded_frame(
@@ -1357,6 +1366,10 @@ async fn stats_task(
         let is_active = recovery.step(now_ns, pipeline.keyframe_requests.load(Ordering::Relaxed));
         if !was_active && is_active {
             pipeline.recovery_episodes.fetch_add(1, Ordering::Relaxed);
+            pipeline
+                .hold_used_in_episode
+                .store(false, Ordering::Relaxed);
+            pipeline.recovery_active.store(true, Ordering::Relaxed);
             if cfg.intra_refresh && pipeline.caps_intra_refresh.load(Ordering::Relaxed) {
                 *lock_shared(&pipeline.intra_refresh_request) = Some(Some(INTRA_REFRESH_PERIOD));
             }
@@ -1374,12 +1387,11 @@ async fn stats_task(
                     *lock_shared(&pipeline.rebuild_request) = Some((target, ScaleTier::Full));
                 }
             }
-        } else if was_active
-            && !is_active
-            && cfg.intra_refresh
-            && pipeline.caps_intra_refresh.load(Ordering::Relaxed)
-        {
-            *lock_shared(&pipeline.intra_refresh_request) = Some(None);
+        } else if was_active && !is_active {
+            pipeline.recovery_active.store(false, Ordering::Relaxed);
+            if cfg.intra_refresh && pipeline.caps_intra_refresh.load(Ordering::Relaxed) {
+                *lock_shared(&pipeline.intra_refresh_request) = Some(None);
+            }
         }
 
         // p50 用 crate 里现成的 Samples（线性插值百分位）计算；窗口里没有
@@ -1631,10 +1643,11 @@ async fn fec_task(
     let mut last_holed = 0u64;
     let mut last_recovered = 0u64;
     let mut last_starved = 0u64;
+    const CONGESTION_HOLD_NS: u64 = 2_000_000_000;
     let mut last_open_drops = 0u64;
     let mut last_write_drops = 0u64;
     let mut last_dropped_unsent = 0u64;
-    let mut last_held = 0u64;
+    let mut congested_until_ns = 0u64;
     let mut last_received = 0u64;
     loop {
         let message = tokio::select! {
@@ -1646,6 +1659,7 @@ async fn fec_task(
                 last_received = rr.received;
             }
             Ok(ControlMessage::StreamReport(sr)) => {
+                let now_ns = monotonic_ns();
                 let late_holed_delta = sr.late_holed.saturating_sub(last_holed);
                 let fec_recovered_delta = sr.fec_recovered.saturating_sub(last_recovered);
                 let starved_delta = sr.late_starved.saturating_sub(last_starved);
@@ -1655,33 +1669,46 @@ async fn fec_task(
                 let open_drops = pipeline.open_bound_drops.load(Ordering::Relaxed);
                 let write_drops = pipeline.write_bound_drops.load(Ordering::Relaxed);
                 let dropped_unsent = pipeline.encoded.evicted();
-                let held = pipeline.held_frames.load(Ordering::Relaxed);
-                let congested = starved_delta > 0
-                    || open_drops > last_open_drops
+                if open_drops > last_open_drops
                     || write_drops > last_write_drops
                     || dropped_unsent > last_dropped_unsent
-                    || held > last_held;
+                {
+                    congested_until_ns = now_ns.saturating_add(CONGESTION_HOLD_NS);
+                }
                 last_open_drops = open_drops;
                 last_write_drops = write_drops;
                 last_dropped_unsent = dropped_unsent;
-                last_held = held;
                 let mut backlog_frames = {
                     let ctrl = lock_shared(&pipeline.controller);
                     match ctrl.as_ref() {
                         Some(Controllers::V1(c)) => c.view().queue_frames.max(0.0) as u64,
                         Some(Controllers::V2(c)) => c.view().queue_frames.max(0.0) as u64,
-                        None => pipeline
-                            .written_frames
-                            .load(Ordering::Relaxed)
-                            .saturating_sub(last_received),
+                        None => {
+                            let outstanding = pipeline
+                                .written_frames
+                                .load(Ordering::Relaxed)
+                                .saturating_sub(last_received)
+                                as f32;
+                            let rtt_s = session.rtt().map_or(0.0, |rtt| rtt.as_secs_f32());
+                            let fps = {
+                                let times = lock_shared(&pipeline.write_times);
+                                times
+                                    .iter()
+                                    .filter(|&&at| now_ns.saturating_sub(at) <= WINDOW_NS)
+                                    .count() as f32
+                            };
+                            (outstanding - fps * rtt_s).max(0.0) as u64
+                        }
                     }
                 };
-                if congested {
-                    // Drops, starvation, or P-frame holding hide true queue depth from written-received.
+                let _ = starved_delta;
+                let dominated_by_starvation = sr.late_holed.saturating_mul(4) < sr.late_starved;
+                if dominated_by_starvation || now_ns < congested_until_ns {
+                    // Sender overflow drops or starvation-dominated loss must not raise FEC parity.
                     backlog_frames = backlog_frames.max(3);
                 }
                 let next = ratio.step(&FecReport {
-                    now_ns: monotonic_ns(),
+                    now_ns,
                     late_holed_delta,
                     fec_recovered_delta,
                     backlog_frames,

@@ -226,7 +226,11 @@ async fn the_rebuild_answer_reaches_the_controller() {
         (1..=2).contains(&attempts),
         "refused rebuild must trigger 5 s cooldown, got {attempts} attempts"
     );
-    assert!(snap.adapt_view.bitrate_kbps < 8000);
+    assert!(
+        snap.adapt_view.bitrate_kbps < 8000,
+        "expected bitrate < 8000, got {:?}",
+        snap.adapt_view
+    );
 }
 
 #[tokio::test]
@@ -264,7 +268,11 @@ async fn an_encoder_that_cannot_scale_stays_full_on_slow_link() {
     let _ = sender.join().await;
     let _ = receiver.join().await;
     assert_eq!(snap.adapt_view.scale, ScaleTier::Full);
-    assert!(snap.adapt_view.bitrate_kbps < 8000);
+    assert!(
+        snap.adapt_view.bitrate_kbps < 8000,
+        "expected bitrate < 8000, got {:?}",
+        snap.adapt_view
+    );
 }
 
 #[tokio::test]

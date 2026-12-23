@@ -202,12 +202,16 @@ async fn p_frames_are_held_until_stream_report_confirms_then_release_cleanly() {
         }))
         .await
         .unwrap();
-    // Request a keyframe after seq 0.
-    session
-        .send_control(ControlMessage::KeyframeRequest { after_seq: 0 })
-        .await
-        .unwrap();
-    let hold_end = tokio::time::Instant::now() + Duration::from_millis(450);
+    // Start a keyframe-storm recovery episode (3 requests in 2 s).
+    for i in 0..3u64 {
+        session
+            .send_control(ControlMessage::KeyframeRequest { after_seq: i })
+            .await
+            .unwrap();
+    }
+    // Wait one stats tick (100 ms) so the recovery episode activates before frames push.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let hold_end = tokio::time::Instant::now() + Duration::from_millis(600);
     while tokio::time::Instant::now() < hold_end {
         control.push_frame();
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -264,11 +268,15 @@ async fn a_hold_never_outlives_two_keyframe_deadlines() {
         }))
         .await
         .unwrap();
-    session
-        .send_control(ControlMessage::KeyframeRequest { after_seq: 0 })
-        .await
-        .unwrap();
-    let bound = Duration::from_nanos(HOLD_BOUND_NS) + Duration::from_millis(700);
+    // Start a keyframe-storm recovery episode (3 requests in 2 s).
+    for i in 0..3u64 {
+        session
+            .send_control(ControlMessage::KeyframeRequest { after_seq: i })
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let bound = Duration::from_nanos(HOLD_BOUND_NS) + Duration::from_millis(900);
     let end = tokio::time::Instant::now() + bound;
     let mut seq_before_expire = 0u64;
     let mut captured_mid = false;
