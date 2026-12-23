@@ -203,13 +203,19 @@ pub fn is_ipv6_literal(input: &str) -> bool {
 }
 
 /// The address inside a bracketed input (`[fe80::1]`, `[fe80::1]:48123`):
-/// everything between the first `[` and the first `]`, parsed as an IP.
+/// everything between the first `[` and the first `]`, parsed as an IP. The
+/// bracketed form ends either right after `]` or at `]:<port>` with a valid
+/// numeric port — trailing junk or a non-numeric port is not an address
+/// (N-WC-1), so `[fe80::1]junk` and `[fe80::1]:abc` do not resolve.
 fn bracketed_address(input: &str) -> Option<IpAddr> {
-    input
-        .strip_prefix('[')
-        .and_then(|rest| rest.split_once(']'))
-        .map(|(inner, _after)| inner)
-        .and_then(|inner| inner.parse::<IpAddr>().ok())
+    let rest = input.strip_prefix('[')?;
+    let (inner, after) = rest.split_once(']')?;
+    if let Some(port) = after.strip_prefix(':') {
+        port.parse::<u16>().ok()?;
+    } else if !after.is_empty() {
+        return None;
+    }
+    inner.parse::<IpAddr>().ok()
 }
 
 /// Matches a typed input (an IP, an IPv6 literal, a socket, or a host name
@@ -431,6 +437,10 @@ mod tests {
         // A different address or a different port does not match.
         assert_eq!(resolve_input("[fe80::2]:48123", &known), None);
         assert_eq!(resolve_input("[fe80::1]:48124", &known), None);
+        // The bracketed form ends at `]` or at `]:<port>`: trailing junk and
+        // a non-numeric port are not an address (N-WC-1).
+        assert_eq!(resolve_input("[fe80::1]junk", &known), None);
+        assert_eq!(resolve_input("[fe80::1]:abc", &known), None);
         // A bare host name is not an IP literal and matches nothing here.
         assert_eq!(resolve_input("fe80", &known), None);
     }
