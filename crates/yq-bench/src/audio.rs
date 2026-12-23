@@ -6,13 +6,13 @@
 //! measured here is the playout policy's floor.
 //!
 //! The chain mirrors the product's receive path (ruling R-2C-7 as
-//! implemented in Task 6): the codec sits between the wire and the playout
-//! buffer, so each datagram's previous payload is decoded before its main
-//! one, a sequence gap is walked with empty-payload decodes before the next
-//! real decode (the codec's view stays sequential; those samples are
-//! dropped — the gap's slots are the buffer's business), the decoded frames
-//! are offered into [`AudioPlayout`], and `due()` writes the sink on the
-//! fake clock's 5 ms cadence.
+//! implemented in Task 6, plus the fix wave's SF-2): the codec sits between
+//! the wire and the playout buffer, so each datagram's previous payload is
+//! decoded before its main one, a sequence gap is walked with empty-payload
+//! decodes before the next real decode (the codec's view stays sequential),
+//! the decoded frames are offered into [`AudioPlayout`] — a gap's PLC
+//! reconstructions through the backfill path, like the receiver offers them
+//! — and `due()` writes the sink on the fake clock's 5 ms cadence.
 //!
 //! The whole run advances on a fake clock stepped 5 ms per tick, so the
 //! numbers are reproducible: the same seed makes the same link decisions and
@@ -128,10 +128,12 @@ pub struct AudioReport {
     /// reordering link, never low: it is not a count of lost audio.
     pub concealed_dup: u64,
     /// Slots nothing filled: the buffer's `Missing` emissions. A frame whose
-    /// datagram and its duplicate are both lost plays as silence, not Opus
-    /// PLC audio (the wire-side PLC decode output is dropped and counted
-    /// nowhere); so do sender-silence gaps and the bounded past-end tail the
-    /// drain adds after the stream's true end.
+    /// datagram and its duplicate are both lost plays as wire-side PLC audio
+    /// since the fix wave's SF-2 (its frames are inside `played`, counted in
+    /// the core's `AudioStats.concealed_wire_plc`, which this report does
+    /// not carry); what is left here is the truly-unfilled slot — a codec
+    /// refusal, a gap past the receiver's PLC cap, sender-silence gaps — and
+    /// the bounded past-end tail the drain adds after the stream's true end.
     pub concealed_plc: u64,
     pub dropped_late: u64,
     pub underflows: u64,
@@ -214,7 +216,7 @@ pub fn run_audio(opts: AudioOpts) -> Result<AudioReport, String> {
     let mut now = t0;
     let end = t0 + window_ns + DRAIN_NS;
     let mut next = 0usize;
-    let mut offers: Vec<AudioFrame> = Vec::new();
+    let mut offers: Vec<(AudioFrame, bool)> = Vec::new();
     let mut fed_g2g = script_g2g_ns(0, window_ns);
     playout.set_video_latency_ns(fed_g2g);
     let mut last_write: Option<u64> = None;
@@ -228,8 +230,12 @@ pub fn run_audio(opts: AudioOpts) -> Result<AudioReport, String> {
             }
             next += 1;
         }
-        for frame in offers.drain(..) {
-            playout.offer(frame, now);
+        for (frame, plc) in offers.drain(..) {
+            if plc {
+                playout.offer_plc(frame, now);
+            } else {
+                playout.offer(frame, now);
+            }
         }
         let want = script_g2g_ns(now.saturating_sub(t0), window_ns);
         if want != fed_g2g {
@@ -343,9 +349,10 @@ pub fn print_report(report: &AudioReport) {
     );
     println!(
         "  concealed_plc {}  <- slots nothing filled (the buffer's Missing emissions): a frame \
-         whose datagram and its duplicate are both lost plays as silence, not Opus PLC audio — \
-         the wire-side PLC decode output is dropped and counted nowhere; plus the bounded \
-         past-end tail the drain adds",
+         whose datagram and its duplicate are both lost plays as wire-side PLC audio since SF-2 \
+         (inside `played`, counted in the core's AudioStats.concealed_wire_plc, not reported \
+         here); what is left is the truly-unfilled slot and the bounded past-end tail the drain \
+         adds",
         report.concealed_plc
     );
     println!(
@@ -416,13 +423,16 @@ fn ms(ns: u64) -> f64 {
     ns as f64 / NS_PER_MS as f64
 }
 
-/// The wire-to-buffer decode discipline, the receiver's own (R-2C-7, R-2C-8):
-/// a datagram whose sequence is not after the last processed one is a stale
-/// duplicate — dropped without touching the decoder; a gap is walked with
-/// empty-payload decodes (PLC) before the next real decode so the codec's
-/// view stays sequential, and those samples are dropped (the gap's slots are
-/// the buffer's business); the previous payload is decoded before the main
-/// one; the offers go out main-first, then the prev reconstruction.
+/// The wire-to-buffer decode discipline, the receiver's own (R-2C-7, R-2C-8,
+/// plus SF-2): a datagram whose sequence is not after the last processed one
+/// is a stale duplicate — dropped without touching the decoder; a gap is
+/// walked with empty-payload decodes (PLC) before the next real decode so
+/// the codec's view stays sequential, and their frames are offered to the
+/// buffer as wire-side PLC reconstructions (the receiver's SF-2 discipline,
+/// mirrored so this scenario measures the policy the product runs); the
+/// previous payload is decoded before the main one; the offers go out
+/// main-first, then the prev reconstruction, then the PLC reconstructions
+/// in descending sequence order.
 #[derive(Default)]
 struct Ingest {
     last_seq: Option<u32>,
@@ -434,7 +444,7 @@ impl Ingest {
         codec: &mut OpusCodec,
         format: &AudioFormat,
         dg: AudioDatagram,
-        offers: &mut Vec<AudioFrame>,
+        offers: &mut Vec<(AudioFrame, bool)>,
     ) {
         let frame_ns = u64::from(format.frame_ms) * NS_PER_MS;
         if let Some(last) = self.last_seq
@@ -449,11 +459,27 @@ impl Ingest {
             dg.seq.wrapping_sub(expected)
         };
         // The gap's slots the prev copy cannot cover: PLC decodes before the
-        // next real decode, their samples dropped.
+        // next real decode, their output offered to the buffer as wire-side
+        // PLC reconstructions (the receiver's SF-2 discipline), descending
+        // after the main and prev frames so each lands below the ring's
+        // newest sequence and is counted where it is filled.
         let plc = gap.saturating_sub(u32::from(dg.prev.is_some()));
-        for _ in 0..plc.min(GAP_PLC_CAP) {
-            if let Err(e) = codec.decode(&[]) {
-                tracing::debug!(error = %e, "the codec refused a loss-concealment decode");
+        let mut plc_frames = Vec::new();
+        let prev_covered = dg.seq.wrapping_sub(1);
+        for slots in 1..=plc.min(GAP_PLC_CAP) {
+            let seq = prev_covered.wrapping_sub(slots);
+            match codec.decode(&[]) {
+                Ok(pcm) => plc_frames.push(Some(AudioFrame {
+                    seq,
+                    t_ns: dg
+                        .t_ns
+                        .saturating_sub(frame_ns.saturating_mul(u64::from(slots + 1))),
+                    pcm,
+                })),
+                Err(e) => {
+                    tracing::debug!(seq, error = %e, "the codec refused a loss-concealment decode");
+                    plc_frames.push(None);
+                }
             }
         }
         let prev_frame = dg.prev.as_ref().and_then(|payload| {
@@ -481,11 +507,14 @@ impl Ingest {
                 return;
             }
         };
-        offers.push(main_frame);
+        offers.push((main_frame, false));
         if gap >= 1
             && let Some(frame) = prev_frame
         {
-            offers.push(frame);
+            offers.push((frame, false));
+        }
+        for frame in plc_frames.into_iter().flatten() {
+            offers.push((frame, true));
         }
         self.last_seq = Some(dg.seq);
     }
