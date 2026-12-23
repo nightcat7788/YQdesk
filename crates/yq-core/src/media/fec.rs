@@ -104,10 +104,13 @@ pub struct FecReport {
 pub struct RatioController {
     ratio: FecRatio,
     quiet_since_ns: Option<u64>,
+    last_climb_ns: Option<u64>,
 }
 
 /// One rung of quiet time costs this many nanoseconds.
 const QUIET_NS: u64 = 10_000_000_000;
+/// Wait between upward steps so a brief hole burst cannot slam straight to 1/4.
+const CLIMB_COOLDOWN_NS: u64 = 2_000_000_000;
 /// A hole only climbs the ladder while the backlog is this low or lower.
 const LOW_BACKLOG_FRAMES: u64 = 2;
 
@@ -116,6 +119,7 @@ impl RatioController {
         Self {
             ratio: FecRatio::ZERO,
             quiet_since_ns: None,
+            last_climb_ns: None,
         }
     }
 
@@ -127,8 +131,15 @@ impl RatioController {
         }
         if r.late_holed_delta > 0 {
             self.quiet_since_ns = Some(r.now_ns);
-            if r.backlog_frames <= LOW_BACKLOG_FRAMES {
-                self.ratio = self.ratio.up();
+            let cooled = self
+                .last_climb_ns
+                .is_none_or(|t| r.now_ns.saturating_sub(t) >= CLIMB_COOLDOWN_NS);
+            if r.backlog_frames <= LOW_BACKLOG_FRAMES && cooled {
+                let next = self.ratio.up();
+                if next != self.ratio {
+                    self.ratio = next;
+                    self.last_climb_ns = Some(r.now_ns);
+                }
             }
         } else if r.fec_recovered_delta > 0 {
             self.quiet_since_ns = Some(r.now_ns);
@@ -285,6 +296,21 @@ mod tests {
         // The same hole with a three-frame backlog does not climb: the link
         // is overloaded, parity would make it worse.
         assert_eq!(c.step(&report(2_000, 1, 0, 3, true)), FecRatio(1));
+    }
+
+    #[test]
+    fn the_ratio_waits_for_cooldown_before_climbing_again() {
+        let mut c = RatioController::new();
+        let t0 = 1_000_000_000_000;
+        assert_eq!(c.step(&report(t0, 1, 0, 0, true)), FecRatio(1));
+        assert_eq!(
+            c.step(&report(t0 + 1_999_000_000, 1, 0, 0, true)),
+            FecRatio(1)
+        );
+        assert_eq!(
+            c.step(&report(t0 + 2_000_000_000, 1, 0, 0, true)),
+            FecRatio(2)
+        );
     }
 
     #[test]

@@ -123,7 +123,15 @@ async fn stream_on(profile: Profile, frame_bytes: usize) -> (Stream, Arc<ImpairN
             delay: Duration::ZERO,
             frame_bytes,
         },
-        SenderConfig::default(),
+        // This suite pins the single-stream CUBIC baseline (measured 155-200
+        // frames after 1 s); FEC's own suite tests `Auto`/`Fixed` separately.
+        SenderConfig {
+            fec: yq_core::media::fec::FecConfig {
+                mode: yq_core::media::fec::FecMode::Off,
+                stripes: 8,
+            },
+            ..SenderConfig::default()
+        },
     )
     .unwrap();
     let snap = receiver.snapshot.clone();

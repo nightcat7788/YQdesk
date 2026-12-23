@@ -1298,14 +1298,23 @@ async fn write_sharded_frame(
             ShardWrite::Sent
         }
         Ok(Err(SessionError::Stopped(_))) => {
+            for mut stream in streams {
+                let _ = stream.reset(0u32.into());
+            }
             pipeline.stopped_writes.fetch_add(1, Ordering::Relaxed);
             ShardWrite::Dropped
         }
         Ok(Err(err)) => {
+            for mut stream in streams {
+                let _ = stream.reset(0u32.into());
+            }
             warn!(error = %err, seq = frame.header.seq, "writing a sharded frame failed");
             ShardWrite::Failed(err.to_string())
         }
         Err(_) => {
+            for mut stream in streams {
+                let _ = stream.reset(0u32.into());
+            }
             pipeline.write_bound_drops.fetch_add(1, Ordering::Relaxed);
             ShardWrite::Dropped
         }
@@ -1689,7 +1698,9 @@ async fn fec_task(
                                 .load(Ordering::Relaxed)
                                 .saturating_sub(last_received)
                                 as f32;
-                            let rtt_s = session.rtt().map_or(0.0, |rtt| rtt.as_secs_f32());
+                            let rtt_s = session
+                                .rtt()
+                                .map_or(0.05, |rtt| rtt.as_secs_f32().max(0.05));
                             let fps = {
                                 let times = lock_shared(&pipeline.write_times);
                                 times
