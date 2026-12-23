@@ -31,6 +31,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
 base64 = "0.22"
 getrandom = "0.2"
+# Reed-Solomon over GF(2^8) for the video frame's parity shards. Default
+# features only: `simd-accel` compiles C for Haswell+ with no run-time
+# detection and must not enter this build.
+reed-solomon-erasure = "6.0.0"
 opus = "0.4.0"
 argon2 = "0.6"
 hmac = "0.13"
