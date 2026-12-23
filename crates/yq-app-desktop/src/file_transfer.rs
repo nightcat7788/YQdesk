@@ -95,13 +95,16 @@ struct BrowserSide {
 }
 
 /// 文件窗口的界面状态：两侧浏览器、通知行（拖不动的与远端操作失败的在
-/// 传输列表里记一行失败）、传输行行号到传输 id 的映射。界面回调（界面线
-/// 程）与泵（运行时线程）都要碰它，锁只护住取放，从不跨 await 持有。
+/// 传输列表里记一行失败）、传输行行号到传输 id 的映射、远端浏览的待压来
+/// 路（Task 10 复审 N-2：来路要等列表成功才进历史，失败的浏览不留幽灵
+/// 历史）。界面回调（界面线程）与泵（运行时线程）都要碰它，锁只护住取
+/// 放，从不跨 await 持有。
 struct FileUiState {
     local: BrowserSide,
     remote: BrowserSide,
     notices: Vec<TransferRow>,
     row_ids: Vec<TransferId>,
+    pending_remote_push: Option<String>,
 }
 
 /// 传输列表的对账节奏（Task 6 复审：引擎事件只是提示、随时会丢，连 Done
@@ -282,6 +285,14 @@ fn apply_remote_listing(
     let can_back;
     {
         let mut ui = lock_ui(state);
+        // 来路在列表成功落地时才进历史（Task 10 复审 N-2）：带着来路的浏
+        // 览失败（error 非空）就丢掉待压的来路，不留一条只会原路重浏览一
+        // 遍的幽灵「返回」。刷新与后退本来就不带待压来路。
+        if let Some(origin) = ui.pending_remote_push.take()
+            && listing.error.is_empty()
+        {
+            ui.remote.history.push(&origin);
+        }
         ui.remote.path = listing.path.clone();
         ui.remote.entries = entries.clone();
         can_back = ui.remote.history.can_back();
@@ -467,6 +478,7 @@ pub fn attach_file_session(
         remote: BrowserSide::default(),
         notices: Vec::new(),
         row_ids: Vec::new(),
+        pending_remote_push: None,
     }));
 
     // 窗口与回调在界面线程上建（FileWindowHandle::new 与 on_* 只能在那
@@ -566,13 +578,15 @@ pub fn attach_file_session(
         pumps.push(tokio::spawn(async move {
             while let Some(path) = drop_rx.recv().await {
                 if droppable_files(std::slice::from_ref(&path)).is_empty() {
-                    if let Some(name) = path.file_name() {
-                        let text = format!(
-                            "「{}」不是可发送的文件（拖放暂只收文件）",
-                            name.to_string_lossy()
-                        );
-                        let _ = notices.try_send(FileEvent::Notice(text));
-                    }
+                    // 盘符根（D:\）这类路径没有文件名成分：提示整条路径，
+                    // 不让拖放无声无息（R-2B-3 的明确拒绝；路径是界面显示，
+                    // 不是日志，Task 10 复审 N-1）。
+                    let name = path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                    let text = format!("「{name}」不是可发送的文件（拖放暂只收文件）");
+                    let _ = notices.try_send(FileEvent::Notice(text));
                     continue;
                 }
                 let engine = Arc::clone(&engine);
@@ -818,7 +832,8 @@ fn build_and_wire_file_window(
                 };
                 if let Some(path) = target {
                     if let Some(origin) = origin {
-                        lock_ui(&state).remote.history.push(&origin);
+                        // 来路等列表成功才进历史（Task 10 复审 N-2）。
+                        lock_ui(&state).pending_remote_push = Some(origin);
                     }
                     if let Err(error) = engine.browse(path).await {
                         tracing::debug!(error = %error, "远端上级没有发出去");
@@ -852,9 +867,9 @@ fn build_and_wire_file_window(
                     return;
                 };
                 {
+                    // 来路等列表成功才进历史（Task 10 复审 N-2）。
                     let mut ui = lock_ui(&state);
-                    let origin = ui.remote.path.clone();
-                    ui.remote.history.push(&origin);
+                    ui.pending_remote_push = Some(ui.remote.path.clone());
                 }
                 if let Err(error) = engine.browse(path).await {
                     tracing::debug!(error = %error, "远端进入没有发出去");
@@ -872,9 +887,9 @@ fn build_and_wire_file_window(
             let typed = text.to_string();
             runtime.spawn(async move {
                 {
+                    // 来路等列表成功才进历史（Task 10 复审 N-2）。
                     let mut ui = lock_ui(&state);
-                    let origin = ui.remote.path.clone();
-                    ui.remote.history.push(&origin);
+                    ui.pending_remote_push = Some(ui.remote.path.clone());
                 }
                 if let Err(error) = engine.browse(typed).await {
                     tracing::debug!(error = %error, "远端路径提交没有发出去");
@@ -1120,6 +1135,10 @@ struct CenterEntry {
     available: Cell<bool>,
     /// 已装配过：再点只把窗口亮回来，不重复起引擎。
     attached: Cell<bool>,
+    /// 装配失败的原因（Task 10 复审 SF2）：装配不出去只记日志，人就只能
+    /// 看着一盏点不亮的灰叶子——失败原因写进叶子的 note（center_items
+    /// 读），下一次装配成功就清掉。
+    note: RefCell<String>,
     session: Arc<ControllerSession>,
     peer: PeerFeatures,
     runtime: tokio::runtime::Handle,
@@ -1143,6 +1162,17 @@ pub fn center_leaf_available() -> bool {
     })
 }
 
+/// 控制中心叶子的失败原因（`center_items` 读，填叶子的 note）：装配失败
+/// 时人得知道为什么什么都打不开（Task 10 复审 SF2）。只在界面线程上读。
+pub fn center_leaf_note() -> String {
+    CENTER_ENTRY.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|entry| entry.note.borrow().clone())
+            .unwrap_or_default()
+    })
+}
+
 /// 接线（flow 在等到对端宣告后调，界面线程上）：记下这条会话的文件入口，
 /// 可用位按调用方的定夺落地（授予与宣告都过才亮）。
 pub fn install_center_entry(
@@ -1152,9 +1182,18 @@ pub fn install_center_entry(
     stream_window: StreamWindowHandle,
 ) {
     CENTER_ENTRY.with(|slot| {
+        // 防御（Task 10 复审 N-4）：覆写前把旧条目装配好的文件会话收掉。
+        // 单 flow 单条目的架构里不会发生，但无声覆写会漏掉旧条目的泵——
+        // 不变量写在本地，两行的事。
+        if let Some(entry) = slot.borrow().as_ref()
+            && let Some(handle) = entry.handle.borrow().as_ref()
+        {
+            handle.close();
+        }
         *slot.borrow_mut() = Some(CenterEntry {
             available: Cell::new(true),
             attached: Cell::new(false),
+            note: RefCell::new(String::new()),
             session,
             peer,
             runtime,
@@ -1164,8 +1203,11 @@ pub fn install_center_entry(
     });
 }
 
-/// 控制中心的叶子点了（stream_panel 的分派臂 → 这里，任何线程可调）：
-/// 第一次装配起 [`attach_file_session`]，之后只把窗口亮回来。
+/// 控制中心的叶子点了（stream_panel 的分派臂 → 这里）：第一次装配起
+/// [`attach_file_session`]，之后只把窗口亮回来。只在界面线程上可调——
+/// `CENTER_ENTRY` 是界面线程的 thread-local，别的线程上读到的是空槽、
+/// 什么都不发生（Task 10 复审 R1：设备页的自动打开曾栽在这一步，修成在
+/// 装条目的同一个界面线程闭包里调用）。
 pub fn open_from_center() {
     let target = CENTER_ENTRY.with(|slot| {
         slot.borrow()
@@ -1211,8 +1253,9 @@ fn open_from_center_on_ui() {
             if let Some(reason) = &failure {
                 tracing::warn!(reason, "文件会话没有装配起来");
             }
-            // 把手交回中心条目（界面线程）；装配失败把"已装配"旗放回去，
-            // 下次点还能再试。
+            // 把手交回中心条目（界面线程）；装配失败把"已装配"旗放回去
+            // （下次点还能再试），失败原因写进叶子的 note（Task 10 复审
+            // SF2：人得知道为什么什么都打不开）；装配成功清掉旧原因。
             back_window.with_component(move |_| {
                 CENTER_ENTRY.with(|slot| {
                     let guard = slot.borrow();
@@ -1222,11 +1265,17 @@ fn open_from_center_on_ui() {
                     match handle {
                         Some(handle) => {
                             *entry.handle.borrow_mut() = Some(handle);
+                            *entry.note.borrow_mut() = String::new();
                             if let Some(handle) = entry.handle.borrow().as_ref() {
                                 handle.show();
                             }
                         }
-                        None => entry.attached.set(false),
+                        None => {
+                            entry.attached.set(false);
+                            if let Some(reason) = &failure {
+                                *entry.note.borrow_mut() = reason.clone();
+                            }
+                        }
                     }
                 });
             });

@@ -200,14 +200,15 @@ pub fn center_items(ui: &StreamWindow) -> Vec<CenterItem> {
                 // 文件传输（Task 10，设计 7.10 的工具栏入口落在这里）。可
                 // 用位由接线在会话建立后定（本端拿到 CONTROL 授予且对端宣
                 // 告了特性位才亮，file_transfer.rs 的中心条目）——拿不到
-                // 真值时先灰着。
+                // 真值时先灰着。装配失败的原因写在叶子的 note 里（Task 10
+                // 复审 SF2：人得知道为什么什么都打不开）。
                 CenterLeaf {
                     id: "file-transfer".into(),
                     label: "文件传输".into(),
                     enabled: crate::file_transfer::center_leaf_available(),
                     checked: false,
                     shortcut: no_shortcut.clone(),
-                    note: no_note.clone(),
+                    note: crate::file_transfer::center_leaf_note().into(),
                 },
             ]),
         },
@@ -676,10 +677,14 @@ async fn flow(
                     );
                 }
                 crate::stream_panel::refresh_center(ui);
+                // 自动打开也在界面线程上（Task 10 复审 R1）：CENTER_ENTRY
+                // 是界面线程的 thread-local，工作线程上的调用读到的是这条
+                // 线程自己的空槽，设备页的入口永远打不开。装条目、点叶子
+                // 与打开窗口落在同一条线程上，入口才是活的。
+                if available && file_auto_open {
+                    crate::file_transfer::open_from_center();
+                }
             });
-            if available && file_auto_open {
-                crate::file_transfer::open_from_center();
-            }
         });
     }
 

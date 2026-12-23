@@ -1143,10 +1143,18 @@ fn pointer_and_wheel_over_the_open_menu_do_not_reach_the_capture() {
     });
 }
 
+/// 同一测试二进制的并行用例共用一个进程：R1 的测试要在界面线程的
+/// thread-local 里装/清中心条目，本测试断言「没接线时叶子灰着」——并行
+/// 跑会互相看见对方的状态。这把进程内的锁把两者排开（谁持锁谁独占条目）。
+static CENTER_ENTRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Rust 这边的列表：id、次序、禁用与危险位、快捷键，勾选位跟着会话状态
 /// 走（列表每次状态变化后重建）。
 #[test]
 fn center_items_follow_the_session_state() {
+    let _entry_slot = CENTER_ENTRY_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     on_ui_thread(|| {
         let ui = window();
         ui.set_fullscreen(false);
@@ -1230,5 +1238,131 @@ fn the_strip_height_constant_is_the_theme_token() {
             "标题条高度的两处真值分叉了：Theme.stream-strip-height 与 \
              ui.rs 的 STREAM_STRIP_HEIGHT_LOGICAL 要一起改"
         );
+    });
+}
+
+// ===== Task 10 复审修复轮：设备页的自动打开在界面线程上装配（R1）=====
+
+use yq_app_desktop::file_transfer::{
+    center_leaf_available, install_center_entry, open_from_center, teardown_center_entry,
+};
+use yq_app_desktop::ui::StreamWindowHandle;
+use yq_core::protocol::{FEATURE_FILE_TRANSFER, permission};
+use yq_core::transport::controlled::ControlledSession;
+use yq_core::transport::controller::ControllerSession;
+
+/// 设备页的 `--files` 自动打开（Task 10 复审 R1）：`CENTER_ENTRY` 是界面
+/// 线程的 thread-local——装条目与调 `open_from_center` 必须落在同一条界
+/// 面线程上，工作线程上的调用读到的是这条线程自己的空槽，什么都不会发
+/// 生（评审抓到的死口：设备页连上了，文件窗口永远不出现）。
+///
+/// 钉法：真回环对（CONTROL + 双向宣告特性位），接收目录用
+/// `YQDESK_DOWNLOAD_DIR` 指到临时目录里一个还不存在的子目录——装配过了
+/// 两道闸的第一件事就是把它建出来，这是「装配发生了」的最快可观察证据。
+/// 非界面线程的调用不建它（空槽）；界面线程的调用建它（走到装配）。
+/// 窗口构建那一臂（with_component 的跨线程形态）要产品的事件循环才跑得
+/// 动，无头环境到不了 show()——与本文件其余几何测试同一披露。
+#[test]
+fn the_device_page_auto_open_attaches_on_the_ui_thread() {
+    let _entry_slot = CENTER_ENTRY_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let download = scratch.path().join("downloads");
+    // SAFETY: set_var 在 2024 edition 里是 unsafe（进程全局状态）。本进程
+    // 里没有别的读者：ui_stream_headless 的其余测试不读环境变量，装配的
+    // receive_dir 是唯一一个。
+    unsafe {
+        std::env::set_var("YQDESK_DOWNLOAD_DIR", &download);
+    }
+
+    // 真回环对：CONTROL 授予 + 双向手工宣告特性位（有界轮询等两端记到账，
+    // file_transfer_logic 同款形状）。
+    // 被控端这一侧握到测试结束（会话活着），名字带下划线：后面不再读它。
+    let (_controlled, controller) = rt.block_on(async {
+        let (controlled, controller) =
+            yq_core::testutil::connected_pair_with_permission(permission::CONTROL).await;
+        ControllerSession::send_control(
+            &controller,
+            yq_core::protocol::ControlMessage::Features {
+                flags: FEATURE_FILE_TRANSFER,
+            },
+        )
+        .await
+        .expect("主控端宣告超时");
+        ControlledSession::send_control(
+            &controlled,
+            yq_core::protocol::ControlMessage::Features {
+                flags: FEATURE_FILE_TRANSFER,
+            },
+        )
+        .await
+        .expect("被控端宣告超时");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let both = controlled.peer_features().has(FEATURE_FILE_TRANSFER)
+                && controller.peer_features().has(FEATURE_FILE_TRANSFER);
+            if both {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "特性宣告没有在两端记到账"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        (controlled, controller)
+    });
+
+    // 条目装在界面线程上；可用位只在界面线程可见（R1 的机制本身）。
+    let peer = controller.peer_features();
+    {
+        let controller = std::sync::Arc::clone(&controller);
+        let rt_handle = rt.handle().clone();
+        let (installed_tx, installed_rx) = mpsc::channel::<()>();
+        on_ui_thread(move || {
+            let stream_window = StreamWindowHandle::new().expect("串流窗口组件");
+            install_center_entry(controller, peer, rt_handle, stream_window);
+            assert!(
+                center_leaf_available(),
+                "装好条目后叶子在界面线程上该是亮的"
+            );
+            let _ = installed_tx.send(());
+        });
+        installed_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("条目没有在限时内装好");
+    }
+
+    // 非界面线程的调用读到空槽：什么都不发生（1 s 内接收目录不该出现）。
+    open_from_center();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(
+        !download.exists(),
+        "工作线程上的调用不该走到装配（读的是这条线程的空槽）"
+    );
+
+    // 界面线程上的调用（fixed controller.rs 的同一落点：装条目的闭包里）
+    // 走到装配——两道闸过了，接收目录的子目录建了出来。
+    on_ui_thread(|| {
+        open_from_center();
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !download.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "界面线程上的自动打开没有走到装配（接收目录的子目录没有建出来）"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // 收尾：条目清掉（装配在那次无头跑不动的窗口构建上会以 Err 收场，
+    // 泵还没起；把条目放掉，界面线程留给别的测试）。
+    on_ui_thread(|| {
+        teardown_center_entry();
     });
 }
