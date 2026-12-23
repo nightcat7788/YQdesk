@@ -986,16 +986,85 @@ async fn a_password_connect_through_the_ladder_grants_control() {
             panic!("expected a session")
         };
         assert_eq!(accepted.granted(), permission::CONTROL);
-        // The controller's own announcement is deliberately not asserted on
-        // the accepted session: the ladder's proof-reading loop consumes the
-        // in-flight `Features` as a skipped message (documented in
-        // `read_password_proof`), so it never reaches the controlled
-        // session's reader on the challenge path. The announcement plumbing
-        // itself is pinned by the controller-side assertion above and by
-        // Task 4's bare-peer test.
+        // Ruling R-2A-16: the proof rung's read loop captures the
+        // controller's in-flight `Features` instead of skipping it, and the
+        // accepted session is seeded with it — so the controlled side's view
+        // of the controller carries the announcement here (a stale comment
+        // used to claim the opposite).
+        announced(|| accepted.peer_features().bits(), CONTROLLER_FLAGS).await;
     })
     .await
     .expect("the password-connect test did not finish within its bound");
+}
+
+/// The closed gate (Task 9's review S1, whose fix runs one accept round with
+/// `busy = true` while the app's allow-remote switch is off): with the busy
+/// flag set the peer is answered `Busy` before the ladder runs — a hooks
+/// bundle that would admit (a trusted entry, a prompt) is never consulted,
+/// so nothing is granted and nobody is prompted behind a closed switch.
+#[tokio::test]
+async fn the_closed_gate_answers_busy_without_running_the_ladder() {
+    tokio::time::timeout(TEST_BOUND, async {
+        let prompted = Arc::new(AtomicBool::new(false));
+        let trusted_asked = Arc::new(AtomicBool::new(false));
+        let trusted_flag = Arc::clone(&trusted_asked);
+        // Both hooks would grant CONTROL — the worst case for a closed gate:
+        // if the ladder ran, the peer would be welcomed silently.
+        let hooks = AuthHooks {
+            trusted: Arc::new(move |_: &EndpointId| {
+                trusted_flag.store(true, Ordering::SeqCst);
+                Some(permission::CONTROL)
+            }) as TrustedFn,
+            password: None,
+            prompt: Some(prompt_flag(&prompted, permission::CONTROL)),
+        };
+        let (controlled, peer) = build_ends().await;
+        let addr = controlled.addr.clone();
+        let session = tokio::spawn(async move {
+            accept_controller_auth(
+                &controlled,
+                offer(),
+                true,
+                TicketTokens::default(),
+                hooks,
+                CONTROLLED_FLAGS,
+            )
+            .await
+        });
+        let conn = peer
+            .endpoint
+            .connect(addr, ALPN)
+            .await
+            .expect("test: the loopback dial failed");
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .expect("test: opening the bare peer's control stream failed");
+        say_hello(&mut send, ZERO_TOKEN, permission::CONTROL).await;
+        let reply = read_msg(&mut recv).await;
+        assert_eq!(reply, ControlMessage::Busy);
+        // Busy is the last word: the ladder (and everything behind it) never
+        // ran, so no Features announcement follows either.
+        assert!(
+            matches!(
+                tokio::time::timeout(TEST_BOUND, read_control(&mut recv)).await,
+                Ok(Err(_))
+            ),
+            "the stream must close right after the Busy"
+        );
+        conn.close(0u32.into(), b"");
+        assert!(matches!(session.await.unwrap(), Ok(AcceptOutcome::Busy)));
+        assert!(
+            !trusted_asked.load(Ordering::SeqCst),
+            "the trusted rung must not be consulted behind a closed gate"
+        );
+        assert!(
+            !prompted.load(Ordering::SeqCst),
+            "the prompt must not be asked behind a closed gate"
+        );
+    })
+    .await
+    .expect("the closed-gate test did not finish within its bound");
 }
 
 #[tokio::test]

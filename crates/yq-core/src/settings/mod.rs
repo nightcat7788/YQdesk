@@ -25,8 +25,11 @@ pub use stores::{
 };
 
 /// Everything the settings stores can fail with. `Corrupt` carries the path
-/// and the parse problem — never the file's content — so nothing secret can
-/// leak out through an error string.
+/// and serde's message: a serde complaint about a wrongly-typed value quotes
+/// the value it saw, so a fragment of the file's content can appear in the
+/// string (Task 3's review S2). Our own writer never produces such shapes and
+/// nothing logs these errors, but a caller must not treat `Corrupt`'s text as
+/// content-free.
 #[derive(Debug, thiserror::Error)]
 pub enum SettingsError {
     #[error("settings io: {0}")]

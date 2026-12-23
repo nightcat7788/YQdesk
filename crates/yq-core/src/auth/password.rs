@@ -37,8 +37,11 @@ pub fn argon2_params() -> argon2::Params {
 /// A stored password: 16 random bytes of salt plus the Argon2id hash of the
 /// password under that salt. `Serialize`/`Deserialize` exist only for the
 /// settings storage (plan Task 3); the `Debug` impl below is hand-written so
-/// the hash never reaches a log line.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// the hash never reaches a log line. No `PartialEq`/`Eq`: a derived
+/// comparison over the hash is not constant-time (it leaks where the first
+/// differing byte sits — Task 2's review). To compare records, re-verify the
+/// password through [`PasswordRecord::verify`] or compare the public salt.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PasswordRecord {
     pub salt: [u8; 16],
     pub hash: [u8; 32],

@@ -191,15 +191,45 @@ pub fn browse(window: Duration) -> Result<Vec<LanDevice>, DiscoveryError> {
     Ok(devices)
 }
 
-/// Matches a typed input (an IP, or a host name the cache announced) against
-/// the browsing cache: an IP matches `addr` exactly, a host name matches the
-/// id-derived announced record ASCII-case-insensitively (the DNS root's
-/// trailing dot is optional on both sides). Whitespace around the input is
-/// trimmed. No match is `None` — the caller answers with "no LAN device
-/// found".
+/// Whether `input` is an IPv6 literal: bare (`fe80::1`) or bracketed
+/// (`[fe80::1]`, `[fe80::1]:48123` — the address part inside the brackets
+/// decides). Ruling R-2A-21: such an input is a LAN address, so the caller
+/// that classifies a typed target must not send it to the invalid bin; a
+/// bare host name is not a literal and stays invalid.
+pub fn is_ipv6_literal(input: &str) -> bool {
+    let input = input.trim();
+    matches!(input.parse::<IpAddr>(), Ok(IpAddr::V6(_)))
+        || matches!(bracketed_address(input), Some(IpAddr::V6(_)))
+}
+
+/// The address inside a bracketed input (`[fe80::1]`, `[fe80::1]:48123`):
+/// everything between the first `[` and the first `]`, parsed as an IP.
+fn bracketed_address(input: &str) -> Option<IpAddr> {
+    input
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']'))
+        .map(|(inner, _after)| inner)
+        .and_then(|inner| inner.parse::<IpAddr>().ok())
+}
+
+/// Matches a typed input (an IP, an IPv6 literal, a socket, or a host name
+/// the cache announced) against the browsing cache: a bare IP matches
+/// `addr`'s address, a socket input (`ip:port`, the bracketed IPv6 forms
+/// included — ruling R-2A-21) matches the socket address of either family, a
+/// host name matches the id-derived announced record ASCII-case-insensitively
+/// (the DNS root's trailing dot is optional on both sides). Whitespace around
+/// the input is trimmed. No match is `None` — the caller answers with "no
+/// LAN device found".
 pub fn resolve_input(input: &str, known: &[LanDevice]) -> Option<LanDevice> {
     let input = input.trim();
     if let Ok(ip) = input.parse::<IpAddr>() {
+        return known.iter().find(|device| device.addr.ip() == ip).cloned();
+    }
+    if let Ok(socket) = input.parse::<SocketAddr>() {
+        return known.iter().find(|device| device.addr == socket).cloned();
+    }
+    // A bracketed literal without a port matches by its address.
+    if let Some(ip) = bracketed_address(input) {
         return known.iter().find(|device| device.addr.ip() == ip).cloned();
     }
     let name = input.strip_suffix('.').unwrap_or(input);
@@ -374,6 +404,35 @@ mod tests {
         assert_eq!(resolve_input("10.0.0.1", &known), None);
         assert_eq!(resolve_input("yqdesk-ffffff.local", &known), None);
         assert_eq!(resolve_input(&bare[..5], &known), None);
+    }
+
+    /// Ruling R-2A-21: an input that parses as an IPv6 address — bare or
+    /// bracketed — is a LAN address, and the cached device is matched by its
+    /// socket address of either family. The bracketed-with-port form is the
+    /// only unambiguous way to type an IPv6 socket; it must match the socket
+    /// exactly. A bare host name stays unresolvable.
+    #[test]
+    fn resolve_input_matches_ipv6_literals_bare_and_bracketed() {
+        let id = iroh::SecretKey::from([6u8; 32]).public();
+        let device = LanDevice {
+            id_b64: txt_id(&id),
+            addr: "[fe80::1]:48123".parse().unwrap(),
+        };
+        let known = vec![device.clone()];
+        // The bare literal matches by address, like any IP literal.
+        assert_eq!(resolve_input("fe80::1", &known), Some(device.clone()));
+        // Bracketed, with and without the port: with a port the socket must
+        // match exactly.
+        assert_eq!(resolve_input("[fe80::1]", &known), Some(device.clone()));
+        assert_eq!(
+            resolve_input("[fe80::1]:48123", &known),
+            Some(device.clone())
+        );
+        // A different address or a different port does not match.
+        assert_eq!(resolve_input("[fe80::2]:48123", &known), None);
+        assert_eq!(resolve_input("[fe80::1]:48124", &known), None);
+        // A bare host name is not an IP literal and matches nothing here.
+        assert_eq!(resolve_input("fe80", &known), None);
     }
 
     #[test]
