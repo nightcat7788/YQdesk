@@ -1,0 +1,4 @@
+exit: 2
+command: yq-bench stream --source synth --impaired m4 --cc bbr3 --seconds 30 --out docs/bench/reports/phase1c-m4-bbr3.json
+started: 2026-12-21 16:01:09  finished: 2026-12-21 16:02:51  head: 0aca7a2
+yq-bench: the pipelines did not stop within 10 s (a writer parked on flow control)

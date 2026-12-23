@@ -1,6 +1,110 @@
 [workspace]
-members = ["spikes/*"]
+members = ["crates/*", "spikes/*"]
+default-members = [
+    "crates/yq-core",
+    "crates/yq-platform-windows",
+    "crates/yq-bench",
+    "crates/yq-app-desktop",
+]
 resolver = "3"
 
 [workspace.package]
 edition = "2024"
+
+[workspace.dependencies]
+iroh = "1.7"
+iroh-base = "1.7"
+noq-udp = "1.7"
+# Only to choose the congestion controller; its defaults would add a package
+# (`fastbloom`) that nothing here uses.
+noq-proto = { version = "1.7", default-features = false }
+n0-watcher = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+bincode = { version = "2", features = ["serde"] }
+bytes = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+base64 = "0.22"
+getrandom = "0.2"
+# Reed-Solomon over GF(2^8) for the video frame's parity shards. Default
+# features only: `simd-accel` compiles C for Haswell+ with no run-time
+# detection and must not enter this build.
+reed-solomon-erasure = "6.0.0"
+opus = "0.4.0"
+argon2 = "0.6"
+hmac = "0.13"
+# 票据行的二维码（计划 Task 9）：yq-app-desktop 渲染，yq-core 不碰。
+qrcodegen = "1.8"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+mdns-sd = "0.23"
+axum = "0.8"
+rusqlite = { version = "0.44", features = ["bundled"] }
+# Only the `server` feature's `Server`/`ServerConfig` are non-default; Task 8
+# depends on this line, added here so the workspace list is settled.
+iroh-relay = { version = "1.7", features = ["server"] }
+pollster = "0.4"
+tempfile = "3"
+yq-core = { path = "crates/yq-core" }
+yq-platform-windows = { path = "crates/yq-platform-windows" }
+yq-server = { path = "crates/yq-server" }
+slint = { version = "~1.19", default-features = false, features = [
+    "std",
+    "backend-default",
+    "renderer-femtovg-wgpu",
+    "accessibility",
+    "compat-1-2",
+    "unstable-wgpu-30",
+    "unstable-winit-030",
+] }
+slint-build = "~1.19"
+# Slint's femtovg renderer, with our present-mode patch (see the
+# `[patch.crates-io]` table below and vendor/i-slint-renderer-femtovg/YQDESK-PATCH.md).
+i-slint-renderer-femtovg = { path = "vendor/i-slint-renderer-femtovg", default-features = false }
+windows = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Foundation",
+    "Graphics_Capture",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Performance",
+    "Win32_System_Variant",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Direct3D12",
+    "Win32_System_Threading",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+] }
+windows-d3d12 = { package = "windows", version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+# Slint configures every wgpu surface with `AutoVsync` and exposes no setting
+# for it; with Fifo the stream window's `present()` blocks for a whole refresh
+# per frame on the reference machine. The vendored copy adds a process-wide
+# choice; apart from the marked lines it is the crates.io package 1.19.1 in
+# this repository's rustfmt layout (see its YQDESK-PATCH.md).
+[patch.crates-io]
+i-slint-renderer-femtovg = { path = "vendor/i-slint-renderer-femtovg" }

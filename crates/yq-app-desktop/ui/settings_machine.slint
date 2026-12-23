@@ -1,0 +1,124 @@
+// 设置 › 本机信息：设备名称、设备 ID、别名（可编辑，2A Task 10）、版本和
+// 今天的状态、明细行。数据由 MainWindow 的属性接进来（controlled.rs 现在
+// 就喂名称/状态/明细；ID 由注册的短 ID 填）。
+import { LineEdit } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Card, SecondaryButton } from "widgets.slint";
+
+export component SettingsMachine inherits Rectangle {
+    in property <string> machine-name;
+    in property <string> machine-id;
+    in property <string> version;
+    in property <string> status;
+    in property <string> detail;
+
+    in-out property <string> machine-alias;   // "" = 用主机名（settings.json 的 device_alias）
+    callback save-alias();                    // 修改 → settings_ui 落盘 + 下次注册带新别名
+
+    background: transparent;
+    VerticalLayout {
+        padding: 24px;
+        Card {
+            vertical-stretch: 0;
+            VerticalLayout {
+                padding: Theme.card-pad;
+                spacing: 14px;
+                VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "设备名称";
+                        color: Theme.text-label;
+                        font-size: Theme.body-size;
+                    }
+                    Text {
+                        text: root.machine-name == "" ? "—" : root.machine-name;
+                        color: Theme.text-main;
+                        font-size: Theme.body-size;
+                    }
+                }
+                VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "设备ID";
+                        color: Theme.text-label;
+                        font-size: Theme.body-size;
+                    }
+                    Text {
+                        text: root.machine-id == "" ? "—" : root.machine-id;
+                        color: Theme.text-main;
+                        font-size: Theme.body-size;
+                    }
+                }
+                // 别名（Task 10）：空 = 用主机名。保存走 save-alias 回调——
+                // 该回调与 machine-alias 属性要等 main_window.slint 把它们
+                // 接进 Rust 才生效（外壳文件本计划不改，与 2A 其余「先接好
+                // 回调」的位子同一处理；接线归 Task 11 的设置页）。
+                VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "设备别名";
+                        color: Theme.text-label;
+                        font-size: Theme.body-size;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle {
+                            height: Theme.control-height;
+                            horizontal-stretch: 1;
+                            LineEdit {
+                                width: 100%;
+                                height: 100%;
+                                text <=> root.machine-alias;
+                                placeholder-text: "留空则使用主机名";
+                            }
+                        }
+                        SecondaryButton {
+                            text: "保存";
+                            clicked => { root.save-alias(); }
+                        }
+                    }
+                }
+                VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "版本";
+                        color: Theme.text-label;
+                        font-size: Theme.body-size;
+                    }
+                    Text {
+                        text: root.version == "" ? "—" : root.version;
+                        color: Theme.text-main;
+                        font-size: Theme.body-size;
+                    }
+                }
+                if root.status != "": VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "状态";
+                        color: Theme.text-label;
+                        font-size: Theme.body-size;
+                    }
+                    Text {
+                        text: root.status;
+                        color: Theme.text-main;
+                        font-size: Theme.body-size;
+                    }
+                }
+                if root.detail != "": VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "明细";
+                        color: Theme.text-label;
+                        font-size: Theme.body-size;
+                    }
+                    Text {
+                        text: root.detail;
+                        color: Theme.text-secondary;
+                        font-size: Theme.small-size;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+}

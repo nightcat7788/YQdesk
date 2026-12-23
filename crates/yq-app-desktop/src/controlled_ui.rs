@@ -1,0 +1,426 @@
+//! Controlled-side ticket rendering, main window wiring, and `UiHost`.
+
+use super::*;
+
+pub(super) fn fresh_ticket(
+    node: &NodeEndpoint,
+    window: &MainWindowHandle,
+    current_ticket: &Mutex<String>,
+    tokens: &TicketTokens,
+) -> Result<Ticket, AppError> {
+    let token = generate_token().map_err(|e| AppError::Startup(format!("生成令牌：{e}")))?;
+    let ticket = new_ticket(node.addr.clone(), token, TICKET_TTL)
+        .map_err(|e| AppError::Startup(format!("生成票据：{e}")))?;
+    tokens.insert(ticket.token, ticket.expires_unix_ms);
+    let text = ticket.encode_to_string();
+    *lock_shared(current_ticket) = text.clone();
+    window.set_ticket(text.clone());
+    let qr_text = text.clone();
+    window.dispatch(move |ui| ui.set_ticket_qr(ticket_qr_image(&qr_text)));
+    println!("TICKET {text}");
+    let _ = std::io::stdout().flush();
+    Ok(ticket)
+}
+
+fn ticket_qr_image(text: &str) -> slint::Image {
+    const SCALE: i32 = 8;
+    const QUIET: i32 = 4;
+    let qr = match qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium) {
+        Ok(qr) => qr,
+        Err(error) => {
+            tracing::warn!(error = %error, "票据文本放不进二维码，本票不显示二维码");
+            return slint::Image::default();
+        }
+    };
+    let modules = qr.size() + QUIET * 2;
+    let side = (modules * SCALE) as u32;
+    let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(side, side);
+    let stride = buffer.width() as usize;
+    let pixels = buffer.make_mut_slice();
+    for pixel in pixels.iter_mut() {
+        *pixel = slint::Rgba8Pixel {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 255,
+        };
+    }
+    for y in 0..qr.size() {
+        for x in 0..qr.size() {
+            if !qr.get_module(x, y) {
+                continue;
+            }
+            for dy in 0..SCALE {
+                for dx in 0..SCALE {
+                    let px = ((x + QUIET) * SCALE + dx) as usize;
+                    let py = ((y + QUIET) * SCALE + dy) as usize;
+                    pixels[py * stride + px] = slint::Rgba8Pixel {
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                        a: 255,
+                    };
+                }
+            }
+        }
+    }
+    slint::Image::from_rgba8(buffer)
+}
+
+pub(super) fn ticket_remaining(ticket: &Ticket) -> Duration {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    Duration::from_millis(ticket.expires_unix_ms.saturating_sub(now_ms))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_ui(
+    requests_tx: UnboundedSender<Request>,
+    prompt_tx: mpsc::Sender<PromptAnswer>,
+    current_ticket: Arc<Mutex<String>>,
+    allow_tx: tokio::sync::watch::Sender<bool>,
+    window_tx: std::sync::mpsc::Sender<MainWindowHandle>,
+    globals: &UiGlobals,
+    gpu: Arc<Gpu>,
+    runtime: tokio::runtime::Handle,
+    controlling: Arc<Mutex<Option<String>>>,
+    trust_flag: Arc<AtomicBool>,
+) -> Result<Box<dyn UiHandle>, std::string::String> {
+    let window = MainWindowHandle::new().map_err(|e| format!("创建主窗口失败：{e}"))?;
+    window.set_status("启动中".into());
+    window.set_page("assist".into());
+    window.set_settings_section("machine".into());
+    window.set_allow_remote(true);
+    window.set_code_visible(false);
+    window.set_product_version(env!("CARGO_PKG_VERSION").into());
+    window.set_device_name(local_host_name());
+    window.set_devices(vec![local_device()]);
+    window.set_lan_discovery(true);
+
+    match crate::paths::data_dir() {
+        Ok(data_dir) => {
+            match SettingsStore::open(&data_dir)
+                .and_then(|store| store.load())
+                .map_err(|e| AppError::Startup(format!("设置存储：{e}")))
+            {
+                Ok(file) => {
+                    window.set_machine_alias(file.device_alias);
+                    window.set_server_url(file.server_url);
+                    window.set_registration_code(file.registration_code);
+                    window.set_lan_discovery(file.lan_discovery);
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error, "settings.json 没有读出来，设置页显示默认值")
+                }
+            }
+            let security = security_ui::load_security_at(&data_dir).unwrap_or_else(|error| {
+                tracing::warn!(error = %error, "安全设置没有读出来，设置页显示默认值");
+                settings_ui::SecuritySettings {
+                    code: true,
+                    prompt: true,
+                    dual: false,
+                    refresh: CodeRefresh::AfterSession,
+                }
+            });
+            window.set_security_mode(security.code, security.prompt, security.dual);
+            window.set_security_refresh(security.refresh);
+            security_ui::refresh_trusted_devices(&window, &data_dir);
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "数据目录不可用，设置页显示默认值");
+        }
+    }
+
+    let tx = requests_tx.clone();
+    window.on_new_ticket(move || {
+        let _ = tx.send(Request::NewTicket);
+    });
+    let tx = requests_tx.clone();
+    window.on_disconnect_all(move || {
+        let _ = tx.send(Request::Disconnect);
+    });
+    let tx = prompt_tx.clone();
+    window.on_allow_control(move || {
+        let _ = tx.try_send(PromptAnswer::Control);
+    });
+    let tx = prompt_tx.clone();
+    window.on_allow_view(move || {
+        let _ = tx.try_send(PromptAnswer::View);
+    });
+    let tx = prompt_tx.clone();
+    window.on_reject(move || {
+        let _ = tx.try_send(PromptAnswer::Reject);
+    });
+    window.on_trust_changed({
+        let trust_flag = Arc::clone(&trust_flag);
+        move |checked: bool| trust_flag.store(checked, Ordering::Relaxed)
+    });
+    let ticket_cell = Arc::clone(&current_ticket);
+    let ticket_window = window.clone();
+    window.on_copy_ticket(move || copy_ticket(&ticket_cell, &ticket_window));
+
+    let toggle = window.clone();
+    window.on_toggle_allow_remote(move || {
+        if let Some(ui) = toggle.component().upgrade() {
+            let next = !ui.get_allow_remote();
+            ui.set_allow_remote(next);
+            let _ = allow_tx.send(next);
+        }
+    });
+
+    let nav = window.clone();
+    window.on_edit_code(move || {
+        nav.set_settings_section("security".into());
+        nav.set_page("settings".into());
+    });
+
+    let share = window.clone();
+    window.on_copy_and_share(move || {
+        if let Some(ui) = share.component().upgrade() {
+            let id = ui.get_device_id().replace('\u{2009}', "");
+            let code = ui.get_device_code().to_string();
+            if id == "未注册" || code.is_empty() {
+                ui.set_detail("还没有可分享的本设备信息".into());
+                return;
+            }
+            match copy_text_to_clipboard(&format!("本设备ID：{id}\n本设备验证码：{code}"))
+            {
+                Ok(()) => ui.set_detail("已复制本设备ID与验证码".into()),
+                Err(error) => {
+                    tracing::warn!(error = %error, "复制并分享失败");
+                    ui.set_detail(format!("复制失败：{error}").into());
+                }
+            }
+        }
+    });
+
+    let nav = window.clone();
+    window.on_select_page(move |page| nav.set_page(page.to_string()));
+    let nav = window.clone();
+    window.on_select_device(move |id| {
+        nav.set_selected_device(id.to_string());
+        nav.set_page("devices".into());
+    });
+    let nav = window.clone();
+    window.on_select_settings(move |section| {
+        nav.set_settings_section(section.to_string());
+        nav.set_page("settings".into());
+    });
+
+    security_ui::register_settings_callbacks(&window, &runtime);
+
+    let visible = std::cell::Cell::new(false);
+    let reveal = window.clone();
+    window.on_reveal_code(move || {
+        visible.set(!visible.get());
+        reveal.set_code_visible(visible.get());
+    });
+
+    let shared = Arc::new(LaunchShared {
+        gpu,
+        device: globals.device.clone(),
+        queue: globals.queue.clone(),
+        runtime,
+        flight: Arc::new(AtomicBool::new(false)),
+        controlling,
+    });
+
+    let connect = window.clone();
+    let connect_shared = Arc::clone(&shared);
+    window.on_connect(move || {
+        if let Some(ui) = connect.component().upgrade() {
+            let partner = ui.get_partner_id().to_string();
+            let code = ui.get_partner_code().to_string();
+            let code = (!code.trim().is_empty()).then(|| code.trim().to_owned());
+            dispatch_connect(&connect, partner.trim(), code, &connect_shared);
+        }
+    });
+    let enter = window.clone();
+    let enter_shared = Arc::clone(&shared);
+    window.on_enter_desktop(move |id| {
+        let id = id.to_string();
+        if id != "local" {
+            dispatch_connect(&enter, id.trim(), None, &enter_shared);
+        }
+    });
+    let single = Arc::clone(&shared.flight);
+    let transfer = window.clone();
+    window.on_file_transfer(move |id| {
+        if id.starts_with("YQ1.") {
+            if single.load(Ordering::Acquire) {
+                transfer.set_assist_hint(CONNECT_BUSY_HINT.into());
+            } else {
+                start_controller_child(&transfer, id.trim(), &single, true);
+            }
+        }
+    });
+
+    let autofill_off = std::rc::Rc::new(std::cell::Cell::new(false));
+    let dismiss = window.clone();
+    let off = std::rc::Rc::clone(&autofill_off);
+    window.on_dismiss_hint(move || {
+        off.set(true);
+        dismiss.set_assist_hint(String::new());
+    });
+
+    let title = window.clone();
+    window.on_minimize(move || title.minimize());
+    let title = window.clone();
+    window.on_close_window(move || {
+        let _ = title.hide();
+    });
+
+    window.show().map_err(|e| format!("显示主窗口失败：{e}"))?;
+    if !autofill_off.get()
+        && let Ok(Some(text)) = WinClipboard::new().text()
+    {
+        let trimmed = text.trim();
+        if trimmed.starts_with("YQ1.") {
+            window.set_partner_id(trimmed.to_string());
+            window.set_assist_hint("已根据剪贴板自动填入连接票据".into());
+        }
+    }
+    let _ = window_tx.send(window);
+    Ok(Box::new(NoCleanup))
+}
+
+fn copy_ticket(current_ticket: &Mutex<String>, window: &MainWindowHandle) {
+    let text = lock_shared(current_ticket).clone();
+    if text.is_empty() {
+        window.set_detail("还没有可复制的票据".into());
+        return;
+    }
+    match copy_text_to_clipboard(&text) {
+        Ok(()) => window.set_detail("已复制到剪贴板".into()),
+        Err(error) => {
+            tracing::warn!(error = %error, "复制到剪贴板失败");
+            window.set_detail(format!("复制失败：{error}"));
+        }
+    }
+}
+
+fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    WinClipboard::new()
+        .set_text(text)
+        .map_err(|e| e.to_string())
+}
+
+/// 界面线程托管：所有权槽 + 存活探测 + 看护线程。controlled 和 controller 共用。
+#[derive(Clone)]
+pub struct UiHost {
+    slot: Arc<Mutex<Option<UiThread>>>,
+    gone_rx: watch::Receiver<bool>,
+    #[allow(dead_code)]
+    gone_tx: Option<watch::Sender<bool>>,
+    joined: Arc<Mutex<Option<Result<(), String>>>>,
+    joined_ready: Arc<Notify>,
+}
+
+impl UiHost {
+    #[doc(hidden)]
+    pub fn detached() -> Self {
+        let (gone_tx, gone_rx) = watch::channel(false);
+        Self {
+            slot: Arc::new(Mutex::new(None)),
+            gone_rx,
+            gone_tx: Some(gone_tx),
+            joined: Arc::new(Mutex::new(None)),
+            joined_ready: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn spawn(
+        gpu: &Gpu,
+        build: impl FnOnce(&UiGlobals) -> Result<Box<dyn UiHandle>, String> + Send + 'static,
+        start_timeout: Duration,
+    ) -> Result<Self, String> {
+        let ui = spawn_ui_thread(gpu, build)?;
+        let started = ui.wait_started(start_timeout);
+        let slot = Arc::new(Mutex::new(Some(ui)));
+        started?;
+
+        let (gone_tx, gone_rx) = watch::channel(false);
+        let joined = Arc::new(Mutex::new(None));
+        let joined_ready = Arc::new(Notify::new());
+        let watch_slot = Arc::clone(&slot);
+        let watch_joined = Arc::clone(&joined);
+        let watch_ready = Arc::clone(&joined_ready);
+        std::thread::Builder::new()
+            .name("ui-watch".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(WATCH_POLL);
+                    if slint::invoke_from_event_loop(|| {}).is_err() {
+                        break;
+                    }
+                }
+                let _ = gone_tx.send(true);
+                let joined = lock_shared(&watch_slot)
+                    .take()
+                    .map(|ui| ui.join())
+                    .unwrap_or(Ok(()));
+                *lock_shared(&watch_joined) = Some(joined);
+                watch_ready.notify_one();
+            })
+            .map_err(|e| format!("spawn ui-watch: {e}"))?;
+
+        Ok(Self {
+            slot,
+            gone_rx,
+            gone_tx: None,
+            joined,
+            joined_ready,
+        })
+    }
+
+    pub(crate) fn gone(&self) -> watch::Receiver<bool> {
+        self.gone_rx.clone()
+    }
+
+    pub(crate) fn shutdown_ui(&self) {
+        if let Some(ui) = lock_shared(&self.slot).as_ref() {
+            ui.shutdown();
+        }
+    }
+
+    async fn wait_joined(&self, bound: Duration) {
+        let deadline = Instant::now() + bound;
+        loop {
+            if let Some(result) = lock_shared(&self.joined).take() {
+                if let Err(reason) = result {
+                    tracing::warn!(reason = %reason, "界面线程以错误结束");
+                }
+                return;
+            }
+            if Instant::now() >= deadline {
+                tracing::warn!("界面线程没有在 {} s 内结束", bound.as_secs());
+                return;
+            }
+            let _ = tokio::time::timeout_at(deadline.into(), self.joined_ready.notified()).await;
+        }
+    }
+}
+
+#[allow(clippy::let_and_return)]
+pub(crate) async fn with_ui_teardown<T>(
+    host: &UiHost,
+    bound: Duration,
+    body: impl std::future::Future<Output = T>,
+) -> T {
+    let result = body.await;
+    host.shutdown_ui();
+    host.wait_joined(bound).await;
+    result
+}
+
+pub(crate) struct NoCleanup;
+
+impl UiHandle for NoCleanup {
+    fn shutdown(&self) {}
+}
+
+pub(crate) fn lock_shared<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}

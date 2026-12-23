@@ -1,0 +1,80 @@
+{
+  "title": "stream 1920x1080 desktop loopback 30 s",
+  "env": {
+    "cpu": "Intel(R) Core(TM) Ultra 5 225H",
+    "on_ac": true,
+    "os_build": "26300.10075",
+    "ram_gb": 31.49742889404297
+  },
+  "network_label": "loopback",
+  "stages": [
+    {
+      "name": "glass_to_glass_ms",
+      "unit": "ms",
+      "count": 342,
+      "p50": 11.313975,
+      "p95": 15.63556125,
+      "p99": 16.238881,
+      "mean": 12.152330043859648,
+      "max": 54.1794
+    },
+    {
+      "name": "capture_to_recv_ms",
+      "unit": "ms",
+      "count": 342,
+      "p50": 8.58765,
+      "p95": 12.719494999999998,
+      "p99": 13.066244,
+      "mean": 9.26856725146199,
+      "max": 22.33515
+    },
+    {
+      "name": "decode_ms",
+      "unit": "ms",
+      "count": 342,
+      "p50": 1.2031999999999998,
+      "p95": 1.4732,
+      "p99": 1.7783639999999994,
+      "mean": 1.3228473684210522,
+      "max": 27.1054
+    },
+    {
+      "name": "render_ms",
+      "unit": "ms",
+      "count": 342,
+      "p50": 1.01505,
+      "p95": 1.4665899999999998,
+      "p99": 1.8256489999999992,
+      "mean": 1.0665681286549709,
+      "max": 3.4413
+    },
+    {
+      "name": "frame_interval_ms",
+      "unit": "ms",
+      "count": 341,
+      "p50": 100.2027,
+      "p95": 150.2155,
+      "p99": 154.72356,
+      "mean": 87.36289090909085,
+      "max": 155.2746
+    }
+  ],
+  "notes": [
+    "source: desktop",
+    "present route: HalDx12Shared",
+    "present mode: Immediate",
+    "controller window excluded from capture and cloaked (DWMWA_CLOAK set and read back; the cloak is meant to keep the window's own presents out of the filmed desktop's composition)",
+    "clock rtt p50: 0.20 ms",
+    "receiver report: received=345 decoded=345 dropped_stale=0 late=0",
+    "build profile: release",
+    "measured_at_system_ms: 1797935461869",
+    "load: quiet window since unix_ms 1797935367785",
+    "display: held on by the bench for this run (the turn-on call was delivered at the start; the display's idle timeout does not apply)",
+    "user input watch: not armed (this run sent no clicks)",
+    "primary display: 3072x1920 @ 60 Hz",
+    "loopback: same-machine run, internal timestamps only (glass-to-glass ends at render completion, no display scan-out)",
+    "fps (trace count, captures at/after the clock-estimate instant): 11.3 (341 traces / 30.1 s)",
+    "fps (1000 / frame_interval_ms median): 10.0 — the --check gate uses the frame-interval one",
+    "compositor: 60 compositions in the busiest second on a display reported as 60 Hz (not more than it refreshes)"
+  ]
+}

@@ -1,0 +1,52 @@
+[package]
+name = "yq-core"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[features]
+# Opus (libopus, built from source by CMake) sits behind an optional
+# feature: the gates on other targets never build it, and the crate's own
+# tests run without it against the codec fakes.
+opus = ["dep:opus"]
+# The impaired link is an iroh custom transport: three of iroh's own
+# dependencies become ours, to name its types. All are in the lock file.
+testutil = [
+    "iroh/unstable-custom-transports",
+    "dep:iroh-base",
+    "dep:noq-udp",
+    "dep:n0-watcher",
+]
+
+[dependencies]
+iroh.workspace = true
+iroh-base = { workspace = true, optional = true }
+noq-udp = { workspace = true, optional = true }
+n0-watcher = { workspace = true, optional = true }
+# The audio codec, behind the `opus` feature (libopus is built by CMake).
+opus = { workspace = true, optional = true }
+# Only to choose the congestion controller (`CongestionControl`).
+noq-proto.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+bincode.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+argon2.workspace = true
+hmac.workspace = true
+reqwest.workspace = true
+mdns-sd.workspace = true
+reed-solomon-erasure.workspace = true
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
+tempfile.workspace = true
+# Lets the unit tests pause the clock (`start_paused = true`).
+tokio = { workspace = true, features = ["test-util"] }
+# Lets integration tests under tests/ use yq_core::testutil without --features.
+yq-core = { path = ".", features = ["testutil"] }

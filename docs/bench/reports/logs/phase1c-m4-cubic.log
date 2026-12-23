@@ -1,0 +1,12 @@
+exit: 0
+command: yq-bench stream --source synth --impaired m4 --seconds 30 --out docs/bench/reports/phase1c-m4-cubic.json
+started: 2026-12-21 15:59:35  finished: 2026-12-21 16:01:09  head: 0aca7a2
+stream 1920x1080 synth in-process m4 cc cubic 30 s
+stage                    count       p50       p95       p99      mean       max
+present_gap_ms              22    977.06   2558.66   2586.13   1144.98   2587.56
+capture_to_present_ms       23   1024.45   2032.37   2500.10   1037.66   2619.74
+first_present_ms             1   2725.14   2725.14   2725.14   2725.14   2725.14
+note: load: quiet window since unix_ms 1797897576167
+note: presented_by: fake-presenter — in-process run: glass-to-glass ends at decode → presenter, no window, no vsync; the clean two-process numbers stay the latency reference
+note: first present is anchored at the pipelines' start (both handles in hand), not at the process start
+note: bitrate: 8000 kbps (constructed; this MFT reads it once, as a padding budget)

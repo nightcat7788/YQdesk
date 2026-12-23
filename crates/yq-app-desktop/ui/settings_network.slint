@@ -1,0 +1,121 @@
+// 设置 › 网络：服务器地址与注册码（2A Task 10）。配置了服务器地址才有
+// 目录（裁决 R-2A-2）：注册拿 9 位短 ID、在线心跳、按设备 ID 连接都从这
+// 里来。局域网发现（2A Task 12）：开关控制被控端的 mDNS 宣告（关掉即
+// unregister），状态行由宣告任务回喂。保存走 save-network 回调——与别名
+// 行同一处理。
+import { LineEdit } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Card, SecondaryButton, ToggleSwitch } from "widgets.slint";
+
+export component SettingsNetwork inherits Rectangle {
+    in-out property <string> server-url;         // "" = 未配置（裁决 R-2A-2）
+    in-out property <string> registration-code;  // 自托管服务器的注册码
+    callback save-network();                     // 修改 → settings_ui 落盘；下一轮 presence 起生效
+    // —— 局域网发现（2A Task 12）：开关落盘 settings.json 的
+    //    lan_discovery，宣告任务现读（关掉即 unregister）；status 是宣告
+    //    状态的一行说明，空串不显示。
+    in-out property <bool> lan-discovery;
+    callback lan-discovery-changed();
+    in property <string> discovery-status;
+
+    background: transparent;
+    VerticalLayout {
+        padding: 24px;
+        spacing: 16px;
+        Card {
+            vertical-stretch: 0;
+            VerticalLayout {
+                padding: Theme.card-pad;
+                spacing: 14px;
+                VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "服务器地址";
+                        color: Theme.text-label;
+                        font-size: Theme.body-size;
+                    }
+                    Rectangle {
+                        height: Theme.control-height;
+                        LineEdit {
+                            width: 100%;
+                            height: 100%;
+                            text <=> root.server-url;
+                            placeholder-text: "例如 http://192.168.1.10:8710";
+                        }
+                    }
+                }
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text {
+                            text: "注册码";
+                            color: Theme.text-label;
+                            font-size: Theme.body-size;
+                        }
+                        Rectangle {
+                            height: Theme.control-height;
+                            LineEdit {
+                                width: 100%;
+                                height: 100%;
+                                text <=> root.registration-code;
+                                placeholder-text: "服务器启动时生成的那串";
+                                // 注册码是低值机密（裁决 R-2A-4）：输入时打
+                                // 点，不回显明文（评审 N-T10-5）。
+                                input-type: InputType.password;
+                            }
+                        }
+                    }
+                SecondaryButton {
+                    text: "保存";
+                    clicked => { root.save-network(); }
+                }
+            }
+        }
+
+        // 局域网发现（设计 7.2 的局域网直连）：开关开着时本机在局域网里
+        // 宣告自己（mDNS），同一局域网里的设备输入 IP 就能直连，不经服务
+        // 器。验证阶梯不变：发现只解决「找到对方」，连上仍要过授权。
+        Card {
+            vertical-stretch: 0;
+            VerticalLayout {
+                padding: Theme.card-pad;
+                spacing: 14px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    VerticalLayout {
+                        spacing: 4px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: "局域网发现";
+                            font-size: Theme.card-title-size;
+                            font-weight: 700;
+                            color: Theme.text-main;
+                        }
+                        Text {
+                            text: "开启后，同一局域网里的设备输入本机 IP 就能直连，不经过服务器";
+                            font-size: Theme.body-size;
+                            color: Theme.text-secondary;
+                            wrap: word-wrap;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        ToggleSwitch {
+                            checked: root.lan-discovery;
+                            toggled(next) => {
+                                root.lan-discovery = next;
+                                root.lan-discovery-changed();
+                            }
+                        }
+                    }
+                }
+                // 宣告状态的一行说明（宣告任务回喂，空串不显示）。
+                if root.discovery-status != "": Text {
+                    text: root.discovery-status;
+                    font-size: Theme.small-size;
+                    color: Theme.text-secondary;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}

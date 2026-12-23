@@ -1,0 +1,1409 @@
+//! Media Foundation hardware video encoder (H.264 / HEVC / AV1) fed with
+//! NV12 textures straight from GPU memory, implemented behind the
+//! [`Encoder`] trait. The encoder MFT is driven through its
+//! `IMFMediaEventGenerator` (`METransformNeedInput` / `METransformHaveOutput`,
+//! polled with `GetEvent(MF_EVENT_FLAG_NO_WAIT)`), input textures are wrapped
+//! with `MFCreateDXGISurfaceBuffer` on the render GPU's D3D11 device, so no
+//! CPU round trip touches the pixels until the coded bytes are copied out of
+//! the output sample.
+//!
+//! Ported from the phase 0 `media-loop` spike (`encoder.rs`), with errors
+//! mapped onto [`PlatformError`]. The spike's measurement harness
+//! (`EncoderConfig`, `encode_pipelined`, dump files, report stages) is not
+//! part of the product; what remains is the MFT setup, the single-frame
+//! encode path behind [`Encoder::encode`], and the pipelined
+//! [`MfEncoder::submit`]/[`MfEncoder::wait_output`]/[`MfEncoder::drain`]
+//! primitives the order/count test drives.
+//!
+//! The bitrate is read once by the MFT at construction
+//! (`CODECAPI_AVEncCommonMeanBitRate` in [`MfEncoder::new`]). At runtime the
+//! [`Encoder`] trait can *ask* for a new target
+//! ([`Encoder::set_bitrate_kbps`], which this MFT accepts and silently
+//! ignores - measured) or rebuild the encoder in place at the new target
+//! ([`Encoder::rebuild_at`]); the rate-control mode is a construction-time
+//! choice ([`MfEncoder::with_rate_control`]).
+//!
+//! Poisoning: the MFT pairs one output to one input, in order. If the
+//! single-frame path ever times out waiting for an output (the `OUTPUT_WAIT`
+//! bound in [`Encoder::encode`]), the stale output would answer every later
+//! call one frame late — bytes, keyframe flags and latency stats all shift by
+//! one frame while every call "succeeds", so a downstream consecutive-failure
+//! stop would never fire. [`MfEncoder`] therefore poisons itself on that
+//! timeout: every entry point (`encode`/`encode_nv12`/`submit`/
+//! `wait_output`/`drain`) then fails with an "encoder poisoned: …"
+//! [`PlatformError::Other`] naming the cause, and the stream must be
+//! restarted.
+
+use std::cell::Cell;
+use std::collections::{HashSet, VecDeque};
+use std::sync::Once;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{LUID, RPC_E_CHANGED_MODE, VARIANT_BOOL};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_RENDER_TARGET, D3D11_RESOURCE_MISC_FLAG, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+};
+use windows::Win32::Media::MediaFoundation::{
+    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
+    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoGradualIntraRefresh,
+    CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFDXGIDeviceManager,
+    IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, METransformDrainComplete,
+    METransformHaveOutput, METransformNeedInput, MF_E_DXGI_VIDEO_DEVICE_LOCKED,
+    MF_E_NO_EVENTS_AVAILABLE, MF_E_NO_MORE_TYPES, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_E_VIDEO_DEVICE_LOCKED, MF_EVENT_FLAG_NO_WAIT,
+    MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE,
+    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateAttributes, MFCreateDXGIDeviceManager,
+    MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFMediaType_Video, MFSTARTUP_LITE, MFSampleExtension_CleanPoint, MFStartup,
+    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE,
+    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFT_REGISTER_TYPE_INFO, MFTEnum2, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_CBR,
+    eAVEncCommonRateControlMode_UnconstrainedVBR,
+};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Variant::{VARIANT, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4};
+use windows::core::{Interface, PWSTR};
+
+use crate::color::ColorConverter;
+use crate::gpu::{Gpu, create_nv12_texture};
+use crate::gpu_wait::gpu_flush_and_wait;
+use crate::texture::WinTexture;
+use yq_core::clock::monotonic_ns;
+use yq_core::platform::{
+    CapturedFrame, EncodedBytes, Encoder, EncoderCapabilities, PlatformError, RateControl,
+    ScaleTier,
+};
+use yq_core::protocol::Codec;
+
+/// Adapter enumeration works through `MFTEnum2` with the
+/// `MFT_ENUM_ADAPTER_LUID` attribute: the OS only returns MFTs registered for
+/// that adapter, which is exactly the same-GPU guarantee
+/// [`list_hardware_encoders`] needs. (`MFTEnumEx`'s
+/// `MFT_ENUM_FLAG_ENUM_ADAPTERS` was tried first; on this OS build it
+/// attaches no adapter attribute to the activations, so it cannot be used to
+/// verify the adapter.)
+static MF_STARTUP: Once = Once::new();
+
+thread_local! {
+    /// Set once this thread has an apartment (joined the MTA, or was found
+    /// already in one): [`ensure_mta`] then returns without touching COM.
+    static MTA_JOINED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Joins the calling thread to the multithreaded apartment (MTA), so it may
+/// use the COM interface pointers stored in [`MfEncoder`] and
+/// [`crate::decoder::MfDecoder`] directly. Idempotent and cheap: a
+/// thread-local flag keeps every call after the first from touching COM at
+/// all. Best effort: S_OK and S_FALSE mean the thread just joined, and
+/// `RPC_E_CHANGED_MODE` means the thread already has *an* apartment -
+/// possibly an STA, not necessarily the MTA - and that is still treated as
+/// success: the code relies on the hardware MFTs and D3D11/MF interfaces it
+/// drives being free-threaded (agile, with the free-threaded marshaler
+/// registered), so direct calls are correct from any apartment. Anything
+/// else is logged and reported as `false`.
+/// Never balances with `CoUninitialize`: the thread stays in the MTA for
+/// its whole lifetime, which is what the SAFETY contracts on
+/// [`MfEncoder`]/[`crate::decoder::MfDecoder`] rely on.
+pub(crate) fn ensure_mta() -> bool {
+    if MTA_JOINED.with(Cell::get) {
+        return true;
+    }
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let joined = hr.is_ok() || hr == RPC_E_CHANGED_MODE;
+    if joined {
+        MTA_JOINED.with(|flag| flag.set(true));
+    } else {
+        tracing::warn!("CoInitializeEx(COINIT_MULTITHREADED) failed: {hr}");
+    }
+    joined
+}
+
+/// Media Foundation for the process (exactly once), with the calling thread
+/// joined to the MTA first. Construction-time helper, shared with
+/// [`crate::decoder`]; the per-call entry points additionally run
+/// [`ensure_mta`] so they are safe on any thread.
+pub(crate) fn init_mf() {
+    ensure_mta();
+    MF_STARTUP.call_once(|| unsafe {
+        if let Err(err) = MFStartup(MF_VERSION, MFSTARTUP_LITE) {
+            tracing::warn!("MFStartup failed: {err}");
+        }
+    });
+}
+
+/// Maps a Windows error onto [`PlatformError`]: a lost GPU device (TDR,
+/// desktop switch, driver reset) is [`PlatformError::SessionUnavailable`],
+/// everything else is [`PlatformError::Other`].
+fn map_mf_err(context: &str, err: windows::core::Error) -> PlatformError {
+    if is_device_lost(err.code()) {
+        PlatformError::SessionUnavailable(format!("{context}: {err}"))
+    } else {
+        PlatformError::Other(format!("{context}: {err}"))
+    }
+}
+
+fn is_device_lost(code: windows::core::HRESULT) -> bool {
+    code == DXGI_ERROR_DEVICE_REMOVED
+        || code == DXGI_ERROR_DEVICE_HUNG
+        || code == DXGI_ERROR_DEVICE_RESET
+        || code == MF_E_VIDEO_DEVICE_LOCKED
+        || code == MF_E_DXGI_VIDEO_DEVICE_LOCKED
+}
+
+/// `windows` 0.101 exposes `ICodecAPI::SetValue` with a `VARIANT`, so the
+/// classic `PROPVARIANT` helpers do not apply; these helpers build the
+/// scalar `VARIANT`s the codec API expects. The knobs are best effort: an
+/// unsupported knob logs a warning instead of failing the stream.
+fn codec_set_ui4(api: &ICodecAPI, guid: &windows::core::GUID, value: u32, what: &str) {
+    let mut var = VARIANT::default();
+    var.Anonymous.Anonymous = core::mem::ManuallyDrop::new(VARIANT_0_0 {
+        vt: VT_UI4,
+        wReserved1: 0,
+        wReserved2: 0,
+        wReserved3: 0,
+        Anonymous: VARIANT_0_0_0 { ulVal: value },
+    });
+    unsafe {
+        if let Err(err) = api.SetValue(guid, &var) {
+            tracing::warn!("codec API {what} not accepted: {err}");
+        }
+    }
+}
+
+/// [`codec_set_ui4`]'s fallible sibling for the one knob whose failure the
+/// caller must see: `Encoder::set_bitrate_kbps`'s contract promises `Err`
+/// for "a hard failure of the request itself". Every other knob call keeps
+/// its best-effort logging.
+fn codec_set_ui4_checked(
+    api: &ICodecAPI,
+    guid: &windows::core::GUID,
+    value: u32,
+    what: &str,
+) -> Result<(), PlatformError> {
+    let mut var = VARIANT::default();
+    var.Anonymous.Anonymous = core::mem::ManuallyDrop::new(VARIANT_0_0 {
+        vt: VT_UI4,
+        wReserved1: 0,
+        wReserved2: 0,
+        wReserved3: 0,
+        Anonymous: VARIANT_0_0_0 { ulVal: value },
+    });
+    unsafe {
+        api.SetValue(guid, &var)
+            .map_err(|err| map_mf_err(what, err))
+    }
+}
+
+fn codec_set_bool(api: &ICodecAPI, guid: &windows::core::GUID, value: bool, what: &str) {
+    let mut var = VARIANT::default();
+    var.Anonymous.Anonymous = core::mem::ManuallyDrop::new(VARIANT_0_0 {
+        vt: VT_BOOL,
+        wReserved1: 0,
+        wReserved2: 0,
+        wReserved3: 0,
+        Anonymous: VARIANT_0_0_0 {
+            boolVal: VARIANT_BOOL(if value { -1 } else { 0 }),
+        },
+    });
+    unsafe {
+        if let Err(err) = api.SetValue(guid, &var) {
+            tracing::warn!("codec API {what} not accepted: {err}");
+        }
+    }
+}
+
+/// The compressed elementary-stream GUID an encoder MFT produces for `codec`.
+fn output_subtype(codec: Codec) -> windows::core::GUID {
+    match codec {
+        Codec::H264 => MFVideoFormat_H264,
+        Codec::Hevc => MFVideoFormat_HEVC,
+        Codec::Av1 => MFVideoFormat_AV1,
+    }
+}
+
+/// A hardware encoder MFT found on the render GPU's adapter.
+pub struct EncoderInfo {
+    pub name: String,
+    pub codec: Codec,
+    pub adapter_luid: LUID,
+}
+
+/// Lists hardware encoder MFTs that live on the same adapter as `gpu`.
+/// Encoders on other adapters are excluded: feeding them the render GPU's
+/// textures would break zero-copy later.
+pub fn list_hardware_encoders(gpu: &Gpu) -> Result<Vec<EncoderInfo>, PlatformError> {
+    init_mf();
+    let mut out = Vec::new();
+    for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
+        for (info, _activate) in encoders_on_adapter(gpu, codec)? {
+            out.push(info);
+        }
+    }
+    Ok(out)
+}
+
+/// One encoded output as the MFT delivered it. `frame_no` is the input frame
+/// number the output answers (the MFT echoes the input sample's timestamp
+/// back; when it provides no usable timestamp, the sequential output count
+/// is used, which trivially keeps order). [`Encoder::encode`] wraps it into
+/// [`EncodedBytes`]; the pipelined [`MfEncoder::submit`],
+/// [`MfEncoder::wait_output`] and [`MfEncoder::drain`] primitives hand these
+/// out so a caller can prove outputs kept submission order.
+pub struct EncodedFrame {
+    pub data: Vec<u8>,
+    pub keyframe: bool,
+    pub frame_no: u64,
+}
+
+/// Poll interval for the event-driven waits of the pipelined primitives.
+/// Short enough to add at most a fraction of a millisecond of artificial
+/// delay, long enough to keep the CPU mostly idle while the MFT works.
+const PIPELINE_POLL: Duration = Duration::from_micros(200);
+
+/// How long [`Encoder::encode`] waits for an output the single-frame path
+/// did not deliver yet (the hardware emits its first output ~1-2 ms after
+/// the input, never anywhere near this bound unless it truly stalled).
+const OUTPUT_WAIT: Duration = Duration::from_secs(2);
+
+/// Rotating encode-input textures, so the BGRA -> NV12 conversion of frame
+/// n+1 does not overwrite the texture the MFT may still be reading for
+/// frame n (the spike's measurement driver used the same rotation).
+const NV12_POOL_SIZE: usize = 3;
+
+pub struct MfEncoder {
+    transform: IMFTransform,
+    events: IMFMediaEventGenerator,
+    codec: Codec,
+    /// Negotiated source size; [`Encoder::rebuild_scaled`] always computes
+    /// scaled sizes from these values so successive rebuilds cannot drift.
+    source_width: u16,
+    source_height: u16,
+    width: u16,
+    height: u16,
+    bitrate_kbps: u32,
+    /// Capability declaration read once at construction.
+    caps: EncoderCapabilities,
+    /// Last period accepted by [`Encoder::set_intra_refresh`].
+    intra_refresh_period: Option<u32>,
+    /// GOP size the encoder was constructed with; kept so [`Encoder::rebuild_at`]
+    /// can reconstruct an identical encoder at a new bitrate.
+    gop: u32,
+    /// Rate-control mode the encoder was constructed with; kept for
+    /// [`Encoder::rebuild_at`].
+    rate_control: RateControl,
+    /// The render GPU this encoder runs on; kept for [`Encoder::rebuild_at`]
+    /// (a rebuild constructs a fresh MFT on the same device).
+    gpu: Gpu,
+    converter: ColorConverter,
+    nv12_pool: [ID3D11Texture2D; NV12_POOL_SIZE],
+    nv12_slot: usize,
+    // Held (not read) to keep the D3D device manager and the negotiated
+    // output media type alive for the encoder's lifetime.
+    #[allow(dead_code)]
+    device_manager: IMFDXGIDeviceManager,
+    #[allow(dead_code)]
+    output_type: IMFMediaType,
+    codec_api: Option<ICodecAPI>,
+    frame_ticks: i64,
+    sample_time: i64,
+    /// Count of outputs produced so far; the fallback identity for
+    /// [`EncodedFrame::frame_no`] when the MFT echoes no timestamp.
+    output_seq: u64,
+    /// Frames already pulled out of the MFT but not yet returned to the
+    /// caller; served before new output so none is ever lost.
+    pending: VecDeque<EncodedFrame>,
+    need_input: bool,
+    have_output: bool,
+    drain_complete: bool,
+    drain_started: bool,
+    mft_provides_output_samples: bool,
+    output_cb_size: u32,
+    /// Set once the input/output pairing broke (see the module header's
+    /// poisoning paragraph): the reason is named in every later error. Never
+    /// cleared — the misalignment is not recoverable mid-stream.
+    poisoned: Option<String>,
+    /// Set by [`Encoder::rebuild_at`]: the first submission of the fresh
+    /// stream forces a keyframe so the receiver can resynchronize.
+    force_next_keyframe: bool,
+}
+
+/// The typed error every entry point returns once the encoder is poisoned.
+/// A free function of the reason, so tests can assert its shape without
+/// hardware.
+fn poisoned_error(reason: Option<&str>) -> PlatformError {
+    PlatformError::Other(format!(
+        "encoder poisoned: {} — the input/output pairing is broken, every later \
+         call fails and the stream must be restarted",
+        reason.unwrap_or("unknown reason")
+    ))
+}
+
+impl MfEncoder {
+    /// Activates the first hardware encoder of `codec` on the render GPU's
+    /// adapter and configures it: D3D11-aware, async-unlocked, CBR at
+    /// `bitrate_kbps`, no B-frames, low-latency, GOP as requested. The
+    /// bitrate is read by the MFT at construction only; mid-stream, callers
+    /// can ask through [`Encoder::set_bitrate_kbps`] (this MFT ignores the
+    /// request - measured) or rebuild through [`Encoder::rebuild_at`]. The
+    /// nominal cadence is 60 fps (the MFT only needs monotonic timestamps).
+    pub fn new(
+        gpu: &Gpu,
+        codec: Codec,
+        width: u16,
+        height: u16,
+        bitrate_kbps: u32,
+        gop: u32,
+    ) -> Result<Self, PlatformError> {
+        Self::with_rate_control(
+            gpu,
+            codec,
+            width,
+            height,
+            bitrate_kbps,
+            gop,
+            RateControl::Cbr,
+        )
+    }
+
+    /// Like [`MfEncoder::new`], but picks the rate-control mode; see
+    /// [`RateControl`] for what each mode does on this hardware (padding
+    /// budget vs no padding, and neither holds rich content to the
+    /// bitrate). Everything else - the knobs, their order, low latency,
+    /// the 60 fps cadence - is identical, and [`MfEncoder::new`] is exactly
+    /// this function with `RateControl::Cbr`.
+    pub fn with_rate_control(
+        gpu: &Gpu,
+        codec: Codec,
+        width: u16,
+        height: u16,
+        bitrate_kbps: u32,
+        gop: u32,
+        rate_control: RateControl,
+    ) -> Result<Self, PlatformError> {
+        init_mf();
+        let mut matches = encoders_on_adapter(gpu, codec)?;
+        let Some((_info, activate)) = matches.pop() else {
+            return Err(PlatformError::Unsupported(format!(
+                "no hardware {codec:?} encoder on the render GPU's adapter"
+            )));
+        };
+        drop(matches);
+        let (w, h) = (u32::from(width), u32::from(height));
+        unsafe {
+            let transform: IMFTransform = activate
+                .ActivateObject()
+                .map_err(|e| map_mf_err("ActivateObject", e))?;
+            // Async MFTs stay locked until the caller sets the unlock flag;
+            // D3D11-awareness is advertised by the MFT, set here defensively.
+            let attrs = transform
+                .GetAttributes()
+                .map_err(|e| map_mf_err("GetAttributes", e))?;
+            attrs
+                .SetUINT32(&MF_SA_D3D11_AWARE, 1)
+                .map_err(|e| map_mf_err("set MF_SA_D3D11_AWARE", e))?;
+            attrs
+                .SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
+                .map_err(|e| map_mf_err("set MF_TRANSFORM_ASYNC_UNLOCK", e))?;
+            let events: IMFMediaEventGenerator = transform
+                .cast()
+                .map_err(|e| map_mf_err("cast to IMFMediaEventGenerator", e))?;
+
+            // Device manager bound to the render GPU's D3D11 device; the MFT
+            // allocates its internal surfaces there (zero-copy input).
+            let mut reset_token = 0u32;
+            let mut manager = None;
+            MFCreateDXGIDeviceManager(&mut reset_token, &mut manager)
+                .map_err(|e| map_mf_err("MFCreateDXGIDeviceManager", e))?;
+            let device_manager = manager.ok_or_else(|| {
+                PlatformError::Other("MFCreateDXGIDeviceManager produced no manager".into())
+            })?;
+            device_manager
+                .ResetDevice(&gpu.device, reset_token)
+                .map_err(|e| map_mf_err("IMFDXGIDeviceManager::ResetDevice", e))?;
+            transform
+                .ProcessMessage(
+                    MFT_MESSAGE_SET_D3D_MANAGER,
+                    device_manager.as_raw() as usize,
+                )
+                .map_err(|e| map_mf_err("MFT_MESSAGE_SET_D3D_MANAGER", e))?;
+
+            // Output first, then input: the Intel hardware encoder MFTs
+            // reject SetInputType with MF_E_TRANSFORM_TYPE_NOT_SET until a
+            // matching output type exists.
+            let mut output_type = None;
+            for index in 0..64u32 {
+                match transform.GetOutputAvailableType(0, index) {
+                    Ok(t) => {
+                        let subtype = t
+                            .GetGUID(&MF_MT_SUBTYPE)
+                            .map_err(|e| map_mf_err("read output MF_MT_SUBTYPE", e))?;
+                        if subtype == output_subtype(codec) {
+                            output_type = Some(t);
+                            break;
+                        }
+                    }
+                    Err(err) if err.code() == MF_E_NO_MORE_TYPES => break,
+                    Err(err) => return Err(map_mf_err("GetOutputAvailableType", err)),
+                }
+            }
+            let output_type = output_type.ok_or_else(|| {
+                PlatformError::Unsupported(format!("encoder offers no {codec:?} output"))
+            })?;
+            output_type
+                .SetUINT32(&MF_MT_AVG_BITRATE, bitrate_kbps * 1000)
+                .map_err(|e| map_mf_err("set MF_MT_AVG_BITRATE", e))?;
+            output_type
+                .SetUINT64(&MF_MT_FRAME_SIZE, pack_two32(w, h))
+                .map_err(|e| map_mf_err("set output MF_MT_FRAME_SIZE", e))?;
+            output_type
+                .SetUINT64(&MF_MT_FRAME_RATE, pack_two32(60, 1))
+                .map_err(|e| map_mf_err("set output MF_MT_FRAME_RATE", e))?;
+            transform
+                .SetOutputType(0, &output_type, 0)
+                .map_err(|e| map_mf_err("SetOutputType", e))?;
+
+            // Input: NV12, progressive, frame size and cadence as requested.
+            let input_type = MFCreateMediaType().map_err(|e| map_mf_err("MFCreateMediaType", e))?;
+            input_type
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .map_err(|e| map_mf_err("set MF_MT_MAJOR_TYPE", e))?;
+            input_type
+                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
+                .map_err(|e| map_mf_err("set input MF_MT_SUBTYPE", e))?;
+            input_type
+                .SetUINT64(&MF_MT_FRAME_SIZE, pack_two32(w, h))
+                .map_err(|e| map_mf_err("set input MF_MT_FRAME_SIZE", e))?;
+            input_type
+                .SetUINT64(&MF_MT_FRAME_RATE, pack_two32(60, 1))
+                .map_err(|e| map_mf_err("set input MF_MT_FRAME_RATE", e))?;
+            input_type
+                .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+                .map_err(|e| map_mf_err("set MF_MT_INTERLACE_MODE", e))?;
+            input_type
+                .SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)
+                .map_err(|e| map_mf_err("set MF_MT_ALL_SAMPLES_INDEPENDENT", e))?;
+            transform
+                .SetInputType(0, &input_type, 0)
+                .map_err(|e| map_mf_err("SetInputType", e))?;
+
+            // Rate control and latency knobs. The MFT reads the bitrate and
+            // the rate-control mode once, here, before streaming starts;
+            // runtime SetValue calls on the same knobs are accepted but
+            // ignored (measured), which is why [`Encoder::rebuild_at`]
+            // constructs a fresh MFT instead.
+            let codec_api = transform.cast::<ICodecAPI>().ok();
+            if let Some(api) = &codec_api {
+                let (rc_mode, rc_mode_what) = match rate_control {
+                    RateControl::Cbr => (eAVEncCommonRateControlMode_CBR, "CBR rate control"),
+                    RateControl::UnconstrainedVbr => (
+                        eAVEncCommonRateControlMode_UnconstrainedVBR,
+                        "UnconstrainedVBR rate control",
+                    ),
+                };
+                codec_set_ui4(
+                    api,
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    rc_mode.0 as u32,
+                    rc_mode_what,
+                );
+                codec_set_ui4(
+                    api,
+                    &CODECAPI_AVEncCommonMeanBitRate,
+                    bitrate_kbps * 1000,
+                    "mean bitrate",
+                );
+                codec_set_ui4(api, &CODECAPI_AVEncMPVGOPSize, gop, "GOP size");
+                codec_set_ui4(
+                    api,
+                    &CODECAPI_AVEncMPVDefaultBPictureCount,
+                    0,
+                    "no B-frames",
+                );
+                codec_set_bool(api, &CODECAPI_AVLowLatencyMode, true, "low latency mode");
+            }
+
+            transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
+                .map_err(|e| map_mf_err("MFT_MESSAGE_NOTIFY_BEGIN_STREAMING", e))?;
+            transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
+                .map_err(|e| map_mf_err("MFT_MESSAGE_NOTIFY_START_OF_STREAM", e))?;
+
+            let stream_info = transform
+                .GetOutputStreamInfo(0)
+                .map_err(|e| map_mf_err("GetOutputStreamInfo", e))?;
+            let mft_provides_output_samples = stream_info.dwFlags
+                & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
+                    as u32
+                != 0;
+
+            // The BGRA -> NV12 converter plus the rotating encode-input
+            // textures. The video processor's output view requires the
+            // render-target bind flag on its NV12 destination.
+            let converter = ColorConverter::new(gpu)?;
+            let (render, misc) = (D3D11_BIND_RENDER_TARGET, D3D11_RESOURCE_MISC_FLAG(0));
+            let nv12_pool = [
+                create_nv12_texture(&gpu.device, w, h, render, misc)?,
+                create_nv12_texture(&gpu.device, w, h, render, misc)?,
+                create_nv12_texture(&gpu.device, w, h, render, misc)?,
+            ];
+
+            // Probe gradual intra-refresh once at construction; only a claim
+            // (`IsSupported == S_OK`) — real MFT behaviour stays on the debt list.
+            let intra_refresh = codec_api.as_ref().is_some_and(|api| {
+                api.IsSupported(&CODECAPI_AVEncVideoGradualIntraRefresh)
+                    .is_ok()
+            });
+            let caps = EncoderCapabilities {
+                // Measured: SetValue is accepted and ignored on this MFT.
+                bitrate_honoured: false,
+                scaled_rebuild: true,
+                intra_refresh,
+            };
+
+            Ok(Self {
+                transform,
+                events,
+                codec,
+                source_width: width,
+                source_height: height,
+                width,
+                height,
+                bitrate_kbps,
+                caps,
+                intra_refresh_period: None,
+                gop,
+                rate_control,
+                gpu: gpu.clone(),
+                converter,
+                nv12_pool,
+                nv12_slot: 0,
+                device_manager,
+                output_type,
+                codec_api,
+                frame_ticks: 10_000_000i64 / 60,
+                sample_time: 0,
+                output_seq: 0,
+                pending: VecDeque::new(),
+                need_input: false,
+                have_output: false,
+                drain_complete: false,
+                drain_started: false,
+                mft_provides_output_samples,
+                output_cb_size: stream_info.cbSize,
+                poisoned: None,
+                force_next_keyframe: false,
+            })
+        }
+    }
+
+    /// Marks the encoder poisoned (`reason` names the first cause) and
+    /// returns the error every later call gets.
+    fn poison(&mut self, reason: String) -> PlatformError {
+        if self.poisoned.is_none() {
+            tracing::warn!(reason = %reason, "encoder poisoned; every later call will fail");
+            self.poisoned = Some(reason);
+        }
+        poisoned_error(self.poisoned.as_deref())
+    }
+
+    /// Poisoned on every later call through this `#[cfg(test)]` helper, so
+    /// the entry points' guard can be asserted without manufacturing a
+    /// genuine output timeout.
+    #[cfg(test)]
+    fn poison_for_test(&mut self) {
+        if self.poisoned.is_none() {
+            self.poisoned = Some("test injection".into());
+        }
+    }
+
+    /// The codec this encoder produces.
+    pub fn codec(&self) -> Codec {
+        self.codec
+    }
+
+    /// Submits one NV12 texture as input and returns an encoded frame when
+    /// one is already ready (possibly from an earlier submission). This is
+    /// the spike's single-frame encode path; [`Encoder::encode`] layers the
+    /// BGRA -> NV12 conversion and the one-output-per-input contract on top.
+    /// A poisoned encoder (see the module header) fails here like everywhere
+    /// else instead of handing out a stale frame.
+    pub fn encode_nv12(
+        &mut self,
+        nv12: &ID3D11Texture2D,
+        force_keyframe: bool,
+    ) -> Result<Option<EncodedFrame>, PlatformError> {
+        if self.poisoned.is_some() {
+            return Err(poisoned_error(self.poisoned.as_deref()));
+        }
+        // This is a public entry point too: it must work on a pipeline thread
+        // that never ran init_mf, so join the MTA before touching COM.
+        ensure_mta();
+        let force = force_keyframe || self.force_next_keyframe;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            self.pump_events()?;
+            if self.need_input {
+                break;
+            }
+            // The MFT will not post METransformNeedInput while output is
+            // pending, so take output while waiting or we deadlock.
+            if self.have_output {
+                self.have_output = false;
+                if let Some(frame) = self.take_output()? {
+                    self.pending.push_back(frame);
+                }
+                continue;
+            }
+            if Instant::now() >= deadline {
+                return Err(PlatformError::Other(
+                    "timed out waiting for METransformNeedInput".into(),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.need_input = false;
+        self.force_next_keyframe = false;
+        if force && let Some(api) = &self.codec_api {
+            codec_set_ui4(api, &CODECAPI_AVEncVideoForceKeyFrame, 1, "force keyframe");
+        } else if force {
+            // 没有 codec API 就拧不上关键帧旋钮：重建换来的“下一帧是关键帧”
+            // 的保证丢了，这里必须留一条日志（真实 MFT 上到不了这里）。
+            tracing::warn!("codec_api is None: the requested keyframe cannot be forced");
+        }
+
+        unsafe {
+            // Wrap the GPU texture; no pixel ever crosses to the CPU here.
+            let buffer =
+                MFCreateDXGISurfaceBuffer(&<ID3D11Texture2D as Interface>::IID, nv12, 0, false)
+                    .map_err(|e| map_mf_err("MFCreateDXGISurfaceBuffer", e))?;
+            let sample = MFCreateSample().map_err(|e| map_mf_err("MFCreateSample", e))?;
+            sample
+                .AddBuffer(&buffer)
+                .map_err(|e| map_mf_err("IMFSample::AddBuffer", e))?;
+            sample
+                .SetSampleTime(self.sample_time)
+                .map_err(|e| map_mf_err("SetSampleTime", e))?;
+            sample
+                .SetSampleDuration(self.frame_ticks)
+                .map_err(|e| map_mf_err("SetSampleDuration", e))?;
+            self.sample_time += self.frame_ticks;
+
+            self.transform
+                .ProcessInput(0, &sample, 0)
+                .map_err(|e| map_mf_err("ProcessInput", e))?;
+        }
+
+        // Grab output that has become ready in the meantime.
+        self.pump_events()?;
+        if self.have_output {
+            self.have_output = false;
+            if let Some(frame) = self.take_output()? {
+                self.pending.push_back(frame);
+            }
+        }
+        Ok(self.pending.pop_front())
+    }
+
+    /// Pipelined submission: waits (pumping events and taking every output
+    /// that becomes ready while waiting, so the MFT is never blocked on us)
+    /// until the MFT posts `METransformNeedInput`, then runs one
+    /// `ProcessInput`. Returns every output completed during the call —
+    /// frames already pulled into the pending queue first, then anything
+    /// that became ready alongside or right after this submission. The
+    /// caller stays responsible for pulling the remaining outstanding
+    /// outputs with [`MfEncoder::wait_output`]. Unlike [`MfEncoder::encode_nv12`],
+    /// this never stops to deliver one output per submission, which is what
+    /// lets several frames be in flight at once. A poisoned encoder (see the
+    /// module header) fails here instead of submitting into a broken pairing.
+    pub fn submit(
+        &mut self,
+        nv12: &ID3D11Texture2D,
+        force_keyframe: bool,
+    ) -> Result<Vec<EncodedFrame>, PlatformError> {
+        if self.poisoned.is_some() {
+            return Err(poisoned_error(self.poisoned.as_deref()));
+        }
+        ensure_mta();
+        let force = force_keyframe || self.force_next_keyframe;
+        let mut ready: Vec<EncodedFrame> = self.pending.drain(..).collect();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            self.pump_events()?;
+            if self.need_input {
+                break;
+            }
+            // The MFT will not post METransformNeedInput while output is
+            // pending, so take output while waiting or we deadlock.
+            if self.have_output {
+                self.have_output = false;
+                if let Some(frame) = self.take_output()? {
+                    ready.push(frame);
+                }
+                continue;
+            }
+            if Instant::now() >= deadline {
+                return Err(PlatformError::Other(
+                    "timed out waiting for METransformNeedInput".into(),
+                ));
+            }
+            std::thread::sleep(PIPELINE_POLL);
+        }
+        self.need_input = false;
+        self.force_next_keyframe = false;
+        if force && let Some(api) = &self.codec_api {
+            codec_set_ui4(api, &CODECAPI_AVEncVideoForceKeyFrame, 1, "force keyframe");
+        } else if force {
+            // 没有 codec API 就拧不上关键帧旋钮：重建换来的“下一帧是关键帧”
+            // 的保证丢了，这里必须留一条日志（真实 MFT 上到不了这里）。
+            tracing::warn!("codec_api is None: the requested keyframe cannot be forced");
+        }
+
+        unsafe {
+            // Wrap the GPU texture; no pixel ever crosses to the CPU here.
+            let buffer =
+                MFCreateDXGISurfaceBuffer(&<ID3D11Texture2D as Interface>::IID, nv12, 0, false)
+                    .map_err(|e| map_mf_err("MFCreateDXGISurfaceBuffer", e))?;
+            let sample = MFCreateSample().map_err(|e| map_mf_err("MFCreateSample", e))?;
+            sample
+                .AddBuffer(&buffer)
+                .map_err(|e| map_mf_err("IMFSample::AddBuffer", e))?;
+            sample
+                .SetSampleTime(self.sample_time)
+                .map_err(|e| map_mf_err("SetSampleTime", e))?;
+            sample
+                .SetSampleDuration(self.frame_ticks)
+                .map_err(|e| map_mf_err("SetSampleDuration", e))?;
+            self.sample_time += self.frame_ticks;
+
+            self.transform
+                .ProcessInput(0, &sample, 0)
+                .map_err(|e| map_mf_err("ProcessInput", e))?;
+        }
+
+        // Deliver whatever completed in the meantime immediately, so the
+        // MFT's output queue never stalls on us.
+        self.pump_events()?;
+        if self.have_output {
+            self.have_output = false;
+            if let Some(frame) = self.take_output()? {
+                ready.push(frame);
+            }
+        }
+        Ok(ready)
+    }
+
+    /// Blocks until one output is ready (or the timeout expires): pumps
+    /// events and pulls the output as soon as `METransformHaveOutput`
+    /// arrives. Serves frames already pulled into the pending queue first.
+    /// Returns `None` on timeout or once the MFT reports
+    /// `METransformDrainComplete` with nothing left to pull. A poisoned
+    /// encoder (see the module header) fails here like everywhere else.
+    pub fn wait_output(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<EncodedFrame>, PlatformError> {
+        if self.poisoned.is_some() {
+            return Err(poisoned_error(self.poisoned.as_deref()));
+        }
+        ensure_mta();
+        if let Some(frame) = self.pending.pop_front() {
+            return Ok(Some(frame));
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.pump_events()?;
+            if self.have_output {
+                self.have_output = false;
+                match self.take_output()? {
+                    Some(frame) => return Ok(Some(frame)),
+                    // The type-change renegotiation path can eat the event;
+                    // keep waiting, the MFT will post the output again.
+                    None => continue,
+                }
+            }
+            if self.drain_complete && self.pending.is_empty() {
+                return Ok(None);
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(PIPELINE_POLL);
+        }
+    }
+
+    /// Waits up to `timeout` for pending output after a drain command.
+    /// Returns `None` once the encoder reports `METransformDrainComplete`
+    /// with no more output pending, or on timeout. A poisoned encoder (see
+    /// the module header) fails here like everywhere else.
+    pub fn drain(&mut self, timeout: Duration) -> Result<Option<EncodedFrame>, PlatformError> {
+        if self.poisoned.is_some() {
+            return Err(poisoned_error(self.poisoned.as_deref()));
+        }
+        ensure_mta();
+        let deadline = Instant::now() + timeout;
+        if !self.drain_started {
+            self.drain_started = true;
+            unsafe {
+                self.transform
+                    .ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)
+                    .map_err(|e| map_mf_err("MFT_MESSAGE_COMMAND_DRAIN", e))?;
+            }
+        }
+        loop {
+            if let Some(frame) = self.pending.pop_front() {
+                return Ok(Some(frame));
+            }
+            self.pump_events()?;
+            if self.have_output {
+                self.have_output = false;
+                return self.take_output();
+            }
+            if self.drain_complete {
+                return Ok(None);
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Consumes all currently queued media events, setting the per-event
+    /// readiness flags the submit/drain loops act on. Every `GetEvent` error
+    /// except `MF_E_NO_EVENTS_AVAILABLE` (the empty queue) propagates: a real
+    /// event-generator error must surface to the caller instead of burning
+    /// its timeout and surfacing as a bogus "timed out waiting for NeedInput".
+    fn pump_events(&mut self) -> Result<(), PlatformError> {
+        unsafe {
+            loop {
+                match self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                    Ok(event) => {
+                        let event_type = event.GetType().unwrap_or(0);
+                        if event_type == METransformNeedInput.0 as u32 {
+                            self.need_input = true;
+                        } else if event_type == METransformHaveOutput.0 as u32 {
+                            self.have_output = true;
+                        } else if event_type == METransformDrainComplete.0 as u32 {
+                            self.drain_complete = true;
+                        }
+                    }
+                    Err(err) if err.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                    Err(err) => return Err(map_mf_err("GetEvent", err)),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs one `ProcessOutput` and copies the coded bytes out of the output
+    /// sample (the single CPU readback the design allows). The encoder MFTs
+    /// renegotiate their output type once at stream start
+    /// (`MF_E_TRANSFORM_STREAM_CHANGE` on the first `ProcessOutput`); that is
+    /// handled here by re-applying the requested settings and retrying.
+    fn take_output(&mut self) -> Result<Option<EncodedFrame>, PlatformError> {
+        unsafe {
+            let mut retries = 0u32;
+            loop {
+                let mut buffers = [MFT_OUTPUT_DATA_BUFFER::default()];
+                if !self.mft_provides_output_samples {
+                    buffers[0].pSample =
+                        core::mem::ManuallyDrop::new(Some(self.make_output_sample()?));
+                }
+                let mut status = 0u32;
+                let result = self.transform.ProcessOutput(0, &mut buffers, &mut status);
+                // Whatever ProcessOutput returned, take the sample back out of
+                // the ManuallyDrop first: the client-provided sample (or the
+                // MFT-provided one, if the MFT filled it in before failing)
+                // must be released on every error path too, not only on
+                // success. Dropping it at the end of an arm releases it.
+                let sample = core::mem::ManuallyDrop::take(&mut buffers[0].pSample);
+                match result {
+                    Ok(()) => {
+                        if buffers[0].dwStatus & MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE.0 as u32 != 0
+                        {
+                            return Err(PlatformError::Other(
+                                "encoder changed its output type mid-stream".into(),
+                            ));
+                        }
+                        let sample: IMFSample = sample.ok_or_else(|| {
+                            PlatformError::Other("ProcessOutput returned no output sample".into())
+                        })?;
+                        let keyframe = sample
+                            .GetUINT32(&MFSampleExtension_CleanPoint)
+                            .map(|v| v != 0)
+                            .unwrap_or(false);
+                        // The input frame number this output answers: the MFT
+                        // echoes the input sample's timestamp, which we set to
+                        // frame_no * frame_ticks per submitted frame. When the
+                        // MFT gives no usable timestamp, fall back to the
+                        // sequential output count (order then trivially holds).
+                        let seq = self.output_seq;
+                        self.output_seq += 1;
+                        let frame_no = sample
+                            .GetSampleTime()
+                            .ok()
+                            .filter(|t| *t >= 0 && self.frame_ticks > 0)
+                            .map(|t| (t / self.frame_ticks) as u64)
+                            .unwrap_or(seq);
+                        let contiguous = sample
+                            .ConvertToContiguousBuffer()
+                            .map_err(|e| map_mf_err("ConvertToContiguousBuffer", e))?;
+                        let mut ptr = std::ptr::null_mut::<u8>();
+                        let mut max_len = 0u32;
+                        let mut cur_len = 0u32;
+                        contiguous
+                            .Lock(&mut ptr, Some(&mut max_len), Some(&mut cur_len))
+                            .map_err(|e| map_mf_err("IMFMediaBuffer::Lock", e))?;
+                        let mut data = vec![0u8; cur_len as usize];
+                        data.copy_from_slice(std::slice::from_raw_parts(ptr, cur_len as usize));
+                        contiguous
+                            .Unlock()
+                            .map_err(|e| map_mf_err("IMFMediaBuffer::Unlock", e))?;
+                        return Ok(Some(EncodedFrame {
+                            data,
+                            keyframe,
+                            frame_no,
+                        }));
+                    }
+                    Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
+                    Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE && retries < 4 => {
+                        retries += 1;
+                        self.renegotiate_output_type()?;
+                        self.pump_events()?;
+                        if !self.have_output {
+                            return Ok(None);
+                        }
+                        self.have_output = false;
+                    }
+                    Err(err) => return Err(map_mf_err("ProcessOutput", err)),
+                }
+            }
+        }
+    }
+
+    /// Re-applies the requested output settings after the MFT signals a
+    /// stream change: take its offered output type (it carries the real
+    /// stream parameters) and re-set the bitrate and cadence on it.
+    fn renegotiate_output_type(&self) -> Result<(), PlatformError> {
+        unsafe {
+            let new_type = self
+                .transform
+                .GetOutputAvailableType(0, 0)
+                .map_err(|e| map_mf_err("GetOutputAvailableType (renegotiate)", e))?;
+            new_type
+                .SetUINT32(&MF_MT_AVG_BITRATE, self.bitrate_kbps * 1000)
+                .map_err(|e| map_mf_err("set MF_MT_AVG_BITRATE (renegotiate)", e))?;
+            new_type
+                .SetUINT64(
+                    &MF_MT_FRAME_SIZE,
+                    pack_two32(u32::from(self.width), u32::from(self.height)),
+                )
+                .map_err(|e| map_mf_err("set MF_MT_FRAME_SIZE (renegotiate)", e))?;
+            new_type
+                .SetUINT64(&MF_MT_FRAME_RATE, pack_two32(60, 1))
+                .map_err(|e| map_mf_err("set MF_MT_FRAME_RATE (renegotiate)", e))?;
+            self.transform
+                .SetOutputType(0, &new_type, 0)
+                .map_err(|e| map_mf_err("SetOutputType (renegotiate)", e))
+        }
+    }
+
+    /// Output sample for MFTs that expect the client to allocate one.
+    fn make_output_sample(&self) -> Result<IMFSample, PlatformError> {
+        unsafe {
+            let buffer = MFCreateMemoryBuffer(self.output_cb_size)
+                .map_err(|e| map_mf_err("MFCreateMemoryBuffer", e))?;
+            let sample = MFCreateSample().map_err(|e| map_mf_err("MFCreateSample", e))?;
+            sample
+                .AddBuffer(&buffer)
+                .map_err(|e| map_mf_err("IMFSample::AddBuffer", e))?;
+            Ok(sample)
+        }
+    }
+}
+
+// SAFETY: `MfEncoder` holds only COM interface pointers obtained while the
+// constructing thread was in the multithreaded apartment (`init_mf` runs
+// before any MFT is activated). In the MTA such pointers may be used
+// directly from any thread that has joined that apartment - and every
+// public entry point (`encode`/`encode_nv12`/`submit`/`wait_output`/`drain`)
+// runs [`ensure_mta`] first, so whichever thread the `Send` moves the
+// encoder to is in the MTA before any COM call happens. All MFT calls are
+// additionally serialized through `&mut self`, so `Send` introduces no
+// shared access. The `windows` crate grants exactly this `Send` (even
+// `Sync`) to the D3D11 interface types stored alongside; the Media
+// Foundation interfaces merely ship without the generated impls.
+unsafe impl Send for MfEncoder {}
+
+impl Encoder for MfEncoder {
+    fn encode(
+        &mut self,
+        frame: CapturedFrame,
+        force_keyframe: bool,
+    ) -> Result<EncodedBytes, PlatformError> {
+        if self.poisoned.is_some() {
+            return Err(poisoned_error(self.poisoned.as_deref()));
+        }
+        ensure_mta();
+        let bgra = WinTexture::from_video(&frame.texture)?;
+        let (w, h) = (u32::from(self.width), u32::from(self.height));
+        // Rotating input textures: frame n+1's conversion must not overwrite
+        // the texture the MFT may still be reading for frame n.
+        let nv12 = self.nv12_pool[self.nv12_slot % NV12_POOL_SIZE].clone();
+        self.nv12_slot += 1;
+        // Capture delivers BGRA: convert to the encoder's NV12 (scaling the
+        // full source onto the encode resolution on the way).
+        self.converter
+            .bgra_to_nv12(&self.gpu.context, bgra, &nv12, w, h)?;
+        // The encode timestamp must reflect finished GPU work, so wait for
+        // the conversion before entering the MFT path; encode_done_ns below
+        // is only taken after this wait.
+        gpu_flush_and_wait(&self.gpu.context)?;
+        let ready = match self.encode_nv12(&nv12, force_keyframe)? {
+            Some(out) => Some(out),
+            // The single-frame path can beat the hardware: the first output
+            // (and any output trailing its input by ~2 ms) arrives a moment
+            // after ProcessInput, so wait for it instead of dropping the
+            // one-output-per-input contract.
+            None => self.wait_output(OUTPUT_WAIT)?,
+        };
+        let Some(out) = ready else {
+            // The output for this input did not arrive within the bound. It
+            // will surface later and answer the *next* call one frame late
+            // (bytes, keyframe flag and latency stats all shifted) while
+            // appearing to succeed — poison the encoder instead, so the
+            // sender's stop rule ends the stream with a named reason.
+            return Err(self.poison(
+                "no output within 2 s of ProcessInput; the stale output would \
+                 answer every later call one frame late"
+                    .into(),
+            ));
+        };
+        Ok(EncodedBytes {
+            width: self.width,
+            height: self.height,
+            keyframe: out.keyframe,
+            codec: self.codec,
+            data: out.data,
+            encode_done_ns: monotonic_ns(),
+        })
+    }
+
+    /// Asks the running MFT for a new target bitrate. A hard failure of the
+    /// `SetValue` is an `Err` — a lost GPU device comes back as
+    /// [`PlatformError::SessionUnavailable`], anything else as
+    /// [`PlatformError::Other`] — and `Ok(false)` is answered only after the
+    /// write succeeded: the write goes through the same
+    /// `CODECAPI_AVEncCommonMeanBitRate` SetValue the construction uses and
+    /// is *accepted but ignored* on the reference machine's Intel MFTs -
+    /// measured (plan C probe) at 16-20 µs per call, returning Ok, readable
+    /// back, with the output byte-identical in every order, rate-control
+    /// mode and with/without an IDR in between, on H.264 ("Intel® Quick
+    /// Sync Video H.264 Encoder MF") and HEVC ("Intel® Hardware H265
+    /// Encoder MF") alike. `self.bitrate_kbps` therefore keeps the
+    /// construction value (the MFT still honours it on output-type
+    /// renegotiation), and the `false` return tells the caller to fall back
+    /// to [`Encoder::rebuild_at`].
+    fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> Result<bool, PlatformError> {
+        let Some(api) = &self.codec_api else {
+            return Err(PlatformError::Other(
+                "encoder has no codec API: the bitrate cannot be changed".into(),
+            ));
+        };
+        codec_set_ui4_checked(
+            api,
+            &CODECAPI_AVEncCommonMeanBitRate,
+            bitrate_kbps * 1000,
+            "mean bitrate (runtime request, expected to be ignored)",
+        )?;
+        Ok(false)
+    }
+
+    /// Drops the MFT and constructs a fresh one at `bitrate_kbps`, keeping
+    /// codec, resolution, GOP and rate-control mode, on the same GPU device
+    /// (measured cost on the reference machine: ~210 ms cold, ~102-114 ms
+    /// warm). The first frame of the fresh stream is a keyframe (measured,
+    /// and additionally forced here through
+    /// `CODECAPI_AVEncVideoForceKeyFrame` so the contract holds without
+    /// relying on the MFT's stream-start behaviour). Frames the old MFT
+    /// still had queued are dropped with it, and a poisoned encoder is
+    /// replaced like any other - nothing touches the broken MFT on the way,
+    /// so this is also the "restart the stream" recovery path the poisoning
+    /// contract names.
+    fn rebuild_at(&mut self, bitrate_kbps: u32) -> Result<(), PlatformError> {
+        let rebuilt = Self::with_rate_control(
+            &self.gpu,
+            self.codec,
+            self.width,
+            self.height,
+            bitrate_kbps,
+            self.gop,
+            self.rate_control,
+        )?;
+        *self = rebuilt;
+        self.force_next_keyframe = true;
+        Ok(())
+    }
+
+    fn rebuild_scaled(&mut self, bitrate_kbps: u32, scale: ScaleTier) -> Result<(), PlatformError> {
+        let (source_width, source_height) = (self.source_width, self.source_height);
+        let (w, h) = scale.scaled(source_width, source_height);
+        let mut rebuilt = Self::with_rate_control(
+            &self.gpu,
+            self.codec,
+            w,
+            h,
+            bitrate_kbps,
+            self.gop,
+            self.rate_control,
+        )?;
+        rebuilt.source_width = source_width;
+        rebuilt.source_height = source_height;
+        rebuilt.force_next_keyframe = true;
+        *self = rebuilt;
+        Ok(())
+    }
+
+    fn set_intra_refresh(&mut self, period: Option<u32>) -> Result<bool, PlatformError> {
+        let Some(api) = &self.codec_api else {
+            return Ok(false);
+        };
+        let value = period.unwrap_or(0);
+        match codec_set_ui4_checked(
+            api,
+            &CODECAPI_AVEncVideoGradualIntraRefresh,
+            value,
+            "gradual intra refresh",
+        ) {
+            Ok(()) => {
+                self.intra_refresh_period = period;
+                Ok(true)
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, period = ?period, "gradual intra refresh refused; degrading");
+                Ok(false)
+            }
+        }
+    }
+
+    fn capabilities(&self) -> EncoderCapabilities {
+        self.caps
+    }
+}
+
+fn pack_two32(high: u32, low: u32) -> u64 {
+    ((high as u64) << 32) | low as u64
+}
+
+/// Enumerates hardware encoder MFTs of one codec on the render GPU's adapter
+/// (the OS filters by the `MFT_ENUM_ADAPTER_LUID` blob attribute handed to
+/// `MFTEnum2`). Returns the info plus the still-deactivated activation
+/// object, deduplicated by friendly name (the driver registers each encoder
+/// MFT more than once).
+fn encoders_on_adapter(
+    gpu: &Gpu,
+    codec: Codec,
+) -> Result<Vec<(EncoderInfo, IMFActivate)>, PlatformError> {
+    let mut out = Vec::new();
+    let mut seen_names = HashSet::new();
+    for activate in enumerate_hardware_encoders(gpu, codec)? {
+        let name = friendly_name(&activate);
+        if seen_names.insert(name.clone()) {
+            out.push((
+                EncoderInfo {
+                    name,
+                    codec,
+                    adapter_luid: gpu.adapter.AdapterLuid,
+                },
+                activate,
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// `MFTEnum2` for one encoder category: hardware MFTs only, sorted and
+/// deduplicated, restricted to the adapter carrying `gpu`'s LUID, producing
+/// NV12 in and `codec` out. The adapter attribute blob is exactly 8 bytes
+/// (the LUID) on current Windows builds; anything else fails with
+/// ERROR_INSUFFICIENT_BUFFER.
+fn enumerate_hardware_encoders(gpu: &Gpu, codec: Codec) -> Result<Vec<IMFActivate>, PlatformError> {
+    let input_type = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: MFVideoFormat_NV12,
+    };
+    let output_type = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: output_subtype(codec),
+    };
+    let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+    let mut attrs = None;
+    unsafe {
+        MFCreateAttributes(&mut attrs, 1).map_err(|e| map_mf_err("MFCreateAttributes", e))?;
+    }
+    let attrs = attrs.ok_or_else(|| {
+        PlatformError::Other("MFCreateAttributes produced no attribute store".into())
+    })?;
+    let mut luid_blob = [0u8; 8];
+    luid_blob[0..4].copy_from_slice(&gpu.adapter.AdapterLuid.LowPart.to_le_bytes());
+    luid_blob[4..8].copy_from_slice(&gpu.adapter.AdapterLuid.HighPart.to_le_bytes());
+    unsafe {
+        attrs
+            .SetBlob(&MFT_ENUM_ADAPTER_LUID, &luid_blob)
+            .map_err(|e| map_mf_err("set MFT_ENUM_ADAPTER_LUID", e))?;
+    }
+    let mut count = 0u32;
+    // MFTEnum2 allocates the activation array itself (CoTaskMemAlloc); the
+    // caller takes the references and frees the array with CoTaskMemFree.
+    let mut activations: *mut Option<IMFActivate> = std::ptr::null_mut();
+    unsafe {
+        MFTEnum2(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            flags,
+            Some(&input_type),
+            Some(&output_type),
+            Some(&attrs),
+            &mut activations,
+            &mut count,
+        )
+        .map_err(|e| map_mf_err("MFTEnum2", e))?;
+        if count == 0 || activations.is_null() {
+            return Ok(Vec::new());
+        }
+        let slice = std::slice::from_raw_parts(activations, count as usize);
+        // MFTEnum2 hands out each IMFActivate already AddRef'd for the caller:
+        // transfer that reference out of the array (ptr::read) instead of
+        // cloning it, which would leak the reference held by the array slot
+        // (CoTaskMemFree below frees only the array memory, not the COM refs).
+        let out: Vec<IMFActivate> = slice
+            .iter()
+            .filter_map(|slot| std::ptr::read(slot))
+            .collect();
+        CoTaskMemFree(Some(activations.cast()));
+        Ok(out)
+    }
+}
+
+fn friendly_name(activation: &IMFActivate) -> String {
+    unsafe {
+        let mut pwstr = PWSTR::null();
+        let mut len = 0u32;
+        if activation
+            .GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut pwstr, &mut len)
+            .is_err()
+        {
+            return "unknown hardware encoder".to_string();
+        }
+        let chars = (len as usize).saturating_sub(1).min(512);
+        let name = String::from_utf16_lossy(std::slice::from_raw_parts(pwstr.0, chars));
+        CoTaskMemFree(Some(pwstr.0.cast()));
+        name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::ensure_mta;
+    use super::poisoned_error;
+    use crate::gpu::{create_bgra_texture, create_nv12_texture, pick_render_gpu};
+    use crate::texture::WinTexture;
+    use yq_core::platform::{CapturedFrame, Encoder};
+    use yq_core::protocol::{Codec, DisplayInfo};
+
+    #[test]
+    fn fresh_thread_joins_mta_and_helper_reports_success() {
+        // The pipeline threads are plain std::threads that never ran
+        // init_mf: the helper must be able to join them to the MTA on its
+        // own, and the second call must succeed without touching COM again.
+        std::thread::spawn(|| {
+            assert!(ensure_mta(), "a fresh thread must be able to join the MTA");
+            assert!(
+                ensure_mta(),
+                "the idempotent second call must stay cheap and succeed"
+            );
+        })
+        .join()
+        .expect("test thread must not panic");
+    }
+
+    #[test]
+    fn poisoned_error_carries_the_prefix_and_the_reason() {
+        let err = poisoned_error(Some("no output within 2 s"));
+        assert!(
+            err.to_string()
+                .starts_with("encoder poisoned: no output within 2 s"),
+            "the typed error must carry the prefix and the reason, got: {err}"
+        );
+        let err = poisoned_error(None);
+        assert!(
+            err.to_string().contains("encoder poisoned: unknown reason"),
+            "a missing reason must still carry the prefix, got: {err}"
+        );
+    }
+
+    /// 入口点守卫：毒化之后 `encode`/`encode_nv12`/`submit`/`wait_output`/
+    /// `drain` 每一个都必须立刻报带 "encoder poisoned" 前缀的类型化错误，
+    /// 而不是把过期输出当成功交出去。需要真实硬件编码器（守卫本身在任何
+    /// COM 调用之前，所以毒化后调用安全）。
+    #[test]
+    #[ignore = "需要桌面会话和显卡"]
+    fn poisoned_encoder_fails_every_entry_point() {
+        let gpu = pick_render_gpu().unwrap();
+        let (w, h) = (320u32, 240u32);
+        let mut enc =
+            super::MfEncoder::new(&gpu, Codec::H264, w as u16, h as u16, 1000, 30).unwrap();
+        enc.poison_for_test();
+
+        let (none, misc) = (
+            windows::Win32::Graphics::Direct3D11::D3D11_BIND_FLAG(0),
+            windows::Win32::Graphics::Direct3D11::D3D11_RESOURCE_MISC_FLAG(0),
+        );
+        let bgra = create_bgra_texture(&gpu.device, w, h, none, misc).unwrap();
+        let nv12 = create_nv12_texture(
+            &gpu.device,
+            w,
+            h,
+            windows::Win32::Graphics::Direct3D11::D3D11_BIND_RENDER_TARGET,
+            misc,
+        )
+        .unwrap();
+        let frame = CapturedFrame {
+            texture: WinTexture::new(bgra).as_video_texture(),
+            capture_ns: yq_core::clock::monotonic_ns(),
+            display: DisplayInfo {
+                display_id: 0,
+                width: w as u16,
+                height: h as u16,
+            },
+        };
+
+        // `Result::unwrap_err` needs `T: Debug`, which the encoded types do
+        // not implement - pattern-match instead of deriving Debug.
+        fn assert_poisoned<T>(what: &str, res: Result<T, yq_core::platform::PlatformError>) {
+            let Err(err) = res else {
+                panic!("{what} must fail on a poisoned encoder")
+            };
+            assert!(
+                err.to_string().contains("encoder poisoned"),
+                "{what} must report the typed poisoned error, got: {err}"
+            );
+        }
+        assert_poisoned("encode", Encoder::encode(&mut enc, frame, false));
+        assert_poisoned("encode_nv12", enc.encode_nv12(&nv12, false));
+        assert_poisoned("submit", enc.submit(&nv12, false));
+        assert_poisoned("wait_output", enc.wait_output(Duration::from_millis(1)));
+        assert_poisoned("drain", enc.drain(Duration::from_millis(1)));
+    }
+}

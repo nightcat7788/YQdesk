@@ -1,0 +1,13 @@
+exit: 1
+command: yq-bench stream --source synth --impaired loss2 --cc bbr3 --seconds 30 --check --out docs/bench/reports/phase1c-loss2-bbr3-1.json
+started: 2026-12-21 15:36:30  finished: 2026-12-21 15:38:02  head: 0aca7a2
+stream 1920x1080 synth in-process loss2 cc bbr3 30 s
+stage                    count       p50       p95       p99      mean       max
+present_gap_ms             495     16.59    102.06   1520.57     57.85   4401.78
+capture_to_present_ms      496     24.57    208.93   3369.02    118.91   4205.70
+first_present_ms             1    152.53    152.53    152.53    152.53    152.53
+note: load: quiet window since unix_ms 1797896190968
+note: presented_by: fake-presenter — in-process run: glass-to-glass ends at decode → presenter, no window, no vsync; the clean two-process numbers stay the latency reference
+note: first present is anchored at the pipelines' start (both handles in hand), not at the process start
+note: bitrate: 8000 kbps (constructed; this MFT reads it once, as a padding budget)
+the longest presentation gap reached 4402 ms (gate 1000 ms)

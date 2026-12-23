@@ -1,0 +1,534 @@
+//! Control messages: `[u32 little-endian length][bincode body]` frames.
+
+use iroh::endpoint::{ReadError, ReadExactError, RecvStream, SendStream};
+use serde::{Deserialize, Serialize};
+
+use super::audio::{AudioFormat, DisplayEntry};
+use super::file::{FileListing, FileReject, TransferId};
+use super::wire::{WireError, decode, encode};
+
+/// Upper bound for one control frame's body. Checked before any allocation.
+pub const CONTROL_MAX_LEN: usize = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    pub codecs: Vec<u8>,
+    pub max_width: u16,
+    pub max_height: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayInfo {
+    pub display_id: u8,
+    pub width: u16,
+    pub height: u16,
+}
+
+/// Append-only: never renumber, only add at the end.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RejectReason {
+    BadToken,
+    Version,
+    Unauthorized,
+    Internal,
+    NoCommonCodec,
+}
+
+/// The controller-side counters reported back to the sender.
+///
+/// Field semantics: `decoded` counts only frames that produced a presented
+/// texture. Decoder `Ok(None)` results, keyframe-wait skips and payload
+/// errors other than `Late` are counted nowhere, so the identity
+/// `received == decoded + dropped_stale + late` holds only for stretches in
+/// which nothing was skipped. Plan C's loss accounting depends on this.
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ReceiverReport {
+    pub received: u64,
+    pub decoded: u64,
+    pub dropped_stale: u64,
+    pub late: u64,
+    pub last_decoded_seq: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SenderStats {
+    pub target_bitrate_kbps: u32,
+    pub encode_us_p50: u32,
+    pub queue_us_p50: u32,
+    pub sent_fps: f32,
+    pub dropped_unsent: u64,
+    pub uni_open_waits: u64,
+}
+
+/// The receiver's stream-level account, sent back with every `ReceiverReport`.
+/// Every field is cumulative since the session began, so losing a report costs
+/// time resolution and never correctness (plan 3A's controller reads capacity
+/// as a difference between two reports). Until plan 3B lands its forward-error
+/// correction, `fec_recovered` and `parity_bytes` are always 0.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamReport {
+    /// Payload bytes of the frames received whole (where the capacity reading
+    /// comes from; it does not say whether a frame was presented).
+    pub completed_bytes: u64,
+    /// Frames dropped at their deadline with at least half of their bytes
+    /// readable (the loss shape: holes).
+    pub late_holed: u64,
+    /// Frames dropped at their deadline with less than half of their bytes
+    /// readable (the capacity shape: starvation).
+    pub late_starved: u64,
+    /// The sequence number of the latest keyframe that decoded.
+    pub last_keyframe_seq: u64,
+    /// Frames completed by parity shards (plan 3B fills this; always 0 until
+    /// then).
+    pub fec_recovered: u64,
+    /// Parity shard bytes received (plan 3B fills this; always 0 until then).
+    pub parity_bytes: u64,
+}
+
+/// Append-only: never renumber, only add at the end. Peers that only know a
+/// prefix of these variants stay compatible: unknown bodies decode to
+/// [`ControlReadError::Unknown`] and are skipped.
+///
+/// `Debug` is hand-written (see the impl below): the derived one prints
+/// `Hello`'s token.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub enum ControlMessage {
+    Hello {
+        version: u16,
+        token: [u8; 32],
+        capabilities: Capabilities,
+        permission: u8,
+    },
+    Welcome {
+        version: u16,
+        display: DisplayInfo,
+        codec: u8,
+        width: u16,
+        height: u16,
+        granted: u8,
+    },
+    Busy,
+    Reject {
+        reason: RejectReason,
+    },
+    Ping {
+        t1: u64,
+    },
+    Pong {
+        t1: u64,
+        t2: u64,
+        t3: u64,
+    },
+    KeyframeRequest {
+        after_seq: u64,
+    },
+    ReceiverReport(ReceiverReport),
+    SenderStats(SenderStats),
+    Authorizing,
+    SetClipboardSync {
+        enabled: bool,
+    },
+    /// Which optional features this side speaks. Sent once by each side,
+    /// right after the Hello/Welcome exchange and before any feature's
+    /// stream opens; the bits live in [`super::features`]. A peer that only
+    /// knows a prefix of the variants skips this message as unknown, so an
+    /// older build loses nothing.
+    Features {
+        flags: u64,
+    },
+    /// The controlled side's display inventory, sent right after the
+    /// handshake. Names are cut to 32 characters on the encoding side
+    /// ([`DisplayEntry::new`]); the decoder's only bound is
+    /// [`CONTROL_MAX_LEN`]'s bincode limit, never the peer's restraint.
+    DisplayList {
+        displays: Vec<DisplayEntry>,
+    },
+    /// The controller picks a display to watch; the controlled side rebuilds
+    /// its send pipeline for it. Gated on the peer's `FEATURE_MULTI_DISPLAY`.
+    SelectDisplay {
+        display_id: u8,
+    },
+    /// A switch finished: the send pipeline restarted (sequence from 0, the
+    /// first frame a keyframe) at `width`×`height`.
+    DisplaySwitched {
+        display_id: u8,
+        width: u16,
+        height: u16,
+    },
+    /// Turn the session's audio on or off. Gated on the peer's
+    /// `FEATURE_AUDIO`.
+    AudioRequest {
+        on: bool,
+    },
+    /// Audio started, in this exact format.
+    AudioStarted {
+        format: AudioFormat,
+    },
+    /// Audio was refused; `reason` is a short human-readable note (≤ 64
+    /// characters) for the controller's UI.
+    AudioRefused {
+        reason: String,
+    },
+    /// Mute the controlled side's speakers; needs CONTROL permission, and a
+    /// view-only session refuses it like every other privileged request. The
+    /// controlled side remembers its original state before the first mute
+    /// and restores it at the session's end when `restore_on_end` is set.
+    SetSpeakerMute {
+        muted: bool,
+        restore_on_end: bool,
+    },
+    /// Controller ↔ controlled: start one file's transfer. `sha256` is the
+    /// hash the sender computed by reading the whole file once; the
+    /// receiver re-reads and verifies after the last chunk. `chunk_len` and
+    /// `streams` tell the receiver the shape of its write side.
+    /// `transfer_id` routes the messages within this session only;
+    /// resumption matches by `(sha256, size)`.
+    FileOffer {
+        transfer_id: TransferId,
+        name: String,
+        size: u64,
+        sha256: [u8; 32],
+        chunk_len: u32,
+        streams: u8,
+    },
+    /// The answer to a `FileOffer`. `reason` is always present when
+    /// `accepted` is false; a `resume_offset` above zero means the receiver
+    /// holds a half-written file with the same `(sha256, size)` and the
+    /// sender skips the chunks already there.
+    FileAnswer {
+        transfer_id: TransferId,
+        accepted: bool,
+        resume_offset: u64,
+        reason: Option<FileReject>,
+    },
+    /// Either side: cancel a transfer. Both stop writing, RESET their own
+    /// streams and drop the state at once.
+    FileCancel {
+        transfer_id: TransferId,
+    },
+    /// Receiver → sender: the file is complete, the hash verified and it is
+    /// on disk.
+    FileDone {
+        transfer_id: TransferId,
+    },
+    /// A mid-transfer failure (reading or writing the disk, the connection,
+    /// chunks that never arrive). `reason` says why.
+    FileError {
+        transfer_id: TransferId,
+        reason: FileReject,
+    },
+    /// Browse a directory of the peer. An empty `path` means the peer's
+    /// home directory; `request_id` correlates the reply.
+    FileBrowse {
+        request_id: u32,
+        path: String,
+    },
+    /// The reply to a `FileBrowse`: when the directory itself fails,
+    /// `error` is non-empty and `entries` is empty; above
+    /// [`FILE_LIST_MAX_ENTRIES`](super::file::FILE_LIST_MAX_ENTRIES)
+    /// `truncated` is true.
+    FileListing(FileListing),
+    /// Create a directory on the peer; a `FileOpResult` answers.
+    FileMkdir {
+        request_id: u32,
+        path: String,
+    },
+    /// Ask the peer to send one of its files over (the window's ← send). On
+    /// success the peer replies with a `FileOffer` (a transfer of its own
+    /// making), on failure with a `FileOpResult`.
+    FilePull {
+        request_id: u32,
+        path: String,
+    },
+    /// The failure answer to `FileMkdir` / `FilePull`; an empty `error`
+    /// string means success.
+    FileOpResult {
+        request_id: u32,
+        error: String,
+    },
+    /// The controlled side challenges a password: `salt` is the stored
+    /// Argon2id record's salt and `nonce` is fresh for this single challenge.
+    PasswordChallenge {
+        salt: [u8; 16],
+        nonce: [u8; 32],
+    },
+    /// The controller answers a challenge: the proof binds both ends'
+    /// identities.
+    PasswordProof {
+        client_nonce: [u8; 16],
+        proof: [u8; 32],
+    },
+    /// The receiver's stream-level account, sent with every `ReceiverReport`
+    /// (plan 3A). A peer from before plan 3A skips it as an unknown message.
+    StreamReport(StreamReport),
+}
+
+/// Hand-written `Debug`: the derived one prints `Hello`'s 32-byte token — a
+/// live secret — and `Debug` output ends up in persistent logs (also through
+/// error messages that echo an unexpected reply). Every arm formats exactly
+/// as the derive did; only `Hello` shows its token as `<redacted>`.
+impl std::fmt::Debug for ControlMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Hello {
+                version,
+                capabilities,
+                permission,
+                ..
+            } => f
+                .debug_struct("Hello")
+                .field("version", version)
+                .field("token", &"<redacted>")
+                .field("capabilities", capabilities)
+                .field("permission", permission)
+                .finish(),
+            Self::Welcome {
+                version,
+                display,
+                codec,
+                width,
+                height,
+                granted,
+            } => f
+                .debug_struct("Welcome")
+                .field("version", version)
+                .field("display", display)
+                .field("codec", codec)
+                .field("width", width)
+                .field("height", height)
+                .field("granted", granted)
+                .finish(),
+            Self::Busy => f.write_str("Busy"),
+            Self::Reject { reason } => f.debug_struct("Reject").field("reason", reason).finish(),
+            Self::Ping { t1 } => f.debug_struct("Ping").field("t1", t1).finish(),
+            Self::Pong { t1, t2, t3 } => f
+                .debug_struct("Pong")
+                .field("t1", t1)
+                .field("t2", t2)
+                .field("t3", t3)
+                .finish(),
+            Self::KeyframeRequest { after_seq } => f
+                .debug_struct("KeyframeRequest")
+                .field("after_seq", after_seq)
+                .finish(),
+            Self::ReceiverReport(report) => f.debug_tuple("ReceiverReport").field(report).finish(),
+            Self::SenderStats(stats) => f.debug_tuple("SenderStats").field(stats).finish(),
+            Self::Authorizing => f.write_str("Authorizing"),
+            Self::SetClipboardSync { enabled } => f
+                .debug_struct("SetClipboardSync")
+                .field("enabled", enabled)
+                .finish(),
+            Self::Features { flags } => f.debug_struct("Features").field("flags", flags).finish(),
+            Self::DisplayList { displays } => f
+                .debug_struct("DisplayList")
+                .field("displays", displays)
+                .finish(),
+            Self::SelectDisplay { display_id } => f
+                .debug_struct("SelectDisplay")
+                .field("display_id", display_id)
+                .finish(),
+            Self::DisplaySwitched {
+                display_id,
+                width,
+                height,
+            } => f
+                .debug_struct("DisplaySwitched")
+                .field("display_id", display_id)
+                .field("width", width)
+                .field("height", height)
+                .finish(),
+            Self::AudioRequest { on } => f.debug_struct("AudioRequest").field("on", on).finish(),
+            Self::AudioStarted { format } => f
+                .debug_struct("AudioStarted")
+                .field("format", format)
+                .finish(),
+            Self::AudioRefused { reason } => f
+                .debug_struct("AudioRefused")
+                .field("reason", reason)
+                .finish(),
+            Self::SetSpeakerMute {
+                muted,
+                restore_on_end,
+            } => f
+                .debug_struct("SetSpeakerMute")
+                .field("muted", muted)
+                .field("restore_on_end", restore_on_end)
+                .finish(),
+            Self::FileOffer {
+                transfer_id,
+                name,
+                size,
+                sha256,
+                chunk_len,
+                streams,
+            } => f
+                .debug_struct("FileOffer")
+                .field("transfer_id", transfer_id)
+                .field("name", name)
+                .field("size", size)
+                .field("sha256", sha256)
+                .field("chunk_len", chunk_len)
+                .field("streams", streams)
+                .finish(),
+            Self::FileAnswer {
+                transfer_id,
+                accepted,
+                resume_offset,
+                reason,
+            } => f
+                .debug_struct("FileAnswer")
+                .field("transfer_id", transfer_id)
+                .field("accepted", accepted)
+                .field("resume_offset", resume_offset)
+                .field("reason", reason)
+                .finish(),
+            Self::FileCancel { transfer_id } => f
+                .debug_struct("FileCancel")
+                .field("transfer_id", transfer_id)
+                .finish(),
+            Self::FileDone { transfer_id } => f
+                .debug_struct("FileDone")
+                .field("transfer_id", transfer_id)
+                .finish(),
+            Self::FileError {
+                transfer_id,
+                reason,
+            } => f
+                .debug_struct("FileError")
+                .field("transfer_id", transfer_id)
+                .field("reason", reason)
+                .finish(),
+            Self::FileBrowse { request_id, path } => f
+                .debug_struct("FileBrowse")
+                .field("request_id", request_id)
+                .field("path", path)
+                .finish(),
+            Self::FileListing(listing) => f.debug_tuple("FileListing").field(listing).finish(),
+            Self::FileMkdir { request_id, path } => f
+                .debug_struct("FileMkdir")
+                .field("request_id", request_id)
+                .field("path", path)
+                .finish(),
+            Self::FilePull { request_id, path } => f
+                .debug_struct("FilePull")
+                .field("request_id", request_id)
+                .field("path", path)
+                .finish(),
+            Self::FileOpResult { request_id, error } => f
+                .debug_struct("FileOpResult")
+                .field("request_id", request_id)
+                .field("error", error)
+                .finish(),
+            Self::PasswordChallenge { salt, nonce } => f
+                .debug_struct("PasswordChallenge")
+                .field("salt", salt)
+                .field("nonce", nonce)
+                .finish(),
+            Self::PasswordProof {
+                client_nonce,
+                proof,
+            } => f
+                .debug_struct("PasswordProof")
+                .field("client_nonce", client_nonce)
+                .field("proof", proof)
+                .finish(),
+            Self::StreamReport(report) => f.debug_tuple("StreamReport").field(report).finish(),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ControlReadError {
+    /// The body inside the length prefix is not a known message (newer peer,
+    /// unknown variant number); callers skip it and keep reading.
+    #[error("unknown control message")]
+    Unknown,
+    #[error("control frame too large")]
+    TooLarge,
+    #[error("the control stream is closed")]
+    Closed,
+    #[error("read failed: {0}")]
+    Read(#[source] iroh::endpoint::ReadError),
+}
+
+pub fn encode_control(msg: &ControlMessage) -> Result<Vec<u8>, WireError> {
+    let body = encode(msg)?;
+    let mut frame = Vec::with_capacity(4 + body.len());
+    frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&body);
+    Ok(frame)
+}
+
+/// Decodes one in-hand `[u32 little-endian length][bincode body]` control
+/// frame.
+///
+/// Errors: a frame shorter than the length prefix, *or* a body whose size
+/// differs from the prefix in either direction — truncated **or** surplus
+/// bytes — maps to [`ControlReadError::Closed`]; at this layer a partial
+/// frame and a frame with extra bytes are indistinguishable, and neither is
+/// a decodable message. A prefix above [`CONTROL_MAX_LEN`] is
+/// [`ControlReadError::TooLarge`]; a right-sized body that does not decode
+/// is [`ControlReadError::Unknown`] (an unknown or newer message type).
+pub fn decode_control(frame: &[u8]) -> Result<ControlMessage, ControlReadError> {
+    let Some((len_bytes, body)) = frame.split_first_chunk::<4>() else {
+        return Err(ControlReadError::Closed);
+    };
+    let len = u32::from_le_bytes(*len_bytes) as usize;
+    if len > CONTROL_MAX_LEN {
+        return Err(ControlReadError::TooLarge);
+    }
+    if body.len() != len {
+        return Err(ControlReadError::Closed);
+    }
+    // The full body is in hand; a decode failure means an unknown message.
+    decode::<CONTROL_MAX_LEN, _>(body).map_err(|_| ControlReadError::Unknown)
+}
+
+/// Reads one control frame from a receive stream.
+///
+/// Length prefix and body are read with `read_exact`; a stream or connection
+/// that ends or is reset maps to [`ControlReadError::Closed`], anything else
+/// to [`ControlReadError::Read`].
+pub async fn read_control(recv: &mut RecvStream) -> Result<ControlMessage, ControlReadError> {
+    let mut len_bytes = [0u8; 4];
+    read_exact_or_closed(recv, &mut len_bytes).await?;
+    let len = u32::from_le_bytes(len_bytes) as usize;
+    if len > CONTROL_MAX_LEN {
+        return Err(ControlReadError::TooLarge);
+    }
+    let mut body = vec![0u8; len];
+    read_exact_or_closed(recv, &mut body).await?;
+    decode::<CONTROL_MAX_LEN, _>(&body).map_err(|_| ControlReadError::Unknown)
+}
+
+pub async fn write_control(
+    send: &mut SendStream,
+    msg: &ControlMessage,
+) -> Result<(), iroh::endpoint::WriteError> {
+    // Same stance as `write_input`: encoding a plain enum without a size
+    // limit is statically infallible (pinned by
+    // `every_control_message_variant_encodes_within_the_bound`), a control
+    // message is droppable and a panic is not.
+    let frame = match encode_control(msg) {
+        Ok(frame) => frame,
+        Err(err) => {
+            tracing::warn!(error = %err, "encoding a control message failed; dropping it");
+            return Ok(());
+        }
+    };
+    send.write_all(&frame).await
+}
+
+pub(crate) async fn read_exact_or_closed(
+    recv: &mut RecvStream,
+    buf: &mut [u8],
+) -> Result<(), ControlReadError> {
+    match recv.read_exact(buf).await {
+        Ok(()) => Ok(()),
+        Err(ReadExactError::FinishedEarly(_)) => Err(ControlReadError::Closed),
+        Err(ReadExactError::ReadError(ReadError::Reset(_) | ReadError::ConnectionLost(_))) => {
+            Err(ControlReadError::Closed)
+        }
+        Err(ReadExactError::ReadError(e)) => Err(ControlReadError::Read(e)),
+    }
+}

@@ -1,0 +1,21 @@
+//! YQdesk core: wire protocol, tickets, and session state shared by every crate.
+
+pub mod audio;
+pub mod auth;
+pub mod clipboard;
+pub mod clock;
+pub mod directory;
+pub mod discovery;
+pub mod file;
+pub mod input;
+pub mod media;
+pub mod panel;
+pub mod pin;
+pub mod platform;
+pub mod protocol;
+pub mod settings;
+pub mod stats;
+#[cfg(any(test, feature = "testutil"))]
+pub mod testutil;
+pub mod ticket;
+pub mod transport;

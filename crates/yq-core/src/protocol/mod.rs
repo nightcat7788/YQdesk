@@ -1,0 +1,46 @@
+//! The YQdesk wire protocol: frozen frame header, control messages, stream kinds.
+//!
+//! Everything in here is the wire format. Changes are protocol changes:
+//! constants and variant numbers are append-only, layouts are frozen.
+
+pub mod audio;
+pub mod control;
+pub mod features;
+pub mod file;
+pub mod frame;
+pub mod input;
+pub mod shard;
+pub mod stream;
+pub mod wire;
+
+pub use audio::{
+    AUDIO_CODEC_OPUS, AUDIO_DATAGRAM_MAX, AUDIO_DATAGRAM_MIN, AUDIO_MARKER, AUDIO_MAX_PAYLOAD,
+    AudioDatagram, AudioFormat, DisplayEntry, decode_audio_datagram, encode_audio_datagram,
+};
+pub use control::{
+    CONTROL_MAX_LEN, Capabilities, ControlMessage, ControlReadError, DisplayInfo, ReceiverReport,
+    RejectReason, SenderStats, StreamReport, decode_control, encode_control, read_control,
+    write_control,
+};
+pub use features::{
+    FEATURE_AUDIO, FEATURE_FEC, FEATURE_FILE_TRANSFER, FEATURE_MULTI_DISPLAY, PeerFeatures,
+    our_features,
+};
+pub use file::{
+    ChunkHeaderError, FILE_CHUNK_HEADER_LEN, FILE_CHUNK_LEN, FILE_CHUNK_MAX_LEN,
+    FILE_LIST_MAX_ENTRIES, FILE_MAX_SIZE, FILE_NAME_MAX, FILE_STREAMS, FileEntry, FileListing,
+    FileReject, TransferId, decode_chunk_header, encode_chunk_header,
+};
+pub use frame::{FLAG_KEYFRAME, FRAME_HEADER_LEN, FrameHeader};
+pub use input::{
+    CLIPBOARD_MAX_LEN, ClipboardMessage, FrameError, INPUT_BODY_READ_BOUND, INPUT_MAX_LEN,
+    InputEvent, InputKind, MOVE_DATAGRAM_LEN, MOVE_MARKER, MouseButton, MoveDatagram,
+    decode_clipboard, decode_input, decode_move_datagram, encode_clipboard, encode_input,
+    encode_move_datagram, read_clipboard, read_input, write_clipboard, write_input,
+};
+pub use shard::{
+    FEC_RATIO_DEN, FramePlan, MAX_DATA_SHARDS, MAX_TOTAL_SHARDS, SHARD_HEADER_LEN,
+    SHARD_TARGET_BYTES, ShardHeader, shards_on_stripe, stripe_of_shard,
+};
+pub use stream::{ALPN, Codec, PROTOCOL_VERSION, StreamKind, permission};
+pub use wire::{WireError, decode, encode, wire_config};

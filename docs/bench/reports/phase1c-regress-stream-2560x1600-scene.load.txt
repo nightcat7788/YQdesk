@@ -1,0 +1,12 @@
+# machine load before the command "[4/5] stream 2560x1600 scene"
+# sampled: 2026-12-22 10:31:02 UTC; window 3 s (processes 3.03 s, machine 3.01 s; the two process snapshots take a moment each); 14 logical processors
+# % Processor Time, the whole machine (GetSystemTimes; 100 = every logical processor busy): 2.8
+# user idle, mouse and keyboard (GetLastInputInfo): 605.4 s at the start of the window, 608.4 s at its end
+# top 8 processes by processor time spent in the window. percent: the share of all 14 logical processors the process used (100 = it alone kept every one of them busy). cores: the same in logical processors (100 percent = 14 cores)
+# not in the list: the 0 processes whose time could not be read (protected system processes), the processes that began and ended inside the window, and every process outside the top 8
+# their time is in the machine's % Processor Time. The sample was taken before yq-bench started; yq-bench then waits for its own quiet window (60 seconds at least) before it measures
+ rank  process name                         pid   percent    cores
+    1  language_server                    25340      0.11     0.02
+    2  powershell                         29328      0.07     0.01
+    3  ZCode                              23204      0.04     0.01
+    4  audiodg                            28688      0.04     0.01

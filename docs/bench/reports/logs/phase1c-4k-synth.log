@@ -1,0 +1,31 @@
+﻿exit: 0
+command: C:\YQwork\YQdesk\.worktrees\target-phase1c\release\yq-bench.exe stream --source synth --width 3840 --height 2160 --seconds 30 --out docs/bench/reports/phase1c-4k-synth.json --check
+started: 2026-12-22 01:43:00  finished: 2026-12-22 01:44:35
+stream 3840x2160 synth loopback 30 s
+stage                    count       p50       p95       p99      mean       max
+glass_to_glass_ms         1794     17.17     21.46     28.45     17.84     84.40
+capture_to_recv_ms        1794     14.11     16.59     21.93     14.44     30.55
+decode_ms                 1794      1.41      2.00     11.89      1.70     58.51
+render_ms                 1794      1.08      1.48      1.83      1.11      3.69
+frame_interval_ms         1793     16.45     20.64     26.63     16.67     43.51
+note: source: synth
+note: present route: HalDx12Shared
+note: present mode: Immediate
+note: controller window excluded from capture and cloaked (DWMWA_CLOAK set and read back; the cloak is meant to keep the window's own presents out of the filmed desktop's composition)
+note: clock rtt p50: 0.33 ms
+note: receiver report: received=1800 decoded=1797 dropped_stale=1 late=0
+note: build profile: release
+note: measured_at_system_ms: 1797932675195
+note: load: quiet window since unix_ms 1797932580801
+note: display: held on by the bench for this run (the turn-on call was delivered at the start; the display's idle timeout does not apply)
+note: user input watch: not armed (this run sent no clicks)
+note: primary display: 3072x1920 @ 60 Hz
+note: loopback: same-machine run, internal timestamps only (glass-to-glass ends at render completion, no display scan-out)
+note: fps (trace count, captures at/after the clock-estimate instant): 59.6 (1793 traces / 30.1 s)
+note: fps (1000 / frame_interval_ms median): 60.8 鈥?the --check gate uses the frame-interval one
+note: compositor: 61 compositions in the busiest second on a display reported as 60 Hz (not more than it refreshes)
+[2m2026-12-22T09:44:02.315990Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m waiting for a controller to connect [3mrun[0m[2m=[0m1 [3mtotal[0m[2m=[0m1
+[2m2026-12-22T09:44:05.034460Z[0m [32m INFO[0m [2myq_bench::controller[0m[2m:[0m connected; the controlled side offered its stream [3mcodec[0m[2m=[0mH264 [3mwidth[0m[2m=[0m3840 [3mheight[0m[2m=[0m2160
+[2m2026-12-22T09:44:05.034651Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m controller connected; starting the sender [3mrun[0m[2m=[0m1
+[2m2026-12-22T09:44:35.076969Z[0m [32m INFO[0m [2myq_bench::controlled[0m[2m:[0m sender finished [3mrun[0m[2m=[0m1
+[2m2026-12-22T09:44:35.193882Z[0m [32m INFO[0m [2myq_bench::controller[0m[2m:[0m receiver finished [3mframes[0m[2m=[0m1794

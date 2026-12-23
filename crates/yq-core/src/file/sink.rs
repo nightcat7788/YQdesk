@@ -1,0 +1,418 @@
+//! The receiving sink: one inbound transfer's on-disk state.
+//!
+//! Bytes land in the receive directory as `<name>.part.yq` next to a JSON
+//! sidecar (`<name>.part.yq.json`) that records the covered byte ranges,
+//! so an interrupted transfer resumes instead of starting over. Only
+//! `finalize` makes the file appear: it reads the part file back, verifies
+//! the offer's SHA-256, and only then publishes it under its final name
+//! with a link the file system refuses to let overwrite anything — until
+//! that publish succeeds, nothing on disk looks like a complete file. The
+//! sink knows nothing about the network; the
+//! engine feeds it decoded chunks and decides what a disconnect means.
+//! Logging records the user-visible name only, never a local path.
+
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use tracing::debug;
+
+use crate::file::names::{check_peer_name, suffixed_name};
+use crate::protocol::{FILE_CHUNK_LEN, FILE_MAX_SIZE, FileReject, TransferId};
+
+/// The data half of an interrupted transfer: `<name>.part.yq`.
+const PART_SUFFIX: &str = ".part.yq";
+/// The state half: `<name>.part.yq.json`.
+const SIDECAR_SUFFIX: &str = ".part.yq.json";
+/// How many ` (n)` names one publish may walk before it gives up as an
+/// honest `Io` failure (a hundred same-named files in one receive
+/// directory is not a state worth engineering past).
+const PUBLISH_NAME_TRIES: u64 = 100;
+
+/// What the receiver knows about one offer before any stream opens. The
+/// fields mirror the wire's `FileOffer`.
+#[derive(Clone, Debug)]
+pub struct OfferMeta {
+    pub id: TransferId,
+    pub name: String,
+    pub size: u64,
+    pub sha256: [u8; 32],
+    pub chunk_len: u32,
+    pub streams: u8,
+}
+
+/// Every disk failure maps here; every policy rejection maps to its wire
+/// reason. Nothing panics: the sidecar is read tolerantly, and peer input
+/// (name, size, offset) is checked before it can reach the disk.
+#[derive(Debug, Error)]
+pub enum SinkError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error("offer rejected: {0:?}")]
+    Rejected(FileReject),
+}
+
+/// The sidecar's JSON shape. Read tolerantly: a corrupt or older sidecar
+/// means "start over", never an error passed to the caller.
+#[derive(Serialize, Deserialize)]
+struct Sidecar {
+    name: String,
+    size: u64,
+    sha256: [u8; 32],
+    /// Covered byte ranges, merged, non-overlapping, sorted by start.
+    ranges: Vec<(u64, u64)>,
+}
+
+/// What a successful sidecar scan hands back: the paths of the matched
+/// part file and sidecar, and the scan's normalized ranges.
+struct Resumable {
+    part_path: PathBuf,
+    sidecar_path: PathBuf,
+    ranges: Vec<(u64, u64)>,
+}
+
+pub struct Sink {
+    meta: OfferMeta,
+    /// The receive directory; also the parent of the final rename target.
+    dir: PathBuf,
+    part_path: PathBuf,
+    sidecar_path: PathBuf,
+    file: File,
+    /// Covered ranges, merged, non-overlapping, sorted by start.
+    ranges: Vec<(u64, u64)>,
+    done: u64,
+}
+
+impl Sink {
+    /// Opens (or resumes) the part file for one offer. A part file whose
+    /// sidecar matches this offer's `(sha256, size)` is reused; anything
+    /// else in the directory is left alone. The name and size are checked
+    /// before any disk access, so a rejected offer creates nothing.
+    pub fn open(receive_dir: &Path, meta: &OfferMeta) -> Result<Sink, SinkError> {
+        check_peer_name(&meta.name).map_err(SinkError::Rejected)?;
+        if meta.size > FILE_MAX_SIZE {
+            return Err(SinkError::Rejected(FileReject::TooLarge));
+        }
+        fs::create_dir_all(receive_dir)?;
+        if let Some(resumed) = find_resumable(receive_dir, meta)? {
+            let done = resumed.ranges.iter().map(|&(s, e)| e - s).sum::<u64>();
+            let resume_offset = match resumed.ranges.first() {
+                Some(&(0, end)) => end,
+                _ => 0,
+            };
+            debug!(name = %meta.name, resume_offset, "resuming part file");
+            // No truncate: an existing part file keeps its bytes; the fresh
+            // start below truncates explicitly with `set_len(0)`.
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&resumed.part_path)?;
+            return Ok(Sink {
+                meta: meta.clone(),
+                dir: receive_dir.to_path_buf(),
+                part_path: resumed.part_path,
+                sidecar_path: resumed.sidecar_path,
+                file,
+                ranges: resumed.ranges,
+                done,
+            });
+        }
+        // Fresh start. A stale part file of the same name from different
+        // content must not linger: truncate it to zero, or its tail would
+        // ride along into the renamed file.
+        let part_path = receive_dir.join(format!("{}{PART_SUFFIX}", meta.name));
+        let sidecar_path = receive_dir.join(format!("{}{SIDECAR_SUFFIX}", meta.name));
+        debug!(name = %meta.name, size = meta.size, "new part file");
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&part_path)?;
+        file.set_len(0)?;
+        write_sidecar(&sidecar_path, meta, &[])?;
+        Ok(Sink {
+            meta: meta.clone(),
+            dir: receive_dir.to_path_buf(),
+            part_path,
+            sidecar_path,
+            file,
+            ranges: Vec::new(),
+            done: 0,
+        })
+    }
+
+    /// Writes one chunk at its absolute offset. The offset is peer input:
+    /// the size bound is checked before any seek, because a seek + write
+    /// past EOF on Windows zero-fills the gap, and bytes past the offered
+    /// size would ride along into the renamed file.
+    pub fn write_chunk(&mut self, offset: u64, data: &[u8]) -> Result<(), SinkError> {
+        let Some(end) = offset.checked_add(data.len() as u64) else {
+            return Err(SinkError::Rejected(FileReject::TooLarge));
+        };
+        if end > self.meta.size {
+            return Err(SinkError::Rejected(FileReject::TooLarge));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.file.seek(SeekFrom::Start(offset))?;
+        self.file.write_all(data)?;
+        // Count only the bytes this chunk adds (an out-of-order duplicate
+        // must not inflate `done`).
+        let overlap: u64 = self
+            .ranges
+            .iter()
+            .map(|&(s, e)| e.min(end).saturating_sub(s.max(offset)))
+            .sum();
+        merge_range(&mut self.ranges, offset, end);
+        self.done += end - offset - overlap;
+        write_sidecar(&self.sidecar_path, &self.meta, &self.ranges)?;
+        Ok(())
+    }
+
+    /// Bytes covered by the merged ranges.
+    pub fn bytes_done(&self) -> u64 {
+        self.done
+    }
+
+    /// True when the ranges cover `[0, size)`. An empty offer (size 0) is
+    /// complete from the start.
+    pub fn complete(&self) -> bool {
+        self.meta.size == 0
+            || self
+                .ranges
+                .first()
+                .is_some_and(|&(s, e)| s == 0 && e == self.meta.size)
+    }
+
+    /// The covered prefix `[0, resume_offset)` — where the sender may skip
+    /// ahead to. Holes past it are refilled by re-sent chunks.
+    pub fn resume_offset(&self) -> u64 {
+        match self.ranges.first() {
+            Some(&(0, end)) => end,
+            _ => 0,
+        }
+    }
+
+    /// Verifies the whole part file against the offer's hash and publishes
+    /// it under its final, never-clobbering name (see
+    /// [`publish_noclobber`]). A mismatch deletes the part file
+    /// and the sidecar: bad data must not poison the next resume. An
+    /// incomplete range set is defensive — the engine never calls this
+    /// early, and the answer is the typed reason, not a panic.
+    pub fn finalize(self) -> Result<PathBuf, SinkError> {
+        if !self.complete() {
+            return Err(SinkError::Rejected(FileReject::Incomplete));
+        }
+        let mut file = &self.file;
+        file.seek(SeekFrom::Start(0))?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; FILE_CHUNK_LEN as usize];
+        let mut remaining = self.meta.size;
+        while remaining > 0 {
+            let want = remaining.min(buf.len() as u64) as usize;
+            let read = file.read(&mut buf[..want])?;
+            if read == 0 {
+                // Shorter than promised: the ranges lied. The comparison
+                // below fails and the part file is deleted.
+                break;
+            }
+            hasher.update(&buf[..read]);
+            remaining -= read as u64;
+        }
+        let digest = hasher.finalize();
+        if digest.as_slice() != self.meta.sha256.as_slice() {
+            debug!(name = %self.meta.name, "hash mismatch, deleting the part file");
+            drop(self.file); // close the handle so Windows allows the delete
+            let _ = fs::remove_file(&self.part_path);
+            let _ = fs::remove_file(&self.sidecar_path);
+            return Err(SinkError::Rejected(FileReject::HashMismatch));
+        }
+        // Release our own handle first: hard_link works on an open file,
+        // but removing the temp name afterwards does not.
+        drop(self.file);
+        let final_path = publish_noclobber(&self.part_path, &self.dir, &self.meta.name)?;
+        // The file is in place; losing the sidecar's removal must not fail
+        // the finished transfer (a leftover sidecar without a part file
+        // simply starts over on the next open).
+        let _ = fs::remove_file(&self.sidecar_path);
+        debug!(name = %self.meta.name, "file received");
+        Ok(final_path)
+    }
+
+    /// Deletes the part file and the sidecar. The engine calls this on
+    /// cancel; a plain drop (a disconnect) keeps them, so the next offer of
+    /// the same content resumes. This is why `Sink` has no `Drop` impl.
+    pub fn discard(self) {
+        debug!(name = %self.meta.name, "part file discarded");
+        drop(self.file); // close the handle so Windows allows the delete
+        let _ = fs::remove_file(&self.part_path);
+        let _ = fs::remove_file(&self.sidecar_path);
+    }
+}
+
+/// Removes a failed transfer's leftover artifacts (the part file and its
+/// sidecar) best-effort, for a record whose sink is already gone. The
+/// engine calls this when a peer's explicit `FileCancel` arrives after a
+/// disconnect already marked the transfer failed: the disconnect keeps the
+/// artifacts for a resume, but the cancel is the stronger word — a
+/// cancelled transfer leaves nothing behind.
+pub(crate) fn remove_artifacts(receive_dir: &Path, name: &str) {
+    let _ = fs::remove_file(receive_dir.join(format!("{name}{PART_SUFFIX}")));
+    let _ = fs::remove_file(receive_dir.join(format!("{name}{SIDECAR_SUFFIX}")));
+}
+
+/// Publishes the verified part file under `name` inside `dir`, never
+/// replacing an existing file. The last step is [`fs::hard_link`], which
+/// the file system itself refuses when the target name exists at link
+/// time — so a file planted between the name choice and this call, or a
+/// Unicode fold the local case table disagrees with, cannot be overwritten
+/// (ruling R-2B-4). The temp file shares the directory, hence the volume,
+/// so the link is a same-volume operation; on success the temp name is
+/// removed (best effort — the data is already in place, and a leftover
+/// part is truncated by the next fresh open). On `AlreadyExists` the next
+/// ` (n)` name is tried, bounded; when the bound runs out the error is an
+/// honest `Io` and the part file stays for a later resume.
+pub fn publish_noclobber(part_path: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    for n in 1..=PUBLISH_NAME_TRIES {
+        let candidate = if n == 1 {
+            name.to_string()
+        } else {
+            suffixed_name(name, n)
+        };
+        let target = dir.join(&candidate);
+        match fs::hard_link(part_path, &target) {
+            Ok(()) => {
+                let _ = fs::remove_file(part_path);
+                return Ok(target);
+            }
+            // The name was taken (or was taken just now): move to the
+            // next one, never replace.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other(format!(
+        "no free name for the received file after {PUBLISH_NAME_TRIES} tries"
+    )))
+}
+
+/// Scans `dir` for a `*.part.yq.json` whose `(sha256, size)` matches the
+/// offer. Corrupt, older, or non-matching sidecars are skipped, never
+/// errors. Returns the part path, the sidecar path, and the sidecar's
+/// ranges clamped to the bytes that physically exist — `resume_offset`
+/// must never promise a hole.
+fn find_resumable(dir: &Path, meta: &OfferMeta) -> Result<Option<Resumable>, SinkError> {
+    for entry in fs::read_dir(dir)? {
+        let Ok(entry) = entry else { continue };
+        let sidecar_path = entry.path();
+        if !sidecar_path.to_string_lossy().ends_with(SIDECAR_SUFFIX) {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&sidecar_path) else {
+            continue;
+        };
+        let Ok(sidecar) = serde_json::from_slice::<Sidecar>(&bytes) else {
+            continue;
+        };
+        if sidecar.size != meta.size || sidecar.sha256 != meta.sha256 {
+            continue;
+        }
+        // The part file belongs to the sidecar's own name, not to this
+        // offer's: the same content may arrive again under a new name and
+        // still resumes, then lands under the new name at finalize.
+        let part_path = sidecar_path.with_extension("");
+        if part_path == sidecar_path {
+            continue; // a planted `.part.yq.json` with nothing to strip
+        }
+        let Ok(part_meta) = fs::metadata(&part_path) else {
+            continue;
+        };
+        if !part_meta.is_file() {
+            continue;
+        }
+        let ceiling = part_meta.len().min(meta.size);
+        let ranges = normalize_ranges(
+            sidecar
+                .ranges
+                .into_iter()
+                .map(|(s, e)| (s, e.min(ceiling)))
+                .collect(),
+        );
+        return Ok(Some(Resumable {
+            part_path,
+            sidecar_path,
+            ranges,
+        }));
+    }
+    Ok(None)
+}
+
+/// Rewrites the sidecar from scratch: seek to zero, write, truncate to the
+/// new length. A crash mid-write can leave a truncated JSON; the tolerant
+/// read in [`find_resumable`] treats that as "start over".
+fn write_sidecar(path: &Path, meta: &OfferMeta, ranges: &[(u64, u64)]) -> std::io::Result<()> {
+    let sidecar = Sidecar {
+        name: meta.name.clone(),
+        size: meta.size,
+        sha256: meta.sha256,
+        ranges: ranges.to_vec(),
+    };
+    let bytes = serde_json::to_vec(&sidecar).map_err(std::io::Error::other)?;
+    // No truncate: the rewrite below seeks to zero, writes, and sets the
+    // length itself, so a failed write cannot silently empty the sidecar.
+    let mut file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&bytes)?;
+    file.set_len(bytes.len() as u64)?;
+    Ok(())
+}
+
+/// Sorts, merges (adjacent counts as touching), and drops empty ranges, so
+/// a hand-made or older sidecar cannot break the invariants the rest of
+/// the module relies on.
+fn normalize_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.retain(|&(s, e)| e > s);
+    ranges.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        match out.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => out.push((s, e)),
+        }
+    }
+    out
+}
+
+/// Inserts `(start, end)` into the sorted, merged `ranges`, coalescing
+/// with every range it overlaps or touches, so `complete` is one
+/// comparison. The new range may fall *between* existing ones — chunks
+/// arrive out of order across the transfer's parallel streams — so the
+/// merged output is re-sorted before it is stored: the invariant (sorted,
+/// disjoint) is restored here, not at the call site.
+fn merge_range(ranges: &mut Vec<(u64, u64)>, mut start: u64, mut end: u64) {
+    let mut merged = Vec::with_capacity(ranges.len() + 1);
+    for &(s, e) in ranges.iter() {
+        if e < start || s > end {
+            merged.push((s, e));
+        } else {
+            start = start.min(s);
+            end = end.max(e);
+        }
+    }
+    merged.push((start, end));
+    merged.sort_unstable();
+    debug_assert!(merged.windows(2).all(|w| w[0].1 < w[1].0));
+    *ranges = merged;
+}

@@ -1,0 +1,21 @@
+=== run 1
+yq text timing: font load (19704352 bytes, index 1): 0 ms
+yq text timing: font load (960076 bytes, index 0): 0 ms
+yq text timing: render #1 on this thread: 590 ms
+yq text timing: render #2 on this thread: 4 ms
+yq text timing: render #3 on this thread: 0 ms
+yq text timing: render #4 on this thread: 0 ms
+=== run 2
+yq text timing: font load (19704352 bytes, index 1): 0 ms
+yq text timing: font load (960076 bytes, index 0): 0 ms
+yq text timing: render #1 on this thread: 8 ms
+yq text timing: render #2 on this thread: 4 ms
+yq text timing: render #3 on this thread: 0 ms
+yq text timing: render #4 on this thread: 0 ms
+=== run 3
+yq text timing: font load (19704352 bytes, index 1): 0 ms
+yq text timing: font load (960076 bytes, index 0): 0 ms
+yq text timing: render #1 on this thread: 8 ms
+yq text timing: render #2 on this thread: 5 ms
+yq text timing: render #3 on this thread: 1 ms
+yq text timing: render #4 on this thread: 0 ms

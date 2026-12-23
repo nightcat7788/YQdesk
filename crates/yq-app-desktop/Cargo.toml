@@ -1,0 +1,44 @@
+[package]
+name = "yq-app-desktop"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+# 2C：会话里的声音（Task 5/6 的发送/接收路径）用 Opus 编解码——应用 crate
+# 的 yq-core 依赖带 `opus` 特性（基准 crate 的那行归 Task 11）。
+yq-core = { workspace = true, features = ["opus"] }
+yq-platform-windows.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+slint.workspace = true
+thiserror.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+] }
+serde_json.workspace = true
+# `short_id` 的签名里有 `iroh::EndpointId`（`yq-core` 不重导出 iroh）。
+iroh.workspace = true
+# 临时验证码的随机来源（Task 9 的内存生成）。
+getrandom.workspace = true
+# 票据行的二维码（Task 9）。
+qrcodegen.workspace = true
+# 无头 handoff 的 wgpu 设备申请（同步 await；Task 10 的注入点用）。
+pollster.workspace = true
+
+[build-dependencies]
+slint-build.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+# 被控端装配的测试跑真回环会话（Task 11）：与 yq-core 自己的测试同款取法。
+# 无头会话测试（ui_controller_flow）用核心的假采集/编码/解码与假件；
+# 特性只在测试构建里合并。
+yq-core = { workspace = true, features = ["testutil"] }
+# 主窗口截图（ui_snapshots）把渲染结果写成 PNG。
+png = "0.18"
+# 无窗口的界面测试用软件渲染器顶替窗口系统；特性只在测试构建里合并，
+# 产品二进制不带它。
+slint = { workspace = true, features = ["renderer-software"] }

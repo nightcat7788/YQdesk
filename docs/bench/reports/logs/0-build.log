@@ -1,0 +1,6 @@
+# command: C:\Users\FLY\.cargo\bin\cargo.exe build --release -p yq-bench -p yq-app-desktop
+# started: 2026-12-20 14:23:05 UTC
+# exit code: 0
+# elapsed: 1.1 s
+# (the lines below are the command's merged stdout and stderr)
+    Finished `release` profile [optimized] target(s) in 0.96s
