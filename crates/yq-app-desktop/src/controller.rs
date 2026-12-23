@@ -28,9 +28,13 @@
 //! [`drive_receiver`]。
 
 use std::cell::RefCell;
+use std::future::Future;
 use std::io::Write as _;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
+use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -50,12 +54,14 @@ use yq_core::transport::RelayOpt;
 use yq_core::transport::controller::ControllerSession;
 use yq_core::transport::controller::{
     ConnectError, PasswordInput, connect_controller_addr, connect_controller_report,
+    supervise_sessions,
 };
-use yq_core::transport::endpoint::{EndpointConfig, build_endpoint};
+use yq_core::transport::endpoint::{EndpointConfig, NodeEndpoint, build_endpoint};
 use yq_core::transport::pin_alert::{PinAnswer, connect_trusting_new_key};
 use yq_core::transport::{ConnectionInfo, InputSender, PathKind};
 
 use crate::stream_input::{Capture, InputSink};
+use crate::supervise::{CurrentSession, LiveSink, SupervisedFlow};
 
 use yq_platform_windows::clipboard::WinClipboard;
 use yq_platform_windows::decoder::MfDecoder;
@@ -258,7 +264,7 @@ pub fn center_items(ui: &StreamWindow) -> Vec<CenterItem> {
 /// good/fair/poor，缺哪个数都给 ""（一格都不画——往返估计建立之前不多
 /// 说一个字）。阈值是外壳的近似值：good = 往返 <50 ms 且丢包 <1%，fair =
 /// <150 ms 且 <5%，其余 poor。
-fn signal_for(rtt_ms: Option<f64>, lost_fraction: Option<f32>) -> &'static str {
+pub(crate) fn signal_for(rtt_ms: Option<f64>, lost_fraction: Option<f32>) -> &'static str {
     // 丢包的界在 f32 域里比（0.01f32 升到 f64 会差一点，恰在界上的值就分
     // 错档了）；严格小于，恰在界上落到下一档。
     match (rtt_ms, lost_fraction) {
@@ -270,7 +276,7 @@ fn signal_for(rtt_ms: Option<f64>, lost_fraction: Option<f32>) -> &'static str {
 }
 
 /// 会话计时（"00:02:01"）：t0 到现在的秒数，时:分:秒，两位补零。
-fn format_elapsed(start_ns: u64, now_ns: u64) -> String {
+pub(crate) fn format_elapsed(start_ns: u64, now_ns: u64) -> String {
     let secs = now_ns.saturating_sub(start_ns) / 1_000_000_000;
     format!(
         "{:02}:{:02}:{:02}",
@@ -282,7 +288,11 @@ fn format_elapsed(start_ns: u64, now_ns: u64) -> String {
 
 /// 安全行的身份注记（Task 11）：对端节点 id 的缩写 + pin 状态（已固定 /
 /// 首连已记 / 已变更；`--no-pin` 直说未启用）。只读叶子，一屏说完。
-fn security_note(pins: Option<&PinStore>, label: &str, peer: &iroh::EndpointId) -> String {
+pub(crate) fn security_note(
+    pins: Option<&PinStore>,
+    label: &str,
+    peer: &iroh::EndpointId,
+) -> String {
     let pin_state = match pins {
         None => "未启用身份固定",
         Some(store) => match store.check(label, peer) {
@@ -299,11 +309,11 @@ fn security_note(pins: Option<&PinStore>, label: &str, peer: &iroh::EndpointId) 
 const UI_START_TIMEOUT: Duration = Duration::from_secs(15);
 const UI_HANDOFF_TIMEOUT: Duration = Duration::from_secs(3);
 /// 收尾等待的上界（界面线程、接收管线）。
-const TEARDOWN_BOUND: Duration = Duration::from_secs(3);
+pub(crate) const TEARDOWN_BOUND: Duration = Duration::from_secs(3);
 /// 连接失败后窗口停留的时间，让用户读完状态。
 const ERROR_WINDOW_STAY: Duration = Duration::from_secs(3);
 /// 浮层刷新间隔。
-const STATS_INTERVAL: Duration = Duration::from_millis(200);
+pub(crate) const STATS_INTERVAL: Duration = Duration::from_millis(200);
 
 /// 解码器预建线程的句柄（`run` 在起界面线程之前启动；`controller_flow` 的
 /// 产品管线在握手后按 [`can_reuse_prebuilt`] 复用或现建；连接失败等未消费
@@ -479,10 +489,11 @@ pub const LAN_NOT_FOUND_HINT: &str = "未找到局域网设备";
 
 /// 主流程的依赖（Task 10）：节点密钥、设置、目录句柄（没配置服务器 =
 /// `None`，裁决 R-2A-2）、pin 库。pin 标签按目标算（票据 = 被控端公钥的
-/// JSON；目录 = 目录回的公钥字符串）。
+/// JSON；目录 = 目录回的公钥字符串）。pin 库在 `Arc` 里：守护路径的
+/// connect 闭包要跨多次拨号持有它（Task 13）。
 pub struct ControllerDeps {
     pub node_key: yq_core::transport::keys::NodeKey,
-    pub pins: Option<PinStore>,
+    pub pins: Option<Arc<PinStore>>,
     pub directory: Option<DirectoryHandle>,
     pub settings: SettingsFile,
 }
@@ -497,7 +508,9 @@ impl ControllerDeps {
         let pins = if no_pin {
             None
         } else {
-            Some(PinStore::open(&dir).map_err(|e| AppError::Connect(ConnectError::Pin(e)))?)
+            Some(Arc::new(
+                PinStore::open(&dir).map_err(|e| AppError::Connect(ConnectError::Pin(e)))?,
+            ))
         };
         let settings_store = SettingsStore::open(&dir)
             .and_then(|store| store.load())
@@ -558,12 +571,16 @@ pub fn spawn_controller_ui(gpu: &Gpu) -> Result<ControllerUi, AppError> {
 /// 注入的接收管线构造器（Task 10）：产品 = MF 解码器 + SlintPresenter
 /// （[`product_pipeline_factory`]）；无头测试 = 假解码 + 假上屏器（同基
 /// 准的形态）。会话以 `Arc` 交给工厂：`controller_flow` 自己还要留着它等
-/// 关闭、读连接信息与驱动剪贴板开关，不能把唯一句柄交出去。
+/// 关闭、读连接信息与驱动剪贴板开关，不能把唯一句柄交出去。`FnMut`（Task
+/// 13）：守护重连的每场 `Connected` 各建一条管线，同一工厂可调多次。
 pub type PipelineFactory = Box<
-    dyn FnOnce(Arc<ControllerSession>, Gpu, UiHandoff) -> Result<ReceiverHandle, AppError> + Send,
+    dyn FnMut(Arc<ControllerSession>, Gpu, UiHandoff) -> Result<ReceiverHandle, AppError> + Send,
 >;
 
 pub(crate) fn product_pipeline_factory(decoder_build: PrebuiltDecoderHandle) -> PipelineFactory {
+    // 预建句柄是一次性的（一场连接的解码器热身）：`FnMut` 工厂的第一次
+    // 调用可取用它，之后（守护重连的重建）按协商结果现建。
+    let mut decoder_build = Some(decoder_build);
     Box::new(move |session, gpu, handoff| {
         let UiHandoff {
             window,
@@ -578,30 +595,38 @@ pub(crate) fn product_pipeline_factory(decoder_build: PrebuiltDecoderHandle) -> 
         // 解码器：预建可用（协商出的就是 H.264）就直接取预建线程的产物；
         // join 是阻塞调用，等它的线程限时 [`UI_START_TIMEOUT`]（纯 std 的
         // 通道 + recv_timeout——工厂是同步闭包，不进 tokio 的异步等待），
-        // 限时内没完成按启动失败交回。不可用（其他编解码器）就按协商出的
-        // 编解码器和尺寸现建，预建句柄就地丢弃。
-        let decoder = if can_reuse_prebuilt(welcome.codec) {
-            let (done_tx, done_rx) = std::sync::mpsc::channel();
-            std::thread::Builder::new()
-                .name("decoder-prebuild-join".to_string())
-                .spawn(move || {
-                    let _ = done_tx.send(decoder_build.join());
-                })
-                .map_err(|e| AppError::Startup(format!("解码器预建等待线程：{e}")))?;
-            match done_rx.recv_timeout(UI_START_TIMEOUT) {
-                Ok(Ok(Ok(decoder))) => decoder,
-                Ok(Ok(Err(e))) => return Err(AppError::Startup(format!("解码器预建：{e}"))),
-                Ok(Err(_)) => return Err(AppError::Startup("解码器预建线程 panic".into())),
-                Err(_) => {
-                    return Err(AppError::Startup(format!(
-                        "解码器预建没有在 {} s 内完成",
-                        UI_START_TIMEOUT.as_secs()
-                    )));
+        // 限时内没完成按启动失败交回。不可用（其他编解码器）或预建已用过
+        // （Task 13 的重连重建）就按协商出的编解码器和尺寸现建。
+        let prebuilt = decoder_build.take();
+        let decoder = match prebuilt {
+            // 预建可用（协商出的就是 H.264）就走 join；句柄不是 Clone，
+            // 模式守卫把它吃进来。
+            Some(decoder_build) if can_reuse_prebuilt(welcome.codec) => {
+                let (done_tx, done_rx) = std::sync::mpsc::channel();
+                std::thread::Builder::new()
+                    .name("decoder-prebuild-join".to_string())
+                    .spawn(move || {
+                        let _ = done_tx.send(decoder_build.join());
+                    })
+                    .map_err(|e| AppError::Startup(format!("解码器预建等待线程：{e}")))?;
+                match done_rx.recv_timeout(UI_START_TIMEOUT) {
+                    Ok(Ok(Ok(decoder))) => decoder,
+                    Ok(Ok(Err(e))) => return Err(AppError::Startup(format!("解码器预建：{e}"))),
+                    Ok(Err(_)) => return Err(AppError::Startup("解码器预建线程 panic".into())),
+                    Err(_) => {
+                        return Err(AppError::Startup(format!(
+                            "解码器预建没有在 {} s 内完成",
+                            UI_START_TIMEOUT.as_secs()
+                        )));
+                    }
                 }
             }
-        } else {
-            drop(decoder_build);
-            controller_decoder_on(&gpu, welcome.codec, width, height)?
+            // 不可用（其他编解码器）或预建已用过（Task 13 的重连重建）：
+            // 按协商出的编解码器和尺寸现建。
+            other => {
+                drop(other);
+                controller_decoder_on(&gpu, welcome.codec, width, height)?
+            }
         };
         let presenter = SlintPresenter::new(&gpu, device, queue, width as u32, height as u32, view)
             .map_err(AppError::from)?;
@@ -649,7 +674,7 @@ pub async fn controller_flow(
     ui: ControllerUi,
     opts: ControllerOpts,
     deps: ControllerDeps,
-    pipeline: PipelineFactory,
+    mut pipeline: PipelineFactory,
 ) -> Result<(), AppError> {
     let ControllerUi {
         host,
@@ -657,7 +682,7 @@ pub async fn controller_flow(
         handoff,
         gpu,
         decoder_build,
-        answers,
+        mut answers,
     } = ui;
     // 1. 目标解析（票据解码错误走 AppError::Connect(Ticket(..))；票据文本
     //    常从聊天窗口粘贴而来，先 trim 再解码，评审 A-M5）。目录目标在这
@@ -722,7 +747,7 @@ pub async fn controller_flow(
             .map_err(|e| AppError::Startup(format!("序列化节点公钥：{e}")))?,
         Dial::Addr(addr, _) => addr.id.to_string(),
     };
-    let pins = deps.pins.as_ref().map(|store| (store, label.as_str()));
+    let pins = deps.pins.as_deref().map(|store| (store, label.as_str()));
 
     // 2. 端点：中继模式跟目标走；这一侧不接受入站连接。节点私钥给端点一
     //    个跨重启的身份；读不出来换新了就记一句。
@@ -747,58 +772,117 @@ pub async fn controller_flow(
         max_width: 3840,
         max_height: 2160,
     };
-    // 4. 连接换“先问再信”：被控端出示的公钥与 pin 记录不符时
-    //    （IdentityChanged），connect_trusting_new_key 把两个公钥摆到窗口的
-    //    模态告警里等人回答（60 s）——“信任并连接”把新公钥记进 pin 再连
-    //    一次；“取消”、超时、`--no-pin` 都原样返回错误。对方确认授权时
-    //    状态行先说一声。
+    // 「对方正在确认授权…」的状态行提示，两条路径共用。
     let authorizing = |window: &StreamWindowHandle| {
         let window = window.clone();
         move || window.set_status("对方正在确认授权…".into())
     };
-    let outcome = connect_trusting_new_key(
-        || {
-            let (node, dial, caps, window, permission) = (
+    // 4a. 主进程路径（R-2A-8）的会话守护（Task 13）：connect 闭包把一次拨
+    //     号（含 pin 告警的交互）封成可反复调的形态交给 `supervise_sessions`，
+    //     事件由 `crate::supervise::run_supervised` 消费——Connected 换新会
+    //     话对象重建接收管线、Down 状态条「网络切换中…」不拆窗口、用户点
+    //     断开 → shutdown。子命令路径不守护（见 4b）：脚本与基准期望「对端
+    //     收线 = 进程收场」，静默重连会把它们吊住；R-2A-8 的理由（设备页信
+    //     息条、守护重连、状态条都读活会话）本来就是主进程的事。
+    if opts.in_process {
+        // pin 告警的答案接收端跨拨号共享（Arc + 互斥）：守护的拨号是串行
+        // 的，互斥锁只是把接收端借给在飞的那一场。
+        let answers = Arc::new(StdMutex::new(Some(answers)));
+        let connect = {
+            let (node, dial, caps, window, permission, pins_arc, label) = (
                 node.clone(),
                 dial.clone(),
                 capabilities.clone(),
                 window.clone(),
                 opts.permission,
+                deps.pins.clone(),
+                label.clone(),
             );
-            async move {
-                match &dial {
-                    Dial::Ticket(ticket) => {
-                        connect_controller_report(
-                            &node,
-                            ticket,
-                            caps,
-                            permission,
-                            pins,
-                            authorizing(&window),
-                        )
-                        .await
-                    }
-                    Dial::Addr(addr, password) => {
-                        let password = password
-                            .as_deref()
-                            .map(|code| PasswordInput::new(code.to_owned()));
-                        connect_controller_addr(
-                            &node,
-                            addr,
-                            caps,
-                            permission,
-                            pins,
-                            password.as_ref(),
-                            authorizing(&window),
-                            our_features(),
-                        )
-                        .await
-                    }
-                }
+            move || {
+                let (node, dial, caps, window, permission, pins_arc, label, answers) = (
+                    node.clone(),
+                    dial.clone(),
+                    caps.clone(),
+                    window.clone(),
+                    permission,
+                    pins_arc.clone(),
+                    label.clone(),
+                    Arc::clone(&answers),
+                );
+                Box::pin(async move {
+                    let pins = pins_arc.as_deref().map(|store| (store, label.as_str()));
+                    // std 互斥的守卫不能跨 await（future 要 Send）：把接收端
+                    // 从槽里取出来借给这一场，回来再放回去。守护串行拨号，
+                    // 槽空着只是上一场还没放回——用备用空通道顶住形状。
+                    let (spare_tx, spare_rx) = tokio::sync::mpsc::unbounded_channel();
+                    let mut rx = {
+                        let mut guard = answers.lock().unwrap_or_else(PoisonError::into_inner);
+                        guard.take().unwrap_or(spare_rx)
+                    };
+                    drop(spare_tx);
+                    let outcome = connect_trusting_new_key(
+                        || dial_once(&node, &dial, &caps, permission, pins, authorizing(&window)),
+                        pins,
+                        &mut rx,
+                        {
+                            let window = window.clone();
+                            move |text| window.set_pin_alert_text(text)
+                        },
+                    )
+                    .await;
+                    answers
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .replace(rx);
+                    outcome
+                })
+                    as Pin<Box<dyn Future<Output = Result<ControllerSession, ConnectError>> + Send>>
             }
+        };
+        let (events_tx, events_rx) = tokio::sync::mpsc::channel(8);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        supervise_sessions(connect, events_tx, shutdown_rx);
+        let (disconnect_tx, disconnect) = tokio::sync::mpsc::unbounded_channel::<()>();
+        return crate::supervise::run_supervised(SupervisedFlow {
+            opts,
+            window,
+            gpu,
+            handoff,
+            pipeline,
+            decoder_build,
+            events: events_rx,
+            shutdown: shutdown_tx,
+            gone: host.gone(),
+            disconnect_tx,
+            disconnect,
+            disconnecting: Arc::new(AtomicBool::new(false)),
+            live_input: LiveSink::empty(),
+            current: CurrentSession::empty(),
+            node,
+            pins: deps.pins.clone(),
+            label,
+            t0,
+        })
+        .await;
+    }
+    // 4b. 连接换“先问再信”（子命令路径，不守护）：被控端出示的公钥与 pin
+    //    记录不符时（IdentityChanged），connect_trusting_new_key 把两个公
+    //    钥摆到窗口的模态告警里等人回答（60 s）——“信任并连接”把新公钥
+    //    记进 pin 再连一次；“取消”、超时、`--no-pin` 都原样返回错误。对方
+    //    确认授权时状态行先说一声。
+    let outcome = connect_trusting_new_key(
+        || {
+            dial_once(
+                &node,
+                &dial,
+                &capabilities,
+                opts.permission,
+                pins,
+                authorizing(&window),
+            )
         },
         pins,
-        answers,
+        &mut answers,
         {
             let window = window.clone();
             move |text| window.set_pin_alert_text(text)
@@ -896,7 +980,7 @@ pub async fn controller_flow(
         .and_then(|trusted| trusted.permission_of(&security_peer).ok())
         .flatten()
         .is_some();
-    let security_note_text = security_note(deps.pins.as_ref(), &label, &security_peer);
+    let security_note_text = security_note(deps.pins.as_deref(), &label, &security_peer);
     window.with_component(move |ui| {
         ui.set_input_enabled(control);
         ui.set_read_only(!control);
@@ -1105,9 +1189,55 @@ enum Dial {
     Addr(iroh::EndpointAddr, Option<String>),
 }
 
+/// 一次拨号（Task 13 从两条路径的共同段里提出来的那一臂）：票据走
+/// [`connect_controller_report`]，地址走 [`connect_controller_addr`]（令牌
+/// `ZERO_TOKEN`、宣布 `our_features`——与既有行为逐字相同）；pin 告警的
+/// 交互由调用方包（`connect_trusting_new_key`）。目标与能力表按引用借入，
+/// future 随借用活。
+fn dial_once<'a>(
+    node: &'a NodeEndpoint,
+    dial: &'a Dial,
+    caps: &'a Capabilities,
+    permission: u8,
+    pins: Option<(&'a PinStore, &'a str)>,
+    on_authorizing: impl FnOnce() + Send + 'a,
+) -> Pin<Box<dyn Future<Output = Result<ControllerSession, ConnectError>> + Send + 'a>> {
+    Box::pin(async move {
+        match dial {
+            Dial::Ticket(ticket) => {
+                connect_controller_report(
+                    node,
+                    ticket,
+                    caps.clone(),
+                    permission,
+                    pins,
+                    on_authorizing,
+                )
+                .await
+            }
+            Dial::Addr(addr, password) => {
+                let password = password
+                    .as_deref()
+                    .map(|code| PasswordInput::new(code.to_owned()));
+                connect_controller_addr(
+                    node,
+                    addr,
+                    caps.clone(),
+                    permission,
+                    pins,
+                    password.as_ref(),
+                    on_authorizing,
+                    our_features(),
+                )
+                .await
+            }
+        }
+    })
+}
+
 /// 把串流窗口藏起来（主进程路径的会话收场；跨线程派发，窗口已丢时无事
 /// 可做——with_component 的既有行为）。
-fn hide_stream_window(window: &StreamWindowHandle) {
+pub(crate) fn hide_stream_window(window: &StreamWindowHandle) {
     window.with_component(|ui| {
         if let Err(error) = ui.hide() {
             tracing::warn!(error = %error, "串流窗口藏不起来");
@@ -1257,7 +1387,7 @@ async fn drive_receiver(
 /// 的写入之间没有先后保证，所以标志在界面线程上、写入之前查：事件按入队
 /// 顺序处理，按钮先写就轮不到这条把它清掉。事件循环不在跑时与句柄的
 /// `set_notice` 一样记一句日志。
-fn set_notice_unless_disconnecting(
+pub(crate) fn set_notice_unless_disconnecting(
     window: &StreamWindowHandle,
     disconnecting: &Arc<AtomicBool>,
     text: String,
@@ -1273,7 +1403,7 @@ fn set_notice_unless_disconnecting(
 }
 
 /// 收尾顺序：`stop()` → 有界 `join()`。join 的 Err（或限时内没停）带原因返回。
-async fn teardown(receiver: ReceiverHandle) -> Result<(), String> {
+pub(crate) async fn teardown(receiver: ReceiverHandle) -> Result<(), String> {
     receiver.stop();
     match tokio::time::timeout(TEARDOWN_BOUND, receiver.join()).await {
         Ok(result) => {
@@ -1291,7 +1421,10 @@ async fn teardown(receiver: ReceiverHandle) -> Result<(), String> {
 }
 
 /// 读 first_frame 并换算成毫秒；还没有首帧时返回 None。
-fn first_frame_ms(first: &mut tokio::sync::watch::Receiver<Option<u64>>, t0: u64) -> Option<f64> {
+pub(crate) fn first_frame_ms(
+    first: &mut tokio::sync::watch::Receiver<Option<u64>>,
+    t0: u64,
+) -> Option<f64> {
     let render_done_ns = (*first.borrow_and_update())?;
     // 单调时钟上首帧不会早于 t0；防御性饱和减法避免意外回绕。
     Some((render_done_ns.saturating_sub(t0) as f64) / 1e6)
@@ -1299,7 +1432,7 @@ fn first_frame_ms(first: &mut tokio::sync::watch::Receiver<Option<u64>>, t0: u64
 
 /// 浮层文本：`{fps} fps  g2g {ms} ms  seq {last}`，等待关键帧时加提示。
 /// g2g 在时钟估计建立之前不存在，用“—”占位。
-fn format_stats(snapshot: &ReceiverSnapshot) -> String {
+pub(crate) fn format_stats(snapshot: &ReceiverSnapshot) -> String {
     let mut text = match snapshot.glass_to_glass_p50_ns {
         Some(ns) => format!(
             "{:.0} fps  g2g {:.1} ms  seq {}",
@@ -1319,7 +1452,7 @@ fn format_stats(snapshot: &ReceiverSnapshot) -> String {
 }
 
 /// 统计面板的数：接收快照和连接信息各取一半。
-fn panel_numbers(snapshot: &ReceiverSnapshot, info: &ConnectionInfo) -> PanelNumbers {
+pub(crate) fn panel_numbers(snapshot: &ReceiverSnapshot, info: &ConnectionInfo) -> PanelNumbers {
     PanelNumbers {
         path: match info.path {
             PathKind::Direct => "直连",

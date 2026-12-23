@@ -50,6 +50,7 @@ use yq_platform_windows::slint_ui::{UiGlobals, UiHandle, UiThread, spawn_ui_thre
 use crate::auth_ui;
 use crate::security_ui;
 use crate::settings_ui;
+use crate::supervise;
 use crate::ui::{DeviceItem, MainWindowHandle};
 use crate::{AppError, AutoAccept, ControlledOpts};
 
@@ -598,7 +599,9 @@ async fn flow(
         .map_err(|e| AppError::Startup(format!("可信设备名单：{e}")))?;
     // 会话宽限是内存态：每次运行空着起步（Task 13 的重连在会话里记它）。
     let grace = Arc::new(GraceTrust::new());
-    let trusted = auth_ui::trusted_closure(trusted_devices, grace);
+    // 阶梯的 trusted 闭包拿走一份（只读）；流程里另留一份做 Task 13 的
+    // 两处宽限记忆（接受时 + 会话结束时）。
+    let trusted = auth_ui::trusted_closure(trusted_devices, Arc::clone(&grace));
     // 阶梯的依赖收拢一处：令牌账本、trusted 闭包、授权内存态、数据目录与
     // 信任复选框镜像（验证器每轮接受现装，见 accept_round）。
     let ladder = LadderDeps {
@@ -823,6 +826,10 @@ async fn flow(
         match outcome {
             Err(AcceptError::Timeout) => {
                 // 没人来：快过期的票换新，否则原票继续等；在途构建保留。
+                // 上一场连接断开后亮着的「本机正在被远程控制」在这里熄灭：
+                // 宽限窗口过了都没人回来，就是真的没有会话了（Task 13 的
+                // 重连等待在 ConnectionLost 分支里保持它亮着）。
+                window.set_being_controlled(false);
                 if ticket_remaining(current) < RENEW_AHEAD {
                     ticket = None;
                 }
@@ -850,6 +857,10 @@ async fn flow(
                 continue;
             }
             Ok(AcceptOutcome::Session(session)) => {
+                // 接受时就把对端记进会话宽限（Task 13）：覆盖秒级重连——
+                // 按接受时刻记的 TTL 在秒级重连时还活着；长会话断开后的
+                // 宽限由 stream() 的会话结束记忆按断开时刻续期（S3）。
+                supervise::remember_grace(&grace, &session);
                 window.set_status("已连接".into());
                 // 窗口级的「本机正在被远程控制」翻亮：远程协助页压出横条。
                 window.set_being_controlled(true);
@@ -880,13 +891,27 @@ async fn flow(
                         return Err(AppError::Startup("内部错误：没有在途的媒体构建".into()));
                     }
                 };
-                match stream(session, media, opts.clone(), &mut gone, &mut requests_rx).await {
+                match stream(
+                    session,
+                    media,
+                    opts.clone(),
+                    &grace,
+                    &mut gone,
+                    &mut requests_rx,
+                )
+                .await
+                {
                     Ok(StreamEnd::UiGone) => return Ok(()),
-                    Ok(StreamEnd::Continue) => {
+                    Ok(end_kind @ (StreamEnd::Continue | StreamEnd::ConnectionLost)) => {
+                        // 连接自己断的（ConnectionLost）：对端已进宽限，等
+                        // 它重连——窗口级的「本机正在被远程控制」保持亮着
+                        // （重连不断它，brief），真的没人回来，接受回合超
+                        // 时后再熄灭。用户自己结束的（Continue）：照旧熄灭。
+                        if matches!(end_kind, StreamEnd::Continue) {
+                            window.set_being_controlled(false);
+                        }
                         window.set_status("等待主控端连接".into());
                         window.set_detail(waiting_detail(identity_changed));
-                        // 会话结束：窗口级的「本机正在被远程控制」熄灭。
-                        window.set_being_controlled(false);
                         // 会话结束按策略换新临时验证码（Task 9 / 裁决
                         // R-2A-3），新码喂回卡片。策略每场会话结束现读
                         // （Task 11）：password.json 的单一事实源——设置里
@@ -907,8 +932,8 @@ async fn flow(
                                 tracing::warn!(error = %error, "临时验证码没有换新，沿用旧码");
                             }
                         }
-                        // 断开后换新票据（重新打印 TICKET）；下一轮顶部会
-                        // 起一轮新的构建。
+                        // 会话结束换新票据（重新打印 TICKET）；下一轮顶部
+                        // 会起一轮新的构建。
                         ticket = None;
                         continue;
                     }
@@ -1110,6 +1135,7 @@ async fn stream(
     session: Arc<ControlledSession>,
     media: ControlledMedia,
     opts: ControlledOpts,
+    grace: &GraceTrust,
     gone: &mut watch::Receiver<bool>,
     requests_rx: &mut mpsc::UnboundedReceiver<Request>,
 ) -> Result<StreamEnd, AppError> {
@@ -1119,7 +1145,10 @@ async fn stream(
         media.encoder,
         SenderConfig {
             codec: Codec::H264,
-            bitrate_kbps: opts.bitrate_kbps,
+            // 起步码率按路径钳制（Task 13，设计 7.2 的「走中继限码率」）：
+            // 中继会话钳到上限，直连原样；会话建立时钳一次，路径升级回直
+            // 连不回补（计划 3 的自适应管动态）。
+            bitrate_kbps: supervise::capped_bitrate_kbps(opts.bitrate_kbps, session.path_kind()),
             keyframe_interval: 120,
             max_fps: 0,
             adapt: false,
@@ -1137,7 +1166,12 @@ async fn stream(
     let mut snapshot = sender.snapshot.clone();
     let end = tokio::select! {
         _ = gone.changed() => StreamEnd::UiGone,
-        _ = session.wait_closed() => StreamEnd::Continue,
+        // 连接结束（对端断开或网络中断超时）：把对端记进宽限，宽限期从断
+        // 开起算（S3）；控制器的守护在窗口内重连时走阶梯的 trusted 臂。
+        _ = session.wait_closed() => {
+            supervise::remember_grace(grace, &session);
+            StreamEnd::ConnectionLost
+        }
         request = requests_rx.recv() => match request {
             // 断开和重新生成在这里是同一件事：结束会话，外层换票。
             Some(Request::NewTicket) | Some(Request::Disconnect) => StreamEnd::Continue,
@@ -1290,6 +1324,10 @@ enum StreamEnd {
     UiGone,
     /// 会话结束但窗口还在：换票继续等。
     Continue,
+    /// 连接自己断了（对端断开或网络中断超时；`wait_closed` 返回）：对端
+    /// 已进宽限，等它重连——窗口级的「本机正在被远程控制」保持亮着（重
+    /// 连不断它），真的没人回来，接受回合超时后再熄灭。
+    ConnectionLost,
 }
 
 /// 生成新的令牌和票据，记进核心的令牌账本，更新窗口（票据行与二维码）、

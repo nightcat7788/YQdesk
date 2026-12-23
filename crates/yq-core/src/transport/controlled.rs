@@ -1200,6 +1200,26 @@ impl ControlledSession {
             .map(|path| path.rtt())
     }
 
+    /// Which kind of network path the session rides on: the same
+    /// discrimination
+    /// [`ControllerSession::connection_info`](super::controller::ControllerSession::connection_info)
+    /// makes from `conn.paths()`'s selected path (relay, direct IP, or
+    /// unknown) — [`super::controller::PathKind`]. The app clamps a relay
+    /// session's starting bitrate with it (plan Task 13), once per session.
+    pub fn path_kind(&self) -> super::controller::PathKind {
+        let paths = self.conn.paths();
+        let selected = paths
+            .iter()
+            .find(|path| path.is_selected())
+            .or_else(|| paths.iter().next());
+        match selected {
+            None => super::controller::PathKind::Unknown,
+            Some(path) if path.is_relay() => super::controller::PathKind::Relay,
+            Some(path) if path.is_ip() => super::controller::PathKind::Direct,
+            Some(_) => super::controller::PathKind::Unknown,
+        }
+    }
+
     /// The permission bits actually granted — the requested ones unless the
     /// user downgraded the prompt.
     pub fn granted(&self) -> u8 {

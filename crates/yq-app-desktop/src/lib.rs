@@ -11,6 +11,7 @@ pub mod security_ui;
 pub mod settings_ui;
 pub mod stream_input;
 pub mod stream_panel;
+pub mod supervise;
 pub mod ui;
 
 use std::io::Read as _;

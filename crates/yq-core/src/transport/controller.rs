@@ -49,6 +49,7 @@
 //! is refused with [`ConnectError::IdentityChanged`] and no proof is ever
 //! computed.
 
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -56,7 +57,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use iroh::endpoint::{Connection, ReadError, ReadExactError, RecvStream, SendStream, WriteError};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, warn};
 
 use crate::auth::{compute_proof, proof_key};
@@ -1433,6 +1434,129 @@ impl ControllerSession {
     pub async fn wait_closed(&self) {
         self.conn.closed().await;
     }
+}
+
+/// How long, after a session's connection dropped, the controlled side
+/// remembers the peer for a prompt-free reconnect (plan Task 13; design
+/// 7.2's resume window). The supervisor retries well inside this window, so
+/// a reconnect walks the authorization ladder's trusted arm instead of
+/// prompting. The controlled side counts it from the disconnect — not from
+/// the accept — so a long session that drops still reconnects silently.
+pub const RESUME_GRACE: Duration = Duration::from_secs(120);
+
+/// The supervisor's first retry delay.
+const BACKOFF_START: Duration = Duration::from_millis(500);
+/// The supervisor's retry delay ceiling.
+const BACKOFF_MAX: Duration = Duration::from_secs(5);
+/// A session that lived longer than this resets the retry delay to
+/// [`BACKOFF_START`]: a stable session's death is a fresh incident, not a
+/// continuation of whatever kept failing before it.
+const BACKOFF_RESET_AFTER: Duration = Duration::from_secs(30);
+
+/// What the session supervisor reports to its owner.
+pub enum SessionEvent {
+    /// A session is established — the first connect and every reconnect.
+    Connected(ControllerSession),
+    /// The connection dropped; the supervisor is retrying with backoff.
+    Down { reason: String },
+    /// Supervision ended terminally for a reason other than the owner's
+    /// shutdown: no session was ever established and the connect failed, so
+    /// there is nothing to keep retrying for.
+    GivenUp(ConnectError),
+}
+
+/// Keeps one controller session alive across connection losses: dials, hands
+/// the session out, waits for it to close, reports [`SessionEvent::Down`],
+/// waits a backoff (500 ms, doubling, capped at 5 s; a session that lived
+/// over 30 s resets it), dials again — until `shutdown` turns true, the
+/// event consumer goes away, or a first connect that never established a
+/// session fails ([`SessionEvent::GivenUp`]). Whatever a reconnect must do
+/// first (re-resolve the directory's address, say) belongs in the `connect`
+/// closure; the supervisor does not care.
+///
+/// The supervisor never gives up *after* a session existed: while the
+/// network is down the retries simply fail, and once it is back the ladder
+/// decides (inside [`RESUME_GRACE`] the controlled side admits silently).
+pub fn supervise_sessions<C, F>(
+    connect: C,
+    events: mpsc::Sender<SessionEvent>,
+    shutdown: watch::Receiver<bool>,
+) where
+    C: FnMut() -> F + Send + 'static,
+    F: Future<Output = Result<ControllerSession, ConnectError>> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut connect = connect;
+        let mut shutdown = shutdown;
+        let mut backoff = BACKOFF_START;
+        // Whether any session was ever established: a failed connect before
+        // the first one is terminal, a failed one after is a silent retry.
+        let mut ever_connected = false;
+        if *shutdown.borrow_and_update() {
+            return;
+        }
+        loop {
+            match connect().await {
+                Ok(session) => {
+                    ever_connected = true;
+                    let started = std::time::Instant::now();
+                    // The supervisor keeps its own handle on the connection
+                    // (`Connection` is a clone of an Arc-backed handle) so it
+                    // can learn about the drop after the session itself moved
+                    // to the event consumer.
+                    let conn = session.conn.clone();
+                    if events.send(SessionEvent::Connected(session)).await.is_err() {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = conn.closed() => {
+                            if started.elapsed() > BACKOFF_RESET_AFTER {
+                                backoff = BACKOFF_START;
+                            } else {
+                                backoff = (backoff * 2).min(BACKOFF_MAX);
+                            }
+                            if events
+                                .send(SessionEvent::Down {
+                                    reason: "the connection closed".to_owned(),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        _ = shutdown.changed() => {
+                            if *shutdown.borrow_and_update() {
+                                return;
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    if !ever_connected {
+                        // Terminal: no session ever lived, so there is
+                        // nothing to keep a stream window alive for — the
+                        // owner surfaces the connect error as before.
+                        let _ = events.send(SessionEvent::GivenUp(error)).await;
+                        return;
+                    }
+                    // A failed reconnect is silent: the owner already saw
+                    // `Down` and shows its switching state. The backoff
+                    // grows and the dial is tried again.
+                    backoff = (backoff * 2).min(BACKOFF_MAX);
+                }
+            }
+            // Retry delay; a shutdown ends the wait at once.
+            tokio::select! {
+                _ = tokio::time::sleep(backoff) => {}
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow_and_update() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// One received video frame: the decoded header plus the stream carrying the

@@ -1783,3 +1783,34 @@ fn the_password_change_returns_without_deriving() {
     unsafe { std::env::remove_var("YQDESK_DATA_DIR") };
     runtime.shutdown_timeout(Duration::from_secs(5));
 }
+
+/// 中继限码是纯函数（Task 13）：走中继的会话起步码率钳到
+/// [`yq_app_desktop::supervise::RELAY_BITRATE_CAP_KBPS`]（20 000 kbps，裁决
+/// R-2A-5），直连原样，低于上限不放大。会话建立时钳一次；路径升级回直连
+/// 不回补（计划 3 的自适应管动态）。Debug 构建即跑，无性能界限。
+#[test]
+fn a_relay_session_is_rate_capped_in_the_config() {
+    use yq_app_desktop::supervise::{RELAY_BITRATE_CAP_KBPS, capped_bitrate_kbps};
+    use yq_core::transport::PathKind;
+
+    assert_eq!(
+        capped_bitrate_kbps(80_000, PathKind::Relay),
+        RELAY_BITRATE_CAP_KBPS,
+        "走中继的请求码率必须钳到上限"
+    );
+    assert_eq!(
+        capped_bitrate_kbps(80_000, PathKind::Relay),
+        20_000,
+        "上限是 20 000 kbps"
+    );
+    assert_eq!(
+        capped_bitrate_kbps(8_000, PathKind::Direct),
+        8_000,
+        "直连的码率原样"
+    );
+    assert_eq!(
+        capped_bitrate_kbps(15_000, PathKind::Relay),
+        15_000,
+        "低于上限的请求不放大"
+    );
+}
