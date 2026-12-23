@@ -178,10 +178,12 @@ impl FramePlan {
     /// for every payload [`for_payload`](Self::for_payload) built the plan
     /// from. A different payload produces a header that
     /// [`ShardHeader::is_valid`](ShardHeader::is_valid) refuses rather than
-    /// one that lies silently.
+    /// one that lies silently. The same holds for a hand-built `k = 0`
+    /// plan: no `(k−1)` term underflows, and the header it produces is
+    /// refused by the gate.
     pub fn header(&self, stripe: u8, stripes: u8, payload_len: u32) -> ShardHeader {
-        let last_bytes =
-            (payload_len as u64).saturating_sub((self.k as u64 - 1) * self.shard_bytes as u64);
+        let last_bytes = (payload_len as u64)
+            .saturating_sub((self.k as u64).saturating_sub(1) * self.shard_bytes as u64);
         ShardHeader {
             stripe,
             stripes,
@@ -194,6 +196,10 @@ impl FramePlan {
 }
 
 /// Which stream carries the shard at `shard`: `shard % stripes`.
+///
+/// Assumes a header that passed
+/// [`ShardHeader::is_valid`](ShardHeader::is_valid): `stripes ≥ 1` —
+/// `stripes == 0` panics on the modulo.
 pub fn stripe_of_shard(shard: usize, stripes: u8) -> u8 {
     (shard % stripes as usize) as u8
 }
@@ -201,6 +207,10 @@ pub fn stripe_of_shard(shard: usize, stripes: u8) -> u8 {
 /// The shard indices stream `stripe` carries, in order:
 /// `stripe, stripe + stripes, stripe + 2·stripes, …` — data first, parity
 /// last is the natural consequence of the index order.
+///
+/// Assumes a header that passed
+/// [`ShardHeader::is_valid`](ShardHeader::is_valid): `stripes ≥ 1` —
+/// `stripes == 0` panics in `step_by`.
 pub fn shards_on_stripe(total_shards: usize, stripes: u8, stripe: u8) -> Vec<usize> {
     (stripe as usize..total_shards)
         .step_by(stripes as usize)
@@ -425,6 +435,27 @@ mod tests {
             }
         }
         assert!(seen.iter().all(|&s| s), "some shard belongs to no stripe");
+    }
+
+    #[test]
+    fn a_hand_built_k_zero_plan_yields_a_header_the_gate_refuses() {
+        // `FramePlan` is derived, never read off the wire — but its fields
+        // are pub, and a hand-built k = 0 plan must not underflow the
+        // header's (k−1)·shard_bytes term. The header that comes back must
+        // be one the shape gate refuses, never a panic.
+        let plan = FramePlan {
+            k: 0,
+            m: 1,
+            n: 8,
+            shard_bytes: 1024,
+        };
+        let header = plan.header(0, 1, 4096);
+        assert_eq!(header.k, 0);
+        assert_eq!(
+            header.last_bytes, 4096,
+            "no (k−1) term remains: last_bytes is the whole payload"
+        );
+        assert!(!header.is_valid(), "the shape gate refuses k = 0");
     }
 
     #[test]

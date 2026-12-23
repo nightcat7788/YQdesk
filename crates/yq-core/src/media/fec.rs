@@ -25,14 +25,17 @@ impl FecRatio {
     pub const ZERO: Self = Self(0);
     pub const LADDER: [u8; 5] = [0, 1, 2, 4, 8];
 
-    /// The rung above; 8/32 is the ceiling.
+    /// The rung above; 8/32 is the ceiling. An off-ladder value above the
+    /// top rung — constructible only through `FecMode::Fixed` — returns
+    /// the ceiling.
     pub fn up(self) -> Self {
         Self(
             Self::LADDER
                 .iter()
                 .find(|&&r| r > self.0)
                 .copied()
-                .unwrap_or(self.0),
+                .unwrap_or(self.0)
+                .min(Self::LADDER[Self::LADDER.len() - 1]),
         )
     }
 
@@ -243,6 +246,27 @@ mod tests {
         assert_eq!(FecRatio::LADDER, [0, 1, 2, 4, 8]);
     }
 
+    #[test]
+    fn an_off_ladder_ratio_above_the_top_rung_clamps_to_the_ceiling() {
+        // `FecMode::Fixed` can hold any u8; a value above the ladder's top
+        // rung must step to the ceiling 8, not stay itself.
+        assert_eq!(
+            FecRatio(9).up(),
+            FecRatio(8),
+            "9 is above the ceiling: up returns 8"
+        );
+        assert_eq!(
+            FecRatio(255).up(),
+            FecRatio(8),
+            "u8::MAX clamps to the ceiling"
+        );
+        // On the ladder, `up` is unchanged.
+        assert_eq!(FecRatio(4).up(), FecRatio(8));
+        // The other direction is already total: an off-ladder value above
+        // 8 is below `down`'s answer on the ladder.
+        assert_eq!(FecRatio(9).down(), FecRatio(8));
+    }
+
     fn report(now_ns: u64, holed: u64, recovered: u64, backlog: u64, seen: bool) -> FecReport {
         FecReport {
             now_ns,
@@ -338,6 +362,24 @@ mod tests {
             .reconstruct_data(4, 2, &mut present)
             .expect("two lost, four left: reconstructs");
         assert_eq!(present[1].as_ref().expect("data came back"), &vec![2u8; 8]);
+        // The name's second half, counted: the setup above — encode, then
+        // reconstruct_data, both on (4, 2) — must leave exactly one cached
+        // instance, keyed by the pair the calls used.
+        let cache = codec.instances.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(cache.len(), 1, "one (k, m) pair used: one cached instance");
+        assert!(
+            cache.contains_key(&(4, 2)),
+            "the cache is keyed by the (k, m) pair"
+        );
+        drop(cache);
+        // A second lookup of the same pair is a hit on that instance, not
+        // a rebuild.
+        let again = codec.instance(4, 2).expect("the cached codec");
+        let and_again = codec.instance(4, 2).expect("the cached codec");
+        assert!(
+            Arc::ptr_eq(&again, &and_again),
+            "the same (k, m) resolves to the one cached instance"
+        );
     }
 
     #[test]
