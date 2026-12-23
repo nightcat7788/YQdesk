@@ -62,6 +62,9 @@ const PEER_UNANSWERED: &str = "对端未应答";
 const PATH_REFUSAL: &str = "仅接受绝对路径，且不允许 .. 成分";
 /// The error string a cancelled transfer carries on both sides.
 const CANCELLED_ERROR: &str = "Cancelled";
+/// The error string for a queued offer whose release-time send failed: the
+/// session died before the offer ever went out, and the row says so.
+const OFFER_NOT_SENT: &str = "the connection closed before the offer was sent";
 
 /// The two session abilities the engine needs: opening a raw
 /// [`StreamKind::File`] unidirectional stream and queueing one control
@@ -144,9 +147,11 @@ pub enum TransferState {
     Failed,
 }
 
-/// One transfer-list row: what the UI shows. `Debug` is hand-written so the
-/// local path never lands in a log — the path column is interface output,
-/// not log output.
+/// One transfer-list row: what the UI shows. `queue_seq` is the engine's
+/// enqueue order (ruling R-2B-14): the transfer list sorts waiting rows by
+/// it, because the random transfer id orders nothing a person can read.
+/// `Debug` is hand-written so the local path never lands in a log — the
+/// path column is interface output, not log output.
 #[derive(Clone)]
 pub struct TransferView {
     pub id: TransferId,
@@ -157,6 +162,7 @@ pub struct TransferView {
     pub state: TransferState,
     pub error: Option<String>,
     pub local_path: Option<String>,
+    pub queue_seq: u64,
 }
 
 impl std::fmt::Debug for TransferView {
@@ -170,6 +176,7 @@ impl std::fmt::Debug for TransferView {
             .field("state", &self.state)
             .field("error", &self.error)
             .field("local_path", &self.local_path.as_ref().map(|_| "<local>"))
+            .field("queue_seq", &self.queue_seq)
             .finish()
     }
 }
@@ -222,6 +229,10 @@ struct Outbound {
     meta: OfferMeta,
     /// The local source path; never logged, never Debug-printed.
     path: PathBuf,
+    /// The engine's enqueue order at the moment this record joined the
+    /// outbound side (ruling R-2B-14): pushed offers and pulled offers
+    /// alike draw the next number from the one per-engine counter.
+    queue_seq: u64,
     state: TransferState,
     error: Option<String>,
     /// Bytes handed to the wire so far, updated by the stream tasks.
@@ -243,6 +254,10 @@ struct Outbound {
 /// One inbound transfer: an accepted offer writing into its sink.
 struct Inbound {
     meta: OfferMeta,
+    /// The engine's enqueue order at the moment this record joined the
+    /// inbound side (ruling R-2B-14), from the same per-engine counter the
+    /// outbound side draws from.
+    queue_seq: u64,
     /// `None` once taken for finalize, discard, or a failure that releases
     /// the handle (the part file and the sidecar stay on disk).
     sink: Option<Sink>,
@@ -296,6 +311,12 @@ pub struct FileEngine {
     pending: Arc<Mutex<HashMap<u32, PendingKind>>>,
     next_request_id: AtomicU32,
     seq: AtomicU64,
+    /// The enqueue-order counter (ruling R-2B-14): one per engine,
+    /// increasing, stamped on every record when it joins the transfer list
+    /// — a pushed offer, a pulled offer joining the outbound queue, or an
+    /// accepted inbound offer. The snapshot sorts by it, so the window's
+    /// waiting rows line up in the order the user queued them.
+    next_queue_seq: AtomicU64,
     /// This engine's own weak handle, filled once in [`FileEngine::new`];
     /// spawned tasks hold it so they never resurrect a dropped engine.
     self_weak: OnceLock<Weak<FileEngine>>,
@@ -326,6 +347,7 @@ impl FileEngine {
             pending: Arc::new(Mutex::new(HashMap::new())),
             next_request_id: AtomicU32::new(0),
             seq: AtomicU64::new(0),
+            next_queue_seq: AtomicU64::new(0),
             self_weak: OnceLock::new(),
         });
         let _ = engine.self_weak.set(Arc::downgrade(&engine));
@@ -354,6 +376,7 @@ impl FileEngine {
             let record = Outbound {
                 meta: meta.clone(),
                 path: path.clone(),
+                queue_seq: self.next_queue_seq(),
                 state: TransferState::Waiting,
                 error: None,
                 done: Arc::new(AtomicU64::new(0)),
@@ -633,11 +656,13 @@ impl FileEngine {
         self.lock_inc().retain(|_, record| !terminal(record.state));
     }
 
-    /// The transfer list, outgoing and incoming, ordered by id.
+    /// The transfer list, outgoing and incoming, in enqueue order (ruling
+    /// R-2B-14): the rows sort by `queue_seq`, not by the random transfer
+    /// id, so queued transfers line up in the order the user queued them.
     pub fn snapshot(&self) -> Vec<TransferView> {
         let mut views: Vec<TransferView> = self.lock_out().values().map(out_view).collect();
         views.extend(self.lock_inc().values().map(in_view));
-        views.sort_by_key(|view| view.id);
+        views.sort_by_key(|view| view.queue_seq);
         views
     }
 
@@ -701,14 +726,7 @@ impl FileEngine {
             queue.active = Some(next_id);
             drop(queue);
             debug!(name = %meta.name, "sending the next queued offer");
-            self.send_now(ControlMessage::FileOffer {
-                transfer_id: next_id,
-                name: meta.name.clone(),
-                size: meta.size,
-                sha256: meta.sha256,
-                chunk_len: meta.chunk_len,
-                streams: meta.streams,
-            });
+            self.send_queued_offer(next_id, &meta);
         }
     }
 
@@ -725,6 +743,13 @@ impl FileEngine {
 
     fn next_request_id(&self) -> u32 {
         self.next_request_id.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// The next enqueue-order number (ruling R-2B-14): one counter per
+    /// engine, drawn when a record joins the transfer list — pushed offers
+    /// and pulled offers alike.
+    fn next_queue_seq(&self) -> u64 {
+        self.next_queue_seq.fetch_add(1, Ordering::Relaxed)
     }
 
     /// A fresh transfer id: the operating system's random source, with a
@@ -756,6 +781,34 @@ impl FileEngine {
         tokio::spawn(async move {
             if let Err(e) = transport.send_control(msg).await {
                 debug!(error = %e, "sending a file control message failed");
+            }
+        });
+    }
+
+    /// Sends one queued offer's `FileOffer` from a sync context. A failure
+    /// here means the session died before the offer ever went out, and the
+    /// row must tell the truth (Task 6 review Nit-1's follow-up): the
+    /// record turns `Failed` instead of sitting `Waiting` forever, with
+    /// nothing left to move it. `finish_out` releases the slot again, so
+    /// the rest of the queue drains the same honest way.
+    fn send_queued_offer(&self, id: TransferId, meta: &OfferMeta) {
+        let transport = Arc::clone(&self.transport);
+        let engine = self.weak_engine();
+        let meta = meta.clone();
+        tokio::spawn(async move {
+            let msg = ControlMessage::FileOffer {
+                transfer_id: id,
+                name: meta.name.clone(),
+                size: meta.size,
+                sha256: meta.sha256,
+                chunk_len: meta.chunk_len,
+                streams: meta.streams,
+            };
+            if let Err(error) = transport.send_control(msg).await {
+                debug!(name = %meta.name, error = %error, "sending a queued offer failed");
+                if let Some(engine) = engine.upgrade() {
+                    engine.finish_out(id, TransferState::Failed, Some(OFFER_NOT_SENT.into()));
+                }
             }
         });
     }
@@ -806,12 +859,21 @@ impl FileEngine {
         if record.state != TransferState::Waiting {
             return;
         }
+        // The row must tell the truth (Task 6 review Nit-3): a transfer
+        // released from the queue into an armed pause moves no bytes —
+        // `wait_while_paused` holds the first chunk — so it shows `Paused`,
+        // not `Transferring`.
+        let paused_now = *record.paused_tx.borrow();
+        record.state = if paused_now {
+            TransferState::Paused
+        } else {
+            TransferState::Transferring
+        };
         debug!(
             name = %record.meta.name,
-            state = ?TransferState::Transferring,
+            state = ?record.state,
             "outgoing transfer"
         );
-        record.state = TransferState::Transferring;
         let job = ReadyJob {
             engine: self.weak_engine(),
             transport: Arc::clone(&self.transport),
@@ -884,6 +946,7 @@ impl FileEngine {
                 );
                 let record = Inbound {
                     meta,
+                    queue_seq: self.next_queue_seq(),
                     sink: Some(sink),
                     state: TransferState::Transferring,
                     error: None,
@@ -952,20 +1015,30 @@ impl FileEngine {
         }
         drop(out);
         let mut inc = self.lock_inc();
-        if let Some(record) = inc.get_mut(&id).filter(|r| !terminal(r.state)) {
-            if let Some(sink) = record.sink.take() {
-                sink.discard();
+        if let Some(record) = inc.get_mut(&id) {
+            if !terminal(record.state) {
+                if let Some(sink) = record.sink.take() {
+                    sink.discard();
+                }
+                debug!(
+                    name = %record.meta.name,
+                    state = ?TransferState::Failed,
+                    "incoming transfer cancelled by the peer"
+                );
+                record.state = TransferState::Failed;
+                record.error = Some(CANCELLED_ERROR.into());
+                let view = in_view(record);
+                drop(inc);
+                self.emit(FileEvent::Update(view));
+            } else if record.state == TransferState::Failed {
+                // The disconnect path beat this letter to the mark (the
+                // aborted streams' resets raced the cancel here): that
+                // path kept the artifacts for a resume, but the peer's
+                // explicit cancel is the stronger word — a cancelled
+                // transfer leaves nothing behind (Done is published and
+                // untouched).
+                super::sink::remove_artifacts(&self.cfg.receive_dir, &record.meta.name);
             }
-            debug!(
-                name = %record.meta.name,
-                state = ?TransferState::Failed,
-                "incoming transfer cancelled by the peer"
-            );
-            record.state = TransferState::Failed;
-            record.error = Some(CANCELLED_ERROR.into());
-            let view = in_view(record);
-            drop(inc);
-            self.emit(FileEvent::Update(view));
         }
     }
 
@@ -1026,12 +1099,19 @@ impl FileEngine {
             Ok(file) => file,
         };
         let engine = self.weak_engine();
+        // The transfer id is minted here, on the pump: the hash below runs
+        // without a strong engine handle, so the engine stays droppable
+        // while a large hash runs (Task 6 review Nit-2). The handle is
+        // upgraded only once the result needs answering or registering —
+        // an engine dropped mid-hash registers nothing, and the puller's
+        // own pending timeout is the honest answer to a dead session.
+        let id = self.new_transfer_id();
         tokio::spawn(async move {
+            let planned = plan_transfer(&file, id);
             let Some(engine) = engine.upgrade() else {
                 return;
             };
-            let id = engine.new_transfer_id();
-            let meta = match plan_transfer(&file, id) {
+            let meta = match planned {
                 Ok(meta) => meta,
                 // Gone, unreadable, a directory, above the cap: the
                 // failure is the answer, exactly as the inline path gave
@@ -1050,6 +1130,7 @@ impl FileEngine {
             let record = Outbound {
                 meta: meta.clone(),
                 path: file,
+                queue_seq: engine.next_queue_seq(),
                 state: TransferState::Waiting,
                 error: None,
                 done: Arc::new(AtomicU64::new(0)),
@@ -1069,14 +1150,7 @@ impl FileEngine {
             // peer's inbound Busy gate never refuses a pull that was merely
             // racing it.
             if engine.take_send_slot(id, &meta.name) {
-                engine.send_now(ControlMessage::FileOffer {
-                    transfer_id: id,
-                    name: meta.name.clone(),
-                    size: meta.size,
-                    sha256: meta.sha256,
-                    chunk_len: meta.chunk_len,
-                    streams: meta.streams,
-                });
+                engine.send_queued_offer(id, &meta);
             }
         });
     }
@@ -1518,6 +1592,7 @@ fn out_view(record: &Outbound) -> TransferView {
         state: record.state,
         error: record.error.clone(),
         local_path: Some(record.path.to_string_lossy().into_owned()),
+        queue_seq: record.queue_seq,
     }
 }
 
@@ -1531,6 +1606,7 @@ fn in_view(record: &Inbound) -> TransferView {
         state: record.state,
         error: record.error.clone(),
         local_path: record.local_path.clone(),
+        queue_seq: record.queue_seq,
     }
 }
 

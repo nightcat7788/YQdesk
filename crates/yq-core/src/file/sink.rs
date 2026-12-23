@@ -257,6 +257,17 @@ impl Sink {
     }
 }
 
+/// Removes a failed transfer's leftover artifacts (the part file and its
+/// sidecar) best-effort, for a record whose sink is already gone. The
+/// engine calls this when a peer's explicit `FileCancel` arrives after a
+/// disconnect already marked the transfer failed: the disconnect keeps the
+/// artifacts for a resume, but the cancel is the stronger word — a
+/// cancelled transfer leaves nothing behind.
+pub(crate) fn remove_artifacts(receive_dir: &Path, name: &str) {
+    let _ = fs::remove_file(receive_dir.join(format!("{name}{PART_SUFFIX}")));
+    let _ = fs::remove_file(receive_dir.join(format!("{name}{SIDECAR_SUFFIX}")));
+}
+
 /// Publishes the verified part file under `name` inside `dir`, never
 /// replacing an existing file. The last step is [`fs::hard_link`], which
 /// the file system itself refuses when the target name exists at link
