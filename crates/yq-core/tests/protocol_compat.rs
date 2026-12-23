@@ -261,6 +261,204 @@ fn a_decoder_that_knows_only_the_prefix_skips_the_password_frames_as_unknown() {
     assert_eq!(decode_control(&proof_frame).unwrap(), proof);
 }
 
+/// “3A 之前的完整构建”认识的 `ControlMessage`：恰为计划 3A 之前的 31 个变
+/// 体（前 11 个 + 计划 2C 的七个 + 计划 2B 的十个 + 计划 2A 的两个）。与上面的
+/// `PrefixOnlyControl` 一样是本地照抄（字段逐字相同；变体号 31 越界，解码走
+/// 不到任何字段）。两个枚举并存，而不是把前一个“扩到末尾”：上面几条证明
+/// 要的正是只认识前 11 个变体的解码器，扩了它们就不成立。
+#[derive(Deserialize)]
+#[allow(dead_code)]
+enum PreStreamReportControl {
+    Hello {
+        version: u16,
+        token: [u8; 32],
+        capabilities: Capabilities,
+        permission: u8,
+    },
+    Welcome {
+        version: u16,
+        display: DisplayInfo,
+        codec: u8,
+        width: u16,
+        height: u16,
+        granted: u8,
+    },
+    Busy,
+    Reject {
+        reason: RejectReason,
+    },
+    Ping {
+        t1: u64,
+    },
+    Pong {
+        t1: u64,
+        t2: u64,
+        t3: u64,
+    },
+    KeyframeRequest {
+        after_seq: u64,
+    },
+    ReceiverReport(ReceiverReport),
+    SenderStats(SenderStats),
+    Authorizing,
+    SetClipboardSync {
+        enabled: bool,
+    },
+    Features {
+        flags: u64,
+    },
+    DisplayList {
+        displays: Vec<DisplayEntry>,
+    },
+    SelectDisplay {
+        display_id: u8,
+    },
+    DisplaySwitched {
+        display_id: u8,
+        width: u16,
+        height: u16,
+    },
+    AudioRequest {
+        on: bool,
+    },
+    AudioStarted {
+        format: AudioFormat,
+    },
+    AudioRefused {
+        reason: String,
+    },
+    SetSpeakerMute {
+        muted: bool,
+        restore_on_end: bool,
+    },
+    FileOffer {
+        transfer_id: TransferId,
+        name: String,
+        size: u64,
+        sha256: [u8; 32],
+        chunk_len: u32,
+        streams: u8,
+    },
+    FileAnswer {
+        transfer_id: TransferId,
+        accepted: bool,
+        resume_offset: u64,
+        reason: Option<FileReject>,
+    },
+    FileCancel {
+        transfer_id: TransferId,
+    },
+    FileDone {
+        transfer_id: TransferId,
+    },
+    FileError {
+        transfer_id: TransferId,
+        reason: FileReject,
+    },
+    FileBrowse {
+        request_id: u32,
+        path: String,
+    },
+    FileListing(FileListing),
+    FileMkdir {
+        request_id: u32,
+        path: String,
+    },
+    FilePull {
+        request_id: u32,
+        path: String,
+    },
+    FileOpResult {
+        request_id: u32,
+        error: String,
+    },
+    PasswordChallenge {
+        salt: [u8; 16],
+        nonce: [u8; 32],
+    },
+    PasswordProof {
+        client_nonce: [u8; 16],
+        proof: [u8; 32],
+    },
+}
+
+/// 3A 之前的完整构建的 `decode_control`：除枚举类型外与 `prefix_decode_control`
+/// 逐字相同——失败即 `Unknown`，读方跳过这一帧继续读。
+fn pre_stream_report_decode_control(
+    frame: &[u8],
+) -> Result<PreStreamReportControl, ControlReadError> {
+    let Some((len_bytes, body)) = frame.split_first_chunk::<4>() else {
+        return Err(ControlReadError::Closed);
+    };
+    let len = u32::from_le_bytes(*len_bytes) as usize;
+    if len > CONTROL_MAX_LEN {
+        return Err(ControlReadError::TooLarge);
+    }
+    if body.len() != len {
+        return Err(ControlReadError::Closed);
+    }
+    decode::<CONTROL_MAX_LEN, PreStreamReportControl>(body).map_err(|_| ControlReadError::Unknown)
+}
+
+/// 计划 3A Task 2：`StreamReport` 的往返——六个字段都取非零值（0 会掩盖字
+/// 段错位）。线上序号紧接在计划 2A 的 `PasswordProof`（30）之后，即 31。
+#[test]
+fn a_stream_report_round_trips() {
+    let message = ControlMessage::StreamReport(StreamReport {
+        completed_bytes: 1_234_567,
+        late_holed: 3,
+        late_starved: 11,
+        last_keyframe_seq: 900,
+        fec_recovered: 5,
+        parity_bytes: 4096,
+    });
+    let frame = encode_control(&message).unwrap();
+    // 第 32 个变体：线上序号 31（前 11 个 + 2C 七个 + 2B 十个 + 2A 两个之后）。
+    assert_eq!(&frame[4..8], &31u32.to_le_bytes());
+    assert_eq!(decode_control(&frame).unwrap(), message);
+}
+
+/// “认识除 `StreamReport` 外全部变体”的解码器（3A 之前的完整构建，31 个变
+/// 体）把 `StreamReport` 按 `Unknown` 跳过：真正的线上字节在它之下解不开，
+/// 而新构建自己能解回。对照：同一个解码器认得 3A 之前的最后一个变体
+/// `PasswordProof`（30）——它不是“什么都不认”的解码器。
+#[test]
+fn a_decoder_that_knows_everything_but_the_stream_report_skips_it() {
+    let message = ControlMessage::StreamReport(StreamReport {
+        completed_bytes: 7,
+        late_holed: 1,
+        late_starved: 2,
+        last_keyframe_seq: 9,
+        fec_recovered: 0,
+        parity_bytes: 0,
+    });
+    let frame = encode_control(&message).unwrap();
+    assert!(
+        matches!(
+            pre_stream_report_decode_control(&frame),
+            Err(ControlReadError::Unknown)
+        ),
+        "a decoder from before plan 3A must report Unknown for a StreamReport frame"
+    );
+    // 新构建自己照常解回。
+    assert_eq!(decode_control(&frame).unwrap(), message);
+
+    // 对照：3A 之前的最后一个变体，同一个解码器照常认得。
+    let last_before = ControlMessage::PasswordProof {
+        client_nonce: [3; 16],
+        proof: [4; 32],
+    };
+    let frame = encode_control(&last_before).unwrap();
+    assert_eq!(&frame[4..8], &30u32.to_le_bytes());
+    assert!(
+        matches!(
+            pre_stream_report_decode_control(&frame),
+            Ok(PreStreamReportControl::PasswordProof { .. })
+        ),
+        "a decoder from before plan 3A must still know PasswordProof, the last variant before it"
+    );
+}
+
 #[test]
 fn control_frame_length_is_bounded() {
     let frame = ((CONTROL_MAX_LEN + 1) as u32).to_le_bytes();

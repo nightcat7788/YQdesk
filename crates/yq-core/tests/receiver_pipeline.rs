@@ -139,6 +139,49 @@ async fn wait_for_request(
     arrived.is_ok()
 }
 
+/// 在限时内等下一条 KeyframeRequest（任何断点），带它到达的时刻；其余消息
+/// （报告、账目）跳过。到点返回 None，绝不 panic。
+async fn next_keyframe_request(
+    rx: &mut tokio::sync::broadcast::Receiver<ControlMessage>,
+    within: Duration,
+) -> Option<(u64, Instant)> {
+    tokio::time::timeout(within, async {
+        loop {
+            match rx.recv().await {
+                Ok(ControlMessage::KeyframeRequest { after_seq }) => {
+                    return (after_seq, Instant::now());
+                }
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(err) => panic!("control broadcast failed: {err}"),
+            }
+        }
+    })
+    .await
+    .ok()
+}
+
+/// 在限时内等一份满足 `ok` 的 `StreamReport`（计划 3A：接收端随每份
+/// ReceiverReport 发出的流级账目）；其余消息跳过。到点返回 None，绝不 panic。
+async fn wait_for_stream_report(
+    rx: &mut tokio::sync::broadcast::Receiver<ControlMessage>,
+    within: Duration,
+    ok: impl Fn(&StreamReport) -> bool,
+) -> Option<StreamReport> {
+    tokio::time::timeout(within, async {
+        loop {
+            match rx.recv().await {
+                Ok(ControlMessage::StreamReport(report)) if ok(&report) => return report,
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(err) => panic!("control broadcast failed: {err}"),
+            }
+        }
+    })
+    .await
+    .ok()
+}
+
 /// 距限时到点还剩多久（已到点为零）。
 fn remaining(deadline: Instant) -> Duration {
     deadline
@@ -678,13 +721,14 @@ async fn an_evicted_frame_waited_for_is_requested_again() {
     send(&remote, 2, false).await;
     let after = first_keyframe_request(&mut requests, Duration::from_secs(1)).await;
     assert_eq!(after, 1, "expected KeyframeRequest {{ after_seq: 1 }}");
-    // 3. 过了请求下限；关键帧 3 挤掉 2——断点推进到 2，{2} 的请求跟着来；
-    //    decode(0) 还卡着，3 只能在槽里等
+    // 3. 关键帧 3 挤掉 2——断点推进到 2，{2} 的请求跟着来；decode(0) 还卡着，
+    //    3 只能在槽里等。计划 3A 的退避：断点换了也要等上一条请求之后的当前
+    //    间隔（第一档 400 ms），所以限时放到 2 秒
     tokio::time::sleep(Duration::from_millis(80)).await;
     send(&remote, 3, true).await;
     assert!(
-        wait_for_request(&mut requests, 2, Duration::from_secs(1)).await,
-        "no KeyframeRequest {{ after_seq: 2 }} within 1s of the break advancing to 2"
+        wait_for_request(&mut requests, 2, Duration::from_secs(2)).await,
+        "no KeyframeRequest {{ after_seq: 2 }} within 2s of the break advancing to 2"
     );
     // 4. 放行 decode(0)：0 不比断点 2 新，仍在等待；解码线程取走 3，卡进 decode(3)
     release_tx
@@ -694,13 +738,14 @@ async fn an_evicted_frame_waited_for_is_requested_again() {
         wait_entered(&entered_rx, 3, Duration::from_secs(5)).await,
         "the decoder never entered decode(seq 3) within 5s"
     );
-    // 5. 再过下限；4、5 连来：4 在关键帧 3 解码途中被挤掉——断点推进到 4，
-    //    必须有 {4} 的请求（round 1 从不发的那条），且此刻 decode(3) 还卡着
+    // 5. 4、5 连来：4 在关键帧 3 解码途中被挤掉——断点推进到 4，必须有 {4} 的
+    //    请求（round 1 从不发的那条），且此刻 decode(3) 还卡着；退避的第二档是
+    //    800 ms，所以限时放到 2 秒
     tokio::time::sleep(Duration::from_millis(80)).await;
     send(&remote, 4, false).await;
     send(&remote, 5, false).await;
     assert!(
-        wait_for_request(&mut requests, 4, Duration::from_secs(1)).await,
+        wait_for_request(&mut requests, 4, Duration::from_secs(2)).await,
         "no KeyframeRequest {{ after_seq: 4 }} while decode(3) was still blocked"
     );
     // 6. 放行 decode(3)：3 不比断点 4 新；发关键帧 6（顺带挤掉还在槽里的 5，
@@ -778,12 +823,13 @@ async fn requests_wait_for_the_floor_and_then_ask_for_the_newest_point() {
         (1..=5).contains(&first),
         "the first request must be one of the burst's break points 1..=5, got {first}"
     );
-    // 300ms 内断点收敛到最新点 5：第一条之后到达的每一条请求都必须是 5，
+    // 700ms 内断点收敛到最新点 5：第一条之后到达的每一条请求都必须是 5，
     // 且距第一条至少 40ms（下限的模块实值 50ms，留抖动余量）——中间点在
-    // 第一条之后再出现就是节奏坏了。
+    // 第一条之后再出现就是节奏坏了。计划 3A 的退避把第二条推到第一条之后
+    // 的第一档（400 ms）再加至多一个报告拍，所以窗口从 300ms 放到 700ms。
     let mut rest: Vec<(u64, Instant)> = Vec::new();
     let first_seen = Instant::now();
-    let deadline = first_seen + Duration::from_millis(300);
+    let deadline = first_seen + Duration::from_millis(700);
     while Instant::now() < deadline {
         match tokio::time::timeout(remaining(deadline), requests.recv()).await {
             Ok(Ok(ControlMessage::KeyframeRequest { after_seq })) => {
@@ -797,7 +843,7 @@ async fn requests_wait_for_the_floor_and_then_ask_for_the_newest_point() {
     }
     assert!(
         rest.iter().any(|(seq, _)| *seq == 5),
-        "no KeyframeRequest {{ after_seq: 5 }} within 300ms; collected {rest:?}"
+        "no KeyframeRequest {{ after_seq: 5 }} within 700ms; collected {rest:?}"
     );
     for (after_seq, at) in &rest {
         assert_eq!(
@@ -821,9 +867,10 @@ async fn requests_wait_for_the_floor_and_then_ask_for_the_newest_point() {
     }
 }
 
-/// R35b 的重试：断点之后的关键帧迟迟不来时，每过 KEYFRAME_RETRY 就再要一次
-/// 同一个点。该常量是模块私有的，测试里按“至少 40ms”断言两条请求的间距
-///（实值 50ms，留出 Instant 抖动余量）——挨得比这更近就是节奏坏了。
+/// R35b 的重试：断点之后的关键帧迟迟不来时，会一而再地要同一个点。计划 3A
+/// 起间隔按次翻倍（200 → 400 → 800 ms…），同点的重试也在其中，1 秒内仍有
+/// 至少两条。该常量是模块私有的，测试里按“至少 40ms”断言两条请求的间距
+///（下限的实值 50ms，留出 Instant 抖动余量）——挨得比这更近就是节奏坏了。
 #[tokio::test]
 async fn a_waiting_receiver_asks_again_until_a_keyframe_arrives() {
     let (remote, session) = connected_pair().await;
@@ -1229,4 +1276,305 @@ async fn keyframe_requests_are_counted_at_the_receiver() {
         Ok(result) => assert_eq!(result, Ok(()), "join reported: {result:?}"),
         Err(_) => panic!("receiver.join() did not return within 3s after stop()"),
     }
+}
+
+/// 计划 3A：没人回答的关键帧请求按次翻倍间隔（200 → 400 → 800 → 封顶
+/// 1600 ms）。对端只发 P 帧，接收端一直在等：第一条请求之后的几条落在
+/// 400、1200、2800、4400、6000 ms——2.5 秒内 3 条，6 秒内至多 6 条。上界
+/// 放宽一档，调试构建和忙碌的机器都成立；下界钉住请求确实还在发。
+#[tokio::test]
+async fn unanswered_requests_back_off_doubling_to_the_cap() {
+    let (remote, session) = connected_pair().await;
+    let receiver = run_receiver(
+        session.clone(),
+        decoder(),
+        FakePresenter::default(),
+        ReceiverConfig::default(),
+    )
+    .unwrap();
+    let started = Instant::now();
+    // 流以 P 帧开头：立刻记断点 0，此后对端再不发任何东西
+    send(&remote, 0, false).await;
+    tokio::time::sleep_until((started + Duration::from_millis(2500)).into()).await;
+    let by_2500 = receiver.snapshot.borrow().keyframe_requests;
+    tokio::time::sleep_until((started + Duration::from_millis(6000)).into()).await;
+    let by_6000 = receiver.snapshot.borrow().keyframe_requests;
+    println!("unanswered requests: {by_2500} by 2.5s, {by_6000} by 6s");
+    assert!(
+        by_2500 >= 2,
+        "only {by_2500} requests by 2.5s: the receiver stopped asking for a keyframe"
+    );
+    assert!(
+        by_2500 <= 4,
+        "{by_2500} requests by 2.5s: the interval does not double"
+    );
+    assert!(
+        by_6000 <= 6,
+        "{by_6000} requests by 6s: the interval is not capped at 1600ms"
+    );
+    receiver.stop();
+}
+
+/// 计划 3A：关键帧一解码，退避回到 200 ms。等到间隔翻过一倍（相邻两条请求
+/// 相距至少 350 ms，第一档 400 ms），再过 300 ms——离下一档（800 ms）还远——
+/// 送来一条比断点新的关键帧；它一解码就制造新断点，新请求 200 ms 内就到，
+/// 不再等翻倍过的间隔。
+#[tokio::test]
+async fn a_keyframe_decoding_resets_the_backoff() {
+    let (remote, session) = connected_pair().await;
+    // 广播只送达订阅之后发出的消息：先订阅再启动接收端
+    let mut requests = remote.subscribe_control();
+    let receiver = run_receiver(
+        session.clone(),
+        decoder(),
+        FakePresenter::default(),
+        ReceiverConfig::default(),
+    )
+    .unwrap();
+    send(&remote, 0, true).await; // 解码、入同步
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    send(&remote, 1, false).await;
+    send(&remote, 3, false).await; // 1→3 缺口：断点 1；此后没有关键帧，请求按次翻倍
+    // 等到相邻两条请求相距至少 350 ms；限时 3 秒，到点绝不吊住
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut last: Option<Instant> = None;
+    let mut backed_off = false;
+    while !backed_off && Instant::now() < deadline {
+        let Some((_, at)) = next_keyframe_request(&mut requests, remaining(deadline)).await else {
+            break;
+        };
+        if let Some(prev) = last
+            && at.checked_duration_since(prev).unwrap_or_default() >= Duration::from_millis(350)
+        {
+            backed_off = true;
+        }
+        last = Some(at);
+    }
+    assert!(
+        backed_off,
+        "two requests never drew apart to 350ms within 3s"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // 关键帧 5 比断点新：解码即重新同步，退避随之归位
+    send(&remote, 5, true).await;
+    let traces = wait_for_traces(&receiver, Duration::from_secs(2), Vec::new(), &[5]).await;
+    assert_eq!(traces.last(), Some(&5), "decoded {traces:?}");
+    // 新断点（6→8 缺口）：200 ms 内要有 {6}
+    send(&remote, 6, false).await;
+    send(&remote, 8, false).await;
+    let asked = tokio::time::timeout(Duration::from_millis(200), async {
+        loop {
+            match requests.recv().await {
+                Ok(ControlMessage::KeyframeRequest { after_seq }) => break after_seq,
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(err) => panic!("control broadcast failed: {err}"),
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        asked,
+        Ok(6),
+        "no request for the new break point within 200ms of a keyframe decoding"
+    );
+    receiver.stop();
+}
+
+/// 计划 3A：断点前进不缩短间隔——那条间隔是上一场失败教出来的。等到退避
+/// 到封顶（相邻两条请求相距至少 1500 ms，实值 1600 ms）后让断点前进，下一
+/// 条请求距上一条仍不少于 1500 ms，且要的是新断点。
+#[tokio::test]
+async fn a_new_breakpoint_does_not_shorten_the_interval() {
+    let (remote, session) = connected_pair().await;
+    let mut requests = remote.subscribe_control();
+    let receiver = run_receiver(
+        session.clone(),
+        decoder(),
+        FakePresenter::default(),
+        ReceiverConfig::default(),
+    )
+    .unwrap();
+    send(&remote, 0, true).await; // 解码、入同步
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    send(&remote, 1, false).await;
+    send(&remote, 3, false).await; // 1→3 缺口：断点 1
+    // 收到相邻两条相距 1500 ms 的那一条为止；限时 5 秒，到点绝不吊住
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut last: Option<Instant> = None;
+    let mut capped_at: Option<Instant> = None;
+    while capped_at.is_none() && Instant::now() < deadline {
+        let Some((_, at)) = next_keyframe_request(&mut requests, remaining(deadline)).await else {
+            break;
+        };
+        if let Some(prev) = last
+            && at.checked_duration_since(prev).unwrap_or_default() >= Duration::from_millis(1500)
+        {
+            capped_at = Some(at);
+        }
+        last = Some(at);
+    }
+    let Some(previous) = capped_at else {
+        panic!("the requests never reached the 1600ms step within 5s");
+    };
+    // 断点前进：3→10 缺口。没有关键帧解码，间隔不许缩
+    send(&remote, 10, false).await;
+    let next = next_keyframe_request(&mut requests, Duration::from_secs(3)).await;
+    let Some((after_seq, at)) = next else {
+        panic!("no request for the advanced break point within 3s");
+    };
+    assert_eq!(after_seq, 3, "the request must ask for the new break point");
+    let gap = at.checked_duration_since(previous).unwrap_or_default();
+    assert!(
+        gap >= Duration::from_millis(1500),
+        "a new break point shortened the interval: the next request came {gap:?} after the previous one"
+    );
+    receiver.stop();
+}
+
+/// 计划 3A：截止弃帧按形状分两类。一条流写完头部和正好一半的载荷后停住
+///（洞：丢包形状，后面的字节被挡住），另一条只写不到一半（饥饿：容量形状，
+/// 数据还没到）。截止之后被控端收到的 `StreamReport` 里 late_holed == 1 且
+/// late_starved == 1；两帧都计迟到、都被叫停。
+#[tokio::test]
+async fn a_half_readable_frame_is_holed_and_a_stalled_one_is_starved() {
+    let (remote, session) = connected_pair().await;
+    // 广播只送达订阅之后发出的消息：先订阅再启动接收端
+    let mut control = remote.subscribe_control();
+    // 两种时限都压到 50ms：钉的是截止时的分类，与关键帧的耐心无关
+    let receiver = run_receiver(
+        session.clone(),
+        decoder(),
+        FakePresenter::default(),
+        ReceiverConfig {
+            frame_deadline: Duration::from_millis(50),
+            keyframe_deadline: Duration::from_millis(50),
+            ..ReceiverConfig::default()
+        },
+    )
+    .unwrap();
+    // 关键帧 0：声称 100 字节，写 50 字节（正好一半）后停住；写端留着不丢
+    let mut half = remote.open_video(&header(0, true, 100)).await.unwrap();
+    half.write_payload(&[0xAA; 50]).await.unwrap();
+    // P 帧 1：只写 10 字节
+    let mut tenth = remote.open_video(&header(1, false, 100)).await.unwrap();
+    tenth.write_payload(&[0xBB; 10]).await.unwrap();
+    let report = wait_for_stream_report(&mut control, Duration::from_secs(3), |report| {
+        report.late_holed == 1 && report.late_starved == 1
+    })
+    .await
+    .unwrap_or_else(|| panic!("no StreamReport carried one holed and one starved frame within 3s"));
+    assert_eq!((report.late_holed, report.late_starved), (1, 1));
+    for writer in [&mut half, &mut tenth] {
+        let stopped = tokio::time::timeout(Duration::from_secs(2), writer.stopped())
+            .await
+            .unwrap_or(Err(yq_core::transport::controlled::SessionError::Closed));
+        assert!(
+            stopped.is_ok(),
+            "a late stream was never stopped: {stopped:?}"
+        );
+    }
+    // 两帧都按迟到计
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while receiver.snapshot.borrow().report.late < 2 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let late = receiver.snapshot.borrow().report.late;
+    assert_eq!(late, 2, "late = {late}");
+    receiver.stop();
+}
+
+/// 计划 3A：`StreamReport` 与 `ReceiverReport` 同拍发送，字段是会话累计值。
+/// 关键帧 0、P 帧 1、关键帧 2、P 帧 3 各 8 字节：每一份 ReceiverReport 后面都
+/// 紧跟一份 StreamReport；四帧收齐后的第一份里 completed_bytes == 32、
+/// last_keyframe_seq == 2，之后的每一拍都原样重发（累计值，不归零）。
+#[tokio::test]
+async fn the_stream_report_rides_with_every_receiver_report() {
+    let (remote, session) = connected_pair().await;
+    // 广播只送达订阅之后发出的消息：先订阅再启动接收端
+    let mut control = remote.subscribe_control();
+    let receiver = run_receiver(
+        session.clone(),
+        decoder(),
+        FakePresenter::default(),
+        ReceiverConfig::default(),
+    )
+    .unwrap();
+    for (seq, key) in [(0, true), (1, false), (2, true), (3, false)] {
+        send(&remote, seq, key).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    // 收 1 秒：按到达次序记下每份报告后面跟的是什么
+    #[derive(Debug, PartialEq)]
+    enum Seen {
+        Receiver,
+        Stream(StreamReport),
+    }
+    let mut seen: Vec<Seen> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        match tokio::time::timeout(remaining(deadline), control.recv()).await {
+            Ok(Ok(ControlMessage::ReceiverReport(_))) => seen.push(Seen::Receiver),
+            Ok(Ok(ControlMessage::StreamReport(report))) => seen.push(Seen::Stream(report)),
+            Ok(Ok(_)) => continue,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(err)) => panic!("control broadcast failed: {err}"),
+            Err(_) => break, // 到点
+        }
+    }
+    // 窗口可能恰好关在一份 ReceiverReport 与它的账目之间：末尾那份不算
+    if matches!(seen.last(), Some(Seen::Receiver)) {
+        seen.pop();
+    }
+    let receiver_reports = seen.iter().filter(|s| **s == Seen::Receiver).count();
+    assert!(
+        receiver_reports >= 5,
+        "only {receiver_reports} ReceiverReports in 1s: {seen:?}"
+    );
+    // 每一份 ReceiverReport 后面紧跟一份 StreamReport：没有落单的
+    for pair in seen.windows(2) {
+        assert!(
+            !(pair[0] == Seen::Receiver && pair[1] == Seen::Receiver),
+            "a ReceiverReport was not followed by a StreamReport: {seen:?}"
+        );
+    }
+    // 四帧收齐后的账目：32 字节、最新关键帧 2；此后每拍原样
+    let first = seen
+        .iter()
+        .position(
+            |s| matches!(s, Seen::Stream(r) if r.completed_bytes == 32 && r.last_keyframe_seq == 2),
+        )
+        .unwrap_or_else(|| panic!("no StreamReport carried 32 bytes and keyframe 2: {seen:?}"));
+    // 只比账目：中间夹着的 ReceiverReport 不在这一串里
+    let steady: Vec<&StreamReport> = seen[first..]
+        .iter()
+        .filter_map(|s| match s {
+            Seen::Stream(report) => Some(report),
+            Seen::Receiver => None,
+        })
+        .collect();
+    assert!(
+        steady.len() >= 3,
+        "only {} StreamReports after the last frame: {seen:?}",
+        steady.len()
+    );
+    for report in &steady[1..] {
+        assert_eq!(
+            report, &steady[0],
+            "the account is not cumulative across reports: {seen:?}"
+        );
+    }
+    // 账目只增不减
+    let mut previous = 0;
+    for s in &seen {
+        if let Seen::Stream(r) = s {
+            assert!(
+                r.completed_bytes >= previous,
+                "completed_bytes went from {previous} down to {}: {seen:?}",
+                r.completed_bytes
+            );
+            previous = r.completed_bytes;
+        }
+    }
+    receiver.stop();
 }

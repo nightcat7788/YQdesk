@@ -4,7 +4,7 @@ use yq_core::protocol::{
     AUDIO_CODEC_OPUS, AudioFormat, Capabilities, ControlMessage, DisplayEntry, DisplayInfo,
     FEATURE_AUDIO, FEATURE_FILE_TRANSFER, FEATURE_MULTI_DISPLAY, FILE_CHUNK_LEN, FILE_STREAMS,
     FLAG_KEYFRAME, FileEntry, FileListing, FileReject, FrameHeader, PROTOCOL_VERSION,
-    ReceiverReport, TransferId, encode_control, permission,
+    ReceiverReport, StreamReport, TransferId, encode_control, permission,
 };
 
 /// 计划 2B 的十个文件用例共用的 transfer_id：随意但固定，与 file_protocol.rs 相同。
@@ -58,7 +58,7 @@ fn control_messages_match_their_snapshots() {
         width: 1920,
         height: 1080,
     };
-    let cases: [(&str, ControlMessage); 26] = [
+    let cases: [(&str, ControlMessage); 27] = [
         // 版本 1 的 Hello 留着：它钉住"版本 1 的对端被拒绝"的测试用的就是这些字节。
         (
             "hello_v1.bin",
@@ -278,6 +278,18 @@ fn control_messages_match_their_snapshots() {
                 client_nonce: [3; 16],
                 proof: [4; 32],
             },
+        ),
+        // 计划 3A：接收端的流级账目，紧跟在计划 2A 的两个之后（线上序号 31）。
+        (
+            "stream_report_v1.bin",
+            ControlMessage::StreamReport(StreamReport {
+                completed_bytes: 1_234_567,
+                late_holed: 3,
+                late_starved: 11,
+                last_keyframe_seq: 900,
+                fec_recovered: 0,
+                parity_bytes: 0,
+            }),
         ),
     ];
     for (name, msg) in &cases {
