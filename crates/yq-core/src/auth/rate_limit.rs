@@ -58,6 +58,14 @@ impl RateLimiterState {
         }
     }
 
+    /// The configuration this limiter counts under. Persistence hands it to
+    /// the store's save (ruling R-2A-13: the pruner must not assume the
+    /// default window — a custom, longer window's open failure window is
+    /// exactly what must survive the round trip).
+    pub fn config(&self) -> RateLimitConfig {
+        self.config
+    }
+
     /// `Err(remaining lockout milliseconds)` = refused; `Ok` = an attempt may
     /// be made. This is the whole gate: while `locked_until` is in the future
     /// the remote is rejected, whoever many times they reconnect.

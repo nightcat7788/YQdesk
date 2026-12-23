@@ -173,6 +173,20 @@ pub enum ConnectError {
     PasswordRequired,
 }
 
+impl ConnectError {
+    /// Whether time can heal this failure, so the session supervisor may
+    /// retry it (ruling R-2A-22): only silence ([`ConnectError::Timeout`])
+    /// and a broken path ([`ConnectError::Transport`]) are transient. Every
+    /// other variant is an answer — from the peer (a refusal, a busy remote,
+    /// an expired ticket), from the user (a cancelled pin alert, an
+    /// unanswered prompt), or from a store (the pin file) — and an answer
+    /// does not change by being asked again every few seconds, so the
+    /// supervisor ends supervision with [`SessionEvent::GivenUp`] instead.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, ConnectError::Timeout | ConnectError::Transport(_))
+    }
+}
+
 /// The verification code the caller answers a `PasswordChallenge` with — a
 /// temporary code or the fixed access password. The code is a local secret
 /// (ruling R-2A-3: it reaches this function as an argument from the app,
@@ -1460,8 +1474,10 @@ pub enum SessionEvent {
     /// The connection dropped; the supervisor is retrying with backoff.
     Down { reason: String },
     /// Supervision ended terminally for a reason other than the owner's
-    /// shutdown: no session was ever established and the connect failed, so
-    /// there is nothing to keep retrying for.
+    /// shutdown: a first connect that never established a session, or —
+    /// after a session lived — a reconnect whose error is final
+    /// ([`ConnectError::is_transient`] is false). There is nothing to keep
+    /// retrying for; the owner surfaces the error and tears down.
     GivenUp(ConnectError),
 }
 
@@ -1469,14 +1485,21 @@ pub enum SessionEvent {
 /// the session out, waits for it to close, reports [`SessionEvent::Down`],
 /// waits a backoff (500 ms, doubling, capped at 5 s; a session that lived
 /// over 30 s resets it), dials again — until `shutdown` turns true, the
-/// event consumer goes away, or a first connect that never established a
-/// session fails ([`SessionEvent::GivenUp`]). Whatever a reconnect must do
-/// first (re-resolve the directory's address, say) belongs in the `connect`
+/// event consumer goes away, or a connect fails finally
+/// ([`SessionEvent::GivenUp`]). Whatever a reconnect must do first
+/// (re-resolve the directory's address, say) belongs in the `connect`
 /// closure; the supervisor does not care.
 ///
-/// The supervisor never gives up *after* a session existed: while the
+/// After a session existed, only the errors time can heal are retried
+/// ([`ConnectError::is_transient`]: silence and a broken path) — while the
 /// network is down the retries simply fail, and once it is back the ladder
 /// decides (inside [`RESUME_GRACE`] the controlled side admits silently).
+/// Every other reconnect error is final and ends supervision with
+/// [`SessionEvent::GivenUp`]: a refusal, a busy remote, an unanswered
+/// consent prompt or a cancelled pin alert does not change by being asked
+/// again every few seconds, and re-asking a consent prompt teaches the
+/// controlled side to click it away (ruling R-2A-22, Task 13's review
+/// R-13-1).
 pub fn supervise_sessions<C, F>(
     connect: C,
     events: mpsc::Sender<SessionEvent>,
@@ -1490,7 +1513,8 @@ pub fn supervise_sessions<C, F>(
         let mut shutdown = shutdown;
         let mut backoff = BACKOFF_START;
         // Whether any session was ever established: a failed connect before
-        // the first one is terminal, a failed one after is a silent retry.
+        // the first one is terminal, a failed one after is retried while it
+        // is transient (ruling R-2A-22) and terminal otherwise.
         let mut ever_connected = false;
         if *shutdown.borrow_and_update() {
             return;
@@ -1533,16 +1557,22 @@ pub fn supervise_sessions<C, F>(
                     }
                 }
                 Err(error) => {
-                    if !ever_connected {
-                        // Terminal: no session ever lived, so there is
-                        // nothing to keep a stream window alive for — the
-                        // owner surfaces the connect error as before.
+                    if !ever_connected || !error.is_transient() {
+                        // Terminal. Before the first session: nothing keeps
+                        // a stream window alive, so the owner surfaces the
+                        // connect error as before. After one: the error is
+                        // final (ruling R-2A-22) — an answer from the peer,
+                        // the user or a store does not change by being
+                        // asked again, and re-dialing it would re-pop
+                        // whatever modal produced it (the cancelled pin
+                        // alert, say) at the backoff rhythm. The owner
+                        // surfaces the error and tears down.
                         let _ = events.send(SessionEvent::GivenUp(error)).await;
                         return;
                     }
-                    // A failed reconnect is silent: the owner already saw
-                    // `Down` and shows its switching state. The backoff
-                    // grows and the dial is tried again.
+                    // A failed transient reconnect is silent: the owner
+                    // already saw `Down` and shows its switching state. The
+                    // backoff grows and the dial is tried again.
                     backoff = (backoff * 2).min(BACKOFF_MAX);
                 }
             }
@@ -1825,5 +1855,41 @@ mod tests {
             .expect("the slowly delivered clipboard message never arrived")
             .expect("the clipboard queue closed");
         assert_eq!(got, msg);
+    }
+
+    /// Ruling R-2A-22: the supervisor retries only what time can heal. The
+    /// classification of every `ConnectError` variant is pinned here — a new
+    /// variant must decide its own class in `is_transient` and extend this
+    /// test.
+    #[test]
+    fn the_connect_error_classification_pins_every_variant() {
+        // Transient: silence and a broken path — time can heal both.
+        assert!(ConnectError::Timeout.is_transient());
+        assert!(ConnectError::Transport("cable pulled".into()).is_transient());
+        // Final: an answer from the peer, a user or a store.
+        assert!(!ConnectError::Ticket(TicketError::Prefix).is_transient());
+        assert!(!ConnectError::Expired.is_transient());
+        assert!(!ConnectError::Busy.is_transient());
+        for reason in [
+            RejectReason::BadToken,
+            RejectReason::Version,
+            RejectReason::Unauthorized,
+            RejectReason::Internal,
+            RejectReason::NoCommonCodec,
+        ] {
+            let error = ConnectError::Rejected(reason);
+            assert!(!error.is_transient(), "{error:?} must be final");
+        }
+        assert!(!ConnectError::Handshake("bad hello".into()).is_transient());
+        assert!(
+            !ConnectError::IdentityChanged {
+                pinned: "the-pinned-key".into(),
+                presented: "the-presented-key".into(),
+            }
+            .is_transient()
+        );
+        assert!(!ConnectError::AuthorizeTimeout.is_transient());
+        assert!(!ConnectError::Pin(PinError::Corrupt("bad pin file".into())).is_transient());
+        assert!(!ConnectError::PasswordRequired.is_transient());
     }
 }

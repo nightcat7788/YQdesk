@@ -52,8 +52,10 @@ pub fn write_replaced(path: &Path, bytes: &[u8]) -> Result<(), SettingsError> {
 /// Reads and parses a store file tolerantly: a missing file is `Ok(None)`
 /// and the caller applies its defaults; a file over [`MAX_FILE_BYTES`] or
 /// with unparseable bytes is `Err(SettingsError::Corrupt)` — never a panic,
-/// whatever the file holds. The error carries the path and serde's message,
-/// never the file's content.
+/// whatever the file holds. The error carries the path and serde's message;
+/// a wrongly-typed scalar makes serde quote the value it saw, so a fragment
+/// of the file's content can surface in the string (Task 3's review S2 —
+/// our writer never produces such shapes, and nothing logs the error).
 pub(super) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, SettingsError> {
     let len = match std::fs::metadata(path) {
         Ok(meta) => meta.len(),
