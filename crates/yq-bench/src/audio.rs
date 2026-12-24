@@ -24,11 +24,12 @@ use std::time::Duration;
 use yq_core::audio::AudioFrame;
 use yq_core::audio::fakes::{FakeAudioCapture, FakeAudioSink};
 use yq_core::audio::playout::{AudioPlayout, PlayoutConfig, PlayoutItem};
+use yq_core::audio::recv::AudioIngest;
 use yq_core::audio::sender::FrameAssembler;
 use yq_core::audio::{AudioCodec, opus::OpusCodec};
 use yq_core::platform::{AudioCapture, AudioSink};
 use yq_core::protocol::{
-    AUDIO_CODEC_OPUS, AudioDatagram, AudioFormat, decode_audio_datagram, encode_audio_datagram,
+    AUDIO_CODEC_OPUS, AudioFormat, decode_audio_datagram, encode_audio_datagram,
 };
 use yq_core::transport::impair::Rng;
 
@@ -61,11 +62,6 @@ const FRAME_NS: u64 = 20_000_000;
 /// of what `concealed_plc` counts (the bounded tail, never an unbounded
 /// run — the loop stops here).
 const DRAIN_NS: u64 = 300_000_000;
-
-/// The most empty-payload (PLC) state decodes one gap may ask for — the
-/// receiver's own cap, mirrored so the bench's codec sees what the
-/// product's codec would see.
-const GAP_PLC_CAP: u32 = 250;
 
 const NS_PER_MS: u64 = 1_000_000;
 
@@ -211,7 +207,7 @@ pub fn run_audio(opts: AudioOpts) -> Result<AudioReport, String> {
     // clock offset stays zero).
     let mut playout = AudioPlayout::new(PlayoutConfig::default(), FORMAT);
     let mut sink = FakeAudioSink::new(0);
-    let mut ingest = Ingest::default();
+    let mut ingest = AudioIngest::default();
     let silent_frame = vec![0i16; FORMAT.samples_per_frame() * usize::from(FORMAT.channels)];
     let mut now = t0;
     let end = t0 + window_ns + DRAIN_NS;
@@ -226,7 +222,9 @@ pub fn run_audio(opts: AudioOpts) -> Result<AudioReport, String> {
         now += TICK_NS;
         while next < scheduled.len() && scheduled[next].0 <= now {
             if let Some(dg) = decode_audio_datagram(&scheduled[next].1) {
-                ingest.ingest(&mut codec, &FORMAT, dg, &mut offers);
+                ingest.ingest_into(&mut codec, &FORMAT, dg, |frame, plc| {
+                    offers.push((frame, plc));
+                });
             }
             next += 1;
         }
@@ -421,106 +419,4 @@ fn jitter_shift_ns(rng: &mut Rng, jitter_ms: u64) -> u64 {
 
 fn ms(ns: u64) -> f64 {
     ns as f64 / NS_PER_MS as f64
-}
-
-/// The wire-to-buffer decode discipline, the receiver's own (R-2C-7, R-2C-8,
-/// plus SF-2): a datagram whose sequence is not after the last processed one
-/// is a stale duplicate — dropped without touching the decoder; a gap is
-/// walked with empty-payload decodes (PLC) before the next real decode so
-/// the codec's view stays sequential, and their frames are offered to the
-/// buffer as wire-side PLC reconstructions (the receiver's SF-2 discipline,
-/// mirrored so this scenario measures the policy the product runs); the
-/// previous payload is decoded before the main one; the offers go out
-/// main-first, then the prev reconstruction, then the PLC reconstructions
-/// in descending sequence order.
-#[derive(Default)]
-struct Ingest {
-    last_seq: Option<u32>,
-}
-
-impl Ingest {
-    fn ingest(
-        &mut self,
-        codec: &mut OpusCodec,
-        format: &AudioFormat,
-        dg: AudioDatagram,
-        offers: &mut Vec<(AudioFrame, bool)>,
-    ) {
-        let frame_ns = u64::from(format.frame_ms) * NS_PER_MS;
-        if let Some(last) = self.last_seq
-            && !seq_after(dg.seq, last)
-        {
-            return;
-        }
-        let expected = self.last_seq.map_or(dg.seq, |l| l.wrapping_add(1));
-        let gap = if self.last_seq.is_none() {
-            0
-        } else {
-            dg.seq.wrapping_sub(expected)
-        };
-        // The gap's slots the prev copy cannot cover: PLC decodes before the
-        // next real decode, their output offered to the buffer as wire-side
-        // PLC reconstructions (the receiver's SF-2 discipline), descending
-        // after the main and prev frames so each lands below the ring's
-        // newest sequence and is counted where it is filled.
-        let plc = gap.saturating_sub(u32::from(dg.prev.is_some()));
-        let mut plc_frames = Vec::new();
-        let prev_covered = dg.seq.wrapping_sub(1);
-        for slots in 1..=plc.min(GAP_PLC_CAP) {
-            let seq = prev_covered.wrapping_sub(slots);
-            match codec.decode(&[]) {
-                Ok(pcm) => plc_frames.push(Some(AudioFrame {
-                    seq,
-                    t_ns: dg
-                        .t_ns
-                        .saturating_sub(frame_ns.saturating_mul(u64::from(slots + 1))),
-                    pcm,
-                })),
-                Err(e) => {
-                    tracing::debug!(seq, error = %e, "the codec refused a loss-concealment decode");
-                    plc_frames.push(None);
-                }
-            }
-        }
-        let prev_frame = dg.prev.as_ref().and_then(|payload| {
-            match codec.decode(payload) {
-                Ok(pcm) => Some(AudioFrame {
-                    seq: dg.seq.wrapping_sub(1),
-                    t_ns: dg.t_ns.saturating_sub(frame_ns),
-                    pcm,
-                }),
-                Err(e) => {
-                    tracing::debug!(seq = dg.seq, error = %e, "the codec refused the previous frame's payload");
-                    None
-                }
-            }
-        });
-        let main_frame = match codec.decode(&dg.payload) {
-            Ok(pcm) => AudioFrame {
-                seq: dg.seq,
-                t_ns: dg.t_ns,
-                pcm,
-            },
-            Err(e) => {
-                tracing::debug!(seq = dg.seq, error = %e, "the codec refused an audio frame; dropping it");
-                self.last_seq = Some(dg.seq);
-                return;
-            }
-        };
-        offers.push((main_frame, false));
-        if gap >= 1
-            && let Some(frame) = prev_frame
-        {
-            offers.push((frame, false));
-        }
-        for frame in plc_frames.into_iter().flatten() {
-            offers.push((frame, true));
-        }
-        self.last_seq = Some(dg.seq);
-    }
-}
-
-/// Sequence order over a wrapping u32: is `a` strictly after `b`?
-fn seq_after(a: u32, b: u32) -> bool {
-    a != b && (a.wrapping_sub(b) as i32) > 0
 }

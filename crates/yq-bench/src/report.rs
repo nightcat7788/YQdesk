@@ -348,7 +348,10 @@ pub fn check_stream(report: &Report, t: &BenchThresholds) -> Result<(), Vec<Stri
         )),
     }
 
-    match stage_p50(report, "frame_interval_ms").map(|ms| 1000.0 / ms) {
+    match stage_p50(report, "frame_interval_ms")
+        .filter(|&ms| ms > 0.0)
+        .map(|ms| 1000.0 / ms)
+    {
         Some(fps) if fps >= t.min_fps => {}
         Some(fps) => misses.push(format!(
             "fps {fps:.1} (from the frame_interval_ms median) is below the {:.1} fps minimum",
@@ -374,8 +377,8 @@ pub fn check_stream(report: &Report, t: &BenchThresholds) -> Result<(), Vec<Stri
 /// Checks a first-frame report against `t`: the `first_frame_ms` median
 /// must not exceed `first_frame_p50_ms`; a missing stage counts as a miss,
 /// and so does a run the report says was measured without the display held
-/// on, with nothing pacing the compositor, or without the controller's
-/// window cloaked.
+/// on, with nothing pacing the compositor, without the controller's window
+/// cloaked, or started with `--no-window-exclusion`.
 pub fn check_first_frame(report: &Report, t: &BenchThresholds) -> Result<(), Vec<String>> {
     let mut misses = Vec::new();
     match stage_p50(report, "first_frame_ms") {
@@ -392,6 +395,7 @@ pub fn check_first_frame(report: &Report, t: &BenchThresholds) -> Result<(), Vec
     misses.extend(display_not_held(report));
     misses.extend(compositor_unpaced(report));
     misses.extend(window_not_cloaked(report));
+    misses.extend(window_exclusion_skipped(report));
 
     if misses.is_empty() {
         Ok(())
@@ -446,7 +450,7 @@ fn impossible_click_split(report: &Report) -> Option<String> {
 /// above [`CLICK_TO_PAD_MAX_MS`] is a miss (`impossible_click_split`).
 /// The report must also carry the click note at all (`landed_from_notes`
 /// finds nothing otherwise). Like the other checks it is voided by the
-/// display, compositor, cloak and user-input notes.
+/// display, compositor, cloak, `--no-window-exclusion`, and user-input notes.
 pub fn check_click(report: &Report, t: &BenchThresholds) -> Result<(), Vec<String>> {
     let mut misses = Vec::new();
 
@@ -478,6 +482,7 @@ pub fn check_click(report: &Report, t: &BenchThresholds) -> Result<(), Vec<Strin
     misses.extend(display_not_held(report));
     misses.extend(compositor_unpaced(report));
     misses.extend(window_not_cloaked(report));
+    misses.extend(window_exclusion_skipped(report));
     misses.extend(user_input_returned(report));
 
     if misses.is_empty() {
@@ -556,5 +561,39 @@ mod tests {
         let misses = check_click(&report, &BenchThresholds::default()).unwrap_err();
         assert_eq!(misses.len(), 1, "{misses:?}");
         assert!(misses[0].contains("user returned"), "{misses:?}");
+    }
+
+    #[test]
+    fn first_frame_and_click_checks_reject_window_exclusion_skipped() {
+        let skipped = format!(
+            "{} (--no-window-exclusion); not cloaked either",
+            crate::controller::EXCLUSION_SKIPPED_NOTE
+        );
+
+        let mut ff_samples = Samples::new();
+        ff_samples.push(60.0);
+        let ff_report = click_report(
+            vec![StageStat::new("first_frame_ms", "ms", &ff_samples)],
+            vec![skipped.clone()],
+        );
+        let ff_misses = check_first_frame(&ff_report, &BenchThresholds::default()).unwrap_err();
+        assert_eq!(ff_misses.len(), 1, "{ff_misses:?}");
+        assert!(
+            ff_misses[0].contains("--no-window-exclusion"),
+            "{ff_misses:?}"
+        );
+
+        let mut click_samples = Samples::new();
+        click_samples.push(25.0);
+        let click_rep = click_report(
+            vec![StageStat::new("click_to_glass_ms", "ms", &click_samples)],
+            vec![crate::click::click_note(100, 100), skipped],
+        );
+        let click_misses = check_click(&click_rep, &BenchThresholds::default()).unwrap_err();
+        assert_eq!(click_misses.len(), 1, "{click_misses:?}");
+        assert!(
+            click_misses[0].contains("--no-window-exclusion"),
+            "{click_misses:?}"
+        );
     }
 }

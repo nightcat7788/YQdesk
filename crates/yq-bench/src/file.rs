@@ -63,6 +63,40 @@ const HANDSHAKE_MARGIN: Duration = Duration::from_secs(60);
 /// that outlives its estimate by two minutes is a failed run, not a hang.
 const TRANSFER_MARGIN: Duration = Duration::from_secs(120);
 
+/// Maximum wait for the peer's async `Features` message to announce
+/// `FEATURE_FILE_TRANSFER` before constructing `FileEngine`.
+const FEATURE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const FEATURE_WAIT_POLL: Duration = Duration::from_millis(20);
+
+async fn wait_for_file_transfer_feature(
+    has_feature: impl FnMut() -> bool,
+    side: &str,
+) -> Result<(), String> {
+    wait_for_file_transfer_feature_with(has_feature, side, FEATURE_WAIT_TIMEOUT, FEATURE_WAIT_POLL)
+        .await
+}
+
+async fn wait_for_file_transfer_feature_with(
+    mut has_feature: impl FnMut() -> bool,
+    side: &str,
+    timeout: Duration,
+    poll: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if has_feature() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "{side}: peer did not announce FEATURE_FILE_TRANSFER within {} ms",
+                timeout.as_millis()
+            ));
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
 /// One `file` invocation's options; `FileArgs` (the clap half) lives in
 /// `lib.rs` next to the other subcommand args.
 #[derive(Debug, Clone)]
@@ -148,6 +182,9 @@ pub fn check_file(report: &Report, cap_mbps: u64) -> Result<(), Vec<String>> {
 /// testutil link, both engines, `size_mb` MiB across the capped link,
 /// sampled every second until the file lands.
 fn run_capped(opts: &FileOpts, cap: u64) -> Result<Report, String> {
+    if cap == 0 {
+        return Err("--cap-mbps must be > 0".to_string());
+    }
     let load = load_note(false);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -239,8 +276,8 @@ async fn capped_pipelines(opts: &FileOpts, cap: u64) -> Result<CappedRun, String
     let source_path = work.path().join(format!("bench-{}mib.bin", opts.size_mb));
     write_synthetic_file(&source_path, opts.size_mb)?;
 
-    let (c_engine, c_pumps) = attach_controller_engine(&controller, &receive)?;
-    let (r_engine, r_pumps) = attach_controlled_engine(&controlled, &receive)?;
+    let (c_engine, c_pumps) = attach_controller_engine(&controller, &receive).await?;
+    let (r_engine, r_pumps) = attach_controlled_engine(&controlled, &receive).await?;
 
     let id = tokio::time::timeout(Duration::from_secs(30), c_engine.offer(source_path.clone()))
         .await
@@ -300,6 +337,9 @@ async fn sample_transfer(
         if state == TransferState::Done {
             return (samples, done, true);
         }
+        if state == TransferState::Failed {
+            return (samples, done, false);
+        }
         if start.elapsed() >= Duration::from_secs(bound_secs) {
             return (samples, done, false);
         }
@@ -339,10 +379,19 @@ fn write_synthetic_file(path: &Path, size_mb: u64) -> Result<u64, String> {
 /// `on_control`, `next_file_stream` → `on_stream`), the file engine tests'
 /// assembly shape. `receive_dir` doubles as the browse root; nothing
 /// browses here, but the config wants an absolute path.
-fn attach_controller_engine(
+async fn attach_controller_engine(
     session: &Arc<ControllerSession>,
     receive_dir: &Path,
 ) -> Result<(Arc<FileEngine>, Vec<tokio::task::JoinHandle<()>>), String> {
+    wait_for_file_transfer_feature(
+        || {
+            session
+                .peer_features()
+                .has(yq_core::protocol::FEATURE_FILE_TRANSFER)
+        },
+        "controller",
+    )
+    .await?;
     let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(64);
     let cfg = FileEngineConfig {
         receive_dir: receive_dir.to_path_buf(),
@@ -393,10 +442,19 @@ fn attach_controller_engine(
 
 /// The controlled-side engine and its two pumps (control subscription →
 /// `on_control`, `next_incoming`'s `Incoming::File` arm → `on_stream`).
-fn attach_controlled_engine(
+async fn attach_controlled_engine(
     session: &Arc<ControlledSession>,
     receive_dir: &Path,
 ) -> Result<(Arc<FileEngine>, Vec<tokio::task::JoinHandle<()>>), String> {
+    wait_for_file_transfer_feature(
+        || {
+            session
+                .peer_features()
+                .has(yq_core::protocol::FEATURE_FILE_TRANSFER)
+        },
+        "controlled",
+    )
+    .await?;
     let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(64);
     let cfg = FileEngineConfig {
         receive_dir: receive_dir.to_path_buf(),
@@ -609,7 +667,7 @@ async fn file_controlled_accept(node: &NodeEndpoint, args: FileChildArgs) -> Res
     }
 
     let session = Arc::new(session);
-    let (engine, pumps) = attach_controlled_engine(&session, &receive)?;
+    let (engine, pumps) = attach_controlled_engine(&session, &receive).await?;
     let bound = transfer_bound_secs(args.seconds, args.size_mb, None) + TRANSFER_MARGIN.as_secs();
     // 收完为止：等最后一条传输到 Done（哈希校验过、落了盘），或到界。
     let start = Instant::now();
@@ -618,6 +676,9 @@ async fn file_controlled_accept(node: &NodeEndpoint, args: FileChildArgs) -> Res
         let states: Vec<TransferState> = engine.snapshot().iter().map(|view| view.state).collect();
         if states.contains(&TransferState::Done) {
             break Ok(());
+        }
+        if states.contains(&TransferState::Failed) {
+            break Err(format!("the file transfer failed (states {states:?})"));
         }
         if start.elapsed() >= Duration::from_secs(bound) {
             break Err(format!(
@@ -667,6 +728,9 @@ async fn file_controller_send(
     ticket: Ticket,
     args: FileChildArgs,
 ) -> Result<(), String> {
+    if args.report.as_os_str().is_empty() {
+        return Err("--report is required for _file_controller".to_string());
+    }
     let caps = Capabilities {
         codecs: vec![Codec::H264.as_u8()],
         max_width: 1920,
@@ -688,7 +752,7 @@ async fn file_controller_send(
     let source_path = work.path().join(format!("bench-{}mib.bin", args.size_mb));
     write_synthetic_file(&source_path, args.size_mb)?;
 
-    let (engine, pumps) = attach_controller_engine(&session, work.path())?;
+    let (engine, pumps) = attach_controller_engine(&session, work.path()).await?;
     let id = tokio::time::timeout(Duration::from_secs(30), engine.offer(source_path.clone()))
         .await
         .map_err(|_| "the offer did not go out within 30 s".to_string())?
@@ -803,5 +867,42 @@ fn file_pair_offer() -> VideoOffer {
         codec: Codec::H264,
         width: 1280,
         height: 720,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn wait_for_file_transfer_feature_waits_for_async_arrival() {
+        let ready = Arc::new(AtomicBool::new(false));
+        let flip = Arc::clone(&ready);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            flip.store(true, Ordering::Release);
+        });
+        wait_for_file_transfer_feature_with(
+            || ready.load(Ordering::Acquire),
+            "controller",
+            Duration::from_millis(500),
+            Duration::from_millis(10),
+        )
+        .await
+        .expect("feature should arrive before timeout");
+    }
+
+    #[tokio::test]
+    async fn wait_for_file_transfer_feature_errors_on_timeout() {
+        let err = wait_for_file_transfer_feature_with(
+            || false,
+            "controlled",
+            Duration::from_millis(40),
+            Duration::from_millis(10),
+        )
+        .await
+        .expect_err("must error on timeout");
+        assert!(err.contains("FEATURE_FILE_TRANSFER"), "{err}");
     }
 }

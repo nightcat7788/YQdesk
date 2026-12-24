@@ -209,10 +209,7 @@ impl<'a> Clicker<'a> {
     }
 
     /// True once every click was sent and settled.
-    // run_measurement 按秒数收尾，不看点击器是否点完；目前只有单元测试
-    // 问这个问题。没有调用者的 pub(crate) 方法会触发 dead_code，而 -D
-    // warnings 是硬门槛。
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_done(&self) -> bool {
         self.phase == Phase::Done
     }
@@ -244,7 +241,9 @@ pub fn measure(
     painted_ns: &[u64],
     clock_offset_ns: i64,
 ) -> (Vec<ClickSample>, u32) {
-    let mut missed = painted_ns.len().saturating_sub(records.len()) as u32;
+    let offset = i128::from(clock_offset_ns);
+    let mut cursor = 0usize;
+    let mut matched = 0usize;
     let samples = records
         .iter()
         .enumerate()
@@ -254,27 +253,40 @@ pub fn measure(
                 to_glass_ms: None,
                 pad_to_glass_ms: None,
             };
-            let Some(painted) = painted_ns.get(i) else {
-                missed += 1;
+            let start = i128::from(record.sent_ns);
+            let next_sent = records.get(i + 1).map(|r| i128::from(r.sent_ns));
+            // Skip any stray pad timestamps that landed before this click was sent.
+            while cursor < painted_ns.len() && (i128::from(painted_ns[cursor]) - offset) < start {
+                cursor += 1;
+            }
+            let Some(&painted) = painted_ns.get(cursor) else {
                 return none;
             };
             // The pad's stamp onto the controller's axis (see above).
-            let painted_controller_ns = *painted as i128 - clock_offset_ns as i128;
+            let painted_controller_ns = i128::from(painted) - offset;
+            if next_sent.is_some_and(|end| painted_controller_ns >= end) {
+                return none;
+            }
+            cursor += 1;
+            matched += 1;
             let shown = record
                 .frames
                 .iter()
                 .find(|(capture_ns, render_done_ns)| {
-                    *capture_ns >= *painted && render_done_ns.is_some()
+                    *capture_ns >= painted && render_done_ns.is_some()
                 })
                 .and_then(|(_, render_done_ns)| *render_done_ns);
             ClickSample {
-                to_pad_ms: Some((painted_controller_ns - record.sent_ns as i128) as f64 / 1e6),
+                to_pad_ms: Some((painted_controller_ns - start) as f64 / 1e6),
                 to_glass_ms: shown.map(|render| (render as f64 - record.sent_ns as f64) / 1e6),
                 pad_to_glass_ms: shown
-                    .map(|render| (render as i128 - painted_controller_ns) as f64 / 1e6),
+                    .map(|render| (i128::from(render) - painted_controller_ns) as f64 / 1e6),
             }
         })
         .collect();
+    let unmatched_clicks = records.len().saturating_sub(matched);
+    let unmatched_stamps = painted_ns.len().saturating_sub(matched);
+    let missed = (unmatched_clicks + unmatched_stamps) as u32;
     (samples, missed)
 }
 
@@ -777,7 +789,9 @@ pub fn run_click(opts: ClickOpts) -> Result<Report, String> {
     // 拦下了；这里的错误只是把缺失说清楚。
     let clock_offset = clock_offset_from_extra(&child["extra"])?;
     let (samples, missed) = measure(&records, &painted, clock_offset);
-    let landed = opts.clicks.saturating_sub(missed);
+    let landed = u32::try_from(records.len())
+        .unwrap_or(u32::MAX)
+        .saturating_sub(missed);
     let mut stages = click_stages(&samples);
     stages.extend(keep_stages(
         &child,
@@ -1087,13 +1101,45 @@ mod tests {
 
     #[test]
     fn clicks_that_did_not_land_on_the_pad_are_counted_as_missed() {
-        let (samples, missed) = measure(&[record(1, 0, vec![]), record(2, 0, vec![])], &[10], 0);
+        let (samples, missed) = measure(
+            &[record(1, 0, vec![]), record(2, 300 * MS, vec![])],
+            &[10],
+            0,
+        );
         assert_eq!(missed, 1);
+        assert!(samples[0].to_pad_ms.is_some());
         assert_eq!(samples[1].to_pad_ms, None);
         // More pad stamps than clicks (a stray click reached the pad) counts
         // as a miss too: then something other than the bench clicked.
         let (_, missed) = measure(&[record(1, 0, vec![])], &[10, 20], 0);
         assert_eq!(missed, 1);
+    }
+
+    #[test]
+    fn a_missed_click_does_not_shift_subsequent_samples() {
+        let offset_ns: i64 = -500 * (MS as i64);
+        let t1 = 1_000 * MS;
+        let t2 = 1_300 * MS;
+        let t3 = 1_600 * MS;
+        // Click 1 missed completely; clicks 2 and 3 landed 4 ms and 5 ms after
+        // they were sent (timestamps converted to the controlled clock).
+        let painted2 = (t2 as i64 + 4 * MS as i64 + offset_ns) as u64;
+        let painted3 = (t3 as i64 + 5 * MS as i64 + offset_ns) as u64;
+        let clicks = [
+            record(1, t1, vec![]),
+            record(2, t2, vec![(painted2 + MS, Some(t2 + 18 * MS))]),
+            record(3, t3, vec![(painted3 + MS, Some(t3 + 21 * MS))]),
+        ];
+        let (samples, missed) = measure(&clicks, &[painted2, painted3], offset_ns);
+        assert_eq!(missed, 1);
+        assert_eq!(samples[0].to_pad_ms, None);
+        assert_eq!(samples[0].to_glass_ms, None);
+        assert_eq!(samples[1].to_pad_ms, Some(4.0));
+        assert_eq!(samples[1].to_glass_ms, Some(18.0));
+        assert_eq!(samples[1].pad_to_glass_ms, Some(14.0));
+        assert_eq!(samples[2].to_pad_ms, Some(5.0));
+        assert_eq!(samples[2].to_glass_ms, Some(21.0));
+        assert_eq!(samples[2].pad_to_glass_ms, Some(16.0));
     }
 
     #[test]

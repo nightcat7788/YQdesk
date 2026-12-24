@@ -10,7 +10,7 @@ publish = false
 # bench-side consumer. opus is the audio scenario's codec (real Opus on the
 # fake-capture chain).
 yq-core = { workspace = true, features = ["opus", "testutil"] }
-yq-platform-windows.workspace = true
+yq-platform-windows = { workspace = true, features = ["testutil"] }
 # The directory scenario (plan 2A Task 14) names the endpoint keys and the
 # registered public keys it compares (iroh types through yq-core's API).
 iroh.workspace = true
@@ -27,24 +27,10 @@ serde.workspace = true
 serde_json.workspace = true
 slint.workspace = true
 windows = { workspace = true, features = [
-    # 窗口与消息：点击板窗口（click_pad.rs），以及用户输入看门狗的两个低级
-    # 钩子——SetWindowsHookExW / WH_MOUSE_LL / WH_KEYBOARD_LL /
-    # MSLLHOOKSTRUCT / KBDLLHOOKSTRUCT（click.rs）。
-    "Win32_UI_WindowsAndMessaging",
-    "Win32_Foundation",
-    # collect_env 的注册表/电源/内存探测（从 spike-common 移植）需要的特性：
-    # 只有下面这三项工作区表里没有。
+    # collect_env 的注册表/电源/内存探测需要的特性（工作区表外）。
     "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
-    # 主显示器分辨率/刷新率备注：EnumDisplaySettingsW / DEVMODEW（controller.rs）。
-    # 这一项工作区表里已有，这里只是随备注出处显式声明。
-    "Win32_Graphics_Gdi",
-    # 控制器窗口的隐匿：DwmSetWindowAttribute / DwmGetWindowAttribute
-    # （capture_exclude.rs）。此前只靠别的依赖把这一项带进来，这里显式声明。
+    # 控制器窗口隐匿（capture_exclude.rs）。
     "Win32_Graphics_Dwm",
-    # 模块句柄：GetModuleHandleW——点击板窗口（click_pad.rs）和用户输入
-    # 看门狗的钩子安装（click.rs）都要它。工作区表里已有这一项，此前只是
-    # 靠别的 crate 带进来的；按规矩自己声明。
-    "Win32_System_LibraryLoader",
 ] }

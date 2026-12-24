@@ -603,6 +603,7 @@ impl RoundBench {
             db_path: dir.path().join("directory.db"),
             registration_code: Some(CODE.to_string()),
             relay: None,
+            trust_proxy: false,
         })
         .await
         .map_err(|e| format!("the in-process server: {e}"))?;

@@ -86,9 +86,8 @@ fn line_is_disturbing(line: &str, own_pid: u32) -> bool {
     }
     name == "cargo.exe"
         || name == "rustc.exe"
-        || name == "iroh-probe.exe"
+        || name == "yq-server.exe"
         || name == "yq-app-desktop.exe"
-        || (name.starts_with("media-loop") && name.ends_with(".exe"))
 }
 
 /// Splits one `tasklist /FO CSV /NH` row into its first two fields

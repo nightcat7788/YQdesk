@@ -526,7 +526,7 @@ pub struct FileChildArgs {
     /// Where the controller child writes its intermediate report (the
     /// parent picks the throughput stage out of it and writes the final
     /// one). Unused by the controlled child.
-    #[arg(long)]
+    #[arg(long, default_value = "")]
     pub report: PathBuf,
 }
 

@@ -931,6 +931,18 @@ fn assemble(
         stages.push(stage);
     }
 
+    let (final_fps_cap, final_queue_frames, cuts, rebuilds) = if opts.adapt == AdaptMode::V2 {
+        let v = sender_final.adapt_view;
+        (v.fps_cap, v.queue_frames, v.cuts, v.rebuilds)
+    } else {
+        (
+            sender_final.control.fps_cap,
+            sender_final.control.queue_frames,
+            sender_final.control.cuts,
+            sender_final.control.rebuilds,
+        )
+    };
+
     // The profile `run_pipelines` actually built the link from — not a
     // second derivation from the seed.
     let facts = WeakNetFacts {
@@ -959,22 +971,22 @@ fn assemble(
             parity_bytes: stream_report.parity_bytes,
         },
         sender: SenderFacts {
-            written_frames: sender_final.last_seq_sent + 1,
+            written_frames: sender_final.written_frames,
             keyframes: sender_final.keyframes,
             keyframe_requests: sender_final.keyframe_requests,
             final_sent_fps: sender_final.stats.sent_fps,
             final_target_kbps: sender_final.stats.target_bitrate_kbps,
-            final_fps_cap: sender_final.control.fps_cap,
+            final_fps_cap,
             final_capacity_fps: sender_final.control.capacity_fps,
-            final_queue_frames: sender_final.control.queue_frames,
+            final_queue_frames,
             dropped_unsent: sender_final.stats.dropped_unsent,
             uni_open_waits: sender_final.stats.uni_open_waits,
             open_bound_drops: sender_final.open_bound_drops,
             write_bound_drops: sender_final.write_bound_drops,
             stopped_writes: sender_final.stopped_writes,
-            cuts: sender_final.control.cuts,
+            cuts,
             probes: sender_final.control.probes,
-            rebuilds: sender_final.control.rebuilds,
+            rebuilds,
             source_fps: sender_final.source_fps,
             adapt_view: (opts.adapt == AdaptMode::V2).then(|| {
                 let v = sender_final.adapt_view;
@@ -1295,17 +1307,26 @@ impl TimelineSample {
         receiver: &ReceiverSnapshot,
     ) -> Self {
         let v2 = (adapt == AdaptMode::V2).then_some(sender.adapt_view);
+        let (queue_frames, fps_cap, cuts, rebuilds) = match v2 {
+            Some(v) => (v.queue_frames, v.fps_cap, v.cuts, v.rebuilds),
+            None => (
+                sender.control.queue_frames,
+                sender.control.fps_cap,
+                sender.control.cuts,
+                sender.control.rebuilds,
+            ),
+        };
         Self {
             at_ms,
             sent_fps: sender.stats.sent_fps,
-            written_frames: sender.last_seq_sent + 1,
-            queue_frames: sender.control.queue_frames,
-            fps_cap: sender.control.fps_cap,
+            written_frames: sender.written_frames,
+            queue_frames,
+            fps_cap,
             target_kbps: sender.stats.target_bitrate_kbps,
             capacity_fps: sender.control.capacity_fps,
-            cuts: sender.control.cuts,
+            cuts,
             probes: sender.control.probes,
-            rebuilds: sender.control.rebuilds,
+            rebuilds,
             received: receiver.report.received,
             decoded: receiver.report.decoded,
             late: receiver.report.late,
@@ -1657,5 +1678,65 @@ mod tests {
         assert_eq!(json["sender"]["open_bound_drops"], 0);
         assert_eq!(json["sender"]["write_bound_drops"], 0);
         assert_eq!(json["sender"]["stopped_writes"], 0);
+    }
+
+    #[test]
+    fn adapt_v2_populates_timeline_and_sender_facts_from_adapt_view() {
+        use super::TimelineSample;
+
+        let mut sender = SenderSnapshot::default();
+        sender.adapt_view.fps_cap = 30;
+        sender.adapt_view.queue_frames = 4.5;
+        sender.adapt_view.cuts = 3;
+        sender.adapt_view.rebuilds = 2;
+        sender.adapt_view.tier = 5;
+        let recv = ReceiverSnapshot::default();
+
+        let pre_settle = TimelineSample::of(5_000, AdaptMode::V2, &sender, &recv);
+        assert_eq!(pre_settle.fps_cap, 30);
+        assert_eq!(pre_settle.queue_frames, 4.5);
+        assert_eq!(pre_settle.cuts, 3);
+        assert_eq!(pre_settle.rebuilds, 2);
+
+        sender.adapt_view.queue_frames = 2.25;
+        let post_settle = TimelineSample::of(SETTLE_MS + 500, AdaptMode::V2, &sender, &recv);
+
+        let opts = WeakNetOpts {
+            seconds: 20,
+            width: 1920,
+            height: 1080,
+            bitrate_kbps: 8000,
+            source: Source::Synth,
+            detail: Detail::Plain,
+            impaired: ImpairedProfile::Cap4,
+            cc: Cc::Cubic,
+            fps_cap: 0,
+            adapt: AdaptMode::V2,
+            fec: FecMode::Off,
+            intra_refresh: false,
+            rc: RateMode::Cbr,
+            seed: 7,
+            out: std::path::PathBuf::from("unused.json"),
+        };
+        let (facts, _) = assemble(
+            &opts,
+            opts.impaired.profile(opts.seed),
+            vec![pre_settle, post_settle],
+            None,
+            sender,
+            recv,
+            StreamReport::default(),
+            Vec::new(),
+            None,
+            0,
+            LinkStats::default(),
+        );
+        let json = serde_json::to_value(&facts).unwrap();
+        assert_eq!(json["sender"]["final_fps_cap"], 30);
+        assert_eq!(json["sender"]["final_queue_frames"], 2.25);
+        assert_eq!(json["sender"]["cuts"], 3);
+        assert_eq!(json["sender"]["rebuilds"], 2);
+        assert_eq!(json["receiver"]["max_backlog_frames"], 4.5);
+        assert_eq!(json["receiver"]["settled_max_backlog_frames"], 2.25);
     }
 }
