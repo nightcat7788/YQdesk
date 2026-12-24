@@ -226,20 +226,24 @@ struct WireOffer {
     plc: bool,
 }
 
-/// Sequence bookkeeping and the wire-to-buffer decode for one datagram:
-/// which `seq` was processed last (loss is `seq` arithmetic alone), the gap
-/// walk's PLC state decodes, and the decoded frames onto the offer channel
-/// in the buffer's order.
-struct Ingest {
-    offers: mpsc::Sender<WireOffer>,
+/// Wire-to-buffer sequence bookkeeping and decode discipline for audio
+/// datagrams: drops stale duplicates, walks gaps in chronological order with
+/// empty-payload PLC decodes, decodes `prev` only when `gap >= 1`, and emits
+/// decoded frames in playout-offer order (main, then `prev`, then descending
+/// PLC backfills).
+#[derive(Default)]
+pub struct AudioIngest {
     last_seq: Option<u32>,
-    /// Full-channel drops, folded into [`AudioStats::channel_full_drops`]
-    /// by the playout task (N-1). Shared with it behind an `Arc`.
-    drops: Arc<AtomicU64>,
 }
 
-impl Ingest {
-    fn ingest<K: AudioCodec>(&mut self, codec: &mut K, format: &AudioFormat, dg: AudioDatagram) {
+impl AudioIngest {
+    pub fn ingest_into<K: AudioCodec>(
+        &mut self,
+        codec: &mut K,
+        format: &AudioFormat,
+        dg: AudioDatagram,
+        mut emit: impl FnMut(AudioFrame, bool),
+    ) {
         let frame_ns = u64::from(format.frame_ms) * NS_PER_MS;
         if let Some(last) = self.last_seq
             && !seq_after(dg.seq, last)
@@ -257,25 +261,21 @@ impl Ingest {
         } else {
             dg.seq.wrapping_sub(expected)
         };
-        // The gap's slots the prev copy cannot cover: empty-payload decodes
-        // (PLC) before the next real decode, so the codec's frame sequence
-        // stays whole. Their output is a real frame now (SF-2): reconstructed
-        // at this datagram's stamp minus one frame period per slot, offered
-        // to the buffer after the main and prev frames below, in descending
-        // sequence order — the order under which every one of them lands
-        // below the ring's newest sequence and is counted as the backfill it
-        // is.
-        let plc = gap.saturating_sub(u32::from(dg.prev.is_some()));
-        let mut plc_frames = Vec::new();
-        let prev_covered = dg.seq.wrapping_sub(1);
-        for slots in 1..=plc.min(GAP_PLC_CAP) {
-            let seq = prev_covered.wrapping_sub(slots);
+        let use_prev = gap >= 1 && dg.prev.is_some();
+        let plc = gap.saturating_sub(u32::from(use_prev));
+        let plc_count = plc.min(GAP_PLC_CAP);
+        let first_plc_offset: u32 = if use_prev { 2 } else { 1 };
+        let mut plc_frames = Vec::with_capacity(plc_count as usize);
+        // Decode PLC slots in ascending chronological order so the stateful
+        // codec walks forward in time across the gap.
+        for offset in (first_plc_offset..first_plc_offset + plc_count).rev() {
+            let seq = dg.seq.wrapping_sub(offset);
             match codec.decode(&[]) {
                 Ok(pcm) => plc_frames.push(Some(AudioFrame {
                     seq,
                     t_ns: dg
                         .t_ns
-                        .saturating_sub(frame_ns.saturating_mul(u64::from(slots + 1))),
+                        .saturating_sub(frame_ns.saturating_mul(u64::from(offset))),
                     pcm,
                 })),
                 Err(e) => {
@@ -284,11 +284,10 @@ impl Ingest {
                 }
             }
         }
-        // The previous payload first (it names seq − 1, the frame before the
-        // main one), then the main payload: the codec sees the stream in
-        // order whatever the wire did.
-        let prev_frame = dg.prev.as_ref().and_then(|payload| {
-            match codec.decode(payload) {
+        // Only decode `prev` when `seq - 1` was actually lost (`gap >= 1`);
+        // decoding it on 0% loss feeds every frame twice into stateful Opus.
+        let prev_frame = if use_prev {
+            dg.prev.as_ref().and_then(|payload| match codec.decode(payload) {
                 Ok(pcm) => Some(AudioFrame {
                     seq: dg.seq.wrapping_sub(1),
                     t_ns: dg.t_ns.saturating_sub(frame_ns),
@@ -298,8 +297,10 @@ impl Ingest {
                     debug!(seq = dg.seq, error = %e, "the codec refused the previous frame's payload");
                     None
                 }
-            }
-        });
+            })
+        } else {
+            None
+        };
         let main_frame = match codec.decode(&dg.payload) {
             Ok(pcm) => AudioFrame {
                 seq: dg.seq,
@@ -312,28 +313,36 @@ impl Ingest {
                 return;
             }
         };
-        // Offers: the main frame first, then the prev copy only when it is a
-        // reconstruction (its own datagram was lost), then the wire-side PLC
-        // reconstructions in descending seq. A normal duplicate was already
-        // offered with its own datagram; the decode above was for the codec's
-        // state, not for the buffer.
-        offer(
-            &self.offers,
-            WireOffer {
-                frame: main_frame,
-                plc: false,
-            },
-            &self.drops,
-        );
-        if gap >= 1
-            && let Some(frame) = prev_frame
-        {
-            offer(&self.offers, WireOffer { frame, plc: false }, &self.drops);
+        // Offers: main first, then reconstructed prev, then PLC frames in
+        // descending seq so each gap frame lands via the backfill path.
+        emit(main_frame, false);
+        if let Some(frame) = prev_frame {
+            emit(frame, false);
         }
-        for frame in plc_frames.into_iter().flatten() {
-            offer(&self.offers, WireOffer { frame, plc: true }, &self.drops);
+        for frame in plc_frames.into_iter().rev().flatten() {
+            emit(frame, true);
         }
         self.last_seq = Some(dg.seq);
+    }
+}
+
+/// Sequence bookkeeping and the wire-to-buffer decode for one datagram:
+/// wraps [`AudioIngest`] and forwards emitted frames onto the offer channel.
+struct Ingest {
+    offers: mpsc::Sender<WireOffer>,
+    inner: AudioIngest,
+    /// Full-channel drops, folded into [`AudioStats::channel_full_drops`]
+    /// by the playout task (N-1). Shared with it behind an `Arc`.
+    drops: Arc<AtomicU64>,
+}
+
+impl Ingest {
+    fn ingest<K: AudioCodec>(&mut self, codec: &mut K, format: &AudioFormat, dg: AudioDatagram) {
+        let offers = &self.offers;
+        let drops = &self.drops;
+        self.inner.ingest_into(codec, format, dg, |frame, plc| {
+            offer(offers, WireOffer { frame, plc }, drops);
+        });
     }
 }
 
@@ -366,7 +375,7 @@ async fn read_loop<K: AudioCodec>(
 ) {
     let mut ingest = Ingest {
         offers,
-        last_seq: None,
+        inner: AudioIngest::default(),
         drops,
     };
     loop {
@@ -417,6 +426,8 @@ async fn playout_loop(
     // "the sink is due for its next frame" test runs against it.
     let mut last_write: Option<u64> = None;
     let mut warned_sink = false;
+    let mut play_tick = tokio::time::interval(PLAY_TICK);
+    play_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             biased;
@@ -447,7 +458,7 @@ async fn playout_loop(
                     Err(_) => listen_video = false,
                 }
             }
-            _ = tokio::time::sleep(PLAY_TICK) => {
+            _ = play_tick.tick() => {
                 let now = now_ns();
                 // Every round: the session clock's latest view.
                 let clock = session.clock();
@@ -482,8 +493,13 @@ async fn playout_loop(
                     && last_write.is_some_and(|at| now >= at.saturating_add(frame_ns))
                 {
                     let (samples, _) = playout.on_underflow(now);
-                    let frame = vec![0i16; samples];
-                    if write(&mut sink, &frame, format, &mut warned_sink) {
+                    let wrote_ok = if samples == silent_frame.len() {
+                        write(&mut sink, &silent_frame, format, &mut warned_sink)
+                    } else {
+                        let frame = vec![0i16; samples];
+                        write(&mut sink, &frame, format, &mut warned_sink)
+                    };
+                    if wrote_ok {
                         last_write = Some(now);
                     }
                 }
@@ -592,7 +608,7 @@ mod tests {
         let mut codec = RecordingCodec::default();
         let mut ingest = Ingest {
             offers: tx,
-            last_seq: None,
+            inner: AudioIngest::default(),
             drops: Arc::new(AtomicU64::new(0)),
         };
         // The first datagram: no gap, nothing before it on this wire.
@@ -647,6 +663,45 @@ mod tests {
             "a missing duplicate is not a loss"
         );
         assert_eq!(offered_seq(&mut rx), vec![4]);
+    }
+
+    #[test]
+    fn zero_loss_skips_prev_decode_and_missing_prev_conceals_in_order() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut codec = RecordingCodec::default();
+        let mut ingest = Ingest {
+            offers: tx,
+            inner: AudioIngest::default(),
+            drops: Arc::new(AtomicU64::new(0)),
+        };
+        ingest.ingest(&mut codec, &FORMAT, datagram(0, b"p0", None));
+        ingest.ingest(&mut codec, &FORMAT, datagram(1, b"p1", Some(b"p0")));
+        assert_eq!(codec.calls, vec![b"p0".to_vec(), b"p1".to_vec()]);
+        ingest.ingest(&mut codec, &FORMAT, datagram(4, b"p4", None));
+        assert_eq!(
+            codec.calls,
+            vec![
+                b"p0".to_vec(),
+                b"p1".to_vec(),
+                vec![],
+                vec![],
+                b"p4".to_vec(),
+            ]
+        );
+        let mut offered = Vec::new();
+        while let Ok(o) = rx.try_recv() {
+            offered.push((o.frame.seq, o.frame.t_ns));
+        }
+        assert_eq!(
+            offered,
+            vec![
+                (0, 0),
+                (1, 20_000_000),
+                (4, 80_000_000),
+                (3, 60_000_000),
+                (2, 40_000_000),
+            ]
+        );
     }
 
     /// A full offer channel drops the frame and counts the drop (Task 6's

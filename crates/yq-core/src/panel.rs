@@ -87,17 +87,32 @@ pub fn format_panel(panel: &PanelNumbers) -> String {
     let ms = |ns: Option<u64>| {
         ns.map_or_else(|| "—".to_string(), |ns| format!("{:.1}", ns as f64 / 1e6))
     };
+    let path = match panel.path {
+        "" => "—",
+        "中继" | "中转" | "relay" | "Relay" => "中转",
+        "直连" | "direct" | "Direct" => "直连",
+        other => other,
+    };
+    let rtt = match panel.rtt_ms {
+        Some(ms) if ms.is_finite() && ms >= 0.0 => format!("{ms:.2} ms"),
+        _ => "—".to_string(),
+    };
+    let lost = match panel.lost_fraction {
+        Some(lost) if lost.is_finite() && lost >= 0.0 => format!("{:.2} %", lost * 100.0),
+        _ => "—".to_string(),
+    };
+    let fps = if panel.fps.is_finite() && panel.fps >= 0.0 {
+        panel.fps
+    } else {
+        0.0
+    };
     format!(
         "路径        {}\n往返        {}\n丢包        {}\n接收码率    {:.1} Mbit/s\n帧率        {:.1} fps\n玻璃到玻璃  {} ms\n采集→收到   {} ms\n解码        {} ms\n上屏        {} ms\n迟到/作废   {} / {} 帧\n序号        {}",
-        panel.path,
-        panel
-            .rtt_ms
-            .map_or_else(|| "—".to_string(), |ms| format!("{ms:.2} ms")),
-        panel
-            .lost_fraction
-            .map_or_else(|| "—".to_string(), |lost| format!("{:.2} %", lost * 100.0)),
+        path,
+        rtt,
+        lost,
         panel.decoded_bytes_per_sec as f64 * 8.0 / 1e6,
-        panel.fps,
+        fps,
         ms(panel.glass_to_glass_p50_ns),
         ms(panel.capture_to_recv_p50_ns),
         ms(panel.decode_p50_ns),
@@ -106,6 +121,94 @@ pub fn format_panel(panel: &PanelNumbers) -> String {
         panel.dropped_stale,
         panel.last_seq,
     )
+}
+
+/// One predefined Windows keyboard shortcut sent to the controlled side over
+/// the existing `InputKind::KeyDown` / `KeyUp` wire protocol (pressed in order,
+/// released in reverse order).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShortcutCombo {
+    pub id: &'static str,
+    pub label: &'static str,
+    /// Windows Set 1 `(scancode, extended)` pairs matching
+    /// `yq-platform-windows::input`.
+    pub keys: &'static [(u16, bool)],
+}
+
+/// Predefined Windows shortcuts exposed in the stream HUD shortcut popover.
+pub const WINDOWS_SHORTCUTS: &[ShortcutCombo] = &[
+    ShortcutCombo {
+        id: "win",
+        label: "Win",
+        keys: &[(0x5B, true)],
+    },
+    ShortcutCombo {
+        id: "alt-tab",
+        label: "Alt+Tab",
+        keys: &[(0x38, false), (0x0F, false)],
+    },
+    ShortcutCombo {
+        id: "win-d",
+        label: "Win+D",
+        keys: &[(0x5B, true), (0x20, false)],
+    },
+    ShortcutCombo {
+        id: "win-e",
+        label: "Win+E",
+        keys: &[(0x5B, true), (0x12, false)],
+    },
+    ShortcutCombo {
+        id: "win-r",
+        label: "Win+R",
+        keys: &[(0x5B, true), (0x13, false)],
+    },
+    ShortcutCombo {
+        id: "ctrl-shift-esc",
+        label: "Ctrl+Shift+Esc",
+        keys: &[(0x1D, false), (0x2A, false), (0x01, false)],
+    },
+    ShortcutCombo {
+        id: "alt-f4",
+        label: "Alt+F4",
+        keys: &[(0x38, false), (0x3E, false)],
+    },
+    ShortcutCombo {
+        id: "prtsc",
+        label: "PrtSc",
+        keys: &[(0x37, true)],
+    },
+];
+
+/// Looks up a predefined shortcut in [`WINDOWS_SHORTCUTS`] by its stable `id`.
+pub fn shortcut_by_id(id: &str) -> Option<&'static ShortcutCombo> {
+    WINDOWS_SHORTCUTS.iter().find(|combo| combo.id == id)
+}
+
+/// Compact one-line monospace telemetry string for the floating stream HUD,
+/// e.g. `"12 ms · 4.2 Mbps · 1920×1080 · 60 fps · 直连"`.
+pub fn format_hud_telemetry(panel: &PanelNumbers, width: u16, height: u16) -> String {
+    let rtt = match panel.rtt_ms {
+        Some(ms) if ms.is_finite() && ms >= 0.0 => format!("{ms:.0} ms"),
+        _ => "—".to_string(),
+    };
+    let mbps = panel.decoded_bytes_per_sec as f64 * 8.0 / 1e6;
+    let resolution = if width > 0 && height > 0 {
+        format!("{width}×{height}")
+    } else {
+        "—".to_string()
+    };
+    let fps = if panel.fps.is_finite() && panel.fps >= 0.0 {
+        panel.fps
+    } else {
+        0.0
+    };
+    let path = match panel.path {
+        "" => "—",
+        "中继" | "中转" | "relay" | "Relay" => "中转",
+        "直连" | "direct" | "Direct" => "直连",
+        other => other,
+    };
+    format!("{rtt} · {mbps:.1} Mbps · {resolution} · {fps:.0} fps · {path}")
 }
 
 /// The numbers the statistics panel shows (filled in by the glue from the
@@ -200,5 +303,85 @@ mod tests {
         assert!(text.contains("往返        0.75 ms"));
         assert!(text.contains("丢包        0.00 %"));
         assert!(text.contains("玻璃到玻璃  10.9 ms"));
+    }
+
+    #[test]
+    fn windows_shortcuts_table_and_lookup_cover_expected_scancodes() {
+        let expected_ids = [
+            "win",
+            "alt-tab",
+            "win-d",
+            "win-e",
+            "win-r",
+            "ctrl-shift-esc",
+            "alt-f4",
+            "prtsc",
+        ];
+        assert_eq!(WINDOWS_SHORTCUTS.len(), expected_ids.len());
+        for id in expected_ids {
+            let combo = shortcut_by_id(id).expect("shortcut id must exist");
+            assert_eq!(combo.id, id);
+            assert!(!combo.keys.is_empty());
+        }
+        assert_eq!(
+            shortcut_by_id("ctrl-shift-esc").unwrap().keys,
+            &[(0x1D, false), (0x2A, false), (0x01, false)]
+        );
+        assert_eq!(shortcut_by_id("prtsc").unwrap().keys, &[(0x37, true)]);
+        assert_eq!(shortcut_by_id("win").unwrap().keys, &[(0x5B, true)]);
+        assert_eq!(
+            shortcut_by_id("alt-f4").unwrap().keys,
+            &[(0x38, false), (0x3E, false)]
+        );
+        assert!(shortcut_by_id("nonexistent").is_none());
+    }
+
+    #[test]
+    fn format_hud_telemetry_formats_direct_relay_and_missing_fields() {
+        let direct = PanelNumbers {
+            path: "直连",
+            rtt_ms: Some(12.2),
+            decoded_bytes_per_sec: 525_000,
+            fps: 59.8,
+            ..PanelNumbers::default()
+        };
+        assert_eq!(
+            format_hud_telemetry(&direct, 1920, 1080),
+            "12 ms · 4.2 Mbps · 1920×1080 · 60 fps · 直连"
+        );
+
+        let relay = PanelNumbers {
+            path: "中继",
+            rtt_ms: None,
+            decoded_bytes_per_sec: 250_000,
+            fps: 30.0,
+            ..PanelNumbers::default()
+        };
+        assert_eq!(
+            format_hud_telemetry(&relay, 1280, 720),
+            "— · 2.0 Mbps · 1280×720 · 30 fps · 中转"
+        );
+
+        let empty = PanelNumbers::default();
+        assert_eq!(
+            format_hud_telemetry(&empty, 0, 0),
+            "— · 0.0 Mbps · — · 0 fps · —"
+        );
+    }
+
+    #[test]
+    fn format_panel_guards_non_finite_metrics_and_normalizes_relay_path() {
+        let numbers = PanelNumbers {
+            path: "中继",
+            rtt_ms: Some(f64::NAN),
+            lost_fraction: Some(f32::INFINITY),
+            fps: f32::NAN,
+            ..PanelNumbers::default()
+        };
+        let text = format_panel(&numbers);
+        assert!(text.contains("路径        中转"), "{text}");
+        assert!(text.contains("往返        —"), "{text}");
+        assert!(text.contains("丢包        —"), "{text}");
+        assert!(text.contains("帧率        0.0 fps"), "{text}");
     }
 }

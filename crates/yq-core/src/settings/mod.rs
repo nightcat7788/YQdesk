@@ -20,8 +20,8 @@ mod stores;
 
 pub use file::write_replaced;
 pub use stores::{
-    AuthStateFile, CodeRefresh, PasswordFile, PasswordStoreFile, SettingsFile, SettingsStore,
-    TrustedDevices, TrustedEntry,
+    AuthStateFile, CodeRefresh, MAX_RECENT_DEVICES, PasswordFile, PasswordStoreFile, RecentDevice,
+    SettingsFile, SettingsStore, TrustedDevices, TrustedEntry, parse_share_text,
 };
 
 /// Everything the settings stores can fail with. `Corrupt` carries the path

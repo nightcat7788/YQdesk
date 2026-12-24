@@ -1,4 +1,3 @@
-mod common;
 use yq_core::testutil::{connected_pair, settle_clock};
 use yq_core::transport::controller::PathKind;
 

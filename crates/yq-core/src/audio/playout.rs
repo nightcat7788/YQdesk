@@ -204,7 +204,6 @@ pub struct AudioPlayout {
     // Inputs fed by the receiver: the ClockSync view and the video's
     // glass-to-glass p50.
     offset_ns: i64,
-    rtt_ns: Option<u64>,
     g2g_ns: Option<u64>,
     // The target delay: `base_ns` is recomputed from g2g on every beat,
     // `extra_ns` is the underflow boost on top (recomputing never clears it).
@@ -225,6 +224,7 @@ pub struct AudioPlayout {
     next_t_ns: u64,
     frontier_target_ns: u64,
     anchored: bool,
+    last_offered_seq: Option<u32>,
     // Stats.
     played: u64,
     concealed_dup: u64,
@@ -249,7 +249,6 @@ impl AudioPlayout {
                 .samples_per_frame()
                 .saturating_mul(usize::from(format.channels)),
             offset_ns: 0,
-            rtt_ns: None,
             g2g_ns: None,
             base_ns: STARTUP_TARGET_NS,
             extra_ns: 0,
@@ -260,6 +259,7 @@ impl AudioPlayout {
             next_t_ns: 0,
             frontier_target_ns: STARTUP_TARGET_NS,
             anchored: false,
+            last_offered_seq: None,
             played: 0,
             concealed_dup: 0,
             concealed_plc: 0,
@@ -276,9 +276,8 @@ impl AudioPlayout {
     /// timeline is `frame.t_ns − offset`. Before the first estimate the
     /// offset counts as 0; the `rtt_ns` view is carried for the receiver's
     /// diagnostics.
-    pub fn set_offset_ns(&mut self, offset_ns: Option<i64>, rtt_ns: Option<u64>) {
+    pub fn set_offset_ns(&mut self, offset_ns: Option<i64>, _rtt_ns: Option<u64>) {
         self.offset_ns = offset_ns.unwrap_or(0);
-        self.rtt_ns = rtt_ns;
     }
 
     /// Feeds one video glass-to-glass beat (ns). Recomputes the baseline
@@ -327,9 +326,21 @@ impl AudioPlayout {
         }
         // A frame from before the play frontier was already played or
         // already skipped as lost: a late frame is dropped, never played out
-        // of order. The sender's repeated prev copies land here.
+        // of order. Exception: when the ring is empty and this frame's
+        // capture time is at or after `next_t_ns`, the sender suppressed
+        // silence while `due()` kept advancing `next_seq` — re-anchor
+        // instead of dropping the resumed audio forever.
         if self.anchored && seq_before(frame.seq, self.next_seq) {
-            return;
+            if self.ring.is_empty()
+                && (t_ns >= self.next_t_ns
+                    || self
+                        .last_offered_seq
+                        .is_some_and(|last| seq_after(frame.seq, last)))
+            {
+                self.anchored = false;
+            } else {
+                return;
+            }
         }
         // An exact duplicate of a buffered frame: keep one. The ring holds
         // at most [`RING_FRAME_CAP`] slots, so this scan is bounded.
@@ -364,6 +375,12 @@ impl AudioPlayout {
             self.next_t_ns = t_ns;
             self.frontier_target_ns = target_ns;
             self.anchored = true;
+            self.last_offered_seq = Some(frame.seq);
+        } else if self
+            .last_offered_seq
+            .is_none_or(|prev| seq_after(frame.seq, prev))
+        {
+            self.last_offered_seq = Some(frame.seq);
         }
         if backfill {
             if wire_plc {
@@ -552,11 +569,6 @@ impl AudioPlayout {
         self.target_ns()
     }
 
-    /// The last ClockSync rtt view fed in (receiver diagnostics).
-    pub fn clock_rtt_ns(&self) -> Option<u64> {
-        self.rtt_ns
-    }
-
     /// The total target delay: the g2g baseline plus the underflow boost.
     fn target_ns(&self) -> u64 {
         self.base_ns.saturating_add(self.extra_ns)
@@ -646,6 +658,11 @@ impl AudioPlayout {
 /// Sequence order over a wrapping u32: is `a` strictly before `b`?
 fn seq_before(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) < 0
+}
+
+/// Sequence order over a wrapping u32: is `a` strictly after `b`?
+fn seq_after(a: u32, b: u32) -> bool {
+    seq_before(b, a)
 }
 
 /// Median of the recent behind-the-picture samples, in whole ms.
@@ -1176,5 +1193,70 @@ mod tests {
         let items = p.due(ms(992));
         assert_eq!(items.len(), 1);
         assert!(matches!(&items[0], PlayoutItem::Frame(f) if f.seq == 0));
+    }
+
+    #[test]
+    fn audio_resumes_cleanly_after_a_silence_gap() {
+        let mut p = AudioPlayout::new(PlayoutConfig::default(), format());
+        p.set_video_latency_ns(ms(20)); // D = 40 ms, grace = 60 ms
+        // Play initial voiced frames 0 and 1.
+        p.offer(frame(0, 1_000), ms(1_005));
+        p.offer(frame(1, 1_020), ms(1_025));
+        assert_eq!(p.due(ms(1_045)).len(), 1);
+        assert_eq!(p.due(ms(1_065)).len(), 1);
+        // 500 ms silence: sender does not send or advance seq; due() advances next_seq.
+        for t in (1_080..=1_600).step_by(20) {
+            let _ = p.due(ms(t));
+        }
+        // Voice resumes at seq = 2 with fresh capture timestamp 1_620 ms.
+        p.offer(frame(2, 1_620), ms(1_625));
+        p.offer(frame(3, 1_640), ms(1_645));
+        let items = p.due(ms(1_665));
+        assert!(
+            items
+                .iter()
+                .any(|i| matches!(i, PlayoutItem::Frame(f) if f.seq == 2)),
+            "resumed audio after silence must re-anchor and play, not drop forever"
+        );
+    }
+
+    #[test]
+    fn audio_resumes_after_silence_under_70ms_one_way_latency() {
+        let mut p = AudioPlayout::new(PlayoutConfig::default(), format());
+        // Video g2g = 20 ms -> D = 40 ms, grace = 40 ms (deadline = t + 80 ms).
+        // Under 70 ms one-way latency, frames arrive at t + 70 ms (within deadline),
+        // while during silence due() advances next_t_ns ahead of the resumed frame's
+        // capture timestamp.
+        p.set_video_latency_ns(ms(20));
+        p.offer(frame(0, 1_000), ms(1_070));
+        assert_eq!(p.due(ms(1_075)).len(), 1);
+        p.offer(frame(1, 1_020), ms(1_090));
+        assert_eq!(p.due(ms(1_095)).len(), 1);
+
+        // 500 ms silence: due() advances next_seq and next_t_ns far ahead.
+        for t in (1_100..=1_600).step_by(20) {
+            let _ = p.due(ms(t));
+        }
+
+        // Sender resumes at seq = 2, captured at 1_535 ms, arriving 70 ms later at 1_605 ms
+        // (deadline = 1_535 + 80 = 1_615 ms, so it is on time, yet t_ns < next_t_ns).
+        p.offer(frame(2, 1_535), ms(1_605));
+        let mut played = Vec::new();
+        for item in p.due(ms(1_610)) {
+            if let PlayoutItem::Frame(f) = item {
+                played.push(f.seq);
+            }
+        }
+        p.offer(frame(3, 1_555), ms(1_625));
+        for item in p.due(ms(1_630)) {
+            if let PlayoutItem::Frame(f) = item {
+                played.push(f.seq);
+            }
+        }
+        assert_eq!(
+            played,
+            vec![2, 3],
+            "post-silence audio under 70ms latency must re-anchor via last_offered_seq"
+        );
     }
 }

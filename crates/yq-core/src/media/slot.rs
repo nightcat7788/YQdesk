@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use tokio::sync::Notify;
+
 /// Bounded slot that keeps the newest items and counts everything dropped.
 ///
 /// `put` on a full slot evicts and returns the oldest item; `take` removes the
@@ -14,6 +16,7 @@ use std::time::{Duration, Instant};
 pub struct LatestSlot<T> {
     queue: Mutex<VecDeque<T>>,
     available: Condvar,
+    async_notify: Notify,
     capacity: usize,
     evicted: AtomicU64,
 }
@@ -24,6 +27,7 @@ impl<T> LatestSlot<T> {
         Self {
             queue: Mutex::new(VecDeque::with_capacity(capacity)),
             available: Condvar::new(),
+            async_notify: Notify::new(),
             capacity,
             evicted: AtomicU64::new(0),
         }
@@ -46,7 +50,32 @@ impl<T> LatestSlot<T> {
             self.evicted.fetch_add(1, Ordering::Relaxed);
         }
         self.available.notify_one();
+        self.async_notify.notify_one();
         evicted
+    }
+
+    /// Non-blocking pop of the newest item, dropping and counting older ones.
+    pub fn try_take(&self) -> Option<T> {
+        let mut queue = self.lock_queue();
+        let item = queue.pop_back()?;
+        let dropped = queue.drain(..).count();
+        if dropped > 0 {
+            self.evicted.fetch_add(dropped as u64, Ordering::Relaxed);
+        }
+        Some(item)
+    }
+
+    /// Async wait for the newest item without consuming a blocking-pool thread.
+    pub async fn take_async(&self) -> T {
+        loop {
+            let notified = self.async_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(item) = self.try_take() {
+                return item;
+            }
+            notified.await;
+        }
     }
 
     /// Remove the newest item, waiting up to `timeout` for one to arrive; drop

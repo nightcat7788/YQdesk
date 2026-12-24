@@ -45,6 +45,16 @@ impl GraceTrust {
             .map(|(granted, _)| *granted)
     }
 
+    /// Removes any remembered grace grant for `remote`.
+    pub fn forget(&self, remote: &EndpointId) {
+        self.lock().remove(&super::id_json(remote));
+    }
+
+    /// Removes all remembered grace grants.
+    pub fn clear(&self) {
+        self.lock().clear();
+    }
+
     /// Locks the table; a poisoned lock (a panic in a previous holder) does
     /// not destroy the data, so it is recovered rather than propagated.
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (u8, tokio::time::Instant)>> {
@@ -82,5 +92,21 @@ mod tests {
         // One second past the TTL the grant is gone.
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(trust.granted(&peer), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forget_and_clear_revoke_grace_grants_immediately() {
+        let trust = GraceTrust::new();
+        let peer_a = iroh::SecretKey::from([1u8; 32]).public();
+        let peer_b = iroh::SecretKey::from([2u8; 32]).public();
+        trust.remember(&peer_a, 3, Duration::from_secs(120));
+        trust.remember(&peer_b, 1, Duration::from_secs(120));
+
+        trust.forget(&peer_a);
+        assert_eq!(trust.granted(&peer_a), None);
+        assert_eq!(trust.granted(&peer_b), Some(1));
+
+        trust.clear();
+        assert_eq!(trust.granted(&peer_b), None);
     }
 }

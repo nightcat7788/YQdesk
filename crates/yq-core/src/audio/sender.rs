@@ -277,6 +277,15 @@ impl FrameAssembler {
         }
         out
     }
+
+    /// Drops any partial pre-silence frame so post-silence audio is never
+    /// spliced onto stale PCM with an old capture timestamp.
+    fn clear_pending(&mut self) {
+        self.carry.clear();
+        self.pos = 0.0;
+        self.pending.clear();
+        self.pending_anchored = false;
+    }
 }
 
 /// Sequence number and R-2C-4 bookkeeping for the send loop: which `seq` the
@@ -527,6 +536,8 @@ fn process_chunk<K: AudioCodec>(
     warned: &mut Warned,
 ) {
     if chunk.silent {
+        assembler.clear_pending();
+        sequencer.reset();
         stats.silent_chunks += 1;
         return;
     }
@@ -936,5 +947,94 @@ mod tests {
         sequencer.reset();
         let (_, dup2) = sequencer.take();
         assert!(dup2.is_none(), "a restarted sender starts without a copy");
+    }
+
+    #[tokio::test]
+    async fn silent_chunk_resets_sequencer_prev_so_post_silence_frame_has_no_stale_dup() {
+        let (controlled, controller) = connected_pair_with_permission_with_features(
+            permission::VIEW,
+            FEATURE_AUDIO,
+            FEATURE_AUDIO,
+        )
+        .await;
+        features_exchanged(&controlled, &controller, FEATURE_AUDIO, FEATURE_AUDIO).await;
+        let mut codec = FakeCodec;
+        let mut assembler = FrameAssembler::new(FORMAT);
+        let mut sequencer = SendSequencer::default();
+        let mut stats = AudioSenderStats::default();
+        let mut warned = Warned::default();
+
+        // Voiced frame 0.
+        process_chunk(
+            &controlled,
+            &mut codec,
+            &mut assembler,
+            &mut sequencer,
+            AudioChunk {
+                samples: Arc::new(vec![100i16; 1920]),
+                sample_rate: 48_000,
+                channels: 2,
+                t_ns: 1_000_000_000,
+                silent: false,
+            },
+            &mut stats,
+            &mut warned,
+        );
+        // Silent chunk clears pending PCM and resets sequencer.prev.
+        process_chunk(
+            &controlled,
+            &mut codec,
+            &mut assembler,
+            &mut sequencer,
+            AudioChunk {
+                samples: Arc::new(vec![0i16; 1920]),
+                sample_rate: 48_000,
+                channels: 2,
+                t_ns: 1_500_000_000,
+                silent: true,
+            },
+            &mut stats,
+            &mut warned,
+        );
+        // Post-silence voiced frame 1.
+        process_chunk(
+            &controlled,
+            &mut codec,
+            &mut assembler,
+            &mut sequencer,
+            AudioChunk {
+                samples: Arc::new(vec![200i16; 1920]),
+                sample_rate: 48_000,
+                channels: 2,
+                t_ns: 2_000_000_000,
+                silent: false,
+            },
+            &mut stats,
+            &mut warned,
+        );
+        assert_eq!(stats.frames_sent, 2);
+        assert_eq!(stats.silent_chunks, 1);
+
+        let mut frames = Vec::new();
+        for _ in 0..2 {
+            let dgram = tokio::time::timeout(
+                Duration::from_secs(2),
+                controller.connection().read_datagram(),
+            )
+            .await
+            .expect("timed out waiting for audio datagram")
+            .expect("read_datagram failed");
+            let decoded =
+                crate::protocol::decode_audio_datagram(&dgram).expect("valid audio datagram");
+            frames.push((decoded.seq, decoded.prev.map(|b| b.to_vec())));
+        }
+        frames.sort_by_key(|(seq, _)| *seq);
+        assert_eq!(frames[0].0, 0);
+        assert!(frames[0].1.is_none());
+        assert_eq!(frames[1].0, 1);
+        assert!(
+            frames[1].1.is_none(),
+            "first voiced datagram after silence must not repeat pre-silence payload"
+        );
     }
 }

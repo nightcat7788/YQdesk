@@ -272,6 +272,9 @@ struct Inbound {
     /// True while one reader task owns the sink for finalize; the others
     /// stop instead of mistaking the taken sink for an incomplete file.
     finalizing: bool,
+    /// Actual part & sidecar paths on disk (preserved for cleanup if a
+    /// resumed transfer is cancelled after disconnect).
+    artifact_paths: (PathBuf, PathBuf),
 }
 
 /// Which kind of outgoing request a pending entry waits for.
@@ -367,7 +370,11 @@ impl FileEngine {
             return Err(FileError::FeatureOff);
         }
         let id = self.new_transfer_id();
-        let meta = plan_transfer(&path, id).map_err(FileError::Io)?;
+        let hash_path = path.clone();
+        let meta = tokio::task::spawn_blocking(move || plan_transfer(&hash_path, id))
+            .await
+            .map_err(|e| FileError::Io(std::io::Error::other(e.to_string())))?
+            .map_err(FileError::Io)?;
         debug!(name = %meta.name, "offering a file");
         let (paused_tx, paused_rx) = watch::channel(false);
         let (cancelled_tx, cancelled_rx) = watch::channel(false);
@@ -440,11 +447,13 @@ impl FileEngine {
             PendingKind::Mkdir => ControlMessage::FileMkdir { request_id, path },
             PendingKind::Pull => ControlMessage::FilePull { request_id, path },
         };
-        self.transport
-            .send_control(msg)
-            .await
-            .map_err(|_| FileError::Closed)?;
+        // Register pending BEFORE sending so a fast loopback/LAN reply can
+        // never arrive and be dropped before the pending entry exists.
         self.register_pending(request_id, kind);
+        if self.transport.send_control(msg).await.is_err() {
+            self.lock_pending().remove(&request_id);
+            return Err(FileError::Closed);
+        }
         Ok(())
     }
 
@@ -591,19 +600,28 @@ impl FileEngine {
         self.release_send_slot(id);
         {
             let mut inc = self.lock_inc();
-            if let Some(record) = inc.get_mut(&id).filter(|r| !terminal(r.state)) {
-                found = true;
-                if let Some(sink) = record.sink.take() {
-                    sink.discard();
+            if let Some(record) = inc.get_mut(&id) {
+                if !terminal(record.state) {
+                    found = true;
+                    if let Some(sink) = record.sink.take() {
+                        sink.discard();
+                    }
+                    debug!(
+                        name = %record.meta.name,
+                        state = ?TransferState::Failed,
+                        "incoming transfer cancelled"
+                    );
+                    record.state = TransferState::Failed;
+                    record.error = Some(CANCELLED_ERROR.into());
+                    self.emit(FileEvent::Update(in_view(record)));
+                } else if record.state == TransferState::Failed {
+                    // A failed inbound transfer kept its `.part.yq` and sidecar
+                    // for resume; an explicit cancel discards those remnants.
+                    super::sink::remove_artifact_paths(
+                        &record.artifact_paths.0,
+                        &record.artifact_paths.1,
+                    );
                 }
-                debug!(
-                    name = %record.meta.name,
-                    state = ?TransferState::Failed,
-                    "incoming transfer cancelled"
-                );
-                record.state = TransferState::Failed;
-                record.error = Some(CANCELLED_ERROR.into());
-                self.emit(FileEvent::Update(in_view(record)));
             }
         }
         if found {
@@ -914,6 +932,20 @@ impl FileEngine {
             debug!("ignoring a file offer from a peer without the feature");
             return;
         }
+        // A peer answers `FilePull` with a `FileOffer` rather than an
+        // `OpResult`; clear the matching pending entry so it does not fire
+        // a false "peer unanswered" error 10 s later.
+        self.clear_one_pending(PendingKind::Pull);
+        if streams == 0 {
+            debug!(name = %name, "refusing a file offer with zero streams");
+            self.send_now(ControlMessage::FileAnswer {
+                transfer_id,
+                accepted: false,
+                resume_offset: 0,
+                reason: Some(FileReject::Incomplete),
+            });
+            return;
+        }
         if self
             .lock_inc()
             .values()
@@ -939,6 +971,8 @@ impl FileEngine {
         match Sink::open(&self.cfg.receive_dir, &meta) {
             Ok(sink) => {
                 let resume_offset = sink.resume_offset();
+                let bytes_done = sink.bytes_done();
+                let artifact_paths = sink.artifact_paths();
                 debug!(
                     name = %name,
                     state = ?TransferState::Transferring,
@@ -951,10 +985,11 @@ impl FileEngine {
                     state: TransferState::Transferring,
                     error: None,
                     local_path: None,
-                    done: 0,
+                    done: bytes_done,
                     streams_expected: streams,
                     streams_finished: 0,
                     finalizing: false,
+                    artifact_paths,
                 };
                 let view = in_view(&record);
                 self.lock_inc().insert(transfer_id, record);
@@ -1037,7 +1072,10 @@ impl FileEngine {
                 // explicit cancel is the stronger word — a cancelled
                 // transfer leaves nothing behind (Done is published and
                 // untouched).
-                super::sink::remove_artifacts(&self.cfg.receive_dir, &record.meta.name);
+                super::sink::remove_artifact_paths(
+                    &record.artifact_paths.0,
+                    &record.artifact_paths.1,
+                );
             }
         }
     }
@@ -1107,7 +1145,12 @@ impl FileEngine {
         // own pending timeout is the honest answer to a dead session.
         let id = self.new_transfer_id();
         tokio::spawn(async move {
-            let planned = plan_transfer(&file, id);
+            let hash_file = file.clone();
+            let planned =
+                match tokio::task::spawn_blocking(move || plan_transfer(&hash_file, id)).await {
+                    Ok(result) => result,
+                    Err(e) => Err(std::io::Error::other(e.to_string())),
+                };
             let Some(engine) = engine.upgrade() else {
                 return;
             };
@@ -1170,7 +1213,11 @@ impl FileEngine {
         debug!(name = %record.meta.name, state = ?state, "outgoing transfer");
         record.state = state;
         record.error = error;
-        record.supervisor = None;
+        let _ = record.cancelled_tx.send(true);
+        record.done_notify.notify_waiters();
+        if let Some(supervisor) = record.supervisor.take() {
+            supervisor.abort();
+        }
         let view = out_view(record);
         drop(out);
         self.emit(FileEvent::Update(view));
@@ -1503,9 +1550,15 @@ async fn finalize_incoming(engine: Arc<FileEngine>, id: TransferId) {
     };
     match outcome {
         Ok(final_path) => {
-            // The hash verified and the file is on disk: tell the sender.
+            // Re-check terminal state: a cancel racing finalize must not be
+            // revived back into `Done`, and the published file is cleaned up.
             let mut inc = engine.lock_inc();
             if let Some(record) = inc.get_mut(&id) {
+                if terminal(record.state) {
+                    drop(inc);
+                    let _ = std::fs::remove_file(&final_path);
+                    return;
+                }
                 debug!(
                     name = %record.meta.name,
                     state = ?TransferState::Done,
@@ -1528,6 +1581,18 @@ async fn finalize_incoming(engine: Arc<FileEngine>, id: TransferId) {
             engine.finish_inc(id, TransferState::Failed, Some(format!("{reason:?}")));
         }
         Err(SinkError::Io(e)) => {
+            let cancelled_artifacts = {
+                let inc = engine.lock_inc();
+                inc.get(&id).and_then(|record| {
+                    (record.state == TransferState::Failed
+                        && record.error.as_deref() == Some(CANCELLED_ERROR))
+                    .then(|| record.artifact_paths.clone())
+                })
+            };
+            if let Some((part, sidecar)) = cancelled_artifacts {
+                super::sink::remove_artifact_paths(&part, &sidecar);
+                return;
+            }
             engine.send_now(ControlMessage::FileError {
                 transfer_id: id,
                 reason: FileReject::IoFailed,

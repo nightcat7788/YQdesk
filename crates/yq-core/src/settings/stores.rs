@@ -43,6 +43,23 @@ pub enum CodeRefresh {
     AfterSession,
 }
 
+/// Most recently connected devices persisted in `settings.json`.
+pub const MAX_RECENT_DEVICES: usize = 6;
+
+/// One recently connected remote partner device persisted in `settings.json`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct RecentDevice {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub last_connected_unix_ms: u64,
+}
+
+/// serde 默认的布尔 `true` 开关（如 `overlay_show`）。
+fn default_true() -> bool {
+    true
+}
+
 /// serde 默认的验证方式开关（Task 11 的 auth_mode；[`SettingsFile::default`]
 /// 同值）：旧 settings.json 里没有这些字段——读出来按今天的装配行为（挑
 /// 战档与弹窗档都开、双重验证关），不是把老用户锁在门外。
@@ -76,6 +93,16 @@ pub struct SettingsFile {
     /// 双重验证（auth_mode）：挑战过后再弹窗，同意才 `Welcome`。
     #[serde(default)]
     pub auth_dual: bool,
+    /// Recently connected partner devices (newest first, capped at [`MAX_RECENT_DEVICES`]).
+    #[serde(default)]
+    pub recent_devices: Vec<RecentDevice>,
+    /// Whether the controlled-side top overlay bar remains visible after the
+    /// mandatory 3-second intro banner.
+    #[serde(default = "default_true")]
+    pub overlay_show: bool,
+    /// Last user-dragged position of the controlled-side overlay bar.
+    #[serde(default)]
+    pub overlay_pos: Option<crate::overlay::SavedOverlayPos>,
 }
 
 impl Default for SettingsFile {
@@ -89,8 +116,323 @@ impl Default for SettingsFile {
             auth_code: true,
             auth_prompt: true,
             auth_dual: false,
+            recent_devices: Vec::new(),
+            overlay_show: true,
+            overlay_pos: None,
         }
     }
+}
+
+impl SettingsFile {
+    /// Records a recently connected device at the front of `recent_devices`,
+    /// deduplicating by normalized `id` and capping the list at
+    /// [`MAX_RECENT_DEVICES`] (6). Empty IDs are ignored.
+    pub fn record_recent(&mut self, mut device: RecentDevice) {
+        let canonical = normalize_device_id(&device.id);
+        if canonical.is_empty() {
+            return;
+        }
+        device.id = canonical.clone();
+        self.recent_devices
+            .retain(|existing| normalize_device_id(&existing.id) != canonical);
+        self.recent_devices.insert(0, device);
+        self.recent_devices.truncate(MAX_RECENT_DEVICES);
+    }
+}
+
+/// Normalizes a device identifier: 9-digit short IDs with spaces or hyphens
+/// collapse to 9 contiguous digits; other identifiers are trimmed.
+fn normalize_device_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(digits) = parse_standalone_nine_digits(trimmed) {
+        return digits;
+    }
+    trimmed.to_string()
+}
+
+/// Parses pasted clipboard or share text into `(target_id, optional_code)`.
+///
+/// Recognizes:
+/// - `YQ1.<base64>` connection tickets (standalone or embedded in prose)
+/// - 9-digit short IDs with optional spaces or hyphens (`123 456 789`, `123456789`, `123-456-789`)
+/// - Chinese and English share blocks such as:
+///   - `本设备ID：123 456 789\n本设备验证码：ABCD1234`
+///   - `ID：123 456 789，验证码：ABCD1234`
+///   - `Device ID: 123 456 789, Code: ABCD1234`
+pub fn parse_share_text(raw: &str) -> Option<(String, Option<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Connection ticket (`YQ1.<base64url>`).
+    if let Some(ticket) = extract_ticket_token(trimmed) {
+        return Some((ticket, None));
+    }
+
+    // 2. Plain 9-digit ID (spaced, hyphenated, or contiguous).
+    if let Some(digits) = parse_standalone_nine_digits(trimmed) {
+        return Some((digits, None));
+    }
+
+    // 3. Structured Chinese / English share text.
+    // ASCII lowercasing preserves UTF-8 byte offsets 1:1, allowing us to match
+    // labels in `lower` while slicing case-sensitive codes directly from `trimmed`.
+    let lower = trimmed.to_ascii_lowercase();
+
+    let id_labels = [
+        "本设备id",
+        "设备id",
+        "伙伴id",
+        "device id",
+        "partner id",
+        "识别码",
+        "id",
+    ];
+    let code_labels = [
+        "本设备验证码",
+        "临时验证码",
+        "访问密码",
+        "验证码",
+        "密码",
+        "verification code",
+        "access code",
+        "password",
+        "code",
+        "pass",
+        "pin",
+    ];
+
+    let code_match = find_labeled_value(trimmed, &lower, &code_labels, |value| {
+        extract_code_value(value, &id_labels)
+    });
+    let code = code_match.as_ref().map(|(_, value)| value.clone());
+
+    let id = find_labeled_value(trimmed, &lower, &id_labels, extract_leading_nine_digits)
+        .map(|(_, digits)| digits)
+        .or_else(|| {
+            // If a code label was present without an explicit ID label (e.g.
+            // "123 456 789\n验证码：ABCD1234"), search before the code label.
+            let (code_label_pos, _) = code_match.as_ref()?;
+            find_embedded_nine_digits(&trimmed[..*code_label_pos])
+        })?;
+
+    Some((id, code))
+}
+
+fn extract_ticket_token(text: &str) -> Option<String> {
+    let prefix = crate::ticket::TICKET_PREFIX;
+    let start = text.find(prefix)?;
+    let rest = &text[start + prefix.len()..];
+    let body_len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
+        .count();
+    if body_len == 0 {
+        return None;
+    }
+    Some(text[start..start + prefix.len() + body_len].to_string())
+}
+
+fn parse_standalone_nine_digits(text: &str) -> Option<String> {
+    let trimmed = text.trim_matches([' ', '\t']);
+    if trimmed.starts_with('-') || trimmed.ends_with('-') {
+        return None;
+    }
+    let mut digits = String::with_capacity(9);
+    for ch in trimmed.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+            if digits.len() > 9 {
+                return None;
+            }
+        } else if ch == ' ' || ch == '\t' || ch == '-' {
+            continue;
+        } else {
+            return None;
+        }
+    }
+    (digits.len() == 9).then_some(digits)
+}
+
+fn is_ascii_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn label_requires_colon(label: &str) -> bool {
+    matches!(label, "id" | "code" | "pass" | "pin")
+}
+
+/// Finds the earliest matching label in `lower` followed by an accepted
+/// separator whose value passes `extract`, returning `(label_start_byte, value)`.
+fn find_labeled_value<'a, T>(
+    original: &'a str,
+    lower: &str,
+    labels: &[&str],
+    extract: impl Fn(&'a str) -> Option<T>,
+) -> Option<(usize, T)> {
+    let bytes = lower.as_bytes();
+    let mut best: Option<(usize, usize, T)> = None;
+
+    for &label in labels {
+        let require_colon = label_requires_colon(label);
+        let mut search_from = 0;
+        while let Some(rel) = lower[search_from..].find(label) {
+            let start = search_from + rel;
+            let end = start + label.len();
+            search_from = end;
+
+            // Prevent ASCII labels like "id" or "pin" from matching inside
+            // words or snake_case identifiers (`user_id`, `error_code`).
+            let label_starts_ascii = label
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic);
+            let label_ends_ascii = label.as_bytes().last().is_some_and(u8::is_ascii_alphabetic);
+            if label_starts_ascii && start > 0 && is_ascii_word_byte(bytes[start - 1]) {
+                continue;
+            }
+            if label_ends_ascii && end < bytes.len() && is_ascii_word_byte(bytes[end]) {
+                continue;
+            }
+
+            let after = &original[end..];
+            let Some(val_offset) = skip_label_separator(after, require_colon) else {
+                continue;
+            };
+            let value_slice = &after[val_offset..];
+            let Some(extracted) = extract(value_slice) else {
+                continue;
+            };
+            let replace = match &best {
+                None => true,
+                Some((best_start, best_len, _)) => {
+                    start < *best_start || (start == *best_start && label.len() > *best_len)
+                }
+            };
+            if replace {
+                best = Some((start, label.len(), extracted));
+            }
+            break;
+        }
+    }
+
+    best.map(|(start, _, value)| (start, value))
+}
+
+/// Skips horizontal spaces and an optional `:` / `：` separator after a label.
+/// When `require_colon` is `true`, a colon separator is mandatory; otherwise
+/// either a colon or at least one horizontal whitespace char is accepted.
+fn skip_label_separator(s: &str, require_colon: bool) -> Option<usize> {
+    let mut idx = 0;
+    let mut saw_space = false;
+    for ch in s.chars() {
+        if ch == ' ' || ch == '\t' {
+            idx += ch.len_utf8();
+            saw_space = true;
+        } else if ch == ':' || ch == '：' {
+            idx += ch.len_utf8();
+            // Skip any spaces immediately following the colon.
+            for ws in s[idx..].chars() {
+                if ws == ' ' || ws == '\t' {
+                    idx += ws.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            return Some(idx);
+        } else {
+            break;
+        }
+    }
+    (!require_colon && saw_space).then_some(idx)
+}
+
+/// Reads a standalone 9-digit ID (with optional spaces or `-` inside) from the
+/// start of `s`, rejecting 10+ digit numbers, hyphenated 12-digit numbers,
+/// dotted IP-like numbers, and timestamps (`[2026-12-23 1:30:00]`).
+fn extract_leading_nine_digits(s: &str) -> Option<String> {
+    let mut digits = String::with_capacity(9);
+    let mut chars = s.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+            chars.next();
+            if digits.len() == 9 {
+                break;
+            }
+        } else if (ch == ' ' || ch == '\t' || ch == '-') && !digits.is_empty() {
+            chars.next();
+        } else {
+            return None;
+        }
+    }
+    if digits.len() != 9 {
+        return None;
+    }
+    // Reject if skipping horizontal spaces / `-` immediately encounters an
+    // ASCII digit, `.`, or `:`.
+    while let Some(&next) = chars.peek() {
+        if next == ' ' || next == '\t' || next == '-' {
+            chars.next();
+        } else {
+            if next.is_ascii_digit() || next == '.' || next == ':' {
+                return None;
+            }
+            break;
+        }
+    }
+    Some(digits)
+}
+
+/// Returns `true` when `prefix` ends inside a numeric sequence, dotted IP,
+/// timestamp, or hyphen/space-grouped longer digit run (e.g. `123-456-789-012`).
+fn has_numeric_left_context(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    let Some(&last) = bytes.last() else {
+        return false;
+    };
+    if last.is_ascii_digit() || last == b'.' || last == b':' {
+        return true;
+    }
+    let trimmed = prefix.trim_end_matches([' ', '\t', '-']);
+    trimmed.as_bytes().last().is_some_and(u8::is_ascii_digit)
+}
+
+/// Scans `s` for an embedded standalone 9-digit ID.
+fn find_embedded_nine_digits(s: &str) -> Option<String> {
+    for (idx, ch) in s.char_indices() {
+        if !ch.is_ascii_digit() {
+            continue;
+        }
+        if idx > 0 && has_numeric_left_context(&s[..idx]) {
+            continue;
+        }
+        if let Some(digits) = extract_leading_nine_digits(&s[idx..]) {
+            return Some(digits);
+        }
+    }
+    None
+}
+
+/// Extracts a labeled verification code / fixed password value up to the end
+/// of the line (stopping before any subsequent ID label on the same line),
+/// preserving internal spaces and punctuation.
+fn extract_code_value(s: &str, id_labels: &[&str]) -> Option<String> {
+    let line = s.split(['\r', '\n']).next().unwrap_or(s);
+    let line_lower = line.to_ascii_lowercase();
+    let raw = if let Some((id_pos, _)) =
+        find_labeled_value(line, &line_lower, id_labels, extract_leading_nine_digits)
+    {
+        let before = line[..id_pos].trim_end();
+        before
+            .strip_suffix([',', '，', ';', '；', '、', '|'])
+            .unwrap_or(before)
+            .trim()
+    } else {
+        line.trim()
+    };
+    (!raw.is_empty()).then(|| raw.to_string())
 }
 
 /// The store over `settings.json`; a missing file reads as
@@ -288,15 +630,26 @@ impl AuthStateFile {
             .map(|(key, entry)| (key.clone(), entry.clone()))
             .collect();
         if kept.len() > AUTH_STATE_MAX_ENTRIES {
-            // Expired ones are gone already; drop the oldest, a stable
-            // order by (first failure, key).
-            let mut by_age: Vec<(u64, String)> = kept
+            // Never let unlocked entries evict a live lockout: sort unlocked
+            // entries before locked ones (`is_locked == false < true`), then
+            // for locked entries evict the shortest lockout (`locked_until_unix_ms`
+            // ascending, tie-breaking by oldest `first_unix_ms`), and for
+            // unlocked entries evict oldest `first_unix_ms` first.
+            let mut by_priority: Vec<(bool, u64, u64, String)> = kept
                 .iter()
-                .map(|(key, entry)| (entry.first_unix_ms, key.clone()))
+                .map(|(key, entry)| {
+                    let is_locked = now < entry.locked_until_unix_ms;
+                    let primary = if is_locked {
+                        entry.locked_until_unix_ms
+                    } else {
+                        entry.first_unix_ms
+                    };
+                    (is_locked, primary, entry.first_unix_ms, key.clone())
+                })
                 .collect();
-            by_age.sort_unstable();
-            by_age.truncate(kept.len() - AUTH_STATE_MAX_ENTRIES);
-            for (_, key) in by_age {
+            by_priority.sort_unstable();
+            by_priority.truncate(kept.len() - AUTH_STATE_MAX_ENTRIES);
+            for (_, _, _, key) in by_priority {
                 kept.remove(&key);
             }
         }
@@ -344,6 +697,24 @@ mod tests {
             auth_code: false,
             auth_prompt: true,
             auth_dual: true,
+            recent_devices: vec![RecentDevice {
+                id: "123456789".to_string(),
+                name: "studio-pc".to_string(),
+                platform: "windows".to_string(),
+                last_connected_unix_ms: 1_700_000_000_000,
+            }],
+            overlay_show: false,
+            overlay_pos: Some(crate::overlay::SavedOverlayPos {
+                cx: 1712,
+                y: 4,
+                side: crate::overlay::OverlaySide::Center,
+                display: crate::overlay::Rect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1040,
+                },
+            }),
         };
         settings.save(&file)?;
         assert_eq!(settings.load()?, file);
@@ -685,6 +1056,242 @@ mod tests {
         let loaded = auth.load()?;
         assert_eq!(loaded.len(), 1_020);
         assert!(loaded.keys().all(|key| key.starts_with("live-")));
+        Ok(())
+    }
+
+    #[test]
+    fn a_live_lockout_survives_an_unlocked_flood() -> Result<(), SettingsError> {
+        let dir = tempdir().unwrap();
+        let auth = AuthStateFile::open(dir.path())?;
+        let now = now_unix_ms();
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "locked-attacker".into(),
+            FailureEntry {
+                count: 5,
+                first_unix_ms: now.saturating_sub(50_000),
+                locked_until_unix_ms: now + 300_000,
+            },
+        );
+        for i in 0..(AUTH_STATE_MAX_ENTRIES as u64 + 20) {
+            entries.insert(
+                format!("flood-{i:04}"),
+                FailureEntry {
+                    count: 1,
+                    first_unix_ms: now.saturating_sub(1_000) + i,
+                    locked_until_unix_ms: 0,
+                },
+            );
+        }
+        auth.save(&entries)?;
+        let loaded = auth.load()?;
+        assert!(
+            loaded.contains_key("locked-attacker"),
+            "an active lockout must never be evicted by newer unlocked entries"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_settings_json_defaults_new_fields() -> Result<(), SettingsError> {
+        let dir = tempdir().unwrap();
+        let legacy_json = r#"{
+            "server_url": "https://dir.example.com",
+            "registration_code": "reg",
+            "device_alias": "old-pc",
+            "short_id": "293874622",
+            "lan_discovery": true
+        }"#;
+        std::fs::write(dir.path().join("settings.json"), legacy_json).unwrap();
+        let loaded = SettingsStore::open(dir.path())?.load()?;
+        assert!(loaded.recent_devices.is_empty());
+        assert!(loaded.overlay_show);
+        assert_eq!(loaded.overlay_pos, None);
+        assert!(loaded.auth_code);
+        assert!(loaded.auth_prompt);
+        assert!(!loaded.auth_dual);
+        Ok(())
+    }
+
+    #[test]
+    fn record_recent_dedups_orders_newest_first_and_caps_at_six() {
+        let mut settings = SettingsFile::default();
+        for i in 1..=8u64 {
+            settings.record_recent(RecentDevice {
+                id: format!("100 000 00{i}"),
+                name: format!("PC-{i}"),
+                platform: "windows".into(),
+                last_connected_unix_ms: i * 1_000,
+            });
+        }
+        assert_eq!(settings.recent_devices.len(), MAX_RECENT_DEVICES);
+        assert_eq!(settings.recent_devices[0].id, "100000008");
+        assert_eq!(settings.recent_devices[5].id, "100000003");
+
+        // Reconnecting an older device promotes it to index 0 without duplicating.
+        settings.record_recent(RecentDevice {
+            id: "100000005".into(),
+            name: "PC-5-renamed".into(),
+            platform: "windows".into(),
+            last_connected_unix_ms: 99_000,
+        });
+        assert_eq!(settings.recent_devices.len(), MAX_RECENT_DEVICES);
+        assert_eq!(settings.recent_devices[0].id, "100000005");
+        assert_eq!(settings.recent_devices[0].name, "PC-5-renamed");
+        assert_eq!(
+            settings
+                .recent_devices
+                .iter()
+                .filter(|d| d.id == "100000005")
+                .count(),
+            1
+        );
+
+        // Blank IDs are ignored.
+        settings.record_recent(RecentDevice {
+            id: "   ".into(),
+            name: "blank".into(),
+            platform: "windows".into(),
+            last_connected_unix_ms: 100_000,
+        });
+        assert_eq!(settings.recent_devices.len(), MAX_RECENT_DEVICES);
+    }
+
+    #[test]
+    fn parse_share_text_handles_tickets_ids_and_share_blocks() {
+        // Tickets (standalone and embedded).
+        assert_eq!(
+            parse_share_text("  YQ1.abcDEF_123-456  "),
+            Some(("YQ1.abcDEF_123-456".into(), None))
+        );
+        assert_eq!(
+            parse_share_text("连接票据：YQ1.xyz789_01\n有效期10分钟"),
+            Some(("YQ1.xyz789_01".into(), None))
+        );
+
+        // Standalone 9-digit IDs.
+        assert_eq!(
+            parse_share_text("123456789"),
+            Some(("123456789".into(), None))
+        );
+        assert_eq!(
+            parse_share_text("123 456 789"),
+            Some(("123456789".into(), None))
+        );
+        assert_eq!(
+            parse_share_text("123-456-789"),
+            Some(("123456789".into(), None))
+        );
+
+        // Chinese multiline and inline share blocks.
+        assert_eq!(
+            parse_share_text("本设备ID：123 456 789\n本设备验证码：ABCD1234"),
+            Some(("123456789".into(), Some("ABCD1234".into())))
+        );
+        assert_eq!(
+            parse_share_text("ID：987 654 321，验证码：Xy98Zk12"),
+            Some(("987654321".into(), Some("Xy98Zk12".into())))
+        );
+        assert_eq!(
+            parse_share_text("验证码：Pass1234，本设备ID：111 222 333"),
+            Some(("111222333".into(), Some("Pass1234".into())))
+        );
+        assert_eq!(
+            parse_share_text("本设备ID：123 456 789\n本设备验证码："),
+            Some(("123456789".into(), None))
+        );
+
+        // English share blocks.
+        assert_eq!(
+            parse_share_text("Device ID: 123 456 789\nCode: aB34cD56"),
+            Some(("123456789".into(), Some("aB34cD56".into())))
+        );
+        assert_eq!(
+            parse_share_text("ID: 555-666-777, Password: MySecret!"),
+            Some(("555666777".into(), Some("MySecret!".into())))
+        );
+
+        // Unlabeled ID followed by labeled code.
+        assert_eq!(
+            parse_share_text("123 456 789\n验证码：QWER5678"),
+            Some(("123456789".into(), Some("QWER5678".into())))
+        );
+
+        // Rejects non-matching inputs.
+        assert_eq!(parse_share_text(""), None);
+        assert_eq!(parse_share_text("hello world"), None);
+        assert_eq!(parse_share_text("12345"), None);
+        assert_eq!(parse_share_text("1234567890"), None);
+        assert_eq!(parse_share_text("192.168.1.10"), None);
+        assert_eq!(parse_share_text("YQ1."), None);
+
+        // Hardened regressions: timestamps, 12-digit hyphenated runs,
+        // multiline/leading/trailing-hyphen standalone IDs, snake_case labels,
+        // short English words without colons, continuing scan on bad candidate,
+        // and fixed passwords containing spaces & punctuation.
+        assert_eq!(
+            parse_share_text("[2026-12-23 1:30:00] error code: 500"),
+            None
+        );
+        assert_eq!(parse_share_text("123-456-789-012"), None);
+        assert_eq!(parse_share_text("123-456-789-012\nCode: 500"), None);
+        assert_eq!(parse_share_text("-123-456-789"), None);
+        assert_eq!(parse_share_text("123-456-789-"), None);
+        assert_eq!(parse_share_text("123\n456\n789"), None);
+        assert_eq!(parse_share_text("123 456\r\n789"), None);
+        assert_eq!(parse_share_text("user_id: 123 456 789"), None);
+        assert_eq!(parse_share_text("id 123 456 789"), None);
+        assert_eq!(
+            parse_share_text("ID: invalid-value\nID: 123 456 789\nCode:   \nCode: ABCD1234"),
+            Some(("123456789".into(), Some("ABCD1234".into())))
+        );
+        assert_eq!(
+            parse_share_text("本设备ID：123 456 789\n访问密码：my pass, with ! & spaces"),
+            Some(("123456789".into(), Some("my pass, with ! & spaces".into())))
+        );
+        assert_eq!(
+            parse_share_text("Password: my pass 123, Device ID: 123 456 789"),
+            Some(("123456789".into(), Some("my pass 123".into())))
+        );
+    }
+
+    #[test]
+    fn trimming_over_cap_locked_entries_evicts_shortest_lockout_first() -> Result<(), SettingsError>
+    {
+        let dir = tempdir().unwrap();
+        let auth = AuthStateFile::open(dir.path())?;
+        let now = now_unix_ms();
+        let mut entries = BTreeMap::new();
+        // Oldest first_unix_ms, but longest lockout: must survive trimming.
+        entries.insert(
+            "long-lockout".into(),
+            FailureEntry {
+                count: 5,
+                first_unix_ms: now.saturating_sub(100_000),
+                locked_until_unix_ms: now + 600_000,
+            },
+        );
+        for i in 0..(AUTH_STATE_MAX_ENTRIES as u64 + 5) {
+            entries.insert(
+                format!("short-{i:04}"),
+                FailureEntry {
+                    count: 5,
+                    first_unix_ms: now + i,
+                    locked_until_unix_ms: now + 30_000 + i,
+                },
+            );
+        }
+        auth.save(&entries)?;
+        let loaded = auth.load()?;
+        assert_eq!(loaded.len(), AUTH_STATE_MAX_ENTRIES);
+        assert!(
+            loaded.contains_key("long-lockout"),
+            "longer lockout must survive when shorter lockouts are trimmed"
+        );
+        assert!(
+            !loaded.contains_key("short-0000"),
+            "shortest lockout must be evicted first"
+        );
         Ok(())
     }
 }

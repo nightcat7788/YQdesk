@@ -37,6 +37,10 @@ pub(super) async fn uni_dispatcher(
     .await
 }
 
+/// Max concurrent background clipboard body readers so slow or malicious
+/// clipboard streams cannot accumulate unbounded tasks.
+const MAX_INFLIGHT_CLIPBOARDS: usize = 16;
+
 /// [`uni_dispatcher`] with both read bounds injectable (tests use short
 /// ones), in the file's `_within` style.
 #[allow(clippy::too_many_arguments)]
@@ -50,6 +54,7 @@ pub(super) async fn uni_dispatcher_within(
     header_timeout: Duration,
     clipboard_timeout: Duration,
 ) {
+    let clipboard_slots = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_CLIPBOARDS));
     loop {
         let mut recv = match conn.accept_uni().await {
             Ok(recv) => recv,
@@ -97,8 +102,18 @@ pub(super) async fn uni_dispatcher_within(
                 let _ = recv.stop(0u32.into());
                 continue;
             }
-            if frame_tx.send(FrameStream { header, recv }).await.is_err() {
-                return;
+            match tokio::time::timeout(header_timeout, frame_tx.send(FrameStream { header, recv }))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    let mut stream = e.0;
+                    let _ = stream.recv.stop(0u32.into());
+                    return;
+                }
+                Err(_) => {
+                    warn!("video frame queue stayed full past header timeout; dropping stream");
+                }
             }
         } else if kind[0] == StreamKind::VideoShard as u8 {
             let mut frame_bytes = [0u8; FRAME_HEADER_LEN];
@@ -148,16 +163,31 @@ pub(super) async fn uni_dispatcher_within(
                 let _ = recv.stop(0u32.into());
                 continue;
             }
-            if shard_tx
-                .send(ShardStream { frame, shard, recv })
-                .await
-                .is_err()
+            match tokio::time::timeout(
+                header_timeout,
+                shard_tx.send(ShardStream { frame, shard, recv }),
+            )
+            .await
             {
-                return;
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    let mut stream = e.0;
+                    let _ = stream.recv.stop(0u32.into());
+                    return;
+                }
+                Err(_) => {
+                    warn!("video shard queue stayed full past header timeout; dropping stream");
+                }
             }
         } else if kind[0] == StreamKind::Clipboard as u8 {
+            let Ok(permit) = Arc::clone(&clipboard_slots).try_acquire_owned() else {
+                warn!("too many in-flight clipboard streams; stopping excess stream");
+                let _ = recv.stop(0u32.into());
+                continue;
+            };
             let clipboard_tx = clipboard_tx.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 match tokio::time::timeout(clipboard_timeout, read_clipboard(&mut recv)).await {
                     Ok(Ok(msg)) => match clipboard_tx.try_send(msg) {
                         Ok(()) => {}

@@ -253,6 +253,7 @@ pub struct SenderSnapshot {
     /// counted like a bound drop, never a consecutive failure.
     pub stopped_writes: u64,
     pub last_seq_sent: u64,
+    pub written_frames: u64,
     pub keyframes: u64,
     /// `KeyframeRequest`s the keyframe task applied; the receiver asks for
     /// one every time it loses sync, so this counts that.
@@ -293,6 +294,7 @@ impl Default for SenderSnapshot {
             write_bound_drops: 0,
             stopped_writes: 0,
             last_seq_sent: 0,
+            written_frames: 0,
             keyframes: 0,
             keyframe_requests: 0,
             control: ControlView::default(),
@@ -361,12 +363,10 @@ struct Pipeline {
     /// Capability flags read once from the encoder before spawning its thread.
     caps_intra_refresh: AtomicBool,
     /// Recovery P-frame holding state (plan 3A Task 7).
-    requested_key_seq: AtomicU64,
     hold_ps: AtomicU64,
     hold_deadline_ns: AtomicU64,
     hold_episode_held: AtomicU64,
     stream_report_seen: AtomicBool,
-    stream_last_keyframe_seq: AtomicU64,
     held_frames: AtomicU64,
     recovery_episodes: AtomicU32,
     recovery_active: AtomicBool,
@@ -471,6 +471,7 @@ pub fn run_sender<C: Capture + 'static, E: Encoder + 'static>(
         write_bound_drops: 0,
         stopped_writes: 0,
         last_seq_sent: 0,
+        written_frames: 0,
         keyframes: 0,
         keyframe_requests: 0,
         control: ControlView::default(),
@@ -518,12 +519,10 @@ pub fn run_sender<C: Capture + 'static, E: Encoder + 'static>(
         rebuild_answer: Mutex::new(None),
         intra_refresh_request: Mutex::new(None),
         caps_intra_refresh: AtomicBool::new(enc_caps.intra_refresh),
-        requested_key_seq: AtomicU64::new(u64::MAX),
         hold_ps: AtomicU64::new(u64::MAX),
         hold_deadline_ns: AtomicU64::new(0),
         hold_episode_held: AtomicU64::new(0),
         stream_report_seen: AtomicBool::new(false),
-        stream_last_keyframe_seq: AtomicU64::new(0),
         held_frames: AtomicU64::new(0),
         recovery_episodes: AtomicU32::new(0),
         recovery_active: AtomicBool::new(false),
@@ -940,7 +939,7 @@ async fn writer_task(
     session: Arc<ControlledSession>,
     pipeline: Arc<Pipeline>,
     fec_cfg: FecConfig,
-    stop_rx: watch::Receiver<bool>,
+    mut stop_rx: watch::Receiver<bool>,
 ) {
     let mut consecutive: u32 = 0;
     let mut last_error: Option<String> = None;
@@ -948,34 +947,9 @@ async fn writer_task(
         if *stop_rx.borrow() {
             return;
         }
-        // `LatestSlot::take` waits on a condvar: keep it off the async worker.
-        let taken = {
-            let slot = Arc::clone(&pipeline.encoded);
-            let stop = stop_rx.clone();
-            tokio::task::spawn_blocking(move || {
-                loop {
-                    if *stop.borrow() {
-                        return None;
-                    }
-                    if let Some(frame) = slot.take(POLL) {
-                        return Some(frame);
-                    }
-                }
-            })
-            .await
-        };
-        // None: stopping (or the take task was cancelled); stop with it.
-        // Join 失败说明 take 任务 panic 了：这是写单元的异常终止，按
-        // give_up 处理（所有单元停下、join 报出 panic），不能当作
-        // "没有帧，收工"——否则其余单元会继续往没人排空的槽里产帧，
-        // 而 join 还返回 Ok。
-        let frame = match taken {
-            Ok(Some(frame)) => frame,
-            Ok(None) => return,
-            Err(join_err) => {
-                pipeline.give_up(format!("writer take task failed: {join_err}"));
-                return;
-            }
+        let frame = tokio::select! {
+            frame = pipeline.encoded.take_async() => frame,
+            _ = stop_rx.changed() => return,
         };
 
         // Recovery P-frame holding (plan 3A Task 7): after a requested
@@ -1168,9 +1142,6 @@ fn arm_hold_if_requested(pipeline: &Pipeline, header: &FrameHeader) {
         return;
     }
     pipeline
-        .requested_key_seq
-        .store(u64::MAX, Ordering::Relaxed);
-    pipeline
         .hold_ps
         .store(header.seq.saturating_add(1), Ordering::Relaxed);
     pipeline.hold_deadline_ns.store(
@@ -1345,7 +1316,6 @@ async fn stats_task(
                         pipeline.stream_completed_bytes.store(sr.completed_bytes, Ordering::Relaxed);
                         pipeline.stream_late_starved.store(sr.late_starved, Ordering::Relaxed);
                         pipeline.stream_parity_bytes.store(sr.parity_bytes, Ordering::Relaxed);
-                        pipeline.stream_last_keyframe_seq.store(sr.last_keyframe_seq, Ordering::Relaxed);
                         let hold_ps = pipeline.hold_ps.load(Ordering::Relaxed);
                         if hold_ps != u64::MAX && sr.last_keyframe_seq >= hold_ps.saturating_sub(1) {
                             pipeline.hold_ps.store(u64::MAX, Ordering::Relaxed);
@@ -1465,6 +1435,7 @@ async fn stats_task(
             write_bound_drops: pipeline.write_bound_drops.load(Ordering::Relaxed),
             stopped_writes: pipeline.stopped_writes.load(Ordering::Relaxed),
             last_seq_sent: pipeline.last_seq_sent.load(Ordering::Relaxed),
+            written_frames: pipeline.written_frames.load(Ordering::Relaxed),
             keyframes: pipeline.keyframes.load(Ordering::Relaxed),
             keyframe_requests: pipeline.keyframe_requests.load(Ordering::Relaxed),
             control,
@@ -1497,8 +1468,11 @@ async fn keyframe_task(
             Ok(ControlMessage::KeyframeRequest { after_seq }) => {
                 let target = after_seq.saturating_add(1);
                 debug!(after_seq, "the controller asked for a keyframe");
-                pipeline.force_key_from.store(target, Ordering::Relaxed);
-                pipeline.requested_key_seq.store(target, Ordering::Relaxed);
+                // Keep the earliest requested target and never let `u64::MAX`
+                // overwrite and disarm an active keyframe request.
+                if target < u64::MAX {
+                    pipeline.force_key_from.fetch_min(target, Ordering::Relaxed);
+                }
                 pipeline.keyframe_requests.fetch_add(1, Ordering::Relaxed);
             }
             Ok(_) => {}
@@ -1708,12 +1682,15 @@ async fn fec_task(
                                     .filter(|&&at| now_ns.saturating_sub(at) <= WINDOW_NS)
                                     .count() as f32
                             };
-                            (outstanding - fps * rtt_s).max(0.0) as u64
+                            // Account for one RTT plus one 100 ms report interval of
+                            // uncongested in-flight jitter before flagging link backlog.
+                            let in_flight_budget = fps * (rtt_s + 0.10);
+                            (outstanding - in_flight_budget).max(0.0) as u64
                         }
                     }
                 };
-                let _ = starved_delta;
-                let dominated_by_starvation = sr.late_holed.saturating_mul(4) < sr.late_starved;
+                let dominated_by_starvation = starved_delta > late_holed_delta.saturating_mul(4)
+                    && sr.late_holed.saturating_mul(4) < sr.late_starved;
                 if dominated_by_starvation || now_ns < congested_until_ns {
                     // Sender overflow drops or starvation-dominated loss must not raise FEC parity.
                     backlog_frames = backlog_frames.max(3);

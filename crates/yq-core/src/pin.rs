@@ -68,16 +68,11 @@ impl PinStore {
     pub fn remember(&self, label: &str, id: &EndpointId) -> Result<(), PinError> {
         let mut map = read_map(&self.file)?;
         map.insert(label.to_string(), key_value(id)?);
-
-        // Write next to the target and rename over it: every intermediate
-        // state of the file is a complete older version, never a torn write.
-        let mut tmp_name = self.file.clone().into_os_string();
-        tmp_name.push(".tmp");
-        let tmp = PathBuf::from(tmp_name);
         let text = serde_json::to_string(&map).map_err(io_error)?;
-        std::fs::write(&tmp, text).map_err(PinError::Io)?;
-        std::fs::rename(&tmp, &self.file).map_err(PinError::Io)?;
-        Ok(())
+        crate::settings::write_replaced(&self.file, text.as_bytes()).map_err(|e| match e {
+            crate::settings::SettingsError::Io(io) => PinError::Io(io),
+            other => PinError::Io(std::io::Error::other(other.to_string())),
+        })
     }
 
     /// The key stored under `label`, in its JSON string form (`None` when the
@@ -92,6 +87,17 @@ impl PinStore {
 
 /// Reads and parses the pin file; a missing file is an empty table.
 fn read_map(file: &Path) -> Result<Map<String, Value>, PinError> {
+    const MAX_PIN_BYTES: u64 = 8 * 1024 * 1024;
+    let meta = match std::fs::metadata(file) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Map::new()),
+        Err(e) => return Err(PinError::Io(e)),
+    };
+    if meta.len() > MAX_PIN_BYTES {
+        return Err(PinError::Corrupt(format!(
+            "pin file exceeds {MAX_PIN_BYTES} bytes"
+        )));
+    }
     let text = match std::fs::read_to_string(file) {
         Ok(text) => text,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Map::new()),

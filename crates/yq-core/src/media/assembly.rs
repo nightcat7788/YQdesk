@@ -52,6 +52,7 @@ pub enum Deposit {
     Pending {
         first: bool,
         gap_break: Option<u64>,
+        evicted_break: Option<u64>,
         closed: watch::Receiver<bool>,
     },
     /// Exactly one caller wins completion when `present` reaches `k`.
@@ -59,6 +60,7 @@ pub enum Deposit {
         seq: u64,
         first: bool,
         gap_break: Option<u64>,
+        evicted_break: Option<u64>,
         shards: Vec<Option<Vec<u8>>>,
         header: ShardHeader,
         frame: FrameHeader,
@@ -186,13 +188,15 @@ impl FrameSet {
             entry.present += 1;
         }
 
-        let result = if entry.present >= k {
+        let mut result = if entry.present >= k {
             entry.state = FrameOutcome::Completed;
             let _ = entry.closed_tx.send(true);
             let data_present = entry.slots[..k].iter().filter(|s| s.is_some()).count();
             let used_parity = data_present < k;
             let parity_bytes = entry.parity_bytes;
-            let shards = entry.slots.clone();
+            // Move shard buffers out instead of deep-cloning, freeing VRAM/RAM
+            // held inside `self.frames` immediately upon frame completion.
+            let shards = std::mem::take(&mut entry.slots);
             let header = entry.shard.clone();
             let frame_out = entry.frame.clone();
             self.advance_finished(seq);
@@ -200,6 +204,7 @@ impl FrameSet {
                 seq,
                 first,
                 gap_break,
+                evicted_break: None,
                 shards,
                 header,
                 frame: frame_out,
@@ -210,10 +215,17 @@ impl FrameSet {
             Deposit::Pending {
                 first,
                 gap_break,
+                evicted_break: None,
                 closed: entry.closed.clone(),
             }
         };
-        self.evict_overflow();
+        let evicted = self.evict_overflow();
+        match &mut result {
+            Deposit::Ready { evicted_break, .. } | Deposit::Pending { evicted_break, .. } => {
+                *evicted_break = evicted;
+            }
+            Deposit::Finished | Deposit::Refused => {}
+        }
         result
     }
 
@@ -229,6 +241,7 @@ impl FrameSet {
             .min()?;
         let state = self.frames.get_mut(&victim)?;
         state.state = FrameOutcome::Abandoned;
+        state.slots.clear();
         let _ = state.closed_tx.send(true);
         let total = state.shard.total_shards();
         let holed = state.present * 2 >= total;
@@ -240,6 +253,7 @@ impl FrameSet {
     pub fn complete(&mut self, seq: u64, _used_parity: bool) {
         if let Some(state) = self.frames.get_mut(&seq) {
             state.state = FrameOutcome::Completed;
+            state.slots.clear();
             let _ = state.closed_tx.send(true);
         }
         self.advance_finished(seq);
@@ -253,6 +267,9 @@ impl FrameSet {
             return None;
         }
         if let Some(state) = self.frames.get(&seq) {
+            if state.state != FrameOutcome::InProgress {
+                return None;
+            }
             return Some(state.closed.clone());
         }
         while self.pending_closed.len() >= MAX_TRACKED_FRAMES {
@@ -271,6 +288,15 @@ impl FrameSet {
     }
 
     fn advance_finished(&mut self, seq: u64) {
+        // Never jump `finished_up_to` past an older still-in-progress frame
+        // (e.g. a small P-frame finishing ahead of a large keyframe).
+        let has_older_in_progress = self
+            .frames
+            .iter()
+            .any(|(&k, s)| k < seq && s.state == FrameOutcome::InProgress);
+        if has_older_in_progress {
+            return;
+        }
         self.finished_up_to = Some(self.finished_up_to.map_or(seq, |prev| prev.max(seq)));
         let stale: Vec<u64> = self
             .pending_closed
@@ -285,16 +311,22 @@ impl FrameSet {
         }
     }
 
-    fn evict_overflow(&mut self) {
+    fn evict_overflow(&mut self) -> Option<u64> {
+        let mut evicted_in_progress = None;
         while self.frames.len() > MAX_TRACKED_FRAMES {
             let Some(&oldest) = self.frames.keys().min() else {
                 break;
             };
             if let Some(state) = self.frames.remove(&oldest) {
+                if state.state == FrameOutcome::InProgress {
+                    evicted_in_progress =
+                        Some(evicted_in_progress.map_or(oldest, |prev: u64| prev.max(oldest)));
+                }
                 let _ = state.closed_tx.send(true);
                 self.advance_finished(oldest);
             }
         }
+        evicted_in_progress
     }
 }
 
@@ -373,7 +405,7 @@ pub(crate) async fn assembly_task(
         let set_cloned = Arc::clone(&set);
         let pipeline_cloned = Arc::clone(&pipeline);
         let codec_cloned = Arc::clone(&codec);
-        let stop_cloned = stop_rx.clone();
+        let mut stop_cloned = stop_rx.clone();
         tokio::spawn(async move {
             let indices = crate::protocol::shards_on_stripe(
                 stream.shard.total_shards(),
@@ -382,6 +414,10 @@ pub(crate) async fn assembly_task(
             );
             let mut closed_rx = existing_closed;
             for index in indices {
+                if *closed_rx.borrow() || *stop_cloned.borrow() {
+                    let _ = stream.recv.stop(0u32.into());
+                    return;
+                }
                 let len = stream.shard.shard_len(index);
                 let mut buf = vec![0u8; len];
                 let read = tokio::select! {
@@ -390,7 +426,7 @@ pub(crate) async fn assembly_task(
                         let _ = stream.recv.stop(0u32.into());
                         return;
                     }
-                    _ = stop_cloned_changed(&stop_cloned) => {
+                    _ = stop_cloned.changed() => {
                         let _ = stream.recv.stop(0u32.into());
                         return;
                     }
@@ -408,18 +444,23 @@ pub(crate) async fn assembly_task(
                 match deposit {
                     Deposit::Pending {
                         first,
-                        gap_break,
+                        gap_break: _,
+                        evicted_break,
                         closed,
                     } => {
                         if first {
-                            note_first_shard(&pipeline_cloned, seq, gap_break);
+                            note_first_shard(&pipeline_cloned, seq, stream.frame.is_keyframe());
+                        }
+                        if let Some(evicted_seq) = evicted_break {
+                            pipeline_cloned.break_sync(evicted_seq);
                         }
                         closed_rx = closed;
                     }
                     Deposit::Ready {
                         seq,
                         first,
-                        gap_break,
+                        gap_break: _,
+                        evicted_break,
                         mut shards,
                         header,
                         frame,
@@ -427,7 +468,10 @@ pub(crate) async fn assembly_task(
                         used_parity,
                     } => {
                         if first {
-                            note_first_shard(&pipeline_cloned, seq, gap_break);
+                            note_first_shard(&pipeline_cloned, seq, frame.is_keyframe());
+                        }
+                        if let Some(evicted_seq) = evicted_break {
+                            pipeline_cloned.break_sync(evicted_seq);
                         }
                         let _ = stream.recv.stop(0u32.into());
                         let k = header.k as usize;
@@ -442,10 +486,16 @@ pub(crate) async fn assembly_task(
                         .await;
                         let Ok(Ok(shards)) = reconstructed else {
                             warn!(seq, "fec reconstruction failed");
+                            pipeline_cloned.late.fetch_add(1, Ordering::Relaxed);
+                            pipeline_cloned.late_holed.fetch_add(1, Ordering::Relaxed);
+                            pipeline_cloned.break_sync(seq.saturating_sub(1));
                             return;
                         };
                         let Some(payload) = assemble_payload(&header, &frame, &shards) else {
                             warn!(seq, "fec payload failed length verification");
+                            pipeline_cloned.late.fetch_add(1, Ordering::Relaxed);
+                            pipeline_cloned.late_holed.fetch_add(1, Ordering::Relaxed);
+                            pipeline_cloned.break_sync(seq.saturating_sub(1));
                             return;
                         };
                         let payload_len = payload.len() as u64;
@@ -497,20 +547,9 @@ pub(crate) async fn assembly_task(
     }
 }
 
-async fn stop_cloned_changed(rx: &watch::Receiver<bool>) {
-    let mut rx = rx.clone();
-    if *rx.borrow() {
-        return;
-    }
-    let _ = rx.changed().await;
-}
-
-fn note_first_shard(pipeline: &Pipeline, seq: u64, gap_break: Option<u64>) {
+fn note_first_shard(pipeline: &Pipeline, seq: u64, is_keyframe: bool) {
     pipeline.received.fetch_add(1, Ordering::Relaxed);
-    pipeline.last_seq.store(seq, Ordering::Relaxed);
-    if let Some(point) = gap_break {
-        pipeline.break_sync(point);
-    }
+    pipeline.record_accepted_seq(seq, is_keyframe);
 }
 
 fn sweep_overdue(set: &Mutex<FrameSet>, pipeline: &Pipeline) {
@@ -696,5 +735,25 @@ mod tests {
             set.deposit(frame, bad, 0, shards[0].clone()),
             Deposit::Refused
         ));
+    }
+
+    #[test]
+    fn evicting_an_in_progress_frame_reports_evicted_break() {
+        let payload = vec![4u8; 4096];
+        let mut set = FrameSet::new(Duration::from_secs(10), Duration::from_secs(10));
+        let mut evicted = None;
+        for seq in 1..=(MAX_TRACKED_FRAMES as u64 + 1) {
+            let (frame, plan, shards) = make_frame(seq, &payload);
+            let h = plan.header(0, 1, payload.len() as u32);
+            match set.deposit(frame, h.clone(), 0, shards[0][..h.shard_len(0)].to_vec()) {
+                Deposit::Pending { evicted_break, .. } | Deposit::Ready { evicted_break, .. } => {
+                    if evicted_break.is_some() {
+                        evicted = evicted_break;
+                    }
+                }
+                _ => panic!("expected pending or ready deposit"),
+            }
+        }
+        assert_eq!(evicted, Some(1));
     }
 }

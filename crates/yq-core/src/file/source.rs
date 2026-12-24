@@ -132,7 +132,7 @@ pub async fn send_stream_into<E>(
     stream_index: u8,
     start_offset: u64,
     mut paused: watch::Receiver<bool>,
-    cancelled: watch::Receiver<bool>,
+    mut cancelled: watch::Receiver<bool>,
     mut emit: E,
 ) -> io::Result<u64>
 where
@@ -189,7 +189,7 @@ where
             offset += stride;
             continue;
         }
-        wait_while_paused(&mut paused, &cancelled).await?;
+        wait_while_paused(&mut paused, &mut cancelled).await?;
         let want = len as usize;
         file.seek(SeekFrom::Start(offset)).await?;
         file.read_exact(&mut buf[..want]).await?;
@@ -229,7 +229,7 @@ pub async fn send_stream(
 /// treated like a cancellation rather than an unbounded stall.
 async fn wait_while_paused(
     paused: &mut watch::Receiver<bool>,
-    cancelled: &watch::Receiver<bool>,
+    cancelled: &mut watch::Receiver<bool>,
 ) -> io::Result<()> {
     loop {
         if is_cancelled(cancelled) {
@@ -238,8 +238,17 @@ async fn wait_while_paused(
         if !*paused.borrow_and_update() {
             return Ok(());
         }
-        if paused.changed().await.is_err() {
-            return Err(cancelled_error());
+        tokio::select! {
+            changed = paused.changed() => {
+                if changed.is_err() {
+                    return Err(cancelled_error());
+                }
+            }
+            changed = cancelled.changed() => {
+                if changed.is_err() || is_cancelled(cancelled) {
+                    return Err(cancelled_error());
+                }
+            }
         }
     }
 }

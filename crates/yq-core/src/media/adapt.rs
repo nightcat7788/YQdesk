@@ -227,6 +227,7 @@ impl AdaptController {
         } else {
             0
         };
+        self.sync_tier_to_bitrate();
         self.tier_entered_ns = Some(now_ns);
         self.episodes = self.episodes.saturating_add(1);
     }
@@ -279,6 +280,8 @@ impl AdaptController {
             self.stream_report_seen = true;
         }
         // Update capacity & parity EWMAs when a StreamReport has been observed.
+        let mut inst_app_limited = false;
+        let mut inst_delivering_all = false;
         if self.stream_report_seen {
             let d_bytes = report.completed_bytes.saturating_sub(prev.completed_bytes);
             let d_written = report.written_bytes.saturating_sub(prev.written_bytes);
@@ -286,6 +289,10 @@ impl AdaptController {
             let sample_kbps = (d_bytes as f32 * 8.0) / (dt_s * 1000.0);
             let offered_kbps = (d_written as f32 * 8.0) / (dt_s * 1000.0);
             let parity_kbps = (d_parity as f32 * 8.0) / (dt_s * 1000.0);
+            inst_delivering_all =
+                offered_kbps == 0.0 || sample_kbps >= offered_kbps * APP_LIMITED_RATIO;
+            inst_app_limited =
+                offered_kbps < (self.bitrate_kbps as f32) * 0.75 && inst_delivering_all;
             self.capacity_reports = self.capacity_reports.saturating_add(1);
             let cap = match self.capacity_ewma_kbps {
                 None => sample_kbps,
@@ -328,9 +335,11 @@ impl AdaptController {
             self.clean_scale_since_ns = None;
 
             // If we just climbed, retreat one tier and double the wait.
+            let mut retreated_to = None;
             if let Some((from_tier, climbed_at)) = self.last_climb_from.take()
                 && report.now_ns.saturating_sub(climbed_at) <= CLIMB_FAIL_WAIT_MAX_NS
             {
+                retreated_to = Some(from_tier);
                 self.tier = from_tier;
                 self.climb_wait_ns =
                     (self.climb_wait_ns * 2).clamp(CLIMB_FAIL_WAIT_NS, CLIMB_FAIL_WAIT_MAX_NS);
@@ -370,6 +379,10 @@ impl AdaptController {
             };
             self.raw_target_kbps = raw_target.min(self.constructed_kbps);
             self.bitrate_kbps = self.raw_target_kbps.max(MIN_TARGET_KBPS);
+            self.sync_tier_to_bitrate();
+            if let Some(from_tier) = retreated_to {
+                self.tier = self.tier.min(from_tier);
+            }
             self.tier_entered_ns = Some(report.now_ns);
             self.fps_cap = if self.bitrate_kbps < FPS_CAP_BELOW_KBPS {
                 LOW_FPS_CAP
@@ -396,17 +409,18 @@ impl AdaptController {
                 let new_scale = self.pick_scale(desired_clamped, self.scale);
                 let shortfall =
                     (self.bitrate_kbps as f32) > (desired_clamped as f32 * REBUILD_ABOVE_RATIO);
-                let app_limited = self.cuts == 0
-                    && (scale_rank(new_scale) > scale_rank(self.scale) || shortfall)
-                    && self
-                        .offered_ewma_kbps
-                        .is_some_and(|off| cap_kbps >= off * APP_LIMITED_RATIO);
+                let ewma_app_limited = self
+                    .offered_ewma_kbps
+                    .is_some_and(|off| cap_kbps >= off * APP_LIMITED_RATIO);
+                let app_limited = (scale_rank(new_scale) > scale_rank(self.scale) || shortfall)
+                    && (ewma_app_limited || inst_app_limited || inst_delivering_all);
                 if (new_scale != self.scale || shortfall) && !app_limited {
                     let since = *self.clean_scale_since_ns.get_or_insert(report.now_ns);
                     if report.now_ns.saturating_sub(since) >= CLEAN_SCALE_HOLD_NS {
                         self.clean_scale_since_ns = None;
                         self.raw_target_kbps = desired_clamped;
                         self.bitrate_kbps = desired_clamped.max(MIN_TARGET_KBPS);
+                        self.sync_tier_to_bitrate();
                         self.scale = new_scale;
                         self.fps_cap = if self.bitrate_kbps < FPS_CAP_BELOW_KBPS {
                             LOW_FPS_CAP
@@ -426,40 +440,103 @@ impl AdaptController {
                 }
             }
 
-            // Climb one tier after holding clean for the current wait duration.
+            // Climb one step or tier after holding clean for the current wait duration.
             let entered = self.tier_entered_ns.unwrap_or(report.now_ns);
             let wait = if self.last_climb_from.is_none() && self.climb_wait_ns > TIER_HOLD_NS {
                 self.climb_wait_ns
             } else {
                 TIER_HOLD_NS
             };
-            if self.tier + 1 < self.tiers.len()
-                && report.now_ns.saturating_sub(entered) >= wait
-                && self.can_climb_to_next()
+            let link_has_headroom = if self.capacity_reports >= FIRST_PUBLISH_REPORTS
+                && let Some(cap_kbps) = self.capacity_ewma_kbps
             {
-                let prev_tier = self.tier;
-                let (old_kbps, _) = self.tiers[prev_tier];
-                self.tier += 1;
-                let (new_kbps, new_fps) = self.tiers[self.tier];
-                let new_kbps = new_kbps.min(self.constructed_kbps);
-                self.bitrate_kbps = new_kbps;
-                self.raw_target_kbps = new_kbps;
-                self.fps_cap = new_fps;
-                self.scale = self.pick_scale(self.raw_target_kbps, self.scale);
-                self.climbs = self.climbs.saturating_add(1);
-                self.tier_entered_ns = Some(report.now_ns);
-                if new_kbps != old_kbps {
-                    self.last_climb_from = Some((prev_tier, report.now_ns));
+                let net_kbps = (cap_kbps - self.parity_ewma_kbps).max(0.0);
+                let desired = (CAPACITY_MARGIN * net_kbps) as u32;
+                let delivering_offered = inst_delivering_all
+                    || self
+                        .offered_ewma_kbps
+                        .is_none_or(|off| cap_kbps >= off * APP_LIMITED_RATIO);
+                delivering_offered || desired > self.bitrate_kbps.saturating_mul(5) / 4
+            } else {
+                true
+            };
+            if report.now_ns.saturating_sub(entered) >= wait && link_has_headroom {
+                if self.scale != ScaleTier::Full {
+                    let next_kbps = self.next_scale_probe_kbps();
+                    let next_scale = self.pick_scale(next_kbps, self.scale);
+                    if next_kbps > self.bitrate_kbps || next_scale != self.scale {
+                        self.raw_target_kbps = next_kbps;
+                        self.bitrate_kbps = next_kbps.max(MIN_TARGET_KBPS);
+                        self.scale = next_scale;
+                        self.fps_cap = if self.bitrate_kbps < FPS_CAP_BELOW_KBPS {
+                            LOW_FPS_CAP
+                        } else {
+                            0
+                        };
+                        self.climbs = self.climbs.saturating_add(1);
+                        self.tier_entered_ns = Some(report.now_ns);
+                        self.last_climb_from = Some((self.tier, report.now_ns));
+                        want_rebuild = true;
+                    }
+                } else if self.bitrate_kbps.saturating_mul(2) < self.tiers[self.tier].0 {
+                    let next_kbps = self
+                        .bitrate_kbps
+                        .saturating_mul(2)
+                        .min(self.tiers[self.tier].0)
+                        .min(self.constructed_kbps);
+                    self.raw_target_kbps = next_kbps;
+                    self.bitrate_kbps = next_kbps.max(MIN_TARGET_KBPS);
+                    self.fps_cap = if self.bitrate_kbps < FPS_CAP_BELOW_KBPS {
+                        LOW_FPS_CAP
+                    } else {
+                        0
+                    };
+                    self.climbs = self.climbs.saturating_add(1);
+                    self.tier_entered_ns = Some(report.now_ns);
+                    self.last_climb_from = Some((self.tier, report.now_ns));
+                    want_rebuild = true;
+                } else if self.tier + 1 < self.tiers.len() && self.can_climb_to_next() {
+                    let prev_tier = self.tier;
+                    let prev_bitrate_kbps = self.bitrate_kbps;
+                    self.tier += 1;
+                    let (new_kbps, new_fps) = self.tiers[self.tier];
+                    let new_kbps = new_kbps.min(self.constructed_kbps);
+                    self.bitrate_kbps = new_kbps;
+                    self.raw_target_kbps = new_kbps;
+                    self.fps_cap = new_fps;
+                    self.scale = self.pick_scale(self.raw_target_kbps, self.scale);
+                    self.climbs = self.climbs.saturating_add(1);
+                    self.tier_entered_ns = Some(report.now_ns);
+                    if new_kbps != prev_bitrate_kbps {
+                        self.last_climb_from = Some((prev_tier, report.now_ns));
+                        want_rebuild = true;
+                    }
+                } else if self.bitrate_kbps < self.constructed_kbps {
+                    let next_kbps = self
+                        .bitrate_kbps
+                        .saturating_mul(2)
+                        .min(self.constructed_kbps);
+                    self.raw_target_kbps = next_kbps;
+                    self.bitrate_kbps = next_kbps.max(MIN_TARGET_KBPS);
+                    self.fps_cap = if self.bitrate_kbps < FPS_CAP_BELOW_KBPS {
+                        LOW_FPS_CAP
+                    } else {
+                        0
+                    };
+                    self.climbs = self.climbs.saturating_add(1);
+                    self.tier_entered_ns = Some(report.now_ns);
+                    self.last_climb_from = Some((self.tier, report.now_ns));
                     want_rebuild = true;
                 }
             }
         }
 
         // Rebuild when scale differs, or after a cut/downscale when the encoder
-        // is still built more than REBUILD_ABOVE_RATIO above the target.
+        // is still built more than REBUILD_ABOVE_RATIO away from the target.
         if (self.scale != self.built_scale)
             || ((self.cuts > 0 || self.scale != ScaleTier::Full)
                 && (self.built_kbps as f32) > (self.bitrate_kbps as f32 * REBUILD_ABOVE_RATIO))
+            || ((self.bitrate_kbps as f32) > (self.built_kbps as f32 * REBUILD_ABOVE_RATIO))
         {
             want_rebuild = true;
         }
@@ -476,6 +553,25 @@ impl AdaptController {
             rebuild,
             scale: self.scale,
         }
+    }
+
+    fn sync_tier_to_bitrate(&mut self) {
+        self.tier = self
+            .tiers
+            .iter()
+            .rposition(|&(kbps, _)| kbps <= self.bitrate_kbps)
+            .unwrap_or(0);
+    }
+
+    fn next_scale_probe_kbps(&self) -> u32 {
+        let threshold_target = match self.scale {
+            ScaleTier::S50 => 500 + SCALE_UP_HYSTERESIS_KBPS,
+            ScaleTier::S66 => 800 + SCALE_UP_HYSTERESIS_KBPS,
+            ScaleTier::S85 => 1200 + SCALE_UP_HYSTERESIS_KBPS,
+            ScaleTier::Full => self.bitrate_kbps,
+        };
+        let step_up = self.bitrate_kbps.saturating_mul(5) / 4;
+        threshold_target.max(step_up).min(self.constructed_kbps)
     }
 
     fn can_climb_to_next(&self) -> bool {
@@ -559,4 +655,116 @@ fn build_tiers(constructed_kbps: u32) -> Vec<(u32, u32)> {
         tiers.push(top);
     }
     tiers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_screen_after_prior_cut_does_not_spiral_to_s50() {
+        let mut ctrl = AdaptController::new(AdaptConfig {
+            bitrate_kbps: 8_000,
+            scaled_rebuild: true,
+        });
+        let mut r = Report {
+            now_ns: 0,
+            rtt_ns: 20_000_000,
+            source_fps: 60,
+            ..Default::default()
+        };
+        let _ = ctrl.step(&r);
+        // Trigger one transient overload cut (`cuts == 1`, staying `Full` at 4000 kbps).
+        r.now_ns += 100_000_000;
+        r.written += 6;
+        r.written_bytes += 100_000;
+        r.received += 4;
+        r.completed_bytes += 70_000;
+        r.late_starved += 2;
+        let _ = ctrl.step(&r);
+        assert_eq!(ctrl.view().cuts, 1);
+        assert_eq!(ctrl.view().scale, ScaleTier::Full);
+        // Now the link is clean and the desktop is static under VBR (~200 kbps
+        // offered and fully received): must stay Full, never spiral to S50.
+        for _ in 0..30 {
+            r.now_ns += 100_000_000;
+            r.written += 6;
+            r.written_bytes += 2_500;
+            r.received = r.written;
+            r.completed_bytes += 2_500;
+            let d = ctrl.step(&r);
+            assert_eq!(
+                d.scale,
+                ScaleTier::Full,
+                "clean static VBR screen after a prior cut must stay Full"
+            );
+        }
+    }
+
+    #[test]
+    fn cut_to_s50_climbs_back_to_full_and_constructed_bitrate_on_clean_link() {
+        let mut ctrl = AdaptController::new(AdaptConfig {
+            bitrate_kbps: 8_000,
+            scaled_rebuild: true,
+        });
+        let mut r = Report {
+            now_ns: 0,
+            rtt_ns: 20_000_000,
+            source_fps: 60,
+            ..Default::default()
+        };
+        let _ = ctrl.step(&r);
+
+        // First let clean startup reach top tier (8000, 0).
+        for _ in 0..25 {
+            r.now_ns += 100_000_000;
+            r.written += 6;
+            r.written_bytes += 100_000;
+            r.received = r.written;
+            r.completed_bytes += 100_000;
+            let _ = ctrl.step(&r);
+        }
+        assert_eq!(ctrl.view().bitrate_kbps, 8_000);
+        assert_eq!(ctrl.view().fps_cap, 0);
+
+        // Severe congestion cuts down to S50 at 500 kbps.
+        for _ in 0..20 {
+            r.now_ns += 100_000_000;
+            r.written += 6;
+            r.written_bytes += 100_000;
+            r.received = r.written.saturating_sub(10);
+            r.completed_bytes += 4_500;
+            r.late_starved += 3;
+            let d = ctrl.step(&r);
+            if d.rebuild {
+                ctrl.on_encoder_answer(r.now_ns, true);
+            }
+        }
+        assert_eq!(ctrl.view().scale, ScaleTier::S50);
+        assert_eq!(ctrl.view().bitrate_kbps, 500);
+        assert_eq!(ctrl.view().tier, 0);
+
+        // Link recovers cleanly: encoder offers its current target bitrate and
+        // the link delivers 100% of offered bytes with zero backlog/starvation.
+        let mut built_kbps = ctrl.view().bitrate_kbps;
+        for _ in 0..400 {
+            r.now_ns += 100_000_000;
+            let bytes = u64::from(built_kbps) * 1_000 / 8 / 10;
+            r.written += 6;
+            r.written_bytes += bytes;
+            r.received = r.written;
+            r.completed_bytes += bytes;
+            let d = ctrl.step(&r);
+            if d.rebuild {
+                built_kbps = d.bitrate_kbps;
+                ctrl.on_encoder_answer(r.now_ns, true);
+            }
+            if d.scale == ScaleTier::Full && d.bitrate_kbps == 8_000 && d.fps_cap == 0 {
+                break;
+            }
+        }
+        assert_eq!(ctrl.view().scale, ScaleTier::Full);
+        assert_eq!(ctrl.view().bitrate_kbps, 8_000);
+        assert_eq!(ctrl.view().fps_cap, 0);
+    }
 }

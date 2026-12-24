@@ -76,7 +76,7 @@
 //! the decoder and presenter objects it owns. This is what makes a panic
 //! unwinding through a dropped handle safe.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -125,9 +125,6 @@ const SYNCED: u64 = u64::MAX - 1;
 const NO_BREAK: u64 = u64::MAX;
 
 /// 下限：任意两条关键帧请求之间至少隔这么久。解码线程卡死时（2 秒
-/// OUTPUT_WAIT）每来一帧都会推进断点，这个下限把重请求压到每秒至多 20 条。
-const KEYFRAME_REQUEST_FLOOR: Duration = Duration::from_millis(50);
-
 /// 重试：还在等同一个断点的关键帧时，隔这么久再要一次——被等的那个关键帧
 /// 本身也可能在途中被挤掉，请求发出后可能石沉大海。
 const KEYFRAME_RETRY: Duration = Duration::from_millis(200);
@@ -140,6 +137,15 @@ const KEYFRAME_RETRY_MAX: Duration = Duration::from_millis(1600);
 /// Five `SenderStats` ticks (100 ms each): if sender stats stop arriving,
 /// the idle-screen freeze suppression expires so a dead link still counts.
 pub const STATS_STALE_NS: u64 = 500_000_000;
+
+/// Maximum out-of-order completed frames held briefly so small P-frames
+/// finishing ahead of a large in-flight keyframe (or a few milliseconds ahead
+/// of an adjacent stream) decode in exact reference order.
+const MAX_REORDER_FRAMES: usize = 32;
+
+/// Upper bound on how long `decode_loop` waits for a missing predecessor
+/// P-frame when `frame_deadline` is configured very large in synthetic tests.
+const MAX_SYNCED_GAP_PATIENCE: Duration = Duration::from_millis(100);
 
 /// Receiver configuration; see [`ReceiverConfig::default`] for the shipped values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,6 +291,9 @@ pub(crate) struct Pipeline {
     pub(crate) complete: Arc<LatestSlot<CompleteFrame>>,
     pub(crate) received: AtomicU64,
     decoded: AtomicU64,
+    /// Out-of-order stale frames dropped by the decode thread (folded with
+    /// [`LatestSlot::evicted`] into `ReceiverReport::dropped_stale`).
+    dropped_stale: AtomicU64,
     /// 解码成功的帧负载字节累计：接收码率按报告周期之间的差值折算成每秒。
     decoded_bytes: AtomicU64,
     pub(crate) late: AtomicU64,
@@ -304,6 +313,9 @@ pub(crate) struct Pipeline {
     last_stats_ns: AtomicU64,
     /// Sequence number of the newest accepted frame header.
     pub(crate) last_seq: AtomicU64,
+    /// Shared highest accepted sequence across both plain video and FEC shard
+    /// streams so `FecMode::Auto` transitions do not trigger spurious sync breaks.
+    accepted_seq: Mutex<Option<u64>>,
     /// Sequence number of the newest frame handed to the presenter.
     last_decoded_seq: AtomicU64,
     /// 解码并呈现成功的关键帧里最新的 seq（`StreamReport.last_keyframe_seq`）。
@@ -363,6 +375,24 @@ impl Pipeline {
         warn!(reason = %why, "receiver pipeline stopping");
         *lock_shared(&self.fatal) = Some(why);
         self.signal_stop();
+    }
+
+    /// Shared sequence tracker across plain video (`accept_task`) and FEC
+    /// shard streams (`assembly_task`): updates `last_seq` and fires
+    /// `break_sync` only on true sequence gaps or a non-keyframe first frame.
+    pub(crate) fn record_accepted_seq(&self, seq: u64, is_keyframe: bool) {
+        let mut guard = lock_shared(&self.accepted_seq);
+        match *guard {
+            Some(prev) if seq > prev.saturating_add(1) => {
+                self.break_sync(prev);
+            }
+            None if !is_keyframe => {
+                self.break_sync(seq.saturating_sub(1));
+            }
+            _ => {}
+        }
+        *guard = Some(guard.map_or(seq, |p| p.max(seq)));
+        self.last_seq.store(guard.unwrap_or(seq), Ordering::Relaxed);
     }
 
     /// Marks the stream out of sync from `after_seq + 1` on. Returns whether
@@ -488,6 +518,7 @@ pub fn run_receiver<D: Decoder + 'static, P: Presenter + 'static>(
         complete: Arc::new(LatestSlot::new(1)),
         received: AtomicU64::new(0),
         decoded: AtomicU64::new(0),
+        dropped_stale: AtomicU64::new(0),
         decoded_bytes: AtomicU64::new(0),
         late: AtomicU64::new(0),
         completed_bytes: AtomicU64::new(0),
@@ -499,6 +530,7 @@ pub fn run_receiver<D: Decoder + 'static, P: Presenter + 'static>(
         sender_silent_since: Mutex::new(None),
         last_stats_ns: AtomicU64::new(0),
         last_seq: AtomicU64::new(0),
+        accepted_seq: Mutex::new(None),
         last_decoded_seq: AtomicU64::new(0),
         last_decoded_keyframe_seq: AtomicU64::new(0),
         // 起步就在等关键帧（NO_BREAK 态）：解码器要过几百毫秒才建好，起步
@@ -529,9 +561,19 @@ pub fn run_receiver<D: Decoder + 'static, P: Presenter + 'static>(
         let pipeline = Arc::clone(&pipeline);
         let stop_rx = stop_rx.clone();
         let session = Arc::clone(&session);
+        let frame_deadline = cfg.frame_deadline;
         std::thread::Builder::new()
             .name("yq-recv-decode".into())
-            .spawn(move || decode_loop(decoder, presenter, session, pipeline, stop_rx))
+            .spawn(move || {
+                decode_loop(
+                    decoder,
+                    presenter,
+                    session,
+                    pipeline,
+                    stop_rx,
+                    frame_deadline,
+                )
+            })
     };
     let decode_thread = match decode_thread {
         Ok(handle) => Some(handle),
@@ -701,7 +743,6 @@ async fn accept_task(
     mut stop_rx: watch::Receiver<bool>,
     cfg: ReceiverConfig,
 ) {
-    let mut last_seq: Option<u64> = None;
     loop {
         // 先读当前值再等变更：watch 的 changed() 只对之后的变化苏醒，
         // 首次停靠之前就已发出的 stop 不能漏掉
@@ -720,21 +761,7 @@ async fn accept_task(
             Ok(Some(stream)) => {
                 let header_ns = monotonic_ns();
                 pipeline.received.fetch_add(1, Ordering::Relaxed);
-                let seq = stream.header.seq;
-                // 序号缺口：中间的帧丢了，要一条关键帧才能重新同步——只记
-                // 断点，请求由 report 任务统一发（R35b）
-                if let Some(prev) = last_seq
-                    && seq > prev + 1
-                {
-                    pipeline.break_sync(prev);
-                }
-                // 流的开头就不是关键帧（首条头且无关键帧标志）：它后面引用的
-                // 关键帧永远等不来——记一个断点，让 report 任务去要一条
-                if last_seq.is_none() && !stream.header.is_keyframe() {
-                    pipeline.break_sync(seq.saturating_sub(1));
-                }
-                last_seq = Some(seq);
-                pipeline.last_seq.store(seq, Ordering::Relaxed);
+                pipeline.record_accepted_seq(stream.header.seq, stream.header.is_keyframe());
                 let read = tokio::spawn(read_task(
                     Arc::clone(&pipeline),
                     stream,
@@ -872,94 +899,216 @@ fn decode_loop<D: Decoder, P: Presenter>(
     session: Arc<ControllerSession>,
     pipeline: Arc<Pipeline>,
     stop_rx: watch::Receiver<bool>,
+    frame_deadline: Duration,
 ) {
+    enum FrontAction {
+        Decode,
+        Drop { count_stale: bool },
+        Wait(Duration),
+    }
+
+    // Wait slightly past `frame_deadline` so `read_task`/`assembly_task`
+    // classifies late frames (`late_holed` vs `late_starved`) or finishes
+    // in-budget QUIC/FEC recovery before `decode_loop` declares a gap break.
+    let gap_patience = frame_deadline
+        .saturating_add(Duration::from_millis(15))
+        .min(MAX_SYNCED_GAP_PATIENCE);
+
     let mut consecutive_decode: u32 = 0;
     let mut consecutive_present: u32 = 0;
+    let mut last_decoded: Option<u64> = None;
+    let mut reorder: BTreeMap<u64, (CompleteFrame, Instant)> = BTreeMap::new();
+    let mut next_wait = POLL;
+
+    let enqueue = |frame: CompleteFrame,
+                   last_decoded: Option<u64>,
+                   reorder: &mut BTreeMap<u64, (CompleteFrame, Instant)>| {
+        let seq = frame.coded.header.seq;
+        let is_keyframe = frame.coded.header.is_keyframe();
+        let sync_now = pipeline.sync_state.load(Ordering::Relaxed);
+        if is_keyframe {
+            if last_decoded.is_some_and(|last| seq <= last) {
+                pipeline.dropped_stale.fetch_add(1, Ordering::Relaxed);
+            } else {
+                reorder.retain(|&k, _| k >= seq);
+                reorder.insert(seq, (frame, Instant::now()));
+            }
+        } else if last_decoded.is_some_and(|last| seq <= last) {
+            pipeline.dropped_stale.fetch_add(1, Ordering::Relaxed);
+        } else if sync_now != SYNCED && sync_now != NO_BREAK && seq <= sync_now.saturating_add(1) {
+            // Pre-break P-frame: skip without counting (protocol awaiting rule).
+        } else {
+            reorder.insert(seq, (frame, Instant::now()));
+            while reorder.len() > MAX_REORDER_FRAMES {
+                if let Some((ev_seq, (ev_frame, _))) = reorder.pop_first()
+                    && !ev_frame.coded.header.is_keyframe()
+                    && sync_now == SYNCED
+                {
+                    pipeline.break_sync(last_decoded.unwrap_or(ev_seq.saturating_sub(1)));
+                }
+            }
+        }
+    };
+
     loop {
         if *stop_rx.borrow() {
             return;
         }
         reclaim_rendered(&session, &mut presenter, &pipeline);
-        let Some(frame) = pipeline.complete.take(POLL) else {
-            continue;
+
+        let incoming = if next_wait.is_zero() {
+            pipeline.complete.try_take()
+        } else {
+            pipeline.complete.take(next_wait)
         };
-        // 等关键帧期间跳过一切非关键帧：既不解码，也不计入任何统计
-        if pipeline.awaiting() && !frame.coded.header.is_keyframe() {
-            continue;
+        if let Some(frame) = incoming {
+            enqueue(frame, last_decoded, &mut reorder);
         }
-        match decoder.decode(&frame.coded) {
-            Ok(texture) => {
-                consecutive_decode = 0;
-                let decode_done_ns = monotonic_ns();
-                // 解码器还在缓冲（例如关键帧前的 P 帧），没有纹理可呈现
-                let Some(texture) = texture else {
+
+        next_wait = POLL;
+        loop {
+            if *stop_rx.borrow() {
+                return;
+            }
+            let Some((&seq, (front, arrived_at))) = reorder.first_key_value() else {
+                break;
+            };
+            let is_keyframe = front.coded.header.is_keyframe();
+            let sync_now = pipeline.sync_state.load(Ordering::Relaxed);
+            let elapsed = arrived_at.elapsed();
+
+            let action = if last_decoded.is_some_and(|last| seq <= last) {
+                FrontAction::Drop { count_stale: true }
+            } else if is_keyframe {
+                FrontAction::Decode
+            } else if sync_now == SYNCED {
+                if last_decoded == Some(seq.saturating_sub(1)) {
+                    FrontAction::Decode
+                } else if elapsed >= gap_patience {
+                    if let Some(last) = last_decoded {
+                        pipeline.break_sync(last);
+                    }
+                    FrontAction::Drop { count_stale: false }
+                } else {
+                    FrontAction::Wait(
+                        POLL.min(gap_patience.saturating_sub(elapsed))
+                            .max(Duration::from_millis(1)),
+                    )
+                }
+            } else if sync_now == NO_BREAK {
+                let hold = Duration::from_secs(1);
+                if elapsed >= hold {
+                    FrontAction::Drop { count_stale: false }
+                } else {
+                    FrontAction::Wait(POLL.min(hold.saturating_sub(elapsed)))
+                }
+            } else {
+                let hold = Duration::from_millis(250);
+                if seq <= sync_now.saturating_add(1) || elapsed >= hold {
+                    FrontAction::Drop { count_stale: false }
+                } else {
+                    FrontAction::Wait(POLL.min(hold.saturating_sub(elapsed)))
+                }
+            };
+
+            match action {
+                FrontAction::Drop { count_stale } => {
+                    reorder.pop_first();
+                    if count_stale {
+                        pipeline.dropped_stale.fetch_add(1, Ordering::Relaxed);
+                    }
                     continue;
-                };
-                match presenter.present(&texture) {
-                    Ok(submitted_ns) => {
-                        consecutive_present = 0;
-                        pipeline.decoded.fetch_add(1, Ordering::Relaxed);
-                        pipeline
-                            .decoded_bytes
-                            .fetch_add(frame.coded.header.payload_len as u64, Ordering::Relaxed);
-                        pipeline
-                            .last_decoded_seq
-                            .store(frame.coded.header.seq, Ordering::Relaxed);
-                        lock_shared(&pipeline.pending).push(FrameTrace {
-                            seq: frame.coded.header.seq,
-                            capture_ns: frame.coded.header.capture_ns,
-                            header_ns: frame.header_ns,
-                            recv_done_ns: frame.recv_done_ns,
-                            decode_done_ns,
-                            submitted_ns,
-                            render_done_ns: None,
-                            glass_to_glass_ns: None,
-                        });
-                        lock_shared(&pipeline.submitted_times).push(submitted_ns);
-                        // 解码成功的关键帧让管线重新同步：resync 与 break_sync
-                        // 在同一个原子上做 compare-exchange——比断点旧的关键帧
-                        //（K 对 K+2 的断点）清不掉，刚落下的断点也不会被在途
-                        // 的清除吞掉。解码成功的序号同时记下：StreamReport 报
-                        // 它，请求的退避见它回头
-                        if frame.coded.header.is_keyframe() {
+                }
+                FrontAction::Wait(wait) => {
+                    next_wait = wait;
+                    break;
+                }
+                FrontAction::Decode => {}
+            }
+
+            let Some((_, (frame, _))) = reorder.pop_first() else {
+                break;
+            };
+            reclaim_rendered(&session, &mut presenter, &pipeline);
+            match decoder.decode(&frame.coded) {
+                Ok(texture) => {
+                    consecutive_decode = 0;
+                    last_decoded = Some(seq);
+                    let decode_done_ns = monotonic_ns();
+                    // 解码器还在缓冲（例如关键帧前的 P 帧），没有纹理可呈现
+                    let Some(texture) = texture else {
+                        continue;
+                    };
+                    match presenter.present(&texture) {
+                        Ok(submitted_ns) => {
+                            consecutive_present = 0;
+                            pipeline.decoded.fetch_add(1, Ordering::Relaxed);
+                            pipeline.decoded_bytes.fetch_add(
+                                frame.coded.header.payload_len as u64,
+                                Ordering::Relaxed,
+                            );
                             pipeline
-                                .last_decoded_keyframe_seq
+                                .last_decoded_seq
                                 .store(frame.coded.header.seq, Ordering::Relaxed);
-                            pipeline.resync(frame.coded.header.seq);
+                            lock_shared(&pipeline.pending).push(FrameTrace {
+                                seq: frame.coded.header.seq,
+                                capture_ns: frame.coded.header.capture_ns,
+                                header_ns: frame.header_ns,
+                                recv_done_ns: frame.recv_done_ns,
+                                decode_done_ns,
+                                submitted_ns,
+                                render_done_ns: None,
+                                glass_to_glass_ns: None,
+                            });
+                            lock_shared(&pipeline.submitted_times).push(submitted_ns);
+                            // 解码成功的关键帧让管线重新同步：resync 与 break_sync
+                            // 在同一个原子上做 compare-exchange——比断点旧的关键帧
+                            //（K 对 K+2 的断点）清不掉，刚落下的断点也不会被在途
+                            // 的清除吞掉。解码成功的序号同时记下：StreamReport 报
+                            // 它，请求的退避见它回头
+                            if frame.coded.header.is_keyframe() {
+                                pipeline
+                                    .last_decoded_keyframe_seq
+                                    .store(frame.coded.header.seq, Ordering::Relaxed);
+                                pipeline.resync(frame.coded.header.seq);
+                            }
+                        }
+                        Err(err) => {
+                            consecutive_present += 1;
+                            warn!(
+                                error = %err,
+                                consecutive = consecutive_present,
+                                seq = frame.coded.header.seq,
+                                "present failed"
+                            );
+                            // 第 30 连败的那次错误就是最后一条错误，直接进 give_up
+                            if consecutive_present >= MAX_CONSECUTIVE_FAILURES {
+                                pipeline.give_up(format!(
+                                    "presenter gave up after {MAX_CONSECUTIVE_FAILURES} consecutive failures; last error: {err}"
+                                ));
+                                return;
+                            }
                         }
                     }
-                    Err(err) => {
-                        consecutive_present += 1;
-                        warn!(
-                            error = %err,
-                            consecutive = consecutive_present,
-                            seq = frame.coded.header.seq,
-                            "present failed"
-                        );
-                        // 第 30 连败的那次错误就是最后一条错误，直接进 give_up
-                        if consecutive_present >= MAX_CONSECUTIVE_FAILURES {
-                            pipeline.give_up(format!(
-                                "presenter gave up after {MAX_CONSECUTIVE_FAILURES} consecutive failures; last error: {err}"
-                            ));
-                            return;
-                        }
+                }
+                Err(err) => {
+                    consecutive_decode += 1;
+                    warn!(
+                        error = %err,
+                        consecutive = consecutive_decode,
+                        seq = frame.coded.header.seq,
+                        "decode failed"
+                    );
+                    if consecutive_decode >= MAX_CONSECUTIVE_FAILURES {
+                        pipeline.give_up(format!(
+                            "decoder gave up after {MAX_CONSECUTIVE_FAILURES} consecutive failures; last error: {err}"
+                        ));
+                        return;
                     }
                 }
             }
-            Err(err) => {
-                consecutive_decode += 1;
-                warn!(
-                    error = %err,
-                    consecutive = consecutive_decode,
-                    seq = frame.coded.header.seq,
-                    "decode failed"
-                );
-                if consecutive_decode >= MAX_CONSECUTIVE_FAILURES {
-                    pipeline.give_up(format!(
-                        "decoder gave up after {MAX_CONSECUTIVE_FAILURES} consecutive failures; last error: {err}"
-                    ));
-                    return;
-                }
+            if let Some(f) = pipeline.complete.try_take() {
+                enqueue(f, last_decoded, &mut reorder);
             }
         }
     }
@@ -1142,7 +1291,10 @@ async fn report_task(
         let report = ReceiverReport {
             received: pipeline.received.load(Ordering::Relaxed),
             decoded: pipeline.decoded.load(Ordering::Relaxed),
-            dropped_stale: pipeline.complete.evicted(),
+            dropped_stale: pipeline
+                .complete
+                .evicted()
+                .saturating_add(pipeline.dropped_stale.load(Ordering::Relaxed)),
             late: pipeline.late.load(Ordering::Relaxed),
             last_decoded_seq: pipeline.last_decoded_seq.load(Ordering::Relaxed),
         };
@@ -1164,8 +1316,9 @@ async fn report_task(
                         g2g.push(glass.max(0) as f64);
                     }
                     if let Some(offset) = offset {
-                        // 负数按 0 计，与玻璃到玻璃的现有处理一致
-                        let stage = trace.recv_done_ns as i64 - trace.capture_ns as i64 + offset;
+                        // 负数按 0 计，i128 防极端/伪造时间戳减法溢出
+                        let stage = i128::from(trace.recv_done_ns) - i128::from(trace.capture_ns)
+                            + i128::from(offset);
                         capture_to_recv.push(stage.max(0) as f64);
                     }
                     // 解码完成减负载收齐：同一时钟上的两个戳
@@ -1305,11 +1458,8 @@ async fn request_keyframes(
     let wanted = state;
     // 从没请求过算“很久以前”：下限和退避都拦不住第一次
     let since = last_request_ns.map(|at| at.elapsed());
-    // 退避对任意两条请求都生效，断点换新也不缩短
+    // 退避对任意两条请求都生效，断点换新也不缩短（retry_interval >= 200 ms）
     if since.is_some_and(|since| since < *retry_interval) {
-        return;
-    }
-    if since.is_some_and(|since| since < KEYFRAME_REQUEST_FLOOR) {
         return;
     }
     *last_request_ns = Some(Instant::now());

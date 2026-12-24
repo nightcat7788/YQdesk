@@ -9,6 +9,7 @@ pub mod discovery;
 pub mod file;
 pub mod input;
 pub mod media;
+pub mod overlay;
 pub mod panel;
 pub mod pin;
 pub mod platform;

@@ -74,7 +74,7 @@ pub async fn run_input(
     // undecodable body is a newer/unknown event and is skipped; an oversized
     // frame is refused (the sender is told to stop) and ends the run; a
     // closed stream is just the controller letting go.
-    tokio::spawn(async move {
+    let stream_task = tokio::spawn(async move {
         loop {
             match read_input(&mut recv).await {
                 Ok(event) => {
@@ -94,8 +94,8 @@ pub async fn run_input(
     });
 
     // Datagram reader: mouse moves arrive lossy and unordered; undecodable
-    // datagrams (unknown marker, wrong length) are dropped. A stop watch and
-    // bounded poll let the task exit promptly when the input stream closes.
+    // datagrams (unknown marker, wrong length) are dropped. `stop_rx` wakes
+    // immediately on shutdown without per-datagram sleep timer churn.
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let conn: Connection = session.connection().clone();
     let datagram_task = tokio::spawn(async move {
@@ -103,7 +103,6 @@ pub async fn run_input(
             let received = tokio::select! {
                 res = conn.read_datagram() => res,
                 _ = stop_rx.changed() => break,
-                _ = tokio::time::sleep(DATAGRAM_POLL) => continue,
             };
             let Ok(bytes) = received else {
                 break;
@@ -154,7 +153,11 @@ pub async fn run_input(
             stats.skipped_stale += 1;
             continue;
         }
-        last_seq = last_seq.max(event.seq);
+        // Teardown sends synthetic `ReleaseAll { seq: u32::MAX }`; do not let
+        // a sentinel sequence latch `last_seq` and block future mouse moves.
+        if event.seq != u32::MAX {
+            last_seq = last_seq.max(event.seq);
+        }
         match injector.inject(&event.kind) {
             Ok(()) => stats.injected += 1,
             Err(e) => {
@@ -177,6 +180,7 @@ pub async fn run_input(
     // nothing left to lift — but the drop path only exists for the cancelled
     // run, and here it is already disarmed.)
     let _ = stop_tx.send(true);
+    stream_task.abort();
     let _ = tokio::time::timeout(DATAGRAM_POLL * 2, datagram_task).await;
     injector.release_now();
     Ok(stats)

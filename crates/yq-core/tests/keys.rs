@@ -1,4 +1,3 @@
-mod common;
 use std::sync::Mutex;
 
 use yq_core::transport::keys::{KeyStoreError, SecretStore, load_or_create};

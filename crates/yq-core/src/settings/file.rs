@@ -11,7 +11,11 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::SettingsError;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Largest file any store will read. Every file these stores write is a few
 /// kilobytes (the failure table is capped at 1024 entries, ruling R-2A-12),
@@ -19,12 +23,13 @@ use super::SettingsError;
 /// pulled into memory.
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Writes `bytes` to `path` through a sibling `.tmp` file: write, flush to
-/// disk, then rename over the target, so the file on disk is always a whole
-/// older or a whole newer version. Every failure removes the `.tmp` again.
+/// Writes `bytes` to `path` through a unique sibling `.tmp` file: write,
+/// flush to disk, then rename over the target, so concurrent writers never
+/// clobber each other's temp file and every failure removes its own `.tmp`.
 pub fn write_replaced(path: &Path, bytes: &[u8]) -> Result<(), SettingsError> {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp_name = path.as_os_str().to_os_string();
-    tmp_name.push(".tmp");
+    tmp_name.push(format!(".tmp.{}.{seq}", std::process::id()));
     let tmp = PathBuf::from(tmp_name);
     let failed = |what: &str, e: std::io::Error| {
         let _ = std::fs::remove_file(&tmp);

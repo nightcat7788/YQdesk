@@ -14,6 +14,7 @@
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -74,16 +75,26 @@ struct Resumable {
     ranges: Vec<(u64, u64)>,
 }
 
+/// Flush the JSON resume sidecar every N chunks (4 MiB at 256 KiB/chunk),
+/// after 50 ms of dirty progress, on completion, and on Drop (disconnect) so
+/// a 16 GiB transfer does not open/rewrite/close the sidecar 65,536 times
+/// while paused/slow transfers stay promptly resumable.
+const SIDECAR_FLUSH_STRIDE: u32 = 16;
+const SIDECAR_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+
 pub struct Sink {
     meta: OfferMeta,
     /// The receive directory; also the parent of the final rename target.
     dir: PathBuf,
     part_path: PathBuf,
     sidecar_path: PathBuf,
-    file: File,
+    file: Option<File>,
     /// Covered ranges, merged, non-overlapping, sorted by start.
     ranges: Vec<(u64, u64)>,
     done: u64,
+    dirty_chunks: u32,
+    sidecar_dirty: bool,
+    last_sidecar_flush: Instant,
 }
 
 impl Sink {
@@ -112,14 +123,20 @@ impl Sink {
                 .create(true)
                 .truncate(false)
                 .open(&resumed.part_path)?;
+            if file.metadata()?.len() > meta.size {
+                file.set_len(meta.size)?;
+            }
             return Ok(Sink {
                 meta: meta.clone(),
                 dir: receive_dir.to_path_buf(),
                 part_path: resumed.part_path,
                 sidecar_path: resumed.sidecar_path,
-                file,
+                file: Some(file),
                 ranges: resumed.ranges,
                 done,
+                dirty_chunks: 0,
+                sidecar_dirty: false,
+                last_sidecar_flush: Instant::now(),
             });
         }
         // Fresh start. A stale part file of the same name from different
@@ -141,10 +158,19 @@ impl Sink {
             dir: receive_dir.to_path_buf(),
             part_path,
             sidecar_path,
-            file,
+            file: Some(file),
             ranges: Vec::new(),
             done: 0,
+            dirty_chunks: 0,
+            sidecar_dirty: false,
+            last_sidecar_flush: Instant::now(),
         })
+    }
+
+    /// Actual on-disk `(part_path, sidecar_path)` owned by this sink (may
+    /// carry an older filename when resumed via content hash).
+    pub(crate) fn artifact_paths(&self) -> (PathBuf, PathBuf) {
+        (self.part_path.clone(), self.sidecar_path.clone())
     }
 
     /// Writes one chunk at its absolute offset. The offset is peer input:
@@ -161,8 +187,12 @@ impl Sink {
         if data.is_empty() {
             return Ok(());
         }
-        self.file.seek(SeekFrom::Start(offset))?;
-        self.file.write_all(data)?;
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| SinkError::Io(std::io::Error::other("sink file already closed")))?;
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(data)?;
         // Count only the bytes this chunk adds (an out-of-order duplicate
         // must not inflate `done`).
         let overlap: u64 = self
@@ -172,7 +202,19 @@ impl Sink {
             .sum();
         merge_range(&mut self.ranges, offset, end);
         self.done += end - offset - overlap;
-        write_sidecar(&self.sidecar_path, &self.meta, &self.ranges)?;
+        self.dirty_chunks += 1;
+        self.sidecar_dirty = true;
+        let first_chunk = self.done <= u64::from(self.meta.chunk_len);
+        if first_chunk
+            || self.dirty_chunks >= SIDECAR_FLUSH_STRIDE
+            || self.last_sidecar_flush.elapsed() >= SIDECAR_FLUSH_INTERVAL
+            || self.complete()
+        {
+            write_sidecar(&self.sidecar_path, &self.meta, &self.ranges)?;
+            self.dirty_chunks = 0;
+            self.sidecar_dirty = false;
+            self.last_sidecar_flush = Instant::now();
+        }
         Ok(())
     }
 
@@ -206,11 +248,15 @@ impl Sink {
     /// and the sidecar: bad data must not poison the next resume. An
     /// incomplete range set is defensive — the engine never calls this
     /// early, and the answer is the typed reason, not a panic.
-    pub fn finalize(self) -> Result<PathBuf, SinkError> {
+    pub fn finalize(mut self) -> Result<PathBuf, SinkError> {
+        self.sidecar_dirty = false;
         if !self.complete() {
             return Err(SinkError::Rejected(FileReject::Incomplete));
         }
-        let mut file = &self.file;
+        let mut file = self
+            .file
+            .take()
+            .ok_or_else(|| SinkError::Io(std::io::Error::other("sink file already closed")))?;
         file.seek(SeekFrom::Start(0))?;
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; FILE_CHUNK_LEN as usize];
@@ -229,14 +275,14 @@ impl Sink {
         let digest = hasher.finalize();
         if digest.as_slice() != self.meta.sha256.as_slice() {
             debug!(name = %self.meta.name, "hash mismatch, deleting the part file");
-            drop(self.file); // close the handle so Windows allows the delete
+            drop(file); // close the handle so Windows allows the delete
             let _ = fs::remove_file(&self.part_path);
             let _ = fs::remove_file(&self.sidecar_path);
             return Err(SinkError::Rejected(FileReject::HashMismatch));
         }
         // Release our own handle first: hard_link works on an open file,
         // but removing the temp name afterwards does not.
-        drop(self.file);
+        drop(file);
         let final_path = publish_noclobber(&self.part_path, &self.dir, &self.meta.name)?;
         // The file is in place; losing the sidecar's removal must not fail
         // the finished transfer (a leftover sidecar without a part file
@@ -247,25 +293,28 @@ impl Sink {
     }
 
     /// Deletes the part file and the sidecar. The engine calls this on
-    /// cancel; a plain drop (a disconnect) keeps them, so the next offer of
-    /// the same content resumes. This is why `Sink` has no `Drop` impl.
-    pub fn discard(self) {
+    /// cancel; a plain drop (a disconnect) flushes dirty progress and keeps
+    /// them so the next offer of the same content resumes.
+    pub fn discard(mut self) {
+        self.sidecar_dirty = false;
         debug!(name = %self.meta.name, "part file discarded");
-        drop(self.file); // close the handle so Windows allows the delete
+        drop(self.file.take()); // close the handle so Windows allows the delete
         let _ = fs::remove_file(&self.part_path);
         let _ = fs::remove_file(&self.sidecar_path);
     }
 }
 
-/// Removes a failed transfer's leftover artifacts (the part file and its
-/// sidecar) best-effort, for a record whose sink is already gone. The
-/// engine calls this when a peer's explicit `FileCancel` arrives after a
-/// disconnect already marked the transfer failed: the disconnect keeps the
-/// artifacts for a resume, but the cancel is the stronger word — a
-/// cancelled transfer leaves nothing behind.
-pub(crate) fn remove_artifacts(receive_dir: &Path, name: &str) {
-    let _ = fs::remove_file(receive_dir.join(format!("{name}{PART_SUFFIX}")));
-    let _ = fs::remove_file(receive_dir.join(format!("{name}{SIDECAR_SUFFIX}")));
+impl Drop for Sink {
+    fn drop(&mut self) {
+        if self.sidecar_dirty {
+            let _ = write_sidecar(&self.sidecar_path, &self.meta, &self.ranges);
+        }
+    }
+}
+
+pub(crate) fn remove_artifact_paths(part_path: &Path, sidecar_path: &Path) {
+    let _ = fs::remove_file(part_path);
+    let _ = fs::remove_file(sidecar_path);
 }
 
 /// Publishes the verified part file under `name` inside `dir`, never

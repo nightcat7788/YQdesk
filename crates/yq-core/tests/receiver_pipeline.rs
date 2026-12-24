@@ -1,4 +1,3 @@
-mod common;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -1688,4 +1687,53 @@ async fn a_gap_with_frames_sent_is_still_a_freeze() {
         snap.freeze.freeze_count >= 1,
         "active gap must count freeze: {snap:?}"
     );
+}
+
+#[tokio::test]
+async fn out_of_order_p_frame_completion_breaks_sync_instead_of_decoding() {
+    let (remote, session) = connected_pair().await;
+    let mut requests = remote.subscribe_control();
+    let receiver = run_receiver(
+        session.clone(),
+        decoder(),
+        FakePresenter::default(),
+        ReceiverConfig {
+            frame_deadline: Duration::from_secs(2),
+            keyframe_deadline: Duration::from_secs(2),
+            ..ReceiverConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Keyframe 0 decodes cleanly and establishes last_decoded = Some(0).
+    send(&remote, 0, true).await;
+    let traces = wait_for_traces(&receiver, Duration::from_secs(2), Vec::new(), &[0]).await;
+    assert_eq!(traces, [0]);
+
+    // Open seq 1 (P-frame) header first so accept_task sees no gap, but hold its
+    // payload while seq 2 (P-frame) opens and completes first.
+    let mut held_p1 = remote.open_video(&header(1, false, 8)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    send(&remote, 2, false).await;
+
+    // decode_loop must refuse seq 2 (2 > 0 + 1) and break_sync(0), requesting a keyframe.
+    let after = first_keyframe_request(&mut requests, Duration::from_secs(2)).await;
+    assert_eq!(after, 0, "expected KeyframeRequest {{ after_seq: 0 }}");
+
+    // Even if seq 1 finishes now, we are awaiting a keyframe so it is skipped.
+    held_p1.write_payload(&2u64.to_le_bytes()).await.unwrap();
+    held_p1.finish().unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        receiver.drain_traces().is_empty(),
+        "out-of-order P-frames must not be decoded"
+    );
+
+    // Keyframe 3 resyncs and P-frame 4 decodes normally.
+    send(&remote, 3, true).await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    send(&remote, 4, false).await;
+    let traces = wait_for_traces(&receiver, Duration::from_secs(2), Vec::new(), &[3, 4]).await;
+    assert_eq!(traces, [3, 4]);
+    receiver.stop();
 }

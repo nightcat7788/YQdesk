@@ -363,55 +363,7 @@ pub async fn connected_pair_with_permission_with_features(
     controller_flags: u64,
     controlled_flags: u64,
 ) -> (Arc<ControlledSession>, Arc<ControllerSession>) {
-    let controlled = build_endpoint(&EndpointConfig {
-        bind: Some("127.0.0.1:0".parse().unwrap()),
-        accept: true,
-        ..Default::default()
-    })
-    .await
-    .expect("testutil: binding the controlled endpoint");
-    let controller = build_endpoint(&EndpointConfig {
-        bind: Some("127.0.0.1:0".parse().unwrap()),
-        ..Default::default()
-    })
-    .await
-    .expect("testutil: binding the controller endpoint");
-
-    let addr = controlled.addr.clone();
-    let accept = tokio::spawn(async move {
-        match accept_controller_within(
-            &controlled,
-            PAIR_TOKEN,
-            pair_offer(),
-            false,
-            HANDSHAKE_TIMEOUT,
-            controlled_flags,
-        )
-        .await
-        {
-            Ok(AcceptOutcome::Session(session)) => Arc::new(session),
-            Ok(_) => panic!("testutil: the loopback controller was refused"),
-            Err(err) => panic!("testutil: the loopback accept failed: {err}"),
-        }
-    });
-    let ticket = new_ticket(addr, PAIR_TOKEN, TICKET_TTL).expect("testutil: creating the ticket");
-    let session = connect_controller_within(
-        &controller,
-        &ticket,
-        pair_caps(),
-        permission,
-        None,
-        CONNECT_TIMEOUT,
-        AUTHORIZE_WAIT,
-        || {},
-        controller_flags,
-    )
-    .await
-    .expect("testutil: the loopback connect failed");
-    let remote = accept
-        .await
-        .expect("testutil: the loopback accept task panicked");
-    (remote, Arc::new(session))
+    connected_pair_announcing(permission, controller_flags, controlled_flags).await
 }
 
 /// 一个只挂在损伤链路上的端点：不绑地址、不走中继、不查地址，包不进

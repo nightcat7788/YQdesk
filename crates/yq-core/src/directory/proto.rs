@@ -31,6 +31,10 @@ pub const REGISTRATION_CODE_HEADER: &str = "X-YQ-Reg";
 /// accepts: ±30 s around the server's now.
 const TIME_WINDOW_MS: u64 = 30_000;
 
+/// Maximum accepted length of `X-YQ-Nonce` (base64 of 16 bytes is 24 chars;
+/// capping at 64 bounds per-entry memory inside [`NonceCache`]).
+const MAX_NONCE_B64_LEN: usize = 64;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChallengeRequest {
     pub public_key: String,
@@ -248,13 +252,13 @@ impl NonceCache {
         // drop the oldest, and drains expired entries no signer revisits.
         while let Some((entry_id, entry_nonce, stamped)) = order.front().cloned() {
             if now.duration_since(stamped) < self.ttl
-                && signer_holds(per_signer, &entry_id, &entry_nonce)
+                && signer_holds_at(per_signer, &entry_id, &entry_nonce, stamped)
             {
                 break;
             }
             order.pop_front();
             if now.duration_since(stamped) >= self.ttl
-                && remove_signer_nonce(per_signer, &entry_id, &entry_nonce)
+                && remove_signer_nonce_at(per_signer, &entry_id, &entry_nonce, stamped)
             {
                 *live -= 1;
             }
@@ -279,15 +283,25 @@ impl NonceCache {
             *live -= 1;
         }
 
+        // Compact `order` if stale lazy-deleted entries accumulate behind a
+        // pinned live front, bounding memory to O(total).
+        let order_cap = self.total.saturating_mul(2).max(16);
+        if order.len() > order_cap {
+            order.retain(|(entry_id, entry_nonce, stamped)| {
+                now.duration_since(*stamped) < self.ttl
+                    && signer_holds_at(per_signer, entry_id, entry_nonce, *stamped)
+            });
+        }
+
         // The total cap: drop arrival-order fronts — stale ones first, they
         // cost nothing — until the oldest live entry has gone with them.
         if *live > self.total {
             let mut dropped_live = false;
             while !dropped_live {
-                let Some((entry_id, entry_nonce, _)) = order.pop_front() else {
+                let Some((entry_id, entry_nonce, stamped)) = order.pop_front() else {
                     break;
                 };
-                if remove_signer_nonce(per_signer, &entry_id, &entry_nonce) {
+                if remove_signer_nonce_at(per_signer, &entry_id, &entry_nonce, stamped) {
                     *live -= 1;
                     dropped_live = true;
                 }
@@ -297,28 +311,34 @@ impl NonceCache {
     }
 }
 
-/// Whether the signer still holds this nonce (a lazy-deletion check).
-fn signer_holds(
+/// Whether the signer still holds this exact `(nonce, stamped)` entry.
+fn signer_holds_at(
     per_signer: &HashMap<String, VecDeque<(String, Instant)>>,
     id: &str,
     nonce: &str,
+    stamped: Instant,
 ) -> bool {
-    per_signer
-        .get(id)
-        .is_some_and(|seen| seen.iter().any(|(held, _)| held == nonce))
+    per_signer.get(id).is_some_and(|seen| {
+        seen.iter()
+            .any(|(held, held_at)| held == nonce && *held_at == stamped)
+    })
 }
 
-/// Removes the nonce from its signer's entries; `true` = it was still held
-/// (and the cache's live count drops by one with it).
-fn remove_signer_nonce(
+/// Removes the exact `(nonce, stamped)` entry from its signer so a stale
+/// lazy-deleted arrival record can never evict a re-inserted live nonce.
+fn remove_signer_nonce_at(
     per_signer: &mut HashMap<String, VecDeque<(String, Instant)>>,
     id: &str,
     nonce: &str,
+    stamped: Instant,
 ) -> bool {
     let Some(seen) = per_signer.get_mut(id) else {
         return false;
     };
-    let Some(position) = seen.iter().position(|(held, _)| held == nonce) else {
+    let Some(position) = seen
+        .iter()
+        .position(|(held, held_at)| held == nonce && *held_at == stamped)
+    else {
         return false;
     };
     seen.remove(position);
@@ -346,16 +366,23 @@ pub fn verify_headers(
     if headers.ts_unix_ms.abs_diff(now_unix_ms) > TIME_WINDOW_MS {
         return Err(VerifyError::TimeWindow);
     }
+    if headers.nonce_b64.len() > MAX_NONCE_B64_LEN {
+        return Err(VerifyError::Signature("nonce too long".into()));
+    }
     let signature_bytes = STANDARD
         .decode(&headers.signature_b64)
         .map_err(|e| VerifyError::Signature(e.to_string()))?;
     let signature = Signature::try_from(&signature_bytes[..])
         .map_err(|e| VerifyError::Signature(e.to_string()))?;
+    let canonical_id = public.to_string();
+    if headers.id != canonical_id {
+        return Err(VerifyError::Signature("non-canonical id".into()));
+    }
     let input = signature_input(method, path, body, headers.ts_unix_ms, &headers.nonce_b64);
     public
         .verify(&input, &signature)
         .map_err(|e| VerifyError::Signature(e.to_string()))?;
-    if !nonces.insert_and_check(&headers.id, &headers.nonce_b64) {
+    if !nonces.insert_and_check(&canonical_id, &headers.nonce_b64) {
         return Err(VerifyError::NonceReplay);
     }
     Ok(())
@@ -572,5 +599,56 @@ mod tests {
             matches!(error, VerifyError::NonceReplay),
             "the flood must not have evicted the live nonce, got {error:?}"
         );
+    }
+
+    #[test]
+    fn non_canonical_id_encoding_cannot_bypass_replay_check() {
+        let secret = SecretKey::generate();
+        let public = secret.public();
+        let path = "/api/v1/devices";
+        let nonces = NonceCache::new(Duration::from_secs(60));
+        let valid = sign_headers(&secret, "GET", path, b"", 1_000, &[7u8; 16]);
+        verify_headers(&public, &valid, "GET", path, b"", 1_000, &nonces)
+            .expect("first canonical request passes");
+        let mut alt = valid.clone();
+        alt.id = valid.id.to_ascii_uppercase();
+        assert_ne!(alt.id, valid.id);
+        let err = verify_headers(&public, &alt, "GET", path, b"", 1_000, &nonces)
+            .expect_err("non-canonical id encoding must be rejected");
+        assert!(matches!(err, VerifyError::Signature(_)));
+    }
+
+    #[test]
+    fn order_queue_is_compacted_behind_a_pinned_front() {
+        let cache = NonceCache::with_caps(Duration::from_secs(60), 2, 10);
+        assert!(cache.insert_and_check("pinned", "p0"));
+        for i in 0..200u32 {
+            assert!(cache.insert_and_check("churn", &format!("n{i}")));
+        }
+        let guard = cache.entries.lock().unwrap();
+        assert!(
+            guard.order.len() <= 20,
+            "order queue must stay bounded, got {}",
+            guard.order.len()
+        );
+    }
+
+    #[test]
+    fn oversize_nonce_is_rejected_before_recording() {
+        let secret = SecretKey::generate();
+        let public = secret.public();
+        let path = "/api/v1/devices";
+        let nonces = NonceCache::new(Duration::from_secs(60));
+        let long_nonce = "A".repeat(65);
+        let sig = secret.sign(&signature_input("GET", path, b"", 1_000, &long_nonce));
+        let headers = SignedHeaders {
+            id: public.to_string(),
+            ts_unix_ms: 1_000,
+            nonce_b64: long_nonce,
+            signature_b64: STANDARD.encode(sig.to_bytes()),
+        };
+        let err = verify_headers(&public, &headers, "GET", path, b"", 1_000, &nonces)
+            .expect_err("nonce longer than 64 bytes must be rejected");
+        assert!(matches!(err, VerifyError::Signature(_)));
     }
 }

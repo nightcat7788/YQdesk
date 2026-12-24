@@ -1710,3 +1710,68 @@ async fn a_queued_offer_that_cannot_be_sent_fails_instead_of_waiting() {
     let row = snap.iter().find(|v| v.id == id_b).unwrap();
     assert_eq!(row.done, 0, "没有上过线的传输一字节都不该动：{snap:?}");
 }
+
+#[tokio::test]
+async fn local_cancel_on_failed_inbound_transfer_deletes_part_and_sidecar() {
+    let size = 4 * 1024 * 1024u64;
+    let src_dir = tempdir().unwrap();
+    let recv_dir = tempdir().unwrap();
+    let scratch = tempdir().unwrap();
+    let path = src_dir.path().join("failed-cancel.bin");
+    std::fs::write(&path, synthetic_bytes(size as usize)).unwrap();
+
+    let (controlled, controller) = feature_pair().await;
+    let (c_engine, _c_seen, _c_events, mut c_pumps) =
+        attach_controller(&controller, scratch.path().to_path_buf());
+    let (r_engine, _r_seen, _r_events, mut r_pumps) =
+        attach_controlled(&controlled, recv_dir.path().to_path_buf());
+
+    let id = tokio::time::timeout(Duration::from_secs(2), c_engine.offer(path.clone()))
+        .await
+        .expect("offer 超时")
+        .unwrap();
+    c_engine.set_paused(Some(id), true);
+    wait_accepted(&r_engine, id).await;
+    c_engine.set_paused(Some(id), false);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if done_of(&r_engine, id) >= u64::from(FILE_CHUNK_LEN) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("接收侧未收到首个分块");
+    c_engine.set_paused(Some(id), true);
+
+    for handle in c_pumps.drain(..) {
+        handle.abort();
+    }
+    for handle in r_pumps.drain(..) {
+        handle.abort();
+    }
+    tokio::time::timeout(Duration::from_secs(2), controlled.close())
+        .await
+        .expect("close 超时");
+
+    wait_snapshot(&r_engine, 2, "failed inbound", |v| {
+        v.id == id && v.state == TransferState::Failed
+    })
+    .await;
+    let part = recv_dir.path().join("failed-cancel.bin.part.yq");
+    let sidecar = recv_dir.path().join("failed-cancel.bin.part.yq.json");
+    assert!(part.exists(), "disconnect keeps .part.yq for resume");
+    assert!(sidecar.exists(), "disconnect keeps sidecar for resume");
+
+    // Local cancel on the already-Failed inbound transfer must clean up remnants.
+    r_engine.cancel(id);
+    assert!(
+        !part.exists(),
+        "cancel on Failed inbound must delete .part.yq"
+    );
+    assert!(
+        !sidecar.exists(),
+        "cancel on Failed inbound must delete sidecar"
+    );
+}

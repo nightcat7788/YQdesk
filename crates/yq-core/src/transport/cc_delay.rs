@@ -38,8 +38,16 @@ use std::{
 use noq_proto::RttEstimator;
 use noq_proto::congestion::{Controller, ControllerFactory, ControllerMetrics};
 
-/// Samples the trendline's sliding window holds. (My choice, unmeasured.)
-pub(crate) const TREND_WINDOW_SAMPLES: usize = 20;
+/// Bins the trendline's sliding window holds (at 10 ms min spacing = 400 ms).
+pub(crate) const TREND_WINDOW_SAMPLES: usize = 40;
+
+/// Minimum time spacing between committed trendline samples so high-rate
+/// streams (>3.6 Mbit/s, ~1,000+ ACKs/s) still span >= 50 ms inside the window.
+const TREND_BIN_MS: f64 = 10.0;
+
+/// How long a `min_rtt` estimate lives before refreshing, preventing a
+/// Direct -> Relay path jump from sticking at the old 1 ms floor forever.
+const MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
 
 /// How much time the window may span: "the last few hundred milliseconds"
 /// of the step-3 brief's §3.6.1, taken as 400 ms.
@@ -115,6 +123,8 @@ pub struct TrendEstimator {
     /// absolute time keeps the least squares working near zero over a
     /// connection that runs for hours.
     samples: VecDeque<(f64, f64)>,
+    /// Elapsed time accumulated since the last committed bin sample.
+    pending_delta_ms: f64,
 }
 
 impl TrendEstimator {
@@ -122,21 +132,27 @@ impl TrendEstimator {
     pub fn new() -> Self {
         Self {
             samples: VecDeque::new(),
+            pending_delta_ms: 0.0,
         }
     }
 
-    /// One ACK's timing sample. `arrival_delta` is this ACK's time since
-    /// the previous one (the trait layer saturates that subtraction);
-    /// `offset` is `(now - sent)` above the smallest `(now - sent)` seen
-    /// so far. Samples beyond [`TREND_WINDOW_SAMPLES`] or older than
-    /// [`TREND_WINDOW_SPAN`] leave the window's front.
+    /// One ACK's timing sample. Sub-10 ms burst ACKs accumulate elapsed time
+    /// into the next committed bin so high-rate streams never evict their own
+    /// 50 ms span out of the window.
     pub fn push(&mut self, arrival_delta: Duration, offset: Duration) {
-        self.samples.push_back((
-            arrival_delta.as_secs_f64() * 1000.0,
-            offset.as_secs_f64() * 1000.0,
-        ));
-        // The window holds at most TREND_WINDOW_SAMPLES samples and at
-        // most TREND_WINDOW_SPAN of time; both bounds drop the oldest.
+        let dt_ms = arrival_delta.as_secs_f64() * 1000.0;
+        let y_ms = offset.as_secs_f64() * 1000.0;
+        if self.samples.is_empty() {
+            self.samples.push_back((dt_ms, y_ms));
+            self.pending_delta_ms = 0.0;
+            return;
+        }
+        self.pending_delta_ms += dt_ms;
+        if self.pending_delta_ms < TREND_BIN_MS {
+            return;
+        }
+        let committed_dt = std::mem::take(&mut self.pending_delta_ms);
+        self.samples.push_back((committed_dt, y_ms));
         while self.samples.len() > TREND_WINDOW_SAMPLES
             || (self.samples.len() > 1 && self.span_ms() > TREND_WINDOW_SPAN.as_secs_f64() * 1000.0)
         {
@@ -371,8 +387,11 @@ pub struct DelayController {
     trend: TrendEstimator,
     /// The rate the controller maintains.
     rate: RateControl,
-    /// The smallest round trip seen, `None` until the first ACK.
-    min_rtt: Option<Duration>,
+    /// The smallest round trip seen in the current `MIN_RTT_WINDOW` and when
+    /// it was recorded, `None` until the first ACK.
+    min_rtt: Option<(Duration, Instant)>,
+    /// Latest smoothed RTT from noq's `RttEstimator` for BDP window sizing.
+    srtt: Option<Duration>,
     /// Bytes acked in the current ACK batch.
     acked_bytes: u64,
     /// Bytes reported lost in the current batch, from `on_congestion_event`
@@ -392,6 +411,7 @@ impl DelayController {
             trend: TrendEstimator::new(),
             rate: RateControl::new(),
             min_rtt: None,
+            srtt: None,
             acked_bytes: 0,
             lost_bytes: 0,
             mtu: u64::from(current_mtu),
@@ -407,20 +427,25 @@ impl Controller for DelayController {
         bytes: u64,
         _pn: u64,
         _app_limited: bool,
-        _rtt: &RttEstimator,
+        rtt: &RttEstimator,
     ) {
         self.acked_bytes += bytes;
+        self.srtt = Some(rtt.get());
         // The round trip this ACK measured. Saturated: a send timestamp
         // after `now` must not become a negative duration anywhere.
         let rtt_sample = now.saturating_duration_since(sent);
-        self.min_rtt = Some(match self.min_rtt {
-            Some(smallest) => smallest.min(rtt_sample),
-            None => rtt_sample,
-        });
-        // A sample's y: the round trip above the smallest seen so far.
-        // After the update above `min_rtt` cannot exceed the sample; the
-        // saturating subtract only keeps a broken clock from panicking.
-        let offset = rtt_sample.saturating_sub(self.min_rtt.unwrap_or(rtt_sample));
+        let min_rtt = match self.min_rtt {
+            Some((smallest, at))
+                if rtt_sample >= smallest && now.saturating_duration_since(at) < MIN_RTT_WINDOW =>
+            {
+                smallest
+            }
+            _ => {
+                self.min_rtt = Some((rtt_sample, now));
+                rtt_sample
+            }
+        };
+        let offset = rtt_sample.saturating_sub(min_rtt);
         let arrival_delta = now.saturating_duration_since(self.last_ack);
         self.trend.push(arrival_delta, offset);
         self.last_ack = now;
@@ -467,9 +492,12 @@ impl Controller for DelayController {
     }
 
     fn window(&self) -> u64 {
-        // The rate's bandwidth-delay product over the smallest round trip
-        // seen; before the first ACK a starting value of 100 ms stands in.
-        let srtt = self.min_rtt.unwrap_or(Duration::from_millis(100));
+        // Use smoothed RTT so a Direct -> Relay jump sizes BDP to the real
+        // path instead of collapsing on an old 1 ms `min_rtt`.
+        let srtt = self
+            .srtt
+            .or_else(|| self.min_rtt.map(|(d, _)| d))
+            .unwrap_or(Duration::from_millis(100));
         self.rate.window_bytes(srtt, self.mtu as u16)
     }
 
@@ -895,6 +923,24 @@ mod tests {
             metrics.bandwidth_estimate,
             Some((RATE_START_BYTES_PER_S * 8.0) as u64),
             "bandwidth_estimate is the rate in bits per second (bytes x 8)"
+        );
+    }
+
+    #[test]
+    fn high_rate_acks_still_produce_a_rising_delay_slope() {
+        let mut est = TrendEstimator::new();
+        for i in 0..120u32 {
+            est.push(
+                Duration::from_millis(1),
+                Duration::from_secs_f64(0.00008 * f64::from(i)),
+            );
+        }
+        let slope = est
+            .slope_ms_per_s()
+            .expect("high-rate ACKs over 120 ms must yield a slope");
+        assert!(
+            slope > OVERUSE_THRESHOLD_MS_PER_S,
+            "expected rising slope > {OVERUSE_THRESHOLD_MS_PER_S}, got {slope}"
         );
     }
 }

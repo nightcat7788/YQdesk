@@ -66,9 +66,6 @@ pub enum TicketError {
     /// The decoded bytes are not a valid ticket body.
     #[error("decode: {0}")]
     Decode(#[source] bincode::error::DecodeError),
-    /// The ticket could not be encoded with the shared wire configuration.
-    #[error("encode: {0}")]
-    Encode(#[source] bincode::error::EncodeError),
     /// The body carries a ticket version this build does not know.
     #[error("unsupported ticket version: {0}")]
     Version(u16),
@@ -98,15 +95,19 @@ pub fn new_ticket(
     token: [u8; 32],
     ttl: Duration,
 ) -> Result<Ticket, TicketError> {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| TicketError::Clock)?
-        .as_millis() as u64;
+    let now_ms = u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| TicketError::Clock)?
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX);
+    let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
     Ok(Ticket {
         version: TICKET_VERSION,
         addr,
         token,
-        expires_unix_ms: now_ms + ttl.as_millis() as u64,
+        expires_unix_ms: now_ms.saturating_add(ttl_ms),
     })
 }
 
@@ -129,12 +130,21 @@ impl Ticket {
     /// decoding and finally the body version.
     pub fn decode_from_string(s: &str) -> Result<Ticket, TicketError> {
         let body = s.strip_prefix(TICKET_PREFIX).ok_or(TicketError::Prefix)?;
+        // Cap encoded base64 length BEFORE allocating the decode buffer.
+        let max_b64_len = TICKET_MAX_LEN.div_ceil(3) * 4;
+        if body.len() > max_b64_len {
+            return Err(TicketError::Decode(
+                bincode::error::DecodeError::LimitExceeded,
+            ));
+        }
         let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(body)
             .map_err(TicketError::Base64)?;
         let ticket: Ticket = decode::<TICKET_MAX_LEN, _>(&bytes).map_err(|error| match error {
             WireError::Decode(error) => TicketError::Decode(error),
-            WireError::Encode(error) => TicketError::Encode(error),
+            WireError::Encode(_) => TicketError::Decode(bincode::error::DecodeError::Other(
+                "unexpected encode error during decode",
+            )),
         })?;
         if ticket.version != TICKET_VERSION {
             return Err(TicketError::Version(ticket.version));
