@@ -64,7 +64,11 @@ impl Db {
     pub fn open(path: &Path) -> Result<Self, DbError> {
         let conn = Connection::open(path)?;
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS devices (
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA foreign_keys = ON;
+             CREATE TABLE IF NOT EXISTS devices (
                id INTEGER PRIMARY KEY,
                short_id TEXT NOT NULL UNIQUE,
                public_key BLOB NOT NULL UNIQUE,

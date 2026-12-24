@@ -6,7 +6,7 @@
 #
 # 构建上下文是仓库根（见 docker-compose.yml 的 build 段）：Cargo.lock 与
 # vendor/（工作区把 i-slint-renderer-femtovg 钉在 vendor 里）必须一起进去；
-# 真实部署前建议配 .dockerignore 排除 docs/、spikes/、tools/ 等无关目录。
+# 真实部署前建议配 .dockerignore 排除 docs/、tools/ 等无关目录。
 
 FROM rust:1-slim AS build
 WORKDIR /src
@@ -16,7 +16,6 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-COPY spikes ./spikes
 COPY vendor ./vendor
 # --locked：把镜像构建钉在仓库的 Cargo.lock 上（可复现、供应链）。
 RUN cargo build --release --locked -p yq-server

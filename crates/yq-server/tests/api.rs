@@ -57,6 +57,7 @@ async fn started(code: &str) -> (RunningServer, String, tempfile::TempDir) {
         db_path: dir.path().join("yq.sqlite"),
         registration_code: Some(code.to_string()),
         relay: None,
+        trust_proxy: false,
     })
     .await
     .expect("run_api");
@@ -358,6 +359,7 @@ async fn relay_url_is_handed_out_when_enabled() {
                 quic_bind: None,
                 public_host: Some("127.0.0.1".to_string()),
             }),
+            trust_proxy: false,
         })
         .await
         .expect("run_api with the relay");
@@ -410,6 +412,7 @@ async fn a_quic_relay_without_tls_refuses_to_start() {
                 quic_bind: Some("127.0.0.1:0".parse().expect("quic bind address")),
                 public_host: Some("127.0.0.1".to_string()),
             }),
+            trust_proxy: false,
         })
         .await
         .err()
@@ -454,6 +457,7 @@ async fn without_a_public_host_the_address_follows_the_request_host() {
                 quic_bind: None,
                 public_host: None,
             }),
+            trust_proxy: false,
         })
         .await
         .expect("run_api with the relay");
@@ -507,6 +511,7 @@ async fn first_run_without_a_code_prints_one_once() {
             db_path: db_path.clone(),
             registration_code: None,
             relay: None,
+            trust_proxy: false,
         })
         .await
         .expect("run_api");
@@ -533,6 +538,7 @@ async fn first_run_without_a_code_prints_one_once() {
             db_path,
             registration_code: None,
             relay: None,
+            trust_proxy: false,
         })
         .await
         .expect("second run_api");
@@ -556,6 +562,7 @@ async fn a_blank_code_is_no_code() {
             db_path: db_path.clone(),
             registration_code: Some(String::new()),
             relay: None,
+            trust_proxy: false,
         })
         .await
         .expect("run_api");
@@ -576,6 +583,7 @@ async fn a_blank_code_is_no_code() {
             db_path,
             registration_code: Some(String::new()),
             relay: None,
+            trust_proxy: false,
         })
         .await
         .expect("second run_api");
@@ -584,6 +592,221 @@ async fn a_blank_code_is_no_code() {
         let directory = HttpDirectory::new(&base, &code).expect("client");
         let short_id = registered(&directory, &SecretKey::generate()).await;
         assert_eq!(short_id.len(), 9, "the generated code must still register");
+        server.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn trust_proxy_isolates_wrong_code_lockout_per_forwarded_client() {
+    in_timeout(async {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (server, _) = run_api(ServerOpts {
+            http_bind: "127.0.0.1:0".parse().expect("bind address"),
+            db_path: dir.path().join("yq.sqlite"),
+            registration_code: Some(CODE.to_string()),
+            relay: None,
+            trust_proxy: true,
+        })
+        .await
+        .expect("run_api");
+        let url = format!("http://{}{API_PREFIX}/devices/challenge", server.http_addr);
+        let key = SecretKey::generate().public().to_string();
+        let client = raw_client();
+        for _ in 0..10 {
+            let resp = client
+                .post(&url)
+                .header(REGISTRATION_CODE_HEADER, WRONG_CODE)
+                .header("x-forwarded-for", "203.0.113.10")
+                .json(&serde_json::json!({ "public_key": key }))
+                .send()
+                .await
+                .expect("bad attempt");
+            assert_eq!(resp.status().as_u16(), 401);
+        }
+        // Locked client is rejected even with the right code.
+        let locked = client
+            .post(&url)
+            .header(REGISTRATION_CODE_HEADER, CODE)
+            .header("x-forwarded-for", "203.0.113.10")
+            .json(&serde_json::json!({ "public_key": key }))
+            .send()
+            .await
+            .expect("locked attempt");
+        assert_eq!(locked.status().as_u16(), 401);
+        // A different client behind the same loopback proxy still succeeds.
+        let other = client
+            .post(&url)
+            .header(REGISTRATION_CODE_HEADER, CODE)
+            .header("x-forwarded-for", "203.0.113.11")
+            .json(&serde_json::json!({ "public_key": key }))
+            .send()
+            .await
+            .expect("other client attempt");
+        assert_eq!(other.status().as_u16(), 200);
+        server.shutdown().await;
+    })
+    .await;
+}
+
+/// Multi-header `X-Forwarded-For` spoofing and unparseable rightmost tokens
+/// must never let a client evade lockout by prepending forged headers or IPs.
+#[tokio::test(flavor = "multi_thread")]
+async fn trust_proxy_rejects_multi_header_spoofing_and_parses_rightmost_port() {
+    in_timeout(async {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (server, _) = run_api(ServerOpts {
+            http_bind: "127.0.0.1:0".parse().expect("bind address"),
+            db_path: dir.path().join("yq.sqlite"),
+            registration_code: Some(CODE.to_string()),
+            relay: None,
+            trust_proxy: true,
+        })
+        .await
+        .expect("run_api");
+        let url = format!("http://{}{API_PREFIX}/devices/challenge", server.http_addr);
+        let key = SecretKey::generate().public().to_string();
+        let client = raw_client();
+
+        // Attacker varies a forged first X-Forwarded-For header on every
+        // attempt while the proxy appends the real client IP (with port) in a
+        // second X-Forwarded-For header. All 10 failures must count against
+        // 203.0.113.88.
+        for i in 0..10u8 {
+            let resp = client
+                .post(&url)
+                .header(REGISTRATION_CODE_HEADER, WRONG_CODE)
+                .header("x-forwarded-for", format!("198.51.100.{i}"))
+                .header("x-forwarded-for", "203.0.113.88:54321")
+                .json(&serde_json::json!({ "public_key": key }))
+                .send()
+                .await
+                .expect("bad attempt");
+            assert_eq!(resp.status().as_u16(), 401);
+        }
+        // Now locked even with the right code and a brand-new forged first header.
+        let locked = client
+            .post(&url)
+            .header(REGISTRATION_CODE_HEADER, CODE)
+            .header("x-forwarded-for", "198.51.100.250")
+            .header("x-forwarded-for", "203.0.113.88")
+            .json(&serde_json::json!({ "public_key": key }))
+            .send()
+            .await
+            .expect("locked attempt");
+        assert_eq!(locked.status().as_u16(), 401);
+
+        // Oversized X-YQ-Reg (> 256 bytes) is rejected immediately and counts
+        // toward lockout for a fresh client IP.
+        let huge_code = "A".repeat(300);
+        for _ in 0..10 {
+            let resp = client
+                .post(&url)
+                .header(REGISTRATION_CODE_HEADER, &huge_code)
+                .header("x-forwarded-for", "203.0.113.99")
+                .json(&serde_json::json!({ "public_key": key }))
+                .send()
+                .await
+                .expect("oversized attempt");
+            assert_eq!(resp.status().as_u16(), 401);
+        }
+        let locked_huge = client
+            .post(&url)
+            .header(REGISTRATION_CODE_HEADER, CODE)
+            .header("x-forwarded-for", "203.0.113.99")
+            .json(&serde_json::json!({ "public_key": key }))
+            .send()
+            .await
+            .expect("locked after oversized");
+        assert_eq!(locked_huge.status().as_u16(), 401);
+        server.shutdown().await;
+    })
+    .await;
+}
+
+/// A concurrent burst of wrong-code requests from a single source must lock the
+/// source after the limit without letting the burst bypass the rate limiter.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_wrong_code_burst_locks_source() {
+    in_timeout(async {
+        let (server, base, _dir) = started(CODE).await;
+        let url = format!("{base}{API_PREFIX}/devices/challenge");
+        let key = SecretKey::generate().public().to_string();
+        let client = raw_client();
+
+        let mut tasks = Vec::new();
+        for _ in 0..32 {
+            let client = client.clone();
+            let url = url.clone();
+            let key = key.clone();
+            tasks.push(tokio::spawn(async move {
+                challenge_attempt(&client, &url, &key, WRONG_CODE)
+                    .await
+                    .status()
+                    .as_u16()
+            }));
+        }
+        for task in tasks {
+            assert_eq!(task.await.expect("join"), 401);
+        }
+        // Source is locked even for the valid registration code.
+        let after = challenge_attempt(&client, &url, &key, CODE).await;
+        assert_eq!(after.status().as_u16(), 401);
+        server.shutdown().await;
+    })
+    .await;
+}
+
+/// An unbracketed IPv6 `Host` header (`2001:db8::1`) must be formatted with
+/// brackets in `/api/v1/relay` rather than truncating `:1` as a port.
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_formats_bare_ipv6_host_with_brackets() {
+    in_timeout(async {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (server, _printed) = run_api(ServerOpts {
+            http_bind: "127.0.0.1:0".parse().expect("bind address"),
+            db_path: dir.path().join("yq.sqlite"),
+            registration_code: Some(CODE.to_string()),
+            relay: Some(RelayOpts {
+                http_bind: Some("127.0.0.1:0".parse().expect("relay bind address")),
+                quic_bind: None,
+                public_host: None,
+            }),
+            trust_proxy: false,
+        })
+        .await
+        .expect("run_api with relay");
+        let base = format!("http://{}", server.http_addr);
+        let directory = HttpDirectory::new(&base, CODE).expect("client");
+        let secret = SecretKey::generate();
+        registered(&directory, &secret).await;
+        let loopback_url = directory
+            .relay(&secret)
+            .await
+            .expect("relay reply")
+            .expect("relay url");
+        let port = loopback_url
+            .strip_prefix("http://127.0.0.1:")
+            .expect("loopback relay url");
+
+        let path = format!("{API_PREFIX}/relay");
+        let signed = sign_headers(&secret, "GET", &path, b"", unix_ms(), &[9u8; 16]);
+        let resp = raw_client()
+            .get(format!("{base}{path}"))
+            .header(reqwest::header::HOST, "2001:db8::1")
+            .header("X-YQ-Id", &signed.id)
+            .header("X-YQ-Ts", signed.ts_unix_ms.to_string())
+            .header("X-YQ-Nonce", &signed.nonce_b64)
+            .header("X-YQ-Sig", &signed.signature_b64)
+            .send()
+            .await
+            .expect("relay request");
+        assert_eq!(resp.status().as_u16(), 200);
+        let reply: yq_core::directory::RelayReply = resp.json().await.expect("relay json");
+        assert_eq!(
+            reply.relay_url.as_deref(),
+            Some(format!("http://[2001:db8::1]:{port}").as_str())
+        );
         server.shutdown().await;
     })
     .await;

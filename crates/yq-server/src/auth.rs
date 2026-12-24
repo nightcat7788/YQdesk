@@ -8,8 +8,8 @@
 //! (Review Focus 7).
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::{Mutex, PoisonError};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use argon2::{Algorithm, Argon2, Params, PasswordHasher, PasswordVerifier, Version};
@@ -32,6 +32,13 @@ const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 
 /// A generated registration code is 16 characters long.
 const CODE_LEN: usize = 16;
+
+/// Maximum accepted length of the `X-YQ-Reg` header before rejecting without
+/// running Argon2id.
+pub const MAX_REGISTRATION_CODE_LEN: usize = 256;
+
+/// Maximum concurrent Argon2id verifications across the server.
+pub const MAX_CONCURRENT_ARGON2: usize = 8;
 
 /// Why hashing a registration code can fail.
 #[derive(Debug, thiserror::Error)]
@@ -67,23 +74,119 @@ pub fn verify_registration_code(hash: &str, code: &str) -> bool {
         .is_ok()
 }
 
-/// Generates a 16-character registration code from the unconfusable table.
+/// Generates a 16-character registration code from the unconfusable table
+/// using rejection sampling so every symbol is uniformly likely.
 pub fn generate_registration_code() -> Result<String, getrandom::Error> {
-    let mut bytes = [0u8; CODE_LEN];
-    getrandom::getrandom(&mut bytes)?;
-    Ok(bytes
-        .iter()
-        .map(|b| CODE_ALPHABET[(*b as usize) % CODE_ALPHABET.len()] as char)
-        .collect())
+    let limit = (256 / CODE_ALPHABET.len()) * CODE_ALPHABET.len();
+    let mut out = String::with_capacity(CODE_LEN);
+    let mut buf = [0u8; 32];
+    while out.len() < CODE_LEN {
+        getrandom::getrandom(&mut buf)?;
+        for &b in &buf {
+            if usize::from(b) < limit {
+                out.push(CODE_ALPHABET[usize::from(b) % CODE_ALPHABET.len()] as char);
+                if out.len() == CODE_LEN {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Parses one forwarded IP token: plain `IpAddr`, `SocketAddr`
+/// (`ip:port` / `[ipv6]:port`), or bracketed `[ipv6]`.
+fn parse_forwarded_ip(raw: &str) -> Option<IpAddr> {
+    let s = raw.trim();
+    if let Ok(ip) = s.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    if let Ok(sock) = s.parse::<SocketAddr>() {
+        return Some(sock.ip());
+    }
+    if let Some(inner) = s.strip_prefix('[').and_then(|v| v.strip_suffix(']'))
+        && let Ok(ip) = inner.parse::<Ipv6Addr>()
+    {
+        return Some(IpAddr::V6(ip));
+    }
+    None
+}
+
+/// Resolves the rate-limiting client IP. Direct deployments ignore proxy
+/// headers; behind a trusted reverse proxy (`trust_proxy = true`), ONLY the
+/// rightmost comma-separated token of the LAST `X-Forwarded-For` header is
+/// inspected (never walking leftward into client-prepended values); when no
+/// `X-Forwarded-For` header is present, the last `X-Real-IP` header is
+/// checked with the same parser. Any unparseable or non-ASCII value falls
+/// back to the TCP peer address.
+pub(crate) fn client_ip(parts: &Parts, peer: IpAddr, trust_proxy: bool) -> IpAddr {
+    if !trust_proxy {
+        return peer;
+    }
+    if let Some(xff_val) = parts.headers.get_all("x-forwarded-for").iter().next_back() {
+        return xff_val
+            .to_str()
+            .ok()
+            .and_then(|xff| xff.rsplit(',').next())
+            .and_then(parse_forwarded_ip)
+            .unwrap_or(peer);
+    }
+    if let Some(real_val) = parts.headers.get_all("x-real-ip").iter().next_back() {
+        return real_val
+            .to_str()
+            .ok()
+            .and_then(parse_forwarded_ip)
+            .unwrap_or(peer);
+    }
+    peer
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SourceWindow {
+    failures: u32,
+    in_flight: u32,
+    start: Instant,
+}
+
+/// RAII reservation for one in-flight registration-code check from a source IP.
+/// Dropping it without calling [`Self::succeed`] or [`Self::fail`] releases the
+/// in-flight slot without recording a failure.
+pub struct WrongCodeAttempt {
+    limiter: Arc<WrongCodeLimiter>,
+    source: IpAddr,
+    now: Instant,
+    completed: bool,
+}
+
+impl WrongCodeAttempt {
+    /// Releases the in-flight slot after a valid code without counting a failure.
+    pub fn succeed(mut self) {
+        self.completed = true;
+        self.limiter.finish_success(self.source);
+    }
+
+    /// Releases the in-flight slot and records one wrong-code failure.
+    pub fn fail(mut self) {
+        self.completed = true;
+        self.limiter.finish_failure(self.source, self.now);
+    }
+}
+
+impl Drop for WrongCodeAttempt {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.limiter.finish_success(self.source);
+        }
+    }
 }
 
 /// Wrong registration codes per source IP, counted in memory: after
-/// [`WRONG_CODE_MAX_FAILURES`] failures inside [`WRONG_CODE_WINDOW`] the
-/// source is locked for the rest of that window (and the Argon2id check is
-/// skipped, so locking costs nothing). Deliberately not persisted — the plan
-/// keeps the server-side count in memory.
+/// [`WRONG_CODE_MAX_FAILURES`] failures (including in-flight attempts) inside
+/// [`WRONG_CODE_WINDOW`] the source is locked for the rest of that window (and
+/// the Argon2id check is skipped, so locking costs nothing). Deliberately not
+/// persisted — the plan keeps the server-side count in memory.
 pub struct WrongCodeLimiter {
-    entries: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+    entries: Mutex<HashMap<IpAddr, SourceWindow>>,
 }
 
 impl WrongCodeLimiter {
@@ -93,30 +196,88 @@ impl WrongCodeLimiter {
         }
     }
 
+    fn prune_expired(entries: &mut HashMap<IpAddr, SourceWindow>, now: Instant) {
+        entries.retain(|_, w| {
+            if now.duration_since(w.start) < WRONG_CODE_WINDOW {
+                true
+            } else if w.in_flight > 0 {
+                w.failures = 0;
+                w.start = now;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
     /// `true` while the source may present a code. Expired windows are
     /// pruned on the way in, so the table stays bounded.
     pub fn allows(&self, source: IpAddr, now: Instant) -> bool {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        entries.retain(|_, (_, start)| now.duration_since(*start) < WRONG_CODE_WINDOW);
+        Self::prune_expired(&mut entries, now);
         match entries.get(&source) {
-            Some((count, _)) => *count < WRONG_CODE_MAX_FAILURES,
+            Some(w) => w.failures.saturating_add(w.in_flight) < WRONG_CODE_MAX_FAILURES,
             None => true,
         }
+    }
+
+    /// Reserves one in-flight verification slot for `source` if
+    /// `failures + in_flight < WRONG_CODE_MAX_FAILURES`. Prevents a concurrent
+    /// burst of requests from one IP from all passing the gate before any
+    /// Argon2id check finishes.
+    pub fn try_begin(self: &Arc<Self>, source: IpAddr, now: Instant) -> Option<WrongCodeAttempt> {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::prune_expired(&mut entries, now);
+        let entry = entries.entry(source).or_insert(SourceWindow {
+            failures: 0,
+            in_flight: 0,
+            start: now,
+        });
+        if entry.failures.saturating_add(entry.in_flight) >= WRONG_CODE_MAX_FAILURES {
+            return None;
+        }
+        entry.in_flight += 1;
+        Some(WrongCodeAttempt {
+            limiter: Arc::clone(self),
+            source,
+            now,
+            completed: false,
+        })
     }
 
     /// Records one wrong code for the source; a failure after the window has
     /// passed starts a fresh window.
     pub fn record_failure(&self, source: IpAddr, now: Instant) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        let fresh = !matches!(
-            entries.get(&source),
-            Some((_, start)) if now.duration_since(*start) < WRONG_CODE_WINDOW
-        );
-        if fresh {
-            entries.insert(source, (1, now));
-        } else if let Some((count, _)) = entries.get_mut(&source) {
-            *count += 1;
+        Self::prune_expired(&mut entries, now);
+        let entry = entries.entry(source).or_insert(SourceWindow {
+            failures: 0,
+            in_flight: 0,
+            start: now,
+        });
+        entry.failures = entry.failures.saturating_add(1);
+    }
+
+    fn finish_success(&self, source: IpAddr) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(w) = entries.get_mut(&source) {
+            w.in_flight = w.in_flight.saturating_sub(1);
+            if w.failures == 0 && w.in_flight == 0 {
+                entries.remove(&source);
+            }
         }
+    }
+
+    fn finish_failure(&self, source: IpAddr, now: Instant) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::prune_expired(&mut entries, now);
+        let entry = entries.entry(source).or_insert(SourceWindow {
+            failures: 0,
+            in_flight: 0,
+            start: now,
+        });
+        entry.in_flight = entry.in_flight.saturating_sub(1);
+        entry.failures = entry.failures.saturating_add(1);
     }
 }
 
@@ -127,8 +288,9 @@ impl Default for WrongCodeLimiter {
 }
 
 /// The challenge route's guard: refuses a source that is locked for wrong
-/// codes, then checks the `X-YQ-Reg` header against the stored Argon2id
-/// hash. A missing, wrong or over-limit credential is the same constant 401.
+/// codes, then checks the `X-YQ-Reg` header against the cached Argon2id hash
+/// under the server's concurrency bound. A missing, oversized, wrong or
+/// over-limit credential is the same constant 401.
 pub struct RegistrationGuard;
 
 impl FromRequestParts<ApiState> for RegistrationGuard {
@@ -140,21 +302,38 @@ impl FromRequestParts<ApiState> for RegistrationGuard {
             // `run_api` always builds it with.
             return Err(internal());
         };
-        let source = peer.ip();
+        let source = client_ip(parts, peer.ip(), state.trust_proxy);
         let now = Instant::now();
-        if !state.wrong_codes.allows(source, now) {
+        let Some(attempt) = state.wrong_codes.try_begin(source, now) else {
             return Err(unauthorized());
-        }
+        };
         let code = parts
             .headers
             .get(REGISTRATION_CODE_HEADER)
-            .and_then(|value| value.to_str().ok());
-        let checked = match code {
-            Some(code) => state.db.registration_hash_matches(code),
-            None => false,
+            .and_then(|value| value.to_str().ok())
+            .filter(|code| !code.is_empty() && code.len() <= MAX_REGISTRATION_CODE_LEN)
+            .map(str::to_owned);
+        let Some(code) = code else {
+            attempt.fail();
+            return Err(unauthorized());
         };
+        let Ok(permit) = Arc::clone(&state.argon2_permits).acquire_owned().await else {
+            return Err(internal());
+        };
+        let hash = Arc::clone(&state.registration_hash);
+        let checked = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let ok = verify_registration_code(&hash, &code);
+            if ok {
+                attempt.succeed();
+            } else {
+                attempt.fail();
+            }
+            ok
+        })
+        .await
+        .unwrap_or(false);
         if !checked {
-            state.wrong_codes.record_failure(source, now);
             return Err(unauthorized());
         }
         Ok(Self)
@@ -185,10 +364,12 @@ impl FromRequest<ApiState> for Signed {
         // answer is the same constant 401 a bad signature would give (no
         // existence oracle — telling registered from unregistered needs the
         // private key).
-        let device = match state.db.device_by_key(public.as_bytes()) {
-            Ok(Some(device)) => device,
-            Ok(None) => return Err(unauthorized()),
-            Err(_) => return Err(internal()),
+        let db = Arc::clone(&state.db);
+        let key = *public.as_bytes();
+        let device = match tokio::task::spawn_blocking(move || db.device_by_key(&key)).await {
+            Ok(Ok(Some(device))) => device,
+            Ok(Ok(None)) => return Err(unauthorized()),
+            Ok(Err(_)) | Err(_) => return Err(internal()),
         };
         if verify_headers(
             &public,
@@ -291,6 +472,149 @@ mod tests {
                 "generated codes stay on the table"
             );
         }
+    }
+
+    #[test]
+    fn client_ip_honors_proxy_headers_only_when_trusted() {
+        let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let req = axum::http::Request::builder()
+            .header("x-forwarded-for", "198.51.100.9, 203.0.113.42")
+            .header("x-real-ip", "203.0.113.7")
+            .body(())
+            .expect("request");
+        let (parts, ()) = req.into_parts();
+        assert_eq!(client_ip(&parts, peer, false), peer);
+        assert_eq!(
+            client_ip(&parts, peer, true),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)),
+            "rightmost X-Forwarded-For entry wins over client-prepended IP"
+        );
+
+        let req_real = axum::http::Request::builder()
+            .header("x-real-ip", "203.0.113.7")
+            .body(())
+            .expect("request");
+        let (parts_real, ()) = req_real.into_parts();
+        assert_eq!(
+            client_ip(&parts_real, peer, true),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))
+        );
+    }
+
+    #[test]
+    fn client_ip_reads_last_header_and_rightmost_token_without_walking_left() {
+        let peer = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+        // Multi-header X-Forwarded-For spoofing: the client forged the first
+        // header, the proxy appended the second; the LAST header must win.
+        let multi = axum::http::Request::builder()
+            .header("x-forwarded-for", "198.51.100.1")
+            .header("x-forwarded-for", "203.0.113.55")
+            .body(())
+            .expect("request");
+        let (parts_multi, ()) = multi.into_parts();
+        assert_eq!(
+            client_ip(&parts_multi, peer, true),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55))
+        );
+
+        // Rightmost token with port (`ip:port` and `[ipv6]:port`) and bracketed
+        // `[ipv6]` are parsed directly.
+        for (raw, expected) in [
+            (
+                "198.51.100.9, 203.0.113.42:54321",
+                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42)),
+            ),
+            (
+                "198.51.100.9, [2001:db8::1]:8443",
+                "2001:db8::1".parse::<IpAddr>().expect("ipv6"),
+            ),
+            (
+                "198.51.100.9, [2001:db8::2]",
+                "2001:db8::2".parse::<IpAddr>().expect("ipv6"),
+            ),
+            (
+                "198.51.100.9, 2001:db8::3",
+                "2001:db8::3".parse::<IpAddr>().expect("ipv6"),
+            ),
+        ] {
+            let req = axum::http::Request::builder()
+                .header("x-forwarded-for", raw)
+                .body(())
+                .expect("request");
+            let (parts, ()) = req.into_parts();
+            assert_eq!(client_ip(&parts, peer, true), expected, "raw={raw}");
+        }
+
+        // Unparseable rightmost token MUST fall back to peer and NEVER walk
+        // leftward into a client-prepended IP (nor fall through to X-Real-IP).
+        let unparseable = axum::http::Request::builder()
+            .header("x-forwarded-for", "198.51.100.9, not-an-ip")
+            .header("x-real-ip", "203.0.113.7")
+            .body(())
+            .expect("request");
+        let (parts_bad, ()) = unparseable.into_parts();
+        assert_eq!(client_ip(&parts_bad, peer, true), peer);
+
+        // Non-ASCII last X-Forwarded-For falls back to peer.
+        let mut req_non_ascii = axum::http::Request::builder()
+            .header("x-forwarded-for", "198.51.100.9")
+            .body(())
+            .expect("request");
+        req_non_ascii.headers_mut().append(
+            "x-forwarded-for",
+            axum::http::HeaderValue::from_bytes(&[0xff, 0xfe]).expect("header bytes"),
+        );
+        let (parts_non_ascii, ()) = req_non_ascii.into_parts();
+        assert_eq!(client_ip(&parts_non_ascii, peer, true), peer);
+
+        // Multi-header X-Real-IP uses the LAST header and accepts ip:port / [ipv6].
+        let real_multi = axum::http::Request::builder()
+            .header("x-real-ip", "198.51.100.1")
+            .header("x-real-ip", "[2001:db8::9]:9000")
+            .body(())
+            .expect("request");
+        let (parts_real_multi, ()) = real_multi.into_parts();
+        assert_eq!(
+            client_ip(&parts_real_multi, peer, true),
+            "2001:db8::9".parse::<IpAddr>().expect("ipv6")
+        );
+    }
+
+    #[test]
+    fn concurrent_in_flight_attempts_cannot_bypass_wrong_code_limit() {
+        let limiter = Arc::new(WrongCodeLimiter::new());
+        let source = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let start = Instant::now();
+        let mut attempts = Vec::new();
+        for _ in 0..WRONG_CODE_MAX_FAILURES {
+            attempts.push(
+                limiter
+                    .try_begin(source, start)
+                    .expect("in-flight slot below limit"),
+            );
+        }
+        // An 11th concurrent attempt is blocked immediately before any Argon2id
+        // check has completed.
+        assert!(limiter.try_begin(source, start).is_none());
+        assert!(!limiter.allows(source, start));
+
+        // Succeeding releases the in-flight reservation without adding a failure.
+        attempts.pop().expect("attempt").succeed();
+        assert!(limiter.allows(source, start));
+        let extra = limiter
+            .try_begin(source, start)
+            .expect("slot freed after success");
+        attempts.push(extra);
+        assert!(limiter.try_begin(source, start).is_none());
+
+        // Failing converts all in-flight reservations into recorded failures.
+        for attempt in attempts {
+            attempt.fail();
+        }
+        assert!(limiter.try_begin(source, start).is_none());
+        assert!(!limiter.allows(source, start));
+        assert!(limiter.allows(source, start + WRONG_CODE_WINDOW));
     }
 
     #[test]

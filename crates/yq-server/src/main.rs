@@ -38,6 +38,10 @@ struct Cli {
     /// (loopback and testing only).
     #[arg(long, num_args = 0..=1, default_missing_value = "")]
     public_host: Option<String>,
+    /// Trust `X-Forwarded-For` / `X-Real-IP` for per-source wrong-code rate
+    /// limiting when running behind a reverse proxy.
+    #[arg(long)]
+    trust_proxy: bool,
 }
 
 #[tokio::main]
@@ -60,6 +64,7 @@ async fn main() {
         db_path: cli.db,
         registration_code,
         relay,
+        trust_proxy: cli.trust_proxy,
     })
     .await
     {
@@ -85,7 +90,33 @@ async fn main() {
         }
         None => {}
     }
-    // Run until the operator stops it; then close gracefully.
-    tokio::signal::ctrl_c().await.ok();
+    // Run until the operator (or Docker/systemd SIGTERM) stops it.
+    shutdown_signal().await;
     server.shutdown().await;
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    {
+        let terminate = async {
+            if let Ok(mut sig) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                sig.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            () = ctrl_c => {}
+            () = terminate => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        ctrl_c.await;
+    }
 }

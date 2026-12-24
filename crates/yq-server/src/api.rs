@@ -7,7 +7,7 @@
 //! TTL, wrong-code limit — are the constants below.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -46,6 +46,8 @@ pub const WRONG_CODE_MAX_FAILURES: u32 = 10;
 pub const WRONG_CODE_WINDOW: Duration = Duration::from_secs(600);
 /// Largest request body accepted on any route.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
+/// Maximum number of outstanding challenges kept in memory at once.
+pub const MAX_CHALLENGES: usize = 4_096;
 /// The `server_config` key holding the registration code's Argon2id hash.
 pub const REGISTRATION_HASH_KEY: &str = "registration_hash";
 
@@ -64,6 +66,11 @@ pub struct ApiState {
     /// dropped once used. Expired entries are pruned on each issue.
     pub(crate) challenges: Arc<Mutex<HashMap<String, Challenge>>>,
     pub(crate) wrong_codes: Arc<WrongCodeLimiter>,
+    /// The registration code's Argon2id PHC hash, cached at startup so
+    /// `RegistrationGuard` never contends on the SQLite mutex to read it.
+    pub(crate) registration_hash: Arc<str>,
+    /// Bounds concurrent Argon2id verifications across the server.
+    pub(crate) argon2_permits: Arc<tokio::sync::Semaphore>,
     /// The relay address handed out as-is; `Some` when a public host is
     /// configured.
     pub(crate) relay_url: Option<String>,
@@ -71,6 +78,8 @@ pub struct ApiState {
     /// for answering from the request's Host header when no public host is
     /// configured.
     pub(crate) relay_port: Option<u16>,
+    /// Trust `X-Forwarded-For` / `X-Real-IP` for per-source rate limiting.
+    pub(crate) trust_proxy: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -106,6 +115,9 @@ pub struct ServerOpts {
     pub registration_code: Option<String>,
     /// The embedded relay's options; `None` runs no relay.
     pub relay: Option<RelayOpts>,
+    /// Whether to read client IP from `X-Forwarded-For` / `X-Real-IP` behind
+    /// a reverse proxy. Keep `false` when exposed directly.
+    pub trust_proxy: bool,
 }
 
 /// A running server: the real address (port 0 filled in), the embedded relay
@@ -146,21 +158,25 @@ pub async fn run_api(opts: ServerOpts) -> Result<(RunningServer, Option<String>)
     // and only a first run has a plaintext to hand back, exactly once.
     // A blank code is no code: an empty variable or argument must not
     // replace the stored code with one that anybody can present.
-    let plaintext = match opts.registration_code.filter(|code| !code.is_empty()) {
-        Some(code) => {
-            if !db.registration_hash_matches(&code) {
+    let (registration_hash, plaintext) = match opts
+        .registration_code
+        .filter(|code| !code.is_empty())
+    {
+        Some(code) => match db.config_get(REGISTRATION_HASH_KEY)? {
+            Some(existing) if auth::verify_registration_code(&existing, &code) => (existing, None),
+            _ => {
                 let hash = auth::hash_registration_code(&code)?;
                 db.config_set(REGISTRATION_HASH_KEY, &hash)?;
+                (hash, None)
             }
-            None
-        }
+        },
         None => match db.config_get(REGISTRATION_HASH_KEY)? {
-            Some(_) => None,
+            Some(existing) => (existing, None),
             None => {
                 let code = auth::generate_registration_code()?;
                 let hash = auth::hash_registration_code(&code)?;
                 db.config_set(REGISTRATION_HASH_KEY, &hash)?;
-                Some(code)
+                (hash, Some(code))
             }
         },
     };
@@ -169,8 +185,11 @@ pub async fn run_api(opts: ServerOpts) -> Result<(RunningServer, Option<String>)
         nonces: Arc::new(NonceCache::new(NONCE_TTL)),
         challenges: Arc::new(Mutex::new(HashMap::new())),
         wrong_codes: Arc::new(WrongCodeLimiter::new()),
+        registration_hash: Arc::from(registration_hash),
+        argon2_permits: Arc::new(tokio::sync::Semaphore::new(auth::MAX_CONCURRENT_ARGON2)),
         relay_url,
         relay_port,
+        trust_proxy: opts.trust_proxy,
     };
     let devices_path = format!("{API_PREFIX}/devices");
     let app = axum::Router::new()
@@ -242,8 +261,13 @@ async fn challenge(
             .challenges
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        cache.retain(|_, (_, expires)| *expires > now);
-        cache.insert(request.public_key, (challenge.to_vec(), expires));
+        insert_challenge(
+            &mut cache,
+            request.public_key,
+            challenge.to_vec(),
+            now,
+            expires,
+        );
     }
     Json(ChallengeReply {
         challenge_b64: STANDARD.encode(challenge),
@@ -313,19 +337,32 @@ async fn register(State(state): State<ApiState>, req: Request) -> Response {
     {
         return unauthorized();
     }
-    // A used challenge is dropped.
-    state
-        .challenges
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(&request.public_key);
+    // Consume the challenge atomically so two concurrent requests signing the
+    // same challenge with different nonces cannot both pass.
+    let consumed = {
+        let mut cache = state
+            .challenges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match cache.get(&request.public_key) {
+            Some((bytes, _)) if bytes == &challenge_bytes => {
+                cache.remove(&request.public_key);
+                true
+            }
+            _ => false,
+        }
+    };
+    if !consumed {
+        return unauthorized();
+    }
+    let db = Arc::clone(&state.db);
+    let key = *public.as_bytes();
+    let name = request.name;
+    let platform = request.platform;
     let (short_id, _is_new) =
-        match state
-            .db
-            .register(public.as_bytes(), &request.name, &request.platform)
-        {
-            Ok(registered) => registered,
-            Err(_) => return internal(),
+        match tokio::task::spawn_blocking(move || db.register(&key, &name, &platform)).await {
+            Ok(Ok(registered)) => registered,
+            Ok(Err(_)) | Err(_) => return internal(),
         };
     Json(RegisterReply { short_id }).into_response()
 }
@@ -340,14 +377,14 @@ async fn publish(State(state): State<ApiState>, signed: Signed) -> Response {
         Ok(json) => json,
         Err(_) => return internal(),
     };
-    if state
-        .db
-        .upsert_presence(signed.device.id, &addr_json, unix_ms())
-        .is_err()
+    let db = Arc::clone(&state.db);
+    let device_id = signed.device.id;
+    let now = unix_ms();
+    match tokio::task::spawn_blocking(move || db.upsert_presence(device_id, &addr_json, now)).await
     {
-        return internal();
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(_)) | Err(_) => internal(),
     }
-    StatusCode::NO_CONTENT.into_response()
 }
 
 /// GET /api/v1/lookup/{short_id} — the short ID's key, name and presence;
@@ -357,10 +394,16 @@ async fn lookup(
     Path(short_id): Path<String>,
     _signed: Signed,
 ) -> Response {
-    let row = match state.db.lookup(&short_id, unix_ms(), HEARTBEAT_WINDOW) {
-        Ok(row) => row,
-        Err(_) => return internal(),
-    };
+    let db = Arc::clone(&state.db);
+    let lookup_id = short_id.clone();
+    let now = unix_ms();
+    let row =
+        match tokio::task::spawn_blocking(move || db.lookup(&lookup_id, now, HEARTBEAT_WINDOW))
+            .await
+        {
+            Ok(Ok(row)) => row,
+            Ok(Err(_)) | Err(_) => return internal(),
+        };
     let Some(row) = row else {
         return not_found();
     };
@@ -383,9 +426,12 @@ async fn lookup(
 
 /// GET /api/v1/devices — every registered device with its online state.
 async fn devices(State(state): State<ApiState>, _signed: Signed) -> Response {
-    let devices = match state.db.devices(unix_ms(), HEARTBEAT_WINDOW) {
-        Ok(devices) => devices,
-        Err(_) => return internal(),
+    let db = Arc::clone(&state.db);
+    let now = unix_ms();
+    let devices = match tokio::task::spawn_blocking(move || db.devices(now, HEARTBEAT_WINDOW)).await
+    {
+        Ok(Ok(devices)) => devices,
+        Ok(Err(_)) | Err(_) => return internal(),
     };
     Json(DevicesReply { devices }).into_response()
 }
@@ -403,14 +449,63 @@ async fn relay(State(state): State<ApiState>, headers: HeaderMap, _signed: Signe
     Json(RelayReply { relay_url }).into_response()
 }
 
-/// The host part of the request's `Host` header, port stripped (an IPv6
-/// literal keeps its brackets: `[::1]:8710` splits the same way). `None`
-/// when the header is missing or unreadable.
+/// Inserts a newly issued challenge into `cache`, pruning expired entries
+/// first and evicting the entry with the earliest expiry whenever inserting a
+/// new key would exceed [`MAX_CHALLENGES`].
+fn insert_challenge(
+    cache: &mut HashMap<String, Challenge>,
+    key: String,
+    challenge: Vec<u8>,
+    now: u64,
+    expires: u64,
+) {
+    cache.retain(|_, (_, exp)| *exp > now);
+    while !cache.contains_key(&key) && cache.len() >= MAX_CHALLENGES {
+        let Some(oldest_key) = cache
+            .iter()
+            .min_by_key(|(_, (_, exp))| *exp)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        cache.remove(&oldest_key);
+    }
+    cache.insert(key, (challenge, expires));
+}
+
+/// The host part of the request's `Host` header, port stripped and formatted
+/// ready for `http://{host}:{port}` (IPv6 literals — whether bracketed or bare
+/// like `::1` / `2001:db8::1` — are returned with brackets). `None` when the
+/// header is missing, unreadable or malformed.
 fn host_of(headers: &HeaderMap) -> Option<String> {
     let value = headers.get(axum::http::header::HOST)?.to_str().ok()?.trim();
-    let host = match value.rsplit_once(':') {
+    if value.is_empty() {
+        return None;
+    }
+    if let Some(rest) = value.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let inner = &rest[..close];
+        if inner.is_empty() {
+            return None;
+        }
+        let after = &rest[close + 1..];
+        if after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Some(format!("[{inner}]"));
+        }
+        return None;
+    }
+    let colon_count = value.bytes().filter(|&b| b == b':').count();
+    if colon_count > 1 {
+        return value.parse::<Ipv6Addr>().ok().map(|_| format!("[{value}]"));
+    }
+    let host = match value.split_once(':') {
         Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
-        _ => value,
+        Some(_) => return None,
+        None => value,
     };
     if host.is_empty() {
         None
@@ -460,4 +555,89 @@ pub(crate) fn unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn headers_with_host(host: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::HOST,
+            HeaderValue::from_str(host).expect("host header"),
+        );
+        headers
+    }
+
+    #[test]
+    fn host_of_formats_ipv4_domain_and_ipv6_hosts() {
+        assert_eq!(
+            host_of(&headers_with_host("127.0.0.1:8710")).as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            host_of(&headers_with_host("relay.example.com:8710")).as_deref(),
+            Some("relay.example.com")
+        );
+        assert_eq!(
+            host_of(&headers_with_host("relay.example.com")).as_deref(),
+            Some("relay.example.com")
+        );
+        assert_eq!(
+            host_of(&headers_with_host("[::1]:8710")).as_deref(),
+            Some("[::1]")
+        );
+        assert_eq!(
+            host_of(&headers_with_host("[::1]")).as_deref(),
+            Some("[::1]")
+        );
+        assert_eq!(host_of(&headers_with_host("::1")).as_deref(), Some("[::1]"));
+        assert_eq!(
+            host_of(&headers_with_host("2001:db8::1")).as_deref(),
+            Some("[2001:db8::1]")
+        );
+        assert_eq!(
+            host_of(&headers_with_host("[2001:db8::1]:8710")).as_deref(),
+            Some("[2001:db8::1]")
+        );
+        assert_eq!(host_of(&headers_with_host("")), None);
+        assert_eq!(host_of(&headers_with_host(":8710")), None);
+        assert_eq!(host_of(&headers_with_host("[]:8710")), None);
+        assert_eq!(host_of(&headers_with_host("example.com:notaport")), None);
+    }
+
+    #[test]
+    fn challenges_cache_evicts_earliest_expiry_at_cap() {
+        let mut cache = HashMap::new();
+        let now = 1_000u64;
+        for i in 0..MAX_CHALLENGES {
+            insert_challenge(
+                &mut cache,
+                format!("key-{i}"),
+                vec![i as u8],
+                now,
+                now + 10_000 + i as u64,
+            );
+        }
+        assert_eq!(cache.len(), MAX_CHALLENGES);
+
+        // Re-issuing an existing key does not evict another entry.
+        insert_challenge(&mut cache, "key-1".to_string(), vec![99], now, now + 99_999);
+        assert_eq!(cache.len(), MAX_CHALLENGES);
+        assert!(cache.contains_key("key-0"));
+
+        // Inserting a brand-new key evicts key-0 (earliest expiry).
+        insert_challenge(
+            &mut cache,
+            "key-new".to_string(),
+            vec![42],
+            now,
+            now + 50_000,
+        );
+        assert_eq!(cache.len(), MAX_CHALLENGES);
+        assert!(!cache.contains_key("key-0"));
+        assert!(cache.contains_key("key-new"));
+    }
 }
