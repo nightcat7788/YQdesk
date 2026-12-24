@@ -80,7 +80,10 @@ class _DevicesScreenState extends State<DevicesScreen> {
                       const SizedBox(height: 4),
                       Text(
                         '展示目录服务器与局域网发现到的全部受控设备，支持一键发起远控。',
-                        style: TextStyle(color: p.textSecondary, fontSize: 13.5),
+                        style: TextStyle(
+                          color: p.textSecondary,
+                          fontSize: 13.5,
+                        ),
                       ),
                     ],
                   ),
@@ -267,10 +270,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
 }
 
 class _DeviceRowCard extends StatelessWidget {
-  const _DeviceRowCard({
-    required this.device,
-    required this.onConnect,
-  });
+  const _DeviceRowCard({required this.device, required this.onConnect});
 
   final YqDeviceItem device;
   final ValueChanged<String> onConnect;
@@ -403,11 +403,7 @@ class _StatusChip extends StatelessWidget {
       ),
       child: Text(
         label,
-        style: TextStyle(
-          color: fg,
-          fontSize: 11,
-          fontWeight: FontWeight.w700,
-        ),
+        style: TextStyle(color: fg, fontSize: 11, fontWeight: FontWeight.w700),
       ),
     );
   }

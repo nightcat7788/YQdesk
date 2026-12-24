@@ -6,6 +6,251 @@ enum YqSessionPhase { idle, connecting, connected, reconnecting, error }
 
 enum YqSignalLevel { none, poor, fair, good }
 
+enum YqQualityTier {
+  smooth('smooth', '流畅'),
+  hd('hd', '高清'),
+  original('original', '原画');
+
+  const YqQualityTier(this.wireValue, this.label);
+  final String wireValue;
+  final String label;
+
+  static YqQualityTier fromWire(Object? raw) {
+    switch (_asString(raw).toLowerCase().trim()) {
+      case 'smooth':
+        return YqQualityTier.smooth;
+      case 'original':
+        return YqQualityTier.original;
+      case 'hd':
+      default:
+        return YqQualityTier.hd;
+    }
+  }
+}
+
+enum YqTransferDirection { send, recv }
+
+enum YqTransferState { waiting, transferring, paused, done, failed }
+
+class YqFileEntry {
+  const YqFileEntry({
+    required this.name,
+    required this.path,
+    this.isDir = false,
+    this.size = 0,
+    this.modifiedMs = 0,
+  });
+
+  final String name;
+  final String path;
+  final bool isDir;
+  final int size;
+  final int modifiedMs;
+
+  factory YqFileEntry.fromJson(Map<String, dynamic> json) {
+    return YqFileEntry(
+      name: _asString(json['name']),
+      path: _asString(json['path']),
+      isDir: _asBool(json['isDir']),
+      size: _asInt(json['size']),
+      modifiedMs: _asInt(json['modifiedMs']),
+    );
+  }
+}
+
+class YqTransferItem {
+  const YqTransferItem({
+    required this.id,
+    required this.name,
+    this.direction = YqTransferDirection.send,
+    this.state = YqTransferState.waiting,
+    this.stateLabel = '',
+    this.size = 0,
+    this.doneBytes = 0,
+    this.progress = 0.0,
+    this.localPath = '',
+    this.error = '',
+    this.canCancel = false,
+    this.canOpenFolder = false,
+  });
+
+  final String id;
+  final String name;
+  final YqTransferDirection direction;
+  final YqTransferState state;
+  final String stateLabel;
+  final int size;
+  final int doneBytes;
+  final double progress;
+  final String localPath;
+  final String error;
+  final bool canCancel;
+  final bool canOpenFolder;
+
+  bool get isActive =>
+      state == YqTransferState.waiting ||
+      state == YqTransferState.transferring ||
+      state == YqTransferState.paused;
+
+  String get displayStateLabel {
+    if (stateLabel.isNotEmpty) return stateLabel;
+    switch (state) {
+      case YqTransferState.waiting:
+        return '等待中';
+      case YqTransferState.transferring:
+        return '传输中';
+      case YqTransferState.paused:
+        return '已暂停';
+      case YqTransferState.done:
+        return direction == YqTransferDirection.send ? '已发送' : '已接收';
+      case YqTransferState.failed:
+        return '失败';
+    }
+  }
+
+  factory YqTransferItem.fromJson(Map<String, dynamic> json) {
+    final direction = _parseTransferDirection(json['direction']);
+    final state = _parseTransferState(json['state']);
+    final size = _asInt(json['size']);
+    final doneBytes = _asInt(json['doneBytes']);
+    var rawProgress = _asDouble(json['progress'], fallback: -1.0);
+    double normalizedProgress;
+    if (rawProgress < 0.0) {
+      if (state == YqTransferState.done) {
+        normalizedProgress = 1.0;
+      } else if (size > 0 && doneBytes > 0) {
+        normalizedProgress = (doneBytes / size).clamp(0.0, 1.0);
+      } else {
+        normalizedProgress = 0.0;
+      }
+    } else if (rawProgress > 1.0) {
+      normalizedProgress = (rawProgress / 100.0).clamp(0.0, 1.0);
+    } else {
+      normalizedProgress = rawProgress.clamp(0.0, 1.0);
+    }
+
+    return YqTransferItem(
+      id: _asString(json['id']),
+      name: _asString(json['name']),
+      direction: direction,
+      state: state,
+      stateLabel: _asString(json['stateLabel']),
+      size: size,
+      doneBytes: doneBytes,
+      progress: normalizedProgress,
+      localPath: _asString(json['localPath']),
+      error: _asString(json['error']),
+      canCancel: _asBool(json['canCancel']),
+      canOpenFolder: _asBool(json['canOpenFolder']),
+    );
+  }
+
+  YqTransferItem copyWith({
+    YqTransferState? state,
+    String? stateLabel,
+    int? doneBytes,
+    double? progress,
+    String? error,
+    bool? canCancel,
+    bool? canOpenFolder,
+  }) {
+    return YqTransferItem(
+      id: id,
+      name: name,
+      direction: direction,
+      state: state ?? this.state,
+      stateLabel: stateLabel ?? this.stateLabel,
+      size: size,
+      doneBytes: doneBytes ?? this.doneBytes,
+      progress: progress ?? this.progress,
+      localPath: localPath,
+      error: error ?? this.error,
+      canCancel: canCancel ?? this.canCancel,
+      canOpenFolder: canOpenFolder ?? this.canOpenFolder,
+    );
+  }
+}
+
+class YqFileTransferState {
+  const YqFileTransferState({
+    this.receiveDir = '',
+    this.localPath = '',
+    this.localCanBack = false,
+    this.localError = '',
+    this.localEntries = const [],
+    this.remotePath = '',
+    this.remoteCanBack = false,
+    this.remoteError = '',
+    this.remoteLoading = false,
+    this.remoteEntries = const [],
+    this.transfers = const [],
+  });
+
+  final String receiveDir;
+  final String localPath;
+  final bool localCanBack;
+  final String localError;
+  final List<YqFileEntry> localEntries;
+  final String remotePath;
+  final bool remoteCanBack;
+  final String remoteError;
+  final bool remoteLoading;
+  final List<YqFileEntry> remoteEntries;
+  final List<YqTransferItem> transfers;
+
+  int get activeTransferCount => transfers.where((t) => t.isActive).length;
+
+  factory YqFileTransferState.fromJson(Map<String, dynamic> json) {
+    return YqFileTransferState(
+      receiveDir: _asString(json['receiveDir']),
+      localPath: _asString(json['localPath']),
+      localCanBack: _asBool(json['localCanBack']),
+      localError: _asString(json['localError']),
+      localEntries: _asList(json['localEntries'])
+          .map((e) => YqFileEntry.fromJson(_asMap(e)))
+          .toList(growable: false),
+      remotePath: _asString(json['remotePath']),
+      remoteCanBack: _asBool(json['remoteCanBack']),
+      remoteError: _asString(json['remoteError']),
+      remoteLoading: _asBool(json['remoteLoading']),
+      remoteEntries: _asList(json['remoteEntries'])
+          .map((e) => YqFileEntry.fromJson(_asMap(e)))
+          .toList(growable: false),
+      transfers: _asList(json['transfers'])
+          .map((e) => YqTransferItem.fromJson(_asMap(e)))
+          .toList(growable: false),
+    );
+  }
+
+  YqFileTransferState copyWith({
+    String? receiveDir,
+    String? localPath,
+    bool? localCanBack,
+    String? localError,
+    List<YqFileEntry>? localEntries,
+    String? remotePath,
+    bool? remoteCanBack,
+    String? remoteError,
+    bool? remoteLoading,
+    List<YqFileEntry>? remoteEntries,
+    List<YqTransferItem>? transfers,
+  }) {
+    return YqFileTransferState(
+      receiveDir: receiveDir ?? this.receiveDir,
+      localPath: localPath ?? this.localPath,
+      localCanBack: localCanBack ?? this.localCanBack,
+      localError: localError ?? this.localError,
+      localEntries: localEntries ?? this.localEntries,
+      remotePath: remotePath ?? this.remotePath,
+      remoteCanBack: remoteCanBack ?? this.remoteCanBack,
+      remoteError: remoteError ?? this.remoteError,
+      remoteLoading: remoteLoading ?? this.remoteLoading,
+      remoteEntries: remoteEntries ?? this.remoteEntries,
+      transfers: transfers ?? this.transfers,
+    );
+  }
+}
+
 class YqTrustedDevice {
   const YqTrustedDevice({
     required this.key,
@@ -130,10 +375,7 @@ class YqRecentDevice {
 }
 
 class YqPromptRequest {
-  const YqPromptRequest({
-    required this.text,
-    required this.trustOffered,
-  });
+  const YqPromptRequest({required this.text, required this.trustOffered});
 
   final String text;
   final bool trustOffered;
@@ -228,6 +470,15 @@ class YqSessionState {
     this.width = 0,
     this.height = 0,
     this.frameSeq = 0,
+    this.rttMs = 0,
+    this.fps = 0,
+    this.bitrateKbps = 0,
+    this.qualityTier = YqQualityTier.hd,
+    this.qualitySupported = true,
+    this.privacyMode = false,
+    this.privacySupported = false,
+    this.fileSupported = false,
+    this.fileTransfer = const YqFileTransferState(),
     this.clipboardOn = true,
     this.audioOn = true,
     this.remoteMuted = false,
@@ -248,6 +499,15 @@ class YqSessionState {
   final int width;
   final int height;
   final int frameSeq;
+  final int rttMs;
+  final int fps;
+  final int bitrateKbps;
+  final YqQualityTier qualityTier;
+  final bool qualitySupported;
+  final bool privacyMode;
+  final bool privacySupported;
+  final bool fileSupported;
+  final YqFileTransferState fileTransfer;
   final bool clipboardOn;
   final bool audioOn;
   final bool remoteMuted;
@@ -271,6 +531,17 @@ class YqSessionState {
       width: _asInt(json['width']),
       height: _asInt(json['height']),
       frameSeq: _asInt(json['frameSeq']),
+      rttMs: _asInt(json['rttMs']),
+      fps: _asInt(json['fps']),
+      bitrateKbps: _asInt(json['bitrateKbps']),
+      qualityTier: YqQualityTier.fromWire(json['qualityTier']),
+      qualitySupported: _asBool(json['qualitySupported'], fallback: true),
+      privacyMode: _asBool(json['privacyMode']),
+      privacySupported: _asBool(json['privacySupported']),
+      fileSupported: _asBool(json['fileSupported']),
+      fileTransfer: json['fileTransfer'] is Map
+          ? YqFileTransferState.fromJson(_asMap(json['fileTransfer']))
+          : const YqFileTransferState(),
       clipboardOn: _asBool(json['clipboardOn'], fallback: true),
       audioOn: _asBool(json['audioOn'], fallback: true),
       remoteMuted: _asBool(json['remoteMuted']),
@@ -297,6 +568,15 @@ class YqSessionState {
     int? width,
     int? height,
     int? frameSeq,
+    int? rttMs,
+    int? fps,
+    int? bitrateKbps,
+    YqQualityTier? qualityTier,
+    bool? qualitySupported,
+    bool? privacyMode,
+    bool? privacySupported,
+    bool? fileSupported,
+    YqFileTransferState? fileTransfer,
     bool? clipboardOn,
     bool? audioOn,
     bool? remoteMuted,
@@ -318,6 +598,15 @@ class YqSessionState {
       width: width ?? this.width,
       height: height ?? this.height,
       frameSeq: frameSeq ?? this.frameSeq,
+      rttMs: rttMs ?? this.rttMs,
+      fps: fps ?? this.fps,
+      bitrateKbps: bitrateKbps ?? this.bitrateKbps,
+      qualityTier: qualityTier ?? this.qualityTier,
+      qualitySupported: qualitySupported ?? this.qualitySupported,
+      privacyMode: privacyMode ?? this.privacyMode,
+      privacySupported: privacySupported ?? this.privacySupported,
+      fileSupported: fileSupported ?? this.fileSupported,
+      fileTransfer: fileTransfer ?? this.fileTransfer,
       clipboardOn: clipboardOn ?? this.clipboardOn,
       audioOn: audioOn ?? this.audioOn,
       remoteMuted: remoteMuted ?? this.remoteMuted,
@@ -569,6 +858,50 @@ int _asInt(Object? value, {int fallback = 0}) {
   if (value is num) return value.toInt();
   if (value is String) return int.tryParse(value) ?? fallback;
   return fallback;
+}
+
+double _asDouble(Object? value, {double fallback = 0.0}) {
+  if (value is double) return value;
+  if (value is num) return value.toDouble();
+  if (value is String) return double.tryParse(value) ?? fallback;
+  return fallback;
+}
+
+YqTransferDirection _parseTransferDirection(Object? raw) {
+  switch (_asString(raw).toLowerCase().trim()) {
+    case 'recv':
+    case 'receive':
+    case 'download':
+      return YqTransferDirection.recv;
+    case 'send':
+    case 'upload':
+    default:
+      return YqTransferDirection.send;
+  }
+}
+
+YqTransferState _parseTransferState(Object? raw) {
+  switch (_asString(raw).toLowerCase().trim()) {
+    case 'transferring':
+    case 'running':
+    case 'active':
+      return YqTransferState.transferring;
+    case 'paused':
+      return YqTransferState.paused;
+    case 'done':
+    case 'completed':
+    case 'finished':
+      return YqTransferState.done;
+    case 'failed':
+    case 'error':
+    case 'cancelled':
+    case 'canceled':
+      return YqTransferState.failed;
+    case 'waiting':
+    case 'queued':
+    default:
+      return YqTransferState.waiting;
+  }
 }
 
 Map<String, dynamic> _asMap(Object? value) {

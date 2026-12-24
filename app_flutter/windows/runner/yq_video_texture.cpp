@@ -1,15 +1,89 @@
 #include "yq_video_texture.h"
 
 #include <flutter/standard_method_codec.h>
+#include <objbase.h>
+#include <shobjidl.h>
 
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
 
 constexpr const char kVideoTextureChannelName[] = "com.yqdesk/video_texture";
 constexpr const wchar_t kYqFfiDllName[] = L"yq_ffi.dll";
+
+std::string WideToUtf8(const wchar_t* wide) {
+  if (wide == nullptr || *wide == L'\0') {
+    return "";
+  }
+  const int required =
+      ::WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr);
+  if (required <= 1) {
+    return "";
+  }
+  std::string utf8(static_cast<size_t>(required - 1), '\0');
+  ::WideCharToMultiByte(CP_UTF8, 0, wide, -1, utf8.data(), required, nullptr,
+                        nullptr);
+  return utf8;
+}
+
+std::vector<std::string> RunNativeFileOpenDialog() {
+  std::vector<std::string> paths;
+  const HRESULT init_hr = ::CoInitializeEx(
+      nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+  const bool com_initialized = SUCCEEDED(init_hr);
+
+  IFileOpenDialog* dialog = nullptr;
+  HRESULT hr = ::CoCreateInstance(CLSID_FileOpenDialog, nullptr,
+                                  CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog));
+  if (SUCCEEDED(hr) && dialog != nullptr) {
+    DWORD options = 0;
+    if (SUCCEEDED(dialog->GetOptions(&options))) {
+      dialog->SetOptions(options | FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST |
+                         FOS_FORCEFILESYSTEM);
+    }
+    // "选择要发送的文件" encoded as pure-ASCII UTF-16 escapes to avoid MSVC
+    // C4819 under /WX when building without /utf-8.
+    dialog->SetTitle(L"\u9009\u62E9\u8981\u53D1\u9001\u7684\u6587\u4EF6");
+
+    // Pass nullptr owner from the detached STA thread so the modal dialog
+    // never cross-thread attaches to the Flutter UI message queue.
+    if (SUCCEEDED(dialog->Show(nullptr))) {
+      IShellItemArray* items = nullptr;
+      if (SUCCEEDED(dialog->GetResults(&items)) && items != nullptr) {
+        DWORD count = 0;
+        if (SUCCEEDED(items->GetCount(&count))) {
+          paths.reserve(count);
+          for (DWORD i = 0; i < count; ++i) {
+            IShellItem* item = nullptr;
+            if (SUCCEEDED(items->GetItemAt(i, &item)) && item != nullptr) {
+              PWSTR file_path = nullptr;
+              if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH,
+                                                 &file_path)) &&
+                  file_path != nullptr) {
+                std::string utf8 = WideToUtf8(file_path);
+                if (!utf8.empty()) {
+                  paths.push_back(std::move(utf8));
+                }
+                ::CoTaskMemFree(file_path);
+              }
+              item->Release();
+            }
+          }
+        }
+        items->Release();
+      }
+    }
+    dialog->Release();
+  }
+
+  if (com_initialized) {
+    ::CoUninitialize();
+  }
+  return paths;
+}
 
 // Process-lifetime synchronized callback state so asynchronous Rust frame-ready
 // notifications or Flutter raster-thread surface acquisitions can never
@@ -130,8 +204,13 @@ HMODULE TryLoadYqFfiDll(bool* out_owns_module) {
 
 YqVideoTextureBridge::YqVideoTextureBridge(
     flutter::FlutterEngine* engine,
-    FullscreenHandler fullscreen_handler)
-    : engine_(engine), fullscreen_handler_(std::move(fullscreen_handler)) {
+    HWND window_handle,
+    FullscreenHandler fullscreen_handler,
+    CursorLockHandler cursor_lock_handler)
+    : engine_(engine),
+      window_handle_(window_handle),
+      fullscreen_handler_(std::move(fullscreen_handler)),
+      cursor_lock_handler_(std::move(cursor_lock_handler)) {
   if (!engine_) {
     return;
   }
@@ -158,11 +237,67 @@ YqVideoTextureBridge::~YqVideoTextureBridge() {
   Dispose();
 }
 
+void YqVideoTextureBridge::NotifyFilesDropped(
+    const std::vector<std::string>& paths) {
+  if (disposed_ || !channel_ || paths.empty()) {
+    return;
+  }
+  flutter::EncodableList list;
+  list.reserve(paths.size());
+  for (const auto& path : paths) {
+    list.emplace_back(path);
+  }
+  channel_->InvokeMethod(
+      "onFilesDropped",
+      std::make_unique<flutter::EncodableValue>(std::move(list)));
+}
+
+void YqVideoTextureBridge::CompletePickFiles(
+    uint64_t request_id,
+    const std::vector<std::string>& paths) {
+  std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result;
+  {
+    std::lock_guard<std::mutex> lock(pick_mutex_);
+    auto it = pending_pick_results_.find(request_id);
+    if (it == pending_pick_results_.end()) {
+      return;
+    }
+    result = std::move(it->second);
+    pending_pick_results_.erase(it);
+  }
+  if (!result) {
+    return;
+  }
+  flutter::EncodableList list;
+  list.reserve(paths.size());
+  for (const auto& path : paths) {
+    list.emplace_back(path);
+  }
+  result->Success(flutter::EncodableValue(std::move(list)));
+}
+
 void YqVideoTextureBridge::Dispose() {
   if (disposed_) {
     return;
   }
   disposed_ = true;
+  if (alive_) {
+    alive_->store(false);
+  }
+
+  std::unordered_map<
+      uint64_t,
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>>
+      pending;
+  {
+    std::lock_guard<std::mutex> lock(pick_mutex_);
+    pending.swap(pending_pick_results_);
+  }
+  for (auto& entry : pending) {
+    if (entry.second) {
+      entry.second->Success(flutter::EncodableValue(flutter::EncodableList()));
+    }
+  }
 
   if (channel_) {
     channel_->SetMethodCallHandler(nullptr);
@@ -179,6 +314,7 @@ void YqVideoTextureBridge::Dispose() {
   acquire_surface_ = nullptr;
   release_surface_ = nullptr;
   texture_registrar_ = nullptr;
+  window_handle_ = nullptr;
   engine_ = nullptr;
 }
 
@@ -218,7 +354,64 @@ void YqVideoTextureBridge::HandleMethodCall(
     return;
   }
 
+  if (method == "pickFiles") {
+    StartPickFilesAsync(std::move(result));
+    return;
+  }
+
+  if (method == "setCursorLocked") {
+    bool locked = false;
+    if (const auto* map =
+            std::get_if<flutter::EncodableMap>(call.arguments())) {
+      auto it = map->find(flutter::EncodableValue("locked"));
+      if (it != map->end()) {
+        if (const auto* b = std::get_if<bool>(&it->second)) {
+          locked = *b;
+        }
+      }
+    } else if (const auto* b = std::get_if<bool>(call.arguments())) {
+      locked = *b;
+    }
+    bool actual = false;
+    if (cursor_lock_handler_) {
+      actual = cursor_lock_handler_(locked);
+    }
+    result->Success(flutter::EncodableValue(actual));
+    return;
+  }
+
   result->NotImplemented();
+}
+
+void YqVideoTextureBridge::StartPickFilesAsync(
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  if (disposed_ || window_handle_ == nullptr || !::IsWindow(window_handle_)) {
+    result->Success(flutter::EncodableValue(flutter::EncodableList()));
+    return;
+  }
+
+  uint64_t request_id = 0;
+  {
+    std::lock_guard<std::mutex> lock(pick_mutex_);
+    request_id = next_pick_request_id_++;
+    pending_pick_results_[request_id] = std::move(result);
+  }
+
+  HWND hwnd = window_handle_;
+  std::shared_ptr<std::atomic<bool>> alive = alive_;
+  std::thread([hwnd, alive, request_id]() {
+    std::vector<std::string> paths = RunNativeFileOpenDialog();
+    if (!alive->load() || !::IsWindow(hwnd)) {
+      return;
+    }
+    auto* payload = new YqPickFilesPayload();
+    payload->request_id = request_id;
+    payload->paths = std::move(paths);
+    if (!::PostMessageW(hwnd, kWmYqPickFilesComplete, 0,
+                        reinterpret_cast<LPARAM>(payload))) {
+      delete payload;
+    }
+  }).detach();
 }
 
 bool YqVideoTextureBridge::EnsureLibraryLoaded() {

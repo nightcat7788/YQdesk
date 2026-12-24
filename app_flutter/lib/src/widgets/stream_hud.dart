@@ -1,17 +1,25 @@
+import 'dart:async';
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../models/yq_state.dart';
 
-/// Centered dark translucent floating capsule HUD rendered above the remote
-/// desktop video surface.
+/// UU-style draggable magnetic floating ball + flat Level-1 control center +
+/// optional compact Network Details overlay rendered above the stream canvas.
 class YqStreamHud extends StatefulWidget {
   const YqStreamHud({
     super.key,
     required this.session,
     required this.isFullscreen,
+    required this.isFileDrawerOpen,
     required this.onSelectDisplay,
+    required this.onSelectQualityTier,
+    required this.onTogglePrivacyMode,
+    required this.onToggleFileDrawer,
     required this.onToggleAudio,
     required this.onToggleRemoteMute,
+    required this.onToggleRelativeMouse,
     required this.onToggleClipboard,
     required this.onSendShortcut,
     required this.onSendText,
@@ -22,9 +30,14 @@ class YqStreamHud extends StatefulWidget {
 
   final YqSessionState session;
   final bool isFullscreen;
+  final bool isFileDrawerOpen;
   final ValueChanged<Object> onSelectDisplay;
+  final ValueChanged<YqQualityTier> onSelectQualityTier;
+  final ValueChanged<bool> onTogglePrivacyMode;
+  final VoidCallback onToggleFileDrawer;
   final ValueChanged<bool> onToggleAudio;
   final ValueChanged<bool> onToggleRemoteMute;
+  final ValueChanged<bool> onToggleRelativeMouse;
   final ValueChanged<bool> onToggleClipboard;
   final ValueChanged<String> onSendShortcut;
   final ValueChanged<String> onSendText;
@@ -37,15 +50,29 @@ class YqStreamHud extends StatefulWidget {
 }
 
 class _YqStreamHudState extends State<YqStreamHud> {
-  bool _collapsed = false;
+  static const double _edgeMargin = 12.0;
+  static const double _ballHeight = 38.0;
+
+  bool _expanded = false;
+  bool _showNetworkDetails = false;
   bool _showTextBar = false;
+  bool _showShortcutsBar = false;
+
+  Offset? _ballPos;
+  bool _isDragging = false;
+  bool _isSnapping = false;
+  bool _isHovered = false;
+  bool _idleFaded = false;
+  Timer? _idleTimer;
+
   final TextEditingController _textController = TextEditingController();
-  final FocusNode _textFocusNode = FocusNode();
+  final FocusNode _textFocusNode = FocusNode(debugLabel: 'HudSendText');
 
   @override
   void initState() {
     super.initState();
     _textFocusNode.addListener(_handleTextFocus);
+    _scheduleIdleFade();
   }
 
   void _handleTextFocus() {
@@ -54,10 +81,89 @@ class _YqStreamHudState extends State<YqStreamHud> {
 
   @override
   void dispose() {
+    _idleTimer?.cancel();
+    if (_textFocusNode.hasFocus) {
+      widget.onTextInputFocusChanged(false);
+    }
     _textFocusNode.removeListener(_handleTextFocus);
     _textFocusNode.dispose();
     _textController.dispose();
     super.dispose();
+  }
+
+  void _scheduleIdleFade() {
+    _idleTimer?.cancel();
+    if (_expanded || _isDragging || _isHovered) {
+      return;
+    }
+    _idleTimer = Timer(const Duration(seconds: 3), () {
+      if (!mounted || _expanded || _isDragging || _isHovered) return;
+      setState(() => _idleFaded = true);
+    });
+  }
+
+  void _wakeUp() {
+    _idleTimer?.cancel();
+    if (_idleFaded) {
+      setState(() => _idleFaded = false);
+    }
+  }
+
+  double _estimatedBallWidth(YqSessionState session) {
+    var w = 104.0;
+    if (session.privacyMode) w += 22.0;
+    if (session.fileTransfer.activeTransferCount > 0) w += 26.0;
+    if (session.relativeMouse) w += 20.0;
+    return w;
+  }
+
+  Offset _clampBall(Offset pos, Size viewport, double ballW) {
+    final maxX = math.max(_edgeMargin, viewport.width - ballW - _edgeMargin);
+    final maxY = math.max(
+      _edgeMargin,
+      viewport.height - _ballHeight - _edgeMargin,
+    );
+    return Offset(
+      pos.dx.clamp(_edgeMargin, maxX),
+      pos.dy.clamp(_edgeMargin, maxY),
+    );
+  }
+
+  Offset _snapToNearestEdge(Offset pos, Size viewport, double ballW) {
+    final clamped = _clampBall(pos, viewport, ballW);
+    final distLeft = clamped.dx - _edgeMargin;
+    final distRight = (viewport.width - _edgeMargin) - (clamped.dx + ballW);
+    final distTop = clamped.dy - _edgeMargin;
+
+    if (distTop <= distLeft && distTop <= distRight) {
+      return Offset(clamped.dx, _edgeMargin);
+    }
+    if (distLeft <= distRight) {
+      return Offset(_edgeMargin, clamped.dy);
+    }
+    return Offset(
+      math.max(_edgeMargin, viewport.width - ballW - _edgeMargin),
+      clamped.dy,
+    );
+  }
+
+  void _expandPanel() {
+    _idleTimer?.cancel();
+    setState(() {
+      _expanded = true;
+      _idleFaded = false;
+      _isSnapping = false;
+    });
+  }
+
+  void _collapsePanel() {
+    _textFocusNode.unfocus();
+    setState(() {
+      _expanded = false;
+      _showTextBar = false;
+      _showShortcutsBar = false;
+    });
+    _scheduleIdleFade();
   }
 
   void _submitText() {
@@ -84,373 +190,924 @@ class _YqStreamHudState extends State<YqStreamHud> {
   Widget build(BuildContext context) {
     final session = widget.session;
 
-    if (_collapsed) {
-      return SafeArea(
-        child: Align(
-          alignment: Alignment.topCenter,
-          child: Padding(
-            padding: const EdgeInsets.only(top: 6),
-            child: Material(
-              color: const Color(0xD90F172A),
-              borderRadius: BorderRadius.circular(999),
-              elevation: 8,
-              child: InkWell(
-                borderRadius: BorderRadius.circular(999),
-                onTap: () => setState(() => _collapsed = false),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 6,
-                  ),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(999),
-                    border: Border.all(
-                      color: const Color(0x4D94A3B8),
-                      width: 1,
-                    ),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      _SignalDot(color: _signalColor(session.signal)),
-                      const SizedBox(width: 8),
-                      Text(
-                        session.sessionTime,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      const Icon(
-                        Icons.keyboard_arrow_down_rounded,
-                        size: 16,
-                        color: Color(0xFFCBD5E1),
-                      ),
-                    ],
+    return SafeArea(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final viewport = Size(constraints.maxWidth, constraints.maxHeight);
+          final ballW = _estimatedBallWidth(session);
+          final defaultPos = Offset(
+            math.max(_edgeMargin, (viewport.width - ballW) / 2.0),
+            _edgeMargin,
+          );
+          final currentBall = _clampBall(
+            _ballPos ?? defaultPos,
+            viewport,
+            ballW,
+          );
+
+          final maxAllowedW = math.max(0.0, viewport.width - _edgeMargin * 2);
+          final panelW = math.min(540.0, maxAllowedW);
+          final basePanelH = panelW < 420.0 ? 410.0 : 308.0;
+          final estimatedPanelH =
+              basePanelH +
+              (_showTextBar ? 56.0 : 0.0) +
+              (_showShortcutsBar ? 54.0 : 0.0);
+          final maxPanelLeft = math.max(
+            _edgeMargin,
+            viewport.width - panelW - _edgeMargin,
+          );
+          final maxPanelTop = math.max(
+            _edgeMargin,
+            viewport.height - estimatedPanelH - _edgeMargin,
+          );
+          final panelLeft = (currentBall.dx + ballW / 2.0 - panelW / 2.0).clamp(
+            _edgeMargin,
+            maxPanelLeft,
+          );
+          final panelTop = currentBall.dy.clamp(_edgeMargin, maxPanelTop);
+          final availablePanelH = math.max(
+            0.0,
+            viewport.height - panelTop - _edgeMargin,
+          );
+
+          // Position Network Details card away from the ball when on the left.
+          final netCardOnRight = currentBall.dx < viewport.width * 0.35;
+
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              if (_showNetworkDetails)
+                Positioned(
+                  top: _edgeMargin,
+                  left: netCardOnRight ? null : _edgeMargin,
+                  right: netCardOnRight ? _edgeMargin : null,
+                  child: _NetworkDetailsCard(
+                    key: const Key('hud_network_details_card'),
+                    session: session,
+                    signalColor: _signalColor(session.signal),
+                    onClose: () => setState(() => _showNetworkDetails = false),
                   ),
                 ),
+              if (!_expanded)
+                AnimatedPositioned(
+                  duration: _isSnapping
+                      ? const Duration(milliseconds: 180)
+                      : Duration.zero,
+                  curve: Curves.easeOutCubic,
+                  left: currentBall.dx,
+                  top: currentBall.dy,
+                  child: _buildFloatingBall(session, viewport, ballW),
+                )
+              else
+                Positioned(
+                  left: panelLeft,
+                  top: panelTop,
+                  width: panelW,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(maxHeight: availablePanelH),
+                    child: SingleChildScrollView(
+                      child: _buildControlCenter(session),
+                    ),
+                  ),
+                ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildFloatingBall(
+    YqSessionState session,
+    Size viewport,
+    double ballW,
+  ) {
+    final activeTransfers = session.fileTransfer.activeTransferCount;
+    final metricText = session.rttMs > 0
+        ? '${session.rttMs}ms'
+        : session.sessionTime;
+
+    return MouseRegion(
+      cursor: _isDragging
+          ? SystemMouseCursors.grabbing
+          : SystemMouseCursors.grab,
+      onEnter: (_) {
+        _isHovered = true;
+        _wakeUp();
+      },
+      onExit: (_) {
+        _isHovered = false;
+        _scheduleIdleFade();
+      },
+      child: GestureDetector(
+        key: const Key('hud_floating_ball'),
+        onTap: _expandPanel,
+        onPanStart: (_) {
+          _idleTimer?.cancel();
+          setState(() {
+            _isDragging = true;
+            _isSnapping = false;
+            _idleFaded = false;
+            _ballPos ??= Offset(
+              math.max(_edgeMargin, (viewport.width - ballW) / 2.0),
+              _edgeMargin,
+            );
+          });
+        },
+        onPanUpdate: (details) {
+          setState(() {
+            final base =
+                _ballPos ??
+                Offset(
+                  math.max(_edgeMargin, (viewport.width - ballW) / 2.0),
+                  _edgeMargin,
+                );
+            _ballPos = _clampBall(base + details.delta, viewport, ballW);
+          });
+        },
+        onPanEnd: (_) {
+          setState(() {
+            _isDragging = false;
+            _isSnapping = true;
+            if (_ballPos != null) {
+              _ballPos = _snapToNearestEdge(_ballPos!, viewport, ballW);
+            }
+          });
+          _scheduleIdleFade();
+        },
+        child: AnimatedOpacity(
+          key: const Key('hud_floating_ball_opacity'),
+          opacity: _idleFaded ? 0.55 : 1.0,
+          duration: const Duration(milliseconds: 220),
+          child: Material(
+            color: const Color(0xE60D1526),
+            borderRadius: BorderRadius.circular(999),
+            elevation: 10,
+            child: Container(
+              height: _ballHeight,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(
+                  color: session.privacyMode
+                      ? const Color(0xAA8B5CF6)
+                      : const Color(0x6664748B),
+                  width: 1.2,
+                ),
+                boxShadow: const [
+                  BoxShadow(
+                    color: Color(0x55000000),
+                    blurRadius: 12,
+                    offset: Offset(0, 4),
+                  ),
+                ],
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _SignalDot(color: _signalColor(session.signal)),
+                  const SizedBox(width: 7),
+                  Text(
+                    metricText,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                  if (session.privacyMode) ...[
+                    const SizedBox(width: 6),
+                    const Tooltip(
+                      message: '隐私屏保护中',
+                      child: Icon(
+                        Icons.visibility_off_rounded,
+                        size: 14,
+                        color: Color(0xFFC4B5FD),
+                      ),
+                    ),
+                  ],
+                  if (session.relativeMouse) ...[
+                    const SizedBox(width: 5),
+                    const Tooltip(
+                      message: '游戏鼠标锁定中 (Ctrl+Alt+M 解锁)',
+                      child: Icon(
+                        Icons.sports_esports_rounded,
+                        size: 14,
+                        color: Color(0xFFFBBF24),
+                      ),
+                    ),
+                  ],
+                  if (activeTransfers > 0) ...[
+                    const SizedBox(width: 6),
+                    Container(
+                      key: const Key('hud_ball_transfer_badge'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 5,
+                        vertical: 1,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF2563EB),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        '$activeTransfers',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 10,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(width: 4),
+                  const Icon(
+                    Icons.tune_rounded,
+                    size: 14,
+                    color: Color(0xFF94A3B8),
+                  ),
+                ],
               ),
             ),
           ),
         ),
-      );
-    }
+      ),
+    );
+  }
 
-    return SafeArea(
-      child: Align(
-        alignment: Alignment.topCenter,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(12, 10, 12, 0),
-          child: Column(
+  Widget _buildControlCenter(YqSessionState session) {
+    final activeTransfers = session.fileTransfer.activeTransferCount;
+    final privacyCanToggle = !session.readOnly && session.privacySupported;
+    final privacyTooltip = session.readOnly
+        ? '仅观看模式下不可开启隐私屏'
+        : (!session.privacySupported
+              ? '远端设备暂不支持安全隐私屏'
+              : (session.privacyMode
+                    ? '关闭被控端隐私屏'
+                    : '开启防窥隐私屏（被控端按 Ctrl+Alt+P 可秒退）'));
+
+    return Material(
+      key: const Key('hud_control_center'),
+      color: const Color(0xF00D1526),
+      borderRadius: BorderRadius.circular(16),
+      elevation: 16,
+      child: Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: const Color(0xFF2D3E5B), width: 1.2),
+          boxShadow: const [
+            BoxShadow(
+              color: Color(0x66000000),
+              blurRadius: 18,
+              offset: Offset(0, 8),
+            ),
+          ],
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _buildTopBar(session),
+            const SizedBox(height: 10),
+            _buildDirectStrip(session),
+            const SizedBox(height: 10),
+            _buildActionGrid(
+              session: session,
+              activeTransfers: activeTransfers,
+              privacyCanToggle: privacyCanToggle,
+              privacyTooltip: privacyTooltip,
+            ),
+            if (_showShortcutsBar && !session.readOnly) ...[
+              const SizedBox(height: 10),
+              _buildShortcutsStrip(),
+            ],
+            if (_showTextBar && !session.readOnly) ...[
+              const SizedBox(height: 10),
+              _buildSendTextStrip(),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTopBar(YqSessionState session) {
+    final identityRow = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _SignalDot(color: _signalColor(session.signal)),
+        const SizedBox(width: 8),
+        Flexible(
+          child: Text(
+            session.peerLabel.isNotEmpty ? session.peerLabel : '远程桌面',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 13.5,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ),
+        const SizedBox(width: 6),
+        _HudBadge(
+          label: session.hudRelay ? 'Relay 中继' : 'P2P 直连',
+          color: session.hudRelay
+              ? const Color(0xFFF59E0B)
+              : const Color(0xFF22C55E),
+        ),
+        if (session.readOnly) ...[
+          const SizedBox(width: 5),
+          const _HudBadge(label: '仅观看', color: Color(0xFF38BDF8)),
+        ],
+      ],
+    );
+
+    final disconnectBtn = Material(
+      color: const Color(0xFFDC2626),
+      borderRadius: BorderRadius.circular(999),
+      child: InkWell(
+        key: const Key('hud_disconnect_button'),
+        borderRadius: BorderRadius.circular(999),
+        onTap: widget.onRequestDisconnect,
+        child: const Padding(
+          padding: EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Material(
-                color: const Color(0xE00F172A),
-                borderRadius: BorderRadius.circular(999),
-                elevation: 10,
-                child: Container(
-                  constraints: const BoxConstraints(maxWidth: 980),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 6,
-                  ),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(999),
-                    border: Border.all(
-                      color: const Color(0x4D94A3B8),
-                      width: 1,
-                    ),
-                  ),
-                  child: SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        _SignalDot(color: _signalColor(session.signal)),
-                        const SizedBox(width: 8),
-                        Text(
-                          session.peerLabel.isNotEmpty
-                              ? session.peerLabel
-                              : '远程桌面',
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          session.sessionTime,
-                          style: const TextStyle(
-                            color: Color(0xFFCBD5E1),
-                            fontSize: 12,
-                            fontFeatures: [FontFeature.tabularFigures()],
-                          ),
-                        ),
-                        if (session.hudTelemetry.isNotEmpty) ...[
-                          const _HudDivider(),
-                          Text(
-                            session.hudTelemetry,
-                            style: const TextStyle(
-                              color: Color(0xFF93C5FD),
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ],
-                        if (session.hudRelay) ...[
-                          const SizedBox(width: 6),
-                          _HudBadge(
-                            label: '中继',
-                            color: const Color(0xFFF59E0B),
-                          ),
-                        ],
-                        if (session.readOnly) ...[
-                          const SizedBox(width: 6),
-                          _HudBadge(
-                            label: '仅观看',
-                            color: const Color(0xFF38BDF8),
-                          ),
-                        ],
-                        const _HudDivider(),
-                        if (session.displays.isNotEmpty)
-                          PopupMenuButton<Object>(
-                            tooltip: '切换显示器',
-                            onSelected: widget.onSelectDisplay,
-                            itemBuilder: (_) => session.displays
-                                .map(
-                                  (d) => PopupMenuItem<Object>(
-                                    value: d.rawId,
-                                    child: Row(
-                                      children: [
-                                        Icon(
-                                          d.active
-                                              ? Icons.check_circle_rounded
-                                              : Icons.desktop_windows_outlined,
-                                          size: 18,
-                                          color: d.active
-                                              ? const Color(0xFF3370FF)
-                                              : null,
-                                        ),
-                                        const SizedBox(width: 8),
-                                        Text(
-                                          '${d.name} (${d.width}×${d.height})',
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                )
-                                .toList(growable: false),
-                            child: _HudIconChip(
-                              icon: Icons.monitor_rounded,
-                              tooltip: '切换显示器',
-                              active: session.displays.length > 1,
-                            ),
-                          ),
-                        _HudIconButton(
-                          icon: session.audioOn
-                              ? Icons.volume_up_rounded
-                              : Icons.volume_off_rounded,
-                          tooltip: session.audioOn ? '关闭声音' : '开启声音',
-                          active: session.audioOn,
-                          onPressed: () =>
-                              widget.onToggleAudio(!session.audioOn),
-                        ),
-                        _HudIconButton(
-                          icon: session.remoteMuted
-                              ? Icons.music_off_rounded
-                              : Icons.surround_sound_rounded,
-                          tooltip: session.remoteMuted
-                              ? '取消被控端静音'
-                              : '静音被控端扬声器',
-                          active: session.remoteMuted,
-                          onPressed: () =>
-                              widget.onToggleRemoteMute(!session.remoteMuted),
-                        ),
-                        _HudIconButton(
-                          icon: Icons.content_paste_rounded,
-                          tooltip: session.clipboardOn ? '剪贴板同步：开' : '剪贴板同步：关',
-                          active: session.clipboardOn,
-                          onPressed: () =>
-                              widget.onToggleClipboard(!session.clipboardOn),
-                        ),
-                        PopupMenuButton<String>(
-                          tooltip: '发送系统快捷键',
-                          enabled: !session.readOnly,
-                          onSelected: widget.onSendShortcut,
-                          itemBuilder: (_) => const [
-                            PopupMenuItem(
-                              value: 'ctrl_alt_del',
-                              child: Text('Ctrl + Alt + Del'),
-                            ),
-                            PopupMenuItem(
-                              value: 'task_mgr',
-                              child: Text('任务管理器 (Ctrl + Shift + Esc)'),
-                            ),
-                            PopupMenuItem(
-                              value: 'win_d',
-                              child: Text('显示桌面 (Win + D)'),
-                            ),
-                            PopupMenuItem(
-                              value: 'win_l',
-                              child: Text('锁定屏幕 (Win + L)'),
-                            ),
-                            PopupMenuItem(
-                              value: 'alt_tab',
-                              child: Text('切换窗口 (Alt + Tab)'),
-                            ),
-                            PopupMenuItem(
-                              value: 'alt_f4',
-                              child: Text('关闭当前窗口 (Alt + F4)'),
-                            ),
-                          ],
-                          child: _HudIconChip(
-                            icon: Icons.keyboard_command_key_rounded,
-                            tooltip: '系统快捷键',
-                            active: false,
-                          ),
-                        ),
-                        _HudIconButton(
-                          icon: Icons.text_fields_rounded,
-                          tooltip: '发送文本到远端',
-                          active: _showTextBar,
-                          onPressed: session.readOnly
-                              ? null
-                              : () => setState(() {
-                                  _showTextBar = !_showTextBar;
-                                  if (!_showTextBar) {
-                                    _textFocusNode.unfocus();
-                                  }
-                                }),
-                        ),
-                        _HudIconButton(
-                          icon: widget.isFullscreen
-                              ? Icons.fullscreen_exit_rounded
-                              : Icons.fullscreen_rounded,
-                          tooltip: widget.isFullscreen ? '退出全屏' : '全屏模式',
-                          active: widget.isFullscreen,
-                          onPressed: widget.onToggleFullscreen,
-                        ),
-                        _HudIconButton(
-                          icon: Icons.keyboard_arrow_up_rounded,
-                          tooltip: '收起工具栏',
-                          active: false,
-                          onPressed: () => setState(() {
-                            _collapsed = true;
-                            _showTextBar = false;
-                            _textFocusNode.unfocus();
-                          }),
-                        ),
-                        const SizedBox(width: 4),
-                        Material(
-                          color: const Color(0xFFDC2626),
-                          borderRadius: BorderRadius.circular(999),
-                          child: InkWell(
-                            borderRadius: BorderRadius.circular(999),
-                            onTap: widget.onRequestDisconnect,
-                            child: const Padding(
-                              padding: EdgeInsets.symmetric(
-                                horizontal: 11,
-                                vertical: 5,
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    Icons.call_end_rounded,
-                                    size: 15,
-                                    color: Colors.white,
-                                  ),
-                                  SizedBox(width: 4),
-                                  Text(
-                                    '断开',
-                                    style: TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w700,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
+              Icon(Icons.call_end_rounded, size: 14, color: Colors.white),
+              SizedBox(width: 4),
+              Text(
+                '断开',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
                 ),
               ),
-              if (_showTextBar && !session.readOnly) ...[
-                const SizedBox(height: 8),
-                Material(
-                  color: const Color(0xE80F172A),
-                  borderRadius: BorderRadius.circular(14),
-                  elevation: 8,
-                  child: Container(
-                    width: 420,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 8,
-                    ),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(color: const Color(0x4D94A3B8)),
-                    ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: _textController,
-                            focusNode: _textFocusNode,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 13,
-                            ),
-                            decoration: const InputDecoration(
-                              isDense: true,
-                              filled: true,
-                              fillColor: Color(0xFF1E293B),
-                              hintText: '输入要发送到远端的文本（支持中文/密码）',
-                              hintStyle: TextStyle(
-                                color: Color(0xFF94A3B8),
-                                fontSize: 12.5,
-                              ),
-                              border: OutlineInputBorder(
-                                borderSide: BorderSide.none,
-                                borderRadius: BorderRadius.all(
-                                  Radius.circular(8),
-                                ),
-                              ),
-                              contentPadding: EdgeInsets.symmetric(
-                                horizontal: 10,
-                                vertical: 9,
-                              ),
-                            ),
-                            onSubmitted: (_) => _submitText(),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        FilledButton(
-                          style: FilledButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 14,
-                              vertical: 10,
-                            ),
-                          ),
-                          onPressed: _submitText,
-                          child: const Text('发送'),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ],
             ],
           ),
         ),
       ),
+    );
+
+    final actionControls = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _TopActionChip(
+          key: const Key('hud_net_details_toggle'),
+          icon: Icons.speed_rounded,
+          label: '网络详情',
+          active: _showNetworkDetails,
+          onTap: () =>
+              setState(() => _showNetworkDetails = !_showNetworkDetails),
+        ),
+        const SizedBox(width: 4),
+        _TopIconBtn(
+          key: const Key('hud_fullscreen_button'),
+          icon: widget.isFullscreen
+              ? Icons.fullscreen_exit_rounded
+              : Icons.fullscreen_rounded,
+          tooltip: widget.isFullscreen ? '退出全屏' : '全屏模式',
+          active: widget.isFullscreen,
+          onTap: widget.onToggleFullscreen,
+        ),
+        const SizedBox(width: 4),
+        _TopIconBtn(
+          key: const Key('hud_collapse_button'),
+          icon: Icons.close_fullscreen_rounded,
+          tooltip: '收起为悬浮球',
+          active: false,
+          onTap: _collapsePanel,
+        ),
+        const SizedBox(width: 6),
+        disconnectBtn,
+      ],
+    );
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth < 430.0) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              identityRow,
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _TopActionChip(
+                        key: const Key('hud_net_details_toggle'),
+                        icon: Icons.speed_rounded,
+                        label: '网络详情',
+                        active: _showNetworkDetails,
+                        onTap: () => setState(
+                          () => _showNetworkDetails = !_showNetworkDetails,
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      _TopIconBtn(
+                        key: const Key('hud_fullscreen_button'),
+                        icon: widget.isFullscreen
+                            ? Icons.fullscreen_exit_rounded
+                            : Icons.fullscreen_rounded,
+                        tooltip: widget.isFullscreen ? '退出全屏' : '全屏模式',
+                        active: widget.isFullscreen,
+                        onTap: widget.onToggleFullscreen,
+                      ),
+                      const SizedBox(width: 4),
+                      _TopIconBtn(
+                        key: const Key('hud_collapse_button'),
+                        icon: Icons.close_fullscreen_rounded,
+                        tooltip: '收起为悬浮球',
+                        active: false,
+                        onTap: _collapsePanel,
+                      ),
+                    ],
+                  ),
+                  disconnectBtn,
+                ],
+              ),
+            ],
+          );
+        }
+
+        return Row(
+          children: [
+            Expanded(child: identityRow),
+            const SizedBox(width: 6),
+            actionControls,
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildDirectStrip(YqSessionState session) {
+    final hasMultiDisplay = session.displays.length > 1;
+    final resLabel = (session.width > 0 && session.height > 0)
+        ? '${session.width}×${session.height}'
+        : (session.displays.isNotEmpty
+              ? '${session.displays.first.width}×${session.displays.first.height}'
+              : '自动分辨率');
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: const Color(0xFF141E33),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFF23334E)),
+      ),
+      child: Wrap(
+        spacing: 10,
+        runSpacing: 8,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        alignment: WrapAlignment.spaceBetween,
+        children: [
+          // Multi-display segmented switcher OR resolution badge.
+          if (hasMultiDisplay)
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(
+                  Icons.monitor_rounded,
+                  size: 14,
+                  color: Color(0xFF94A3B8),
+                ),
+                const SizedBox(width: 6),
+                Container(
+                  padding: const EdgeInsets.all(2),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF0C1322),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: const Color(0xFF26354F)),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (var i = 0; i < session.displays.length; i++)
+                        _DisplaySegmentChip(
+                          key: Key(
+                            'hud_display_${session.displays[i].idLabel}',
+                          ),
+                          label: '屏${i + 1}',
+                          tooltip:
+                              '${session.displays[i].name} (${session.displays[i].width}×${session.displays[i].height})',
+                          selected: session.displays[i].active,
+                          onTap: () =>
+                              widget.onSelectDisplay(session.displays[i].rawId),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            )
+          else
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(
+                  Icons.desktop_windows_rounded,
+                  size: 14,
+                  color: Color(0xFF94A3B8),
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  resLabel,
+                  style: const TextStyle(
+                    color: Color(0xFFE2E8F0),
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  session.sessionTime,
+                  style: const TextStyle(
+                    color: Color(0xFF94A3B8),
+                    fontSize: 11.5,
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ],
+            ),
+
+          // Inline 3-tier quality segmented capsule.
+          Tooltip(
+            message: session.qualitySupported ? '实时切换画面质量档位' : '远端暂不支持画质切换',
+            child: Container(
+              key: const Key('hud_quality_switcher'),
+              padding: const EdgeInsets.all(2),
+              decoration: BoxDecoration(
+                color: const Color(0xFF0C1322),
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: const Color(0xFF26354F)),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: YqQualityTier.values
+                    .map(
+                      (tier) => _QualityTierPill(
+                        key: Key('hud_quality_${tier.wireValue}'),
+                        label: tier.label,
+                        selected: session.qualityTier == tier,
+                        enabled: session.qualitySupported,
+                        onTap: () => widget.onSelectQualityTier(tier),
+                      ),
+                    )
+                    .toList(growable: false),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildActionGrid({
+    required YqSessionState session,
+    required int activeTransfers,
+    required bool privacyCanToggle,
+    required String privacyTooltip,
+  }) {
+    final tiles = <Widget>[
+      _ActionTile(
+        key: const Key('hud_action_privacy'),
+        icon: session.privacyMode
+            ? Icons.visibility_off_rounded
+            : Icons.shield_outlined,
+        label: '隐私屏',
+        active: session.privacyMode,
+        activeAccent: const Color(0xFF8B5CF6),
+        tooltip: privacyTooltip,
+        onTap: privacyCanToggle
+            ? () => widget.onTogglePrivacyMode(!session.privacyMode)
+            : null,
+      ),
+      _ActionTile(
+        key: const Key('hud_action_files'),
+        icon: Icons.folder_copy_outlined,
+        label: '文件传输',
+        active: widget.isFileDrawerOpen,
+        badgeCount: activeTransfers,
+        tooltip: '打开双向文件管理器与传输队列',
+        onTap: widget.onToggleFileDrawer,
+      ),
+      _ActionTile(
+        key: const Key('hud_action_audio'),
+        icon: session.audioOn
+            ? Icons.volume_up_rounded
+            : Icons.volume_off_rounded,
+        label: '远程声音',
+        active: session.audioOn,
+        tooltip: session.audioOn ? '关闭远端声音回传' : '开启远端声音回传',
+        onTap: () => widget.onToggleAudio(!session.audioOn),
+      ),
+      _ActionTile(
+        key: const Key('hud_action_remote_mute'),
+        icon: session.remoteMuted
+            ? Icons.music_off_rounded
+            : Icons.surround_sound_rounded,
+        label: '被控静音',
+        active: session.remoteMuted,
+        tooltip: session.readOnly
+            ? '仅观看模式下不可控制被控端静音'
+            : (session.remoteMuted ? '取消被控端扬声器静音' : '静音被控端物理扬声器'),
+        onTap: session.readOnly
+            ? null
+            : () => widget.onToggleRemoteMute(!session.remoteMuted),
+      ),
+      _ActionTile(
+        key: const Key('hud_action_game_mouse'),
+        icon: Icons.sports_esports_rounded,
+        label: '游戏鼠标',
+        active: session.relativeMouse,
+        activeAccent: const Color(0xFFF59E0B),
+        tooltip: session.readOnly
+            ? '仅观看模式下不可启用游戏鼠标'
+            : '相对位移鼠标锁定（按 Ctrl+Alt+M 秒速解锁）',
+        onTap: session.readOnly
+            ? null
+            : () => widget.onToggleRelativeMouse(!session.relativeMouse),
+      ),
+      _ActionTile(
+        key: const Key('hud_action_clipboard'),
+        icon: Icons.content_paste_rounded,
+        label: '剪贴板',
+        active: session.clipboardOn,
+        tooltip: session.clipboardOn ? '关闭剪贴板同步' : '开启剪贴板同步',
+        onTap: () => widget.onToggleClipboard(!session.clipboardOn),
+      ),
+      _ActionTile(
+        key: const Key('hud_action_send_text'),
+        icon: Icons.text_fields_rounded,
+        label: '发送文本',
+        active: _showTextBar,
+        tooltip: session.readOnly ? '仅观看模式下不可发送文本' : '直接向远端输入中文或密码文本',
+        onTap: session.readOnly
+            ? null
+            : () => setState(() {
+                _showTextBar = !_showTextBar;
+                if (!_showTextBar) {
+                  _textFocusNode.unfocus();
+                }
+              }),
+      ),
+      _ActionTile(
+        key: const Key('hud_action_shortcuts'),
+        icon: Icons.keyboard_command_key_rounded,
+        label: '系统热键',
+        active: _showShortcutsBar,
+        tooltip: session.readOnly ? '仅观看模式下不可发送系统热键' : '一键发送系统组合键',
+        onTap: session.readOnly
+            ? null
+            : () => setState(() => _showShortcutsBar = !_showShortcutsBar),
+      ),
+    ];
+
+    return LayoutBuilder(
+      builder: (context, c) {
+        final cols = c.maxWidth >= 380 ? 4 : 2;
+        final spacing = 8.0;
+        final tileW = (c.maxWidth - spacing * (cols - 1)) / cols;
+        return Wrap(
+          spacing: spacing,
+          runSpacing: spacing,
+          children: tiles
+              .map((t) => SizedBox(width: tileW, child: t))
+              .toList(growable: false),
+        );
+      },
+    );
+  }
+
+  Widget _buildShortcutsStrip() {
+    const shortcuts = [
+      ('ctrl_alt_del', 'Ctrl+Alt+Del'),
+      ('task_mgr', '任务管理器'),
+      ('win_d', '显示桌面'),
+      ('win_l', '锁定屏幕'),
+      ('alt_tab', 'Alt+Tab'),
+      ('alt_f4', 'Alt+F4'),
+    ];
+    return Container(
+      padding: const EdgeInsets.all(8),
+      decoration: BoxDecoration(
+        color: const Color(0xFF141E33),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: const Color(0xFF23334E)),
+      ),
+      child: Wrap(
+        spacing: 6,
+        runSpacing: 6,
+        children: shortcuts
+            .map(
+              (entry) => ActionChip(
+                backgroundColor: const Color(0xFF1E293B),
+                side: const BorderSide(color: Color(0xFF334155)),
+                labelStyle: const TextStyle(
+                  color: Color(0xFFE2E8F0),
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                ),
+                label: Text(entry.$2),
+                onPressed: () => widget.onSendShortcut(entry.$1),
+              ),
+            )
+            .toList(growable: false),
+      ),
+    );
+  }
+
+  Widget _buildSendTextStrip() {
+    return Row(
+      children: [
+        Expanded(
+          child: TextField(
+            controller: _textController,
+            focusNode: _textFocusNode,
+            style: const TextStyle(color: Colors.white, fontSize: 13),
+            decoration: const InputDecoration(
+              isDense: true,
+              filled: true,
+              fillColor: Color(0xFF162033),
+              hintText: '输入要发送到远端的文本（支持中文/密码）',
+              hintStyle: TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
+              border: OutlineInputBorder(
+                borderSide: BorderSide(color: Color(0xFF334155)),
+                borderRadius: BorderRadius.all(Radius.circular(8)),
+              ),
+              contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+            ),
+            onSubmitted: (_) => _submitText(),
+          ),
+        ),
+        const SizedBox(width: 8),
+        FilledButton(
+          style: FilledButton.styleFrom(
+            backgroundColor: const Color(0xFF3370FF),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          ),
+          onPressed: _submitText,
+          child: const Text('发送'),
+        ),
+      ],
+    );
+  }
+}
+
+class _NetworkDetailsCard extends StatelessWidget {
+  const _NetworkDetailsCard({
+    super.key,
+    required this.session,
+    required this.signalColor,
+    required this.onClose,
+  });
+
+  final YqSessionState session;
+  final Color signalColor;
+  final VoidCallback onClose;
+
+  String _formatBitrate(int kbps) {
+    if (kbps <= 0) return '--';
+    if (kbps >= 1000) {
+      return '${(kbps / 1000.0).toStringAsFixed(1)} Mbps';
+    }
+    return '$kbps kbps';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final res = (session.width > 0 && session.height > 0)
+        ? '${session.width}×${session.height}'
+        : '--';
+    return Material(
+      color: const Color(0xDE0B1220),
+      borderRadius: BorderRadius.circular(12),
+      elevation: 10,
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 320),
+        padding: const EdgeInsets.fromLTRB(12, 9, 8, 9),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: const Color(0xFF2B3C59)),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _SignalDot(color: signalColor),
+                const SizedBox(width: 7),
+                const Text(
+                  '网络与画质详情',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Text(
+                  session.hudRelay ? 'Relay 中继' : 'P2P 直连',
+                  style: TextStyle(
+                    color: session.hudRelay
+                        ? const Color(0xFFFBBF24)
+                        : const Color(0xFF4ADE80),
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(width: 6),
+                InkWell(
+                  borderRadius: BorderRadius.circular(6),
+                  onTap: onClose,
+                  child: const Padding(
+                    padding: EdgeInsets.all(2),
+                    child: Icon(
+                      Icons.close_rounded,
+                      size: 14,
+                      color: Color(0xFF94A3B8),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 12,
+              runSpacing: 4,
+              children: [
+                _MetricPair(
+                  label: 'FPS',
+                  value: session.fps > 0 ? '${session.fps}' : '--',
+                ),
+                _MetricPair(
+                  label: '码率',
+                  value: _formatBitrate(session.bitrateKbps),
+                ),
+                _MetricPair(
+                  label: 'RTT',
+                  value: session.rttMs > 0 ? '${session.rttMs} ms' : '--',
+                ),
+                _MetricPair(label: '画质', value: session.qualityTier.label),
+                _MetricPair(label: '分辨率', value: res),
+              ],
+            ),
+            if (session.hudTelemetry.isNotEmpty) ...[
+              const SizedBox(height: 5),
+              Text(
+                session.hudTelemetry,
+                style: const TextStyle(
+                  color: Color(0xFF93C5FD),
+                  fontSize: 11,
+                  fontFeatures: [FontFeature.tabularFigures()],
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _MetricPair extends StatelessWidget {
+  const _MetricPair({required this.label, required this.value});
+
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          '$label ',
+          style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 11),
+        ),
+        Text(
+          value,
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 11.5,
+            fontWeight: FontWeight.w700,
+            fontFeatures: [FontFeature.tabularFigures()],
+          ),
+        ),
+      ],
     );
   }
 }
@@ -468,22 +1125,8 @@ class _SignalDot extends StatelessWidget {
       decoration: BoxDecoration(
         color: color,
         shape: BoxShape.circle,
-        boxShadow: [BoxShadow(color: color.withAlpha(140), blurRadius: 6)],
+        boxShadow: [BoxShadow(color: color.withAlpha(150), blurRadius: 6)],
       ),
-    );
-  }
-}
-
-class _HudDivider extends StatelessWidget {
-  const _HudDivider();
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      width: 1,
-      height: 16,
-      margin: const EdgeInsets.symmetric(horizontal: 8),
-      color: const Color(0x4794A3B8),
     );
   }
 }
@@ -499,15 +1142,15 @@ class _HudBadge extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
       decoration: BoxDecoration(
-        color: color.withAlpha(45),
+        color: color.withAlpha(40),
         borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: color.withAlpha(160)),
+        border: Border.all(color: color.withAlpha(150)),
       ),
       child: Text(
         label,
         style: TextStyle(
           color: color,
-          fontSize: 11,
+          fontSize: 10.5,
           fontWeight: FontWeight.w700,
         ),
       ),
@@ -515,56 +1158,287 @@ class _HudBadge extends StatelessWidget {
   }
 }
 
-class _HudIconButton extends StatelessWidget {
-  const _HudIconButton({
+class _TopActionChip extends StatelessWidget {
+  const _TopActionChip({
+    super.key,
     required this.icon,
-    required this.tooltip,
+    required this.label,
     required this.active,
-    required this.onPressed,
+    required this.onTap,
   });
 
   final IconData icon;
-  final String tooltip;
+  final String label;
   final bool active;
-  final VoidCallback? onPressed;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    return Tooltip(
-      message: tooltip,
+    return Material(
+      color: active ? const Color(0xFF1E3A8A) : const Color(0xFF162033),
+      borderRadius: BorderRadius.circular(999),
       child: InkWell(
         borderRadius: BorderRadius.circular(999),
-        onTap: onPressed,
-        child: _HudIconChip(icon: icon, tooltip: tooltip, active: active),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(
+              color: active ? const Color(0xFF5B93FF) : const Color(0xFF2D3E5B),
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                icon,
+                size: 13,
+                color: active
+                    ? const Color(0xFF93C5FD)
+                    : const Color(0xFFCBD5E1),
+              ),
+              const SizedBox(width: 4),
+              Text(
+                label,
+                style: TextStyle(
+                  color: active ? Colors.white : const Color(0xFFCBD5E1),
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
 }
 
-class _HudIconChip extends StatelessWidget {
-  const _HudIconChip({
+class _TopIconBtn extends StatelessWidget {
+  const _TopIconBtn({
+    super.key,
     required this.icon,
     required this.tooltip,
     required this.active,
+    required this.onTap,
   });
 
   final IconData icon;
   final String tooltip;
   final bool active;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 2),
-      padding: const EdgeInsets.all(6),
-      decoration: BoxDecoration(
-        color: active ? const Color(0x553370FF) : Colors.transparent,
-        borderRadius: BorderRadius.circular(999),
+    return Tooltip(
+      message: tooltip,
+      child: Material(
+        color: active ? const Color(0xFF1E3A8A) : const Color(0xFF162033),
+        borderRadius: BorderRadius.circular(8),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(8),
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.all(6),
+            child: Icon(
+              icon,
+              size: 15,
+              color: active ? const Color(0xFF93C5FD) : const Color(0xFFE2E8F0),
+            ),
+          ),
+        ),
       ),
-      child: Icon(
-        icon,
-        size: 17,
-        color: active ? const Color(0xFF93C5FD) : const Color(0xFFE2E8F0),
+    );
+  }
+}
+
+class _DisplaySegmentChip extends StatelessWidget {
+  const _DisplaySegmentChip({
+    super.key,
+    required this.label,
+    required this.tooltip,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final String tooltip;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: tooltip,
+      child: Material(
+        color: selected ? const Color(0xFF3370FF) : Colors.transparent,
+        borderRadius: BorderRadius.circular(6),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(6),
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+            child: Text(
+              label,
+              style: TextStyle(
+                color: selected ? Colors.white : const Color(0xFF94A3B8),
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _QualityTierPill extends StatelessWidget {
+  const _QualityTierPill({
+    super.key,
+    required this.label,
+    required this.selected,
+    required this.enabled,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final bool enabled;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: selected
+          ? (enabled ? const Color(0xFF3370FF) : const Color(0xFF334155))
+          : Colors.transparent,
+      borderRadius: BorderRadius.circular(999),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(999),
+        onTap: enabled ? onTap : null,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4),
+          child: Text(
+            label,
+            style: TextStyle(
+              color: enabled
+                  ? (selected ? Colors.white : const Color(0xFFCBD5E1))
+                  : const Color(0xFF64748B),
+              fontSize: 11.5,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ActionTile extends StatelessWidget {
+  const _ActionTile({
+    super.key,
+    required this.icon,
+    required this.label,
+    required this.active,
+    required this.tooltip,
+    required this.onTap,
+    this.activeAccent = const Color(0xFF3370FF),
+    this.badgeCount = 0,
+  });
+
+  final IconData icon;
+  final String label;
+  final bool active;
+  final String tooltip;
+  final VoidCallback? onTap;
+  final Color activeAccent;
+  final int badgeCount;
+
+  @override
+  Widget build(BuildContext context) {
+    final enabled = onTap != null;
+    final bg = !enabled
+        ? const Color(0xFF101827)
+        : (active ? activeAccent.withAlpha(56) : const Color(0xFF152036));
+    final border = !enabled
+        ? const Color(0xFF1E293B)
+        : (active ? activeAccent : const Color(0xFF253552));
+    final fg = !enabled
+        ? const Color(0xFF475569)
+        : (active ? Colors.white : const Color(0xFFE2E8F0));
+
+    return Tooltip(
+      message: tooltip,
+      child: Material(
+        color: bg,
+        borderRadius: BorderRadius.circular(11),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(11),
+          onTap: onTap,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 9),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(11),
+              border: Border.all(color: border, width: active ? 1.3 : 1.0),
+            ),
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: [
+                Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        icon,
+                        size: 18,
+                        color: !enabled
+                            ? const Color(0xFF475569)
+                            : (active ? activeAccent : const Color(0xFFCBD5E1)),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: fg,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (badgeCount > 0)
+                  Positioned(
+                    right: -2,
+                    top: -4,
+                    child: Container(
+                      key: const Key('hud_action_files_badge'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 5,
+                        vertical: 1,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF2563EB),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        '$badgeCount',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 10,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }

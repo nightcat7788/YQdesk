@@ -66,9 +66,7 @@ class _HomeShellState extends State<HomeShell> {
     };
 
     final controlledBanner = state.beingControlled
-        ? _BeingControlledStrip(
-            onDisconnectAll: widget.bridge.disconnectAll,
-          )
+        ? _BeingControlledStrip(onDisconnectAll: widget.bridge.disconnectAll)
         : const SizedBox.shrink();
 
     if (isDesktop) {
@@ -152,10 +150,8 @@ class _HomeShellState extends State<HomeShell> {
             setState(() => _currentTab = YqNavTab.values[idx]),
         destinations: YqNavTab.values
             .map(
-              (tab) => NavigationDestination(
-                icon: Icon(tab.icon),
-                label: tab.label,
-              ),
+              (tab) =>
+                  NavigationDestination(icon: Icon(tab.icon), label: tab.label),
             )
             .toList(growable: false),
       ),

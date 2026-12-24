@@ -95,10 +95,7 @@ class YqStatusBanner extends StatelessWidget {
                 ],
               ),
             ),
-            if (trailing != null) ...[
-              const SizedBox(width: 8),
-              trailing!,
-            ],
+            if (trailing != null) ...[const SizedBox(width: 8), trailing!],
           ],
         ),
       ),
@@ -199,11 +196,7 @@ class YqCheckTile extends StatelessWidget {
 }
 
 class YqPillOption<T> {
-  const YqPillOption({
-    required this.value,
-    required this.label,
-    this.icon,
-  });
+  const YqPillOption({required this.value, required this.label, this.icon});
 
   final T value;
   final String label;
@@ -231,43 +224,50 @@ class YqSegmentedPills<T> extends StatelessWidget {
     final brand = Theme.of(context).colorScheme.primary;
     final onBrand = Theme.of(context).colorScheme.onPrimary;
 
-    final children = options.map((opt) {
-      final selected = opt.value == value;
-      final pill = Material(
-        color: selected ? brand : Colors.transparent,
-        borderRadius: BorderRadius.circular(9),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(9),
-          onTap: () => onChanged(opt.value),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                if (opt.icon != null) ...[
-                  Icon(
-                    opt.icon,
-                    size: 16,
-                    color: selected ? onBrand : p.textSecondary,
-                  ),
-                  const SizedBox(width: 6),
-                ],
-                Text(
-                  opt.label,
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
-                    color: selected ? onBrand : p.textPrimary,
-                  ),
+    final children = options
+        .map((opt) {
+          final selected = opt.value == value;
+          final pill = Material(
+            color: selected ? brand : Colors.transparent,
+            borderRadius: BorderRadius.circular(9),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(9),
+              onTap: () => onChanged(opt.value),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 9,
                 ),
-              ],
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    if (opt.icon != null) ...[
+                      Icon(
+                        opt.icon,
+                        size: 16,
+                        color: selected ? onBrand : p.textSecondary,
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                    Text(
+                      opt.label,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: selected
+                            ? FontWeight.w700
+                            : FontWeight.w600,
+                        color: selected ? onBrand : p.textPrimary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             ),
-          ),
-        ),
-      );
-      return expand ? Expanded(child: pill) : pill;
-    }).toList(growable: false);
+          );
+          return expand ? Expanded(child: pill) : pill;
+        })
+        .toList(growable: false);
 
     return Container(
       padding: const EdgeInsets.all(4),

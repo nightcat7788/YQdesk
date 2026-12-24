@@ -111,16 +111,11 @@ class _AssistScreenState extends State<AssistScreen> {
     final code = _partnerCodeController.text.trim();
     if (target.isEmpty) {
       setState(() => _parseBanner = '');
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('请先输入伙伴设备 ID 或粘贴分享票据')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('请先输入伙伴设备 ID 或粘贴分享票据')));
       return;
     }
-    widget.bridge.connect(
-      target: target,
-      code: code,
-      permission: _permission,
-    );
+    widget.bridge.connect(target: target, code: code, permission: _permission);
   }
 
   @override
@@ -177,8 +172,10 @@ class _AssistScreenState extends State<AssistScreen> {
   Widget _buildLocalDeviceCard(BuildContext context, YqState state) {
     final p = YqTheme.paletteOf(context);
     final allow = state.allowRemote;
-    final compactId =
-        state.deviceId.replaceAll(RegExp(r'[\s\u2009\u00A0]+'), '');
+    final compactId = state.deviceId.replaceAll(
+      RegExp(r'[\s\u2009\u00A0]+'),
+      '',
+    );
     final hasRegisteredId = RegExp(r'^\d{9}$').hasMatch(compactId);
     final displayCode = state.deviceCode.isEmpty
         ? '------'
@@ -482,10 +479,7 @@ class _AssistScreenState extends State<AssistScreen> {
           ),
           if (_parseBanner.isNotEmpty) ...[
             const SizedBox(height: 12),
-            YqStatusBanner(
-              kind: YqNetworkStatusKind.ok,
-              message: _parseBanner,
-            ),
+            YqStatusBanner(kind: YqNetworkStatusKind.ok, message: _parseBanner),
           ],
           if (state.assistHint.isNotEmpty) ...[
             const SizedBox(height: 12),

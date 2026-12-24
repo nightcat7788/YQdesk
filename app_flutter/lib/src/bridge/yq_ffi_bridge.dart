@@ -33,27 +33,37 @@ typedef _YqMouseMoveDart = void Function(double nx, double ny);
 typedef _YqMouseRelNative = ffi.Void Function(ffi.Int32 dx, ffi.Int32 dy);
 typedef _YqMouseRelDart = void Function(int dx, int dy);
 
-typedef _YqMouseButtonNative =
-    ffi.Void Function(
-      ffi.Uint8 button,
-      ffi.Bool down,
-      ffi.Float nx,
-      ffi.Float ny,
-    );
-typedef _YqMouseButtonDart =
-    void Function(int button, bool down, double nx, double ny);
+typedef _YqMouseButtonNative = ffi.Void Function(
+  ffi.Uint8 button,
+  ffi.Bool down,
+  ffi.Float nx,
+  ffi.Float ny,
+);
+typedef _YqMouseButtonDart = void Function(
+  int button,
+  bool down,
+  double nx,
+  double ny,
+);
 
-typedef _YqWheelNative =
-    ffi.Void Function(
-      ffi.Int32 dx120,
-      ffi.Int32 dy120,
-      ffi.Float nx,
-      ffi.Float ny,
-    );
-typedef _YqWheelDart = void Function(int dx120, int dy120, double nx, double ny);
+typedef _YqWheelNative = ffi.Void Function(
+  ffi.Int32 dx120,
+  ffi.Int32 dy120,
+  ffi.Float nx,
+  ffi.Float ny,
+);
+typedef _YqWheelDart = void Function(
+  int dx120,
+  int dy120,
+  double nx,
+  double ny,
+);
 
-typedef _YqKeyNative =
-    ffi.Void Function(ffi.Uint16 scancode, ffi.Bool extended, ffi.Bool down);
+typedef _YqKeyNative = ffi.Void Function(
+  ffi.Uint16 scancode,
+  ffi.Bool extended,
+  ffi.Bool down,
+);
 typedef _YqKeyDart = void Function(int scancode, bool extended, bool down);
 
 typedef _YqReleaseAllNative = ffi.Void Function();
@@ -80,8 +90,8 @@ class _YqNativeBindings {
       mouseRel = lib.lookupFunction<_YqMouseRelNative, _YqMouseRelDart>(
         'yq_ffi_input_mouse_rel',
       ),
-      mouseButton =
-          lib.lookupFunction<_YqMouseButtonNative, _YqMouseButtonDart>(
+      mouseButton = lib
+          .lookupFunction<_YqMouseButtonNative, _YqMouseButtonDart>(
             'yq_ffi_input_mouse_button',
           ),
       wheel = lib.lookupFunction<_YqWheelNative, _YqWheelDart>(
@@ -134,10 +144,16 @@ class _YqNativeBindings {
           if (parent.path == cursor.path) break;
           cursor = parent;
           candidates.add(
-            _joinPath(cursor.path, 'target${Platform.pathSeparator}release${Platform.pathSeparator}$fileName'),
+            _joinPath(
+              cursor.path,
+              'target${Platform.pathSeparator}release${Platform.pathSeparator}$fileName',
+            ),
           );
           candidates.add(
-            _joinPath(cursor.path, 'target${Platform.pathSeparator}debug${Platform.pathSeparator}$fileName'),
+            _joinPath(
+              cursor.path,
+              'target${Platform.pathSeparator}debug${Platform.pathSeparator}$fileName',
+            ),
           );
         }
       } catch (_) {
@@ -169,12 +185,46 @@ class _YqNativeBindings {
   }
 }
 
-/// Platform MethodChannel wrapper for the Windows C++ DXGI texture registrar.
+/// Platform MethodChannel wrapper for the Windows C++ DXGI texture registrar,
+/// native drag-and-drop file notifications, file picker, and cursor lock.
 class YqVideoTextureChannel {
   YqVideoTextureChannel({MethodChannel? channel})
-    : _channel = channel ?? const MethodChannel('com.yqdesk/video_texture');
+    : _channel = channel ?? const MethodChannel('com.yqdesk/video_texture') {
+    _channel.setMethodCallHandler(_handleNativeCall);
+  }
 
   final MethodChannel _channel;
+  final StreamController<List<String>> _droppedFilesController =
+      StreamController<List<String>>.broadcast();
+  bool _disposed = false;
+
+  /// Emits lists of UTF-8 file paths dropped onto the native top-level window.
+  Stream<List<String>> get onFilesDropped => _droppedFilesController.stream;
+
+  /// Test helper allowing widget tests to simulate native OS file drops.
+  @visibleForTesting
+  void emitDroppedFilesForTest(List<String> paths) {
+    if (!_disposed && paths.isNotEmpty) {
+      _droppedFilesController.add(List<String>.unmodifiable(paths));
+    }
+  }
+
+  Future<dynamic> _handleNativeCall(MethodCall call) async {
+    if (call.method == 'onFilesDropped') {
+      final raw = call.arguments;
+      if (raw is List) {
+        final paths = raw
+            .map((e) => e?.toString() ?? '')
+            .where((p) => p.isNotEmpty)
+            .toList(growable: false);
+        if (paths.isNotEmpty && !_disposed) {
+          _droppedFilesController.add(paths);
+        }
+      }
+      return true;
+    }
+    return null;
+  }
 
   Future<int?> ensureTexture() async {
     try {
@@ -213,6 +263,44 @@ class YqVideoTextureChannel {
       return enabled;
     }
   }
+
+  Future<List<String>> pickFiles() async {
+    try {
+      final result = await _channel.invokeMethod<dynamic>('pickFiles');
+      if (result is List) {
+        return result
+            .map((e) => e?.toString() ?? '')
+            .where((p) => p.isNotEmpty)
+            .toList(growable: false);
+      }
+      return const [];
+    } on MissingPluginException {
+      return const [];
+    } on PlatformException {
+      return const [];
+    }
+  }
+
+  Future<bool> setCursorLocked(bool locked) async {
+    try {
+      final result = await _channel.invokeMethod<dynamic>(
+        'setCursorLocked',
+        <String, dynamic>{'locked': locked},
+      );
+      return result == true;
+    } on MissingPluginException {
+      return locked;
+    } on PlatformException {
+      return locked;
+    }
+  }
+
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _channel.setMethodCallHandler(null);
+    unawaited(_droppedFilesController.close());
+  }
 }
 
 /// Unified state & input bridge between Flutter UI and `yq_ffi` (with automatic
@@ -246,8 +334,7 @@ class YqFfiBridge extends ChangeNotifier {
         // Pass NULL when no explicit override is provided so Rust's
         // `default_data_dir()` (`YQDESK_DATA_DIR` -> `%LOCALAPPDATA%\YQdesk`)
         // stays the single source of truth across desktop clients.
-        final dirPtr =
-            dataDir != null ? dataDir.toNativeUtf8() : ffi.nullptr;
+        final dirPtr = dataDir != null ? dataDir.toNativeUtf8() : ffi.nullptr;
         int rc;
         try {
           rc = native.init(dirPtr);
@@ -293,18 +380,38 @@ class YqFfiBridge extends ChangeNotifier {
   YqState _state;
   bool _isLoading;
   bool _disposed = false;
+  bool _cursorLockedSynced = false;
   int _mockReleaseAllCount = 0;
 
   YqState get state => _state;
   bool get isNative => _native != null;
   bool get isLoading => _isLoading;
   int get mockReleaseAllCount => _mockReleaseAllCount;
+  Stream<List<String>> get onFilesDropped => videoTexture.onFilesDropped;
+
+  void _syncCursorLockFromState({bool forceUnlock = false}) {
+    final session = _state.session;
+    final shouldLock =
+        !forceUnlock &&
+        session.isActive &&
+        session.phase == YqSessionPhase.connected &&
+        session.relativeMouse &&
+        !session.readOnly;
+    if (!shouldLock && (_cursorLockedSynced || forceUnlock)) {
+      _cursorLockedSynced = false;
+      unawaited(videoTexture.setCursorLocked(false));
+    } else if (shouldLock && !_cursorLockedSynced) {
+      _cursorLockedSynced = true;
+      unawaited(videoTexture.setCursorLocked(true));
+    }
+  }
 
   void setMockState(YqState next, {bool? isLoading}) {
     _state = next;
     if (isLoading != null) {
       _isLoading = isLoading;
     }
+    _syncCursorLockFromState();
     notifyListeners();
   }
 
@@ -333,6 +440,7 @@ class YqFfiBridge extends ChangeNotifier {
     try {
       _state = YqState.fromJsonString(jsonText);
       _isLoading = false;
+      _syncCursorLockFromState();
       notifyListeners();
     } catch (_) {
       // Keep last known good state on malformed snapshot.
@@ -376,11 +484,7 @@ class YqFfiBridge extends ChangeNotifier {
   YqCommandResult disconnectAll() => dispatch({'op': 'disconnect_all'});
 
   YqCommandResult answerPrompt(String decision, {required bool trust}) =>
-      dispatch({
-        'op': 'prompt_answer',
-        'decision': decision,
-        'trust': trust,
-      });
+      dispatch({'op': 'prompt_answer', 'decision': decision, 'trust': trust});
 
   YqShareParseResult parseShareText(String text) {
     final res = dispatch({'op': 'parse_share_text', 'text': text});
@@ -459,14 +563,35 @@ class YqFfiBridge extends ChangeNotifier {
     'permission': permission,
   });
 
-  YqCommandResult disconnectSession() =>
-      dispatch({'op': 'disconnect_session'});
+  YqCommandResult disconnectSession() {
+    _cursorLockedSynced = false;
+    unawaited(videoTexture.setCursorLocked(false));
+    return dispatch({'op': 'disconnect_session'});
+  }
 
   YqCommandResult answerPin({required bool trust}) =>
       dispatch({'op': 'pin_answer', 'trust': trust});
 
   YqCommandResult selectDisplay(Object id) =>
       dispatch({'op': 'select_display', 'id': id});
+
+  YqCommandResult setQualityTier(YqQualityTier tier) =>
+      dispatch({'op': 'set_quality_tier', 'tier': tier.wireValue});
+
+  YqCommandResult setPrivacyMode(bool enabled) =>
+      dispatch({'op': 'set_privacy_mode', 'enabled': enabled});
+
+  YqCommandResult setRelativeMouse(bool enabled) {
+    final res = dispatch({'op': 'set_relative_mouse', 'enabled': enabled});
+    final shouldLock =
+        enabled &&
+        res.ok &&
+        _state.session.phase == YqSessionPhase.connected &&
+        !_state.session.readOnly;
+    _cursorLockedSynced = shouldLock;
+    unawaited(videoTexture.setCursorLocked(shouldLock));
+    return res;
+  }
 
   YqCommandResult setAudio(bool enabled) =>
       dispatch({'op': 'set_audio', 'enabled': enabled});
@@ -482,6 +607,41 @@ class YqFfiBridge extends ChangeNotifier {
 
   YqCommandResult sendText(String text) =>
       dispatch({'op': 'send_text', 'text': text});
+
+  // ---- Bidirectional File Transfer commands ----
+
+  YqCommandResult fileBrowseLocal(String path) =>
+      dispatch({'op': 'file_browse_local', 'path': path});
+
+  YqCommandResult fileBackLocal() => dispatch({'op': 'file_back_local'});
+
+  YqCommandResult fileBrowseRemote(String path) =>
+      dispatch({'op': 'file_browse_remote', 'path': path});
+
+  YqCommandResult fileBackRemote() => dispatch({'op': 'file_back_remote'});
+
+  YqCommandResult fileMkdirRemote(String name) =>
+      dispatch({'op': 'file_mkdir_remote', 'name': name});
+
+  YqCommandResult fileSend(List<String> paths) =>
+      dispatch({'op': 'file_send', 'paths': paths});
+
+  YqCommandResult filePull(List<String> paths) =>
+      dispatch({'op': 'file_pull', 'paths': paths});
+
+  YqCommandResult fileCancel(String id) =>
+      dispatch({'op': 'file_cancel', 'id': id});
+
+  YqCommandResult fileOpenLocation([String path = '']) =>
+      dispatch({'op': 'file_open_location', 'path': path});
+
+  Future<YqCommandResult?> pickAndSendFiles() async {
+    final paths = await videoTexture.pickFiles();
+    if (paths.isEmpty) {
+      return null;
+    }
+    return fileSend(paths);
+  }
 
   // ---- Zero-JSON high-frequency input C-ABI ----
 
@@ -526,7 +686,9 @@ class YqFfiBridge extends ChangeNotifier {
     _pollTimer?.cancel();
     _mockSessionTimer?.cancel();
     releaseAllInput();
+    unawaited(videoTexture.setCursorLocked(false));
     unawaited(videoTexture.disposeTexture());
+    videoTexture.dispose();
     _native?.shutdown();
     super.dispose();
   }
@@ -624,8 +786,8 @@ class YqFfiBridge extends ChangeNotifier {
         return const YqCommandResult(ok: true);
 
       case 'prompt_answer':
-        final action =
-            (cmd['action'] ?? cmd['decision'] ?? 'reject').toString();
+        final action = (cmd['action'] ?? cmd['decision'] ?? 'reject')
+            .toString();
         _state = _state.copyWith(
           clearPrompt: true,
           beingControlled: action == 'control' || action == 'view',
@@ -781,13 +943,14 @@ class YqFfiBridge extends ChangeNotifier {
           _state = _state.copyWith(assistHint: '请输入伙伴设备 ID 或分享票据');
           return const YqCommandResult(ok: false, message: '目标不能为空');
         }
+        final isReadOnly = permission == 'view';
         _state = _state.copyWith(
           assistHint: '',
           session: YqSessionState(
             phase: YqSessionPhase.connected,
             peerLabel: target,
             notice: '离线演示会话',
-            readOnly: permission == 'view',
+            readOnly: isReadOnly,
             signal: YqSignalLevel.good,
             sessionTime: '00:01',
             hudTelemetry: '60 fps · 14 ms · H.265 DXGI',
@@ -795,6 +958,47 @@ class YqFfiBridge extends ChangeNotifier {
             width: 1920,
             height: 1080,
             frameSeq: 1,
+            rttMs: 14,
+            fps: 60,
+            bitrateKbps: 8000,
+            qualityTier: YqQualityTier.hd,
+            qualitySupported: true,
+            privacyMode: false,
+            privacySupported: !isReadOnly,
+            fileSupported: !isReadOnly,
+            fileTransfer: const YqFileTransferState(
+              receiveDir: r'C:\Users\Demo\Downloads\YQdesk',
+              localPath: r'C:\Users\Demo\Desktop',
+              localCanBack: true,
+              localEntries: [
+                YqFileEntry(
+                  name: '项目资料',
+                  path: r'C:\Users\Demo\Desktop\项目资料',
+                  isDir: true,
+                ),
+                YqFileEntry(
+                  name: '架构说明.pdf',
+                  path: r'C:\Users\Demo\Desktop\架构说明.pdf',
+                  size: 2457600,
+                  modifiedMs: 1735000000000,
+                ),
+              ],
+              remotePath: r'C:\Users\Remote\Desktop',
+              remoteCanBack: true,
+              remoteEntries: [
+                YqFileEntry(
+                  name: '渲染导出',
+                  path: r'C:\Users\Remote\Desktop\渲染导出',
+                  isDir: true,
+                ),
+                YqFileEntry(
+                  name: 'demo_preview.mp4',
+                  path: r'C:\Users\Remote\Desktop\demo_preview.mp4',
+                  size: 18874368,
+                  modifiedMs: 1735000000000,
+                ),
+              ],
+            ),
             clipboardOn: true,
             audioOn: true,
             remoteMuted: false,
@@ -848,6 +1052,47 @@ class YqFfiBridge extends ChangeNotifier {
         );
         return const YqCommandResult(ok: true);
 
+      case 'set_quality_tier':
+        if (!_state.session.qualitySupported) {
+          return const YqCommandResult(ok: false, message: '远端暂不支持画质切换');
+        }
+        final tier = YqQualityTier.fromWire(cmd['tier']);
+        final targetBitrate = switch (tier) {
+          YqQualityTier.smooth => 4000,
+          YqQualityTier.hd => 8000,
+          YqQualityTier.original => _state.session.hudRelay ? 20000 : 24000,
+        };
+        _state = _state.copyWith(
+          session: _state.session.copyWith(
+            qualityTier: tier,
+            bitrateKbps: targetBitrate,
+          ),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'set_privacy_mode':
+        final enabled = cmd['enabled'] == true;
+        if (_state.session.readOnly || !_state.session.privacySupported) {
+          return const YqCommandResult(ok: false, message: '当前会话不支持隐私屏');
+        }
+        _state = _state.copyWith(
+          session: _state.session.copyWith(
+            privacyMode: enabled,
+            remoteMuted: enabled ? true : _state.session.remoteMuted,
+          ),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'set_relative_mouse':
+        final enabled = cmd['enabled'] == true;
+        if (enabled && _state.session.readOnly) {
+          return const YqCommandResult(ok: false, message: '仅观看模式下不可开启游戏鼠标');
+        }
+        _state = _state.copyWith(
+          session: _state.session.copyWith(relativeMouse: enabled),
+        );
+        return const YqCommandResult(ok: true);
+
       case 'set_audio':
         _state = _state.copyWith(
           session: _state.session.copyWith(audioOn: cmd['enabled'] == true),
@@ -866,6 +1111,191 @@ class YqFfiBridge extends ChangeNotifier {
         );
         return const YqCommandResult(ok: true);
 
+      case 'file_browse_local':
+        final path = (cmd['path'] ?? '').toString();
+        final ft = _state.session.fileTransfer;
+        _state = _state.copyWith(
+          session: _state.session.copyWith(
+            fileTransfer: ft.copyWith(
+              localPath: path.isNotEmpty ? path : ft.localPath,
+              localError: '',
+            ),
+          ),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'file_back_local':
+        final ft = _state.session.fileTransfer;
+        final parent = _mockParentDir(ft.localPath);
+        _state = _state.copyWith(
+          session: _state.session.copyWith(
+            fileTransfer: ft.copyWith(
+              localPath: parent,
+              localCanBack: parent.contains(r'\') && parent.length > 3,
+              localError: '',
+            ),
+          ),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'file_browse_remote':
+        final path = (cmd['path'] ?? '').toString();
+        final ft = _state.session.fileTransfer;
+        _state = _state.copyWith(
+          session: _state.session.copyWith(
+            fileTransfer: ft.copyWith(
+              remotePath: path.isNotEmpty ? path : ft.remotePath,
+              remoteLoading: false,
+              remoteError: '',
+            ),
+          ),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'file_back_remote':
+        final ft = _state.session.fileTransfer;
+        final parent = _mockParentDir(ft.remotePath);
+        _state = _state.copyWith(
+          session: _state.session.copyWith(
+            fileTransfer: ft.copyWith(
+              remotePath: parent,
+              remoteCanBack: parent.contains(r'\') && parent.length > 3,
+              remoteLoading: false,
+              remoteError: '',
+            ),
+          ),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'file_mkdir_remote':
+        final name = (cmd['name'] ?? '').toString().trim();
+        if (name.isEmpty) {
+          return const YqCommandResult(ok: false, message: '文件夹名称不能为空');
+        }
+        final ft = _state.session.fileTransfer;
+        final base = ft.remotePath.isEmpty ? r'C:\' : ft.remotePath;
+        final sep = base.endsWith(r'\') ? '' : r'\';
+        final nextEntries = [
+          YqFileEntry(name: name, path: '$base$sep$name', isDir: true),
+          ...ft.remoteEntries,
+        ];
+        _state = _state.copyWith(
+          session: _state.session.copyWith(
+            fileTransfer: ft.copyWith(
+              remoteEntries: nextEntries,
+              remoteError: '',
+            ),
+          ),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'file_send':
+        if (_state.session.readOnly || !_state.session.fileSupported) {
+          return const YqCommandResult(ok: false, message: '当前会话不支持文件传输');
+        }
+        final rawPaths = cmd['paths'];
+        final paths = rawPaths is List
+            ? rawPaths
+                  .map((e) => e.toString())
+                  .where((p) => p.isNotEmpty)
+                  .toList()
+            : const <String>[];
+        if (paths.isEmpty) {
+          return const YqCommandResult(ok: false, message: '未选择文件');
+        }
+        final ft = _state.session.fileTransfer;
+        final added = <YqTransferItem>[];
+        for (var i = 0; i < paths.length; i++) {
+          final p = paths[i];
+          final name = p.split(RegExp(r'[\\/]')).last;
+          added.add(
+            YqTransferItem(
+              id: 'mock-send-${ft.transfers.length + i + 1}',
+              name: name.isNotEmpty ? name : p,
+              direction: YqTransferDirection.send,
+              state: YqTransferState.transferring,
+              stateLabel: '传输中',
+              size: 1024 * 1024,
+              doneBytes: 512 * 1024,
+              progress: 0.5,
+              localPath: p,
+              canCancel: true,
+            ),
+          );
+        }
+        _state = _state.copyWith(
+          session: _state.session.copyWith(
+            fileTransfer: ft.copyWith(transfers: [...added, ...ft.transfers]),
+          ),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'file_pull':
+        if (_state.session.readOnly || !_state.session.fileSupported) {
+          return const YqCommandResult(ok: false, message: '当前会话不支持文件传输');
+        }
+        final rawPaths = cmd['paths'];
+        final paths = rawPaths is List
+            ? rawPaths
+                  .map((e) => e.toString())
+                  .where((p) => p.isNotEmpty)
+                  .toList()
+            : const <String>[];
+        if (paths.isEmpty) {
+          return const YqCommandResult(ok: false, message: '未选择文件');
+        }
+        final ft = _state.session.fileTransfer;
+        final added = <YqTransferItem>[];
+        for (var i = 0; i < paths.length; i++) {
+          final p = paths[i];
+          final name = p.split(RegExp(r'[\\/]')).last;
+          added.add(
+            YqTransferItem(
+              id: 'mock-recv-${ft.transfers.length + i + 1}',
+              name: name.isNotEmpty ? name : p,
+              direction: YqTransferDirection.recv,
+              state: YqTransferState.transferring,
+              stateLabel: '传输中',
+              size: 2048 * 1024,
+              doneBytes: 512 * 1024,
+              progress: 0.25,
+              localPath: ft.receiveDir,
+              canCancel: true,
+            ),
+          );
+        }
+        _state = _state.copyWith(
+          session: _state.session.copyWith(
+            fileTransfer: ft.copyWith(transfers: [...added, ...ft.transfers]),
+          ),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'file_cancel':
+        final id = (cmd['id'] ?? '').toString();
+        final ft = _state.session.fileTransfer;
+        final updated = ft.transfers
+            .map(
+              (t) => t.id == id
+                  ? t.copyWith(
+                      state: YqTransferState.failed,
+                      stateLabel: '已取消',
+                      error: '用户已取消传输',
+                      canCancel: false,
+                    )
+                  : t,
+            )
+            .toList(growable: false);
+        _state = _state.copyWith(
+          session: _state.session.copyWith(
+            fileTransfer: ft.copyWith(transfers: updated),
+          ),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'file_open_location':
+        return const YqCommandResult(ok: true);
+
       case 'send_shortcut':
       case 'send_text':
         return const YqCommandResult(ok: true);
@@ -882,12 +1312,7 @@ class YqFfiBridge extends ChangeNotifier {
     if (text.startsWith('YQ1.')) {
       return YqCommandResult(
         ok: true,
-        raw: {
-          'ok': true,
-          'id': text,
-          'code': '',
-          'isTicket': true,
-        },
+        raw: {'ok': true, 'id': text, 'code': '', 'isTicket': true},
       );
     }
     if (text.startsWith('yq1://')) {
@@ -920,16 +1345,19 @@ class YqFfiBridge extends ChangeNotifier {
       if (rawId.isNotEmpty || rawCode.isNotEmpty) {
         return YqCommandResult(
           ok: true,
-          raw: {
-            'ok': true,
-            'id': rawId,
-            'code': rawCode,
-            'isTicket': false,
-          },
+          raw: {'ok': true, 'id': rawId, 'code': rawCode, 'isTicket': false},
         );
       }
     }
     return const YqCommandResult(ok: false);
+  }
+
+  static String _mockParentDir(String path) {
+    final trimmed = path.replaceAll(RegExp(r'[\\/]+$'), '');
+    final idx = trimmed.lastIndexOf(RegExp(r'[\\/]'));
+    if (idx <= 0) return trimmed;
+    final parent = trimmed.substring(0, idx);
+    return parent.endsWith(':') ? '$parent\\' : parent;
   }
 
   static String _randomCode(int length) {

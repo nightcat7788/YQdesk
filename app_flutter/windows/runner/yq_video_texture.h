@@ -7,9 +7,24 @@
 #include <flutter_texture_registrar.h>
 #include <windows.h>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+// Custom Win32 message posted from the detached STA file-picker worker thread
+// back to the Flutter UI thread so `MethodResult::Success` always runs safely
+// on the platform thread.
+constexpr UINT kWmYqPickFilesComplete = WM_APP + 0x42;
+
+struct YqPickFilesPayload {
+  uint64_t request_id = 0;
+  std::vector<std::string> paths;
+};
 
 // C-ABI contract matching crates/yq-ffi (`#[repr(C)] pub struct YqDxgiSurface`).
 extern "C" {
@@ -29,19 +44,28 @@ using YqReleaseDxgiSurfaceFn = void (*)(uint32_t slot_id, uint64_t submitted_ns)
 
 // Bridges zero-copy DXGI shared textures exported by `yq_ffi.dll` into Flutter's
 // `FlutterDesktopTextureRegistrar` via the `"com.yqdesk/video_texture"`
-// MethodChannel. Dynamically loads `yq_ffi.dll` at runtime so the runner never
-// requires link-time `.lib` coupling and shares the exact same DLL instance with
-// Dart `dart:ffi`.
+// MethodChannel, along with native Win32 fullscreen, file drag-drop, async
+// IFileOpenDialog picker, and cursor clipping helpers.
 class YqVideoTextureBridge {
  public:
   using FullscreenHandler = std::function<bool(bool enabled)>;
+  using CursorLockHandler = std::function<bool(bool locked)>;
 
   YqVideoTextureBridge(flutter::FlutterEngine* engine,
-                       FullscreenHandler fullscreen_handler);
+                       HWND window_handle,
+                       FullscreenHandler fullscreen_handler,
+                       CursorLockHandler cursor_lock_handler);
   ~YqVideoTextureBridge();
 
   YqVideoTextureBridge(const YqVideoTextureBridge&) = delete;
   YqVideoTextureBridge& operator=(const YqVideoTextureBridge&) = delete;
+
+  // Pushes UTF-8 file paths dropped onto the top-level window to Dart.
+  void NotifyFilesDropped(const std::vector<std::string>& paths);
+
+  // Completes an async `pickFiles` call on the UI thread.
+  void CompletePickFiles(uint64_t request_id,
+                         const std::vector<std::string>& paths);
 
   // Unregisters any active texture, clears the Rust frame-ready callback, and
   // detaches the MethodChannel handler. Safe to call multiple times.
@@ -50,6 +74,8 @@ class YqVideoTextureBridge {
  private:
   void HandleMethodCall(
       const flutter::MethodCall<flutter::EncodableValue>& call,
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
+  void StartPickFilesAsync(
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
 
   bool EnsureLibraryLoaded();
@@ -64,9 +90,20 @@ class YqVideoTextureBridge {
   static void OnReleaseSurface(void* release_context);
 
   flutter::FlutterEngine* engine_ = nullptr;
+  HWND window_handle_ = nullptr;
   FlutterDesktopTextureRegistrarRef texture_registrar_ = nullptr;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;
   FullscreenHandler fullscreen_handler_;
+  CursorLockHandler cursor_lock_handler_;
+
+  std::shared_ptr<std::atomic<bool>> alive_ =
+      std::make_shared<std::atomic<bool>>(true);
+  std::mutex pick_mutex_;
+  uint64_t next_pick_request_id_ = 1;
+  std::unordered_map<
+      uint64_t,
+      std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>>
+      pending_pick_results_;
 
   HMODULE ffi_module_ = nullptr;
   bool owns_module_ = false;

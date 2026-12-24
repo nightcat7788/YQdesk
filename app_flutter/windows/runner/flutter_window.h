@@ -25,6 +25,10 @@ class FlutterWindow : public Win32Window {
 
  private:
   bool SetFullscreen(bool enabled);
+  bool SetCursorLocked(bool locked);
+  void UpdateCursorClip();
+  void ReleaseCursorClip();
+  void HandleDropFiles(HDROP hdrop);
 
   // The project to run.
   flutter::DartProject project_;
@@ -36,6 +40,7 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<YqVideoTextureBridge> video_texture_bridge_;
 
   bool is_fullscreen_ = false;
+  bool cursor_locked_ = false;
   LONG saved_style_ = 0;
   LONG saved_ex_style_ = 0;
   RECT saved_rect_{};

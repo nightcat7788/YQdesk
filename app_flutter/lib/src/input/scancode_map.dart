@@ -51,7 +51,6 @@ class YqScancodeMap {
     0x0007001B: YqScancode(0x2D), // X
     0x0007001C: YqScancode(0x15), // Y
     0x0007001D: YqScancode(0x2C), // Z
-
     // Number row 1-0
     0x0007001E: YqScancode(0x02), // 1
     0x0007001F: YqScancode(0x03), // 2
@@ -63,7 +62,6 @@ class YqScancodeMap {
     0x00070025: YqScancode(0x09), // 8
     0x00070026: YqScancode(0x0A), // 9
     0x00070027: YqScancode(0x0B), // 0
-
     // Control & punctuation
     0x00070028: YqScancode(0x1C), // Enter
     0x00070029: YqScancode(0x01), // Escape
@@ -83,7 +81,6 @@ class YqScancodeMap {
     0x00070037: YqScancode(0x34), // Period
     0x00070038: YqScancode(0x35), // Slash
     0x00070039: YqScancode(0x3A), // CapsLock
-
     // Function keys F1-F12
     0x0007003A: YqScancode(0x3B), // F1
     0x0007003B: YqScancode(0x3C), // F2
@@ -97,7 +94,6 @@ class YqScancodeMap {
     0x00070043: YqScancode(0x44), // F10
     0x00070044: YqScancode(0x57), // F11
     0x00070045: YqScancode(0x58), // F12
-
     // Navigation & editing cluster
     0x00070046: YqScancode(0x37, extended: true), // PrintScreen
     0x00070047: YqScancode(0x46), // ScrollLock
@@ -112,7 +108,6 @@ class YqScancodeMap {
     0x00070050: YqScancode(0x4B, extended: true), // ArrowLeft
     0x00070051: YqScancode(0x50, extended: true), // ArrowDown
     0x00070052: YqScancode(0x48, extended: true), // ArrowUp
-
     // Numpad
     0x00070053: YqScancode(0x45, extended: true), // NumLock
     0x00070054: YqScancode(0x35, extended: true), // NumpadDivide
@@ -133,7 +128,6 @@ class YqScancodeMap {
     0x00070063: YqScancode(0x53), // NumpadDecimal
     0x00070064: YqScancode(0x56), // IntlBackslash
     0x00070065: YqScancode(0x5D, extended: true), // ContextMenu
-
     // Modifiers
     0x000700E0: YqScancode(0x1D), // ControlLeft
     0x000700E1: YqScancode(0x2A), // ShiftLeft

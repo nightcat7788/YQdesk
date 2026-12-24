@@ -100,16 +100,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(res.message.isNotEmpty ? res.message : '安全策略已保存'),
-      ),
+      SnackBar(content: Text(res.message.isNotEmpty ? res.message : '安全策略已保存')),
     );
   }
 
   @override
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
-    final isWide = MediaQuery.sizeOf(context).width >= YqTheme.desktopBreakpoint;
+    final isWide =
+        MediaQuery.sizeOf(context).width >= YqTheme.desktopBreakpoint;
 
     return Padding(
       padding: const EdgeInsets.all(24),
@@ -479,7 +478,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 const SizedBox(height: 12),
                 YqStatusBanner(
                   key: const Key('password_status_banner'),
-                  kind: (state.security.passwordStatus.contains('已更新') ||
+                  kind:
+                      (state.security.passwordStatus.contains('已更新') ||
                           state.security.passwordStatus.contains('成功'))
                       ? YqNetworkStatusKind.ok
                       : YqNetworkStatusKind.error,

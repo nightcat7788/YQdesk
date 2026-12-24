@@ -58,11 +58,7 @@ class _YqPromptApprovalDialogState extends State<YqPromptApprovalDialog> {
               widget.prompt.text.isNotEmpty
                   ? widget.prompt.text
                   : '有远端设备请求连接到本机桌面，请确认是否授权。',
-              style: TextStyle(
-                color: p.textPrimary,
-                fontSize: 14,
-                height: 1.5,
-              ),
+              style: TextStyle(color: p.textPrimary, fontSize: 14, height: 1.5),
             ),
             if (widget.prompt.trustOffered) ...[
               const SizedBox(height: 16),
@@ -155,10 +151,7 @@ class YqPinAlertDialog extends StatelessWidget {
         ),
       ),
       actions: [
-        OutlinedButton(
-          onPressed: onTrust,
-          child: const Text('信任新公钥并继续'),
-        ),
+        OutlinedButton(onPressed: onTrust, child: const Text('信任新公钥并继续')),
         FilledButton(
           style: FilledButton.styleFrom(
             backgroundColor: p.errorBorder,
@@ -217,10 +210,7 @@ class _KeyBox extends StatelessWidget {
 
 /// Secondary confirmation dialog before closing an active remote session.
 class YqDisconnectConfirmDialog extends StatelessWidget {
-  const YqDisconnectConfirmDialog({
-    super.key,
-    required this.peerLabel,
-  });
+  const YqDisconnectConfirmDialog({super.key, required this.peerLabel});
 
   final String peerLabel;
 

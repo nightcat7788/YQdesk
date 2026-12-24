@@ -8,6 +8,7 @@ import '../bridge/yq_ffi_bridge.dart';
 import '../input/scancode_map.dart';
 import '../models/yq_state.dart';
 import '../widgets/dialogs.dart';
+import '../widgets/file_transfer_drawer.dart';
 import '../widgets/stream_hud.dart';
 
 /// Full-bleed remote desktop streaming canvas with zero-copy DXGI `Texture`,
@@ -25,15 +26,25 @@ class StreamScreen extends StatefulWidget {
 class _StreamScreenState extends State<StreamScreen>
     with WidgetsBindingObserver {
   final FocusNode _canvasFocusNode = FocusNode(debugLabel: 'StreamCanvasFocus');
+  StreamSubscription<List<String>>? _dropSub;
+  Timer? _toastTimer;
   int? _textureId;
   bool _isFullscreen = false;
+  bool _isFileDrawerOpen = false;
   bool _hudTextFocused = false;
   int _pressedButtonsMask = 0;
+
+  String? _toastMessage;
+  bool _toastIsWarning = false;
+  bool _toastOfferOpenFiles = false;
+  String _lastSeenNotice = '';
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _lastSeenNotice = widget.bridge.state.session.notice;
+    _dropSub = widget.bridge.onFilesDropped.listen(_handleFilesDropped);
     unawaited(_ensureTexture());
   }
 
@@ -41,6 +52,66 @@ class _StreamScreenState extends State<StreamScreen>
     final id = await widget.bridge.videoTexture.ensureTexture();
     if (!mounted) return;
     setState(() => _textureId = id);
+  }
+
+  void _showToast(
+    String message, {
+    bool isWarning = false,
+    bool offerOpenFiles = false,
+  }) {
+    _toastTimer?.cancel();
+    setState(() {
+      _toastMessage = message;
+      _toastIsWarning = isWarning;
+      _toastOfferOpenFiles = offerOpenFiles;
+    });
+    _toastTimer = Timer(const Duration(seconds: 4), () {
+      if (!mounted) return;
+      setState(() => _toastMessage = null);
+    });
+  }
+
+  void _handleFilesDropped(List<String> paths) {
+    if (!mounted || paths.isEmpty) return;
+    final session = widget.bridge.state.session;
+    if (session.phase != YqSessionPhase.connected) {
+      _showToast('请先建立远端连接后再拖拽传输文件', isWarning: true);
+      return;
+    }
+    if (session.readOnly) {
+      _showToast('当前为仅观看模式，无法拖拽发送文件', isWarning: true);
+      return;
+    }
+    if (!session.fileSupported) {
+      _showToast('远端设备暂不支持文件传输', isWarning: true);
+      return;
+    }
+    final res = widget.bridge.fileSend(paths);
+    if (res.ok) {
+      _showToast(
+        '已添加 ${paths.length} 个文件到发送队列',
+        isWarning: false,
+        offerOpenFiles: true,
+      );
+    } else {
+      _showToast(
+        res.message.isNotEmpty ? res.message : '拖拽发送文件失败',
+        isWarning: true,
+      );
+    }
+  }
+
+  Future<void> _pickAndSendFiles() async {
+    final res = await widget.bridge.pickAndSendFiles();
+    if (!mounted || res == null) return;
+    if (res.ok) {
+      _showToast('已加入文件发送队列', isWarning: false);
+    } else {
+      _showToast(
+        res.message.isNotEmpty ? res.message : '发送文件失败',
+        isWarning: true,
+      );
+    }
   }
 
   @override
@@ -51,14 +122,22 @@ class _StreamScreenState extends State<StreamScreen>
         state == AppLifecycleState.detached) {
       _pressedButtonsMask = 0;
       widget.bridge.releaseAllInput();
+      if (widget.bridge.state.session.relativeMouse) {
+        widget.bridge.setRelativeMouse(false);
+      } else {
+        unawaited(widget.bridge.videoTexture.setCursorLocked(false));
+      }
     }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _dropSub?.cancel();
+    _toastTimer?.cancel();
     _pressedButtonsMask = 0;
     widget.bridge.releaseAllInput();
+    unawaited(widget.bridge.videoTexture.setCursorLocked(false));
     if (_isFullscreen) {
       unawaited(widget.bridge.videoTexture.setFullscreen(false));
     }
@@ -79,8 +158,7 @@ class _StreamScreenState extends State<StreamScreen>
         session.phase == YqSessionPhase.reconnecting) {
       final confirmed = await showDialog<bool>(
         context: context,
-        builder: (_) =>
-            YqDisconnectConfirmDialog(peerLabel: session.peerLabel),
+        builder: (_) => YqDisconnectConfirmDialog(peerLabel: session.peerLabel),
       );
       if (confirmed != true || !mounted) return;
     }
@@ -207,6 +285,22 @@ class _StreamScreenState extends State<StreamScreen>
   }
 
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    // Local Ctrl+Alt+M emergency hotkey unconditionally unlocks relative/game
+    // mouse mode regardless of session phase or readOnly state (as long as the
+    // user is not typing in a HUD/drawer text field).
+    if (!_hudTextFocused &&
+        event is KeyDownEvent &&
+        (event.logicalKey == LogicalKeyboardKey.keyM ||
+            event.physicalKey == PhysicalKeyboardKey.keyM) &&
+        HardwareKeyboard.instance.isControlPressed &&
+        HardwareKeyboard.instance.isAltPressed) {
+      widget.bridge.releaseAllInput();
+      widget.bridge.setRelativeMouse(false);
+      unawaited(widget.bridge.videoTexture.setCursorLocked(false));
+      _showToast('已退出游戏鼠标锁定 (Ctrl+Alt+M)');
+      return KeyEventResult.handled;
+    }
+
     final session = widget.bridge.state.session;
     if (session.readOnly ||
         _hudTextFocused ||
@@ -214,9 +308,7 @@ class _StreamScreenState extends State<StreamScreen>
       return KeyEventResult.ignored;
     }
 
-    final mapped = YqScancodeMap.fromUsbHidUsage(
-      event.physicalKey.usbHidUsage,
-    );
+    final mapped = YqScancodeMap.fromUsbHidUsage(event.physicalKey.usbHidUsage);
     if (mapped == null) {
       return KeyEventResult.ignored;
     }
@@ -232,9 +324,28 @@ class _StreamScreenState extends State<StreamScreen>
     return KeyEventResult.ignored;
   }
 
+  void _syncNoticeToast(YqSessionState session) {
+    final notice = session.notice;
+    if (notice.isNotEmpty &&
+        notice != _lastSeenNotice &&
+        session.phase == YqSessionPhase.connected) {
+      _lastSeenNotice = notice;
+      if (notice.contains('隐私屏') || notice.contains('画质')) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            _showToast(notice);
+          }
+        });
+      }
+    } else if (notice.isEmpty) {
+      _lastSeenNotice = '';
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final session = widget.bridge.state.session;
+    _syncNoticeToast(session);
 
     return Scaffold(
       backgroundColor: const Color(0xFF050811),
@@ -254,9 +365,32 @@ class _StreamScreenState extends State<StreamScreen>
               key: const Key('stream_hud'),
               session: session,
               isFullscreen: _isFullscreen,
+              isFileDrawerOpen: _isFileDrawerOpen,
               onSelectDisplay: widget.bridge.selectDisplay,
+              onSelectQualityTier: (tier) {
+                final res = widget.bridge.setQualityTier(tier);
+                if (!res.ok && res.message.isNotEmpty) {
+                  _showToast(res.message, isWarning: true);
+                }
+              },
+              onTogglePrivacyMode: (enabled) {
+                final res = widget.bridge.setPrivacyMode(enabled);
+                if (!res.ok && res.message.isNotEmpty) {
+                  _showToast(res.message, isWarning: true);
+                }
+              },
+              onToggleFileDrawer: () =>
+                  setState(() => _isFileDrawerOpen = !_isFileDrawerOpen),
               onToggleAudio: widget.bridge.setAudio,
               onToggleRemoteMute: widget.bridge.setRemoteMute,
+              onToggleRelativeMouse: (enabled) {
+                final res = widget.bridge.setRelativeMouse(enabled);
+                if (res.ok && enabled) {
+                  _showToast('已锁定游戏鼠标，按 Ctrl+Alt+M 可随时解锁');
+                } else if (!res.ok && res.message.isNotEmpty) {
+                  _showToast(res.message, isWarning: true);
+                }
+              },
               onToggleClipboard: widget.bridge.setClipboard,
               onSendShortcut: widget.bridge.sendShortcut,
               onSendText: widget.bridge.sendText,
@@ -271,7 +405,123 @@ class _StreamScreenState extends State<StreamScreen>
                 }
               },
             ),
+          if (_isFileDrawerOpen &&
+              (session.phase == YqSessionPhase.connected ||
+                  session.phase == YqSessionPhase.reconnecting))
+            YqFileTransferDrawer(
+              key: const Key('file_transfer_drawer'),
+              session: session,
+              onClose: () => setState(() => _isFileDrawerOpen = false),
+              onPickAndSendFiles: () => unawaited(_pickAndSendFiles()),
+              onOpenLocation: widget.bridge.fileOpenLocation,
+              onBrowseLocal: widget.bridge.fileBrowseLocal,
+              onBackLocal: widget.bridge.fileBackLocal,
+              onBrowseRemote: widget.bridge.fileBrowseRemote,
+              onBackRemote: widget.bridge.fileBackRemote,
+              onMkdirRemote: widget.bridge.fileMkdirRemote,
+              onSendFiles: widget.bridge.fileSend,
+              onPullFiles: widget.bridge.filePull,
+              onCancelTransfer: widget.bridge.fileCancel,
+              onTextInputFocusChanged: (focused) {
+                setState(() => _hudTextFocused = focused);
+                if (focused) {
+                  widget.bridge.releaseAllInput();
+                } else {
+                  _canvasFocusNode.requestFocus();
+                }
+              },
+            ),
+          if (_toastMessage != null) _buildToastBanner(),
         ],
+      ),
+    );
+  }
+
+  Widget _buildToastBanner() {
+    return Align(
+      alignment: Alignment.bottomCenter,
+      child: Padding(
+        padding: const EdgeInsets.only(bottom: 24, left: 16, right: 16),
+        child: Material(
+          key: const Key('stream_toast_banner'),
+          color: _toastIsWarning
+              ? const Color(0xF033240C)
+              : const Color(0xF00F172A),
+          borderRadius: BorderRadius.circular(12),
+          elevation: 12,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: _toastIsWarning
+                    ? const Color(0xFFF59E0B)
+                    : const Color(0xFF3370FF),
+                width: 1.2,
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  _toastIsWarning
+                      ? Icons.warning_amber_rounded
+                      : Icons.check_circle_outline_rounded,
+                  size: 17,
+                  color: _toastIsWarning
+                      ? const Color(0xFFFBBF24)
+                      : const Color(0xFF60A5FA),
+                ),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    _toastMessage ?? '',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                if (_toastOfferOpenFiles) ...[
+                  const SizedBox(width: 10),
+                  TextButton(
+                    key: const Key('stream_toast_open_files_btn'),
+                    style: TextButton.styleFrom(
+                      foregroundColor: const Color(0xFF93C5FD),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 4,
+                      ),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    onPressed: () {
+                      setState(() {
+                        _isFileDrawerOpen = true;
+                        _toastMessage = null;
+                      });
+                    },
+                    child: const Text('查看进度'),
+                  ),
+                ],
+                const SizedBox(width: 4),
+                InkWell(
+                  borderRadius: BorderRadius.circular(6),
+                  onTap: () => setState(() => _toastMessage = null),
+                  child: const Padding(
+                    padding: EdgeInsets.all(2),
+                    child: Icon(
+                      Icons.close_rounded,
+                      size: 15,
+                      color: Color(0xFF94A3B8),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -362,10 +612,7 @@ class _StreamScreenState extends State<StreamScreen>
               _textureId == null
                   ? '等待 DXGI 硬件纹理就绪（当前为离线/软件占位画布）'
                   : '已挂载零拷贝 DXGI 纹理 #$_textureId，等待首帧渲染...',
-              style: const TextStyle(
-                color: Color(0xFF94A3B8),
-                fontSize: 12.5,
-              ),
+              style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12.5),
             ),
           ],
         ),
