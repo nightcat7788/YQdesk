@@ -3422,21 +3422,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "iroh-probe"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "clap",
- "futures-lite",
- "iroh",
- "serde",
- "serde_json",
- "spike-common",
- "tokio",
- "windows 0.101.0",
-]
-
-[[package]]
 name = "iroh-relay"
 version = "1.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3947,20 +3932,6 @@ dependencies = [
  "mio",
  "socket-pktinfo",
  "socket2",
-]
-
-[[package]]
-name = "media-loop"
-version = "0.1.0"
-dependencies = [
- "clap",
- "image",
- "pollster",
- "slint",
- "slint-build",
- "spike-common",
- "windows 0.101.0",
- "windows 0.62.2",
 ]
 
 [[package]]
@@ -6699,15 +6670,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "spike-common"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "windows 0.101.0",
-]
-
-[[package]]
 name = "spin"
 version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7305,15 +7267,6 @@ name = "toml_writer"
 version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
-
-[[package]]
-name = "toolchain-check"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "wgpu",
- "windows 0.101.0",
-]
 
 [[package]]
 name = "tower"
@@ -8966,7 +8919,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "windows 0.101.0",
  "yq-core",
  "yq-platform-windows",
 ]
@@ -9016,7 +8968,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "yq-core",
 ]
 
@@ -9034,6 +8985,7 @@ dependencies = [
  "windows 0.101.0",
  "windows 0.62.2",
  "yq-core",
+ "yq-platform-windows",
 ]
 
 [[package]]
@@ -9049,7 +9001,6 @@ dependencies = [
  "iroh-relay",
  "reqwest",
  "rusqlite",
- "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
