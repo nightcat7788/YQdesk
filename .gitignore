@@ -2,3 +2,11 @@
 /dist/
 /.agents/
 *.pdb
+/app_flutter/.dart_tool/
+/app_flutter/build/
+/app_flutter/windows/flutter/ephemeral/
+/app_flutter/linux/flutter/ephemeral/
+/app_flutter/macos/Flutter/ephemeral/
+/app_flutter/ios/Flutter/ephemeral/
+/app_flutter/.flutter-plugins
+/app_flutter/.flutter-plugins-dependencies

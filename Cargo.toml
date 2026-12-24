@@ -6,6 +6,7 @@ default-members = [
     "crates/yq-platform-windows",
     "crates/yq-bench",
     "crates/yq-app-desktop",
+    "crates/yq-ffi",
 ]
 resolver = "3"
 

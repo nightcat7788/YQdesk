@@ -1,0 +1,460 @@
+//! Shared application state snapshots and JSON payloads matching the frozen
+//! Phase 1 C-ABI contract (`.agents/specs/20261224-flutter-multiplatform-phase1.md`).
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use yq_core::discovery;
+use yq_core::settings::CodeRefresh;
+
+/// Top-level JSON snapshot returned by `yq_ffi_get_state_json`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppStateSnapshot {
+    pub device_name: String,
+    pub device_id: String,
+    pub device_code: String,
+    pub allow_remote: bool,
+    pub being_controlled: bool,
+    pub ticket: String,
+    pub auth_summary: String,
+    pub footer_status: String,
+    pub footer_online: bool,
+    pub assist_hint: String,
+    pub server_url: String,
+    pub registration_code: String,
+    pub lan_discovery: bool,
+    pub discovery_status: String,
+    pub network_status: String,
+    pub network_status_kind: String,
+    pub machine_alias: String,
+    pub alias_status: String,
+    pub overlay_show: bool,
+    pub security: SecuritySnapshot,
+    pub devices: Vec<DeviceSnapshot>,
+    pub recent_devices: Vec<RecentDeviceSnapshot>,
+    pub prompt: Option<PromptSnapshot>,
+    pub session: SessionSnapshot,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecuritySnapshot {
+    pub auth_code: bool,
+    pub auth_prompt: bool,
+    pub auth_dual: bool,
+    /// `0` = Never, `1` = Daily, `2` = AfterSession.
+    pub refresh_mode: u8,
+    pub password_status: String,
+    pub trusted_devices: Vec<TrustedDeviceSnapshot>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrustedDeviceSnapshot {
+    pub key: String,
+    pub name: String,
+    pub permission: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceSnapshot {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub online: bool,
+    pub controlled: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentDeviceSnapshot {
+    pub id: String,
+    pub display_id: String,
+    pub name: String,
+    pub platform: String,
+    pub online: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptSnapshot {
+    pub text: String,
+    pub trust_offered: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSnapshot {
+    /// `"idle" | "connecting" | "connected" | "reconnecting" | "error"`.
+    pub phase: String,
+    pub peer_label: String,
+    pub notice: String,
+    pub error: String,
+    pub read_only: bool,
+    pub signal: String,
+    pub session_time: String,
+    pub hud_telemetry: String,
+    pub hud_relay: bool,
+    pub width: u32,
+    pub height: u32,
+    pub frame_seq: u64,
+    pub clipboard_on: bool,
+    pub audio_on: bool,
+    pub remote_muted: bool,
+    pub relative_mouse: bool,
+    pub displays: Vec<DisplaySnapshot>,
+    pub pin_alert: Option<PinAlertSnapshot>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplaySnapshot {
+    pub id: u8,
+    pub name: String,
+    pub width: u16,
+    pub height: u16,
+    pub primary: bool,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinAlertSnapshot {
+    pub peer_id: String,
+    pub expected_key: String,
+    pub actual_key: String,
+}
+
+impl Default for SessionSnapshot {
+    fn default() -> Self {
+        Self {
+            phase: "idle".to_owned(),
+            peer_label: String::new(),
+            notice: String::new(),
+            error: String::new(),
+            read_only: false,
+            signal: String::new(),
+            session_time: "00:00:00".to_owned(),
+            hud_telemetry: String::new(),
+            hud_relay: false,
+            width: 0,
+            height: 0,
+            frame_seq: 0,
+            clipboard_on: false,
+            audio_on: false,
+            remote_muted: false,
+            relative_mouse: false,
+            displays: Vec::new(),
+            pin_alert: None,
+        }
+    }
+}
+
+impl Default for SecuritySnapshot {
+    fn default() -> Self {
+        Self {
+            auth_code: true,
+            auth_prompt: true,
+            auth_dual: false,
+            refresh_mode: refresh_to_mode(CodeRefresh::default()),
+            password_status: String::new(),
+            trusted_devices: Vec::new(),
+        }
+    }
+}
+
+impl Default for AppStateSnapshot {
+    fn default() -> Self {
+        let host = local_host_name();
+        let security = SecuritySnapshot::default();
+        let auth_summary = format_auth_summary(
+            security.auth_code,
+            security.auth_prompt,
+            security.auth_dual,
+            mode_to_refresh(security.refresh_mode),
+        );
+        Self {
+            device_name: host,
+            device_id: String::new(),
+            device_code: String::new(),
+            allow_remote: true,
+            being_controlled: false,
+            ticket: String::new(),
+            auth_summary,
+            footer_status: "未连接目录服务器".to_owned(),
+            footer_online: false,
+            assist_hint: String::new(),
+            server_url: String::new(),
+            registration_code: String::new(),
+            lan_discovery: true,
+            discovery_status: String::new(),
+            network_status: String::new(),
+            network_status_kind: "info".to_owned(),
+            machine_alias: String::new(),
+            alias_status: String::new(),
+            overlay_show: true,
+            security,
+            devices: Vec::new(),
+            recent_devices: Vec::new(),
+            prompt: None,
+            session: SessionSnapshot::default(),
+        }
+    }
+}
+
+/// Thread-safe holder for [`AppStateSnapshot`].
+pub struct AppState {
+    inner: Mutex<AppStateSnapshot>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(AppStateSnapshot::default()),
+        }
+    }
+}
+
+impl AppState {
+    pub fn lock(&self) -> MutexGuard<'_, AppStateSnapshot> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn snapshot(&self) -> AppStateSnapshot {
+        self.lock().clone()
+    }
+
+    pub fn update(&self, f: impl FnOnce(&mut AppStateSnapshot)) {
+        let mut guard = self.lock();
+        f(&mut guard);
+    }
+}
+
+/// Standard JSON response returned by `yq_ffi_dispatch_json`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchResponse {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl DispatchResponse {
+    pub fn ok() -> Self {
+        Self {
+            ok: true,
+            message: None,
+        }
+    }
+
+    pub fn ok_msg(message: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            message: Some(message.into()),
+        }
+    }
+
+    pub fn err(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            message: Some(message.into()),
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self)
+            .unwrap_or_else(|_| "{\"ok\":false,\"message\":\"serialize error\"}".to_owned())
+    }
+}
+
+/// Specialized response for `parse_share_text`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareTextResponse {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_ticket: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Specialized response for `generate_password`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeneratePasswordResponse {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+pub fn refresh_to_mode(refresh: CodeRefresh) -> u8 {
+    match refresh {
+        CodeRefresh::Never => 0,
+        CodeRefresh::Daily => 1,
+        CodeRefresh::AfterSession => 2,
+    }
+}
+
+pub fn mode_to_refresh(mode: u8) -> CodeRefresh {
+    match mode {
+        0 => CodeRefresh::Never,
+        1 => CodeRefresh::Daily,
+        _ => CodeRefresh::AfterSession,
+    }
+}
+
+pub fn format_auth_summary(code: bool, prompt: bool, dual: bool, refresh: CodeRefresh) -> String {
+    let mode = if dual {
+        "双重验证"
+    } else if code && prompt {
+        "验证码 / 询问"
+    } else if code {
+        "验证码连接"
+    } else if prompt {
+        "免密询问"
+    } else {
+        "仅可信设备"
+    };
+    let refresh_label = match refresh {
+        CodeRefresh::Never => "永不自动刷新",
+        CodeRefresh::Daily => "每日刷新",
+        CodeRefresh::AfterSession => "每次远控结束刷新",
+    };
+    format!("{mode} · {refresh_label}")
+}
+
+/// Formats a 9-digit short ID into 3-digit groups separated by thin spaces
+/// (`U+2009`); leaves non-9-digit strings untouched.
+pub fn group_thin_id(raw: &str) -> String {
+    let digits = raw.len() == 9 && raw.bytes().all(|b| b.is_ascii_digit());
+    if !digits {
+        return raw.to_owned();
+    }
+    let bytes = raw.as_bytes();
+    let mut grouped = String::with_capacity(raw.len() + 2 * '\u{2009}'.len_utf8());
+    for (idx, chunk) in bytes.as_chunks::<3>().0.iter().enumerate() {
+        if idx > 0 {
+            grouped.push('\u{2009}');
+        }
+        grouped.push_str(std::str::from_utf8(chunk).unwrap_or(""));
+    }
+    grouped
+}
+
+/// Replaces Unicode thin/non-breaking spaces (`U+2009`, `U+00A0`) with ASCII
+/// spaces so share text copied from Slint desktop parses cleanly through
+/// `yq_core::settings::parse_share_text`.
+pub fn normalize_share_whitespace(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '\u{2009}' | '\u{00A0}' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+/// Strips spaces, thin spaces, and hyphens from a 9-digit short ID.
+pub fn normalize_short_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped: String = trimmed
+        .chars()
+        .filter(|&c| !matches!(c, ' ' | '\t' | '-' | '\u{2009}' | '\u{00A0}'))
+        .collect();
+    if stripped.len() == 9 && stripped.bytes().all(|b| b.is_ascii_digit()) {
+        stripped
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+pub fn local_host_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "本机".to_owned())
+}
+
+pub fn current_platform() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "android") {
+        "android"
+    } else if cfg!(target_os = "ios") {
+        "ios"
+    } else {
+        "unknown"
+    }
+}
+
+pub fn short_id(id: &iroh::EndpointId) -> String {
+    let full = id.to_string();
+    if full.len() >= 12 {
+        format!("{}…{}", &full[..8], &full[full.len() - 4..])
+    } else {
+        full
+    }
+}
+
+pub fn unix_ms_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    Ticket,
+    ShortId,
+    LanAddress,
+    Invalid,
+}
+
+pub fn classify_target(partner_id: &str) -> TargetKind {
+    let trimmed = partner_id.trim();
+    if trimmed.starts_with("YQ1.") {
+        TargetKind::Ticket
+    } else {
+        let normalized = normalize_short_id(trimmed);
+        if normalized.len() == 9 && normalized.bytes().all(|b| b.is_ascii_digit()) {
+            TargetKind::ShortId
+        } else if !trimmed.is_empty()
+            && (trimmed.contains('.') || discovery::is_ipv6_literal(trimmed))
+        {
+            TargetKind::LanAddress
+        } else {
+            TargetKind::Invalid
+        }
+    }
+}
+
+pub fn signal_for(rtt_ms: Option<f64>, lost_fraction: Option<f32>) -> &'static str {
+    match (rtt_ms, lost_fraction) {
+        (Some(rtt), Some(lost)) if rtt < 50.0 && lost < 0.01 => "good",
+        (Some(rtt), Some(lost)) if rtt < 150.0 && lost < 0.05 => "fair",
+        (Some(_), Some(_)) => "poor",
+        _ => "",
+    }
+}
+
+pub fn format_elapsed(start_ns: u64, now_ns: u64) -> String {
+    let secs = now_ns.saturating_sub(start_ns) / 1_000_000_000;
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs / 60) % 60,
+        secs % 60
+    )
+}

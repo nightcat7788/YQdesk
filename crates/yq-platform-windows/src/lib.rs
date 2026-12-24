@@ -26,6 +26,8 @@ pub mod dpi;
 #[cfg(windows)]
 pub mod encoder;
 #[cfg(windows)]
+pub mod flutter_present;
+#[cfg(windows)]
 pub mod gpu;
 #[cfg(windows)]
 pub mod gpu_wait;

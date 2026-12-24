@@ -1,0 +1,591 @@
+//! Persistence, settings read-modify-write, authorization verifier, and node
+//! key helpers shared across the FFI runtime, controlled host, and controller
+//! host.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use iroh::{EndpointId, SecretKey};
+use yq_core::auth::{
+    AuthError, FIXED_PASSWORD_MIN_LEN, GraceTrust, PasswordRecord, RateLimiterState, verify_proof,
+};
+use yq_core::directory::HttpDirectory;
+use yq_core::overlay::SavedOverlayPos;
+use yq_core::protocol::permission;
+use yq_core::settings::{
+    AuthStateFile, CodeRefresh, MAX_RECENT_DEVICES, PasswordStoreFile, RecentDevice, SettingsError,
+    SettingsFile, SettingsStore, TrustedDevices,
+};
+use yq_core::transport::controlled::{PasswordAttemptError, PasswordVerifier};
+use yq_core::transport::controller::PasswordInput;
+use yq_core::transport::keys::{NodeKey, load_or_create};
+
+use crate::state::{RecentDeviceSnapshot, TrustedDeviceSnapshot, group_thin_id, unix_ms_now};
+
+#[cfg(windows)]
+use yq_platform_windows::dpapi::DpapiFileStore;
+
+/// Unambiguous 31-character alphabet (no 0/O, 1/I/L) used for both temporary
+/// verification codes (8 chars) and generated access passwords (16 chars).
+pub const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+
+pub const TEMP_CODE_LEN: usize = 8;
+pub const GENERATED_PASSWORD_LEN: usize = 16;
+
+pub const PASSWORD_TOO_SHORT_HINT: &str = "至少 12 个字符：短密码会在冒充的机器上被离线猜出来";
+pub const REGISTRATION_REFUSED_HINT: &str = "服务器拒绝了注册：检查服务器地址与注册码";
+pub const NO_SERVER_HINT: &str =
+    "还没有配置服务器：在 设置 › 网络 填入服务器地址与注册码，这里会列出你的设备。";
+
+static SETTINGS_RMW_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_settings_rmw() -> MutexGuard<'static, ()> {
+    SETTINGS_RMW_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecuritySettings {
+    pub code: bool,
+    pub prompt: bool,
+    pub dual: bool,
+    pub refresh: CodeRefresh,
+}
+
+/// In-memory controlled-side authorization state: temporary verification code
+/// (plaintext + Argon2id record), rate-limiter state, local node id, and
+/// rotation timestamp.
+pub struct FfiAuthState {
+    pub temp: RwLock<PasswordRecord>,
+    pub temp_code: RwLock<PasswordInput>,
+    pub limiter: Mutex<RateLimiterState>,
+    pub controlled: EndpointId,
+    pub rotation_unix_ms: AtomicU64,
+}
+
+impl FfiAuthState {
+    pub fn new(
+        temp: PasswordRecord,
+        temp_code: PasswordInput,
+        limiter: RateLimiterState,
+        controlled: EndpointId,
+        now_unix_ms: u64,
+    ) -> Self {
+        Self {
+            temp: RwLock::new(temp),
+            temp_code: RwLock::new(temp_code),
+            limiter: Mutex::new(limiter),
+            controlled,
+            rotation_unix_ms: AtomicU64::new(now_unix_ms),
+        }
+    }
+
+    pub fn current_code(&self) -> String {
+        read_lock(&self.temp_code).expose().to_owned()
+    }
+}
+
+fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn limiter_lock(limiter: &Mutex<RateLimiterState>) -> MutexGuard<'_, RateLimiterState> {
+    limiter.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Rejection-sampled random string over [`CODE_ALPHABET`].
+pub fn random_code(len: usize) -> Result<String, String> {
+    let top = 256 - 256 % CODE_ALPHABET.len();
+    let mut code = String::with_capacity(len);
+    let mut byte = [0u8; 1];
+    while code.chars().count() < len {
+        getrandom::getrandom(&mut byte).map_err(|e| format!("生成随机码失败：{e}"))?;
+        if (byte[0] as usize) < top {
+            code.push(CODE_ALPHABET[byte[0] as usize % CODE_ALPHABET.len()] as char);
+        }
+    }
+    Ok(code)
+}
+
+pub fn generate_temp_code() -> Result<(PasswordInput, PasswordRecord), String> {
+    let code = random_code(TEMP_CODE_LEN)?;
+    let record = PasswordRecord::new(&code).map_err(|e| format!("生成临时验证码记录失败：{e}"))?;
+    Ok((PasswordInput::new(code), record))
+}
+
+pub fn generate_fixed_password() -> Result<String, String> {
+    random_code(GENERATED_PASSWORD_LEN)
+}
+
+pub fn rotate_temp_code(
+    state: &FfiAuthState,
+    policy: CodeRefresh,
+    now_unix_ms: u64,
+) -> Result<(), String> {
+    const DAY_MS: u64 = 86_400_000;
+    match policy {
+        CodeRefresh::Never => Ok(()),
+        CodeRefresh::Daily
+            if now_unix_ms / DAY_MS == state.rotation_unix_ms.load(Ordering::Relaxed) / DAY_MS =>
+        {
+            Ok(())
+        }
+        _ => {
+            let (code, record) = generate_temp_code()?;
+            let mut temp = write_lock(&state.temp);
+            let mut plaintext = write_lock(&state.temp_code);
+            *temp = record;
+            *plaintext = code;
+            drop(temp);
+            drop(plaintext);
+            state.rotation_unix_ms.store(now_unix_ms, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+pub fn trusted_closure(
+    trusted: Arc<TrustedDevices>,
+    grace: Arc<GraceTrust>,
+) -> Arc<dyn Fn(&EndpointId) -> Option<u8> + Send + Sync> {
+    Arc::new(move |remote| match trusted.permission_of(remote) {
+        Ok(Some(perm)) => Some(perm),
+        Ok(None) => grace.granted(remote),
+        Err(error) => {
+            tracing::warn!(error = %error, "可信名单读取失败，按不在名单处理");
+            grace.granted(remote)
+        }
+    })
+}
+
+pub fn password_verifier(
+    state: Arc<FfiAuthState>,
+    fixed: Option<PasswordRecord>,
+    store_dir: PathBuf,
+    prompt_after_proof: bool,
+) -> Arc<dyn PasswordVerifier> {
+    Arc::new(AssembledVerifier {
+        state,
+        fixed,
+        store_dir,
+        prompt_after_proof,
+        challenge_index: AtomicUsize::new(0),
+    })
+}
+
+struct AssembledVerifier {
+    state: Arc<FfiAuthState>,
+    fixed: Option<PasswordRecord>,
+    store_dir: PathBuf,
+    prompt_after_proof: bool,
+    challenge_index: AtomicUsize,
+}
+
+fn remote_key(remote: &EndpointId) -> Option<String> {
+    serde_json::to_string(remote).ok()
+}
+
+impl PasswordVerifier for AssembledVerifier {
+    fn challenge_salt(&self) -> Option<[u8; 16]> {
+        let index = self.challenge_index.fetch_add(1, Ordering::Relaxed);
+        match (index % 2 == 1, self.fixed.as_ref()) {
+            (true, Some(fixed)) => Some(fixed.salt),
+            _ => Some(read_lock(&self.state.temp).salt),
+        }
+    }
+
+    fn locked(&self, remote: &EndpointId) -> Option<u64> {
+        let key = remote_key(remote)?;
+        let limiter = limiter_lock(&self.state.limiter);
+        limiter.check(&key, unix_ms_now()).err()
+    }
+
+    fn prompt_after_proof(&self) -> bool {
+        self.prompt_after_proof
+    }
+
+    fn verify(
+        &self,
+        remote: &EndpointId,
+        server_nonce: &[u8; 32],
+        client_nonce: &[u8; 16],
+        proof: &[u8; 32],
+    ) -> Result<(), PasswordAttemptError> {
+        let key = remote_key(remote)
+            .ok_or_else(|| PasswordAttemptError::Internal("对端身份序列化失败".into()))?;
+        let mut matched = {
+            let temp = read_lock(&self.state.temp);
+            verify_proof(
+                &temp.hash,
+                &temp.salt,
+                server_nonce,
+                client_nonce,
+                remote,
+                &self.state.controlled,
+                proof,
+            )
+        };
+        if !matched && let Some(fixed) = self.fixed.as_ref() {
+            matched = verify_proof(
+                &fixed.hash,
+                &fixed.salt,
+                server_nonce,
+                client_nonce,
+                remote,
+                &self.state.controlled,
+                proof,
+            );
+        }
+
+        let mut limiter = limiter_lock(&self.state.limiter);
+        if let Err(remaining) = limiter.check(&key, unix_ms_now()) {
+            return Err(PasswordAttemptError::Locked(remaining));
+        }
+        let triggered = if matched {
+            limiter.record_success(&key, unix_ms_now());
+            0
+        } else {
+            limiter.record_failure(&key, unix_ms_now())
+        };
+        let config = limiter.config();
+        let snapshot = limiter.snapshot();
+        drop(limiter);
+        if let Err(error) =
+            AuthStateFile::open(&self.store_dir).and_then(|f| f.save_with_config(&snapshot, config))
+        {
+            tracing::warn!(error = %error, "限流快照没有写进 auth_state.json");
+        }
+        if matched {
+            Ok(())
+        } else if triggered > 0 {
+            Err(PasswordAttemptError::Locked(triggered))
+        } else {
+            Err(PasswordAttemptError::Wrong)
+        }
+    }
+}
+
+/// Loads or creates the persistent node key in `data_dir/node.key`.
+/// Uses DPAPI protection on Windows and a file-backed store on non-Windows.
+pub fn load_or_create_node_key(data_dir: &Path) -> Result<NodeKey, String> {
+    let key_path = data_dir.join("node.key");
+    #[cfg(windows)]
+    {
+        let store = DpapiFileStore::new(key_path);
+        load_or_create(&store).map_err(|e| format!("节点密钥：{e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        let store = PlainFileSecretStore { path: key_path };
+        load_or_create(&store).map_err(|e| format!("节点密钥：{e}"))
+    }
+}
+
+#[cfg(not(windows))]
+struct PlainFileSecretStore {
+    path: PathBuf,
+}
+
+#[cfg(not(windows))]
+impl yq_core::transport::keys::SecretStore for PlainFileSecretStore {
+    fn load(&self) -> Result<Option<SecretKey>, yq_core::transport::keys::KeyStoreError> {
+        match std::fs::read(&self.path) {
+            Ok(bytes) => {
+                let raw: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+                    yq_core::transport::keys::KeyStoreError("invalid node key length".into())
+                })?;
+                Ok(Some(SecretKey::from_bytes(&raw)))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(yq_core::transport::keys::KeyStoreError(e.to_string())),
+        }
+    }
+
+    fn discard(&self) -> Result<(), yq_core::transport::keys::KeyStoreError> {
+        if !self.path.exists() {
+            return Ok(());
+        }
+        let aside = self
+            .path
+            .with_file_name(format!("node.key.unreadable-{}", unix_ms_now()));
+        std::fs::rename(&self.path, aside)
+            .map_err(|e| yq_core::transport::keys::KeyStoreError(e.to_string()))
+    }
+
+    fn save(&self, key: &SecretKey) -> Result<(), yq_core::transport::keys::KeyStoreError> {
+        yq_core::settings::write_replaced(&self.path, &key.to_bytes())
+            .map_err(|e| yq_core::transport::keys::KeyStoreError(e.to_string()))
+    }
+}
+
+pub fn default_data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("YQDESK_DATA_DIR") {
+        let trimmed = dir.to_string_lossy().trim().to_owned();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(base).join("YQdesk");
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("YQdesk");
+    }
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("yqdesk-data")
+}
+
+pub fn load_security(data_dir: &Path) -> SecuritySettings {
+    let file = SettingsStore::open(data_dir)
+        .and_then(|s| s.load())
+        .unwrap_or_default();
+    let refresh = PasswordStoreFile::open(data_dir)
+        .and_then(|s| s.load())
+        .ok()
+        .and_then(|p| p.refresh)
+        .unwrap_or_default();
+    SecuritySettings {
+        code: file.auth_code,
+        prompt: file.auth_prompt,
+        dual: file.auth_dual,
+        refresh,
+    }
+}
+
+pub fn save_security(data_dir: &Path, s: &SecuritySettings) -> Result<(), String> {
+    let _guard = lock_settings_rmw();
+    let settings = SettingsStore::open(data_dir).map_err(|e| format!("设置存储：{e}"))?;
+    let mut loaded = settings.load().map_err(|e| format!("设置存储：{e}"))?;
+    loaded.auth_code = s.code;
+    loaded.auth_prompt = s.prompt || s.dual;
+    loaded.auth_dual = s.dual;
+    settings
+        .save(&loaded)
+        .map_err(|e| format!("设置存储：{e}"))?;
+
+    let passwords = PasswordStoreFile::open(data_dir).map_err(|e| format!("访问密码存储：{e}"))?;
+    let mut file = passwords.load().map_err(|e| format!("访问密码存储：{e}"))?;
+    file.refresh = Some(s.refresh.clone());
+    passwords
+        .save(&file)
+        .map_err(|e| format!("访问密码存储：{e}"))?;
+    Ok(())
+}
+
+pub fn save_alias(data_dir: &Path, alias: &str) -> Result<String, SettingsError> {
+    let _guard = lock_settings_rmw();
+    let store = SettingsStore::open(data_dir)?;
+    let mut loaded = store.load()?;
+    loaded.device_alias = alias.trim().to_owned();
+    store.save(&loaded)?;
+    Ok(loaded.device_alias)
+}
+
+pub fn save_network(
+    data_dir: &Path,
+    server_url: &str,
+    registration_code: &str,
+) -> Result<(), String> {
+    let trimmed = server_url.trim();
+    if !trimmed.is_empty()
+        && ((!trimmed.starts_with("http://") && !trimmed.starts_with("https://"))
+            || HttpDirectory::new(trimmed, registration_code).is_err())
+    {
+        return Err(
+            "服务器地址格式无效：请填写 http:// 或 https:// 开头的完整地址（例如 http://107.172.127.175:8710）"
+                .to_owned(),
+        );
+    }
+    let _guard = lock_settings_rmw();
+    let store = SettingsStore::open(data_dir).map_err(|e| format!("设置存储：{e}"))?;
+    let mut loaded = store.load().map_err(|e| format!("设置存储：{e}"))?;
+    loaded.server_url = trimmed.to_owned();
+    loaded.registration_code = registration_code.to_owned();
+    store.save(&loaded).map_err(|e| format!("设置存储：{e}"))?;
+    Ok(())
+}
+
+pub fn save_lan_discovery(data_dir: &Path, enabled: bool) -> Result<(), SettingsError> {
+    let _guard = lock_settings_rmw();
+    let store = SettingsStore::open(data_dir)?;
+    let mut loaded = store.load()?;
+    loaded.lan_discovery = enabled;
+    store.save(&loaded)
+}
+
+pub fn save_overlay_show(data_dir: &Path, show: bool) -> Result<(), SettingsError> {
+    let _guard = lock_settings_rmw();
+    let store = SettingsStore::open(data_dir)?;
+    let mut loaded = store.load()?;
+    loaded.overlay_show = show;
+    store.save(&loaded)
+}
+
+pub fn save_overlay_pos(data_dir: &Path, pos: SavedOverlayPos) -> Result<(), SettingsError> {
+    let _guard = lock_settings_rmw();
+    let store = SettingsStore::open(data_dir)?;
+    let mut loaded = store.load()?;
+    loaded.overlay_pos = Some(pos);
+    store.save(&loaded)
+}
+
+pub fn save_short_id(data_dir: &Path, short_id: &str) -> Result<(), SettingsError> {
+    let _guard = lock_settings_rmw();
+    let store = SettingsStore::open(data_dir)?;
+    let mut loaded = store.load()?;
+    loaded.short_id = Some(short_id.to_owned());
+    store.save(&loaded)
+}
+
+pub fn set_fixed_password(data_dir: &Path, password: &str, confirm: &str) -> Result<(), String> {
+    if password.is_empty() {
+        return Err("先输入新密码".to_owned());
+    }
+    if password != confirm {
+        return Err("两遍输入不一致".to_owned());
+    }
+    if password.chars().count() < FIXED_PASSWORD_MIN_LEN {
+        return Err(PASSWORD_TOO_SHORT_HINT.to_owned());
+    }
+    let record = PasswordRecord::new_fixed(password).map_err(|e| match e {
+        AuthError::TooShort => PASSWORD_TOO_SHORT_HINT.to_owned(),
+        other => format!("访问密码没有更新：{other}"),
+    })?;
+    let _guard = lock_settings_rmw();
+    let store = PasswordStoreFile::open(data_dir).map_err(|e| format!("访问密码存储：{e}"))?;
+    let mut file = store.load().map_err(|e| format!("访问密码存储：{e}"))?;
+    file.fixed = Some(record);
+    store
+        .save(&file)
+        .map_err(|e| format!("访问密码存储：{e}"))?;
+    Ok(())
+}
+
+pub fn trust_current(
+    data_dir: &Path,
+    remote: &EndpointId,
+    perm: u8,
+    name: &str,
+) -> Result<(), String> {
+    TrustedDevices::open(data_dir)
+        .map_err(|e| format!("可信设备名单：{e}"))?
+        .grant(remote, perm, name)
+        .map_err(|e| format!("可信设备名单：{e}"))
+}
+
+pub fn untrust(data_dir: &Path, key: &str) -> Result<(), String> {
+    TrustedDevices::open(data_dir)
+        .map_err(|e| format!("可信设备名单：{e}"))?
+        .revoke(key)
+        .map_err(|e| format!("可信设备名单：{e}"))
+}
+
+pub fn list_trusted_devices(data_dir: &Path) -> Vec<TrustedDeviceSnapshot> {
+    match TrustedDevices::open(data_dir).and_then(|t| t.list()) {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|(key, entry)| TrustedDeviceSnapshot {
+                key,
+                name: entry.name,
+                permission: if entry.permission == permission::CONTROL {
+                    "可控制".to_owned()
+                } else {
+                    "只读".to_owned()
+                },
+            })
+            .collect(),
+        Err(error) => {
+            tracing::warn!(error = %error, "可信名单读取失败，列表按空显示");
+            Vec::new()
+        }
+    }
+}
+
+pub fn recent_device_snapshots(settings: &SettingsFile) -> Vec<RecentDeviceSnapshot> {
+    settings
+        .recent_devices
+        .iter()
+        .take(MAX_RECENT_DEVICES)
+        .map(|entry| {
+            let display_id = group_thin_id(&entry.id);
+            let name = if entry.name.trim().is_empty() {
+                display_id.clone()
+            } else {
+                entry.name.clone()
+            };
+            RecentDeviceSnapshot {
+                id: entry.id.clone(),
+                display_id,
+                name,
+                platform: entry.platform.clone(),
+                online: false,
+            }
+        })
+        .collect()
+}
+
+pub fn record_recent_device(
+    data_dir: &Path,
+    id: String,
+    name: String,
+    platform: String,
+    now_ms: u64,
+) -> Option<Vec<RecentDeviceSnapshot>> {
+    let _guard = lock_settings_rmw();
+    let store = SettingsStore::open(data_dir).ok()?;
+    let mut file = match store.load() {
+        Ok(file) => file,
+        Err(error) => {
+            tracing::warn!(error = %error, "settings.json 损坏，跳过最近连接写入");
+            return None;
+        }
+    };
+    file.record_recent(RecentDevice {
+        id,
+        name,
+        platform,
+        last_connected_unix_ms: now_ms,
+    });
+    if let Err(error) = store.save(&file) {
+        tracing::warn!(error = %error, "最近连接记录写盘失败");
+    }
+    Some(recent_device_snapshots(&file))
+}
+
+pub struct DirectoryHandle {
+    pub dir: Arc<dyn yq_core::directory::Directory>,
+    pub secret: SecretKey,
+}
+
+impl DirectoryHandle {
+    pub fn from_settings(settings: &SettingsFile, secret: SecretKey) -> Option<Self> {
+        let url = settings.server_url.trim();
+        if url.is_empty() {
+            return None;
+        }
+        match HttpDirectory::new(url, &settings.registration_code) {
+            Ok(dir) => Some(Self {
+                dir: Arc::new(dir),
+                secret,
+            }),
+            Err(error) => {
+                tracing::warn!(error = %error, "服务器地址不可用，目录保持未配置");
+                None
+            }
+        }
+    }
+}

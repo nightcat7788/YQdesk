@@ -1,0 +1,581 @@
+//! Background Tokio runtime singleton, initialization/shutdown lifecycle, and
+//! JSON command dispatcher (`yq_ffi_init`, `yq_ffi_shutdown`,
+//! `yq_ffi_get_state_json`, `yq_ffi_dispatch_json`).
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use serde::Deserialize;
+use yq_core::auth::{RateLimitConfig, RateLimiterState};
+use yq_core::settings::{AuthStateFile, SettingsStore, parse_share_text};
+
+use crate::auth_store::{
+    FfiAuthState, SecuritySettings, default_data_dir, generate_fixed_password, generate_temp_code,
+    list_trusted_devices, load_or_create_node_key, load_security, recent_device_snapshots,
+    save_alias, save_lan_discovery, save_network, save_overlay_show, save_security,
+    set_fixed_password, untrust,
+};
+use crate::controlled_host::{ControlledBridge, PromptAnswer, spawn_controlled_host};
+use crate::controller_host::ControllerHost;
+use crate::state::{
+    AppState, AppStateSnapshot, DispatchResponse, GeneratePasswordResponse, SecuritySnapshot,
+    ShareTextResponse, format_auth_summary, local_host_name, mode_to_refresh,
+    normalize_share_whitespace, refresh_to_mode, unix_ms_now,
+};
+use crate::video_surface::VideoSurfaceBridge;
+
+const RUNTIME_SHUTDOWN_BOUND: Duration = Duration::from_secs(3);
+
+struct FfiRuntime {
+    data_dir: PathBuf,
+    runtime: Option<tokio::runtime::Runtime>,
+    state: Arc<AppState>,
+    controlled: ControlledBridge,
+    controller: ControllerHost,
+}
+
+static GLOBAL_RUNTIME: Mutex<Option<Arc<FfiRuntime>>> = Mutex::new(None);
+
+fn lock_global() -> std::sync::MutexGuard<'static, Option<Arc<FfiRuntime>>> {
+    GLOBAL_RUNTIME
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn current_runtime() -> Option<Arc<FfiRuntime>> {
+    lock_global().clone()
+}
+
+fn init_tracing_once() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false)
+        .try_init();
+}
+
+/// Idempotently initializes the background runtime, settings, node identity,
+/// and controlled standby host.
+pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
+    let mut slot = lock_global();
+    if slot.is_some() {
+        return Ok(());
+    }
+    init_tracing_once();
+
+    let data_dir = match data_dir_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => default_data_dir(),
+    };
+    std::fs::create_dir_all(&data_dir).map_err(|e| format!("无法创建数据目录：{e}"))?;
+
+    let node_key = load_or_create_node_key(&data_dir)?;
+    let endpoint_id = node_key.key.public();
+
+    let settings = SettingsStore::open(&data_dir)
+        .and_then(|s| s.load())
+        .unwrap_or_default();
+    let security = load_security(&data_dir);
+    let trusted_list = list_trusted_devices(&data_dir);
+    let recent_list = recent_device_snapshots(&settings);
+
+    let limiter_entries = AuthStateFile::open(&data_dir)
+        .and_then(|s| s.load())
+        .unwrap_or_default();
+    let limiter = RateLimiterState::restore(limiter_entries, RateLimitConfig::default());
+    let (temp_code, temp_record) = generate_temp_code()?;
+    let auth_state = Arc::new(FfiAuthState::new(
+        temp_record,
+        temp_code,
+        limiter,
+        endpoint_id,
+        unix_ms_now(),
+    ));
+
+    let device_name = if settings.device_alias.trim().is_empty() {
+        local_host_name()
+    } else {
+        settings.device_alias.trim().to_owned()
+    };
+    let device_id = settings
+        .short_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_owned();
+
+    let state = Arc::new(AppState::default());
+    state.update(|s| {
+        s.device_name = device_name;
+        s.device_id = device_id;
+        s.device_code = auth_state.current_code();
+        s.allow_remote = true;
+        s.being_controlled = false;
+        s.auth_summary = format_auth_summary(
+            security.code,
+            security.prompt,
+            security.dual,
+            security.refresh.clone(),
+        );
+        s.server_url = settings.server_url.clone();
+        s.registration_code = settings.registration_code.clone();
+        s.lan_discovery = settings.lan_discovery;
+        s.machine_alias = settings.device_alias.clone();
+        s.overlay_show = settings.overlay_show;
+        s.security = SecuritySnapshot {
+            auth_code: security.code,
+            auth_prompt: security.prompt,
+            auth_dual: security.dual,
+            refresh_mode: refresh_to_mode(security.refresh),
+            password_status: String::new(),
+            trusted_devices: trusted_list,
+        };
+        s.recent_devices = recent_list;
+    });
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("yq-ffi-rt")
+        .build()
+        .map_err(|e| format!("创建后台 Tokio 运行时失败：{e}"))?;
+    let rt_handle = rt.handle().clone();
+
+    let controlling_short_id = Arc::new(Mutex::new(None));
+    let controlled = spawn_controlled_host(
+        &rt_handle,
+        data_dir.clone(),
+        node_key.key.clone(),
+        Arc::clone(&auth_state),
+        Arc::clone(&state),
+        Arc::clone(&controlling_short_id),
+    );
+    let controller = ControllerHost::new(
+        rt_handle,
+        data_dir.clone(),
+        node_key.key,
+        Arc::clone(&state),
+        controlling_short_id,
+    );
+
+    *slot = Some(Arc::new(FfiRuntime {
+        data_dir,
+        runtime: Some(rt),
+        state,
+        controlled,
+        controller,
+    }));
+    Ok(())
+}
+
+/// Gracefully shuts down active sessions and the background Tokio runtime
+/// within a bounded timeout. Idempotent.
+pub fn shutdown() {
+    let taken = lock_global().take();
+    VideoSurfaceBridge::global().clear_active();
+    let Some(rt_arc) = taken else {
+        return;
+    };
+    rt_arc.controller.disconnect();
+    rt_arc.controlled.request_disconnect();
+    rt_arc.controlled.shutdown();
+
+    // If this was the last strong reference, wait briefly for the controlled
+    // host to close its endpoint cleanly before shutting down the Tokio runtime.
+    if let Ok(mut owned) = Arc::try_unwrap(rt_arc)
+        && let Some(rt) = owned.runtime.take()
+    {
+        if let Some(host_task) = owned.controlled.take_host_task() {
+            rt.block_on(async {
+                let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
+            });
+        }
+        rt.shutdown_timeout(RUNTIME_SHUTDOWN_BOUND);
+    }
+}
+
+/// Returns the current aggregated application state as a JSON string.
+pub fn get_state_json() -> String {
+    let snap = match current_runtime() {
+        Some(rt) => rt.state.snapshot(),
+        None => AppStateSnapshot::default(),
+    };
+    serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_owned())
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum Command {
+    // Main / Controlled
+    ToggleAllowRemote {
+        #[serde(default)]
+        enabled: Option<bool>,
+    },
+    NewTicket,
+    DisconnectAll,
+    PromptAnswer {
+        #[serde(alias = "answer")]
+        decision: String,
+        #[serde(default)]
+        trust: bool,
+    },
+    ParseShareText {
+        text: String,
+    },
+    // Settings
+    SaveAlias {
+        alias: String,
+    },
+    SaveNetwork {
+        #[serde(rename = "serverUrl")]
+        server_url: String,
+        #[serde(rename = "registrationCode", default)]
+        registration_code: String,
+    },
+    SetLanDiscovery {
+        enabled: bool,
+    },
+    SetOverlayShow {
+        show: bool,
+    },
+    SaveSecurity {
+        #[serde(rename = "authCode")]
+        auth_code: bool,
+        #[serde(rename = "authPrompt")]
+        auth_prompt: bool,
+        #[serde(rename = "authDual")]
+        auth_dual: bool,
+        #[serde(rename = "refreshMode")]
+        refresh_mode: u8,
+    },
+    GeneratePassword,
+    ChangePassword {
+        password: String,
+        confirm: String,
+    },
+    UntrustDevice {
+        key: String,
+    },
+    // Controller Session
+    Connect {
+        target: String,
+        #[serde(default)]
+        code: Option<String>,
+        #[serde(default)]
+        permission: Option<String>,
+    },
+    DisconnectSession,
+    PinAnswer {
+        trust: bool,
+    },
+    SelectDisplay {
+        id: u8,
+    },
+    SetAudio {
+        enabled: bool,
+    },
+    SetRemoteMute {
+        muted: bool,
+    },
+    SetClipboard {
+        enabled: bool,
+    },
+    SetRelativeMouse {
+        enabled: bool,
+    },
+    SendShortcut {
+        combo: String,
+    },
+    SendText {
+        text: String,
+    },
+}
+
+/// Executes a JSON command string and returns a JSON response string.
+pub fn dispatch_json(cmd_str: &str) -> String {
+    let cmd: Command = match serde_json::from_str(cmd_str) {
+        Ok(c) => c,
+        Err(err) => return DispatchResponse::err(format!("命令解析失败：{err}")).to_json(),
+    };
+
+    // Pure stateless commands work even before `yq_ffi_init`.
+    match &cmd {
+        Command::ParseShareText { text } => {
+            let normalized = normalize_share_whitespace(text);
+            let resp = match parse_share_text(&normalized) {
+                Some((id, code)) => ShareTextResponse {
+                    ok: true,
+                    is_ticket: Some(id.starts_with("YQ1.")),
+                    id: Some(id),
+                    code,
+                    message: None,
+                },
+                None => ShareTextResponse {
+                    ok: false,
+                    id: None,
+                    code: None,
+                    is_ticket: None,
+                    message: Some("未识别到有效的设备 ID 或连接票据".to_owned()),
+                },
+            };
+            return serde_json::to_string(&resp)
+                .unwrap_or_else(|_| DispatchResponse::err("serialize error").to_json());
+        }
+        Command::GeneratePassword => {
+            let resp = match generate_fixed_password() {
+                Ok(password) => GeneratePasswordResponse {
+                    ok: true,
+                    password: Some(password),
+                    message: None,
+                },
+                Err(err) => GeneratePasswordResponse {
+                    ok: false,
+                    password: None,
+                    message: Some(err),
+                },
+            };
+            return serde_json::to_string(&resp)
+                .unwrap_or_else(|_| DispatchResponse::err("serialize error").to_json());
+        }
+        _ => {}
+    }
+
+    let Some(rt) = current_runtime() else {
+        return DispatchResponse::err("运行时尚未初始化，请先调用 yq_ffi_init").to_json();
+    };
+
+    match cmd {
+        Command::ParseShareText { .. } | Command::GeneratePassword => unreachable!(),
+        Command::ToggleAllowRemote { enabled } => {
+            let next = enabled.unwrap_or_else(|| !rt.state.lock().allow_remote);
+            rt.state.update(|s| s.allow_remote = next);
+            rt.controlled.set_allow_remote(next);
+            DispatchResponse::ok().to_json()
+        }
+        Command::NewTicket => {
+            rt.controlled.request_new_ticket();
+            DispatchResponse::ok().to_json()
+        }
+        Command::DisconnectAll => {
+            rt.controller.disconnect();
+            rt.controlled.request_disconnect();
+            DispatchResponse::ok().to_json()
+        }
+        Command::PromptAnswer { decision, trust } => {
+            let answer = match decision.as_str() {
+                "control" => PromptAnswer::Control,
+                "view" => PromptAnswer::View,
+                "reject" => PromptAnswer::Reject,
+                other => {
+                    return DispatchResponse::err(format!("未知的授权决定：{other}")).to_json();
+                }
+            };
+            rt.controlled.answer_prompt(answer, trust);
+            rt.state.update(|s| s.prompt = None);
+            DispatchResponse::ok().to_json()
+        }
+        Command::SaveAlias { alias } => match save_alias(&rt.data_dir, &alias) {
+            Ok(saved) => {
+                let effective_name = if saved.is_empty() {
+                    local_host_name()
+                } else {
+                    saved.clone()
+                };
+                rt.state.update(|s| {
+                    s.machine_alias = saved;
+                    s.device_name = effective_name;
+                    s.alias_status = "设备别名已保存".to_owned();
+                });
+                rt.controlled.reload_presence();
+                DispatchResponse::ok_msg("设备别名已保存").to_json()
+            }
+            Err(err) => DispatchResponse::err(format!("保存别名失败：{err}")).to_json(),
+        },
+        Command::SaveNetwork {
+            server_url,
+            registration_code,
+        } => match save_network(&rt.data_dir, &server_url, &registration_code) {
+            Ok(()) => {
+                let trimmed = server_url.trim().to_owned();
+                let status_msg = if trimmed.is_empty() {
+                    "已清除服务器配置，当前使用局域网直连或连接票据".to_owned()
+                } else {
+                    "已保存配置，正在连接服务器验证注册…".to_owned()
+                };
+                rt.state.update(|s| {
+                    s.server_url = trimmed.clone();
+                    s.registration_code = registration_code;
+                    s.network_status = status_msg.clone();
+                    s.network_status_kind = "info".to_owned();
+                    if !trimmed.is_empty() {
+                        s.footer_status = "正在连接目录服务器…".to_owned();
+                        s.footer_online = false;
+                    }
+                });
+                rt.controlled.reload_presence();
+                DispatchResponse::ok_msg(status_msg).to_json()
+            }
+            Err(err) => {
+                rt.state.update(|s| {
+                    s.network_status = err.clone();
+                    s.network_status_kind = "error".to_owned();
+                });
+                DispatchResponse::err(err).to_json()
+            }
+        },
+        Command::SetLanDiscovery { enabled } => match save_lan_discovery(&rt.data_dir, enabled) {
+            Ok(()) => {
+                rt.state.update(|s| s.lan_discovery = enabled);
+                DispatchResponse::ok().to_json()
+            }
+            Err(err) => DispatchResponse::err(format!("保存局域网发现开关失败：{err}")).to_json(),
+        },
+        Command::SetOverlayShow { show } => {
+            if let Err(reason) = rt.controlled.set_overlay_show(show) {
+                return DispatchResponse::err(reason).to_json();
+            }
+            match save_overlay_show(&rt.data_dir, show) {
+                Ok(()) => {
+                    rt.state.update(|s| s.overlay_show = show);
+                    DispatchResponse::ok().to_json()
+                }
+                Err(err) => DispatchResponse::err(format!("保存提示条设置失败：{err}")).to_json(),
+            }
+        }
+        Command::SaveSecurity {
+            auth_code,
+            auth_prompt,
+            auth_dual,
+            refresh_mode,
+        } => {
+            let refresh = mode_to_refresh(refresh_mode);
+            let effective_prompt = auth_prompt || auth_dual;
+            let sec = SecuritySettings {
+                code: auth_code,
+                prompt: effective_prompt,
+                dual: auth_dual,
+                refresh: refresh.clone(),
+            };
+            match save_security(&rt.data_dir, &sec) {
+                Ok(()) => {
+                    let summary =
+                        format_auth_summary(auth_code, effective_prompt, auth_dual, refresh);
+                    rt.state.update(|s| {
+                        s.security.auth_code = auth_code;
+                        s.security.auth_prompt = effective_prompt;
+                        s.security.auth_dual = auth_dual;
+                        s.security.refresh_mode = refresh_mode.min(2);
+                        s.auth_summary = summary;
+                    });
+                    DispatchResponse::ok().to_json()
+                }
+                Err(err) => DispatchResponse::err(err).to_json(),
+            }
+        }
+        Command::ChangePassword { password, confirm } => {
+            match set_fixed_password(&rt.data_dir, &password, &confirm) {
+                Ok(()) => {
+                    let msg = "访问密码已更新".to_owned();
+                    rt.state
+                        .update(|s| s.security.password_status = msg.clone());
+                    DispatchResponse::ok_msg(msg).to_json()
+                }
+                Err(err) => {
+                    rt.state
+                        .update(|s| s.security.password_status = err.clone());
+                    DispatchResponse::err(err).to_json()
+                }
+            }
+        }
+        Command::UntrustDevice { key } => match untrust(&rt.data_dir, &key) {
+            Ok(()) => {
+                let list = list_trusted_devices(&rt.data_dir);
+                rt.state.update(|s| s.security.trusted_devices = list);
+                DispatchResponse::ok().to_json()
+            }
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::Connect {
+            target,
+            code,
+            permission,
+        } => match rt.controller.connect(&target, code, permission.as_deref()) {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::DisconnectSession => {
+            rt.controller.disconnect();
+            DispatchResponse::ok().to_json()
+        }
+        Command::PinAnswer { trust } => {
+            rt.controller.pin_answer(trust);
+            DispatchResponse::ok().to_json()
+        }
+        Command::SelectDisplay { id } => match rt.controller.select_display(id) {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::SetAudio { enabled } => match rt.controller.set_audio(enabled) {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::SetRemoteMute { muted } => match rt.controller.set_remote_mute(muted) {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::SetClipboard { enabled } => match rt.controller.set_clipboard(enabled) {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::SetRelativeMouse { enabled } => match rt.controller.set_relative_mouse(enabled) {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::SendShortcut { combo } => match rt.controller.input.send_shortcut(&combo) {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::SendText { text } => {
+            rt.controller.input.send_text(&text);
+            DispatchResponse::ok().to_json()
+        }
+    }
+}
+
+pub fn input_mouse_move(nx: f32, ny: f32) {
+    if let Some(rt) = current_runtime() {
+        rt.controller.input.mouse_move(nx, ny);
+    }
+}
+
+pub fn input_mouse_rel(dx: i32, dy: i32) {
+    if let Some(rt) = current_runtime() {
+        rt.controller.input.mouse_rel(dx, dy);
+    }
+}
+
+pub fn input_mouse_button(button: u8, down: bool, nx: f32, ny: f32) {
+    if let Some(rt) = current_runtime() {
+        rt.controller.input.mouse_button(button, down, nx, ny);
+    }
+}
+
+pub fn input_wheel(dx_120: i32, dy_120: i32, nx: f32, ny: f32) {
+    if let Some(rt) = current_runtime() {
+        rt.controller.input.wheel(dx_120, dy_120, nx, ny);
+    }
+}
+
+pub fn input_key(scancode: u16, extended: bool, down: bool) {
+    if let Some(rt) = current_runtime() {
+        rt.controller.input.key(scancode, extended, down);
+    }
+}
+
+pub fn input_release_all() {
+    if let Some(rt) = current_runtime() {
+        rt.controller.input.release_all();
+    }
+}

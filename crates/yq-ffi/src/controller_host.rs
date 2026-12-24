@@ -1,0 +1,1331 @@
+//! Controller-side remote session host: single-flight target resolution
+//! (ticket / 9-digit directory short ID / LAN mDNS), pin-alert verification,
+//! `supervise_sessions` reconnect supervision, hardware decode + zero-copy
+//! [`FlutterDxgiPresenter`] video pipeline, audio receiver, clipboard sync,
+//! multi-display switching, and zero-JSON low-latency input forwarding.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use iroh::{EndpointAddr, SecretKey};
+use tokio::sync::{mpsc, watch};
+use yq_core::clock::monotonic_ns;
+use yq_core::discovery::{self, LanDevice};
+use yq_core::panel::{PanelNumbers, format_hud_telemetry, shortcut_by_id};
+use yq_core::pin::PinStore;
+use yq_core::protocol::{
+    Capabilities, Codec, ControlMessage, DisplayEntry, FEATURE_AUDIO, InputEvent, InputKind,
+    MouseButton, our_features, permission,
+};
+use yq_core::settings::{SettingsStore, parse_share_text};
+use yq_core::ticket::Ticket;
+use yq_core::transport::controller::{
+    ConnectError, ControllerSession, InputSender, PasswordInput, SessionEvent,
+    connect_controller_addr, connect_controller_report, supervise_sessions,
+};
+use yq_core::transport::endpoint::{EndpointConfig, build_endpoint};
+use yq_core::transport::pin_alert::{PinAnswer, connect_trusting_new_key};
+use yq_core::transport::{ConnectionInfo, PathKind, RelayOpt};
+
+use crate::auth_store::{DirectoryHandle, NO_SERVER_HINT, record_recent_device};
+use crate::state::{
+    AppState, DisplaySnapshot, PinAlertSnapshot, SessionSnapshot, TargetKind, classify_target,
+    format_elapsed, normalize_share_whitespace, normalize_short_id, short_id, signal_for,
+    unix_ms_now,
+};
+use crate::video_surface::VideoSurfaceBridge;
+
+#[cfg(windows)]
+use yq_core::audio::opus::OpusCodec;
+#[cfg(windows)]
+use yq_core::audio::recv::{AudioReceiverHandle, run_audio_receiver};
+#[cfg(windows)]
+use yq_core::clipboard::{
+    receive_controller_clipboard, run_clipboard_sync, send_controller_clipboard,
+};
+#[cfg(windows)]
+use yq_core::media::recv::{ReceiverConfig, ReceiverHandle, ReceiverSnapshot, run_receiver};
+#[cfg(windows)]
+use yq_core::protocol::AudioFormat;
+#[cfg(windows)]
+use yq_platform_windows::audio_playback::WasapiSink;
+#[cfg(windows)]
+use yq_platform_windows::clipboard::WinClipboard;
+#[cfg(windows)]
+use yq_platform_windows::flutter_present::FlutterDxgiPresenter;
+#[cfg(windows)]
+use yq_platform_windows::gpu::{Gpu, pick_render_gpu};
+#[cfg(windows)]
+use yq_platform_windows::media::controller_decoder_on;
+
+const LAN_BROWSE_WINDOW: Duration = Duration::from_secs(2);
+const TEARDOWN_BOUND: Duration = Duration::from_secs(3);
+const STATS_INTERVAL: Duration = Duration::from_millis(200);
+const AUDIO_REPLY_BOUND: Duration = Duration::from_secs(2);
+const TEXT_CHUNK_BYTES: usize = 1024;
+
+/// Lock-free / minimal-lock live input channel for high-frequency pointer and
+/// keyboard C-ABI functions.
+pub struct LiveInputSink {
+    sender: Mutex<Option<InputSender>>,
+    seq: AtomicU32,
+}
+
+impl Default for LiveInputSink {
+    fn default() -> Self {
+        Self {
+            sender: Mutex::new(None),
+            seq: AtomicU32::new(1),
+        }
+    }
+}
+
+impl LiveInputSink {
+    pub fn set(&self, sender: Option<InputSender>) {
+        *self.sender.lock().unwrap_or_else(PoisonError::into_inner) = sender;
+    }
+
+    pub fn send_kind(&self, kind: InputKind) {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let event = InputEvent {
+            seq,
+            t_ns: monotonic_ns(),
+            kind,
+        };
+        let guard = self.sender.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(sender) = guard.as_ref() {
+            let _ = sender.send(event);
+        }
+    }
+
+    pub fn mouse_move(&self, nx: f32, ny: f32) {
+        self.send_kind(InputKind::MouseMove {
+            x: norm_coord(nx),
+            y: norm_coord(ny),
+        });
+    }
+
+    pub fn mouse_rel(&self, dx: i32, dy: i32) {
+        self.send_kind(InputKind::MouseRel {
+            dx: dx.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+            dy: dy.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+        });
+    }
+
+    pub fn mouse_button(&self, button: u8, down: bool, nx: f32, ny: f32) {
+        let Some(btn) = map_mouse_button(button) else {
+            return;
+        };
+        self.send_kind(InputKind::MouseButton {
+            button: btn,
+            down,
+            x: norm_coord(nx),
+            y: norm_coord(ny),
+        });
+    }
+
+    pub fn wheel(&self, dx_120: i32, dy_120: i32, nx: f32, ny: f32) {
+        self.send_kind(InputKind::Wheel {
+            dx: dx_120.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+            dy: dy_120.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+            x: norm_coord(nx),
+            y: norm_coord(ny),
+        });
+    }
+
+    pub fn key(&self, scancode: u16, extended: bool, down: bool) {
+        if down {
+            self.send_kind(InputKind::KeyDown {
+                scan: scancode,
+                extended,
+            });
+        } else {
+            self.send_kind(InputKind::KeyUp {
+                scan: scancode,
+                extended,
+            });
+        }
+    }
+
+    pub fn release_all(&self) {
+        self.send_kind(InputKind::ReleaseAll);
+    }
+
+    pub fn set_relative_mouse(&self, relative: bool) {
+        self.send_kind(InputKind::PointerMode { relative });
+    }
+
+    pub fn send_text(&self, text: &str) {
+        let cleaned: String = text.chars().filter(|&c| c != '\0').collect();
+        if cleaned.is_empty() {
+            return;
+        }
+        let mut start = 0usize;
+        while start < cleaned.len() {
+            let mut end = (start + TEXT_CHUNK_BYTES).min(cleaned.len());
+            while end > start && !cleaned.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end == start {
+                break;
+            }
+            self.send_kind(InputKind::Text(cleaned[start..end].to_owned()));
+            start = end;
+        }
+    }
+
+    pub fn send_shortcut(&self, combo: &str) -> Result<(), String> {
+        let keys =
+            resolve_shortcut_keys(combo).ok_or_else(|| format!("未知的系统快捷键组合：{combo}"))?;
+        for &(scan, extended) in keys {
+            self.key(scan, extended, true);
+        }
+        for &(scan, extended) in keys.iter().rev() {
+            self.key(scan, extended, false);
+        }
+        Ok(())
+    }
+}
+
+pub fn norm_coord(v: f32) -> u16 {
+    if !v.is_finite() {
+        return 0;
+    }
+    (v.clamp(0.0, 1.0) * 65535.0).round() as u16
+}
+
+pub fn map_mouse_button(button: u8) -> Option<MouseButton> {
+    match button {
+        1 => Some(MouseButton::Left),
+        2 => Some(MouseButton::Right),
+        3 => Some(MouseButton::Middle),
+        4 => Some(MouseButton::X1),
+        5 => Some(MouseButton::X2),
+        _ => None,
+    }
+}
+
+/// Resolves both the Phase 1 spec shortcut IDs (`ctrl_alt_del`, `win_d`,
+/// `win_l`, `alt_tab`, `alt_f4`, `task_mgr`) and `yq_core::panel` IDs.
+pub fn resolve_shortcut_keys(combo: &str) -> Option<&'static [(u16, bool)]> {
+    match combo {
+        "ctrl_alt_del" | "ctrl-alt-del" => Some(&[(0x1D, false), (0x38, false), (0x53, true)]),
+        "win_d" | "win-d" => Some(&[(0x5B, true), (0x20, false)]),
+        "win_l" | "win-l" => Some(&[(0x5B, true), (0x26, false)]),
+        "alt_tab" | "alt-tab" => Some(&[(0x38, false), (0x0F, false)]),
+        "alt_f4" | "alt-f4" => Some(&[(0x38, false), (0x3E, false)]),
+        "task_mgr" | "ctrl_shift_esc" | "ctrl-shift-esc" => {
+            Some(&[(0x1D, false), (0x2A, false), (0x01, false)])
+        }
+        other => shortcut_by_id(other).map(|c| c.keys),
+    }
+}
+
+#[derive(Debug)]
+enum SessionControlCmd {
+    SelectDisplay(u8),
+    SetAudio(bool),
+    SetRemoteMute(bool),
+    SetClipboard(bool),
+    SetRelativeMouse(bool),
+    Disconnect,
+}
+
+struct ActiveControllerHandle {
+    cmd_tx: mpsc::UnboundedSender<SessionControlCmd>,
+    pin_tx: mpsc::UnboundedSender<PinAnswer>,
+}
+
+/// Manages the single active outgoing controller session.
+pub struct ControllerHost {
+    runtime: tokio::runtime::Handle,
+    data_dir: PathBuf,
+    secret_key: SecretKey,
+    state: Arc<AppState>,
+    controlling_short_id: Arc<Mutex<Option<String>>>,
+    flight: Arc<AtomicBool>,
+    active: Arc<Mutex<Option<ActiveControllerHandle>>>,
+    pub input: Arc<LiveInputSink>,
+}
+
+impl ControllerHost {
+    pub fn new(
+        runtime: tokio::runtime::Handle,
+        data_dir: PathBuf,
+        secret_key: SecretKey,
+        state: Arc<AppState>,
+        controlling_short_id: Arc<Mutex<Option<String>>>,
+    ) -> Self {
+        Self {
+            runtime,
+            data_dir,
+            secret_key,
+            state,
+            controlling_short_id,
+            flight: Arc::new(AtomicBool::new(false)),
+            active: Arc::new(Mutex::new(None)),
+            input: Arc::new(LiveInputSink::default()),
+        }
+    }
+
+    pub fn connect(
+        &self,
+        raw_target: &str,
+        raw_code: Option<String>,
+        perm_str: Option<&str>,
+    ) -> Result<(), String> {
+        // Support pasting full share text (including thin/non-breaking spaces) directly.
+        let normalized_raw = normalize_share_whitespace(raw_target);
+        let (target_str, code) = match parse_share_text(&normalized_raw) {
+            Some((parsed_id, parsed_code)) => {
+                let effective_code = raw_code.filter(|c| !c.trim().is_empty()).or(parsed_code);
+                (parsed_id, effective_code)
+            }
+            None => (
+                normalized_raw.trim().to_owned(),
+                raw_code.filter(|c| !c.trim().is_empty()),
+            ),
+        };
+
+        let kind = classify_target(&target_str);
+        if kind == TargetKind::Invalid {
+            let msg = "没有认出这个设备 ID：请粘贴连接票据、9 位设备 ID 或局域网地址".to_owned();
+            self.state.update(|s| s.assist_hint = msg.clone());
+            return Err(msg);
+        }
+
+        if self
+            .flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            let msg = "已经有一个连接正在进行中".to_owned();
+            self.state.update(|s| s.assist_hint = msg.clone());
+            return Err(msg);
+        }
+
+        let requested_perm = match perm_str {
+            Some("view") => permission::VIEW,
+            _ => permission::CONTROL,
+        };
+
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (pin_tx, pin_rx) = mpsc::unbounded_channel();
+        *self.active.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(ActiveControllerHandle { cmd_tx, pin_tx });
+
+        let peer_label = if kind == TargetKind::ShortId {
+            normalize_short_id(&target_str)
+        } else if kind == TargetKind::Ticket {
+            "票据连接".to_owned()
+        } else {
+            target_str.clone()
+        };
+
+        self.state.update(|s| {
+            s.assist_hint.clear();
+            s.session = SessionSnapshot {
+                phase: "connecting".to_owned(),
+                peer_label: peer_label.clone(),
+                notice: "正在连接…".to_owned(),
+                ..SessionSnapshot::default()
+            };
+        });
+
+        let ctx = SessionTaskCtx {
+            data_dir: self.data_dir.clone(),
+            secret_key: self.secret_key.clone(),
+            state: Arc::clone(&self.state),
+            controlling_short_id: Arc::clone(&self.controlling_short_id),
+            flight: Arc::clone(&self.flight),
+            active: Arc::clone(&self.active),
+            input: Arc::clone(&self.input),
+            target_str,
+            kind,
+            code,
+            requested_perm,
+            peer_label,
+        };
+        self.runtime.spawn(run_controller_task(ctx, cmd_rx, pin_rx));
+        Ok(())
+    }
+
+    pub fn disconnect(&self) {
+        let guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(handle) = guard.as_ref() {
+            let _ = handle.cmd_tx.send(SessionControlCmd::Disconnect);
+        }
+    }
+
+    pub fn pin_answer(&self, trust: bool) {
+        self.state.update(|s| s.session.pin_alert = None);
+        let guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(handle) = guard.as_ref() {
+            let ans = if trust {
+                PinAnswer::Trust
+            } else {
+                PinAnswer::Cancel
+            };
+            let _ = handle.pin_tx.send(ans);
+        }
+    }
+
+    pub fn select_display(&self, id: u8) -> Result<(), String> {
+        self.send_cmd(SessionControlCmd::SelectDisplay(id))
+    }
+
+    pub fn set_audio(&self, enabled: bool) -> Result<(), String> {
+        self.send_cmd(SessionControlCmd::SetAudio(enabled))
+    }
+
+    pub fn set_remote_mute(&self, muted: bool) -> Result<(), String> {
+        self.send_cmd(SessionControlCmd::SetRemoteMute(muted))
+    }
+
+    pub fn set_clipboard(&self, enabled: bool) -> Result<(), String> {
+        self.send_cmd(SessionControlCmd::SetClipboard(enabled))
+    }
+
+    pub fn set_relative_mouse(&self, enabled: bool) -> Result<(), String> {
+        self.send_cmd(SessionControlCmd::SetRelativeMouse(enabled))
+    }
+
+    fn send_cmd(&self, cmd: SessionControlCmd) -> Result<(), String> {
+        let guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        match guard.as_ref() {
+            Some(handle) => handle
+                .cmd_tx
+                .send(cmd)
+                .map_err(|_| "当前没有活跃的远控会话".to_owned()),
+            None => Err("当前没有活跃的远控会话".to_owned()),
+        }
+    }
+}
+
+struct SessionTaskCtx {
+    data_dir: PathBuf,
+    secret_key: SecretKey,
+    state: Arc<AppState>,
+    controlling_short_id: Arc<Mutex<Option<String>>>,
+    flight: Arc<AtomicBool>,
+    active: Arc<Mutex<Option<ActiveControllerHandle>>>,
+    input: Arc<LiveInputSink>,
+    target_str: String,
+    kind: TargetKind,
+    code: Option<String>,
+    requested_perm: u8,
+    peer_label: String,
+}
+
+struct FlightResetGuard {
+    flight: Arc<AtomicBool>,
+    active: Arc<Mutex<Option<ActiveControllerHandle>>>,
+    controlling_short_id: Arc<Mutex<Option<String>>>,
+    input: Arc<LiveInputSink>,
+}
+
+impl Drop for FlightResetGuard {
+    fn drop(&mut self) {
+        self.input.release_all();
+        self.input.set(None);
+        *self.active.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *self
+            .controlling_short_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        VideoSurfaceBridge::global().clear_active();
+        self.flight.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Clone)]
+enum ResolvedTarget {
+    Ticket(Ticket),
+    Directory {
+        short_id: String,
+        code: Option<String>,
+    },
+    Lan {
+        device: LanDevice,
+        code: Option<String>,
+    },
+}
+
+async fn run_controller_task(
+    ctx: SessionTaskCtx,
+    mut cmd_rx: mpsc::UnboundedReceiver<SessionControlCmd>,
+    pin_rx: mpsc::UnboundedReceiver<PinAnswer>,
+) {
+    let _guard = FlightResetGuard {
+        flight: Arc::clone(&ctx.flight),
+        active: Arc::clone(&ctx.active),
+        controlling_short_id: Arc::clone(&ctx.controlling_short_id),
+        input: Arc::clone(&ctx.input),
+    };
+
+    let settings = SettingsStore::open(&ctx.data_dir)
+        .and_then(|s| s.load())
+        .unwrap_or_default();
+    let directory = DirectoryHandle::from_settings(&settings, ctx.secret_key.clone());
+
+    let resolved = match ctx.kind {
+        TargetKind::Ticket => match Ticket::decode_from_string(&ctx.target_str) {
+            Ok(ticket) => ResolvedTarget::Ticket(ticket),
+            Err(err) => {
+                set_session_error(&ctx.state, format!("连接票据无效：{err}"));
+                return;
+            }
+        },
+        TargetKind::ShortId => {
+            let sid = normalize_short_id(&ctx.target_str);
+            let Some(dir_handle) = directory.as_ref() else {
+                set_session_error(&ctx.state, NO_SERVER_HINT.to_owned());
+                return;
+            };
+            match dir_handle.dir.lookup(&dir_handle.secret, &sid).await {
+                Ok(reply) if reply.online && reply.endpoint_addr.is_some() => {
+                    *ctx.controlling_short_id
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(sid.clone());
+                    ResolvedTarget::Directory {
+                        short_id: sid,
+                        code: ctx.code.clone(),
+                    }
+                }
+                Ok(_) => {
+                    set_session_error(&ctx.state, "对方不在线".to_owned());
+                    return;
+                }
+                Err(_) => {
+                    set_session_error(&ctx.state, "未找到设备".to_owned());
+                    return;
+                }
+            }
+        }
+        TargetKind::LanAddress => {
+            let input = ctx.target_str.clone();
+            let browsed =
+                tokio::task::spawn_blocking(move || discovery::browse(LAN_BROWSE_WINDOW)).await;
+            let found = match browsed {
+                Ok(Ok(list)) => discovery::resolve_input(&input, &list),
+                Ok(Err(err)) => {
+                    set_session_error(&ctx.state, format!("局域网发现失败：{err}"));
+                    return;
+                }
+                Err(err) => {
+                    set_session_error(&ctx.state, format!("局域网发现任务失败：{err}"));
+                    return;
+                }
+            };
+            let Some(device) = found else {
+                set_session_error(&ctx.state, "未找到局域网设备".to_owned());
+                return;
+            };
+            ResolvedTarget::Lan {
+                device,
+                code: ctx.code.clone(),
+            }
+        }
+        TargetKind::Invalid => {
+            set_session_error(&ctx.state, "无效的连接目标".to_owned());
+            return;
+        }
+    };
+
+    let relay_opt = match &resolved {
+        ResolvedTarget::Ticket(t) => {
+            if t.addr.relay_urls().next().is_some() {
+                RelayOpt::Default
+            } else {
+                RelayOpt::Disabled
+            }
+        }
+        ResolvedTarget::Lan { .. } => RelayOpt::Disabled,
+        ResolvedTarget::Directory { .. } => RelayOpt::Default,
+    };
+
+    let node = match build_endpoint(&EndpointConfig {
+        relay: relay_opt,
+        bind: None,
+        accept: false,
+        secret_key: Some(ctx.secret_key.clone()),
+        cc: Default::default(),
+    })
+    .await
+    {
+        Ok(n) => n,
+        Err(err) => {
+            set_session_error(&ctx.state, format!("建立连接端点失败：{err}"));
+            return;
+        }
+    };
+
+    let pins = match PinStore::open(&ctx.data_dir) {
+        Ok(p) => Some(Arc::new(p)),
+        Err(err) => {
+            set_session_error(&ctx.state, format!("身份固定库错误：{err}"));
+            let _ = tokio::time::timeout(TEARDOWN_BOUND, node.endpoint.close()).await;
+            return;
+        }
+    };
+
+    #[cfg(windows)]
+    let gpu = match pick_render_gpu() {
+        Ok(g) => g,
+        Err(err) => {
+            set_session_error(&ctx.state, format!("显卡初始化失败：{err}"));
+            let _ = tokio::time::timeout(TEARDOWN_BOUND, node.endpoint.close()).await;
+            return;
+        }
+    };
+
+    let (events_tx, mut events_rx) = mpsc::channel::<SessionEvent>(4);
+    let (sup_shut_tx, sup_shut_rx) = watch::channel(false);
+
+    let pin_rx = Arc::new(tokio::sync::Mutex::new(pin_rx));
+    let dir_arc = directory.map(Arc::new);
+    let caps = Capabilities {
+        codecs: vec![Codec::H264.as_u8()],
+        max_width: 3840,
+        max_height: 2160,
+    };
+
+    supervise_sessions(
+        {
+            let node = node.clone();
+            let resolved = resolved.clone();
+            let pins = pins.clone();
+            let dir_arc = dir_arc.clone();
+            let state = Arc::clone(&ctx.state);
+            let pin_rx = Arc::clone(&pin_rx);
+            let requested_perm = ctx.requested_perm;
+            let caps = caps.clone();
+            move || {
+                let node = node.clone();
+                let resolved = resolved.clone();
+                let pins = pins.clone();
+                let dir_arc = dir_arc.clone();
+                let state = Arc::clone(&state);
+                let pin_rx = Arc::clone(&pin_rx);
+                let caps = caps.clone();
+                async move {
+                    dial_once(
+                        &node,
+                        &resolved,
+                        caps,
+                        requested_perm,
+                        pins.as_deref(),
+                        dir_arc.as_deref(),
+                        &state,
+                        &pin_rx,
+                    )
+                    .await
+                }
+            }
+        },
+        events_tx,
+        sup_shut_rx,
+    );
+
+    let t0 = monotonic_ns();
+    let mut current_session: Option<Arc<ControllerSession>> = None;
+    let mut current_control_rx: Option<tokio::sync::broadcast::Receiver<ControlMessage>> = None;
+    let mut displays_raw: Vec<DisplayEntry> = Vec::new();
+    let mut active_display_id: u8 = 0;
+    let mut frame_dims: (u16, u16) = (0, 0);
+    let mut recorded_recent = false;
+    let mut stats_ticker = tokio::time::interval(STATS_INTERVAL);
+
+    #[cfg(windows)]
+    let mut receiver: Option<ReceiverHandle> = None;
+    #[cfg(windows)]
+    let mut snapshot_rx: Option<watch::Receiver<ReceiverSnapshot>> = None;
+    #[cfg(windows)]
+    let mut clipboard_tx: Option<watch::Sender<bool>> = None;
+    #[cfg(windows)]
+    let mut clipboard_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    #[cfg(windows)]
+    let mut audio_handle: Option<(AudioReceiverHandle, watch::Sender<bool>)> = None;
+    #[cfg(windows)]
+    let mut audio_lat_tx: Option<watch::Sender<Option<u64>>> = None;
+
+    let mut user_disconnected = false;
+    let mut terminal_error: Option<String> = None;
+
+    loop {
+        tokio::select! {
+            ev = events_rx.recv() => match ev {
+                None => break,
+                Some(SessionEvent::Connected(session)) => {
+                    // Tear down any previous session resources before installing new ones.
+                    #[cfg(windows)]
+                    {
+                        teardown_windows_session(
+                            &mut receiver,
+                            &mut clipboard_tasks,
+                            &mut audio_handle,
+                        ).await;
+                        clipboard_tx = None;
+                        audio_lat_tx = None;
+                    }
+
+                    let session = Arc::new(*session);
+                    let welcome = session.welcome().clone();
+                    let can_control = session.permission() == permission::CONTROL;
+                    frame_dims = (welcome.width, welcome.height);
+                    active_display_id = welcome.display.display_id;
+                    current_control_rx = Some(session.subscribe_control());
+
+                    if can_control {
+                        match session.open_input().await {
+                            Ok(sender) => ctx.input.set(Some(sender)),
+                            Err(err) => {
+                                terminal_error = Some(format!("打开输入通道失败：{err}"));
+                                break;
+                            }
+                        }
+                    } else {
+                        ctx.input.set(None);
+                    }
+
+                    #[cfg(windows)]
+                    {
+                        match build_windows_receiver(&gpu, &session, welcome.codec, welcome.width, welcome.height) {
+                            Ok(handle) => {
+                                snapshot_rx = Some(handle.snapshot.clone());
+                                receiver = Some(handle);
+                            }
+                            Err(err) => {
+                                terminal_error = Some(format!("启动视频解码管线失败：{err}"));
+                                break;
+                            }
+                        }
+                        if can_control {
+                            let (cb_tx, cb_rx) = watch::channel(true);
+                            let (out_tx, out_rx) = mpsc::channel(16);
+                            let (in_tx, in_rx) = mpsc::channel(16);
+                            let _ = session
+                                .send_control(ControlMessage::SetClipboardSync { enabled: true })
+                                .await;
+                            clipboard_tasks.push(tokio::spawn(run_clipboard_sync(
+                                Box::new(WinClipboard::new()),
+                                out_tx,
+                                in_rx,
+                                cb_rx,
+                            )));
+                            clipboard_tasks.push(tokio::spawn(send_controller_clipboard(
+                                out_rx,
+                                Arc::clone(&session),
+                            )));
+                            clipboard_tasks.push(tokio::spawn(receive_controller_clipboard(
+                                Arc::clone(&session),
+                                in_tx,
+                            )));
+                            clipboard_tx = Some(cb_tx);
+                        }
+                    }
+
+                    current_session = Some(Arc::clone(&session));
+                    let peer_name = if !ctx.peer_label.is_empty() {
+                        ctx.peer_label.clone()
+                    } else {
+                        short_id(&session.remote_id())
+                    };
+                    ctx.state.update(|s| {
+                        s.session.phase = "connected".to_owned();
+                        s.session.peer_label = peer_name.clone();
+                        s.session.notice.clear();
+                        s.session.error.clear();
+                        s.session.read_only = !can_control;
+                        s.session.clipboard_on = can_control;
+                        s.session.audio_on = false;
+                        s.session.remote_muted = false;
+                        s.session.relative_mouse = false;
+                        s.session.width = u32::from(welcome.width);
+                        s.session.height = u32::from(welcome.height);
+                        s.session.pin_alert = None;
+                    });
+
+                    if !recorded_recent {
+                        recorded_recent = true;
+                        let rec_id = match &resolved {
+                            ResolvedTarget::Directory { short_id, .. } => Some(short_id.clone()),
+                            ResolvedTarget::Lan { device, .. } => Some(device.addr.ip().to_string()),
+                            ResolvedTarget::Ticket(_) => None,
+                        };
+                        if let Some(id) = rec_id
+                            && let Some(recent) = record_recent_device(
+                                &ctx.data_dir,
+                                id,
+                                peer_name,
+                                "windows".to_owned(),
+                                unix_ms_now(),
+                            )
+                        {
+                            ctx.state.update(|s| s.recent_devices = recent);
+                        }
+                    }
+                }
+                Some(SessionEvent::Down { .. }) => {
+                    ctx.input.set(None);
+                    current_session = None;
+                    current_control_rx = None;
+                    #[cfg(windows)]
+                    {
+                        teardown_windows_session(
+                            &mut receiver,
+                            &mut clipboard_tasks,
+                            &mut audio_handle,
+                        ).await;
+                        snapshot_rx = None;
+                        clipboard_tx = None;
+                        audio_lat_tx = None;
+                    }
+                    ctx.state.update(|s| {
+                        s.session.phase = "reconnecting".to_owned();
+                        s.session.notice = "网络切换中，正在自动重连…".to_owned();
+                    });
+                }
+                Some(SessionEvent::GivenUp(err)) => {
+                    terminal_error = Some(friendly_connect_error(&err));
+                    break;
+                }
+            },
+            ctrl = recv_control_opt(&mut current_control_rx) => match ctrl {
+                Some(ControlMessage::DisplayList { displays }) => {
+                    displays_raw = displays;
+                    let snaps = map_displays(&displays_raw, active_display_id);
+                    ctx.state.update(|s| s.session.displays = snaps);
+                }
+                Some(ControlMessage::DisplaySwitched { display_id, width, height }) => {
+                    active_display_id = display_id;
+                    frame_dims = (width, height);
+                    let snaps = map_displays(&displays_raw, active_display_id);
+                    ctx.state.update(|s| {
+                        s.session.displays = snaps;
+                        s.session.width = u32::from(width);
+                        s.session.height = u32::from(height);
+                    });
+                    #[cfg(windows)]
+                    if let Some(session) = current_session.as_ref() {
+                        if let Some(old) = receiver.take() {
+                            old.stop();
+                            let _ = tokio::time::timeout(TEARDOWN_BOUND, old.join()).await;
+                        }
+                        let codec = session.welcome().codec;
+                        if let Ok(new_recv) = build_windows_receiver(&gpu, session, codec, width, height) {
+                            snapshot_rx = Some(new_recv.snapshot.clone());
+                            receiver = Some(new_recv);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            cmd = cmd_rx.recv() => match cmd {
+                Some(SessionControlCmd::Disconnect) | None => {
+                    user_disconnected = true;
+                    break;
+                }
+                Some(SessionControlCmd::SelectDisplay(id)) => {
+                    if let Some(session) = current_session.as_ref() {
+                        let _ = session
+                            .send_control(ControlMessage::SelectDisplay { display_id: id })
+                            .await;
+                    }
+                }
+                Some(SessionControlCmd::SetClipboard(enabled)) => {
+                    if let Some(session) = current_session.as_ref()
+                        && session.permission() == permission::CONTROL
+                    {
+                        let _ = session
+                            .send_control(ControlMessage::SetClipboardSync { enabled })
+                            .await;
+                        #[cfg(windows)]
+                        if let Some(tx) = clipboard_tx.as_ref() {
+                            let _ = tx.send(enabled);
+                        }
+                        ctx.state.update(|s| s.session.clipboard_on = enabled);
+                    }
+                }
+                Some(SessionControlCmd::SetRemoteMute(muted)) => {
+                    if let Some(session) = current_session.as_ref()
+                        && session.permission() == permission::CONTROL
+                        && session
+                            .send_control(ControlMessage::SetSpeakerMute {
+                                muted,
+                                restore_on_end: true,
+                            })
+                            .await
+                            .is_ok()
+                    {
+                        ctx.state.update(|s| s.session.remote_muted = muted);
+                    }
+                }
+                Some(SessionControlCmd::SetRelativeMouse(enabled)) => {
+                    ctx.input.set_relative_mouse(enabled);
+                    ctx.state.update(|s| s.session.relative_mouse = enabled);
+                }
+                Some(SessionControlCmd::SetAudio(enabled)) => {
+                    #[cfg(windows)]
+                    if let Some(session) = current_session.as_ref() {
+                        handle_audio_toggle_windows(
+                            session,
+                            enabled,
+                            &mut audio_handle,
+                            &mut audio_lat_tx,
+                            &ctx.state,
+                        )
+                        .await;
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = enabled;
+                    }
+                }
+            },
+            _ = stats_ticker.tick() => {
+                if let Some(session) = current_session.as_ref() {
+                    let info = session.connection_info();
+                    let (seq, surf_w, surf_h) = VideoSurfaceBridge::global().frame_metrics();
+                    let w = if surf_w > 0 { surf_w } else { u32::from(frame_dims.0) };
+                    let h = if surf_h > 0 { surf_h } else { u32::from(frame_dims.1) };
+
+                    #[cfg(windows)]
+                    let (panel, awaiting_kf, g2g_p50) = if let Some(snap_rx) = snapshot_rx.as_mut() {
+                        let snap = snap_rx.borrow_and_update().clone();
+                        let p = build_panel_numbers(&snap, &info);
+                        (p, snap.awaiting_keyframe, snap.glass_to_glass_p50_ns)
+                    } else {
+                        (empty_panel_numbers(&info), false, None)
+                    };
+                    #[cfg(not(windows))]
+                    let (panel, awaiting_kf) = (empty_panel_numbers(&info), false);
+
+                    #[cfg(windows)]
+                    if let Some(lat_tx) = audio_lat_tx.as_ref() {
+                        let _ = lat_tx.send(g2g_p50);
+                    }
+
+                    let telemetry = format_hud_telemetry(&panel, w as u16, h as u16);
+                    let sig = signal_for(info.rtt_ms, info.lost_fraction).to_owned();
+                    let elapsed = format_elapsed(t0, monotonic_ns());
+                    let is_relay = matches!(info.path, PathKind::Relay);
+                    ctx.state.update(|s| {
+                        s.session.signal = sig;
+                        s.session.session_time = elapsed;
+                        s.session.hud_telemetry = telemetry;
+                        s.session.hud_relay = is_relay;
+                        s.session.width = w;
+                        s.session.height = h;
+                        s.session.frame_seq = seq;
+                        if s.session.phase == "connected" {
+                            s.session.notice = if awaiting_kf {
+                                "画面中断，等待恢复…".to_owned()
+                            } else {
+                                String::new()
+                            };
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    let _ = sup_shut_tx.send(true);
+    ctx.input.release_all();
+    ctx.input.set(None);
+    #[cfg(windows)]
+    teardown_windows_session(&mut receiver, &mut clipboard_tasks, &mut audio_handle).await;
+    let _ = tokio::time::timeout(TEARDOWN_BOUND, node.endpoint.close()).await;
+
+    if user_disconnected {
+        ctx.state.update(|s| s.session = SessionSnapshot::default());
+    } else if let Some(err) = terminal_error {
+        set_session_error(&ctx.state, err);
+    } else {
+        ctx.state.update(|s| s.session = SessionSnapshot::default());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dial_once(
+    node: &yq_core::transport::endpoint::NodeEndpoint,
+    resolved: &ResolvedTarget,
+    caps: Capabilities,
+    requested_perm: u8,
+    pins: Option<&PinStore>,
+    directory: Option<&DirectoryHandle>,
+    state: &Arc<AppState>,
+    pin_rx: &Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<PinAnswer>>>,
+) -> Result<ControllerSession, ConnectError> {
+    let (label, target_addr, password): (String, Option<EndpointAddr>, Option<PasswordInput>) =
+        match resolved {
+            ResolvedTarget::Ticket(ticket) => {
+                let lbl = serde_json::to_string(&ticket.addr.id)
+                    .unwrap_or_else(|_| ticket.addr.id.to_string());
+                (lbl, None, None)
+            }
+            ResolvedTarget::Directory { short_id, code } => {
+                let Some(dir) = directory else {
+                    return Err(ConnectError::Transport("目录服务器未配置".into()));
+                };
+                let reply = dir
+                    .dir
+                    .lookup(&dir.secret, short_id)
+                    .await
+                    .map_err(|e| ConnectError::Transport(e.to_string()))?;
+                let Some(addr) = reply.endpoint_addr.filter(|_| reply.online) else {
+                    return Err(ConnectError::Transport("对方不在线".into()));
+                };
+                let lbl = addr.id.to_string();
+                let pw = code
+                    .clone()
+                    .map(PasswordInput::new)
+                    .filter(|p| !p.expose().is_empty());
+                (lbl, Some(addr), pw)
+            }
+            ResolvedTarget::Lan { device, code } => {
+                let addr = discovery::lan_endpoint_addr(device)
+                    .map_err(|e| ConnectError::Transport(e.to_string()))?;
+                let lbl = addr.id.to_string();
+                let pw = code
+                    .clone()
+                    .map(PasswordInput::new)
+                    .filter(|p| !p.expose().is_empty());
+                (lbl, Some(addr), pw)
+            }
+        };
+
+    let pin_pair = pins.map(|p| (p, label.as_str()));
+    let captured_keys: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+    let mut rx = pin_rx.lock().await;
+    while rx.try_recv().is_ok() {}
+
+    let res = connect_trusting_new_key(
+        || {
+            let captured_keys = Arc::clone(&captured_keys);
+            let state = Arc::clone(state);
+            let caps = caps.clone();
+            let addr_ref = target_addr.clone();
+            let pw_ref = password
+                .as_ref()
+                .map(|p| PasswordInput::new(p.expose().to_owned()));
+            async move {
+                let on_auth = {
+                    let state = Arc::clone(&state);
+                    move || {
+                        state.update(|s| s.session.notice = "等待对方确认授权…".to_owned());
+                    }
+                };
+                let out = match (resolved, addr_ref) {
+                    (ResolvedTarget::Ticket(ticket), _) => {
+                        connect_controller_report(
+                            node,
+                            ticket,
+                            caps,
+                            requested_perm,
+                            pin_pair,
+                            on_auth,
+                        )
+                        .await
+                    }
+                    (_, Some(addr)) => {
+                        connect_controller_addr(
+                            node,
+                            &addr,
+                            caps,
+                            requested_perm,
+                            pin_pair,
+                            pw_ref.as_ref(),
+                            on_auth,
+                            our_features(),
+                        )
+                        .await
+                    }
+                    _ => Err(ConnectError::Transport("连接目标地址缺失".into())),
+                };
+                if let Err(ConnectError::IdentityChanged { pinned, presented }) = &out {
+                    *captured_keys.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some((pinned.clone(), presented.clone()));
+                }
+                out
+            }
+        },
+        pin_pair,
+        &mut rx,
+        |_alert_text| {
+            let (expected_key, actual_key) = captured_keys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+                .unwrap_or_default();
+            state.update(|s| {
+                s.session.pin_alert = Some(PinAlertSnapshot {
+                    peer_id: label.clone(),
+                    expected_key: unquote_key(&expected_key),
+                    actual_key: unquote_key(&actual_key),
+                });
+            });
+        },
+    )
+    .await;
+
+    state.update(|s| s.session.pin_alert = None);
+    res
+}
+
+fn unquote_key(s: &str) -> String {
+    s.trim().trim_matches('"').to_owned()
+}
+
+fn set_session_error(state: &Arc<AppState>, error: String) {
+    state.update(|s| {
+        s.session.phase = "error".to_owned();
+        s.session.error = error;
+        s.session.notice.clear();
+        s.session.pin_alert = None;
+    });
+}
+
+fn friendly_connect_error(err: &ConnectError) -> String {
+    match err {
+        ConnectError::Expired => "连接票据已过期，请重新获取".to_owned(),
+        ConnectError::Busy => "对方当前正忙或未开启允许远程协助".to_owned(),
+        ConnectError::PasswordRequired => "对方需要验证码或访问密码，请填写后再试".to_owned(),
+        ConnectError::AuthorizeTimeout => "对方长时间未响应授权请求".to_owned(),
+        ConnectError::IdentityChanged { .. } => {
+            "对方设备公钥已变更且未被信任，已中止连接".to_owned()
+        }
+        ConnectError::Timeout => "连接超时，请检查网络或服务器状态".to_owned(),
+        other => format!("连接失败：{other}"),
+    }
+}
+
+async fn recv_control_opt(
+    rx: &mut Option<tokio::sync::broadcast::Receiver<ControlMessage>>,
+) -> Option<ControlMessage> {
+    let Some(channel) = rx.as_mut() else {
+        return std::future::pending().await;
+    };
+    loop {
+        match channel.recv().await {
+            Ok(msg) => return Some(msg),
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                *rx = None;
+                return None;
+            }
+        }
+    }
+}
+
+fn map_displays(entries: &[DisplayEntry], active_id: u8) -> Vec<DisplaySnapshot> {
+    entries
+        .iter()
+        .enumerate()
+        .map(|(idx, d)| {
+            let id = d.info.display_id;
+            let name = if d.name.trim().is_empty() {
+                format!("显示屏 {}", u16::from(id) + 1)
+            } else {
+                d.name.clone()
+            };
+            DisplaySnapshot {
+                id,
+                name,
+                width: d.info.width,
+                height: d.info.height,
+                primary: (d.x == 0 && d.y == 0) || idx == 0,
+                active: id == active_id,
+            }
+        })
+        .collect()
+}
+
+fn empty_panel_numbers(info: &ConnectionInfo) -> PanelNumbers {
+    PanelNumbers {
+        path: match info.path {
+            PathKind::Direct => "直连",
+            PathKind::Relay => "中转",
+            PathKind::Unknown => "",
+        },
+        rtt_ms: info.rtt_ms,
+        lost_fraction: info.lost_fraction,
+        ..PanelNumbers::default()
+    }
+}
+
+#[cfg(windows)]
+fn build_panel_numbers(snap: &ReceiverSnapshot, info: &ConnectionInfo) -> PanelNumbers {
+    PanelNumbers {
+        path: match info.path {
+            PathKind::Direct => "直连",
+            PathKind::Relay => "中转",
+            PathKind::Unknown => "",
+        },
+        rtt_ms: info.rtt_ms,
+        lost_fraction: info.lost_fraction,
+        decoded_bytes_per_sec: snap.decoded_bytes_per_sec,
+        fps: snap.fps,
+        glass_to_glass_p50_ns: snap.glass_to_glass_p50_ns,
+        capture_to_recv_p50_ns: snap.capture_to_recv_p50_ns,
+        decode_p50_ns: snap.decode_p50_ns,
+        render_p50_ns: snap.render_p50_ns,
+        late: snap.report.late,
+        dropped_stale: snap.report.dropped_stale,
+        last_seq: snap.last_seq,
+    }
+}
+
+#[cfg(windows)]
+fn build_windows_receiver(
+    gpu: &Gpu,
+    session: &Arc<ControllerSession>,
+    codec: Codec,
+    width: u16,
+    height: u16,
+) -> Result<ReceiverHandle, String> {
+    let decoder = controller_decoder_on(gpu, codec, width, height).map_err(|e| e.to_string())?;
+    let pool = VideoSurfaceBridge::global().pool();
+    let presenter = FlutterDxgiPresenter::new(gpu, pool, u32::from(width), u32::from(height))
+        .map_err(|e| e.to_string())?;
+    run_receiver(
+        Arc::clone(session),
+        decoder,
+        presenter,
+        ReceiverConfig::default(),
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+async fn teardown_windows_session(
+    receiver: &mut Option<ReceiverHandle>,
+    clipboard_tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+    audio_handle: &mut Option<(AudioReceiverHandle, watch::Sender<bool>)>,
+) {
+    for task in clipboard_tasks.drain(..) {
+        task.abort();
+    }
+    if let Some((handle, _tx)) = audio_handle.take() {
+        handle.stop();
+        let _ = tokio::time::timeout(TEARDOWN_BOUND, handle.join()).await;
+    }
+    if let Some(recv) = receiver.take() {
+        recv.stop();
+        let _ = tokio::time::timeout(TEARDOWN_BOUND, recv.join()).await;
+    }
+}
+
+#[cfg(windows)]
+async fn handle_audio_toggle_windows(
+    session: &Arc<ControllerSession>,
+    enabled: bool,
+    audio_handle: &mut Option<(AudioReceiverHandle, watch::Sender<bool>)>,
+    audio_lat_tx: &mut Option<watch::Sender<Option<u64>>>,
+    state: &Arc<AppState>,
+) {
+    if !enabled {
+        let _ = session
+            .send_control(ControlMessage::AudioRequest { on: false })
+            .await;
+        if let Some((handle, _tx)) = audio_handle.take() {
+            handle.stop();
+            let _ = tokio::time::timeout(TEARDOWN_BOUND, handle.join()).await;
+        }
+        *audio_lat_tx = None;
+        state.update(|s| s.session.audio_on = false);
+        return;
+    }
+
+    if !session.peer_features().has(FEATURE_AUDIO) {
+        state.update(|s| s.session.notice = "对端不支持声音传输".to_owned());
+        return;
+    }
+    if audio_handle.is_some() {
+        state.update(|s| s.session.audio_on = true);
+        return;
+    }
+
+    let mut ctrl = session.subscribe_control();
+    if session
+        .send_control(ControlMessage::AudioRequest { on: true })
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let reply = tokio::time::timeout(AUDIO_REPLY_BOUND, async {
+        loop {
+            match ctrl.recv().await {
+                Ok(ControlMessage::AudioStarted { format }) => return Ok(format),
+                Ok(ControlMessage::AudioRefused { reason }) => return Err(reason),
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => return Err("会话已结束".to_owned()),
+            }
+        }
+    })
+    .await;
+
+    match reply {
+        Ok(Ok(format)) => match start_audio_receiver_windows(session, format) {
+            Ok((handle, en_tx, lat_tx)) => {
+                *audio_handle = Some((handle, en_tx));
+                *audio_lat_tx = Some(lat_tx);
+                state.update(|s| s.session.audio_on = true);
+            }
+            Err(err) => {
+                let _ = session
+                    .send_control(ControlMessage::AudioRequest { on: false })
+                    .await;
+                state.update(|s| {
+                    s.session.audio_on = false;
+                    s.session.notice = format!("本地音频播放启动失败：{err}");
+                });
+            }
+        },
+        Ok(Err(reason)) => {
+            state.update(|s| {
+                s.session.audio_on = false;
+                s.session.notice = format!("开启声音失败：{reason}");
+            });
+        }
+        Err(_) => {
+            state.update(|s| {
+                s.session.audio_on = false;
+                s.session.notice = "被控端未回应声音请求".to_owned();
+            });
+        }
+    }
+}
+
+#[cfg(windows)]
+type StartedAudioReceiver = (
+    AudioReceiverHandle,
+    watch::Sender<bool>,
+    watch::Sender<Option<u64>>,
+);
+
+#[cfg(windows)]
+fn start_audio_receiver_windows(
+    session: &Arc<ControllerSession>,
+    format: AudioFormat,
+) -> Result<StartedAudioReceiver, String> {
+    let sink = WasapiSink::new().map_err(|e| e.to_string())?;
+    let codec = OpusCodec::new(format, 64_000).map_err(|e| e.to_string())?;
+    let (en_tx, en_rx) = watch::channel(true);
+    let (lat_tx, lat_rx) = watch::channel(None);
+    let handle = run_audio_receiver(
+        Arc::clone(session),
+        codec,
+        Box::new(sink),
+        en_rx,
+        lat_rx,
+        monotonic_ns,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok((handle, en_tx, lat_tx))
+}

@@ -1,0 +1,709 @@
+//! Cross-platform C-ABI bridge (`yq_ffi`) driving `yq-core` and platform
+//! hardware adapters for the 5-platform Flutter frontend (`app_flutter`).
+//!
+//! Every exported `extern "C"` symbol enforces:
+//! - Null-pointer checks before dereferencing any raw pointer.
+//! - `std::panic::catch_unwind` at the FFI boundary so Rust panics never
+//!   unwind across C/Dart/C++ frames.
+//! - Heap-allocated UTF-8 NUL-terminated return strings released via
+//!   [`yq_ffi_free_string`].
+
+mod auth_store;
+mod controlled_host;
+mod controller_host;
+mod runtime;
+mod state;
+mod video_surface;
+
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+pub use video_surface::{YqDxgiSurface, YqFrameReadyCallback};
+
+use crate::state::DispatchResponse;
+use crate::video_surface::VideoSurfaceBridge;
+
+/// Converts a Rust string to a heap-allocated C string. Interior NUL bytes
+/// (impossible in valid JSON, guarded anyway) are replaced with spaces so
+/// `CString::new` never fails.
+fn into_c_string(s: String) -> *mut c_char {
+    let sanitized = if s.as_bytes().contains(&0) {
+        s.replace('\0', " ")
+    } else {
+        s
+    };
+    match CString::new(sanitized) {
+        Ok(cs) => cs.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Safely borrows a UTF-8 string from a nullable C string pointer.
+///
+/// # Safety
+/// If `ptr` is non-null, it must point to a valid NUL-terminated byte string.
+unsafe fn c_str_to_opt<'a>(ptr: *const c_char) -> Result<Option<&'a str>, String> {
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: caller guarantees `ptr` is a valid NUL-terminated C string.
+    let cstr = unsafe { CStr::from_ptr(ptr) };
+    cstr.to_str()
+        .map(Some)
+        .map_err(|e| format!("无效的 UTF-8 字符串：{e}"))
+}
+
+// ===========================================================================
+// 1. Runtime lifecycle & JSON state / command channel
+// ===========================================================================
+
+/// Initializes the YQdesk FFI background runtime idempotently.
+/// Returns `0` on success, `-1` on initialization error, `-2` on caught panic.
+///
+/// # Safety
+/// If `data_dir_utf8` is non-null, it must point to a valid NUL-terminated
+/// UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yq_ffi_init(data_dir_utf8: *const c_char) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let dir = match unsafe { c_str_to_opt(data_dir_utf8) } {
+            Ok(d) => d,
+            Err(err) => {
+                tracing::error!(error = %err, "yq_ffi_init 收到无效路径");
+                return -1;
+            }
+        };
+        match runtime::init(dir) {
+            Ok(()) => 0,
+            Err(err) => {
+                tracing::error!(error = %err, "yq_ffi_init 初始化失败");
+                -1
+            }
+        }
+    }))
+    .unwrap_or(-2)
+}
+
+/// Shuts down active sessions and the background runtime within a bounded
+/// timeout. Idempotent and safe to call even if `yq_ffi_init` was never called.
+///
+/// # Safety
+/// Safe to call from any thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yq_ffi_shutdown() {
+    let _ = catch_unwind(AssertUnwindSafe(runtime::shutdown));
+}
+
+/// Frees a UTF-8 C string returned by [`yq_ffi_get_state_json`] or
+/// [`yq_ffi_dispatch_json`]. Passing null is a safe no-op.
+///
+/// # Safety
+/// `ptr` must either be null or a pointer previously returned by `yq_ffi_*`
+/// and not yet freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yq_ffi_free_string(ptr: *mut c_char) {
+    if ptr.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `ptr` was created via `CString::into_raw` by this library.
+        unsafe {
+            let _ = CString::from_raw(ptr);
+        }
+    }));
+}
+
+/// Returns the aggregated JSON state snapshot. Caller must release the
+/// returned pointer with [`yq_ffi_free_string`].
+///
+/// # Safety
+/// Safe to call from any thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yq_ffi_get_state_json() -> *mut c_char {
+    match catch_unwind(AssertUnwindSafe(runtime::get_state_json)) {
+        Ok(json) => into_c_string(json),
+        Err(_) => into_c_string("{}".to_owned()),
+    }
+}
+
+/// Executes a JSON command and returns a JSON response string. Caller must
+/// release the returned pointer with [`yq_ffi_free_string`].
+///
+/// # Safety
+/// If `cmd_json` is non-null, it must point to a valid NUL-terminated UTF-8
+/// string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yq_ffi_dispatch_json(cmd_json: *const c_char) -> *mut c_char {
+    let out = match catch_unwind(AssertUnwindSafe(|| {
+        match unsafe { c_str_to_opt(cmd_json) } {
+            Ok(Some(cmd)) => runtime::dispatch_json(cmd),
+            Ok(None) => DispatchResponse::err("cmd_json 不能为空指针").to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        }
+    })) {
+        Ok(json) => json,
+        Err(_) => DispatchResponse::err("FFI 内部发生异常").to_json(),
+    };
+    into_c_string(out)
+}
+
+// ===========================================================================
+// 2. High-frequency low-latency input C-ABI (zero JSON overhead)
+// ===========================================================================
+
+/// Forwards an absolute normalized pointer move (`nx`, `ny` in `0.0..=1.0`).
+///
+/// # Safety
+/// Safe to call from any thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yq_ffi_input_mouse_move(nx: f32, ny: f32) {
+    let _ = catch_unwind(AssertUnwindSafe(|| runtime::input_mouse_move(nx, ny)));
+}
+
+/// Forwards a relative pointer delta (locked/relative mouse mode).
+///
+/// # Safety
+/// Safe to call from any thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yq_ffi_input_mouse_rel(dx: i32, dy: i32) {
+    let _ = catch_unwind(AssertUnwindSafe(|| runtime::input_mouse_rel(dx, dy)));
+}
+
+/// Forwards a mouse button transition (`1`=Left, `2`=Right, `3`=Middle,
+/// `4`=X1, `5`=X2) at normalized coordinates `(nx, ny)`.
+///
+/// # Safety
+/// Safe to call from any thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yq_ffi_input_mouse_button(button: u8, down: bool, nx: f32, ny: f32) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        runtime::input_mouse_button(button, down, nx, ny)
+    }));
+}
+
+/// Forwards a mouse wheel scroll (`dx_120`, `dy_120` in `WHEEL_DELTA=120`
+/// units) at normalized coordinates `(nx, ny)`.
+///
+/// # Safety
+/// Safe to call from any thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yq_ffi_input_wheel(dx_120: i32, dy_120: i32, nx: f32, ny: f32) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        runtime::input_wheel(dx_120, dy_120, nx, ny)
+    }));
+}
+
+/// Forwards a physical keyboard scan code press/release (`Set 1` scancode).
+///
+/// # Safety
+/// Safe to call from any thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yq_ffi_input_key(scancode: u16, extended: bool, down: bool) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        runtime::input_key(scancode, extended, down)
+    }));
+}
+
+/// Releases all held keys and mouse buttons on the remote host (e.g. on focus
+/// loss or session exit).
+///
+/// # Safety
+/// Safe to call from any thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yq_ffi_input_release_all() {
+    let _ = catch_unwind(AssertUnwindSafe(runtime::input_release_all));
+}
+
+// ===========================================================================
+// 3. Windows D3D11 zero-copy GPU texture C-ABI
+// ===========================================================================
+
+/// Registers (or clears when `cb` is `None`) the frame-ready notification
+/// callback invoked after each decoded frame finishes GPU color conversion.
+///
+/// # Safety
+/// `cb` and `user_data` must remain valid for cross-thread invocation until
+/// replaced or cleared via `yq_ffi_set_frame_callback(None, null)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yq_ffi_set_frame_callback(
+    cb: YqFrameReadyCallback,
+    user_data: *mut c_void,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        VideoSurfaceBridge::global().set_frame_callback(cb, user_data);
+    }));
+}
+
+/// Locks the latest ready triple-buffered DXGI shared BGRA8 texture slot and
+/// writes its descriptor into `out`. Returns `false` if `out` is null or no
+/// frame is currently ready.
+///
+/// # Safety
+/// If `out` is non-null, it must be properly aligned and valid for writes of
+/// [`YqDxgiSurface`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yq_ffi_acquire_dxgi_surface(out: *mut YqDxgiSurface) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if let Some(surface) = VideoSurfaceBridge::global().acquire_dxgi_surface() {
+            // SAFETY: caller guarantees `out` is valid and aligned for write.
+            unsafe {
+                out.write(surface);
+            }
+            true
+        } else {
+            false
+        }
+    }))
+    .unwrap_or_default()
+}
+
+/// Releases a previously acquired DXGI texture slot and records its hardware
+/// render-confirmation timestamp for glass-to-glass latency telemetry.
+///
+/// # Safety
+/// Safe to call from any thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yq_ffi_release_dxgi_surface(slot_id: u32, submitted_ns: u64) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        VideoSurfaceBridge::global().release_dxgi_surface(slot_id, submitted_ns);
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    // Serialize tests that touch the process-wide `GLOBAL_RUNTIME` singleton.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn take_c_string(ptr: *mut c_char) -> String {
+        assert!(!ptr.is_null(), "returned C string must not be null");
+        // SAFETY: `ptr` was returned by `yq_ffi_*` and is freed right below.
+        let s = unsafe { CStr::from_ptr(ptr) }
+            .to_str()
+            .expect("valid UTF-8")
+            .to_owned();
+        unsafe { yq_ffi_free_string(ptr) };
+        s
+    }
+
+    fn dispatch_val(cmd: &serde_json::Value) -> serde_json::Value {
+        let c = CString::new(cmd.to_string()).unwrap();
+        let raw = unsafe { yq_ffi_dispatch_json(c.as_ptr()) };
+        let text = take_c_string(raw);
+        serde_json::from_str(&text).expect("valid JSON response")
+    }
+
+    #[test]
+    fn c_abi_null_pointers_and_idle_inputs_are_safe() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        unsafe {
+            yq_ffi_shutdown();
+            yq_ffi_free_string(std::ptr::null_mut());
+            assert!(!yq_ffi_acquire_dxgi_surface(std::ptr::null_mut()));
+            yq_ffi_release_dxgi_surface(999, 0);
+            yq_ffi_set_frame_callback(None, std::ptr::null_mut());
+
+            // High-frequency inputs are no-ops when idle.
+            yq_ffi_input_mouse_move(f32::NAN, 1.5);
+            yq_ffi_input_mouse_rel(-100_000, 100_000);
+            yq_ffi_input_mouse_button(99, true, 0.5, 0.5);
+            yq_ffi_input_wheel(0, 120, 0.5, 0.5);
+            yq_ffi_input_key(0x1E, false, true);
+            yq_ffi_input_release_all();
+
+            // Null dispatch returns structured error JSON.
+            let resp_text = take_c_string(yq_ffi_dispatch_json(std::ptr::null()));
+            let resp: serde_json::Value = serde_json::from_str(&resp_text).unwrap();
+            assert_eq!(resp["ok"], false);
+        }
+    }
+
+    #[test]
+    fn parse_share_text_and_generate_password_work_via_dispatch_json() {
+        let _guard = TEST_LOCK.lock().unwrap();
+
+        let r1 = dispatch_val(&serde_json::json!({
+            "op": "parse_share_text",
+            "text": "本设备ID：123 456 789\n本设备验证码：ABCD5678"
+        }));
+        assert_eq!(r1["ok"], true);
+        assert_eq!(r1["id"], "123456789");
+        assert_eq!(r1["code"], "ABCD5678");
+        assert_eq!(r1["isTicket"], false);
+
+        // Thin spaces (U+2009) and non-breaking spaces (U+00A0) from Slint desktop copy also parse.
+        let r_thin = dispatch_val(&serde_json::json!({
+            "op": "parse_share_text",
+            "text": "本设备ID：293\u{2009}874\u{2009}622\n本设备验证码：XY98\u{00A0}ZK12"
+        }));
+        assert_eq!(r_thin["ok"], true);
+        assert_eq!(r_thin["id"], "293874622");
+        assert_eq!(r_thin["isTicket"], false);
+
+        let r_thin_bare = dispatch_val(&serde_json::json!({
+            "op": "parse_share_text",
+            "text": "293\u{2009}874\u{2009}622"
+        }));
+        assert_eq!(r_thin_bare["ok"], true);
+        assert_eq!(r_thin_bare["id"], "293874622");
+        assert_eq!(r_thin_bare["isTicket"], false);
+
+        let r2 = dispatch_val(&serde_json::json!({
+            "op": "parse_share_text",
+            "text": "连接票据：YQ1.abcDEF_123-456"
+        }));
+        assert_eq!(r2["ok"], true);
+        assert_eq!(r2["id"], "YQ1.abcDEF_123-456");
+        assert_eq!(r2["isTicket"], true);
+
+        let r3 = dispatch_val(&serde_json::json!({
+            "op": "parse_share_text",
+            "text": "hello world"
+        }));
+        assert_eq!(r3["ok"], false);
+
+        let pw = dispatch_val(&serde_json::json!({ "op": "generate_password" }));
+        assert_eq!(pw["ok"], true);
+        let generated = pw["password"].as_str().expect("password string");
+        assert_eq!(generated.len(), 16);
+    }
+
+    #[test]
+    fn init_state_schema_and_settings_persistence_round_trip() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_c = CString::new(tmp.path().to_str().unwrap()).unwrap();
+
+        unsafe {
+            yq_ffi_shutdown();
+            assert_eq!(yq_ffi_init(dir_c.as_ptr()), 0);
+            // Idempotent second init succeeds.
+            assert_eq!(yq_ffi_init(dir_c.as_ptr()), 0);
+        }
+
+        // Verify exact camelCase schema fields required by Section 2.
+        let state_str = take_c_string(unsafe { yq_ffi_get_state_json() });
+        let state: serde_json::Value = serde_json::from_str(&state_str).unwrap();
+        for key in [
+            "deviceName",
+            "deviceId",
+            "deviceCode",
+            "allowRemote",
+            "beingControlled",
+            "ticket",
+            "authSummary",
+            "footerStatus",
+            "footerOnline",
+            "assistHint",
+            "serverUrl",
+            "registrationCode",
+            "lanDiscovery",
+            "discoveryStatus",
+            "networkStatus",
+            "networkStatusKind",
+            "machineAlias",
+            "aliasStatus",
+            "overlayShow",
+            "security",
+            "devices",
+            "recentDevices",
+            "prompt",
+            "session",
+        ] {
+            assert!(state.get(key).is_some(), "missing top-level key {key}");
+        }
+        for key in [
+            "authCode",
+            "authPrompt",
+            "authDual",
+            "refreshMode",
+            "passwordStatus",
+            "trustedDevices",
+        ] {
+            assert!(
+                state["security"].get(key).is_some(),
+                "missing security key {key}"
+            );
+        }
+        for key in [
+            "phase",
+            "peerLabel",
+            "notice",
+            "error",
+            "readOnly",
+            "signal",
+            "sessionTime",
+            "hudTelemetry",
+            "hudRelay",
+            "width",
+            "height",
+            "frameSeq",
+            "clipboardOn",
+            "audioOn",
+            "remoteMuted",
+            "relativeMouse",
+            "displays",
+            "pinAlert",
+        ] {
+            assert!(
+                state["session"].get(key).is_some(),
+                "missing session key {key}"
+            );
+        }
+        assert_eq!(state["session"]["phase"], "idle");
+        assert_eq!(state["deviceId"], "");
+        assert_eq!(state["devices"].as_array().unwrap().len(), 0);
+        assert_eq!(state["deviceCode"].as_str().unwrap().len(), 8);
+
+        // Save alias, network, LAN discovery, overlay show, security, password.
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "save_alias", "alias": "Studio-PC" }))["ok"],
+            true
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({
+                "op": "save_network",
+                "serverUrl": "invalid-url",
+                "registrationCode": "abc"
+            }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({
+                "op": "save_network",
+                "serverUrl": "http://127.0.0.1:8710",
+                "registrationCode": "reg-123"
+            }))["ok"],
+            true
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "set_lan_discovery", "enabled": false }))["ok"],
+            true
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "set_overlay_show", "show": false }))["ok"],
+            true
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({
+                "op": "save_security",
+                "authCode": true,
+                "authPrompt": false,
+                "authDual": true,
+                "refreshMode": 1
+            }))["ok"],
+            true
+        );
+        // Short password rejected.
+        assert_eq!(
+            dispatch_val(&serde_json::json!({
+                "op": "change_password",
+                "password": "short",
+                "confirm": "short"
+            }))["ok"],
+            false
+        );
+        // Mismatched password rejected.
+        assert_eq!(
+            dispatch_val(&serde_json::json!({
+                "op": "change_password",
+                "password": "LongEnoughPassword123",
+                "confirm": "DifferentPassword123"
+            }))["ok"],
+            false
+        );
+        // Valid password persisted.
+        assert_eq!(
+            dispatch_val(&serde_json::json!({
+                "op": "change_password",
+                "password": "LongEnoughPassword123",
+                "confirm": "LongEnoughPassword123"
+            }))["ok"],
+            true
+        );
+        // Toggle allow_remote.
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "toggle_allow_remote" }))["ok"],
+            true
+        );
+
+        let updated_str = take_c_string(unsafe { yq_ffi_get_state_json() });
+        let updated: serde_json::Value = serde_json::from_str(&updated_str).unwrap();
+        assert_eq!(updated["machineAlias"], "Studio-PC");
+        assert_eq!(updated["deviceName"], "Studio-PC");
+        assert_eq!(updated["serverUrl"], "http://127.0.0.1:8710");
+        assert_eq!(updated["lanDiscovery"], false);
+        assert_eq!(updated["overlayShow"], false);
+        assert_eq!(updated["allowRemote"], false);
+        assert_eq!(updated["security"]["authDual"], true);
+        // Dual mode enforces authPrompt = true invariant.
+        assert_eq!(updated["security"]["authPrompt"], true);
+        assert_eq!(updated["security"]["refreshMode"], 1);
+
+        // Verify disk persistence on settings.json & password.json.
+        let disk_settings = yq_core::settings::SettingsStore::open(tmp.path())
+            .unwrap()
+            .load()
+            .unwrap();
+        assert_eq!(disk_settings.device_alias, "Studio-PC");
+        assert_eq!(disk_settings.server_url, "http://127.0.0.1:8710");
+        assert!(!disk_settings.lan_discovery);
+        assert!(!disk_settings.overlay_show);
+        assert!(disk_settings.auth_dual);
+        let disk_pw = yq_core::settings::PasswordStoreFile::open(tmp.path())
+            .unwrap()
+            .load()
+            .unwrap();
+        assert!(disk_pw.fixed.is_some());
+        assert_eq!(disk_pw.refresh, Some(yq_core::settings::CodeRefresh::Daily));
+
+        // Shortcut lookup & validation.
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "send_shortcut", "combo": "ctrl_alt_del" }))["ok"],
+            true
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "send_shortcut", "combo": "win_l" }))["ok"],
+            true
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "send_shortcut", "combo": "task_mgr" }))["ok"],
+            true
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "send_shortcut", "combo": "unknown_combo" }))["ok"],
+            false
+        );
+
+        // Additional dispatch operations: invalid connect target, prompt/pin/disconnect/text/untrust.
+        assert_eq!(
+            dispatch_val(&serde_json::json!({
+                "op": "connect",
+                "target": "not-a-valid-target",
+                "code": "",
+                "permission": "control"
+            }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(
+                &serde_json::json!({ "op": "prompt_answer", "decision": "reject", "trust": false })
+            )["ok"],
+            true
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "pin_answer", "trust": false }))["ok"],
+            true
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "send_text", "text": "hello world" }))["ok"],
+            true
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "new_ticket" }))["ok"],
+            true
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "disconnect_session" }))["ok"],
+            true
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "disconnect_all" }))["ok"],
+            true
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "untrust_device", "key": "nonexistent" }))["ok"],
+            true
+        );
+
+        // Shutdown and re-initialize on the same data directory to verify persisted reload.
+        unsafe {
+            yq_ffi_shutdown();
+            assert_eq!(yq_ffi_init(dir_c.as_ptr()), 0);
+        }
+        let reloaded_str = take_c_string(unsafe { yq_ffi_get_state_json() });
+        let reloaded: serde_json::Value = serde_json::from_str(&reloaded_str).unwrap();
+        assert_eq!(reloaded["machineAlias"], "Studio-PC");
+        assert_eq!(reloaded["deviceName"], "Studio-PC");
+        assert_eq!(reloaded["serverUrl"], "http://127.0.0.1:8710");
+        assert_eq!(reloaded["lanDiscovery"], false);
+        assert_eq!(reloaded["overlayShow"], false);
+        assert_eq!(reloaded["security"]["authDual"], true);
+        assert_eq!(reloaded["security"]["refreshMode"], 1);
+
+        unsafe { yq_ffi_shutdown() };
+    }
+
+    #[test]
+    fn input_helpers_clamp_coordinates_and_map_buttons() {
+        assert_eq!(controller_host::norm_coord(-0.5), 0);
+        assert_eq!(controller_host::norm_coord(0.0), 0);
+        assert_eq!(controller_host::norm_coord(1.0), 65535);
+        assert_eq!(controller_host::norm_coord(2.0), 65535);
+        assert_eq!(controller_host::norm_coord(f32::NAN), 0);
+
+        assert_eq!(
+            controller_host::map_mouse_button(1),
+            Some(yq_core::protocol::MouseButton::Left)
+        );
+        assert_eq!(
+            controller_host::map_mouse_button(2),
+            Some(yq_core::protocol::MouseButton::Right)
+        );
+        assert_eq!(
+            controller_host::map_mouse_button(3),
+            Some(yq_core::protocol::MouseButton::Middle)
+        );
+        assert_eq!(
+            controller_host::map_mouse_button(4),
+            Some(yq_core::protocol::MouseButton::X1)
+        );
+        assert_eq!(
+            controller_host::map_mouse_button(5),
+            Some(yq_core::protocol::MouseButton::X2)
+        );
+        assert_eq!(controller_host::map_mouse_button(0), None);
+        assert_eq!(controller_host::map_mouse_button(6), None);
+    }
+
+    #[test]
+    fn directory_devices_exclude_local_and_self_short_id() {
+        let app_state = std::sync::Arc::new(state::AppState::default());
+        assert!(app_state.snapshot().devices.is_empty());
+        assert_eq!(app_state.snapshot().device_id, "");
+
+        let controlling = std::sync::Arc::new(Mutex::new(Some("222333444".to_owned())));
+        controlled_host::apply_directory_devices(
+            &app_state,
+            &controlling,
+            Some("111222333"),
+            vec![
+                yq_core::directory::DeviceRow {
+                    short_id: "111222333".to_owned(),
+                    name: "ThisPC".to_owned(),
+                    online: true,
+                },
+                yq_core::directory::DeviceRow {
+                    short_id: "222333444".to_owned(),
+                    name: "RemotePC".to_owned(),
+                    online: true,
+                },
+            ],
+        );
+
+        let devices = app_state.snapshot().devices;
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].id, "222333444");
+        assert!(devices[0].controlled);
+        assert!(
+            devices
+                .iter()
+                .all(|d| d.id != "local" && d.id != "111222333")
+        );
+    }
+}

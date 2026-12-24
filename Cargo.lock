@@ -8972,6 +8972,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "yq-ffi"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.2.17",
+ "iroh",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "yq-core",
+ "yq-platform-windows",
+]
+
+[[package]]
 name = "yq-platform-windows"
 version = "0.1.0"
 dependencies = [
