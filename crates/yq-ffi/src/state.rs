@@ -105,8 +105,63 @@ pub struct SessionSnapshot {
     pub audio_on: bool,
     pub remote_muted: bool,
     pub relative_mouse: bool,
+    pub rtt_ms: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    /// `"smooth" | "hd" | "original"`.
+    pub quality_tier: String,
+    pub quality_supported: bool,
+    pub privacy_mode: bool,
+    pub privacy_supported: bool,
+    pub file_supported: bool,
+    pub file_transfer: FileTransferSnapshot,
     pub displays: Vec<DisplaySnapshot>,
     pub pin_alert: Option<PinAlertSnapshot>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileTransferSnapshot {
+    pub receive_dir: String,
+    pub local_path: String,
+    pub local_can_back: bool,
+    pub local_error: String,
+    pub local_entries: Vec<FileEntrySnapshot>,
+    pub remote_path: String,
+    pub remote_can_back: bool,
+    pub remote_error: String,
+    pub remote_loading: bool,
+    pub remote_entries: Vec<FileEntrySnapshot>,
+    pub transfers: Vec<TransferItemSnapshot>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileEntrySnapshot {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferItemSnapshot {
+    pub id: String,
+    pub name: String,
+    /// `"send" | "recv"`.
+    pub direction: String,
+    /// `"waiting" | "transferring" | "paused" | "done" | "failed"`.
+    pub state: String,
+    pub state_label: String,
+    pub size: u64,
+    pub done_bytes: u64,
+    pub progress: f32,
+    pub local_path: String,
+    pub error: String,
+    pub can_cancel: bool,
+    pub can_open_folder: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -147,6 +202,15 @@ impl Default for SessionSnapshot {
             audio_on: false,
             remote_muted: false,
             relative_mouse: false,
+            rtt_ms: 0,
+            fps: 0,
+            bitrate_kbps: 0,
+            quality_tier: "hd".to_owned(),
+            quality_supported: false,
+            privacy_mode: false,
+            privacy_supported: false,
+            file_supported: false,
+            file_transfer: FileTransferSnapshot::default(),
             displays: Vec::new(),
             pin_alert: None,
         }

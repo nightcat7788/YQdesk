@@ -17,6 +17,10 @@ pub const FEATURE_AUDIO: u64 = 1 << 1;
 pub const FEATURE_MULTI_DISPLAY: u64 = 1 << 2;
 /// This build can carry Reed-Solomon video shard redundancy (plan 3B).
 pub const FEATURE_FEC: u64 = 1 << 3;
+/// This build supports live video quality-tier switching (Smooth / Hd / Original).
+pub const FEATURE_QUALITY_TIER: u64 = 1 << 4;
+/// This build supports controlled-side privacy curtain mode.
+pub const FEATURE_PRIVACY_MODE: u64 = 1 << 5;
 
 /// The features this build speaks. Every bit stays off until its own feature
 /// plan turns it on — and a plan does so only once its feature works end to
@@ -34,7 +38,12 @@ pub const FEATURE_FEC: u64 = 1 << 3;
 /// FEC turned on at plan 3B's Task 6: shard encoding/assembly, stripe
 /// fallback, 256 uni-stream grant and in-process 2% loss recovery are wired.
 pub fn our_features() -> u64 {
-    FEATURE_FILE_TRANSFER | FEATURE_AUDIO | FEATURE_MULTI_DISPLAY | FEATURE_FEC
+    FEATURE_FILE_TRANSFER
+        | FEATURE_AUDIO
+        | FEATURE_MULTI_DISPLAY
+        | FEATURE_FEC
+        | FEATURE_QUALITY_TIER
+        | FEATURE_PRIVACY_MODE
 }
 
 /// Read-only view of the flags a peer announced in its `Features` message;

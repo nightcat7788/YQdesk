@@ -16,8 +16,9 @@ use yq_core::discovery::{self, LanDevice};
 use yq_core::panel::{PanelNumbers, format_hud_telemetry, shortcut_by_id};
 use yq_core::pin::PinStore;
 use yq_core::protocol::{
-    Capabilities, Codec, ControlMessage, DisplayEntry, FEATURE_AUDIO, InputEvent, InputKind,
-    MouseButton, our_features, permission,
+    Capabilities, Codec, ControlMessage, DisplayEntry, FEATURE_AUDIO, FEATURE_FILE_TRANSFER,
+    FEATURE_PRIVACY_MODE, FEATURE_QUALITY_TIER, InputEvent, InputKind, MouseButton, QualityTier,
+    our_features, permission,
 };
 use yq_core::settings::{SettingsStore, parse_share_text};
 use yq_core::ticket::Ticket;
@@ -30,6 +31,7 @@ use yq_core::transport::pin_alert::{PinAnswer, connect_trusting_new_key};
 use yq_core::transport::{ConnectionInfo, PathKind, RelayOpt};
 
 use crate::auth_store::{DirectoryHandle, NO_SERVER_HINT, record_recent_device};
+use crate::file_host::{ControllerFileHost, FileHostCmd};
 use crate::state::{
     AppState, DisplaySnapshot, PinAlertSnapshot, SessionSnapshot, TargetKind, classify_target,
     format_elapsed, normalize_share_whitespace, normalize_short_id, short_id, signal_for,
@@ -65,6 +67,7 @@ const TEARDOWN_BOUND: Duration = Duration::from_secs(3);
 const STATS_INTERVAL: Duration = Duration::from_millis(200);
 const AUDIO_REPLY_BOUND: Duration = Duration::from_secs(2);
 const TEXT_CHUNK_BYTES: usize = 1024;
+const KEYFRAME_WAIT_NOTICE: &str = "画面中断，等待恢复…";
 
 /// Lock-free / minimal-lock live input channel for high-frequency pointer and
 /// keyboard C-ABI functions.
@@ -230,6 +233,9 @@ enum SessionControlCmd {
     SetRemoteMute(bool),
     SetClipboard(bool),
     SetRelativeMouse(bool),
+    SetQualityTier(QualityTier),
+    SetPrivacyMode(bool),
+    File(FileHostCmd),
     Disconnect,
 }
 
@@ -390,6 +396,18 @@ impl ControllerHost {
 
     pub fn set_relative_mouse(&self, enabled: bool) -> Result<(), String> {
         self.send_cmd(SessionControlCmd::SetRelativeMouse(enabled))
+    }
+
+    pub fn set_quality_tier(&self, tier: QualityTier) -> Result<(), String> {
+        self.send_cmd(SessionControlCmd::SetQualityTier(tier))
+    }
+
+    pub fn set_privacy_mode(&self, enabled: bool) -> Result<(), String> {
+        self.send_cmd(SessionControlCmd::SetPrivacyMode(enabled))
+    }
+
+    pub fn dispatch_file(&self, cmd: FileHostCmd) -> Result<(), String> {
+        self.send_cmd(SessionControlCmd::File(cmd))
     }
 
     fn send_cmd(&self, cmd: SessionControlCmd) -> Result<(), String> {
@@ -635,8 +653,10 @@ async fn run_controller_task(
     let mut displays_raw: Vec<DisplayEntry> = Vec::new();
     let mut active_display_id: u8 = 0;
     let mut frame_dims: (u16, u16) = (0, 0);
+    let mut applied_tier = QualityTier::Hd;
     let mut recorded_recent = false;
     let mut stats_ticker = tokio::time::interval(STATS_INTERVAL);
+    let mut file_host: Option<ControllerFileHost> = None;
 
     #[cfg(windows)]
     let mut receiver: Option<ReceiverHandle> = None;
@@ -660,6 +680,9 @@ async fn run_controller_task(
                 None => break,
                 Some(SessionEvent::Connected(session)) => {
                     // Tear down any previous session resources before installing new ones.
+                    if let Some(mut fh) = file_host.take() {
+                        fh.teardown();
+                    }
                     #[cfg(windows)]
                     {
                         teardown_windows_session(
@@ -676,6 +699,7 @@ async fn run_controller_task(
                     let can_control = session.permission() == permission::CONTROL;
                     frame_dims = (welcome.width, welcome.height);
                     active_display_id = welcome.display.display_id;
+                    applied_tier = QualityTier::Hd;
                     current_control_rx = Some(session.subscribe_control());
 
                     if can_control {
@@ -728,6 +752,10 @@ async fn run_controller_task(
                     }
 
                     current_session = Some(Arc::clone(&session));
+                    let peer = session.peer_features();
+                    let quality_supported = peer.has(FEATURE_QUALITY_TIER);
+                    let privacy_supported = peer.has(FEATURE_PRIVACY_MODE) && can_control;
+                    let file_supported = peer.has(FEATURE_FILE_TRANSFER) && can_control;
                     let peer_name = if !ctx.peer_label.is_empty() {
                         ctx.peer_label.clone()
                     } else {
@@ -743,10 +771,22 @@ async fn run_controller_task(
                         s.session.audio_on = false;
                         s.session.remote_muted = false;
                         s.session.relative_mouse = false;
+                        s.session.rtt_ms = 0;
+                        s.session.fps = 0;
+                        s.session.bitrate_kbps = 0;
+                        s.session.quality_tier = QualityTier::Hd.as_str().to_owned();
+                        s.session.quality_supported = quality_supported;
+                        s.session.privacy_mode = false;
+                        s.session.privacy_supported = privacy_supported;
+                        s.session.file_supported = file_supported;
                         s.session.width = u32::from(welcome.width);
                         s.session.height = u32::from(welcome.height);
                         s.session.pin_alert = None;
                     });
+
+                    let mut fh = ControllerFileHost::new(Arc::clone(&ctx.state));
+                    fh.attach_if_ready(&session);
+                    file_host = Some(fh);
 
                     if !recorded_recent {
                         recorded_recent = true;
@@ -772,6 +812,10 @@ async fn run_controller_task(
                     ctx.input.set(None);
                     current_session = None;
                     current_control_rx = None;
+                    applied_tier = QualityTier::Hd;
+                    if let Some(mut fh) = file_host.take() {
+                        fh.teardown();
+                    }
                     #[cfg(windows)]
                     {
                         teardown_windows_session(
@@ -786,6 +830,7 @@ async fn run_controller_task(
                     ctx.state.update(|s| {
                         s.session.phase = "reconnecting".to_owned();
                         s.session.notice = "网络切换中，正在自动重连…".to_owned();
+                        s.session.privacy_mode = false;
                     });
                 }
                 Some(SessionEvent::GivenUp(err)) => {
@@ -794,6 +839,11 @@ async fn run_controller_task(
                 }
             },
             ctrl = recv_control_opt(&mut current_control_rx) => match ctrl {
+                Some(ControlMessage::Features { .. }) => {
+                    if let Some(session) = current_session.as_ref() {
+                        sync_peer_capabilities(session, &ctx.state, &mut file_host);
+                    }
+                }
                 Some(ControlMessage::DisplayList { displays }) => {
                     displays_raw = displays;
                     let snaps = map_displays(&displays_raw, active_display_id);
@@ -810,16 +860,49 @@ async fn run_controller_task(
                     });
                     #[cfg(windows)]
                     if let Some(session) = current_session.as_ref() {
-                        if let Some(old) = receiver.take() {
-                            old.stop();
-                            let _ = tokio::time::timeout(TEARDOWN_BOUND, old.join()).await;
-                        }
-                        let codec = session.welcome().codec;
-                        if let Ok(new_recv) = build_windows_receiver(&gpu, session, codec, width, height) {
-                            snapshot_rx = Some(new_recv.snapshot.clone());
-                            receiver = Some(new_recv);
+                        rebuild_windows_receiver(
+                            &gpu,
+                            session,
+                            width,
+                            height,
+                            &mut receiver,
+                            &mut snapshot_rx,
+                        )
+                        .await;
+                    }
+                }
+                Some(ControlMessage::QualityTierApplied { tier, .. }) => {
+                    ctx.state.update(|s| {
+                        s.session.quality_tier = tier.as_str().to_owned();
+                    });
+                    if should_rebuild_receiver_for_quality(applied_tier, tier) {
+                        applied_tier = tier;
+                        #[cfg(windows)]
+                        if let Some(session) = current_session.as_ref()
+                            && frame_dims.0 > 0
+                            && frame_dims.1 > 0
+                        {
+                            rebuild_windows_receiver(
+                                &gpu,
+                                session,
+                                frame_dims.0,
+                                frame_dims.1,
+                                &mut receiver,
+                                &mut snapshot_rx,
+                            )
+                            .await;
                         }
                     }
+                }
+                Some(ControlMessage::PrivacyModeState { enabled, reason }) => {
+                    ctx.state.update(|s| {
+                        s.session.privacy_mode = enabled;
+                        if !reason.is_empty() {
+                            s.session.notice = reason;
+                        } else if s.session.notice.contains("隐私屏") {
+                            s.session.notice.clear();
+                        }
+                    });
                 }
                 _ => {}
             },
@@ -864,8 +947,47 @@ async fn run_controller_task(
                     }
                 }
                 Some(SessionControlCmd::SetRelativeMouse(enabled)) => {
-                    ctx.input.set_relative_mouse(enabled);
-                    ctx.state.update(|s| s.session.relative_mouse = enabled);
+                    if let Some(session) = current_session.as_ref()
+                        && session.permission() == permission::CONTROL
+                    {
+                        ctx.input.set_relative_mouse(enabled);
+                        ctx.state.update(|s| s.session.relative_mouse = enabled);
+                    }
+                }
+                Some(SessionControlCmd::SetQualityTier(tier)) => {
+                    if let Some(session) = current_session.as_ref() {
+                        if !session.peer_features().has(FEATURE_QUALITY_TIER) {
+                            ctx.state.update(|s| {
+                                s.session.notice = "对端版本暂不支持实时切换画质".to_owned();
+                            });
+                        } else if should_send_quality_tier(applied_tier, tier) {
+                            let _ = session
+                                .send_control(ControlMessage::SetQualityTier { tier })
+                                .await;
+                        }
+                    }
+                }
+                Some(SessionControlCmd::SetPrivacyMode(enabled)) => {
+                    if let Some(session) = current_session.as_ref() {
+                        if session.permission() != permission::CONTROL {
+                            ctx.state.update(|s| {
+                                s.session.notice = "当前为仅查看会话，无权开关隐私屏".to_owned();
+                            });
+                        } else if !session.peer_features().has(FEATURE_PRIVACY_MODE) {
+                            ctx.state.update(|s| {
+                                s.session.notice = "对端版本暂不支持隐私屏".to_owned();
+                            });
+                        } else {
+                            let _ = session
+                                .send_control(ControlMessage::SetPrivacyMode { enabled })
+                                .await;
+                        }
+                    }
+                }
+                Some(SessionControlCmd::File(file_cmd)) => {
+                    if let Some(fh) = file_host.as_mut() {
+                        fh.handle_cmd(file_cmd).await;
+                    }
                 }
                 Some(SessionControlCmd::SetAudio(enabled)) => {
                     #[cfg(windows)]
@@ -912,20 +1034,36 @@ async fn run_controller_task(
                     let sig = signal_for(info.rtt_ms, info.lost_fraction).to_owned();
                     let elapsed = format_elapsed(t0, monotonic_ns());
                     let is_relay = matches!(info.path, PathKind::Relay);
+                    let rtt_ms = info
+                        .rtt_ms
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .map(|v| v.round() as u32)
+                        .unwrap_or(0);
+                    let fps = if panel.fps.is_finite() && panel.fps >= 0.0 {
+                        panel.fps.round() as u32
+                    } else {
+                        0
+                    };
+                    let bitrate_kbps = ((panel.decoded_bytes_per_sec.saturating_mul(8)) / 1000)
+                        .min(u64::from(u32::MAX)) as u32;
+                    sync_peer_capabilities(session, &ctx.state, &mut file_host);
                     ctx.state.update(|s| {
                         s.session.signal = sig;
                         s.session.session_time = elapsed;
                         s.session.hud_telemetry = telemetry;
                         s.session.hud_relay = is_relay;
+                        s.session.rtt_ms = rtt_ms;
+                        s.session.fps = fps;
+                        s.session.bitrate_kbps = bitrate_kbps;
                         s.session.width = w;
                         s.session.height = h;
                         s.session.frame_seq = seq;
                         if s.session.phase == "connected" {
-                            s.session.notice = if awaiting_kf {
-                                "画面中断，等待恢复…".to_owned()
-                            } else {
-                                String::new()
-                            };
+                            if awaiting_kf {
+                                s.session.notice = KEYFRAME_WAIT_NOTICE.to_owned();
+                            } else if s.session.notice == KEYFRAME_WAIT_NOTICE {
+                                s.session.notice.clear();
+                            }
                         }
                     });
                 }
@@ -936,6 +1074,9 @@ async fn run_controller_task(
     let _ = sup_shut_tx.send(true);
     ctx.input.release_all();
     ctx.input.set(None);
+    if let Some(mut fh) = file_host.take() {
+        fh.teardown();
+    }
     #[cfg(windows)]
     teardown_windows_session(&mut receiver, &mut clipboard_tasks, &mut audio_handle).await;
     let _ = tokio::time::timeout(TEARDOWN_BOUND, node.endpoint.close()).await;
@@ -1076,8 +1217,44 @@ async fn dial_once(
     res
 }
 
+/// Whether a controller `SetQualityTier` request needs to go over the wire.
+/// Skipping no-op switches avoids triggering a redundant sender/receiver reset.
+pub(crate) fn should_send_quality_tier(applied: QualityTier, requested: QualityTier) -> bool {
+    applied != requested
+}
+
+/// Whether receiving `QualityTierApplied` requires rebuilding the local video
+/// receiver so `last_decoded` resets cleanly for the controlled side's new
+/// `run_sender` (whose frame sequence restarts at `seq = 0`).
+pub(crate) fn should_rebuild_receiver_for_quality(
+    applied: QualityTier,
+    incoming: QualityTier,
+) -> bool {
+    applied != incoming
+}
+
 fn unquote_key(s: &str) -> String {
     s.trim().trim_matches('"').to_owned()
+}
+
+fn sync_peer_capabilities(
+    session: &Arc<ControllerSession>,
+    state: &Arc<AppState>,
+    file_host: &mut Option<ControllerFileHost>,
+) {
+    let can_control = session.permission() == permission::CONTROL;
+    let peer = session.peer_features();
+    let quality_supported = peer.has(FEATURE_QUALITY_TIER);
+    let privacy_supported = peer.has(FEATURE_PRIVACY_MODE) && can_control;
+    let file_supported = peer.has(FEATURE_FILE_TRANSFER) && can_control;
+    state.update(|s| {
+        s.session.quality_supported = quality_supported;
+        s.session.privacy_supported = privacy_supported;
+        s.session.file_supported = file_supported;
+    });
+    if file_supported && let Some(fh) = file_host.as_mut() {
+        fh.attach_if_ready(session);
+    }
 }
 
 fn set_session_error(state: &Arc<AppState>, error: String) {
@@ -1176,6 +1353,32 @@ fn build_panel_numbers(snap: &ReceiverSnapshot, info: &ConnectionInfo) -> PanelN
         late: snap.report.late,
         dropped_stale: snap.report.dropped_stale,
         last_seq: snap.last_seq,
+    }
+}
+
+#[cfg(windows)]
+async fn rebuild_windows_receiver(
+    gpu: &Gpu,
+    session: &Arc<ControllerSession>,
+    width: u16,
+    height: u16,
+    receiver: &mut Option<ReceiverHandle>,
+    snapshot_rx: &mut Option<watch::Receiver<ReceiverSnapshot>>,
+) {
+    if let Some(old) = receiver.take() {
+        old.stop();
+        let _ = tokio::time::timeout(TEARDOWN_BOUND, old.join()).await;
+    }
+    *snapshot_rx = None;
+    let codec = session.welcome().codec;
+    match build_windows_receiver(gpu, session, codec, width, height) {
+        Ok(new_recv) => {
+            *snapshot_rx = Some(new_recv.snapshot.clone());
+            *receiver = Some(new_recv);
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, width, height, "重建主控端视频解码管线失败");
+        }
     }
 }
 

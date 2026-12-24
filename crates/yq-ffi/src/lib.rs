@@ -11,6 +11,7 @@
 mod auth_store;
 mod controlled_host;
 mod controller_host;
+mod file_host;
 mod runtime;
 mod state;
 mod video_surface;
@@ -447,12 +448,44 @@ mod tests {
             "audioOn",
             "remoteMuted",
             "relativeMouse",
+            "rttMs",
+            "fps",
+            "bitrateKbps",
+            "qualityTier",
+            "qualitySupported",
+            "privacyMode",
+            "privacySupported",
+            "fileSupported",
+            "fileTransfer",
             "displays",
             "pinAlert",
         ] {
             assert!(
                 state["session"].get(key).is_some(),
                 "missing session key {key}"
+            );
+        }
+        assert_eq!(state["session"]["qualityTier"], "hd");
+        assert_eq!(state["session"]["qualitySupported"], false);
+        assert_eq!(state["session"]["privacyMode"], false);
+        assert_eq!(state["session"]["privacySupported"], false);
+        assert_eq!(state["session"]["fileSupported"], false);
+        for key in [
+            "receiveDir",
+            "localPath",
+            "localCanBack",
+            "localError",
+            "localEntries",
+            "remotePath",
+            "remoteCanBack",
+            "remoteError",
+            "remoteLoading",
+            "remoteEntries",
+            "transfers",
+        ] {
+            assert!(
+                state["session"]["fileTransfer"].get(key).is_some(),
+                "missing fileTransfer key {key}"
             );
         }
         assert_eq!(state["session"]["phase"], "idle");
@@ -621,6 +654,52 @@ mod tests {
             true
         );
 
+        // Phase 1 quality / privacy / file commands parse cleanly and reject invalid input or idle session.
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "set_quality_tier", "tier": "ultra" }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "set_quality_tier", "tier": "smooth" }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "set_privacy_mode", "enabled": true }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "file_browse_local", "path": "" }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "file_back_local" }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "file_browse_remote", "path": "" }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "file_back_remote" }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "file_mkdir_remote", "name": "test" }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "file_send", "paths": [] }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "file_pull", "paths": [] }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "file_cancel", "id": "abc" }))["ok"],
+            false
+        );
+
         // Shutdown and re-initialize on the same data directory to verify persisted reload.
         unsafe {
             yq_ffi_shutdown();
@@ -705,5 +784,57 @@ mod tests {
                 .iter()
                 .all(|d| d.id != "local" && d.id != "111222333")
         );
+    }
+
+    #[test]
+    fn quality_tier_params_match_frozen_bitrates_and_relay_cap() {
+        use yq_core::media::send::AdaptMode;
+        use yq_core::protocol::QualityTier;
+        use yq_core::transport::PathKind;
+
+        assert_eq!(
+            controlled_host::quality_tier_params(QualityTier::Smooth, PathKind::Direct),
+            (4_000, AdaptMode::V2, 0)
+        );
+        assert_eq!(
+            controlled_host::quality_tier_params(QualityTier::Smooth, PathKind::Relay),
+            (4_000, AdaptMode::V2, 0)
+        );
+        assert_eq!(
+            controlled_host::quality_tier_params(QualityTier::Hd, PathKind::Direct),
+            (8_000, AdaptMode::Off, 0)
+        );
+        assert_eq!(
+            controlled_host::quality_tier_params(QualityTier::Hd, PathKind::Relay),
+            (8_000, AdaptMode::Off, 0)
+        );
+        assert_eq!(
+            controlled_host::quality_tier_params(QualityTier::Original, PathKind::Direct),
+            (24_000, AdaptMode::Off, 0)
+        );
+        assert_eq!(
+            controlled_host::quality_tier_params(QualityTier::Original, PathKind::Relay),
+            (20_000, AdaptMode::Off, 0)
+        );
+        assert_eq!(controlled_host::initial_stream_dims(), (1920, 1080));
+
+        // Quality-tier transition guards: identical tier avoids redundant rebuild;
+        // differing tier triggers receiver rebuild so seq=0 frames are accepted.
+        assert!(!controller_host::should_send_quality_tier(
+            QualityTier::Hd,
+            QualityTier::Hd
+        ));
+        assert!(controller_host::should_send_quality_tier(
+            QualityTier::Hd,
+            QualityTier::Smooth
+        ));
+        assert!(!controller_host::should_rebuild_receiver_for_quality(
+            QualityTier::Hd,
+            QualityTier::Hd
+        ));
+        assert!(controller_host::should_rebuild_receiver_for_quality(
+            QualityTier::Hd,
+            QualityTier::Original
+        ));
     }
 }

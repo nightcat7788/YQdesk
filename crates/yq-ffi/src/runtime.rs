@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use yq_core::auth::{RateLimitConfig, RateLimiterState};
+use yq_core::protocol::QualityTier;
 use yq_core::settings::{AuthStateFile, SettingsStore, parse_share_text};
 
 use crate::auth_store::{
@@ -18,6 +19,7 @@ use crate::auth_store::{
 };
 use crate::controlled_host::{ControlledBridge, PromptAnswer, spawn_controlled_host};
 use crate::controller_host::ControllerHost;
+use crate::file_host::{self, FileHostCmd};
 use crate::state::{
     AppState, AppStateSnapshot, DispatchResponse, GeneratePasswordResponse, SecuritySnapshot,
     ShareTextResponse, format_auth_summary, local_host_name, mode_to_refresh,
@@ -285,11 +287,44 @@ enum Command {
     SetRelativeMouse {
         enabled: bool,
     },
+    SetQualityTier {
+        tier: String,
+    },
+    SetPrivacyMode {
+        enabled: bool,
+    },
     SendShortcut {
         combo: String,
     },
     SendText {
         text: String,
+    },
+    // File transfer
+    FileBrowseLocal {
+        #[serde(default)]
+        path: String,
+    },
+    FileBackLocal,
+    FileBrowseRemote {
+        #[serde(default)]
+        path: String,
+    },
+    FileBackRemote,
+    FileMkdirRemote {
+        name: String,
+    },
+    FileSend {
+        paths: Vec<String>,
+    },
+    FilePull {
+        paths: Vec<String>,
+    },
+    FileCancel {
+        id: String,
+    },
+    FileOpenLocation {
+        #[serde(default)]
+        path: String,
     },
 }
 
@@ -533,6 +568,17 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             Ok(()) => DispatchResponse::ok().to_json(),
             Err(err) => DispatchResponse::err(err).to_json(),
         },
+        Command::SetQualityTier { tier } => match QualityTier::from_name(tier.trim()) {
+            Some(parsed) => match rt.controller.set_quality_tier(parsed) {
+                Ok(()) => DispatchResponse::ok().to_json(),
+                Err(err) => DispatchResponse::err(err).to_json(),
+            },
+            None => DispatchResponse::err(format!("未知画质档位：{tier}")).to_json(),
+        },
+        Command::SetPrivacyMode { enabled } => match rt.controller.set_privacy_mode(enabled) {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
         Command::SendShortcut { combo } => match rt.controller.input.send_shortcut(&combo) {
             Ok(()) => DispatchResponse::ok().to_json(),
             Err(err) => DispatchResponse::err(err).to_json(),
@@ -541,6 +587,57 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             rt.controller.input.send_text(&text);
             DispatchResponse::ok().to_json()
         }
+        Command::FileBrowseLocal { path } => match rt
+            .controller
+            .dispatch_file(FileHostCmd::BrowseLocal { path })
+        {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::FileBackLocal => match rt.controller.dispatch_file(FileHostCmd::BackLocal) {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::FileBrowseRemote { path } => match rt
+            .controller
+            .dispatch_file(FileHostCmd::BrowseRemote { path })
+        {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::FileBackRemote => match rt.controller.dispatch_file(FileHostCmd::BackRemote) {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::FileMkdirRemote { name } => match rt
+            .controller
+            .dispatch_file(FileHostCmd::MkdirRemote { name })
+        {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::FileSend { paths } => {
+            match rt.controller.dispatch_file(FileHostCmd::Send { paths }) {
+                Ok(()) => DispatchResponse::ok().to_json(),
+                Err(err) => DispatchResponse::err(err).to_json(),
+            }
+        }
+        Command::FilePull { paths } => {
+            match rt.controller.dispatch_file(FileHostCmd::Pull { paths }) {
+                Ok(()) => DispatchResponse::ok().to_json(),
+                Err(err) => DispatchResponse::err(err).to_json(),
+            }
+        }
+        Command::FileCancel { id } => {
+            match rt.controller.dispatch_file(FileHostCmd::Cancel { id }) {
+                Ok(()) => DispatchResponse::ok().to_json(),
+                Err(err) => DispatchResponse::err(err).to_json(),
+            }
+        }
+        Command::FileOpenLocation { path } => match file_host::open_location(&path) {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
     }
 }
 

@@ -46,6 +46,8 @@ pub mod power;
 #[cfg(windows)]
 pub mod present;
 #[cfg(windows)]
+pub mod privacy_curtain;
+#[cfg(windows)]
 pub mod slint_ui;
 #[cfg(all(windows, feature = "testutil"))]
 pub mod synth_capture;

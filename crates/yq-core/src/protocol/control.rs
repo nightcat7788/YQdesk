@@ -85,6 +85,40 @@ pub struct StreamReport {
     pub parity_bytes: u64,
 }
 
+/// Live video quality tier requested by the controller.
+/// Append-only: never renumber, only add at the end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QualityTier {
+    /// 流畅：`4_000 kbps` + `AdaptMode::V2` + `max_fps = 0`.
+    Smooth,
+    /// 高清（默认）：`8_000 kbps` + `AdaptMode::Off` + `max_fps = 0`.
+    #[default]
+    Hd,
+    /// 原画：直连 `24_000 kbps` / 中继封顶 `20_000 kbps` + `AdaptMode::Off` + `max_fps = 0`.
+    Original,
+}
+
+impl QualityTier {
+    /// Wire/JSON lowercase identifier (`"smooth"`, `"hd"`, `"original"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Smooth => "smooth",
+            Self::Hd => "hd",
+            Self::Original => "original",
+        }
+    }
+
+    /// Parses the JSON lowercase identifier into a [`QualityTier`].
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s {
+            "smooth" => Some(Self::Smooth),
+            "hd" => Some(Self::Hd),
+            "original" => Some(Self::Original),
+            _ => None,
+        }
+    }
+}
+
 /// Append-only: never renumber, only add at the end. Peers that only know a
 /// prefix of these variants stay compatible: unknown bodies decode to
 /// [`ControlReadError::Unknown`] and are skipped.
@@ -261,6 +295,28 @@ pub enum ControlMessage {
     /// The receiver's stream-level account, sent with every `ReceiverReport`
     /// (plan 3A). A peer from before plan 3A skips it as an unknown message.
     StreamReport(StreamReport),
+    /// Controller → controlled: switch video quality tier live. Gated on the
+    /// peer's `FEATURE_QUALITY_TIER`.
+    SetQualityTier {
+        tier: QualityTier,
+    },
+    /// Controlled → controller: confirms quality tier switch with the active
+    /// target bitrate in kbps.
+    QualityTierApplied {
+        tier: QualityTier,
+        target_bitrate_kbps: u32,
+    },
+    /// Controller → controlled: enable or disable the controlled-side privacy
+    /// curtain. Requires `permission::CONTROL` and `FEATURE_PRIVACY_MODE`.
+    SetPrivacyMode {
+        enabled: bool,
+    },
+    /// Controlled → controller: reports current privacy curtain state and an
+    /// optional human-readable reason (e.g. refusal or local exit hotkey).
+    PrivacyModeState {
+        enabled: bool,
+        reason: String,
+    },
 }
 
 /// Hand-written `Debug`: the derived one prints `Hello`'s 32-byte token — a
@@ -433,6 +489,27 @@ impl std::fmt::Debug for ControlMessage {
                 .field("proof", proof)
                 .finish(),
             Self::StreamReport(report) => f.debug_tuple("StreamReport").field(report).finish(),
+            Self::SetQualityTier { tier } => f
+                .debug_struct("SetQualityTier")
+                .field("tier", tier)
+                .finish(),
+            Self::QualityTierApplied {
+                tier,
+                target_bitrate_kbps,
+            } => f
+                .debug_struct("QualityTierApplied")
+                .field("tier", tier)
+                .field("target_bitrate_kbps", target_bitrate_kbps)
+                .finish(),
+            Self::SetPrivacyMode { enabled } => f
+                .debug_struct("SetPrivacyMode")
+                .field("enabled", enabled)
+                .finish(),
+            Self::PrivacyModeState { enabled, reason } => f
+                .debug_struct("PrivacyModeState")
+                .field("enabled", enabled)
+                .field("reason", reason)
+                .finish(),
         }
     }
 }

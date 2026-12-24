@@ -614,7 +614,11 @@ fn every_control_message_variant_encodes_within_the_bound() {
             | ControlMessage::FileOpResult { .. }
             | ControlMessage::PasswordChallenge { .. }
             | ControlMessage::PasswordProof { .. }
-            | ControlMessage::StreamReport(_) => encode_control(msg),
+            | ControlMessage::StreamReport(_)
+            | ControlMessage::SetQualityTier { .. }
+            | ControlMessage::QualityTierApplied { .. }
+            | ControlMessage::SetPrivacyMode { .. }
+            | ControlMessage::PrivacyModeState { .. } => encode_control(msg),
         }
     }
     let samples = [
@@ -741,6 +745,18 @@ fn every_control_message_variant_encodes_within_the_bound() {
             proof: [4; 32],
         },
         ControlMessage::StreamReport(StreamReport::default()),
+        ControlMessage::SetQualityTier {
+            tier: QualityTier::Original,
+        },
+        ControlMessage::QualityTierApplied {
+            tier: QualityTier::Smooth,
+            target_bitrate_kbps: 4_000,
+        },
+        ControlMessage::SetPrivacyMode { enabled: true },
+        ControlMessage::PrivacyModeState {
+            enabled: false,
+            reason: "被控端按 Ctrl+Alt+P 退出了隐私屏".into(),
+        },
     ];
     for msg in &samples {
         let frame = encode_by_match(msg).expect("every ControlMessage variant must encode");
@@ -765,4 +781,55 @@ fn frame_header_encode_round_trips_extreme_values() {
     };
     let encoded = h.encode();
     assert_eq!(FrameHeader::decode(&encoded).unwrap(), h);
+}
+
+#[test]
+fn quality_tier_and_privacy_variants_append_after_stream_report_and_round_trip() {
+    assert_eq!(FEATURE_QUALITY_TIER, 1 << 4);
+    assert_eq!(FEATURE_PRIVACY_MODE, 1 << 5);
+    assert_ne!(our_features() & FEATURE_QUALITY_TIER, 0);
+    assert_ne!(our_features() & FEATURE_PRIVACY_MODE, 0);
+
+    // QualityTier variant indices are frozen: Smooth = 0, Hd = 1, Original = 2.
+    assert_eq!(encode(&QualityTier::Smooth).unwrap(), vec![0, 0, 0, 0]);
+    assert_eq!(encode(&QualityTier::Hd).unwrap(), vec![1, 0, 0, 0]);
+    assert_eq!(encode(&QualityTier::Original).unwrap(), vec![2, 0, 0, 0]);
+    assert_eq!(QualityTier::default(), QualityTier::Hd);
+
+    let messages = [
+        ControlMessage::SetQualityTier {
+            tier: QualityTier::Smooth,
+        },
+        ControlMessage::QualityTierApplied {
+            tier: QualityTier::Original,
+            target_bitrate_kbps: 24_000,
+        },
+        ControlMessage::SetPrivacyMode { enabled: true },
+        ControlMessage::PrivacyModeState {
+            enabled: false,
+            reason: "被控端按 Ctrl+Alt+P 退出了隐私屏".into(),
+        },
+    ];
+    for (idx, message) in messages.iter().enumerate() {
+        let frame = encode_control(message).unwrap();
+        // Strictly after StreamReport (variant 31): wire indices 32..=35.
+        assert_eq!(&frame[4..8], &((32 + idx) as u32).to_le_bytes());
+        assert!(
+            matches!(
+                prefix_decode_control(&frame),
+                Err(ControlReadError::Unknown)
+            ),
+            "prefix-only decoder must skip variant {}",
+            32 + idx
+        );
+        assert!(
+            matches!(
+                pre_stream_report_decode_control(&frame),
+                Err(ControlReadError::Unknown)
+            ),
+            "pre-3A decoder must skip variant {}",
+            32 + idx
+        );
+        assert_eq!(decode_control(&frame).unwrap(), *message);
+    }
 }

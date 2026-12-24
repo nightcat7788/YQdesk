@@ -12,8 +12,8 @@ use tokio::sync::{mpsc, watch};
 use yq_core::auth::GraceTrust;
 use yq_core::directory::{DeviceRow, DirectoryError};
 use yq_core::protocol::{
-    ControlMessage, DisplayEntry, DisplayInfo, FEATURE_MULTI_DISPLAY, RejectReason, our_features,
-    permission,
+    ControlMessage, DisplayEntry, DisplayInfo, FEATURE_MULTI_DISPLAY, QualityTier, RejectReason,
+    our_features, permission,
 };
 use yq_core::settings::{PasswordStoreFile, SettingsStore, TrustedDevices};
 use yq_core::ticket::{TICKET_TTL, Ticket, generate_token, new_ticket};
@@ -44,7 +44,7 @@ use yq_core::clipboard::{read_clipboard_stream, run_clipboard_sync, send_control
 #[cfg(windows)]
 use yq_core::input::run_input;
 #[cfg(windows)]
-use yq_core::media::send::{SenderConfig, SenderHandle, SenderSnapshot, run_sender};
+use yq_core::media::send::{AdaptMode, SenderConfig, SenderHandle, SenderSnapshot, run_sender};
 #[cfg(windows)]
 use yq_core::platform::{InputInjector, PlatformError, SpeakerMute};
 #[cfg(windows)]
@@ -69,6 +69,8 @@ use yq_platform_windows::media::{ControlledMedia, controlled_media, enumerate_di
 use yq_platform_windows::overlay::{OverlayEvent, OverlayHandle};
 #[cfg(windows)]
 use yq_platform_windows::power::SleepInhibitor;
+#[cfg(windows)]
+use yq_platform_windows::privacy_curtain::{PrivacyCurtainEvent, PrivacyCurtainHandle};
 
 const RENEW_AHEAD: Duration = Duration::from_secs(120);
 const HEARTBEAT: Duration = Duration::from_secs(30);
@@ -76,8 +78,42 @@ const ANNOUNCE_POLL: Duration = Duration::from_secs(2);
 const PIPELINE_JOIN_BOUND: Duration = Duration::from_secs(3);
 const DEFAULT_WIDTH: u16 = 1920;
 const DEFAULT_HEIGHT: u16 = 1080;
+const SMOOTH_BITRATE_KBPS: u32 = 4_000;
 const DEFAULT_BITRATE_KBPS: u32 = 8_000;
+const ORIGINAL_BITRATE_KBPS: u32 = 24_000;
 const RELAY_BITRATE_CAP_KBPS: u32 = 20_000;
+const LOCAL_EXIT_PRIVACY_REASON: &str = "被控端按 Ctrl+Alt+P 退出了隐私屏";
+const FILE_STREAM_HANDOFF_CAP: usize = 16;
+
+/// Initial capture/encode dimensions matching `Welcome` and the first
+/// `controlled_media` construction (updated only when `SelectDisplay` switches).
+#[cfg(any(windows, test))]
+pub(crate) fn initial_stream_dims() -> (u16, u16) {
+    (DEFAULT_WIDTH, DEFAULT_HEIGHT)
+}
+
+/// Maps a [`QualityTier`] + transport [`yq_core::transport::PathKind`] to
+/// `(target_bitrate_kbps, adapt_mode, max_fps)`.
+#[cfg(any(windows, test))]
+pub(crate) fn quality_tier_params(
+    tier: QualityTier,
+    path_kind: yq_core::transport::PathKind,
+) -> (u32, yq_core::media::send::AdaptMode, u32) {
+    let raw_kbps = match tier {
+        QualityTier::Smooth => SMOOTH_BITRATE_KBPS,
+        QualityTier::Hd => DEFAULT_BITRATE_KBPS,
+        QualityTier::Original => ORIGINAL_BITRATE_KBPS,
+    };
+    let bitrate_kbps = match path_kind {
+        yq_core::transport::PathKind::Relay => raw_kbps.min(RELAY_BITRATE_CAP_KBPS),
+        _ => raw_kbps,
+    };
+    let adapt = match tier {
+        QualityTier::Smooth => yq_core::media::send::AdaptMode::V2,
+        QualityTier::Hd | QualityTier::Original => yq_core::media::send::AdaptMode::Off,
+    };
+    (bitrate_kbps, adapt, 0)
+}
 
 #[derive(Debug)]
 pub enum ControlledCommand {
@@ -674,6 +710,66 @@ impl InputInjector for OverlayNotingInjector {
 }
 
 #[cfg(windows)]
+struct PrivacyCurtainGuard {
+    handle: Option<PrivacyCurtainHandle>,
+    pre_privacy_muted: Option<bool>,
+}
+
+#[cfg(windows)]
+impl PrivacyCurtainGuard {
+    fn new() -> Self {
+        Self {
+            handle: None,
+            pre_privacy_muted: None,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.handle
+            .as_ref()
+            .is_some_and(PrivacyCurtainHandle::is_active)
+    }
+
+    fn activate(
+        &mut self,
+        events: mpsc::UnboundedSender<PrivacyCurtainEvent>,
+    ) -> Result<(), String> {
+        if self.is_active() {
+            return Ok(());
+        }
+        // Clean up any stale handle before creating a fresh curtain.
+        self.deactivate();
+        let handle = PrivacyCurtainHandle::activate(events).map_err(|e| e.to_string())?;
+        let pre_muted = EndpointMute::new().ok().and_then(|mut dev| {
+            let orig = dev.get_muted().ok();
+            let _ = dev.set_muted(true);
+            orig
+        });
+        self.handle = Some(handle);
+        self.pre_privacy_muted = pre_muted;
+        Ok(())
+    }
+
+    fn deactivate(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.shutdown();
+        }
+        if let Some(prev_muted) = self.pre_privacy_muted.take()
+            && let Ok(mut dev) = EndpointMute::new()
+        {
+            let _ = dev.set_muted(prev_muted);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PrivacyCurtainGuard {
+    fn drop(&mut self) {
+        self.deactivate();
+    }
+}
+
+#[cfg(windows)]
 async fn run_controlled_session_windows(
     session: Arc<ControlledSession>,
     grace: &GraceTrust,
@@ -681,16 +777,15 @@ async fn run_controlled_session_windows(
     shutdown_rx: &mut watch::Receiver<bool>,
     overlay: Option<Arc<OverlayHandle>>,
 ) -> bool {
-    let bitrate_kbps = match session.path_kind() {
-        yq_core::transport::PathKind::Relay => DEFAULT_BITRATE_KBPS.min(RELAY_BITRATE_CAP_KBPS),
-        _ => DEFAULT_BITRATE_KBPS,
-    };
+    let mut current_tier = QualityTier::Hd;
+    let (init_bitrate_kbps, init_adapt, init_max_fps) =
+        quality_tier_params(current_tier, session.path_kind());
     let media_res = tokio::task::spawn_blocking(move || {
         controlled_media(
             Codec::H264,
             DEFAULT_WIDTH,
             DEFAULT_HEIGHT,
-            bitrate_kbps,
+            init_bitrate_kbps,
             120,
             0,
             false,
@@ -718,10 +813,10 @@ async fn run_controlled_session_windows(
         media.encoder,
         SenderConfig {
             codec: Codec::H264,
-            bitrate_kbps,
+            bitrate_kbps: init_bitrate_kbps,
             keyframe_interval: 120,
-            max_fps: 0,
-            adapt: yq_core::media::send::AdaptMode::Off,
+            max_fps: init_max_fps,
+            adapt: init_adapt,
             rebuild_shrinks_frames: true,
             intra_refresh: false,
             fec: yq_core::media::fec::FecConfig::default(),
@@ -768,6 +863,10 @@ async fn run_controlled_session_windows(
 
     let mut display_control = session.subscribe_control();
     let mut current_display = 0u8;
+    let mut current_dims = initial_stream_dims();
+
+    let (curtain_ev_tx, mut curtain_ev_rx) = mpsc::unbounded_channel::<PrivacyCurtainEvent>();
+    let mut privacy_guard = PrivacyCurtainGuard::new();
 
     let lost = loop {
         tokio::select! {
@@ -786,6 +885,18 @@ async fn run_controlled_session_windows(
                 }
             },
             _ = wait_sender_stopped(&mut snapshot) => break false,
+            ev = curtain_ev_rx.recv() => match ev {
+                Some(PrivacyCurtainEvent::LocalExitHotkey) => {
+                    privacy_guard.deactivate();
+                    let _ = session
+                        .send_control(ControlMessage::PrivacyModeState {
+                            enabled: false,
+                            reason: LOCAL_EXIT_PRIVACY_REASON.to_owned(),
+                        })
+                        .await;
+                }
+                None => {}
+            },
             msg = display_control.recv() => match msg {
                 Ok(ControlMessage::SelectDisplay { display_id }) => {
                     if !session.peer_features().has(FEATURE_MULTI_DISPLAY) {
@@ -797,35 +908,25 @@ async fn run_controlled_session_windows(
                     if display_id == current_display && sender.is_some() {
                         continue;
                     }
-                    if let Some(old) = sender.take() {
-                        old.stop();
-                        let _ = tokio::time::timeout(PIPELINE_JOIN_BOUND, old.join()).await;
-                    }
                     let (w, h) = (target.info.width, target.info.height);
-                    let rebuilt = tokio::task::spawn_blocking(move || {
-                        controlled_media(Codec::H264, w, h, bitrate_kbps, 120, display_id, false)
-                    })
-                    .await;
-                    if let Ok(Ok(new_media)) = rebuilt
-                        && let Ok(new_sender) = run_sender(
-                            Arc::clone(&session),
-                            new_media.capture,
-                            new_media.encoder,
-                            SenderConfig {
-                                codec: Codec::H264,
-                                bitrate_kbps,
-                                keyframe_interval: 120,
-                                max_fps: 0,
-                                adapt: yq_core::media::send::AdaptMode::Off,
-                                rebuild_shrinks_frames: true,
-                                intra_refresh: false,
-                                fec: yq_core::media::fec::FecConfig::default(),
-                            },
-                        )
+                    let (bitrate_kbps, adapt, max_fps) =
+                        quality_tier_params(current_tier, session.path_kind());
+                    if let Some(new_sender) = rebuild_sender_pipeline(
+                        &session,
+                        &mut sender,
+                        display_id,
+                        w,
+                        h,
+                        bitrate_kbps,
+                        adapt,
+                        max_fps,
+                    )
+                    .await
                     {
                         snapshot = new_sender.snapshot.clone();
                         sender = Some(new_sender);
                         current_display = display_id;
+                        current_dims = (w, h);
                         if let (Some(rect), Some(desktop)) = (
                             find_display_rect(display_id, &entries),
                             virtual_desktop_bounds().or_else(|| compute_desktop_bounds(&entries)),
@@ -841,11 +942,100 @@ async fn run_controlled_session_windows(
                             .await;
                     }
                 }
+                Ok(ControlMessage::SetQualityTier { tier }) => {
+                    let (bitrate_kbps, adapt, max_fps) =
+                        quality_tier_params(tier, session.path_kind());
+                    if tier == current_tier && sender.is_some() {
+                        let _ = session
+                            .send_control(ControlMessage::QualityTierApplied {
+                                tier,
+                                target_bitrate_kbps: bitrate_kbps,
+                            })
+                            .await;
+                        continue;
+                    }
+                    let (w, h) = current_dims;
+                    if let Some(new_sender) = rebuild_sender_pipeline(
+                        &session,
+                        &mut sender,
+                        current_display,
+                        w,
+                        h,
+                        bitrate_kbps,
+                        adapt,
+                        max_fps,
+                    )
+                    .await
+                    {
+                        snapshot = new_sender.snapshot.clone();
+                        sender = Some(new_sender);
+                        current_tier = tier;
+                        let _ = session
+                            .send_control(ControlMessage::QualityTierApplied {
+                                tier,
+                                target_bitrate_kbps: bitrate_kbps,
+                            })
+                            .await;
+                    } else {
+                        let (fallback_kbps, _, _) =
+                            quality_tier_params(current_tier, session.path_kind());
+                        let _ = session
+                            .send_control(ControlMessage::QualityTierApplied {
+                                tier: current_tier,
+                                target_bitrate_kbps: fallback_kbps,
+                            })
+                            .await;
+                    }
+                }
+                Ok(ControlMessage::SetPrivacyMode { enabled }) => {
+                    if session.granted() != permission::CONTROL {
+                        let _ = session
+                            .send_control(ControlMessage::PrivacyModeState {
+                                enabled: false,
+                                reason: "当前会话为仅查看模式，无权开启隐私屏".to_owned(),
+                            })
+                            .await;
+                        continue;
+                    }
+                    if enabled {
+                        match privacy_guard.activate(curtain_ev_tx.clone()) {
+                            Ok(()) => {
+                                let _ = session
+                                    .send_control(ControlMessage::PrivacyModeState {
+                                        enabled: true,
+                                        reason: String::new(),
+                                    })
+                                    .await;
+                            }
+                            Err(reason) => {
+                                tracing::warn!(reason = %reason, "隐私屏开启被拒绝");
+                                let _ = session
+                                    .send_control(ControlMessage::PrivacyModeState {
+                                        enabled: false,
+                                        reason,
+                                    })
+                                    .await;
+                            }
+                        }
+                    } else {
+                        privacy_guard.deactivate();
+                        let _ = session
+                            .send_control(ControlMessage::PrivacyModeState {
+                                enabled: false,
+                                reason: String::new(),
+                            })
+                            .await;
+                    }
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break false,
                 _ => {}
             }
         }
     };
+
+    // Always tear down privacy curtain and restore pre-privacy mute BEFORE
+    // audio_task finishes its own session-level mute restoration.
+    privacy_guard.deactivate();
 
     let _ = audio_shut_tx.send(true);
     if tokio::time::timeout(PIPELINE_JOIN_BOUND, &mut audio_task)
@@ -866,6 +1056,67 @@ async fn run_controlled_session_windows(
         incoming.abort();
     }
     lost
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+async fn rebuild_sender_pipeline(
+    session: &Arc<ControlledSession>,
+    sender: &mut Option<SenderHandle>,
+    display_id: u8,
+    width: u16,
+    height: u16,
+    bitrate_kbps: u32,
+    adapt: AdaptMode,
+    max_fps: u32,
+) -> Option<SenderHandle> {
+    if let Some(old) = sender.take() {
+        old.stop();
+        let _ = tokio::time::timeout(PIPELINE_JOIN_BOUND, old.join()).await;
+    }
+    let rebuilt = tokio::task::spawn_blocking(move || {
+        controlled_media(
+            Codec::H264,
+            width,
+            height,
+            bitrate_kbps,
+            120,
+            display_id,
+            false,
+        )
+    })
+    .await;
+    match rebuilt {
+        Ok(Ok(new_media)) => match run_sender(
+            Arc::clone(session),
+            new_media.capture,
+            new_media.encoder,
+            SenderConfig {
+                codec: Codec::H264,
+                bitrate_kbps,
+                keyframe_interval: 120,
+                max_fps,
+                adapt,
+                rebuild_shrinks_frames: true,
+                intra_refresh: false,
+                fec: yq_core::media::fec::FecConfig::default(),
+            },
+        ) {
+            Ok(new_sender) => Some(new_sender),
+            Err(err) => {
+                tracing::warn!(error = %err, "重建发送管线失败");
+                None
+            }
+        },
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "重建被控端采集/编码失败");
+            None
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "重建被控端媒体任务失败");
+            None
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -916,6 +1167,10 @@ async fn incoming_loop_windows(
         None
     };
 
+    let (file_streams_tx, file_streams_rx) = mpsc::channel(FILE_STREAM_HANDOFF_CAP);
+    let file_task =
+        crate::file_host::spawn_controlled_file_task(Arc::clone(&session), file_streams_rx);
+
     loop {
         match session.next_incoming().await {
             Ok(Some(Incoming::Input(recv))) => {
@@ -939,12 +1194,16 @@ async fn incoming_loop_windows(
                     tokio::spawn(read_clipboard_stream(recv, tx.clone()));
                 }
             }
-            Ok(Some(Incoming::File(mut recv))) => {
-                let _ = recv.stop(0u32.into());
+            Ok(Some(Incoming::File(recv))) => {
+                if let Err(err) = file_streams_tx.try_send(recv) {
+                    let mut recv = err.into_inner();
+                    let _ = recv.stop(0u32.into());
+                }
             }
             Ok(None) | Err(_) => break,
         }
     }
+    file_task.abort();
 }
 
 #[cfg(windows)]

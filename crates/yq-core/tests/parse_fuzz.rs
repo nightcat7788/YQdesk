@@ -12,7 +12,7 @@ use std::time::Instant;
 use iroh::SecretKey;
 use yq_core::protocol::{
     AudioDatagram, CONTROL_MAX_LEN, ClipboardMessage, Codec, ControlMessage, FRAME_HEADER_LEN,
-    FrameHeader, InputEvent, InputKind, MAX_TOTAL_SHARDS, MouseButton, MoveDatagram,
+    FrameHeader, InputEvent, InputKind, MAX_TOTAL_SHARDS, MouseButton, MoveDatagram, QualityTier,
     ReceiverReport, SHARD_HEADER_LEN, SenderStats, ShardHeader, StreamReport,
     decode_audio_datagram, decode_clipboard, decode_control, decode_input, decode_move_datagram,
     encode_audio_datagram, encode_clipboard, encode_control, encode_input, encode_move_datagram,
@@ -145,6 +145,18 @@ fn control_frames_take_broken_and_lying_input() {
             fec_recovered: 5,
             parity_bytes: 4096,
         }),
+        ControlMessage::SetQualityTier {
+            tier: QualityTier::Original,
+        },
+        ControlMessage::QualityTierApplied {
+            tier: QualityTier::Hd,
+            target_bitrate_kbps: 8_000,
+        },
+        ControlMessage::SetPrivacyMode { enabled: true },
+        ControlMessage::PrivacyModeState {
+            enabled: false,
+            reason: "被控端按 Ctrl+Alt+P 退出了隐私屏".into(),
+        },
     ];
     let honest: Vec<Vec<u8>> = messages
         .iter()
