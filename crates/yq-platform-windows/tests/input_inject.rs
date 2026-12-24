@@ -10,7 +10,6 @@
 mod support;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
@@ -21,14 +20,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetForegroundWindow, GetSystemMetrics, HCURSOR, HICON, HWND_TOPMOST, MSG, PM_REMOVE,
-    PeekMessageW, RegisterClassExW, SM_CXSCREEN, SM_CYCAPTION, SM_CYSCREEN, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursorPos, SetForegroundWindow, SetWindowPos,
-    TranslateMessage, WINDOW_EX_STYLE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMBUTTONDOWN, WM_NCMBUTTONUP,
-    WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_NCXBUTTONDOWN, WM_NCXBUTTONUP, WM_XBUTTONDOWN,
-    WNDCLASSEXW, WS_CAPTION, WS_POPUP, WS_VISIBLE,
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetForegroundWindow,
+    GetSystemMetrics, HCURSOR, HICON, HWND_TOPMOST, RegisterClassExW, SM_CXSCREEN, SM_CYCAPTION,
+    SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursorPos,
+    SetForegroundWindow, SetWindowPos, WINDOW_EX_STYLE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMBUTTONDOWN,
+    WM_NCMBUTTONUP, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_NCXBUTTONDOWN, WM_NCXBUTTONUP,
+    WM_XBUTTONDOWN, WNDCLASSEXW, WS_CAPTION, WS_POPUP, WS_VISIBLE,
 };
 use yq_core::platform::InputInjector;
 use yq_core::protocol::{InputKind, MouseButton};
@@ -134,7 +132,7 @@ fn probe_window() -> Result<HWND, String> {
         )
         .map_err(|e| format!("SetWindowPos: {e}"))?;
         let _ = SetForegroundWindow(hwnd);
-        pump(200);
+        support::pump(200);
         if GetForegroundWindow() != hwnd {
             let _ = DestroyWindow(hwnd);
             return Err("the probe window could not become the foreground window".into());
@@ -149,25 +147,6 @@ fn axis(pixel: i32, size: i32) -> u16 {
     (f64::from(pixel) / f64::from(size - 1) * 65535.0)
         .round()
         .clamp(0.0, 65535.0) as u16
-}
-
-fn pump(ms: u64) {
-    let until = Instant::now() + Duration::from_millis(ms);
-    let mut msg = MSG::default();
-    loop {
-        // SAFETY: `msg` is a valid out-pointer; the probe window belongs to this thread.
-        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
-            // SAFETY: as above; the message was just taken off this queue.
-            unsafe {
-                let _ = TranslateMessage(&msg);
-                let _ = DispatchMessageW(&msg);
-            }
-        }
-        if Instant::now() >= until {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
 }
 
 fn cursor_pos() -> POINT {
@@ -234,7 +213,7 @@ fn the_window_filter_drops_tagged_input_and_passes_untagged() {
     let saved = cursor_pos();
     {
         let hwnd = probe_window().expect("probe window");
-        let filter = InjectedInputFilter::install(hwnd).expect("subclass");
+        let filter = InjectedInputFilter::install(hwnd.0 as isize).expect("subclass");
         // SAFETY: two argument-only queries.
         let screen = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
         let center = (axis(screen.0 / 2, screen.0), axis(screen.1 / 2, screen.1));
@@ -267,7 +246,7 @@ fn the_window_filter_drops_tagged_input_and_passes_untagged() {
                 extended: false,
             })
             .unwrap();
-        pump(400);
+        support::pump(400);
         assert_eq!(
             SEEN_MOUSE.load(Ordering::SeqCst),
             0,
@@ -308,7 +287,7 @@ fn the_window_filter_drops_tagged_input_and_passes_untagged() {
             unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) },
             1
         );
-        pump(300);
+        support::pump(300);
         assert!(
             SEEN_MOUSE.load(Ordering::SeqCst) >= 1,
             "untagged input did not reach the window: the filter is eating everything"
@@ -335,7 +314,7 @@ fn tagged_double_clicks_and_title_bar_clicks_never_reach_the_filtered_window() {
     let saved = cursor_pos();
     {
         let hwnd = probe_window().expect("probe window");
-        let filter = InjectedInputFilter::install(hwnd).expect("subclass");
+        let filter = InjectedInputFilter::install(hwnd.0 as isize).expect("subclass");
         // SAFETY: three argument-only queries.
         let (screen_w, screen_h, caption_h) = unsafe {
             (
@@ -373,7 +352,7 @@ fn tagged_double_clicks_and_title_bar_clicks_never_reach_the_filtered_window() {
                 })
                 .unwrap();
         }
-        pump(400);
+        support::pump(400);
         // The fail-safe gate: not one tagged press arrived, so none could
         // pair into a double click.
         assert_eq!(
@@ -403,7 +382,7 @@ fn tagged_double_clicks_and_title_bar_clicks_never_reach_the_filtered_window() {
                 y: caption.1,
             })
             .unwrap();
-        pump(400);
+        support::pump(400);
         assert_eq!(
             SEEN_NC_BUTTON.load(Ordering::SeqCst),
             0,

@@ -11,7 +11,9 @@ use yq_platform_windows::encoder::{MfEncoder, list_hardware_encoders};
 use yq_platform_windows::gpu::{
     adapter_name, create_bgra_texture, create_nv12_texture, pick_render_gpu, upload_bytes,
 };
-use yq_platform_windows::synth::{make_bgra_pattern, make_nv12_pattern};
+mod support;
+
+use support::synth::{make_bgra_pattern, make_nv12_pattern};
 use yq_platform_windows::texture::WinTexture;
 
 /// Wraps a BGRA texture as the captured frame the [`Encoder`] trait takes.

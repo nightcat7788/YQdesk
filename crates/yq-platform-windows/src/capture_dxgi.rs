@@ -76,7 +76,7 @@ use yq_core::platform::{Capture, CapturedFrame, PlatformError};
 use yq_core::protocol::DisplayInfo;
 
 use crate::gpu::Gpu;
-use crate::gpu_wait::gpu_flush_and_wait;
+use crate::gpu_wait::GpuSync;
 use crate::texture::WinTexture;
 use crate::texture_pool::{PooledTexture, TexturePool};
 
@@ -186,6 +186,7 @@ pub struct DxgiCapture {
     /// The device context that performs the per-frame copy (device-level,
     /// survives session death).
     context: ID3D11DeviceContext,
+    sync: GpuSync,
     display_id: u8,
     /// The live duplication session; `None` from a session's death until
     /// the backoff elapsed and a re-create attempt ran.
@@ -212,19 +213,14 @@ pub struct DxgiCapture {
 impl DxgiCapture {
     /// Duplicates the `display_id`th desktop-attached output of the adapter
     /// that backs `gpu`'s device (`DuplicateOutput` requires that
-    /// device/output pairing). On a single-monitor desktop that is display
-    /// 0, matching the WGC side's `EnumDisplayMonitors` order.
-    ///
-    /// Note the two capture paths disagree on multi-monitor machines: this
-    /// module maps `display_id` through the adapter's `EnumOutputs` order
-    /// while `capture_wgc` maps it through `EnumDisplayMonitors` order; the
-    /// numbers need not denote the same monitor. Step 2's multi-display
-    /// work must unify them (same TODO noted in `capture_wgc`).
+    /// device/output pairing), matching `capture_wgc` and `media.rs` order.
     pub fn new(gpu: &Gpu, display_id: u8) -> Result<Self, PlatformError> {
         let session = open_session(gpu, display_id)?;
+        let sync = GpuSync::new(&gpu.device)?;
         Ok(Self {
             gpu: gpu.clone(),
             context: gpu.context.clone(),
+            sync,
             display_id,
             size: session.size,
             session: Some(session),
@@ -233,13 +229,6 @@ impl DxgiCapture {
             pointer_only_skips: 0,
             dropped_pool_skips: 0,
         })
-    }
-
-    /// Frames whose `AcquireNextFrame` returned `LastPresentTime == 0`
-    /// (cursor or metadata-only change); they are released and dropped, so
-    /// every returned frame carries the compositor's stamp.
-    pub fn pointer_only_skips(&self) -> u64 {
-        self.pointer_only_skips
     }
 
     /// Frames skipped because every pool texture was still in flight (a
@@ -369,6 +358,7 @@ impl Capture for DxgiCapture {
         };
         match session.acquire(
             &self.context,
+            &self.sync,
             self.display_id,
             timeout,
             &mut self.last_update_at,
@@ -419,6 +409,7 @@ impl DxgiSession {
     fn acquire(
         &mut self,
         context: &ID3D11DeviceContext,
+        sync: &GpuSync,
         display_id: u8,
         timeout: Duration,
         last_update_at: &mut Option<Instant>,
@@ -489,6 +480,7 @@ impl DxgiSession {
 
         let built = self.build_frame(
             context,
+            sync,
             display_id,
             pooled,
             resource.as_ref(),
@@ -533,6 +525,7 @@ impl DxgiSession {
     fn build_frame(
         &self,
         context: &ID3D11DeviceContext,
+        sync: &GpuSync,
         display_id: u8,
         pooled: PooledTexture,
         resource: Option<&IDXGIResource>,
@@ -561,8 +554,8 @@ impl DxgiSession {
         }
         unsafe {
             context.CopyResource(pooled.texture(), &tex);
-            gpu_flush_and_wait(context).map_err(BuildFailure::Other)?;
         }
+        sync.flush_and_wait(context).map_err(BuildFailure::Other)?;
 
         let capture_ns = capture_ns_from_stamp(&self.origin, last_present_100ns);
         Ok(CapturedFrame {

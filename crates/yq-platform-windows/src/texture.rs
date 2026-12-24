@@ -19,11 +19,11 @@ use yq_core::platform::{PlatformError, VideoTexture};
 /// never read back as its concrete type; only its Drop runs.
 pub struct WinTexture {
     pub texture: ID3D11Texture2D,
-    keepalive: Option<Box<dyn Any + Send + Sync>>,
+    keepalive: Option<SharedKeepalive>,
 }
 
-// Stored as an `Arc` so [`WinTexture::as_video_texture`] can share one
-// keepalive between every texture handle derived from it.
+// Stored directly as an `Arc` so [`WinTexture::as_video_texture`] shares one
+// keepalive with zero extra Box allocations per frame.
 type SharedKeepalive = Arc<dyn Any + Send + Sync>;
 
 impl WinTexture {
@@ -41,7 +41,7 @@ impl WinTexture {
     pub fn with_keepalive(texture: ID3D11Texture2D, keepalive: impl Any + Send + Sync) -> Self {
         Self {
             texture,
-            keepalive: Some(Box::new(Arc::new(keepalive) as SharedKeepalive)),
+            keepalive: Some(Arc::new(keepalive)),
         }
     }
 
@@ -51,14 +51,9 @@ impl WinTexture {
     /// [`VideoTexture`] produced from a pooled WGC frame keeps that frame
     /// checked out for as long as it lives.
     pub fn as_video_texture(&self) -> VideoTexture {
-        let keepalive = self
-            .keepalive
-            .as_ref()
-            .and_then(|k| k.downcast_ref::<SharedKeepalive>())
-            .cloned();
         VideoTexture::new(WinTexture {
             texture: self.texture.clone(),
-            keepalive: keepalive.map(|k| Box::new(k) as Box<dyn Any + Send + Sync>),
+            keepalive: self.keepalive.clone(),
         })
     }
 

@@ -29,14 +29,18 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Media::Audio::{
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, IAudioClient, IAudioRenderClient,
-    IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
+    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
 };
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use yq_core::platform::{AudioSink, PlatformError};
 use yq_core::protocol::AudioFormat;
 
-use crate::audio_capture::{EventHandle, MixFormat, mix_to_stereo, resample_linear, wasapi_error};
+use crate::audio_capture::{EventHandle, MixFormat, mix_to_stereo, wasapi_error};
+
+/// How often [`WasapiSink`] checks whether Windows' default render endpoint
+/// changed (e.g. headphones plugged in or switched in Sound settings).
+const DEVICE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The render client's buffer, in hundred-nanosecond units (the i64
 /// `REFERENCE_TIME` `Initialize` takes): two 20 ms cycles, so a scheduling
@@ -101,8 +105,177 @@ fn convert_channels(input: &[f32], in_channels: usize, out_channels: usize) -> V
     out
 }
 
+/// Stateful linear resampler that carries a 1-frame tail across `write()`
+/// boundaries so non-matching sample rates (e.g. 48 kHz wire -> 44.1/96 kHz
+/// endpoint) interpolate seamlessly with zero boundary clicks or drift.
+struct SinkResampler {
+    in_rate: u32,
+    out_rate: u32,
+    channels: usize,
+    buf: Vec<i16>,
+    base_in: u64,
+    out_index: u64,
+}
+
+impl SinkResampler {
+    fn new(in_rate: u32, out_rate: u32, channels: usize) -> Self {
+        Self {
+            in_rate: in_rate.max(1),
+            out_rate: out_rate.max(1),
+            channels: channels.max(1),
+            buf: Vec::new(),
+            base_in: 0,
+            out_index: 0,
+        }
+    }
+
+    fn matches(&self, in_rate: u32, out_rate: u32, channels: usize) -> bool {
+        self.in_rate == in_rate.max(1)
+            && self.out_rate == out_rate.max(1)
+            && self.channels == channels.max(1)
+    }
+
+    fn push(&mut self, samples: &[i16]) -> Vec<i16> {
+        let ch = self.channels;
+        let usable = (samples.len() / ch) * ch;
+        if usable == 0 {
+            return Vec::new();
+        }
+        self.buf.extend_from_slice(&samples[..usable]);
+        let in_frames = (self.buf.len() / ch) as u64;
+        if in_frames < 2 {
+            return Vec::new();
+        }
+        let est_out = ((usable / ch) as u128 * u128::from(self.out_rate) / u128::from(self.in_rate))
+            as usize
+            + 2;
+        let mut out = Vec::with_capacity(est_out * ch);
+        loop {
+            let num = u128::from(self.out_index) * u128::from(self.in_rate);
+            let k = (num / u128::from(self.out_rate)) as u64;
+            if k < self.base_in {
+                self.out_index += 1;
+                continue;
+            }
+            let rel = k - self.base_in;
+            if rel + 1 >= in_frames {
+                break;
+            }
+            let frac = (num % u128::from(self.out_rate)) as f32 / u128::from(self.out_rate) as f32;
+            let i0 = rel as usize * ch;
+            let i1 = (rel as usize + 1) * ch;
+            for c in 0..ch {
+                let x0 = f32::from(self.buf[i0 + c]);
+                let x1 = f32::from(self.buf[i1 + c]);
+                out.push((x0 + (x1 - x0) * frac).round() as i16);
+            }
+            self.out_index += 1;
+        }
+        let next_pos = (u128::from(self.out_index) * u128::from(self.in_rate)
+            / u128::from(self.out_rate)) as u64;
+        let drop_frames = next_pos.saturating_sub(self.base_in).min(in_frames) as usize;
+        if drop_frames > 0 {
+            self.buf.drain(..drop_frames * ch);
+            self.base_in += drop_frames as u64;
+        }
+        out
+    }
+}
+
+struct OpenedEndpoint {
+    client: IAudioClient,
+    render: IAudioRenderClient,
+    event: EventHandle,
+    mix_rate: u32,
+    mix_channels: usize,
+    buffer_frames: u32,
+    device_id: String,
+}
+
+fn default_render_endpoint_id(enumerator: &IMMDeviceEnumerator) -> Result<String, PlatformError> {
+    // SAFETY: reads default render endpoint id and frees the CoTaskMem string
+    // unconditionally before returning.
+    unsafe {
+        let device = enumerator
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .map_err(|err| wasapi_error("sink default endpoint", err))?;
+        let id = device
+            .GetId()
+            .map_err(|err| wasapi_error("sink device id", err))?;
+        let id_str = id.to_string();
+        CoTaskMemFree(Some(id.0.cast()));
+        id_str.map_err(|err| PlatformError::Other(format!("sink device id: {err}")))
+    }
+}
+
+fn open_render_endpoint(enumerator: &IMMDeviceEnumerator) -> Result<OpenedEndpoint, PlatformError> {
+    // SAFETY: plain COM construction and allocation handoffs; every HRESULT is
+    // checked and mapped onto a typed error, the format allocation is freed on
+    // every path by `MixFormat`, the endpoint id string by `CoTaskMemFree`, the
+    // event handle by `EventHandle`, and COM interfaces by their RAII wrappers.
+    unsafe {
+        let device = enumerator
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .map_err(|err| wasapi_error("sink default endpoint", err))?;
+        let id = device
+            .GetId()
+            .map_err(|err| wasapi_error("sink device id", err))?;
+        let id_str = id.to_string();
+        CoTaskMemFree(Some(id.0.cast()));
+        let device_id =
+            id_str.map_err(|err| PlatformError::Other(format!("sink device id: {err}")))?;
+        let client: IAudioClient = device
+            .Activate(CLSCTX_ALL, Some(ptr::null()))
+            .map_err(|err| wasapi_error("sink activate", err))?;
+        let fmt = MixFormat::new(
+            client
+                .GetMixFormat()
+                .map_err(|err| wasapi_error("sink mix format", err))?,
+        );
+        let Some((mix_rate, mix_channels)) = fmt.info() else {
+            return Err(PlatformError::Unsupported(
+                "sink: the mix format is not IEEE float32".into(),
+            ));
+        };
+        let event = EventHandle::new_auto_reset().map_err(|err| wasapi_error("sink event", err))?;
+        // Initialize MUST precede SetEventHandle per WASAPI specification.
+        client
+            .Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                SINK_BUFFER_HNS,
+                0,
+                fmt.as_ptr(),
+                None,
+            )
+            .map_err(|err| wasapi_error("sink initialize", err))?;
+        client
+            .SetEventHandle(event.raw())
+            .map_err(|err| wasapi_error("sink event handle", err))?;
+        let render: IAudioRenderClient = client
+            .GetService()
+            .map_err(|err| wasapi_error("sink render service", err))?;
+        let buffer_frames = client
+            .GetBufferSize()
+            .map_err(|err| wasapi_error("sink buffer size", err))?;
+        client
+            .Start()
+            .map_err(|err| wasapi_error("sink start", err))?;
+        Ok(OpenedEndpoint {
+            client,
+            render,
+            event,
+            mix_rate,
+            mix_channels,
+            buffer_frames,
+            device_id,
+        })
+    }
+}
+
 /// The sink: the WASAPI client set plus the mix format it converts into.
 pub struct WasapiSink {
+    enumerator: IMMDeviceEnumerator,
     client: IAudioClient,
     render: IAudioRenderClient,
     event: EventHandle,
@@ -111,9 +284,15 @@ pub struct WasapiSink {
     mix_channels: usize,
     /// The client buffer's total size, in frames.
     buffer_frames: u32,
+    /// Endpoint id of the active render client; compared every 1 s so
+    /// headphone plug/unplug switches endpoints seamlessly.
+    device_id: String,
+    last_device_poll: Instant,
+    /// Stateful cross-frame resampler used when wire rate != `mix_rate`.
+    resampler: Option<SinkResampler>,
 }
 
-// SAFETY: the WASAPI render client and its render child are agile
+// SAFETY: the WASAPI enumerator, render client and its render child are agile
 // (free-threaded) COM objects created in the MTA, and the event is a
 // kernel HANDLE valid process-wide: no field is bound to a thread or
 // apartment, so moving the sink between threads is sound (the receiver
@@ -126,82 +305,147 @@ impl WasapiSink {
     /// out its buffer and then silence, exactly like any idle player).
     pub fn new() -> Result<Self, PlatformError> {
         crate::encoder::ensure_mta();
-        // SAFETY: plain COM construction and allocation handoffs; every
-        // HRESULT is checked and mapped onto a typed error, the format
-        // allocation is freed on every path by its guard, the event handle
-        // by its owner type, and the interfaces are released by their RAII
-        // wrappers on drop.
+        let enumerator: IMMDeviceEnumerator = unsafe {
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .map_err(|err| wasapi_error("sink enumerator", err))?
+        };
+        let ep = open_render_endpoint(&enumerator)?;
+        Ok(Self {
+            enumerator,
+            client: ep.client,
+            render: ep.render,
+            event: ep.event,
+            mix_rate: ep.mix_rate,
+            mix_channels: ep.mix_channels,
+            buffer_frames: ep.buffer_frames,
+            device_id: ep.device_id,
+            last_device_poll: Instant::now(),
+            resampler: None,
+        })
+    }
+
+    fn reopen_endpoint(&mut self) -> Result<(), PlatformError> {
+        let ep = open_render_endpoint(&self.enumerator)?;
+        // Stop the old client cleanly before releasing it.
         unsafe {
-            let enumerator: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                    .map_err(|err| wasapi_error("sink enumerator", err))?;
-            let device = enumerator
-                .GetDefaultAudioEndpoint(eRender, eConsole)
-                .map_err(|err| wasapi_error("sink default endpoint", err))?;
-            let client: IAudioClient = device
-                .Activate(CLSCTX_ALL, Some(ptr::null()))
-                .map_err(|err| wasapi_error("sink activate", err))?;
-            // The guard frees the format on every path below - the setup
-            // calls' failure modes would otherwise leak it.
-            let fmt = MixFormat::new(
-                client
-                    .GetMixFormat()
-                    .map_err(|err| wasapi_error("sink mix format", err))?,
-            );
-            let Some((mix_rate, mix_channels)) = fmt.info() else {
-                return Err(PlatformError::Unsupported(
-                    "sink: the mix format is not IEEE float32".into(),
-                ));
-            };
-            // Auto-reset event: one beat per signal (owned, closed on drop).
-            let event =
-                EventHandle::new_auto_reset().map_err(|err| wasapi_error("sink event", err))?;
-            // EVENTCALLBACK demands the handle before Initialize.
-            client
-                .SetEventHandle(event.raw())
-                .map_err(|err| wasapi_error("sink event handle", err))?;
-            client
-                .Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                    SINK_BUFFER_HNS,
-                    0,
-                    fmt.as_ptr(),
-                    None,
-                )
-                .map_err(|err| wasapi_error("sink initialize", err))?;
-            let render: IAudioRenderClient = client
-                .GetService()
-                .map_err(|err| wasapi_error("sink render service", err))?;
-            let buffer_frames = client
-                .GetBufferSize()
-                .map_err(|err| wasapi_error("sink buffer size", err))?;
-            client
-                .Start()
-                .map_err(|err| wasapi_error("sink start", err))?;
-            Ok(Self {
-                client,
-                render,
-                event,
-                mix_rate,
-                mix_channels,
-                buffer_frames,
-            })
+            let _ = self.client.Stop();
+        }
+        self.client = ep.client;
+        self.render = ep.render;
+        self.event = ep.event;
+        self.mix_rate = ep.mix_rate;
+        self.mix_channels = ep.mix_channels;
+        self.buffer_frames = ep.buffer_frames;
+        self.device_id = ep.device_id;
+        self.last_device_poll = Instant::now();
+        self.resampler = None;
+        Ok(())
+    }
+
+    fn maybe_switch_default_endpoint(&mut self) {
+        if self.last_device_poll.elapsed() < DEVICE_POLL_INTERVAL {
+            return;
+        }
+        self.last_device_poll = Instant::now();
+        match default_render_endpoint_id(&self.enumerator) {
+            Ok(current_id) if current_id != self.device_id => {
+                tracing::info!(
+                    old = %self.device_id,
+                    new = %current_id,
+                    "sink: default render endpoint changed; switching seamlessly"
+                );
+                if let Err(err) = self.reopen_endpoint() {
+                    tracing::warn!(error = %err, "sink: failed to switch to new default endpoint");
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::debug!(error = %err, "sink: default endpoint poll failed");
+            }
         }
     }
 
     /// Converts one wire frame to the mix format: resample to the mix rate
-    /// first (the resampler works in s16), then channel layout, then s16
-    /// to float32.
-    fn convert_to_mix(&self, samples: &[i16], format: AudioFormat) -> Vec<f32> {
+    /// first (statefully carrying 1 tail frame across calls), then channel
+    /// layout, then s16 to float32.
+    fn convert_to_mix(&mut self, samples: &[i16], format: AudioFormat) -> Vec<f32> {
         let in_channels = usize::from(format.channels).max(1);
-        let at_rate = if format.sample_rate == self.mix_rate {
-            samples.to_vec()
+        let resampled;
+        let at_rate: &[i16] = if format.sample_rate == self.mix_rate {
+            self.resampler = None;
+            samples
         } else {
-            resample_linear(samples, in_channels, format.sample_rate, self.mix_rate)
+            let needs_new = !self
+                .resampler
+                .as_ref()
+                .is_some_and(|r| r.matches(format.sample_rate, self.mix_rate, in_channels));
+            if needs_new {
+                self.resampler = Some(SinkResampler::new(
+                    format.sample_rate,
+                    self.mix_rate,
+                    in_channels,
+                ));
+            }
+            resampled = self
+                .resampler
+                .as_mut()
+                .expect("resampler initialized above")
+                .push(samples);
+            &resampled
         };
-        let floats = s16_to_float(&at_rate);
-        convert_channels(&floats, in_channels, self.mix_channels)
+        let floats = s16_to_float(at_rate);
+        if in_channels == self.mix_channels {
+            floats
+        } else {
+            convert_channels(&floats, in_channels, self.mix_channels)
+        }
+    }
+
+    fn write_converted(&self, mix: &[f32]) -> Result<(), windows::core::Error> {
+        let channels = self.mix_channels.max(1);
+        let total_frames = mix.len() / channels;
+        if total_frames == 0 || self.buffer_frames == 0 {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let mut written_frames = 0usize;
+        while written_frames < total_frames {
+            // SAFETY: a WASAPI buffer call with no raw pointer in or out.
+            let padding = unsafe { self.client.GetCurrentPadding() }?;
+            let avail = self.buffer_frames.saturating_sub(padding) as usize;
+            let remaining = total_frames - written_frames;
+            let chunk_frames = remaining.min(avail);
+            if chunk_frames > 0 {
+                let chunk_u32 = chunk_frames as u32;
+                let sample_offset = written_frames * channels;
+                let copy_bytes = chunk_frames * channels * std::mem::size_of::<f32>();
+                // SAFETY: `GetBuffer(chunk_u32)` hands over `chunk_frames * channels`
+                // float32 samples (`copy_bytes` bytes); `sample_offset + chunk_frames * channels <= mix.len()`.
+                unsafe {
+                    let buf = self.render.GetBuffer(chunk_u32)?;
+                    if buf.is_null() {
+                        return Err(windows::core::Error::from(
+                            windows::Win32::Foundation::E_POINTER,
+                        ));
+                    }
+                    ptr::copy_nonoverlapping(
+                        mix.as_ptr().add(sample_offset).cast::<u8>(),
+                        buf,
+                        copy_bytes,
+                    );
+                    self.render.ReleaseBuffer(chunk_u32, 0)?;
+                }
+                written_frames += chunk_frames;
+                continue;
+            }
+            if started.elapsed() > WRITE_DEADLINE {
+                return Err(windows::core::Error::from(
+                    windows::Win32::Foundation::E_ABORT,
+                ));
+            }
+            self.event.wait(EVENT_WAIT_MS);
+        }
+        Ok(())
     }
 }
 
@@ -213,49 +457,25 @@ impl AudioSink for WasapiSink {
         if samples.is_empty() {
             return Ok(());
         }
+        self.maybe_switch_default_endpoint();
+
         let mix = self.convert_to_mix(samples, format);
-        let out_frames = (mix.len() / self.mix_channels.max(1)) as u32;
-        if out_frames == 0 {
-            return Ok(());
-        }
-        let started = Instant::now();
-        loop {
-            // SAFETY: a WASAPI buffer call with no raw pointer in or out.
-            let padding = unsafe { self.client.GetCurrentPadding() }
-                .map_err(|err| wasapi_error("sink padding", err))?;
-            if self.buffer_frames.saturating_sub(padding) >= out_frames {
-                // SAFETY: `GetBuffer` hands over `out_frames` frames of
-                // float32 (the mix format we initialized with promises
-                // four bytes per sample); the copy writes exactly that many
-                // bytes and `ReleaseBuffer` commits them.
-                unsafe {
-                    let buf = self
-                        .render
-                        .GetBuffer(out_frames)
-                        .map_err(|err| wasapi_error("sink get buffer", err))?;
-                    if buf.is_null() {
-                        return Err(PlatformError::Other("sink: null render buffer".into()));
-                    }
-                    ptr::copy_nonoverlapping(
-                        mix.as_ptr().cast::<u8>(),
-                        buf,
-                        mix.len() * std::mem::size_of::<f32>(),
-                    );
-                    self.render
-                        .ReleaseBuffer(out_frames, 0)
-                        .map_err(|err| wasapi_error("sink release buffer", err))?;
+        match self.write_converted(&mix) {
+            Ok(()) => Ok(()),
+            Err(err) if err.code() == AUDCLNT_E_DEVICE_INVALIDATED => {
+                tracing::info!("sink: active render endpoint invalidated; switching to default");
+                if self.reopen_endpoint().is_ok() {
+                    let retry_mix = self.convert_to_mix(samples, format);
+                    self.write_converted(&retry_mix)
+                        .map_err(|retry_err| wasapi_error("sink write retry", retry_err))
+                } else {
+                    Err(wasapi_error("sink write", err))
                 }
-                return Ok(());
             }
-            if started.elapsed() > WRITE_DEADLINE {
-                return Err(PlatformError::Other(
-                    "sink: the render buffer did not drain within 1 s".into(),
-                ));
-            }
-            // The device event fires per period while the buffer drains;
-            // the 20 ms timeout keeps the deadline check honest even when
-            // it does not.
-            self.event.wait(EVENT_WAIT_MS);
+            Err(err) if err.code() == windows::Win32::Foundation::E_ABORT => Err(
+                PlatformError::Other("sink: the render buffer did not drain within 1 s".into()),
+            ),
+            Err(err) => Err(wasapi_error("sink write", err)),
         }
     }
 
@@ -342,14 +562,39 @@ mod tests {
 
     #[test]
     fn wire_frames_resample_onto_a_non_48k_mix_rate() {
-        // 48 kHz wire frames onto a 44.1 kHz mix: the interleaved length
-        // scales by the rate ratio, floor per call, and the sink keeps
-        // exact frame counts in its own buffer loop.
+        // 48 kHz wire frames onto a 44.1 kHz mix: 960 frames at 48k is exactly
+        // 882 frames at 44.1k.
         let input = vec![100i16; 960 * 2]; // one 20 ms stereo frame at 48 kHz
-        let out = resample_linear(&input, 2, 48_000, 44_100);
+        let mut r = SinkResampler::new(48_000, 44_100, 2);
+        let out = r.push(&input);
         assert_eq!(out.len() / 2, 960 * 44_100 / 48_000, "882 frames at 44.1k");
-        // Identity: a 48 kHz mix rate hands the samples through.
-        let same = resample_linear(&input, 2, 48_000, 48_000);
-        assert_eq!(same, input);
+    }
+
+    #[test]
+    fn stateful_resampler_is_seamless_across_20ms_boundaries() {
+        // Feed a 48 kHz stereo ramp as two 20 ms chunks vs one 40 ms chunk into
+        // a 96 kHz resampler (and a 44.1 kHz -> 48 kHz resampler): carrying the
+        // 1-frame tail across write() calls must produce bit-identical output.
+        for (from, to, chunk_frames) in [(48_000u32, 96_000u32, 960usize), (44_100, 48_000, 882)] {
+            let mut full = Vec::with_capacity(chunk_frames * 2 * 2);
+            for i in 0..(chunk_frames * 2) {
+                let l = ((i as f32 * 0.05).sin() * 12_000.0) as i16;
+                let r = ((i as f32 * 0.07).cos() * 12_000.0) as i16;
+                full.push(l);
+                full.push(r);
+            }
+            let mut one_shot = SinkResampler::new(from, to, 2);
+            let expected = one_shot.push(&full);
+
+            let mut chunked = SinkResampler::new(from, to, 2);
+            let split = chunk_frames * 2;
+            let mut actual = chunked.push(&full[..split]);
+            actual.extend_from_slice(&chunked.push(&full[split..]));
+
+            assert_eq!(
+                actual, expected,
+                "chunked resampling {from}->{to} must match continuous stream seamlessly"
+            );
+        }
     }
 }

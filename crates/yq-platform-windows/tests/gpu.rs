@@ -5,6 +5,8 @@
 
 fn assert_send_sync<T: Send + Sync>() {}
 
+mod support;
+
 #[test]
 fn win_texture_is_send_and_sync() {
     assert_send_sync::<yq_platform_windows::texture::WinTexture>();
@@ -34,7 +36,7 @@ fn upload_then_readback_round_trips() {
     let gpu = yq_platform_windows::gpu::pick_render_gpu().unwrap();
     let (none, misc) = (D3D11_BIND_FLAG(0), D3D11_RESOURCE_MISC_FLAG(0));
     let tex = yq_platform_windows::gpu::create_nv12_texture(&gpu.device, w, h, none, misc).unwrap();
-    let data = yq_platform_windows::synth::make_nv12_pattern(w, h, 0);
+    let data = support::synth::make_nv12_pattern(w, h, 0);
     yq_platform_windows::gpu::upload_bytes(&gpu.context, &tex, &data, w as usize).unwrap();
     yq_platform_windows::gpu_wait::gpu_flush_and_wait(&gpu.context).unwrap();
     let back = yq_platform_windows::gpu::readback_bytes(
@@ -51,7 +53,12 @@ fn upload_then_readback_round_trips() {
 #[test]
 #[ignore = "需要桌面会话和显卡"]
 fn gpu_flush_and_wait_actually_waits() {
-    use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_FLAG, D3D11_RESOURCE_MISC_FLAG};
+    use std::mem::size_of;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_BIND_FLAG, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
+        D3D11_RESOURCE_MISC_FLAG,
+    };
+    use windows::core::BOOL;
 
     // 连续做 64 次 4K NV12 纹理之间的拷贝（约 800 MB），然后等。断言两件事：
     // 1) 只量等待本身：64 次拷贝在安静时约需 8-22ms，不可能在 0.5ms 内完成，
@@ -65,6 +72,19 @@ fn gpu_flush_and_wait_actually_waits() {
         yq_platform_windows::gpu::create_nv12_texture(&gpu.device, 3840, 2160, none, misc).unwrap();
     let b =
         yq_platform_windows::gpu::create_nv12_texture(&gpu.device, 3840, 2160, none, misc).unwrap();
+    let mut probe_query = None;
+    unsafe {
+        gpu.device
+            .CreateQuery(
+                &D3D11_QUERY_DESC {
+                    Query: D3D11_QUERY_EVENT,
+                    MiscFlags: 0,
+                },
+                Some(&mut probe_query),
+            )
+            .unwrap();
+    }
+    let probe_query = probe_query.unwrap();
     let t_enqueue = std::time::Instant::now();
     // SAFETY: both textures are valid NV12 resources of the same device.
     for _ in 0..64 {
@@ -72,12 +92,32 @@ fn gpu_flush_and_wait_actually_waits() {
             gpu.context.CopyResource(&b, &a);
         }
     }
+    unsafe {
+        gpu.context.End(&probe_query);
+    }
     let enqueue_ms = t_enqueue.elapsed().as_secs_f64() * 1000.0;
     // Time ONLY the wait: the enqueues have returned, the 64 copies are
     // still queued inside the GPU.
     let t_wait = std::time::Instant::now();
     yq_platform_windows::gpu_wait::gpu_flush_and_wait(&gpu.context).unwrap();
     let wait_ms = t_wait.elapsed().as_secs_f64() * 1000.0;
+    // Immediately after flush_and_wait returns, an event query ended prior to
+    // the wait must already report BOOL(1) (TRUE) on the very first GetData.
+    let mut done = BOOL(0);
+    unsafe {
+        gpu.context
+            .GetData(
+                &probe_query,
+                Some((&mut done as *mut BOOL).cast()),
+                size_of::<BOOL>() as u32,
+                D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+            )
+            .unwrap();
+    }
+    assert!(
+        done.as_bool(),
+        "GetData must read BOOL(1) immediately after flush_and_wait returns"
+    );
     // Five idle waits with nothing pending, spaced 10 ms apart; one desktop
     // stall cannot cover all five, so the minimum reflects the real cost.
     let mut idle_samples = Vec::new();

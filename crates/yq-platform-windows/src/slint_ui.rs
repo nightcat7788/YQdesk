@@ -12,7 +12,6 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -202,15 +201,12 @@ pub trait UiHandle: Send {
     fn shutdown(&self);
 }
 
-/// Control message from the owner thread to the UI thread.
-enum UiControl {
-    Shutdown,
-}
-
 /// A handle to the UI thread spawned by [`spawn_ui_thread`]. The owner
-/// stops it with [`UiThread::shutdown`] + [`UiThread::join`].
+/// stops it with [`UiThread::shutdown`] + [`UiThread::join`]; dropping the
+/// handle also triggers shutdown so timeout/error paths never leak the thread.
 pub struct UiThread {
-    tx: Sender<UiControl>,
+    shutdown_requested: Arc<AtomicBool>,
+    handle_slot: Arc<Mutex<Option<Box<dyn UiHandle>>>>,
     started: Arc<AtomicBool>,
     /// The UI thread's failure message, if it failed (read when `started`
     /// is observed so the real cause reaches the caller).
@@ -259,26 +255,43 @@ impl UiThread {
     /// the event loop. Safe to call more than once; a UI thread that
     /// already exited ignores this.
     pub fn shutdown(&self) {
-        let _ = self.tx.send(UiControl::Shutdown);
+        self.shutdown_requested.store(true, Ordering::SeqCst);
+        let slot = Arc::clone(&self.handle_slot);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(handle) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                handle.shutdown();
+            }
+            let _ = slint::quit_event_loop();
+        });
     }
 
     /// Waits for the UI thread to finish, returning its failure message if
     /// it failed. Sends a shutdown first, so an owner that forgot
     /// [`UiThread::shutdown`] does not hang forever.
-    pub fn join(self) -> Result<(), String> {
+    pub fn join(mut self) -> Result<(), String> {
         self.shutdown();
-        let Self {
-            thread, failure, ..
-        } = self;
-        let Some(thread) = thread else {
+        let Some(thread) = self.thread.take() else {
             return Ok(());
         };
         thread
             .join()
             .map_err(|_| "Slint UI thread panicked".to_string())?;
-        match failure.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        match self
+            .failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
             Some(msg) => Err(msg),
             None => Ok(()),
+        }
+    }
+}
+
+impl Drop for UiThread {
+    fn drop(&mut self) {
+        if self.thread.is_some() {
+            self.shutdown();
         }
     }
 }
@@ -373,7 +386,8 @@ fn spawn_ui_thread_with_present_mode<F>(
 where
     F: FnOnce(&UiGlobals) -> Result<Box<dyn UiHandle>, String> + Send + 'static,
 {
-    let (tx, rx) = channel::<UiControl>();
+    let shutdown_requested = Arc::new(AtomicBool::new(false));
+    let handle_slot: Arc<Mutex<Option<Box<dyn UiHandle>>>> = Arc::new(Mutex::new(None));
     let started = Arc::new(AtomicBool::new(false));
     let failure = Arc::new(Mutex::new(None));
 
@@ -381,6 +395,8 @@ where
     let thread = std::thread::Builder::new()
         .name("slint-ui".to_string())
         .spawn({
+            let shutdown_requested = Arc::clone(&shutdown_requested);
+            let handle_slot = Arc::clone(&handle_slot);
             let started = Arc::clone(&started);
             let failure = Arc::clone(&failure);
             move || {
@@ -404,44 +420,36 @@ where
                         .select()
                         .map_err(|e| format!("BackendSelector::select: {e}"))?;
                     let handle = build(&globals)?;
+                    *handle_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
                     started.store(true, Ordering::SeqCst);
 
-                    // The owner's shutdown requests arrive on the channel; a
-                    // timer on this (the event loop) thread drains them,
-                    // because only this thread may touch the component the
-                    // handle reaches. The handle itself never crosses a
-                    // thread: it lives inside this timer callback, and
-                    // `Timer::start`'s callback has no `Send` bound.
-                    let timer = slint::Timer::default();
-                    timer.start(
-                        slint::TimerMode::Repeated,
-                        Duration::from_millis(50),
-                        move || {
-                            while let Ok(msg) = rx.try_recv() {
-                                match msg {
-                                    UiControl::Shutdown => {
-                                        handle.shutdown();
-                                        let _ = slint::quit_event_loop();
-                                    }
-                                }
-                            }
-                        },
-                    );
+                    if shutdown_requested.load(Ordering::SeqCst) {
+                        if let Some(handle) =
+                            handle_slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                        {
+                            handle.shutdown();
+                        }
+                        return Ok(());
+                    }
 
                     slint::run_event_loop().map_err(|e| format!("run_event_loop: {e}"))?;
+                    if let Some(handle) =
+                        handle_slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                    {
+                        handle.shutdown();
+                    }
                     Ok(())
                 })();
                 if let Err(e) = setup {
                     fail(e);
                 }
-                // The timer stops when dropped, which happens when this
-                // closure returns.
             }
         })
         .map_err(|e| format!("spawn Slint UI thread: {e}"))?;
 
     Ok(UiThread {
-        tx,
+        shutdown_requested,
+        handle_slot,
         started,
         failure,
         thread: Some(thread),

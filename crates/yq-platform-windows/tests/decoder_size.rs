@@ -33,8 +33,10 @@ use yq_platform_windows::gpu::{
     Gpu, create_bgra_texture, pick_render_gpu, readback_bytes, upload_bytes,
 };
 use yq_platform_windows::gpu_wait::gpu_flush_and_wait;
-use yq_platform_windows::imgutil::psnr_db;
-use yq_platform_windows::synth::make_bgra_pattern;
+mod support;
+
+use support::imgutil::psnr_db;
+use support::synth::make_bgra_pattern;
 use yq_platform_windows::texture::WinTexture;
 
 const FRAMES: u32 = 10;

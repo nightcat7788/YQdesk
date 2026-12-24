@@ -40,7 +40,7 @@ use yq_core::platform::{PlatformError, Presenter, VideoTexture};
 
 use crate::color::ColorConverter;
 use crate::gpu::{Gpu, readback_bytes};
-use crate::gpu_wait::gpu_flush_and_wait;
+use crate::gpu_wait::GpuSync;
 use crate::texture::WinTexture;
 
 /// How frames reach wgpu.
@@ -78,6 +78,7 @@ pub struct SlintPresenter {
 
     // D3D11 side (render GPU).
     d3d11_context: ID3D11DeviceContext,
+    d3d11_sync: GpuSync,
     converter: ColorConverter,
 
     // wgpu side.
@@ -167,11 +168,13 @@ impl SlintPresenter {
                 }
             };
 
+        let d3d11_sync = GpuSync::new(&gpu.device)?;
         Ok(Self {
             width,
             height,
             route,
             d3d11_context: gpu.context.clone(),
+            d3d11_sync,
             converter,
             wgpu_device: device,
             wgpu_queue: queue,
@@ -220,7 +223,7 @@ impl Presenter for SlintPresenter {
                 // The Blt must be complete on the GPU before Slint samples
                 // the shared texture (no cross-device fence in phase 1A;
                 // the CPU-side flush is the barrier).
-                gpu_flush_and_wait(&self.d3d11_context)?;
+                self.d3d11_sync.flush_and_wait(&self.d3d11_context)?;
                 let imported = &self
                     .imported
                     .as_ref()

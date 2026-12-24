@@ -21,7 +21,9 @@ use yq_platform_windows::dpi::enable_per_monitor_v2;
 use yq_platform_windows::gpu::{Gpu, create_nv12_texture, pick_render_gpu, upload_bytes};
 use yq_platform_windows::present::{ImportRoute, SlintPresenter};
 use yq_platform_windows::slint_ui::{UiHandle, VideoView, request_redraw_now};
-use yq_platform_windows::synth::make_nv12_pattern;
+mod support;
+
+use support::synth::make_nv12_pattern;
 use yq_platform_windows::texture::WinTexture;
 
 slint::slint! {

@@ -19,7 +19,9 @@ use yq_platform_windows::gpu::{
     create_bgra_texture, pick_render_gpu, readback_bytes, upload_bytes,
 };
 use yq_platform_windows::gpu_wait::gpu_flush_and_wait;
-use yq_platform_windows::synth::make_bgra_pattern;
+mod support;
+
+use support::synth::make_bgra_pattern;
 use yq_platform_windows::texture::WinTexture;
 
 #[test]
@@ -59,10 +61,7 @@ fn encode_decode_round_trip_quality_is_reasonable() {
     let mut psnrs = Vec::new();
     let psnr_of = |tex: &VideoTexture, psnrs: &mut Vec<f64>| {
         let nv12 = WinTexture::from_video(tex).unwrap();
-        psnrs.push(yq_platform_windows::imgutil::psnr_db(
-            &original,
-            &to_bgra(nv12),
-        ));
+        psnrs.push(support::imgutil::psnr_db(&original, &to_bgra(nv12)));
     };
     for i in 0..n {
         let capture_ns = monotonic_ns();

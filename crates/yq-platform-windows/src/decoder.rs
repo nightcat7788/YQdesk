@@ -43,6 +43,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::mem::ManuallyDrop;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::VARIANT_BOOL;
@@ -51,35 +52,33 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
-use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
-};
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFDXGIBuffer, IMFDXGIDeviceManager,
     IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, METransformDrainComplete,
-    METransformHaveOutput, METransformNeedInput, MF_E_BUFFERTOOSMALL,
-    MF_E_DXGI_VIDEO_DEVICE_LOCKED, MF_E_NO_EVENTS_AVAILABLE, MF_E_NO_MORE_TYPES, MF_E_NOTACCEPTING,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_E_TRANSFORM_TYPE_NOT_SET,
-    MF_E_VIDEO_DEVICE_LOCKED, MF_EVENT_FLAG_NO_WAIT, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE,
-    MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MFCreateAttributes,
-    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFMediaType_Video, MFSampleExtension_CleanPoint, MFT_CATEGORY_VIDEO_DECODER,
-    MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_ALL, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    METransformHaveOutput, METransformNeedInput, MF_E_BUFFERTOOSMALL, MF_E_NO_EVENTS_AVAILABLE,
+    MF_E_NO_MORE_TYPES, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_E_TRANSFORM_TYPE_NOT_SET, MF_EVENT_FLAG_NO_WAIT,
+    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC,
+    MF_TRANSFORM_ASYNC_UNLOCK, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
+    MFSampleExtension_CleanPoint, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ALL,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnum2, MFTEnumEx,
-    MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_NV12,
     MFVideoInterlace_Progressive,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4};
-use windows::core::{GUID, Interface, PWSTR};
+use windows::core::{GUID, Interface};
 
 use crate::encoder::{ensure_mta, init_mf};
 use crate::gpu::{Gpu, create_nv12_texture};
-use crate::gpu_wait::gpu_flush_and_wait;
+use crate::gpu_wait::GpuSync;
+use crate::mf_common::{
+    coded_subtype, enumerate_hardware_mfts_on_adapter, friendly_name, map_mf_err, pack_two32,
+};
 use crate::texture::WinTexture;
 use yq_core::platform::{CodedFrame, Decoder, PlatformError, VideoTexture};
 use yq_core::protocol::Codec;
@@ -94,35 +93,6 @@ const DECODER_WAIT_POLL: Duration = Duration::from_micros(200);
 /// 2 ms after its input, so without this wait every such frame would only
 /// surface one call later.
 const OUTPUT_WAIT: Duration = Duration::from_secs(2);
-
-/// Maps a Windows error onto [`PlatformError`]: a lost GPU device (TDR,
-/// desktop switch, driver reset) is [`PlatformError::SessionUnavailable`],
-/// everything else is [`PlatformError::Other`].
-fn map_mf_err(context: &str, err: windows::core::Error) -> PlatformError {
-    if is_device_lost(err.code()) {
-        PlatformError::SessionUnavailable(format!("{context}: {err}"))
-    } else {
-        PlatformError::Other(format!("{context}: {err}"))
-    }
-}
-
-fn is_device_lost(code: windows::core::HRESULT) -> bool {
-    code == DXGI_ERROR_DEVICE_REMOVED
-        || code == DXGI_ERROR_DEVICE_HUNG
-        || code == DXGI_ERROR_DEVICE_RESET
-        || code == MF_E_VIDEO_DEVICE_LOCKED
-        || code == MF_E_DXGI_VIDEO_DEVICE_LOCKED
-}
-
-/// The compressed elementary-stream GUID a decoder MFT takes as input for
-/// `codec` (the encoder's `output_subtype`, mirrored locally).
-fn coded_subtype(codec: Codec) -> GUID {
-    match codec {
-        Codec::H264 => MFVideoFormat_H264,
-        Codec::Hevc => MFVideoFormat_HEVC,
-        Codec::Av1 => MFVideoFormat_AV1,
-    }
-}
 
 /// Same best-effort boolean codec-API knob as the encoder uses for
 /// low-latency mode; unsupported knobs log a warning instead of failing.
@@ -161,29 +131,73 @@ fn codec_set_bool(api: &ICodecAPI, guid: &GUID, value: bool, what: &str) {
     }
 }
 
+/// Maximum free NV12 textures retained by the decoder's reference-safe output
+/// pool so steady-state decoding reuses GPU surfaces without overwriting any
+/// surface still held downstream.
+const DECODER_OUT_POOL_SIZE: usize = 4;
+
+struct DecoderOutPool {
+    width: u32,
+    height: u32,
+    free: Vec<ID3D11Texture2D>,
+}
+
+/// Keepalive guard attached to each pooled [`WinTexture`] handed out by
+/// [`MfDecoder`]. Returns the texture to the pool's free list on drop only
+/// when the pool's active dimensions still match and capacity allows;
+/// otherwise releases the texture cleanly.
+struct DecoderOutGuard {
+    texture: Option<ID3D11Texture2D>,
+    width: u32,
+    height: u32,
+    pool: Arc<Mutex<DecoderOutPool>>,
+}
+
+impl Drop for DecoderOutGuard {
+    fn drop(&mut self) {
+        let Some(tex) = self.texture.take() else {
+            return;
+        };
+        if let Ok(mut inner) = self.pool.lock()
+            && inner.width == self.width
+            && inner.height == self.height
+            && inner.free.len() < DECODER_OUT_POOL_SIZE
+        {
+            inner.free.push(tex);
+        }
+    }
+}
+
 pub struct MfDecoder {
     transform: IMFTransform,
     events: Option<IMFMediaEventGenerator>,
     async_mft: bool,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    sync: GpuSync,
     width: u32,
     height: u32,
     /// Size the MFT actually decodes into (from the negotiated output
     /// type's `MF_MT_FRAME_SIZE`; drivers decode into 16-aligned heights,
     /// e.g. 1920x1088 for 1080p).
     output_size: (u32, u32),
-    // Held (not read) to keep the D3D device manager and the negotiated
-    // output media type alive for the decoder's lifetime.
+    /// Reusable sync-MFT scratch surface sized to `output_size`.
+    client_surface: Option<(u32, u32, ID3D11Texture2D)>,
+    /// Reference-safe free-list of caller-owned NV12 output textures sized to
+    /// `(width, height)`. Textures are checked out via [`WinTexture::with_keepalive`]
+    /// and returned on drop; if all pooled surfaces are still held downstream,
+    /// a fresh overflow texture is allocated so live GPU surfaces are never
+    /// overwritten in place.
+    out_pool: Arc<Mutex<DecoderOutPool>>,
+    // Held (not read) to keep the D3D device manager alive for the decoder's lifetime.
     #[allow(dead_code)]
     device_manager: IMFDXGIDeviceManager,
-    #[allow(dead_code)]
     output_type: IMFMediaType,
     frame_ticks: i64,
     sample_time: i64,
     /// Output textures already copied out of the MFT but not yet returned to
     /// the caller; served before new output so none is ever lost.
-    pending: VecDeque<ID3D11Texture2D>,
+    pending: VecDeque<WinTexture>,
     need_input: bool,
     have_output: bool,
     drain_complete: bool,
@@ -204,14 +218,13 @@ impl MfDecoder {
     /// parameter).
     pub fn new(gpu: &Gpu, codec: Codec, width: u16, height: u16) -> Result<Self, PlatformError> {
         init_mf();
-        let mut matches = decoder_candidates(gpu, codec)?;
-        let Some(activate) = matches.pop() else {
+        let matches = decoder_candidates(gpu, codec)?;
+        let Some(activate) = matches.into_iter().next() else {
             return Err(PlatformError::Unsupported(format!(
                 "no {codec:?} decoder MFT found for the render GPU (adapter \
                  hardware list and inbox/Store decoder list are both empty)"
             )));
         };
-        drop(matches);
         let (w, h) = (u32::from(width), u32::from(height));
         unsafe {
             let transform: IMFTransform = activate
@@ -335,9 +348,16 @@ impl MfDecoder {
                 async_mft,
                 device: gpu.device.clone(),
                 context: gpu.context.clone(),
+                sync: GpuSync::new(&gpu.device)?,
                 width: w,
                 height: h,
                 output_size,
+                client_surface: None,
+                out_pool: Arc::new(Mutex::new(DecoderOutPool {
+                    width: w,
+                    height: h,
+                    free: Vec::with_capacity(DECODER_OUT_POOL_SIZE),
+                })),
                 device_manager,
                 transform,
                 output_type,
@@ -362,7 +382,7 @@ impl MfDecoder {
         &mut self,
         data: &[u8],
         keyframe: bool,
-    ) -> Result<Option<ID3D11Texture2D>, PlatformError> {
+    ) -> Result<Option<WinTexture>, PlatformError> {
         if self.async_mft {
             self.decode_async(data, keyframe)
         } else {
@@ -376,10 +396,10 @@ impl MfDecoder {
         &mut self,
         data: &[u8],
         keyframe: bool,
-    ) -> Result<Option<ID3D11Texture2D>, PlatformError> {
+    ) -> Result<Option<WinTexture>, PlatformError> {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            self.pump_events();
+            self.pump_events()?;
             if self.need_input {
                 break;
             }
@@ -404,7 +424,7 @@ impl MfDecoder {
         self.submit_bytes(data, keyframe)?;
 
         // Grab output that has become ready in the meantime.
-        self.pump_events();
+        self.pump_events()?;
         if self.have_output {
             self.have_output = false;
             if let Some(tex) = self.take_output()? {
@@ -421,7 +441,7 @@ impl MfDecoder {
         &mut self,
         data: &[u8],
         keyframe: bool,
-    ) -> Result<Option<ID3D11Texture2D>, PlatformError> {
+    ) -> Result<Option<WinTexture>, PlatformError> {
         if let Some(tex) = self.take_output()? {
             self.pending.push_back(tex);
         }
@@ -457,13 +477,13 @@ impl MfDecoder {
     /// would otherwise only surface at the next call, one full frame
     /// interval later. Returns `None` on timeout or once the MFT reports
     /// `METransformDrainComplete` with nothing left to pull.
-    fn wait_output(&mut self, timeout: Duration) -> Result<Option<ID3D11Texture2D>, PlatformError> {
+    fn wait_output(&mut self, timeout: Duration) -> Result<Option<WinTexture>, PlatformError> {
         if let Some(tex) = self.pending.pop_front() {
             return Ok(Some(tex));
         }
         let deadline = Instant::now() + timeout;
         loop {
-            self.pump_events();
+            self.pump_events()?;
             if self.have_output {
                 self.have_output = false;
                 match self.take_output()? {
@@ -497,15 +517,12 @@ impl MfDecoder {
     pub fn drain(&mut self, timeout: Duration) -> Result<Option<VideoTexture>, PlatformError> {
         ensure_mta();
         let tex = self.drain_internal(timeout)?;
-        Ok(tex.map(|tex| WinTexture::new(tex).as_video_texture()))
+        Ok(tex.map(|tex| tex.as_video_texture()))
     }
 
-    /// [`MfDecoder::drain`] on the raw texture level (the wrap into a
+    /// [`MfDecoder::drain`] on the [`WinTexture`] level (the wrap into a
     /// [`VideoTexture`] happens at the trait boundary).
-    fn drain_internal(
-        &mut self,
-        timeout: Duration,
-    ) -> Result<Option<ID3D11Texture2D>, PlatformError> {
+    fn drain_internal(&mut self, timeout: Duration) -> Result<Option<WinTexture>, PlatformError> {
         if let Some(tex) = self.pending.pop_front() {
             return Ok(Some(tex));
         }
@@ -531,10 +548,10 @@ impl MfDecoder {
 
     /// Async-MFT drain: pull output until `METransformDrainComplete` or
     /// timeout (the drain command itself is sent by [`MfDecoder::drain`]).
-    fn drain_async(&mut self, timeout: Duration) -> Result<Option<ID3D11Texture2D>, PlatformError> {
+    fn drain_async(&mut self, timeout: Duration) -> Result<Option<WinTexture>, PlatformError> {
         let deadline = Instant::now() + timeout;
         loop {
-            self.pump_events();
+            self.pump_events()?;
             if self.have_output {
                 self.have_output = false;
                 return self.take_output();
@@ -569,21 +586,41 @@ impl MfDecoder {
         data: &[u8],
         keyframe: bool,
     ) -> Result<IMFSample, PlatformError> {
+        let len_u32 = u32::try_from(data.len()).map_err(|_| {
+            PlatformError::Other(format!(
+                "decoder input frame length {} exceeds u32",
+                data.len()
+            ))
+        })?;
         unsafe {
-            let buffer = MFCreateMemoryBuffer(data.len() as u32)
-                .map_err(|e| map_mf_err("MFCreateMemoryBuffer", e))?;
-            let mut ptr = std::ptr::null_mut::<u8>();
-            let mut max_len = 0u32;
-            let mut cur_len = 0u32;
+            let buffer =
+                MFCreateMemoryBuffer(len_u32).map_err(|e| map_mf_err("MFCreateMemoryBuffer", e))?;
+            if !data.is_empty() {
+                let mut ptr = std::ptr::null_mut::<u8>();
+                let mut max_len = 0u32;
+                let mut cur_len = 0u32;
+                buffer
+                    .Lock(&mut ptr, Some(&mut max_len), Some(&mut cur_len))
+                    .map_err(|e| map_mf_err("IMFMediaBuffer::Lock", e))?;
+                let copy_res = if ptr.is_null() || (max_len as usize) < data.len() {
+                    Err(PlatformError::Other(format!(
+                        "IMFMediaBuffer::Lock returned invalid buffer \
+                         (ptr_null={}, max_len={max_len}, needed={})",
+                        ptr.is_null(),
+                        data.len()
+                    )))
+                } else {
+                    std::slice::from_raw_parts_mut(ptr, data.len()).copy_from_slice(data);
+                    Ok(())
+                };
+                let unlock_res = buffer
+                    .Unlock()
+                    .map_err(|e| map_mf_err("IMFMediaBuffer::Unlock", e));
+                copy_res?;
+                unlock_res?;
+            }
             buffer
-                .Lock(&mut ptr, Some(&mut max_len), Some(&mut cur_len))
-                .map_err(|e| map_mf_err("IMFMediaBuffer::Lock", e))?;
-            std::slice::from_raw_parts_mut(ptr, data.len()).copy_from_slice(data);
-            buffer
-                .Unlock()
-                .map_err(|e| map_mf_err("IMFMediaBuffer::Unlock", e))?;
-            buffer
-                .SetCurrentLength(data.len() as u32)
+                .SetCurrentLength(len_u32)
                 .map_err(|e| map_mf_err("SetCurrentLength", e))?;
             let sample = MFCreateSample().map_err(|e| map_mf_err("MFCreateSample", e))?;
             sample
@@ -604,10 +641,11 @@ impl MfDecoder {
     }
 
     /// Consumes all currently queued media events, setting the per-event
-    /// readiness flags the submit/drain loops act on.
-    fn pump_events(&mut self) {
+    /// readiness flags the submit/drain loops act on. Fatal `GetEvent` errors
+    /// propagate via [`map_mf_err`] instead of spinning until timeout.
+    fn pump_events(&mut self) -> Result<(), PlatformError> {
         let Some(events) = &self.events else {
-            return;
+            return Ok(());
         };
         unsafe {
             loop {
@@ -623,10 +661,11 @@ impl MfDecoder {
                         }
                     }
                     Err(err) if err.code() == MF_E_NO_EVENTS_AVAILABLE => break,
-                    Err(_) => break,
+                    Err(err) => return Err(map_mf_err("GetEvent", err)),
                 }
             }
         }
+        Ok(())
     }
 
     /// Runs one `ProcessOutput` with whichever output-sample strategy the
@@ -636,7 +675,7 @@ impl MfDecoder {
     /// allocates one. The first `ProcessOutput` of a stream returns
     /// `MF_E_TRANSFORM_STREAM_CHANGE`; that is handled by taking the MFT's
     /// offered output type and retrying.
-    fn take_output(&mut self) -> Result<Option<ID3D11Texture2D>, PlatformError> {
+    fn take_output(&mut self) -> Result<Option<WinTexture>, PlatformError> {
         if self.mft_provides_output_samples {
             self.take_output_provided()
         } else {
@@ -645,34 +684,43 @@ impl MfDecoder {
     }
 
     /// `ProcessOutput` against an MFT-provided output sample.
-    fn take_output_provided(&mut self) -> Result<Option<ID3D11Texture2D>, PlatformError> {
+    fn take_output_provided(&mut self) -> Result<Option<WinTexture>, PlatformError> {
         unsafe {
             let mut retries = 0u32;
-            let buffers = loop {
+            let mut buffers = loop {
                 let mut buffers = [MFT_OUTPUT_DATA_BUFFER::default()];
                 let mut status = 0u32;
-                match self.transform.ProcessOutput(0, &mut buffers, &mut status) {
+                let res = self.transform.ProcessOutput(0, &mut buffers, &mut status);
+                match res {
                     Ok(()) => break buffers,
-                    Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
-                    Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE && retries < 4 => {
-                        retries += 1;
-                        self.renegotiate_output_type()?;
-                        self.pump_events();
-                        if !self.have_output {
+                    Err(err) => {
+                        // Release any COM sample populated on error before returning/retrying.
+                        let _ = ManuallyDrop::take(&mut buffers[0].pSample);
+                        if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT {
                             return Ok(None);
                         }
-                        self.have_output = false;
+                        if err.code() == MF_E_TRANSFORM_STREAM_CHANGE && retries < 4 {
+                            retries += 1;
+                            self.renegotiate_output_type()?;
+                            self.pump_events()?;
+                            if !self.have_output {
+                                return Ok(None);
+                            }
+                            self.have_output = false;
+                            continue;
+                        }
+                        return Err(map_mf_err("ProcessOutput", err));
                     }
-                    Err(err) => return Err(map_mf_err("ProcessOutput", err)),
                 }
             };
+            let sample = ManuallyDrop::take(&mut buffers[0].pSample);
             if buffers[0].dwStatus & MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE.0 as u32 != 0 {
+                drop(sample);
                 return Err(PlatformError::Other(
                     "decoder changed its output type mid-stream".into(),
                 ));
             }
-            let [output] = buffers;
-            let sample: IMFSample = ManuallyDrop::into_inner(output.pSample).ok_or_else(|| {
+            let sample = sample.ok_or_else(|| {
                 PlatformError::Other("ProcessOutput returned no output sample".into())
             })?;
             self.copy_out(&sample)
@@ -682,18 +730,27 @@ impl MfDecoder {
     /// Sync-MFT `ProcessOutput`: the MFT expects the client to allocate the
     /// output sample, which is a freshly created NV12 texture (sized to the
     /// negotiated output size) wrapped in an `MFCreateDXGISurfaceBuffer`.
-    fn take_output_client(&mut self) -> Result<Option<ID3D11Texture2D>, PlatformError> {
+    fn take_output_client(&mut self) -> Result<Option<WinTexture>, PlatformError> {
         let mut retries = 0u32;
         loop {
             let (w, h) = self.output_size;
-            let surface = create_nv12_texture(
-                &self.device,
-                w,
-                h,
-                D3D11_BIND_DECODER,
-                D3D11_RESOURCE_MISC_FLAG(0),
-            )
-            .map_err(|e| PlatformError::Other(format!("create decoder output surface: {e}")))?;
+            let surface = match &self.client_surface {
+                Some((cw, ch, tex)) if *cw == w && *ch == h => tex.clone(),
+                _ => {
+                    let fresh = create_nv12_texture(
+                        &self.device,
+                        w,
+                        h,
+                        D3D11_BIND_DECODER,
+                        D3D11_RESOURCE_MISC_FLAG(0),
+                    )
+                    .map_err(|e| {
+                        PlatformError::Other(format!("create decoder output surface: {e}"))
+                    })?;
+                    self.client_surface = Some((w, h, fresh.clone()));
+                    fresh
+                }
+            };
             let (outcome, dw_status) = unsafe {
                 let buffer = MFCreateDXGISurfaceBuffer(
                     &<ID3D11Texture2D as Interface>::IID,
@@ -747,7 +804,7 @@ impl MfDecoder {
     }
 
     /// Pulls the decoded texture out of an MFT-provided output sample.
-    fn copy_out(&mut self, sample: &IMFSample) -> Result<Option<ID3D11Texture2D>, PlatformError> {
+    fn copy_out(&mut self, sample: &IMFSample) -> Result<Option<WinTexture>, PlatformError> {
         let contiguous = unsafe {
             sample
                 .ConvertToContiguousBuffer()
@@ -771,19 +828,17 @@ impl MfDecoder {
         self.copy_out_texture(&decoded, subresource)
     }
 
-    /// Copies one decoded subresource into a fresh caller-owned NV12 texture
-    /// (cropped to the stream's visible size - `width`/`height`, which
+    /// Copies one decoded subresource into a reference-safe caller-owned NV12
+    /// texture (cropped to the stream's visible size - `width`/`height`, which
     /// follow the renegotiated output type - in case the driver decoded
     /// into an aligned, e.g. 1088-high, surface), waits for the copy, and
-    /// hands out only that copy. The "smaller than configured" guard below
-    /// is now unreachable in consistent state (both sizes come from the
-    /// same negotiated type) and kept only against a driver reporting a
-    /// surface smaller than its own type.
+    /// hands out a [`WinTexture`] whose drop guard returns the surface to the
+    /// free pool only after every downstream reference has been dropped.
     fn copy_out_texture(
         &mut self,
         decoded: &ID3D11Texture2D,
         subresource: u32,
-    ) -> Result<Option<ID3D11Texture2D>, PlatformError> {
+    ) -> Result<Option<WinTexture>, PlatformError> {
         unsafe {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             decoded.GetDesc(&mut desc);
@@ -799,14 +854,26 @@ impl MfDecoder {
                     desc.Width, desc.Height, self.width, self.height
                 )));
             }
-            let owned = create_nv12_texture(
-                &self.device,
-                self.width,
-                self.height,
-                D3D11_BIND_FLAG(0),
-                D3D11_RESOURCE_MISC_FLAG(0),
-            )
-            .map_err(|e| PlatformError::Other(format!("create owned NV12 texture: {e}")))?;
+            let pooled = {
+                let mut inner = self.out_pool.lock().unwrap_or_else(|e| e.into_inner());
+                if inner.width != self.width || inner.height != self.height {
+                    inner.width = self.width;
+                    inner.height = self.height;
+                    inner.free.clear();
+                }
+                inner.free.pop()
+            };
+            let owned = match pooled {
+                Some(tex) => tex,
+                None => create_nv12_texture(
+                    &self.device,
+                    self.width,
+                    self.height,
+                    D3D11_BIND_FLAG(0),
+                    D3D11_RESOURCE_MISC_FLAG(0),
+                )
+                .map_err(|e| PlatformError::Other(format!("create owned NV12 texture: {e}")))?,
+            };
             let box_ = D3D11_BOX {
                 left: 0,
                 top: 0,
@@ -827,8 +894,14 @@ impl MfDecoder {
             );
             // The texture is handed out as finished GPU work, so wait for
             // the copy before returning it.
-            gpu_flush_and_wait(&self.context)?;
-            Ok(Some(owned))
+            self.sync.flush_and_wait(&self.context)?;
+            let guard = DecoderOutGuard {
+                texture: Some(owned.clone()),
+                width: self.width,
+                height: self.height,
+                pool: Arc::clone(&self.out_pool),
+            };
+            Ok(Some(WinTexture::with_keepalive(owned, guard)))
         }
     }
 
@@ -844,10 +917,13 @@ impl MfDecoder {
     /// for (the start-up diagnostic's D1/D2).
     fn renegotiate_output_type(&mut self) -> Result<(), PlatformError> {
         unsafe {
-            let new_type = self
-                .transform
-                .GetOutputAvailableType(0, 0)
-                .map_err(|e| map_mf_err("GetOutputAvailableType (renegotiate)", e))?;
+            let new_type = find_nv12_output(&self.transform)
+                .map_err(|e| map_mf_err("GetOutputAvailableType (renegotiate)", e))?
+                .ok_or_else(|| {
+                    PlatformError::Unsupported(
+                        "decoder offers no NV12 output after stream change".into(),
+                    )
+                })?;
             self.transform
                 .SetOutputType(0, &new_type, 0)
                 .map_err(|e| map_mf_err("SetOutputType (renegotiate)", e))?;
@@ -908,7 +984,7 @@ impl Decoder for MfDecoder {
             // trait contract and the caller collects the frame later.
             None => self.wait_output(OUTPUT_WAIT)?,
         };
-        Ok(ready.map(|tex| WinTexture::new(tex).as_video_texture()))
+        Ok(ready.map(|tex| tex.as_video_texture()))
     }
 }
 
@@ -1062,10 +1138,6 @@ fn find_nv12_output(transform: &IMFTransform) -> windows::core::Result<Option<IM
     Ok(None)
 }
 
-fn pack_two32(high: u32, low: u32) -> u64 {
-    ((high as u64) << 32) | low as u64
-}
-
 /// Every decoder MFT of `codec` usable on the render GPU: hardware MFTs
 /// registered for the render GPU's adapter first (they run on their own
 /// silicon), then the D3D11-aware inbox/Store decoders (`MFT_ENUM_FLAG_ALL`
@@ -1081,7 +1153,7 @@ fn decoder_candidates(gpu: &Gpu, codec: Codec) -> Result<Vec<IMFActivate>, Platf
     ];
     for list in lists {
         for activate in list {
-            let name = friendly_name(&activate);
+            let name = friendly_name(&activate, "unknown hardware decoder");
             if seen_names.insert(name) {
                 out.push(activate);
             }
@@ -1142,81 +1214,14 @@ fn enum_all_decoders(codec: Codec) -> Result<Vec<IMFActivate>, PlatformError> {
 
 /// Enumerates hardware decoder MFTs of one codec on the render GPU's adapter
 /// (the OS filters by the `MFT_ENUM_ADAPTER_LUID` blob attribute handed to
-/// `MFTEnum2`). The adapter attribute blob is exactly 8 bytes (the LUID) on
-/// current Windows builds; anything else fails with
-/// ERROR_INSUFFICIENT_BUFFER. (Mirrors the encoder's enumeration.)
+/// `MFTEnum2`).
 fn enumerate_hardware_decoders(gpu: &Gpu, codec: Codec) -> Result<Vec<IMFActivate>, PlatformError> {
-    let input_type = MFT_REGISTER_TYPE_INFO {
-        guidMajorType: MFMediaType_Video,
-        guidSubtype: coded_subtype(codec),
-    };
-    let output_type = MFT_REGISTER_TYPE_INFO {
-        guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_NV12,
-    };
-    let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
-    let mut attrs = None;
-    unsafe {
-        MFCreateAttributes(&mut attrs, 1).map_err(|e| map_mf_err("MFCreateAttributes", e))?;
-    }
-    let attrs = attrs.ok_or_else(|| {
-        PlatformError::Other("MFCreateAttributes produced no attribute store".into())
-    })?;
-    let mut luid_blob = [0u8; 8];
-    luid_blob[0..4].copy_from_slice(&gpu.adapter.AdapterLuid.LowPart.to_le_bytes());
-    luid_blob[4..8].copy_from_slice(&gpu.adapter.AdapterLuid.HighPart.to_le_bytes());
-    unsafe {
-        attrs
-            .SetBlob(&MFT_ENUM_ADAPTER_LUID, &luid_blob)
-            .map_err(|e| map_mf_err("set MFT_ENUM_ADAPTER_LUID", e))?;
-    }
-    let mut count = 0u32;
-    // MFTEnum2 allocates the activation array itself (CoTaskMemAlloc); the
-    // caller takes the references and frees the array with CoTaskMemFree.
-    let mut activations: *mut Option<IMFActivate> = std::ptr::null_mut();
-    unsafe {
-        MFTEnum2(
-            MFT_CATEGORY_VIDEO_DECODER,
-            flags,
-            Some(&input_type),
-            Some(&output_type),
-            Some(&attrs),
-            &mut activations,
-            &mut count,
-        )
-        .map_err(|e| map_mf_err("MFTEnum2", e))?;
-        if count == 0 || activations.is_null() {
-            return Ok(Vec::new());
-        }
-        let slice = std::slice::from_raw_parts(activations, count as usize);
-        // MFTEnum2 hands out each IMFActivate already AddRef'd for the caller:
-        // transfer that reference out of the array (ptr::read) instead of
-        // cloning it, which would leak the reference held by the array slot
-        // (CoTaskMemFree below frees only the array memory, not the COM refs).
-        let out: Vec<IMFActivate> = slice
-            .iter()
-            .filter_map(|slot| std::ptr::read(slot))
-            .collect();
-        CoTaskMemFree(Some(activations.cast()));
-        Ok(out)
-    }
-}
-
-fn friendly_name(activation: &IMFActivate) -> String {
-    unsafe {
-        let mut pwstr = PWSTR::null();
-        let mut len = 0u32;
-        if activation
-            .GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut pwstr, &mut len)
-            .is_err()
-        {
-            return "unknown hardware decoder".to_string();
-        }
-        let chars = (len as usize).saturating_sub(1).min(512);
-        let name = String::from_utf16_lossy(std::slice::from_raw_parts(pwstr.0, chars));
-        CoTaskMemFree(Some(pwstr.0.cast()));
-        name
-    }
+    enumerate_hardware_mfts_on_adapter(
+        gpu,
+        MFT_CATEGORY_VIDEO_DECODER,
+        coded_subtype(codec),
+        MFVideoFormat_NV12,
+    )
 }
 
 #[cfg(test)]
@@ -1240,9 +1245,15 @@ impl MfDecoder {
 
 #[cfg(test)]
 mod tests {
-    use super::{MfDecoder, visible_size};
+    use super::{DecoderOutGuard, MfDecoder, visible_size};
     use yq_core::platform::PlatformError;
     use yq_core::protocol::Codec;
+
+    #[test]
+    fn decoder_out_guard_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<DecoderOutGuard>();
+    }
 
     #[test]
     fn missing_hevc_decoder_is_a_typed_unsupported_error() {

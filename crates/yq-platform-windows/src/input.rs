@@ -748,19 +748,6 @@ impl SendInputInjector {
         }
     }
 
-    /// The rectangle arm: absolute events map through [`map_absolute`] and
-    /// [`normalize_desktop`] and flag the move `MOUSEEVENTF_ABSOLUTE |
-    /// MOUSEEVENTF_VIRTUALDESK`. An injector built without a rectangle
-    /// (`new`) is today's primary-monitor behavior, byte for byte.
-    pub fn with_display(display: DisplayRect, desktop: DisplayRect) -> Self {
-        let map = DisplayMap::default();
-        map.set(display, desktop);
-        Self {
-            pressed: Pressed::default(),
-            display: map,
-        }
-    }
-
     /// Builds the injector on a mapping cell the caller keeps: the app's
     /// display-switch path holds the same cell and replaces its contents
     /// on a switch, so the mapping follows the chosen display without
@@ -839,8 +826,10 @@ pub struct InjectedInputFilter {
 }
 
 impl InjectedInputFilter {
-    /// Installs the filter on `hwnd`. Call it on the window's thread.
-    pub fn install(hwnd: HWND) -> Result<Self, PlatformError> {
+    /// Installs the filter on raw Win32 window handle `hwnd_raw` (`isize`
+    /// from `RawWindowHandle::Win32`). Call it on the window's thread.
+    pub fn install(hwnd_raw: isize) -> Result<Self, PlatformError> {
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
         // SAFETY: the caller runs this on the window's thread and passes a
         // live window it owns.
         let installed =
@@ -870,21 +859,6 @@ impl Drop for InjectedInputFilter {
             );
         }
     }
-}
-
-/// The stream window's `HWND`, once winit has created the window.
-pub fn stream_hwnd(window: &slint::Window) -> Option<HWND> {
-    use slint::winit_030::WinitWindowAccessor;
-    use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    window
-        .with_winit_window(|winit_window: &slint::winit_030::winit::window::Window| {
-            let handle = winit_window.window_handle().ok()?;
-            match handle.as_raw() {
-                RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut core::ffi::c_void)),
-                _ => None,
-            }
-        })
-        .flatten()
 }
 
 #[cfg(test)]

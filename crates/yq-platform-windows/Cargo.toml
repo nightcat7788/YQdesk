@@ -4,6 +4,11 @@ version = "0.1.0"
 edition.workspace = true
 publish = false
 
+[features]
+# Offline synthetic capture & media constructors used only by benchmarks and
+# integration tests (kept out of the shipping desktop app binary).
+testutil = []
+
 [dependencies]
 # 2C：计划文件结构给本 crate 的 yq-core 依赖带 `opus` 特性（Task 7 在分支上
 # 时特性还不存在；Task 8 随应用接线一并补上，与 yq-app-desktop 的行相同）。
@@ -11,51 +16,28 @@ yq-core = { workspace = true, features = ["opus"] }
 # `dpapi.rs` implements `SecretStore`, which hands over `iroh::SecretKey`
 # keys, and `yq-core` does not re-export iroh.
 iroh.workspace = true
-# `Win32_UI_HiDpi` is only needed here (the per-monitor DPI awareness call
-# in `dpi.rs`); the rest of the features come from the workspace table.
+# Features beyond the workspace `windows` table.
 windows = { workspace = true, features = [
     "Win32_UI_HiDpi",
-    # `input.rs`: `SendInput` and the `INPUT`/`KEYBDINPUT`/`MOUSEINPUT` family.
-    "Win32_UI_Input_KeyboardAndMouse",
-    # `input.rs`: `SetWindowSubclass`/`RemoveWindowSubclass`/`DefSubclassProc`,
-    # the window filter's subclass layer.
-    "Win32_UI_Shell",
-    # `clipboard.rs`: opening the clipboard and moving `CF_UNICODETEXT` text
-    # in and out of it.
-    "Win32_System_DataExchange",
-    # `clipboard.rs`: the movable global blocks a clipboard entry travels in.
-    "Win32_System_Memory",
-    # `dpapi.rs`: `CryptProtectData`/`CryptUnprotectData` guard the node key.
-    "Win32_Security_Cryptography",
-    # `audio_capture.rs`/`audio_playback.rs`/`audio_mute.rs`: the WASAPI
-    # clients, capture/render buffers and the device enumerator.
+    "Win32_UI_Shell_Common",
     "Win32_Media_Audio",
-    # `audio_mute.rs`: `IAudioEndpointVolume` lives in the `Endpoints`
-    # submodule, behind its own feature.
     "Win32_Media_Audio_Endpoints",
-    # Plan 2C's display lane (Task 9/10) enumerates adapters and outputs
-    # through `Win32::Devices::Display`.
     "Win32_Devices_Display",
-    # `audio_capture.rs`/`audio_playback.rs`/`audio_mute.rs`:
-    # `IMMDevice::Activate` takes a `PROPVARIANT` parameter.
     "Win32_System_Com_StructuredStorage",
-    # `input.rs`: `GetSystemMetrics` and the `SM_*VIRTUALSCREEN` constants —
-    # the system's virtual-desktop bounds the VIRTUALDESK mapping normalizes
-    # over (Task 10's review SF-1 / ruling R-2C-9). The module's WM_* imports
-    # had this feature only transitively; naming it here is the house rule.
-    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Power",
 ] }
 windows-d3d12.workspace = true
 slint.workspace = true
 # Only for `wgpu::set_present_mode` (the vendored copy Slint renders with).
 i-slint-renderer-femtovg.workspace = true
 pollster.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 # `testutil` supplies connected_pair/settle_clock/FakePresenter to the
 # in-process loop test; tokio runs the pipelines' runtime.
 yq-core = { workspace = true, features = ["testutil"] }
-tokio.workspace = true
+yq-platform-windows = { path = ".", features = ["testutil"] }
 # `dpapi.rs`'s unit tests use a temporary directory for the key file.
 tempfile.workspace = true

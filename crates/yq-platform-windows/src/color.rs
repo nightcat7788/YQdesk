@@ -58,6 +58,8 @@ enum Direction {
 /// used in both directions never runs on stale driver defaults.
 pub struct ColorConverter {
     video_device: ID3D11VideoDevice,
+    cached_context: ID3D11DeviceContext,
+    video_context: ID3D11VideoContext1,
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
 }
@@ -69,6 +71,10 @@ impl ColorConverter {
             .device
             .cast()
             .map_err(|e| other("cast to ID3D11VideoDevice", e))?;
+        let video_context: ID3D11VideoContext1 = gpu
+            .context
+            .cast()
+            .map_err(|e| other("cast to ID3D11VideoContext1", e))?;
         // The content descriptor only tells the driver what the processor
         // will be used for (progressive 4K-ish streams at 60 fps); the
         // actual per-pass sizes come from the views and rects.
@@ -95,6 +101,8 @@ impl ColorConverter {
             .map_err(|e| other("CreateVideoProcessor", e))?;
         let this = Self {
             video_device,
+            cached_context: gpu.context.clone(),
+            video_context,
             enumerator,
             processor,
         };
@@ -164,9 +172,13 @@ impl ColorConverter {
         dst_h: u32,
         direction: Direction,
     ) -> Result<ConvertPass, PlatformError> {
-        let video_context: ID3D11VideoContext1 = context
-            .cast()
-            .map_err(|e| other("cast to ID3D11VideoContext1", e))?;
+        let video_context: ID3D11VideoContext1 = if context == &self.cached_context {
+            self.video_context.clone()
+        } else {
+            context
+                .cast()
+                .map_err(|e| other("cast to ID3D11VideoContext1", e))?
+        };
         let (src_w, src_h) = texture_size(src);
         let input_view = self.create_input_view(src)?;
         let output_view = self.create_output_view(dst)?;

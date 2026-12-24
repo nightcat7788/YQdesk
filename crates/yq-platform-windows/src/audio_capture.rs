@@ -235,6 +235,7 @@ pub(crate) fn mix_to_stereo(input: &[f32], channels: usize) -> Vec<f32> {
 /// between its neighbours, per channel. The output carries
 /// `in_frames * to_rate / from_rate` frames (floor), the same conversion
 /// discipline the receiver side uses.
+#[cfg(test)]
 pub(crate) fn resample_linear(
     input: &[i16],
     channels: usize,
@@ -298,7 +299,7 @@ pub(crate) fn mix_format_info(fmt: *mut WAVEFORMATEX) -> Option<(u32, usize)> {
     } else {
         false
     };
-    if is_float && wfx.nChannels >= 1 && wfx.nSamplesPerSec > 0 {
+    if is_float && wfx.wBitsPerSample == 32 && wfx.nChannels >= 1 && wfx.nSamplesPerSec > 0 {
         Some((wfx.nSamplesPerSec, wfx.nChannels as usize))
     } else {
         None
@@ -400,15 +401,8 @@ impl CaptureEngine {
         // Auto-reset event: one pump per signal (owned, closed on drop).
         let event = EventHandle::new_auto_reset()
             .map_err(|err| wasapi_error("loopback capture event", err))?;
-        // SAFETY: EVENTCALLBACK demands the handle before Initialize.
-        unsafe {
-            client
-                .SetEventHandle(event.raw())
-                .map_err(|err| wasapi_error("loopback capture event handle", err))?;
-        }
-        // SAFETY: configures the shared-mode loopback client with the mix
-        // format WASAPI itself handed over (owned by the guard until the
-        // guard's scope ends).
+        // SAFETY: Initialize MUST run before SetEventHandle (WASAPI fails
+        // SetEventHandle with AUDCLNT_E_NOT_INITIALIZED otherwise).
         unsafe {
             client
                 .Initialize(
@@ -420,6 +414,11 @@ impl CaptureEngine {
                     None,
                 )
                 .map_err(|err| wasapi_error("loopback capture initialize", err))?;
+        }
+        unsafe {
+            client
+                .SetEventHandle(event.raw())
+                .map_err(|err| wasapi_error("loopback capture event handle", err))?;
         }
         // SAFETY: fetches the capture client service of the initialized
         // client.
@@ -696,6 +695,8 @@ fn worker_loop(
     // device is dropped with it).
     let mut acc = FrameAccumulator::new(engine.as_ref().map_or(TARGET_SAMPLE_RATE, |e| e.mix_rate));
     let mut next_retry: Option<Instant> = None;
+    let mut last_device_poll = Instant::now();
+    const DEVICE_POLL_INTERVAL: Duration = Duration::from_secs(1);
     while !stop.load(Ordering::Relaxed) {
         if engine.is_none() {
             if next_retry.is_none_or(|t| Instant::now() >= t) {
@@ -723,24 +724,29 @@ fn worker_loop(
         // machine the timeout is the fallback poll that also serves as the
         // stop check's cadence. Either wake continues into the pump.
         current.event.wait(EVENT_WAIT_MS);
-        match current.default_device_changed() {
-            Ok(true) => {
-                // The whole COM set is rebuilt before the next packet.
-                engine = None;
-                device_changes.fetch_add(1, Ordering::Relaxed);
-                *last_error.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(PlatformError::DeviceLost(
-                        "loopback capture: the default audio endpoint changed".into(),
-                    ));
-                continue;
-            }
-            Ok(false) => {}
-            Err(err) => {
-                engine = None;
-                device_changes.fetch_add(1, Ordering::Relaxed);
-                *last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
-                next_retry = Some(Instant::now() + REBUILD_BACKOFF);
-                continue;
+        // Poll the default render endpoint once per second instead of 50-100 Hz
+        // COM allocations on every audio packet.
+        if last_device_poll.elapsed() >= DEVICE_POLL_INTERVAL {
+            last_device_poll = Instant::now();
+            match current.default_device_changed() {
+                Ok(true) => {
+                    // The whole COM set is rebuilt before the next packet.
+                    engine = None;
+                    device_changes.fetch_add(1, Ordering::Relaxed);
+                    *last_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(PlatformError::DeviceLost(
+                            "loopback capture: the default audio endpoint changed".into(),
+                        ));
+                    continue;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    engine = None;
+                    device_changes.fetch_add(1, Ordering::Relaxed);
+                    *last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
+                    next_retry = Some(Instant::now() + REBUILD_BACKOFF);
+                    continue;
+                }
             }
         }
         match current.pump(&mut acc, &tx, &warned_full) {

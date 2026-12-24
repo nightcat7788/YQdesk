@@ -16,7 +16,9 @@ use yq_core::media::send::{SenderConfig, run_sender};
 use yq_core::protocol::Codec;
 use yq_core::testutil::{FakePresenter, connected_pair, connected_pair_on, settle_clock};
 use yq_core::transport::impair::Profile;
-use yq_platform_windows::anim_window::AnimWindow;
+mod support;
+
+use support::anim_window::AnimWindow;
 use yq_platform_windows::media::{controlled_media, controller_decoder};
 
 #[tokio::test]

@@ -71,7 +71,6 @@ struct WgcSession {
     pool: Direct3D11CaptureFramePool,
     /// Keep the session interface alive for the pool's lifetime (closing it
     /// is the teardown path's job).
-    #[allow(dead_code)]
     session: GraphicsCaptureSession,
     /// Set by the item's `Closed` event handler; polled every `next_frame`.
     closed: Arc<AtomicBool>,
@@ -263,7 +262,10 @@ impl Capture for WgcCapture {
         let Some(session) = self.session.as_mut() else {
             return Ok(None);
         };
-        match session.poll(self.display_id, Instant::now() + timeout) {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
+        match session.poll(self.display_id, deadline) {
             PollOutcome::Frame(result) => result,
             PollOutcome::Dead(why) => {
                 info!(

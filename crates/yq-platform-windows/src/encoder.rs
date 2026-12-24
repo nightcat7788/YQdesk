@@ -43,39 +43,35 @@ use windows::Win32::Foundation::{LUID, RPC_E_CHANGED_MODE, VARIANT_BOOL};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_RESOURCE_MISC_FLAG, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
-};
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
     CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoGradualIntraRefresh,
     CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFDXGIDeviceManager,
-    IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, METransformDrainComplete,
-    METransformHaveOutput, METransformNeedInput, MF_E_DXGI_VIDEO_DEVICE_LOCKED,
-    MF_E_NO_EVENTS_AVAILABLE, MF_E_NO_MORE_TYPES, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_E_VIDEO_DEVICE_LOCKED, MF_EVENT_FLAG_NO_WAIT,
+    IMFMediaEventGenerator, IMFSample, IMFTransform, METransformDrainComplete,
+    METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE, MF_E_NO_MORE_TYPES,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
     MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE,
-    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateAttributes, MFCreateDXGIDeviceManager,
-    MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFMediaType_Video, MFSTARTUP_LITE, MFSampleExtension_CleanPoint, MFStartup,
-    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG_HARDWARE,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN,
+    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_LITE,
+    MFSampleExtension_CleanPoint, MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_MESSAGE_COMMAND_DRAIN,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE,
-    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFTEnum2, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC,
-    MFVideoFormat_NV12, MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_CBR,
+    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFVideoFormat_NV12,
+    MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_CBR,
     eAVEncCommonRateControlMode_UnconstrainedVBR,
 };
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4};
-use windows::core::{Interface, PWSTR};
+use windows::core::Interface;
 
 use crate::color::ColorConverter;
 use crate::gpu::{Gpu, create_nv12_texture};
-use crate::gpu_wait::gpu_flush_and_wait;
+use crate::gpu_wait::GpuSync;
+use crate::mf_common::{
+    coded_subtype, enumerate_hardware_mfts_on_adapter, friendly_name, map_mf_err, pack_two32,
+};
 use crate::texture::WinTexture;
 use yq_core::clock::monotonic_ns;
 use yq_core::platform::{
@@ -140,25 +136,6 @@ pub(crate) fn init_mf() {
     });
 }
 
-/// Maps a Windows error onto [`PlatformError`]: a lost GPU device (TDR,
-/// desktop switch, driver reset) is [`PlatformError::SessionUnavailable`],
-/// everything else is [`PlatformError::Other`].
-fn map_mf_err(context: &str, err: windows::core::Error) -> PlatformError {
-    if is_device_lost(err.code()) {
-        PlatformError::SessionUnavailable(format!("{context}: {err}"))
-    } else {
-        PlatformError::Other(format!("{context}: {err}"))
-    }
-}
-
-fn is_device_lost(code: windows::core::HRESULT) -> bool {
-    code == DXGI_ERROR_DEVICE_REMOVED
-        || code == DXGI_ERROR_DEVICE_HUNG
-        || code == DXGI_ERROR_DEVICE_RESET
-        || code == MF_E_VIDEO_DEVICE_LOCKED
-        || code == MF_E_DXGI_VIDEO_DEVICE_LOCKED
-}
-
 /// `windows` 0.101 exposes `ICodecAPI::SetValue` with a `VARIANT`, so the
 /// classic `PROPVARIANT` helpers do not apply; these helpers build the
 /// scalar `VARIANT`s the codec API expects. The knobs are best effort: an
@@ -218,15 +195,6 @@ fn codec_set_bool(api: &ICodecAPI, guid: &windows::core::GUID, value: bool, what
         if let Err(err) = api.SetValue(guid, &var) {
             tracing::warn!("codec API {what} not accepted: {err}");
         }
-    }
-}
-
-/// The compressed elementary-stream GUID an encoder MFT produces for `codec`.
-fn output_subtype(codec: Codec) -> windows::core::GUID {
-    match codec {
-        Codec::H264 => MFVideoFormat_H264,
-        Codec::Hevc => MFVideoFormat_HEVC,
-        Codec::Av1 => MFVideoFormat_AV1,
     }
 }
 
@@ -304,14 +272,12 @@ pub struct MfEncoder {
     /// (a rebuild constructs a fresh MFT on the same device).
     gpu: Gpu,
     converter: ColorConverter,
+    sync: GpuSync,
     nv12_pool: [ID3D11Texture2D; NV12_POOL_SIZE],
     nv12_slot: usize,
-    // Held (not read) to keep the D3D device manager and the negotiated
-    // output media type alive for the encoder's lifetime.
+    // Held (not read) to keep the D3D device manager alive for the encoder's lifetime.
     #[allow(dead_code)]
     device_manager: IMFDXGIDeviceManager,
-    #[allow(dead_code)]
-    output_type: IMFMediaType,
     codec_api: Option<ICodecAPI>,
     frame_ticks: i64,
     sample_time: i64,
@@ -390,13 +356,12 @@ impl MfEncoder {
         rate_control: RateControl,
     ) -> Result<Self, PlatformError> {
         init_mf();
-        let mut matches = encoders_on_adapter(gpu, codec)?;
-        let Some((_info, activate)) = matches.pop() else {
+        let matches = encoders_on_adapter(gpu, codec)?;
+        let Some((_info, activate)) = matches.into_iter().next() else {
             return Err(PlatformError::Unsupported(format!(
                 "no hardware {codec:?} encoder on the render GPU's adapter"
             )));
         };
-        drop(matches);
         let (w, h) = (u32::from(width), u32::from(height));
         unsafe {
             let transform: IMFTransform = activate
@@ -446,7 +411,7 @@ impl MfEncoder {
                         let subtype = t
                             .GetGUID(&MF_MT_SUBTYPE)
                             .map_err(|e| map_mf_err("read output MF_MT_SUBTYPE", e))?;
-                        if subtype == output_subtype(codec) {
+                        if subtype == coded_subtype(codec) {
                             output_type = Some(t);
                             break;
                         }
@@ -459,7 +424,7 @@ impl MfEncoder {
                 PlatformError::Unsupported(format!("encoder offers no {codec:?} output"))
             })?;
             output_type
-                .SetUINT32(&MF_MT_AVG_BITRATE, bitrate_kbps * 1000)
+                .SetUINT32(&MF_MT_AVG_BITRATE, bitrate_kbps.saturating_mul(1000))
                 .map_err(|e| map_mf_err("set MF_MT_AVG_BITRATE", e))?;
             output_type
                 .SetUINT64(&MF_MT_FRAME_SIZE, pack_two32(w, h))
@@ -518,7 +483,7 @@ impl MfEncoder {
                 codec_set_ui4(
                     api,
                     &CODECAPI_AVEncCommonMeanBitRate,
-                    bitrate_kbps * 1000,
+                    bitrate_kbps.saturating_mul(1000),
                     "mean bitrate",
                 );
                 codec_set_ui4(api, &CODECAPI_AVEncMPVGOPSize, gop, "GOP size");
@@ -585,10 +550,10 @@ impl MfEncoder {
                 rate_control,
                 gpu: gpu.clone(),
                 converter,
+                sync: GpuSync::new(&gpu.device)?,
                 nv12_pool,
                 nv12_slot: 0,
                 device_manager,
-                output_type,
                 codec_api,
                 frame_ticks: 10_000_000i64 / 60,
                 sample_time: 0,
@@ -964,11 +929,30 @@ impl MfEncoder {
                         contiguous
                             .Lock(&mut ptr, Some(&mut max_len), Some(&mut cur_len))
                             .map_err(|e| map_mf_err("IMFMediaBuffer::Lock", e))?;
-                        let mut data = vec![0u8; cur_len as usize];
-                        data.copy_from_slice(std::slice::from_raw_parts(ptr, cur_len as usize));
-                        contiguous
+                        let len = usize::try_from(cur_len).map_err(|_| {
+                            let _ = contiguous.Unlock();
+                            PlatformError::Other(format!(
+                                "encoded output buffer length {cur_len} exceeds usize"
+                            ))
+                        })?;
+                        let copy_res = if len == 0 {
+                            Ok(Vec::new())
+                        } else if ptr.is_null() || (max_len as usize) < len {
+                            Err(PlatformError::Other(format!(
+                                "IMFMediaBuffer::Lock returned invalid buffer \
+                                 (ptr_null={}, max_len={max_len}, cur_len={cur_len})",
+                                ptr.is_null()
+                            )))
+                        } else {
+                            let mut data = vec![0u8; len];
+                            data.copy_from_slice(std::slice::from_raw_parts(ptr, len));
+                            Ok(data)
+                        };
+                        let unlock_res = contiguous
                             .Unlock()
-                            .map_err(|e| map_mf_err("IMFMediaBuffer::Unlock", e))?;
+                            .map_err(|e| map_mf_err("IMFMediaBuffer::Unlock", e));
+                        let data = copy_res?;
+                        unlock_res?;
                         return Ok(Some(EncodedFrame {
                             data,
                             keyframe,
@@ -992,16 +976,36 @@ impl MfEncoder {
     }
 
     /// Re-applies the requested output settings after the MFT signals a
-    /// stream change: take its offered output type (it carries the real
-    /// stream parameters) and re-set the bitrate and cadence on it.
+    /// stream change: find the offered output type matching `self.codec` (it
+    /// carries the real stream parameters) and re-set bitrate, size and cadence.
     fn renegotiate_output_type(&self) -> Result<(), PlatformError> {
         unsafe {
-            let new_type = self
-                .transform
-                .GetOutputAvailableType(0, 0)
-                .map_err(|e| map_mf_err("GetOutputAvailableType (renegotiate)", e))?;
+            let mut new_type = None;
+            for index in 0..64u32 {
+                match self.transform.GetOutputAvailableType(0, index) {
+                    Ok(t) => {
+                        let subtype = t.GetGUID(&MF_MT_SUBTYPE).map_err(|e| {
+                            map_mf_err("read output MF_MT_SUBTYPE (renegotiate)", e)
+                        })?;
+                        if subtype == coded_subtype(self.codec) {
+                            new_type = Some(t);
+                            break;
+                        }
+                    }
+                    Err(err) if err.code() == MF_E_NO_MORE_TYPES => break,
+                    Err(err) => {
+                        return Err(map_mf_err("GetOutputAvailableType (renegotiate)", err));
+                    }
+                }
+            }
+            let new_type = new_type.ok_or_else(|| {
+                PlatformError::Unsupported(format!(
+                    "encoder offers no {:?} output after stream change",
+                    self.codec
+                ))
+            })?;
             new_type
-                .SetUINT32(&MF_MT_AVG_BITRATE, self.bitrate_kbps * 1000)
+                .SetUINT32(&MF_MT_AVG_BITRATE, self.bitrate_kbps.saturating_mul(1000))
                 .map_err(|e| map_mf_err("set MF_MT_AVG_BITRATE (renegotiate)", e))?;
             new_type
                 .SetUINT64(
@@ -1068,7 +1072,7 @@ impl Encoder for MfEncoder {
         // The encode timestamp must reflect finished GPU work, so wait for
         // the conversion before entering the MFT path; encode_done_ns below
         // is only taken after this wait.
-        gpu_flush_and_wait(&self.gpu.context)?;
+        self.sync.flush_and_wait(&self.gpu.context)?;
         let ready = match self.encode_nv12(&nv12, force_keyframe)? {
             Some(out) => Some(out),
             // The single-frame path can beat the hardware: the first output
@@ -1115,6 +1119,7 @@ impl Encoder for MfEncoder {
     /// renegotiation), and the `false` return tells the caller to fall back
     /// to [`Encoder::rebuild_at`].
     fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> Result<bool, PlatformError> {
+        ensure_mta();
         let Some(api) = &self.codec_api else {
             return Err(PlatformError::Other(
                 "encoder has no codec API: the bitrate cannot be changed".into(),
@@ -1123,7 +1128,7 @@ impl Encoder for MfEncoder {
         codec_set_ui4_checked(
             api,
             &CODECAPI_AVEncCommonMeanBitRate,
-            bitrate_kbps * 1000,
+            bitrate_kbps.saturating_mul(1000),
             "mean bitrate (runtime request, expected to be ignored)",
         )?;
         Ok(false)
@@ -1141,7 +1146,9 @@ impl Encoder for MfEncoder {
     /// so this is also the "restart the stream" recovery path the poisoning
     /// contract names.
     fn rebuild_at(&mut self, bitrate_kbps: u32) -> Result<(), PlatformError> {
-        let rebuilt = Self::with_rate_control(
+        let (source_width, source_height) = (self.source_width, self.source_height);
+        let intra_refresh_period = self.intra_refresh_period;
+        let mut rebuilt = Self::with_rate_control(
             &self.gpu,
             self.codec,
             self.width,
@@ -1150,13 +1157,19 @@ impl Encoder for MfEncoder {
             self.gop,
             self.rate_control,
         )?;
+        rebuilt.source_width = source_width;
+        rebuilt.source_height = source_height;
+        rebuilt.force_next_keyframe = true;
+        if let Some(period) = intra_refresh_period {
+            let _ = rebuilt.set_intra_refresh(Some(period));
+        }
         *self = rebuilt;
-        self.force_next_keyframe = true;
         Ok(())
     }
 
     fn rebuild_scaled(&mut self, bitrate_kbps: u32, scale: ScaleTier) -> Result<(), PlatformError> {
         let (source_width, source_height) = (self.source_width, self.source_height);
+        let intra_refresh_period = self.intra_refresh_period;
         let (w, h) = scale.scaled(source_width, source_height);
         let mut rebuilt = Self::with_rate_control(
             &self.gpu,
@@ -1170,11 +1183,15 @@ impl Encoder for MfEncoder {
         rebuilt.source_width = source_width;
         rebuilt.source_height = source_height;
         rebuilt.force_next_keyframe = true;
+        if let Some(period) = intra_refresh_period {
+            let _ = rebuilt.set_intra_refresh(Some(period));
+        }
         *self = rebuilt;
         Ok(())
     }
 
     fn set_intra_refresh(&mut self, period: Option<u32>) -> Result<bool, PlatformError> {
+        ensure_mta();
         let Some(api) = &self.codec_api else {
             return Ok(false);
         };
@@ -1201,15 +1218,6 @@ impl Encoder for MfEncoder {
     }
 }
 
-fn pack_two32(high: u32, low: u32) -> u64 {
-    ((high as u64) << 32) | low as u64
-}
-
-/// Enumerates hardware encoder MFTs of one codec on the render GPU's adapter
-/// (the OS filters by the `MFT_ENUM_ADAPTER_LUID` blob attribute handed to
-/// `MFTEnum2`). Returns the info plus the still-deactivated activation
-/// object, deduplicated by friendly name (the driver registers each encoder
-/// MFT more than once).
 fn encoders_on_adapter(
     gpu: &Gpu,
     codec: Codec,
@@ -1217,7 +1225,7 @@ fn encoders_on_adapter(
     let mut out = Vec::new();
     let mut seen_names = HashSet::new();
     for activate in enumerate_hardware_encoders(gpu, codec)? {
-        let name = friendly_name(&activate);
+        let name = friendly_name(&activate, "unknown hardware encoder");
         if seen_names.insert(name.clone()) {
             out.push((
                 EncoderInfo {
@@ -1234,81 +1242,14 @@ fn encoders_on_adapter(
 
 /// `MFTEnum2` for one encoder category: hardware MFTs only, sorted and
 /// deduplicated, restricted to the adapter carrying `gpu`'s LUID, producing
-/// NV12 in and `codec` out. The adapter attribute blob is exactly 8 bytes
-/// (the LUID) on current Windows builds; anything else fails with
-/// ERROR_INSUFFICIENT_BUFFER.
+/// NV12 in and `codec` out.
 fn enumerate_hardware_encoders(gpu: &Gpu, codec: Codec) -> Result<Vec<IMFActivate>, PlatformError> {
-    let input_type = MFT_REGISTER_TYPE_INFO {
-        guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_NV12,
-    };
-    let output_type = MFT_REGISTER_TYPE_INFO {
-        guidMajorType: MFMediaType_Video,
-        guidSubtype: output_subtype(codec),
-    };
-    let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
-    let mut attrs = None;
-    unsafe {
-        MFCreateAttributes(&mut attrs, 1).map_err(|e| map_mf_err("MFCreateAttributes", e))?;
-    }
-    let attrs = attrs.ok_or_else(|| {
-        PlatformError::Other("MFCreateAttributes produced no attribute store".into())
-    })?;
-    let mut luid_blob = [0u8; 8];
-    luid_blob[0..4].copy_from_slice(&gpu.adapter.AdapterLuid.LowPart.to_le_bytes());
-    luid_blob[4..8].copy_from_slice(&gpu.adapter.AdapterLuid.HighPart.to_le_bytes());
-    unsafe {
-        attrs
-            .SetBlob(&MFT_ENUM_ADAPTER_LUID, &luid_blob)
-            .map_err(|e| map_mf_err("set MFT_ENUM_ADAPTER_LUID", e))?;
-    }
-    let mut count = 0u32;
-    // MFTEnum2 allocates the activation array itself (CoTaskMemAlloc); the
-    // caller takes the references and frees the array with CoTaskMemFree.
-    let mut activations: *mut Option<IMFActivate> = std::ptr::null_mut();
-    unsafe {
-        MFTEnum2(
-            MFT_CATEGORY_VIDEO_ENCODER,
-            flags,
-            Some(&input_type),
-            Some(&output_type),
-            Some(&attrs),
-            &mut activations,
-            &mut count,
-        )
-        .map_err(|e| map_mf_err("MFTEnum2", e))?;
-        if count == 0 || activations.is_null() {
-            return Ok(Vec::new());
-        }
-        let slice = std::slice::from_raw_parts(activations, count as usize);
-        // MFTEnum2 hands out each IMFActivate already AddRef'd for the caller:
-        // transfer that reference out of the array (ptr::read) instead of
-        // cloning it, which would leak the reference held by the array slot
-        // (CoTaskMemFree below frees only the array memory, not the COM refs).
-        let out: Vec<IMFActivate> = slice
-            .iter()
-            .filter_map(|slot| std::ptr::read(slot))
-            .collect();
-        CoTaskMemFree(Some(activations.cast()));
-        Ok(out)
-    }
-}
-
-fn friendly_name(activation: &IMFActivate) -> String {
-    unsafe {
-        let mut pwstr = PWSTR::null();
-        let mut len = 0u32;
-        if activation
-            .GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut pwstr, &mut len)
-            .is_err()
-        {
-            return "unknown hardware encoder".to_string();
-        }
-        let chars = (len as usize).saturating_sub(1).min(512);
-        let name = String::from_utf16_lossy(std::slice::from_raw_parts(pwstr.0, chars));
-        CoTaskMemFree(Some(pwstr.0.cast()));
-        name
-    }
+    enumerate_hardware_mfts_on_adapter(
+        gpu,
+        MFT_CATEGORY_VIDEO_ENCODER,
+        MFVideoFormat_NV12,
+        coded_subtype(codec),
+    )
 }
 
 #[cfg(test)]

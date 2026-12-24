@@ -24,7 +24,9 @@ use yq_platform_windows::gpu::{
     Gpu, adapter_name, create_nv12_texture, pick_render_gpu, upload_bytes,
 };
 use yq_platform_windows::gpu_wait::gpu_flush_and_wait;
-use yq_platform_windows::synth::make_nv12_pattern;
+mod support;
+
+use support::synth::make_nv12_pattern;
 
 /// Segment length: 180 frames = 3 s at the 60 fps cadence the encoder is
 /// configured for.

@@ -20,6 +20,7 @@ use crate::capture_wgc::WgcCapture;
 use crate::decoder::MfDecoder;
 use crate::encoder::MfEncoder;
 use crate::gpu::{Gpu, pick_render_gpu};
+#[cfg(feature = "testutil")]
 use crate::synth_capture::{SynthCapture, SynthDetail};
 
 /// Windows 的一百分之一百：96 DPI 是 100 %（缩放 ‰ = dpi × 1000 ÷ 96）。
@@ -100,6 +101,7 @@ pub fn controlled_media_with_rate_control(
 /// 4K path a machine without a 4K panel can still measure end to end
 /// (design section 8, 验证硬件的限制). The reported display id is 0,
 /// matching [`controlled_media`]'s DXGI default.
+#[cfg(feature = "testutil")]
 pub fn controlled_media_synth(
     codec: Codec,
     width: u16,
@@ -124,6 +126,7 @@ pub fn controlled_media_synth(
 /// [`controlled_media_synth`] with the rate-control mode made explicit —
 /// the same knob as [`controlled_media_with_rate_control`], for the same
 /// caller (`--rc`).
+#[cfg(feature = "testutil")]
 #[allow(clippy::too_many_arguments)]
 pub fn controlled_media_synth_with_rate_control(
     codec: Codec,

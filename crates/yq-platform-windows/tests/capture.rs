@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use yq_core::clock::monotonic_ns;
 use yq_core::platform::Capture;
-use yq_platform_windows::anim_window::AnimWindow;
+mod support;
+
+use support::anim_window::AnimWindow;
 use yq_platform_windows::capture_dxgi::DxgiCapture;
 use yq_platform_windows::capture_wgc::WgcCapture;
 use yq_platform_windows::gpu::pick_render_gpu;

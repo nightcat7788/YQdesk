@@ -87,12 +87,6 @@ pub fn pick_render_gpu() -> Result<Gpu, PlatformError> {
 fn drives_primary_display(
     adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1,
 ) -> Result<bool, PlatformError> {
-    let origin = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
     let mut index = 0u32;
     unsafe {
         loop {
@@ -104,8 +98,7 @@ fn drives_primary_display(
             let desc = output.GetDesc().map_err(|e| other("GetDesc", e))?;
             // Outputs not attached to the desktop carry a degenerate
             // (0,0,0,0) rect; only truly attached ones can own the origin.
-            if desc.AttachedToDesktop.as_bool() && rect_contains(&desc.DesktopCoordinates, &origin)
-            {
+            if desc.AttachedToDesktop.as_bool() && rect_contains_origin(&desc.DesktopCoordinates) {
                 return Ok(true);
             }
             index += 1;
@@ -113,11 +106,13 @@ fn drives_primary_display(
     }
 }
 
-fn rect_contains(outer: &RECT, inner: &RECT) -> bool {
-    outer.left <= inner.left
-        && outer.top <= inner.top
-        && outer.right >= inner.right
-        && outer.bottom >= inner.bottom
+/// Half-open containment of desktop origin `(0, 0)` within `[left, right) × [top, bottom)`.
+///
+/// Using half-open bounds prevents a secondary monitor placed to the left
+/// (`[-1920, 0) × [0, 1080)`) or above (`[0, 1920) × [-1080, 0)`) from falsely
+/// matching the primary display.
+fn rect_contains_origin(outer: &RECT) -> bool {
+    outer.left <= 0 && 0 < outer.right && outer.top <= 0 && 0 < outer.bottom
 }
 
 unsafe fn create_device(
@@ -253,16 +248,33 @@ pub fn upload_bytes(
     if row_bytes == 0 {
         return Err(PlatformError::Other("row_bytes must be nonzero".into()));
     }
-    let row_bytes = u32::try_from(row_bytes)
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { texture.GetDesc(&mut desc) };
+    let min_rows = if desc.Format == DXGI_FORMAT_NV12 {
+        (desc.Height as usize).saturating_mul(3) / 2
+    } else {
+        desc.Height as usize
+    };
+    let required = row_bytes
+        .checked_mul(min_rows)
+        .ok_or_else(|| PlatformError::Other("upload buffer size overflow".into()))?;
+    if data.len() < required {
+        return Err(PlatformError::Other(format!(
+            "upload buffer too small: got {} bytes, need at least {required}",
+            data.len()
+        )));
+    }
+    let row_bytes_u32 = u32::try_from(row_bytes)
         .map_err(|_| PlatformError::Other(format!("row_bytes {row_bytes} exceeds u32")))?;
-    let depth_pitch = (data.len() as u32).div_ceil(row_bytes) * row_bytes;
+    let depth_pitch = u32::try_from(required)
+        .map_err(|_| PlatformError::Other(format!("depth_pitch {required} exceeds u32")))?;
     unsafe {
         context.UpdateSubresource(
             texture,
             0,
             None,
             data.as_ptr().cast::<c_void>(),
-            row_bytes,
+            row_bytes_u32,
             depth_pitch,
         );
     }
@@ -311,12 +323,29 @@ pub fn readback_bytes(
         .map_err(|_| PlatformError::Other(format!("row_bytes {row_bytes} exceeds u32")))?;
     let rows = u32::try_from(rows)
         .map_err(|_| PlatformError::Other(format!("rows {rows} exceeds u32")))?;
+    let max_rows = if src_desc.Format == DXGI_FORMAT_NV12 {
+        src_desc.Height.saturating_mul(3) / 2
+    } else {
+        src_desc.Height
+    };
+    if rows > max_rows {
+        return Err(PlatformError::Other(format!(
+            "readback rows {rows} exceeds texture rows {max_rows}"
+        )));
+    }
     unsafe {
         context.CopyResource(&staging, texture);
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         context
             .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
             .map_err(|e| other("Map(staging)", e))?;
+        if row_bytes > mapped.RowPitch || mapped.pData.is_null() {
+            context.Unmap(&staging, 0);
+            return Err(PlatformError::Other(format!(
+                "readback row_bytes {row_bytes} exceeds mapped RowPitch {}",
+                mapped.RowPitch
+            )));
+        }
         let mut out = vec![0u8; (row_bytes as usize) * (rows as usize)];
         let base = mapped.pData.cast::<u8>();
         for row in 0..rows {
@@ -327,5 +356,53 @@ pub fn readback_bytes(
         }
         context.Unmap(&staging, 0);
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rect_contains_origin;
+    use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn rect_contains_origin_uses_half_open_bounds() {
+        let primary = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        assert!(rect_contains_origin(&primary));
+
+        // Secondary monitor immediately to the left of primary: [-1920, 0).
+        let left_monitor = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        assert!(!rect_contains_origin(&left_monitor));
+
+        // Secondary monitor immediately above primary: [-1080, 0).
+        let top_monitor = RECT {
+            left: 0,
+            top: -1080,
+            right: 1920,
+            bottom: 0,
+        };
+        assert!(!rect_contains_origin(&top_monitor));
+
+        // Secondary monitor to the right of primary: [1920, 3840).
+        let right_monitor = RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        assert!(!rect_contains_origin(&right_monitor));
+
+        // Degenerate zero-sized rect must not match.
+        let degenerate = RECT::default();
+        assert!(!rect_contains_origin(&degenerate));
     }
 }

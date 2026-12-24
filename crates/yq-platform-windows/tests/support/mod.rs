@@ -3,6 +3,10 @@
 //! at all — not even the foreground program.
 #![allow(dead_code)]
 
+pub mod anim_window;
+pub mod imgutil;
+pub mod synth;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};

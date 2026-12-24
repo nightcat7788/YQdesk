@@ -5,7 +5,7 @@
 //! identity change.
 
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use iroh::SecretKey;
@@ -46,13 +46,21 @@ impl SecretStore for DpapiFileStore {
         let blob = bytes.strip_prefix(MAGIC).ok_or_else(|| {
             KeyStoreError(format!("{} 不是 YQdesk 的密钥文件", self.path.display()))
         })?;
-        let plain: [u8; KEY_LEN] = unprotect(blob)?.as_slice().try_into().map_err(|_| {
-            KeyStoreError(format!(
-                "{} 里的密钥不是 {KEY_LEN} 字节",
-                self.path.display()
-            ))
-        })?;
-        Ok(Some(SecretKey::from_bytes(&plain)))
+        let mut raw = unprotect(blob)?;
+        let mut plain: [u8; KEY_LEN] = match raw.as_slice().try_into() {
+            Ok(arr) => arr,
+            Err(_) => {
+                zeroize_bytes(&mut raw);
+                return Err(KeyStoreError(format!(
+                    "{} 里的密钥不是 {KEY_LEN} 字节",
+                    self.path.display()
+                )));
+            }
+        };
+        zeroize_bytes(&mut raw);
+        let key = SecretKey::from_bytes(&plain);
+        zeroize_bytes(&mut plain);
+        Ok(Some(key))
     }
 
     fn discard(&self) -> Result<(), KeyStoreError> {
@@ -72,39 +80,25 @@ impl SecretStore for DpapiFileStore {
     }
 
     fn save(&self, key: &SecretKey) -> Result<(), KeyStoreError> {
-        let blob = protect(&key.to_bytes())?;
+        let mut raw = key.to_bytes();
+        let blob = protect(&raw);
+        zeroize_bytes(&mut raw);
+        let blob = blob?;
         let mut bytes = Vec::with_capacity(MAGIC.len() + blob.len());
         bytes.extend_from_slice(MAGIC);
         bytes.extend_from_slice(&blob);
-        write_replaced(&self.path, &bytes)
+        yq_core::settings::write_replaced(&self.path, &bytes)
+            .map_err(|e| KeyStoreError(format!("写入 {}：{e}", self.path.display())))
     }
 }
 
-/// Writes `bytes` to `path` through a sibling `.tmp` file: write, flush to
-/// disk, then rename over the target, so the file on disk is always a whole
-/// older or a whole newer version.
-fn write_replaced(path: &Path, bytes: &[u8]) -> Result<(), KeyStoreError> {
-    let mut tmp_name = path.as_os_str().to_os_string();
-    tmp_name.push(".tmp");
-    let tmp = PathBuf::from(tmp_name);
-    let failed = |what: &str, e: std::io::Error| {
-        let _ = std::fs::remove_file(&tmp);
-        KeyStoreError(format!("{what} {}：{e}", tmp.display()))
-    };
-    let mut file = std::fs::File::create(&tmp).map_err(|e| failed("创建", e))?;
-    std::io::Write::write_all(&mut file, bytes).map_err(|e| failed("写入", e))?;
-    file.sync_all().map_err(|e| failed("刷盘", e))?;
-    drop(file);
-    std::fs::rename(&tmp, path).map_err(|e| {
-        // 其余三支都经 `failed` 清掉同目录的 `.tmp`：改名失败也不能留下一份
-        // 写好的第二把密钥。
-        let _ = std::fs::remove_file(&tmp);
-        KeyStoreError(format!(
-            "把 {} 改名为 {}：{e}",
-            tmp.display(),
-            path.display()
-        ))
-    })
+fn zeroize_bytes(bytes: &mut [u8]) {
+    for b in bytes {
+        // SAFETY: volatile write to valid mutable slice prevents dead-store
+        // elimination of secret key material.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Wraps `plain` for the current user; the blob is bound to this Windows
@@ -195,6 +189,7 @@ fn take_blob(blob: CRYPT_INTEGER_BLOB) -> Result<Vec<u8>, KeyStoreError> {
     // (windows 0.101 answers `Err` with code 0 when the free succeeds).
     unsafe {
         let bytes = std::slice::from_raw_parts(blob.pbData, len).to_vec();
+        zeroize_bytes(std::slice::from_raw_parts_mut(blob.pbData, len));
         let _ = LocalFree(Some(HLOCAL(blob.pbData.cast())));
         Ok(bytes)
     }
