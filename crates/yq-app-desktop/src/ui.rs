@@ -320,6 +320,20 @@ impl MainWindowHandle {
         self.dispatch(move |window| window.set_overlay_status(value.into()));
     }
 
+    /// 设置「设置 › 网络」的保存与服务器注册反馈状态（kind = "ok" | "error" | "info"）。
+    pub fn set_network_status(&self, value: String, kind: &str) {
+        let kind_owned = kind.to_owned();
+        self.dispatch(move |window| {
+            window.set_network_status_kind(kind_owned.into());
+            window.set_network_status(value.into());
+        });
+    }
+
+    /// 设置「设置 › 本机信息」的设备别名保存反馈（空串不显示）。
+    pub fn set_alias_status(&self, value: String) {
+        self.dispatch(move |window| window.set_alias_status(value.into()));
+    }
+
     /// 注册侧边栏页面项（远程协助 / 设置）的回调。在界面线程上调用。
     pub fn on_select_page(&self, callback: impl Fn(slint::SharedString) + 'static) {
         self.register(move |window| window.on_select_page(callback));

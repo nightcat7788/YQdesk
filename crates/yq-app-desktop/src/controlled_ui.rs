@@ -114,12 +114,17 @@ pub(super) fn build_ui(
                 .map_err(|e| AppError::Startup(format!("设置存储：{e}")))
             {
                 Ok(file) => {
+                    let has_server = !file.server_url.trim().is_empty();
                     window.set_recent_devices(settings_ui::recent_device_items(&file));
                     window.set_overlay_show(file.overlay_show);
                     window.set_machine_alias(file.device_alias);
                     window.set_server_url(file.server_url);
                     window.set_registration_code(file.registration_code);
                     window.set_lan_discovery(file.lan_discovery);
+                    if has_server {
+                        window.set_network_status("正在连接目录服务器…".into(), "info");
+                        window.set_footer_status("正在连接目录服务器…".into(), false);
+                    }
                 }
                 Err(error) => {
                     tracing::warn!(error = %error, "settings.json 没有读出来，设置页显示默认值")

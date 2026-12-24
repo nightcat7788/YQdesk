@@ -3,9 +3,9 @@
 // theme.slint / widgets.slint（Card / CheckBox / SecondaryButton / LineEdit
 // / Theme）。属性与回调经 main_window.slint 转发进 Rust（settings_ui::
 // save_security / set_fixed_password / trust_current 等）。
-import { LineEdit, CheckBox } from "std-widgets.slint";
+import { LineEdit } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { Card, SecondaryButton } from "widgets.slint";
+import { Card, SecondaryButton, CheckOption, RadioOption, StatusBanner } from "widgets.slint";
 
 // 可信设备名单的一行：key 是名单的键（节点 id 的 JSON 串，移除回调的参
 // 数——信任按节点公钥记，不看短 ID），name 是授予时显示的名字，
@@ -59,12 +59,12 @@ export component SettingsSecurity inherits Rectangle {
                     font-size: Theme.body-size;
                     color: Theme.text-secondary;
                 }
-                CheckBox {
+                CheckOption {
                     checked <=> root.auth-code;
                     text: "验证码连接：对方输入本机的验证码或访问密码";
                     toggled => { root.auth-mode-changed(); }
                 }
-                CheckBox {
+                CheckOption {
                     checked <=> root.auth-prompt;
                     text: "免密连接：名单外的对端弹窗询问";
                     // 双重验证以弹窗为前提：免密关掉时双重一并关。
@@ -73,7 +73,7 @@ export component SettingsSecurity inherits Rectangle {
                         root.auth-mode-changed();
                     }
                 }
-                CheckBox {
+                CheckOption {
                     checked <=> root.auth-dual;
                     text: "双重验证：验证码答对后再弹窗确认";
                     toggled => {
@@ -84,24 +84,26 @@ export component SettingsSecurity inherits Rectangle {
                 Text {
                     text: "验证码更新";
                     font-size: Theme.body-size;
+                    font-weight: 600;
                     color: Theme.text-label;
                 }
                 HorizontalLayout {
-                    spacing: 24px;
-                    CheckBox {
-                        checked <=> root.refresh-never;
+                    spacing: 12px;
+                    alignment: start;
+                    RadioOption {
+                        checked: root.refresh-never;
                         text: "永不";
-                        toggled => { root.refresh-selected(0); }
+                        selected => { root.refresh-selected(0); }
                     }
-                    CheckBox {
-                        checked <=> root.refresh-daily;
+                    RadioOption {
+                        checked: root.refresh-daily;
                         text: "每日";
-                        toggled => { root.refresh-selected(1); }
+                        selected => { root.refresh-selected(1); }
                     }
-                    CheckBox {
-                        checked <=> root.refresh-after;
+                    RadioOption {
+                        checked: root.refresh-after;
                         text: "每次被控后";
-                        toggled => { root.refresh-selected(2); }
+                        selected => { root.refresh-selected(2); }
                     }
                 }
             }
@@ -178,11 +180,9 @@ export component SettingsSecurity inherits Rectangle {
                     color: Theme.text-secondary;
                     wrap: word-wrap;
                 }
-                if root.password-status != "": Text {
+                if root.password-status != "": StatusBanner {
                     text: root.password-status;
-                    font-size: Theme.body-size;
-                    color: Theme.text-main;
-                    wrap: word-wrap;
+                    kind: root.password-status == "访问密码已更新" ? "ok" : "error";
                 }
             }
         }

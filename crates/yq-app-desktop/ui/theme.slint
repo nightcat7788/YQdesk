@@ -1,11 +1,14 @@
 // 视觉变量：UU 远程参考截图的近似值（ui-reference.md §7，实现时定成一组的
 // 全局变量）。颜色、字号、间距都从这里取，改一处全局生效。
 export global Theme {
-    // 底色：窗口和侧栏同色；侧栏右边一条细线；当前导航项浅灰底。
+    // 底色：窗口和侧栏同色；侧栏右边一条细线；当前导航项高对比浅蓝底与深蓝字。
     out property <color> window-bg: #F5F6F8;
     out property <color> sidebar-line: #E6E8EB;
-    out property <color> nav-active-bg: #E8EAEE;
-    out property <color> hover-bg: #F2F3F5;
+    out property <color> nav-active-bg: #E1ECFF;
+    out property <color> nav-active-border: #BDD2FF;
+    out property <color> nav-active-text: #1D5EFF;
+    out property <color> selected-soft-bg: #EEF4FF;
+    out property <color> hover-bg: #EBEEF3;
 
     // 卡片：白底、1px 边线、8px 圆角、20px 内边距。
     out property <color> card-bg: #FFFFFF;
@@ -38,11 +41,23 @@ export global Theme {
     out property <color> danger: #F54A45;
     out property <color> danger-hover: #D93D38;
 
-    // 输入框：白底、1px 边线、圆角 6px、高 40px；开关关着时的轨道灰。
-    out property <color> input-border: #E5E7EB;
+    // 输入框：白底、1px 边线、圆角 6px、高 40px；未选中控件边框与开关关态轨道加深对比度。
+    out property <color> input-border: #D0D7E2;
+    out property <color> control-border-strong: #94A3B8;
     out property <length> control-height: 40px;
     out property <length> control-radius: 6px;
-    out property <color> toggle-off: #C9CDD4;
+    out property <color> toggle-off: #94A3B8;
+
+    // 语义反馈横幅色（成功绿 / 错误红 / 进行中蓝）。
+    out property <color> success-bg: #ECFDF3;
+    out property <color> success-border: #86EFAC;
+    out property <color> success-text: #15803D;
+    out property <color> error-bg: #FEF2F2;
+    out property <color> error-border: #FECACA;
+    out property <color> error-text: #DC2626;
+    out property <color> info-bg: #EFF6FF;
+    out property <color> info-border: #BFDBFE;
+    out property <color> info-text: #1D4ED8;
 
     // 提示条：浅蓝底，文字主色，链接主色蓝。
     out property <color> hint-bg: #E8F3FF;

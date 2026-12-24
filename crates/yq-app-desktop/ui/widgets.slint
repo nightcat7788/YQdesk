@@ -207,6 +207,8 @@ export component TitleBarButton inherits Rectangle {
 // 简单记号；空串不画。
 export component PlatformMark inherits Rectangle {
     in property <string> platform;
+    in property <bool> active: false;
+    property <color> icon-ink: root.active ? Theme.nav-active-text : Theme.text-main;
     // windows：四块田字。
     if root.platform == "windows": Rectangle {
         width: 16px;
@@ -260,9 +262,9 @@ export component PlatformMark inherits Rectangle {
         height: 16px;
         y: (parent.height - self.height) / 2;
         background: transparent;
-        Rectangle { x: 0; y: 5px; width: 6px; height: 6px; border-radius: 1px; border-width: 1.5px; border-color: Theme.text-main; }
-        Rectangle { x: 10px; y: 5px; width: 6px; height: 6px; border-radius: 1px; border-width: 1.5px; border-color: Theme.text-main; }
-        Rectangle { x: 6px; y: 7.5px; width: 4px; height: 1.5px; background: Theme.text-main; }
+        Rectangle { x: 0; y: 5px; width: 6px; height: 6px; border-radius: 1px; border-width: 1.5px; border-color: root.icon-ink; }
+        Rectangle { x: 10px; y: 5px; width: 6px; height: 6px; border-radius: 1px; border-width: 1.5px; border-color: root.icon-ink; }
+        Rectangle { x: 6px; y: 7.5px; width: 4px; height: 1.5px; background: root.icon-ink; }
     }
     // 全部设备：四颗点。
     if root.platform == "all-devices": Rectangle {
@@ -306,13 +308,13 @@ export component PlatformMark inherits Rectangle {
             height: 10px;
             border-radius: 5px;
             border-width: 1.6px;
-            border-color: Theme.text-main;
+            border-color: root.icon-ink;
             background: transparent;
         }
-        Rectangle { x: 7px; y: 0; width: 2px; height: 3px; background: Theme.text-main; }
-        Rectangle { x: 7px; y: 13px; width: 2px; height: 3px; background: Theme.text-main; }
-        Rectangle { x: 0; y: 7px; width: 3px; height: 2px; background: Theme.text-main; }
-        Rectangle { x: 13px; y: 7px; width: 3px; height: 2px; background: Theme.text-main; }
+        Rectangle { x: 7px; y: 0; width: 2px; height: 3px; background: root.icon-ink; }
+        Rectangle { x: 7px; y: 13px; width: 2px; height: 3px; background: root.icon-ink; }
+        Rectangle { x: 0; y: 7px; width: 3px; height: 2px; background: root.icon-ink; }
+        Rectangle { x: 13px; y: 7px; width: 3px; height: 2px; background: root.icon-ink; }
     }
 }
 
@@ -327,7 +329,9 @@ export component NavRow inherits Rectangle {
     in property <bool> indent: false; // 分组内的行缩进
     callback clicked();
     height: 40px;
-    border-radius: 4px;
+    border-radius: 6px;
+    border-width: root.active ? 1px : 0px;
+    border-color: Theme.nav-active-border;
     background: root.active ? Theme.nav-active-bg
         : touch.has-hover ? Theme.hover-bg : transparent;
     touch := TouchArea {
@@ -345,7 +349,7 @@ export component NavRow inherits Rectangle {
         background: Theme.primary;
     }
     HorizontalLayout {
-        x: root.indent ? 24px : 12px;
+        x: root.indent ? 24px : 14px;
         width: parent.width - self.x;
         height: parent.height;
         padding-left: 0px;
@@ -358,7 +362,7 @@ export component NavRow inherits Rectangle {
             border-radius: 3px;
             background: root.online ? Theme.online : Theme.offline;
         }
-        Rectangle {
+        if root.icon != "": Rectangle {
             width: 18px;
             height: parent.height;
             PlatformMark {
@@ -366,14 +370,175 @@ export component NavRow inherits Rectangle {
                 height: 18px;
                 y: (parent.height - self.height) / 2;
                 platform: root.icon;
+                active: root.active;
             }
         }
         Text {
             text: root.label;
-            color: Theme.text-main;
+            color: root.active ? Theme.nav-active-text : Theme.text-main;
             font-size: Theme.body-size;
+            font-weight: root.active ? 700 : 400;
             vertical-alignment: center;
             overflow: elide;
+            horizontal-stretch: 1;
+        }
+    }
+}
+
+// 高对比自绘复选行：彻底脱离操作系统深/浅色主题干扰，勾选时蓝底白勾加浅蓝行底，未勾选时清晰深灰框。
+export component CheckOption inherits Rectangle {
+    in-out property <bool> checked;
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback toggled();
+
+    min-height: 38px;
+    border-radius: 6px;
+    border-width: root.checked ? 1px : 0px;
+    border-color: Theme.nav-active-border;
+    background: root.checked ? Theme.selected-soft-bg
+        : (touch.has-hover && root.enabled ? Theme.hover-bg : transparent);
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 12px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 10px;
+        Rectangle {
+            width: 18px;
+            height: 18px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            border-width: 1.5px;
+            border-color: root.checked ? Theme.primary
+                : (touch.has-hover && root.enabled ? Theme.primary : Theme.control-border-strong);
+            background: root.checked ? Theme.primary : Theme.card-bg;
+            if root.checked: Path {
+                width: 14px;
+                height: 14px;
+                x: 2px;
+                y: 2px;
+                viewbox-width: 14;
+                viewbox-height: 14;
+                commands: "M 2.5 7.2 L 5.8 10.5 L 11.6 3.8";
+                fill: transparent;
+                stroke: white;
+                stroke-width: 2px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+            }
+        }
+        Text {
+            text: root.text;
+            color: !root.enabled ? Theme.text-placeholder
+                : (root.checked ? Theme.text-main : Theme.text-label);
+            font-size: Theme.body-size;
+            font-weight: root.checked ? 600 : 400;
+            vertical-alignment: center;
+            wrap: word-wrap;
+            horizontal-stretch: 1;
+        }
+    }
+}
+
+// 高对比自绘单选胶囊：用于互斥项（如验证码刷新策略），一眼区分当前选中档位。
+export component RadioOption inherits Rectangle {
+    in property <bool> checked;
+    in property <string> text;
+    callback selected();
+
+    height: 36px;
+    min-width: row.preferred-width + 26px;
+    horizontal-stretch: 0;
+    border-radius: 6px;
+    border-width: 1.5px;
+    border-color: root.checked ? Theme.primary
+        : (touch.has-hover ? Theme.control-border-strong : Theme.card-border);
+    background: root.checked ? Theme.nav-active-bg
+        : (touch.has-hover ? Theme.hover-bg : Theme.card-bg);
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.selected(); }
+    }
+
+    row := HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
+        alignment: center;
+        Rectangle {
+            width: 16px;
+            height: 16px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 8px;
+            border-width: 1.5px;
+            border-color: root.checked ? Theme.primary : Theme.control-border-strong;
+            background: Theme.card-bg;
+            if root.checked: Rectangle {
+                width: 8px;
+                height: 8px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: 4px;
+                background: Theme.primary;
+            }
+        }
+        Text {
+            text: root.text;
+            color: root.checked ? Theme.nav-active-text : Theme.text-label;
+            font-size: Theme.body-size;
+            font-weight: root.checked ? 600 : 400;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// 语义状态反馈条：kind = "ok"（绿）| "error"（红）| "info"（蓝）。
+export component StatusBanner inherits Rectangle {
+    in property <string> text;
+    in property <string> kind: "info";
+
+    min-height: 36px;
+    border-radius: 6px;
+    border-width: 1px;
+    background: root.kind == "ok" ? Theme.success-bg
+        : (root.kind == "error" ? Theme.error-bg : Theme.info-bg);
+    border-color: root.kind == "ok" ? Theme.success-border
+        : (root.kind == "error" ? Theme.error-border : Theme.info-border);
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 8px;
+        Rectangle {
+            width: 8px;
+            height: 8px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            background: root.kind == "ok" ? Theme.success-text
+                : (root.kind == "error" ? Theme.error-text : Theme.info-text);
+        }
+        Text {
+            text: root.text;
+            color: root.kind == "ok" ? Theme.success-text
+                : (root.kind == "error" ? Theme.error-text : Theme.info-text);
+            font-size: Theme.body-size;
+            font-weight: 600;
+            vertical-alignment: center;
+            wrap: word-wrap;
             horizontal-stretch: 1;
         }
     }

@@ -367,7 +367,12 @@ pub(crate) fn spawn_presence_supervisor(
         while let Some(event) = event_rx.recv().await {
             match event {
                 settings_ui::PresenceEvent::Registered { short_id } => {
+                    let grouped = crate::ui::group_thin_id(&short_id);
                     drain_window.set_device_id(short_id.clone());
+                    drain_window.set_network_status(
+                        format!("已连接服务器并注册成功 · 本机设备ID：{grouped}"),
+                        "ok",
+                    );
                     drain_window.set_footer_status("目录在线 · 端到端加密".into(), true);
                     shell.set_device_id(short_id);
                     drain_window.dispatch(|ui| {
@@ -398,7 +403,17 @@ pub(crate) fn spawn_presence_supervisor(
                 }
                 settings_ui::PresenceEvent::Refused => {
                     drain_window.set_assist_hint(settings_ui::REGISTRATION_REFUSED_HINT.into());
+                    drain_window
+                        .set_network_status(settings_ui::REGISTRATION_REFUSED_HINT.into(), "error");
                     drain_window.set_footer_status("目录注册失败".into(), false);
+                }
+                settings_ui::PresenceEvent::Unreachable => {
+                    drain_window.set_network_status(
+                        "无法连接服务器：请检查服务器地址、端口与网络连通性（后台将自动重试）"
+                            .into(),
+                        "error",
+                    );
+                    drain_window.set_footer_status("目录服务器不可达".into(), false);
                 }
             }
         }

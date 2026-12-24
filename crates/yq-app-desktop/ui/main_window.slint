@@ -2,11 +2,11 @@
 // 设置）+ 三个页面（设备页、远程协助、设置）+ 被控请求的模态提示。布局与
 // 用词按 UU 远程的公开截图（ui-reference.md §2–§3，颜色字号见 §7 与
 // theme.slint）。接口的属性与回调名是后续计划（2A/2B/2C）的合同，保持原样。
-import { LineEdit, CheckBox, AboutSlint, ScrollView } from "std-widgets.slint";
+import { LineEdit, AboutSlint, ScrollView, Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import {
     Card, PrimaryButton, SecondaryButton, ToggleSwitch, StatusPill, TitleBarButton,
-    NavRow, GroupHeader, PlatformMark, HintBar, EyeIcon, PencilIcon,
+    NavRow, GroupHeader, PlatformMark, HintBar, EyeIcon, PencilIcon, CheckOption,
 } from "widgets.slint";
 import { SettingsMachine } from "settings_machine.slint";
 import { SettingsGeneral } from "settings_general.slint";
@@ -46,6 +46,10 @@ export component MainWindow inherits Window {
     height: 700px;
     background: Theme.window-bg;
     default-font-family: Theme.font-family;
+
+    init => {
+        Palette.color-scheme = ColorScheme.light;
+    }
 
     // —— 接口（brief 定死，勿改名）——
     in property <string> page; // "devices" | "assist" | "settings"
@@ -100,6 +104,9 @@ export component MainWindow inherits Window {
     in property <bool> footer-online: true;
     in property <bool> overlay-show: true;
     in property <string> overlay-status;
+    in property <string> network-status;
+    in property <string> network-status-kind: "info";
+    in property <string> alias-status;
 
     callback select-page(string);
     callback select-device(string);
@@ -931,39 +938,46 @@ export component MainWindow inherits Window {
                         padding-bottom: 24px;
                         spacing: 24px;
                         VerticalLayout {
-                            width: 160px;
-                            spacing: 2px;
+                            width: 172px;
                             vertical-stretch: 0;
-                            NavRow {
-                                icon: "";
-                                label: "本机信息";
-                                active: root.settings-section == "machine";
-                                clicked => { root.select-settings("machine"); }
+                            Card {
+                                vertical-stretch: 0;
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 4px;
+                                    NavRow {
+                                        icon: "";
+                                        label: "本机信息";
+                                        active: root.settings-section == "machine";
+                                        clicked => { root.select-settings("machine"); }
+                                    }
+                                    NavRow {
+                                        icon: "";
+                                        label: "常规";
+                                        active: root.settings-section == "general";
+                                        clicked => { root.select-settings("general"); }
+                                    }
+                                    NavRow {
+                                        icon: "";
+                                        label: "安全";
+                                        active: root.settings-section == "security";
+                                        clicked => { root.select-settings("security"); }
+                                    }
+                                    NavRow {
+                                        icon: "";
+                                        label: "网络";
+                                        active: root.settings-section == "network";
+                                        clicked => { root.select-settings("network"); }
+                                    }
+                                    NavRow {
+                                        icon: "";
+                                        label: "关于";
+                                        active: root.settings-section == "about";
+                                        clicked => { root.select-settings("about"); }
+                                    }
+                                }
                             }
-                            NavRow {
-                                icon: "";
-                                label: "常规";
-                                active: root.settings-section == "general";
-                                clicked => { root.select-settings("general"); }
-                            }
-                            NavRow {
-                                icon: "";
-                                label: "安全";
-                                active: root.settings-section == "security";
-                                clicked => { root.select-settings("security"); }
-                            }
-                            NavRow {
-                                icon: "";
-                                label: "网络";
-                                active: root.settings-section == "network";
-                                clicked => { root.select-settings("network"); }
-                            }
-                            NavRow {
-                                icon: "";
-                                label: "关于";
-                                active: root.settings-section == "about";
-                                clicked => { root.select-settings("about"); }
-                            }
+                            Rectangle { background: transparent; vertical-stretch: 1; }
                         }
                         ScrollView {
                             horizontal-stretch: 1;
@@ -977,6 +991,7 @@ export component MainWindow inherits Window {
                                     version: root.product-version;
                                     status: root.status;
                                     detail: root.detail;
+                                    alias-status: root.alias-status;
                                     // 别名行（Task 10 的组件，Task 11 接进落盘）。
                                     machine-alias <=> root.machine-alias;
                                     save-alias() => { root.save-alias(); }
@@ -1010,6 +1025,8 @@ export component MainWindow inherits Window {
                                     // 局域网发现开关与状态行（2A Task 12）。
                                     server-url <=> root.server-url;
                                     registration-code <=> root.registration-code;
+                                    network-status: root.network-status;
+                                    network-status-kind: root.network-status-kind;
                                     save-network() => { root.save-network(); }
                                     lan-discovery <=> root.lan-discovery;
                                     discovery-status: root.discovery-status;
@@ -1058,7 +1075,7 @@ export component MainWindow inherits Window {
                             color: Theme.text-main;
                             wrap: word-wrap;
                         }
-                        if root.trust-offered: CheckBox {
+                        if root.trust-offered: CheckOption {
                             checked <=> root.trust-checked;
                             text: "信任此设备，以后不再询问";
                             toggled => { root.trust-changed(self.checked); }

@@ -185,8 +185,11 @@ pub(crate) fn register_settings_callbacks_with_reload(
                     Ok(store) => {
                         if let Err(error) = settings_ui::save_alias(&store, &alias) {
                             tracing::warn!(error = %error, "别名没有保存");
-                        } else if let Some(tx) = &alias_reload {
-                            tx.send_modify(|n| *n = n.wrapping_add(1));
+                        } else {
+                            alias_window.set_alias_status("设备别名已保存".into());
+                            if let Some(tx) = &alias_reload {
+                                tx.send_modify(|n| *n = n.wrapping_add(1));
+                            }
                         }
                     }
                     Err(error) => tracing::warn!(error = %error, "设置存储打不开，别名没有保存"),
@@ -200,25 +203,59 @@ pub(crate) fn register_settings_callbacks_with_reload(
     window.on_save_network(move || {
         if let Some(ui) = network_window.component().upgrade() {
             let server_url = ui.get_server_url().to_string();
+            let trimmed = server_url.trim();
             let registration_code = ui.get_registration_code().to_string();
+            if !trimmed.is_empty()
+                && ((!trimmed.starts_with("http://") && !trimmed.starts_with("https://"))
+                    || yq_core::directory::HttpDirectory::new(trimmed, &registration_code).is_err())
+            {
+                network_window.set_network_status(
+                    "服务器地址格式无效：请填写 http:// 或 https:// 开头的完整地址（例如 http://107.172.127.175:8710）"
+                        .into(),
+                    "error",
+                );
+                return;
+            }
             match crate::paths::data_dir() {
                 Ok(dir) => match SettingsStore::open(&dir) {
                     Ok(store) => {
                         // 注册码只进 settings.json（低值机密，裁决 R-2A-4），
                         // 不进日志。
                         if let Err(error) =
-                            settings_ui::save_network(&store, &server_url, &registration_code)
+                            settings_ui::save_network(&store, trimmed, &registration_code)
                         {
                             tracing::warn!(error = %error, "网络设置没有保存");
-                        } else if let Some(tx) = &network_reload {
-                            tx.send_modify(|n| *n = n.wrapping_add(1));
+                            network_window
+                                .set_network_status(format!("保存网络设置失败：{error}"), "error");
+                        } else {
+                            if trimmed.is_empty() {
+                                network_window.set_network_status(
+                                    "已清除服务器配置，当前使用局域网直连或连接票据".into(),
+                                    "info",
+                                );
+                            } else {
+                                network_window.set_network_status(
+                                    "已保存配置，正在连接服务器验证注册…".into(),
+                                    "info",
+                                );
+                                network_window
+                                    .set_footer_status("正在连接目录服务器…".into(), false);
+                            }
+                            if let Some(tx) = &network_reload {
+                                tx.send_modify(|n| *n = n.wrapping_add(1));
+                            }
                         }
                     }
                     Err(error) => {
-                        tracing::warn!(error = %error, "设置存储打不开，网络设置没有保存")
+                        tracing::warn!(error = %error, "设置存储打不开，网络设置没有保存");
+                        network_window
+                            .set_network_status(format!("设置存储打不开：{error}"), "error");
                     }
                 },
-                Err(error) => tracing::warn!(error = %error, "数据目录不可用，网络设置没有保存"),
+                Err(error) => {
+                    tracing::warn!(error = %error, "数据目录不可用，网络设置没有保存");
+                    network_window.set_network_status(format!("数据目录不可用：{error}"), "error");
+                }
             }
         }
     });

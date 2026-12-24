@@ -9,7 +9,7 @@
 // 传输卡从 y=404 起；卡内边距上 8 左右 10 下 8；传输卡标题行 40、表头 24、
 // 行高 40，传输行从 y=488 起每行 40；传输表列宽 名称 150、状态 120
 // （状态列 x=178..298）；发送按钮的中列 x=440..560。
-import { ListView, LineEdit } from "std-widgets.slint";
+import { ListView, LineEdit, Palette } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Card, PrimaryButton, SecondaryButton, TitleBarButton } from "widgets.slint";
 
@@ -232,6 +232,8 @@ component BrowserPanel inherits Card {
         ListView {
             for entry[index] in root.entries: Rectangle {
                 height: 32px;
+                border-radius: 4px;
+                background: entry.selected ? Theme.nav-active-bg : transparent;
                 HorizontalLayout {
                     spacing: 6px;
                     // 勾选：小方框，选中主色底白勾；点击把索引交回 Rust。
@@ -244,7 +246,7 @@ component BrowserPanel inherits Card {
                             y: (parent.height - self.height) / 2;
                             border-radius: 3px;
                             border-width: 1.5px;
-                            border-color: entry.selected ? Theme.primary : Theme.input-border;
+                            border-color: entry.selected ? Theme.primary : Theme.control-border-strong;
                             background: entry.selected ? Theme.primary : Theme.card-bg;
                             if entry.selected: Path {
                                 width: 12px;
@@ -277,7 +279,8 @@ component BrowserPanel inherits Card {
                         Text {
                             text: entry.name;
                             font-size: 13px;
-                            color: Theme.text-main;
+                            font-weight: entry.selected ? 600 : 400;
+                            color: entry.selected ? Theme.nav-active-text : Theme.text-main;
                             vertical-alignment: center;
                             overflow: elide;
                         }
@@ -330,6 +333,10 @@ export component FileWindow inherits Window {
     height: 700px;
     background: Theme.window-bg;
     default-font-family: Theme.font-family;
+
+    init => {
+        Palette.color-scheme = ColorScheme.light;
+    }
 
     // —— 接口（brief 定死，勿改名）——
     in property <string> title-text;

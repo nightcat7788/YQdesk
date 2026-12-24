@@ -92,6 +92,7 @@ pub enum PresenceEvent {
     Registered { short_id: String },
     Devices(Vec<yq_core::directory::DeviceRow>),
     Refused,
+    Unreachable,
 }
 
 /// 在线心跳（产品周期 [`HEARTBEAT`]）：注册拿 9 位短 ID（幂等）、地址变
@@ -237,7 +238,10 @@ pub async fn register_self(
             on_event(PresenceEvent::Refused);
             Err(DirectoryError::Status(401))
         }
-        Err(error) => Err(error),
+        Err(error) => {
+            on_event(PresenceEvent::Unreachable);
+            Err(error)
+        }
     }
 }
 

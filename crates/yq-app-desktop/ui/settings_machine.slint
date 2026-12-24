@@ -3,7 +3,7 @@
 // 就喂名称/状态/明细；ID 由注册的短 ID 填）。
 import { LineEdit } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { Card, SecondaryButton } from "widgets.slint";
+import { Card, SecondaryButton, StatusBanner } from "widgets.slint";
 
 export component SettingsMachine inherits Rectangle {
     in property <string> machine-name;
@@ -11,6 +11,7 @@ export component SettingsMachine inherits Rectangle {
     in property <string> version;
     in property <string> status;
     in property <string> detail;
+    in property <string> alias-status;
 
     in-out property <string> machine-alias;   // "" = 用主机名（settings.json 的 device_alias）
     callback save-alias();                    // 修改 → settings_ui 落盘 + 下次注册带新别名
@@ -76,6 +77,10 @@ export component SettingsMachine inherits Rectangle {
                             text: "保存";
                             clicked => { root.save-alias(); }
                         }
+                    }
+                    if root.alias-status != "": StatusBanner {
+                        text: root.alias-status;
+                        kind: "ok";
                     }
                 }
                 VerticalLayout {

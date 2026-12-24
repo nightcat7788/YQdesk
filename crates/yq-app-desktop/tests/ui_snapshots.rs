@@ -532,6 +532,71 @@ fn the_general_settings_renders_overlay_toggle() {
     });
 }
 
+/// 设置 › 网络与安全：注册成功/失败反馈横幅醒目着色，高对比自绘复选/单选与二级导航选中态清晰可辨。
+#[test]
+fn the_network_feedback_banner_and_security_selections_render_with_high_contrast() {
+    const SUCCESS_BG: (u8, u8, u8) = (0xEC, 0xFD, 0xF3);
+    const ERROR_BG: (u8, u8, u8) = (0xFE, 0xF2, 0xF2);
+    const NAV_ACTIVE_BG: (u8, u8, u8) = (0xE1, 0xEC, 0xFF);
+
+    on_ui_thread(|| {
+        let (handle, window) = assist_window();
+        handle.set_page("settings".into());
+        handle.set_settings_section("network".into());
+
+        // 二级导航当前选中「网络」：出现高对比浅蓝选中底（#E1ECFF）。
+        let nav_idle = render(&window);
+        let active_nav = count_color_in(&nav_idle, (260, 470, 48, 360), NAV_ACTIVE_BG, 3);
+        assert!(
+            active_nav > 1500,
+            "设置页二级导航当前项缺少高对比浅蓝选中底（像素 {active_nav} 个）"
+        );
+
+        // 服务器注册成功：绿色横幅出现。
+        handle.set_network_status(
+            "已连接服务器并注册成功 · 本机设备ID：293 874 622".into(),
+            "ok",
+        );
+        let ok_img = render(&window);
+        save("settings-network-ok.png", &ok_img);
+        let green_banner = count_color_in(&ok_img, (460, 980, 260, 470), SUCCESS_BG, 3);
+        assert!(
+            green_banner > 2000,
+            "服务器注册成功未渲染绿色反馈横幅（绿底像素 {green_banner} 个）"
+        );
+
+        // 服务器注册失败：切换为红色错误横幅。
+        handle.set_network_status("服务器拒绝了注册：检查服务器地址与注册码".into(), "error");
+        let err_img = render(&window);
+        save("settings-network-error.png", &err_img);
+        let red_banner = count_color_in(&err_img, (460, 980, 260, 470), ERROR_BG, 3);
+        assert!(
+            red_banner > 2000,
+            "服务器注册失败未渲染红色错误横幅（红底像素 {red_banner} 个）"
+        );
+
+        // 设置 › 安全：高对比自绘复选框与单选胶囊，多勾一项主色蓝像素显著增加。
+        handle.set_settings_section("security".into());
+        handle.set_security_mode(true, false, false);
+        handle.set_security_refresh(yq_core::settings::CodeRefresh::AfterSession);
+        let one_checked = render(&window);
+        let blue_one = count_color_in(&one_checked, (460, 980, 80, 460), PRIMARY, 3);
+        assert!(
+            blue_one > 150,
+            "安全页选中项未渲染主色蓝复选/单选标记（蓝像素 {blue_one} 个）"
+        );
+
+        handle.set_security_mode(true, true, false);
+        let two_checked = render(&window);
+        save("settings-security.png", &two_checked);
+        let blue_two = count_color_in(&two_checked, (460, 980, 80, 460), PRIMARY, 3);
+        assert!(
+            blue_two > blue_one + 150,
+            "多勾选一项后主色蓝标记像素未显著增加（1项 {blue_one}，2项 {blue_two}）"
+        );
+    });
+}
+
 // —— 串流窗口（PPDesk 风格深色居中悬浮胶囊 HUD、快捷键弹窗、关窗确认）——
 
 fn stream_window(fullscreen: bool) -> (StreamWindow, Rc<MinimalSoftwareWindow>) {
