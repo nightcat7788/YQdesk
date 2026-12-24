@@ -1,0 +1,637 @@
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../bridge/yq_ffi_bridge.dart';
+import '../models/yq_state.dart';
+import '../theme/yq_theme.dart';
+import '../widgets/status_banner.dart';
+
+class AssistScreen extends StatefulWidget {
+  const AssistScreen({super.key, required this.bridge});
+
+  final YqFfiBridge bridge;
+
+  @override
+  State<AssistScreen> createState() => _AssistScreenState();
+}
+
+class _AssistScreenState extends State<AssistScreen> {
+  final TextEditingController _partnerIdController = TextEditingController();
+  final TextEditingController _partnerCodeController = TextEditingController();
+
+  bool _showLocalCode = false;
+  bool _showPartnerCode = false;
+  String _permission = 'control';
+  String _parseBanner = '';
+  bool _suppressAutoParse = false;
+
+  @override
+  void dispose() {
+    _partnerIdController.dispose();
+    _partnerCodeController.dispose();
+    super.dispose();
+  }
+
+  void _copyText(String value, String label) {
+    if (value.isEmpty) return;
+    Clipboard.setData(ClipboardData(text: value));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('已复制$label'),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
+
+  void _trySmartSplit(String rawText) {
+    if (_suppressAutoParse) return;
+    final trimmed = rawText.trim();
+    if (trimmed.length < 10) return;
+    final looksStructured =
+        trimmed.startsWith('YQ1.') ||
+        trimmed.startsWith('yq1://') ||
+        trimmed.contains('\n') ||
+        trimmed.contains('验证码') ||
+        trimmed.contains('密码') ||
+        trimmed.contains('code=') ||
+        trimmed.contains('：') ||
+        trimmed.contains(':');
+    if (!looksStructured) return;
+
+    final parsed = widget.bridge.parseShareText(trimmed);
+    if (!parsed.ok) return;
+
+    _suppressAutoParse = true;
+    try {
+      if (parsed.id != null && parsed.id!.isNotEmpty) {
+        _partnerIdController.text = parsed.id!;
+        _partnerIdController.selection = TextSelection.collapsed(
+          offset: _partnerIdController.text.length,
+        );
+      }
+      if (parsed.code != null && parsed.code!.isNotEmpty) {
+        _partnerCodeController.text = parsed.code!;
+      }
+      setState(() {
+        _parseBanner = parsed.isTicket
+            ? '已自动识别连接票据并填充设备 ID 与验证码'
+            : '已自动拆分分享文案并填充伙伴 ID 与验证码';
+      });
+    } finally {
+      _suppressAutoParse = false;
+    }
+  }
+
+  Future<void> _pasteFromClipboard() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text?.trim() ?? '';
+    if (text.isEmpty || !mounted) return;
+    final parsed = widget.bridge.parseShareText(text);
+    if (parsed.ok) {
+      _suppressAutoParse = true;
+      if (parsed.id != null && parsed.id!.isNotEmpty) {
+        _partnerIdController.text = parsed.id!;
+      }
+      if (parsed.code != null && parsed.code!.isNotEmpty) {
+        _partnerCodeController.text = parsed.code!;
+      }
+      _suppressAutoParse = false;
+      setState(() {
+        _parseBanner = '已从剪贴板智能识别伙伴 ID 与验证码';
+      });
+    } else {
+      _partnerIdController.text = text;
+      setState(() => _parseBanner = '');
+    }
+  }
+
+  void _connectNow() {
+    final target = _partnerIdController.text.trim();
+    final code = _partnerCodeController.text.trim();
+    if (target.isEmpty) {
+      setState(() => _parseBanner = '');
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请先输入伙伴设备 ID 或粘贴分享票据')),
+      );
+      return;
+    }
+    widget.bridge.connect(
+      target: target,
+      code: code,
+      permission: _permission,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final state = widget.bridge.state;
+    final p = YqTheme.paletteOf(context);
+    final isWide = MediaQuery.sizeOf(context).width >= 940;
+
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(24),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 1080),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '远程协助',
+                style: TextStyle(
+                  color: p.textPrimary,
+                  fontSize: 22,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                '分享本机设备 ID 与临时验证码以接受协助，或输入伙伴 ID 建立零拷贝低延迟远控。',
+                style: TextStyle(color: p.textSecondary, fontSize: 13.5),
+              ),
+              const SizedBox(height: 20),
+              if (isWide)
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(child: _buildLocalDeviceCard(context, state)),
+                    const SizedBox(width: 20),
+                    Expanded(child: _buildPartnerConnectCard(context, state)),
+                  ],
+                )
+              else ...[
+                _buildLocalDeviceCard(context, state),
+                const SizedBox(height: 16),
+                _buildPartnerConnectCard(context, state),
+              ],
+              const SizedBox(height: 20),
+              _buildRecentDevicesSection(context, state),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildLocalDeviceCard(BuildContext context, YqState state) {
+    final p = YqTheme.paletteOf(context);
+    final allow = state.allowRemote;
+    final compactId =
+        state.deviceId.replaceAll(RegExp(r'[\s\u2009\u00A0]+'), '');
+    final hasRegisteredId = RegExp(r'^\d{9}$').hasMatch(compactId);
+    final displayCode = state.deviceCode.isEmpty
+        ? '------'
+        : (_showLocalCode
+              ? state.deviceCode
+              : '•' * state.deviceCode.length.clamp(6, 10));
+
+    return YqSectionCard(
+      title: '本设备识别码',
+      subtitle: state.deviceName,
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            allow ? '允许远控' : '已暂停',
+            style: TextStyle(
+              color: allow ? p.okFg : p.textMuted,
+              fontSize: 12.5,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(width: 6),
+          Switch(
+            key: const Key('allow_remote_switch'),
+            value: allow,
+            onChanged: (_) => widget.bridge.toggleAllowRemote(),
+          ),
+        ],
+      ),
+      child: AnimatedOpacity(
+        duration: const Duration(milliseconds: 180),
+        opacity: allow ? 1.0 : 0.52,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                color: p.cardSubtleBg,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: p.border, width: 1.2),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Text(
+                        '设备 ID',
+                        style: TextStyle(
+                          color: p.textSecondary,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const Spacer(),
+                      TextButton.icon(
+                        key: const Key('copy_share_text_button'),
+                        onPressed: !allow
+                            ? null
+                            : hasRegisteredId
+                            ? () => _copyText(
+                                '设备 ID：${state.formattedDeviceId}\n验证码：${state.deviceCode}',
+                                '分享文案（ID + 验证码）',
+                              )
+                            : state.ticket.isNotEmpty
+                            ? () => _copyText(state.ticket, '直连票据')
+                            : null,
+                        icon: const Icon(Icons.copy_all_rounded, size: 16),
+                        label: Text(hasRegisteredId ? '复制分享文案' : '复制直连票据'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: SelectableText(
+                          state.formattedDeviceId,
+                          style: TextStyle(
+                            color: p.textPrimary,
+                            fontSize: 28,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 1.2,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        key: const Key('copy_device_id_button'),
+                        tooltip: hasRegisteredId ? '复制设备 ID' : '尚未注册设备 ID',
+                        onPressed: allow && hasRegisteredId
+                            ? () => _copyText(compactId, '设备 ID')
+                            : null,
+                        icon: const Icon(Icons.copy_rounded, size: 19),
+                      ),
+                    ],
+                  ),
+                  const Divider(height: 22),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '临时验证码',
+                              style: TextStyle(
+                                color: p.textSecondary,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              displayCode,
+                              key: const Key('local_device_code_text'),
+                              style: TextStyle(
+                                color: p.textPrimary,
+                                fontSize: 20,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: 2.0,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      IconButton(
+                        key: const Key('toggle_local_code_visibility'),
+                        tooltip: _showLocalCode ? '隐藏验证码' : '显示验证码',
+                        onPressed: () =>
+                            setState(() => _showLocalCode = !_showLocalCode),
+                        icon: Icon(
+                          _showLocalCode
+                              ? Icons.visibility_off_rounded
+                              : Icons.visibility_rounded,
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: '复制验证码',
+                        onPressed: allow
+                            ? () => _copyText(state.deviceCode, '验证码')
+                            : null,
+                        icon: const Icon(Icons.copy_rounded, size: 19),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 14),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    color: p.infoBg,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: p.infoBorder.withAlpha(140)),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.verified_user_outlined,
+                        size: 15,
+                        color: p.infoBorder,
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        state.authSummary.isNotEmpty
+                            ? state.authSummary
+                            : '验证码或弹窗确认',
+                        style: TextStyle(
+                          color: p.infoFg,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                OutlinedButton.icon(
+                  onPressed: allow && state.ticket.isNotEmpty
+                      ? () => _copyText(state.ticket, '直连票据')
+                      : null,
+                  icon: const Icon(Icons.link_rounded, size: 16),
+                  label: const Text('复制票据'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: allow ? () => widget.bridge.newTicket() : null,
+                  icon: const Icon(Icons.refresh_rounded, size: 16),
+                  label: const Text('刷新票据'),
+                ),
+              ],
+            ),
+            if (!allow) ...[
+              const SizedBox(height: 12),
+              const YqStatusBanner(
+                kind: YqNetworkStatusKind.info,
+                message: '当前已关闭「允许远控」，外部设备无法发起协助连接。',
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPartnerConnectCard(BuildContext context, YqState state) {
+    final p = YqTheme.paletteOf(context);
+    return YqSectionCard(
+      title: '远程控制伙伴',
+      subtitle: '支持直接粘贴包含设备 ID 与验证码的分享文案或 yq1:// 票据',
+      trailing: TextButton.icon(
+        onPressed: _pasteFromClipboard,
+        icon: const Icon(Icons.content_paste_go_rounded, size: 17),
+        label: const Text('智能粘贴'),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          TextField(
+            key: const Key('partner_id_field'),
+            controller: _partnerIdController,
+            onChanged: _trySmartSplit,
+            decoration: const InputDecoration(
+              labelText: '伙伴设备 ID / 分享文案 / 票据',
+              hintText: '例如 619 204 831 或粘贴完整分享文本',
+              prefixIcon: Icon(Icons.desktop_windows_rounded, size: 20),
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            key: const Key('partner_code_field'),
+            controller: _partnerCodeController,
+            obscureText: !_showPartnerCode,
+            onSubmitted: (_) => _connectNow(),
+            decoration: InputDecoration(
+              labelText: '访问验证码（可选）',
+              hintText: '留空则由对方弹窗手动确认',
+              prefixIcon: const Icon(Icons.lock_outline_rounded, size: 20),
+              suffixIcon: IconButton(
+                tooltip: _showPartnerCode ? '隐藏验证码' : '显示验证码',
+                onPressed: () =>
+                    setState(() => _showPartnerCode = !_showPartnerCode),
+                icon: Icon(
+                  _showPartnerCode
+                      ? Icons.visibility_off_rounded
+                      : Icons.visibility_rounded,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Text(
+                '连接权限',
+                style: TextStyle(
+                  color: p.textSecondary,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: YqSegmentedPills<String>(
+                  expand: true,
+                  value: _permission,
+                  onChanged: (v) => setState(() => _permission = v),
+                  options: const [
+                    YqPillOption(
+                      value: 'control',
+                      label: '控制桌面',
+                      icon: Icons.mouse_rounded,
+                    ),
+                    YqPillOption(
+                      value: 'view',
+                      label: '仅观看',
+                      icon: Icons.visibility_outlined,
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 16),
+          FilledButton.icon(
+            key: const Key('connect_partner_button'),
+            onPressed: _connectNow,
+            icon: const Icon(Icons.rocket_launch_rounded, size: 18),
+            label: const Text('连接伙伴设备'),
+          ),
+          if (_parseBanner.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            YqStatusBanner(
+              kind: YqNetworkStatusKind.ok,
+              message: _parseBanner,
+            ),
+          ],
+          if (state.assistHint.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            YqStatusBanner(
+              kind: YqNetworkStatusKind.info,
+              message: state.assistHint,
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildRecentDevicesSection(BuildContext context, YqState state) {
+    final p = YqTheme.paletteOf(context);
+    return YqSectionCard(
+      title: '最近连接',
+      subtitle: '点击设备卡片即可快速回填或一键连接',
+      child: state.recentDevices.isEmpty
+          ? Padding(
+              padding: const EdgeInsets.symmetric(vertical: 18),
+              child: Row(
+                children: [
+                  Icon(Icons.history_rounded, color: p.textMuted, size: 22),
+                  const SizedBox(width: 10),
+                  Text(
+                    '暂无最近连接记录，成功发起一次远程协助后会自动展示在这里。',
+                    style: TextStyle(color: p.textSecondary, fontSize: 13.5),
+                  ),
+                ],
+              ),
+            )
+          : Wrap(
+              spacing: 12,
+              runSpacing: 12,
+              children: state.recentDevices
+                  .map(
+                    (item) => SizedBox(
+                      width: 280,
+                      child: Material(
+                        color: p.cardSubtleBg,
+                        borderRadius: BorderRadius.circular(12),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(12),
+                          onTap: () {
+                            _partnerIdController.text = item.id;
+                            widget.bridge.connect(
+                              target: item.id,
+                              code: _partnerCodeController.text.trim(),
+                              permission: _permission,
+                            );
+                          },
+                          child: Container(
+                            padding: const EdgeInsets.all(14),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(color: p.border),
+                            ),
+                            child: Row(
+                              children: [
+                                Container(
+                                  width: 40,
+                                  height: 40,
+                                  decoration: BoxDecoration(
+                                    color: p.navActiveBg,
+                                    borderRadius: BorderRadius.circular(10),
+                                  ),
+                                  child: Icon(
+                                    _platformIcon(item.platform),
+                                    color: p.navActiveFg,
+                                    size: 21,
+                                  ),
+                                ),
+                                const SizedBox(width: 12),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Row(
+                                        children: [
+                                          Expanded(
+                                            child: Text(
+                                              item.name.isNotEmpty
+                                                  ? item.name
+                                                  : item.displayId,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                color: p.textPrimary,
+                                                fontSize: 14,
+                                                fontWeight: FontWeight.w700,
+                                              ),
+                                            ),
+                                          ),
+                                          const SizedBox(width: 6),
+                                          Container(
+                                            width: 8,
+                                            height: 8,
+                                            decoration: BoxDecoration(
+                                              shape: BoxShape.circle,
+                                              color: item.online
+                                                  ? const Color(0xFF16A34A)
+                                                  : p.borderStrong,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                      const SizedBox(height: 3),
+                                      Text(
+                                        '${item.displayId} · ${item.platform.isNotEmpty ? item.platform : "桌面"}',
+                                        style: TextStyle(
+                                          color: p.textSecondary,
+                                          fontSize: 12,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                Icon(
+                                  Icons.chevron_right_rounded,
+                                  color: p.textMuted,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  )
+                  .toList(growable: false),
+            ),
+    );
+  }
+
+  IconData _platformIcon(String platform) {
+    final lower = platform.toLowerCase();
+    if (lower.contains('mac') || lower.contains('ios')) {
+      return Icons.laptop_mac_rounded;
+    }
+    if (lower.contains('android')) {
+      return Icons.phone_android_rounded;
+    }
+    if (lower.contains('linux')) {
+      return Icons.terminal_rounded;
+    }
+    return Icons.desktop_windows_rounded;
+  }
+}

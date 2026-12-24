@@ -1,0 +1,659 @@
+import 'dart:convert';
+
+enum YqNetworkStatusKind { none, info, ok, error }
+
+enum YqSessionPhase { idle, connecting, connected, reconnecting, error }
+
+enum YqSignalLevel { none, poor, fair, good }
+
+class YqTrustedDevice {
+  const YqTrustedDevice({
+    required this.key,
+    required this.name,
+    required this.permission,
+  });
+
+  final String key;
+  final String name;
+  final String permission;
+
+  factory YqTrustedDevice.fromJson(Map<String, dynamic> json) {
+    return YqTrustedDevice(
+      key: _asString(json['key']),
+      name: _asString(json['name']),
+      permission: _asString(json['permission']),
+    );
+  }
+}
+
+class YqSecurityState {
+  const YqSecurityState({
+    this.authCode = true,
+    this.authPrompt = true,
+    this.authDual = false,
+    this.refreshMode = 0,
+    this.passwordStatus = '',
+    this.trustedDevices = const [],
+  });
+
+  final bool authCode;
+  final bool authPrompt;
+  final bool authDual;
+  final int refreshMode;
+  final String passwordStatus;
+  final List<YqTrustedDevice> trustedDevices;
+
+  factory YqSecurityState.fromJson(Map<String, dynamic> json) {
+    return YqSecurityState(
+      authCode: _asBool(json['authCode'], fallback: true),
+      authPrompt: _asBool(json['authPrompt'], fallback: true),
+      authDual: _asBool(json['authDual'], fallback: false),
+      refreshMode: _asInt(json['refreshMode']).clamp(0, 2),
+      passwordStatus: _asString(json['passwordStatus']),
+      trustedDevices: _asList(json['trustedDevices'])
+          .map((e) => YqTrustedDevice.fromJson(_asMap(e)))
+          .toList(growable: false),
+    );
+  }
+
+  YqSecurityState copyWith({
+    bool? authCode,
+    bool? authPrompt,
+    bool? authDual,
+    int? refreshMode,
+    String? passwordStatus,
+    List<YqTrustedDevice>? trustedDevices,
+  }) {
+    return YqSecurityState(
+      authCode: authCode ?? this.authCode,
+      authPrompt: authPrompt ?? this.authPrompt,
+      authDual: authDual ?? this.authDual,
+      refreshMode: refreshMode ?? this.refreshMode,
+      passwordStatus: passwordStatus ?? this.passwordStatus,
+      trustedDevices: trustedDevices ?? this.trustedDevices,
+    );
+  }
+}
+
+class YqDeviceItem {
+  const YqDeviceItem({
+    required this.id,
+    required this.name,
+    required this.platform,
+    required this.online,
+    required this.controlled,
+  });
+
+  final String id;
+  final String name;
+  final String platform;
+  final bool online;
+  final bool controlled;
+
+  factory YqDeviceItem.fromJson(Map<String, dynamic> json) {
+    return YqDeviceItem(
+      id: _asString(json['id']),
+      name: _asString(json['name']),
+      platform: _asString(json['platform']),
+      online: _asBool(json['online']),
+      controlled: _asBool(json['controlled']),
+    );
+  }
+}
+
+class YqRecentDevice {
+  const YqRecentDevice({
+    required this.id,
+    required this.displayId,
+    required this.name,
+    required this.platform,
+    required this.online,
+  });
+
+  final String id;
+  final String displayId;
+  final String name;
+  final String platform;
+  final bool online;
+
+  factory YqRecentDevice.fromJson(Map<String, dynamic> json) {
+    final id = _asString(json['id']);
+    final displayId = _asString(json['displayId']);
+    return YqRecentDevice(
+      id: id,
+      displayId: displayId.isNotEmpty ? displayId : formatGroupedDeviceId(id),
+      name: _asString(json['name']),
+      platform: _asString(json['platform']),
+      online: _asBool(json['online']),
+    );
+  }
+}
+
+class YqPromptRequest {
+  const YqPromptRequest({
+    required this.text,
+    required this.trustOffered,
+  });
+
+  final String text;
+  final bool trustOffered;
+
+  factory YqPromptRequest.fromJson(Map<String, dynamic> json) {
+    return YqPromptRequest(
+      text: _asString(json['text']),
+      trustOffered: _asBool(json['trustOffered']),
+    );
+  }
+}
+
+class YqDisplayInfo {
+  const YqDisplayInfo({
+    required this.rawId,
+    required this.name,
+    required this.width,
+    required this.height,
+    required this.primary,
+    required this.active,
+  });
+
+  /// Preserves the exact wire type (`int` or `String`) returned by `yq_ffi` so
+  /// `select_display` echoes the matching JSON representation back to Rust.
+  final Object rawId;
+  final String name;
+  final int width;
+  final int height;
+  final bool primary;
+  final bool active;
+
+  String get idLabel => rawId.toString();
+
+  factory YqDisplayInfo.fromJson(Map<String, dynamic> json) {
+    final raw = json['id'];
+    final Object normalizedId = raw is int || raw is String
+        ? raw
+        : (raw is num ? raw.toInt() : 0);
+    return YqDisplayInfo(
+      rawId: normalizedId,
+      name: _asString(json['name'], fallback: '显示器 ${normalizedId.toString()}'),
+      width: _asInt(json['width']),
+      height: _asInt(json['height']),
+      primary: _asBool(json['primary']),
+      active: _asBool(json['active']),
+    );
+  }
+
+  YqDisplayInfo copyWith({bool? active}) {
+    return YqDisplayInfo(
+      rawId: rawId,
+      name: name,
+      width: width,
+      height: height,
+      primary: primary,
+      active: active ?? this.active,
+    );
+  }
+}
+
+class YqPinAlert {
+  const YqPinAlert({
+    required this.peerId,
+    required this.expectedKey,
+    required this.actualKey,
+  });
+
+  final String peerId;
+  final String expectedKey;
+  final String actualKey;
+
+  factory YqPinAlert.fromJson(Map<String, dynamic> json) {
+    return YqPinAlert(
+      peerId: _asString(json['peerId']),
+      expectedKey: _asString(json['expectedKey']),
+      actualKey: _asString(json['actualKey']),
+    );
+  }
+}
+
+class YqSessionState {
+  const YqSessionState({
+    this.phase = YqSessionPhase.idle,
+    this.peerLabel = '',
+    this.notice = '',
+    this.error = '',
+    this.readOnly = false,
+    this.signal = YqSignalLevel.none,
+    this.sessionTime = '00:00',
+    this.hudTelemetry = '',
+    this.hudRelay = false,
+    this.width = 0,
+    this.height = 0,
+    this.frameSeq = 0,
+    this.clipboardOn = true,
+    this.audioOn = true,
+    this.remoteMuted = false,
+    this.relativeMouse = false,
+    this.displays = const [],
+    this.pinAlert,
+  });
+
+  final YqSessionPhase phase;
+  final String peerLabel;
+  final String notice;
+  final String error;
+  final bool readOnly;
+  final YqSignalLevel signal;
+  final String sessionTime;
+  final String hudTelemetry;
+  final bool hudRelay;
+  final int width;
+  final int height;
+  final int frameSeq;
+  final bool clipboardOn;
+  final bool audioOn;
+  final bool remoteMuted;
+  final bool relativeMouse;
+  final List<YqDisplayInfo> displays;
+  final YqPinAlert? pinAlert;
+
+  bool get isActive => phase != YqSessionPhase.idle;
+
+  factory YqSessionState.fromJson(Map<String, dynamic> json) {
+    return YqSessionState(
+      phase: _parseSessionPhase(json['phase']),
+      peerLabel: _asString(json['peerLabel']),
+      notice: _asString(json['notice']),
+      error: _asString(json['error']),
+      readOnly: _asBool(json['readOnly']),
+      signal: _parseSignalLevel(json['signal']),
+      sessionTime: _asString(json['sessionTime'], fallback: '00:00'),
+      hudTelemetry: _asString(json['hudTelemetry']),
+      hudRelay: _asBool(json['hudRelay']),
+      width: _asInt(json['width']),
+      height: _asInt(json['height']),
+      frameSeq: _asInt(json['frameSeq']),
+      clipboardOn: _asBool(json['clipboardOn'], fallback: true),
+      audioOn: _asBool(json['audioOn'], fallback: true),
+      remoteMuted: _asBool(json['remoteMuted']),
+      relativeMouse: _asBool(json['relativeMouse']),
+      displays: _asList(json['displays'])
+          .map((e) => YqDisplayInfo.fromJson(_asMap(e)))
+          .toList(growable: false),
+      pinAlert: json['pinAlert'] is Map<String, dynamic>
+          ? YqPinAlert.fromJson(json['pinAlert'] as Map<String, dynamic>)
+          : null,
+    );
+  }
+
+  YqSessionState copyWith({
+    YqSessionPhase? phase,
+    String? peerLabel,
+    String? notice,
+    String? error,
+    bool? readOnly,
+    YqSignalLevel? signal,
+    String? sessionTime,
+    String? hudTelemetry,
+    bool? hudRelay,
+    int? width,
+    int? height,
+    int? frameSeq,
+    bool? clipboardOn,
+    bool? audioOn,
+    bool? remoteMuted,
+    bool? relativeMouse,
+    List<YqDisplayInfo>? displays,
+    YqPinAlert? pinAlert,
+    bool clearPinAlert = false,
+  }) {
+    return YqSessionState(
+      phase: phase ?? this.phase,
+      peerLabel: peerLabel ?? this.peerLabel,
+      notice: notice ?? this.notice,
+      error: error ?? this.error,
+      readOnly: readOnly ?? this.readOnly,
+      signal: signal ?? this.signal,
+      sessionTime: sessionTime ?? this.sessionTime,
+      hudTelemetry: hudTelemetry ?? this.hudTelemetry,
+      hudRelay: hudRelay ?? this.hudRelay,
+      width: width ?? this.width,
+      height: height ?? this.height,
+      frameSeq: frameSeq ?? this.frameSeq,
+      clipboardOn: clipboardOn ?? this.clipboardOn,
+      audioOn: audioOn ?? this.audioOn,
+      remoteMuted: remoteMuted ?? this.remoteMuted,
+      relativeMouse: relativeMouse ?? this.relativeMouse,
+      displays: displays ?? this.displays,
+      pinAlert: clearPinAlert ? null : (pinAlert ?? this.pinAlert),
+    );
+  }
+}
+
+class YqState {
+  const YqState({
+    this.deviceName = 'YQdesk 设备',
+    this.deviceId = '',
+    this.deviceCode = '',
+    this.allowRemote = true,
+    this.beingControlled = false,
+    this.ticket = '',
+    this.authSummary = '验证码或弹窗确认',
+    this.footerStatus = '等待连接服务',
+    this.footerOnline = false,
+    this.assistHint = '',
+    this.serverUrl = '',
+    this.registrationCode = '',
+    this.lanDiscovery = true,
+    this.discoveryStatus = '',
+    this.networkStatus = '',
+    this.networkStatusKind = YqNetworkStatusKind.none,
+    this.machineAlias = '',
+    this.aliasStatus = '',
+    this.overlayShow = true,
+    this.security = const YqSecurityState(),
+    this.devices = const [],
+    this.recentDevices = const [],
+    this.prompt,
+    this.session = const YqSessionState(),
+  });
+
+  final String deviceName;
+  final String deviceId;
+  final String deviceCode;
+  final bool allowRemote;
+  final bool beingControlled;
+  final String ticket;
+  final String authSummary;
+  final String footerStatus;
+  final bool footerOnline;
+  final String assistHint;
+  final String serverUrl;
+  final String registrationCode;
+  final bool lanDiscovery;
+  final String discoveryStatus;
+  final String networkStatus;
+  final YqNetworkStatusKind networkStatusKind;
+  final String machineAlias;
+  final String aliasStatus;
+  final bool overlayShow;
+  final YqSecurityState security;
+  final List<YqDeviceItem> devices;
+  final List<YqRecentDevice> recentDevices;
+  final YqPromptRequest? prompt;
+  final YqSessionState session;
+
+  String get formattedDeviceId => formatGroupedDeviceId(deviceId);
+
+  factory YqState.fromJsonString(String raw) {
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map<String, dynamic>) {
+      return const YqState();
+    }
+    return YqState.fromJson(decoded);
+  }
+
+  factory YqState.fromJson(Map<String, dynamic> json) {
+    final statusText = _asString(json['networkStatus']);
+    final parsedKind = _parseNetworkKind(json['networkStatusKind'], statusText);
+    return YqState(
+      deviceName: _asString(json['deviceName'], fallback: 'YQdesk 设备'),
+      deviceId: _asString(json['deviceId']),
+      deviceCode: _asString(json['deviceCode']),
+      allowRemote: _asBool(json['allowRemote'], fallback: true),
+      beingControlled: _asBool(json['beingControlled']),
+      ticket: _asString(json['ticket']),
+      authSummary: _asString(json['authSummary']),
+      footerStatus: _asString(json['footerStatus']),
+      footerOnline: _asBool(json['footerOnline']),
+      assistHint: _asString(json['assistHint']),
+      serverUrl: _asString(json['serverUrl']),
+      registrationCode: _asString(json['registrationCode']),
+      lanDiscovery: _asBool(json['lanDiscovery'], fallback: true),
+      discoveryStatus: _asString(json['discoveryStatus']),
+      networkStatus: statusText,
+      networkStatusKind: parsedKind,
+      machineAlias: _asString(json['machineAlias']),
+      aliasStatus: _asString(json['aliasStatus']),
+      overlayShow: _asBool(json['overlayShow'], fallback: true),
+      security: YqSecurityState.fromJson(_asMap(json['security'])),
+      devices: _asList(json['devices'])
+          .map((e) => YqDeviceItem.fromJson(_asMap(e)))
+          .toList(growable: false),
+      recentDevices: _asList(json['recentDevices'])
+          .map((e) => YqRecentDevice.fromJson(_asMap(e)))
+          .toList(growable: false),
+      prompt: json['prompt'] is Map<String, dynamic>
+          ? YqPromptRequest.fromJson(json['prompt'] as Map<String, dynamic>)
+          : null,
+      session: YqSessionState.fromJson(_asMap(json['session'])),
+    );
+  }
+
+  YqState copyWith({
+    String? deviceName,
+    String? deviceId,
+    String? deviceCode,
+    bool? allowRemote,
+    bool? beingControlled,
+    String? ticket,
+    String? authSummary,
+    String? footerStatus,
+    bool? footerOnline,
+    String? assistHint,
+    String? serverUrl,
+    String? registrationCode,
+    bool? lanDiscovery,
+    String? discoveryStatus,
+    String? networkStatus,
+    YqNetworkStatusKind? networkStatusKind,
+    String? machineAlias,
+    String? aliasStatus,
+    bool? overlayShow,
+    YqSecurityState? security,
+    List<YqDeviceItem>? devices,
+    List<YqRecentDevice>? recentDevices,
+    YqPromptRequest? prompt,
+    bool clearPrompt = false,
+    YqSessionState? session,
+  }) {
+    return YqState(
+      deviceName: deviceName ?? this.deviceName,
+      deviceId: deviceId ?? this.deviceId,
+      deviceCode: deviceCode ?? this.deviceCode,
+      allowRemote: allowRemote ?? this.allowRemote,
+      beingControlled: beingControlled ?? this.beingControlled,
+      ticket: ticket ?? this.ticket,
+      authSummary: authSummary ?? this.authSummary,
+      footerStatus: footerStatus ?? this.footerStatus,
+      footerOnline: footerOnline ?? this.footerOnline,
+      assistHint: assistHint ?? this.assistHint,
+      serverUrl: serverUrl ?? this.serverUrl,
+      registrationCode: registrationCode ?? this.registrationCode,
+      lanDiscovery: lanDiscovery ?? this.lanDiscovery,
+      discoveryStatus: discoveryStatus ?? this.discoveryStatus,
+      networkStatus: networkStatus ?? this.networkStatus,
+      networkStatusKind: networkStatusKind ?? this.networkStatusKind,
+      machineAlias: machineAlias ?? this.machineAlias,
+      aliasStatus: aliasStatus ?? this.aliasStatus,
+      overlayShow: overlayShow ?? this.overlayShow,
+      security: security ?? this.security,
+      devices: devices ?? this.devices,
+      recentDevices: recentDevices ?? this.recentDevices,
+      prompt: clearPrompt ? null : (prompt ?? this.prompt),
+      session: session ?? this.session,
+    );
+  }
+}
+
+class YqCommandResult {
+  const YqCommandResult({
+    required this.ok,
+    this.message = '',
+    this.raw = const {},
+  });
+
+  final bool ok;
+  final String message;
+  final Map<String, dynamic> raw;
+
+  factory YqCommandResult.fromJsonString(String rawStr) {
+    try {
+      final decoded = jsonDecode(rawStr);
+      if (decoded is Map<String, dynamic>) {
+        return YqCommandResult(
+          ok: _asBool(decoded['ok'], fallback: false),
+          message: _asString(decoded['message']),
+          raw: decoded,
+        );
+      }
+    } catch (_) {
+      // Fallback below.
+    }
+    return const YqCommandResult(ok: false, message: '无法解析原生内核响应');
+  }
+}
+
+class YqShareParseResult {
+  const YqShareParseResult({
+    required this.ok,
+    this.id,
+    this.code,
+    this.isTicket = false,
+  });
+
+  final bool ok;
+  final String? id;
+  final String? code;
+  final bool isTicket;
+}
+
+/// Formats a purely numeric device ID into readable 3-digit groups
+/// (e.g. `123 456 789`). Non-digit strings (tickets, host keys) are returned
+/// trimmed and unchanged; empty or unregistered IDs render as `'未注册'`.
+String formatGroupedDeviceId(String raw) {
+  final compact = raw.replaceAll(RegExp(r'[\s\u2009\u00A0]+'), '');
+  if (compact.isEmpty || compact == '未注册') {
+    return '未注册';
+  }
+  if (!RegExp(r'^\d+$').hasMatch(compact)) {
+    return raw.trim();
+  }
+  final buffer = StringBuffer();
+  for (var i = 0; i < compact.length; i++) {
+    if (i > 0 && i % 3 == 0) {
+      buffer.write(' ');
+    }
+    buffer.write(compact[i]);
+  }
+  return buffer.toString();
+}
+
+String _asString(Object? value, {String fallback = ''}) {
+  if (value == null) return fallback;
+  if (value is String) return value;
+  return value.toString();
+}
+
+bool _asBool(Object? value, {bool fallback = false}) {
+  if (value is bool) return value;
+  if (value is num) return value != 0;
+  if (value is String) {
+    final lower = value.toLowerCase();
+    if (lower == 'true' || lower == '1') return true;
+    if (lower == 'false' || lower == '0') return false;
+  }
+  return fallback;
+}
+
+int _asInt(Object? value, {int fallback = 0}) {
+  if (value is int) return value;
+  if (value is num) return value.toInt();
+  if (value is String) return int.tryParse(value) ?? fallback;
+  return fallback;
+}
+
+Map<String, dynamic> _asMap(Object? value) {
+  if (value is Map<String, dynamic>) return value;
+  if (value is Map) {
+    return value.map((k, v) => MapEntry(k.toString(), v));
+  }
+  return const {};
+}
+
+List<dynamic> _asList(Object? value) {
+  if (value is List) return value;
+  return const [];
+}
+
+YqNetworkStatusKind _parseNetworkKind(Object? raw, String text) {
+  final s = _asString(raw).toLowerCase().trim();
+  switch (s) {
+    case 'ok':
+    case 'success':
+    case 'connected':
+      return YqNetworkStatusKind.ok;
+    case 'error':
+    case 'err':
+    case 'fail':
+    case 'failed':
+      return YqNetworkStatusKind.error;
+    case 'info':
+    case 'pending':
+    case 'connecting':
+    case 'working':
+      return YqNetworkStatusKind.info;
+    case 'none':
+    case '':
+      return text.isNotEmpty
+          ? YqNetworkStatusKind.info
+          : YqNetworkStatusKind.none;
+    default:
+      return text.isNotEmpty
+          ? YqNetworkStatusKind.info
+          : YqNetworkStatusKind.none;
+  }
+}
+
+YqSessionPhase _parseSessionPhase(Object? raw) {
+  switch (_asString(raw).toLowerCase().trim()) {
+    case 'connecting':
+      return YqSessionPhase.connecting;
+    case 'connected':
+      return YqSessionPhase.connected;
+    case 'reconnecting':
+      return YqSessionPhase.reconnecting;
+    case 'error':
+      return YqSessionPhase.error;
+    case 'idle':
+    default:
+      return YqSessionPhase.idle;
+  }
+}
+
+YqSignalLevel _parseSignalLevel(Object? raw) {
+  if (raw is num) {
+    final n = raw.toInt();
+    if (n >= 3) return YqSignalLevel.good;
+    if (n == 2) return YqSignalLevel.fair;
+    if (n == 1) return YqSignalLevel.poor;
+    return YqSignalLevel.none;
+  }
+  switch (_asString(raw).toLowerCase().trim()) {
+    case 'good':
+    case 'green':
+    case 'excellent':
+    case 'ok':
+      return YqSignalLevel.good;
+    case 'fair':
+    case 'yellow':
+    case 'medium':
+    case 'warn':
+      return YqSignalLevel.fair;
+    case 'poor':
+    case 'red':
+    case 'bad':
+    case 'weak':
+      return YqSignalLevel.poor;
+    default:
+      return YqSignalLevel.none;
+  }
+}

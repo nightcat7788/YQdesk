@@ -1,0 +1,943 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:ffi' as ffi;
+import 'dart:io';
+import 'dart:math';
+
+import 'package:ffi/ffi.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+
+import '../models/yq_state.dart';
+
+// ---- Native C-ABI typedefs matching crates/yq-ffi ----
+
+typedef _YqInitNative = ffi.Int32 Function(ffi.Pointer<Utf8> dataDir);
+typedef _YqInitDart = int Function(ffi.Pointer<Utf8> dataDir);
+
+typedef _YqShutdownNative = ffi.Void Function();
+typedef _YqShutdownDart = void Function();
+
+typedef _YqGetStateNative = ffi.Pointer<Utf8> Function();
+typedef _YqGetStateDart = ffi.Pointer<Utf8> Function();
+
+typedef _YqDispatchNative = ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8> cmd);
+typedef _YqDispatchDart = ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8> cmd);
+
+typedef _YqFreeStringNative = ffi.Void Function(ffi.Pointer<Utf8> ptr);
+typedef _YqFreeStringDart = void Function(ffi.Pointer<Utf8> ptr);
+
+typedef _YqMouseMoveNative = ffi.Void Function(ffi.Float nx, ffi.Float ny);
+typedef _YqMouseMoveDart = void Function(double nx, double ny);
+
+typedef _YqMouseRelNative = ffi.Void Function(ffi.Int32 dx, ffi.Int32 dy);
+typedef _YqMouseRelDart = void Function(int dx, int dy);
+
+typedef _YqMouseButtonNative =
+    ffi.Void Function(
+      ffi.Uint8 button,
+      ffi.Bool down,
+      ffi.Float nx,
+      ffi.Float ny,
+    );
+typedef _YqMouseButtonDart =
+    void Function(int button, bool down, double nx, double ny);
+
+typedef _YqWheelNative =
+    ffi.Void Function(
+      ffi.Int32 dx120,
+      ffi.Int32 dy120,
+      ffi.Float nx,
+      ffi.Float ny,
+    );
+typedef _YqWheelDart = void Function(int dx120, int dy120, double nx, double ny);
+
+typedef _YqKeyNative =
+    ffi.Void Function(ffi.Uint16 scancode, ffi.Bool extended, ffi.Bool down);
+typedef _YqKeyDart = void Function(int scancode, bool extended, bool down);
+
+typedef _YqReleaseAllNative = ffi.Void Function();
+typedef _YqReleaseAllDart = void Function();
+
+class _YqNativeBindings {
+  _YqNativeBindings(ffi.DynamicLibrary lib)
+    : init = lib.lookupFunction<_YqInitNative, _YqInitDart>('yq_ffi_init'),
+      shutdown = lib.lookupFunction<_YqShutdownNative, _YqShutdownDart>(
+        'yq_ffi_shutdown',
+      ),
+      getStateJson = lib.lookupFunction<_YqGetStateNative, _YqGetStateDart>(
+        'yq_ffi_get_state_json',
+      ),
+      dispatchJson = lib.lookupFunction<_YqDispatchNative, _YqDispatchDart>(
+        'yq_ffi_dispatch_json',
+      ),
+      freeString = lib.lookupFunction<_YqFreeStringNative, _YqFreeStringDart>(
+        'yq_ffi_free_string',
+      ),
+      mouseMove = lib.lookupFunction<_YqMouseMoveNative, _YqMouseMoveDart>(
+        'yq_ffi_input_mouse_move',
+      ),
+      mouseRel = lib.lookupFunction<_YqMouseRelNative, _YqMouseRelDart>(
+        'yq_ffi_input_mouse_rel',
+      ),
+      mouseButton =
+          lib.lookupFunction<_YqMouseButtonNative, _YqMouseButtonDart>(
+            'yq_ffi_input_mouse_button',
+          ),
+      wheel = lib.lookupFunction<_YqWheelNative, _YqWheelDart>(
+        'yq_ffi_input_wheel',
+      ),
+      key = lib.lookupFunction<_YqKeyNative, _YqKeyDart>('yq_ffi_input_key'),
+      releaseAll = lib.lookupFunction<_YqReleaseAllNative, _YqReleaseAllDart>(
+        'yq_ffi_input_release_all',
+      );
+
+  final _YqInitDart init;
+  final _YqShutdownDart shutdown;
+  final _YqGetStateDart getStateJson;
+  final _YqDispatchDart dispatchJson;
+  final _YqFreeStringDart freeString;
+  final _YqMouseMoveDart mouseMove;
+  final _YqMouseRelDart mouseRel;
+  final _YqMouseButtonDart mouseButton;
+  final _YqWheelDart wheel;
+  final _YqKeyDart key;
+  final _YqReleaseAllDart releaseAll;
+
+  static ffi.DynamicLibrary? tryOpenLibrary() {
+    if (kIsWeb) return null;
+
+    if (Platform.isIOS) {
+      try {
+        return ffi.DynamicLibrary.process();
+      } catch (_) {
+        return null;
+      }
+    }
+
+    final fileName = Platform.isWindows
+        ? 'yq_ffi.dll'
+        : Platform.isMacOS
+        ? 'libyq_ffi.dylib'
+        : 'libyq_ffi.so';
+
+    final candidates = <String>[];
+
+    if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+      try {
+        final exeDir = File(Platform.resolvedExecutable).parent;
+        candidates.add(_joinPath(exeDir.path, fileName));
+        // Dev workspace candidates: sibling / parent target/{release,debug}.
+        var cursor = exeDir;
+        for (var depth = 0; depth < 7; depth++) {
+          final parent = cursor.parent;
+          if (parent.path == cursor.path) break;
+          cursor = parent;
+          candidates.add(
+            _joinPath(cursor.path, 'target${Platform.pathSeparator}release${Platform.pathSeparator}$fileName'),
+          );
+          candidates.add(
+            _joinPath(cursor.path, 'target${Platform.pathSeparator}debug${Platform.pathSeparator}$fileName'),
+          );
+        }
+      } catch (_) {
+        // Ignore path resolution failures and fall back to default loader.
+      }
+    }
+
+    for (final candidate in candidates) {
+      try {
+        if (File(candidate).existsSync()) {
+          return ffi.DynamicLibrary.open(candidate);
+        }
+      } catch (_) {
+        // Try next candidate.
+      }
+    }
+
+    try {
+      return ffi.DynamicLibrary.open(fileName);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static String _joinPath(String dir, String tail) {
+    final sep = Platform.pathSeparator;
+    if (dir.endsWith(sep)) return '$dir$tail';
+    return '$dir$sep$tail';
+  }
+}
+
+/// Platform MethodChannel wrapper for the Windows C++ DXGI texture registrar.
+class YqVideoTextureChannel {
+  YqVideoTextureChannel({MethodChannel? channel})
+    : _channel = channel ?? const MethodChannel('com.yqdesk/video_texture');
+
+  final MethodChannel _channel;
+
+  Future<int?> ensureTexture() async {
+    try {
+      final result = await _channel.invokeMethod<dynamic>('ensureTexture');
+      if (result is int && result >= 0) {
+        return result;
+      }
+      return null;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  Future<void> disposeTexture() async {
+    try {
+      await _channel.invokeMethod<dynamic>('disposeTexture');
+    } on MissingPluginException {
+      // Non-Windows or test harness without runner channel.
+    } on PlatformException {
+      // Ignore cleanup errors.
+    }
+  }
+
+  Future<bool> setFullscreen(bool enabled) async {
+    try {
+      final result = await _channel.invokeMethod<dynamic>(
+        'setFullscreen',
+        enabled,
+      );
+      return result == true;
+    } on MissingPluginException {
+      return enabled;
+    } on PlatformException {
+      return enabled;
+    }
+  }
+}
+
+/// Unified state & input bridge between Flutter UI and `yq_ffi` (with automatic
+/// deterministic offline/mock fallback when the native library is absent).
+class YqFfiBridge extends ChangeNotifier {
+  YqFfiBridge._(
+    this._native,
+    this._state,
+    this._isLoading, {
+    YqVideoTextureChannel? videoTextureChannel,
+  }) : videoTexture = videoTextureChannel ?? YqVideoTextureChannel() {
+    if (_native != null) {
+      _refreshFromNative();
+      _pollTimer = Timer.periodic(
+        const Duration(milliseconds: 200),
+        (_) => _refreshFromNative(),
+      );
+    }
+  }
+
+  /// Creates the live bridge, probing `yq_ffi.dll`/`.so`/`.dylib` and falling
+  /// back gracefully to offline mock mode if unavailable.
+  factory YqFfiBridge.create({
+    String? dataDir,
+    YqVideoTextureChannel? videoTextureChannel,
+  }) {
+    final lib = _YqNativeBindings.tryOpenLibrary();
+    if (lib != null) {
+      try {
+        final native = _YqNativeBindings(lib);
+        // Pass NULL when no explicit override is provided so Rust's
+        // `default_data_dir()` (`YQDESK_DATA_DIR` -> `%LOCALAPPDATA%\YQdesk`)
+        // stays the single source of truth across desktop clients.
+        final dirPtr =
+            dataDir != null ? dataDir.toNativeUtf8() : ffi.nullptr;
+        int rc;
+        try {
+          rc = native.init(dirPtr);
+        } finally {
+          if (dirPtr != ffi.nullptr) {
+            calloc.free(dirPtr);
+          }
+        }
+        if (rc == 0) {
+          return YqFfiBridge._(
+            native,
+            const YqState(),
+            false,
+            videoTextureChannel: videoTextureChannel,
+          );
+        }
+      } catch (_) {
+        // Fall through to deterministic offline mode.
+      }
+    }
+
+    return YqFfiBridge.mock(videoTextureChannel: videoTextureChannel);
+  }
+
+  /// Deterministic in-memory mock bridge for `flutter test` and offline demos.
+  factory YqFfiBridge.mock({
+    YqState? initialState,
+    bool isLoading = false,
+    YqVideoTextureChannel? videoTextureChannel,
+  }) {
+    return YqFfiBridge._(
+      null,
+      initialState ?? _defaultMockState(),
+      isLoading,
+      videoTextureChannel: videoTextureChannel,
+    );
+  }
+
+  final _YqNativeBindings? _native;
+  final YqVideoTextureChannel videoTexture;
+  Timer? _pollTimer;
+  Timer? _mockSessionTimer;
+  YqState _state;
+  bool _isLoading;
+  bool _disposed = false;
+  int _mockReleaseAllCount = 0;
+
+  YqState get state => _state;
+  bool get isNative => _native != null;
+  bool get isLoading => _isLoading;
+  int get mockReleaseAllCount => _mockReleaseAllCount;
+
+  void setMockState(YqState next, {bool? isLoading}) {
+    _state = next;
+    if (isLoading != null) {
+      _isLoading = isLoading;
+    }
+    notifyListeners();
+  }
+
+  void refresh() {
+    if (_native != null) {
+      _refreshFromNative();
+    } else {
+      notifyListeners();
+    }
+  }
+
+  void _refreshFromNative() {
+    final native = _native;
+    if (native == null || _disposed) return;
+
+    final ptr = native.getStateJson();
+    if (ptr == ffi.nullptr) return;
+    String jsonText;
+    try {
+      jsonText = ptr.toDartString();
+    } finally {
+      native.freeString(ptr);
+    }
+
+    if (jsonText.isEmpty) return;
+    try {
+      _state = YqState.fromJsonString(jsonText);
+      _isLoading = false;
+      notifyListeners();
+    } catch (_) {
+      // Keep last known good state on malformed snapshot.
+    }
+  }
+
+  YqCommandResult dispatch(Map<String, dynamic> command) {
+    final native = _native;
+    if (native == null) {
+      final result = _handleMockDispatch(command);
+      notifyListeners();
+      return result;
+    }
+
+    final payload = jsonEncode(command);
+    final cmdPtr = payload.toNativeUtf8();
+    ffi.Pointer<Utf8> resPtr = ffi.nullptr;
+    try {
+      resPtr = native.dispatchJson(cmdPtr);
+      if (resPtr == ffi.nullptr) {
+        return const YqCommandResult(ok: false, message: '原生桥接返回空响应');
+      }
+      final resJson = resPtr.toDartString();
+      return YqCommandResult.fromJsonString(resJson);
+    } finally {
+      calloc.free(cmdPtr);
+      if (resPtr != ffi.nullptr) {
+        native.freeString(resPtr);
+      }
+      _refreshFromNative();
+    }
+  }
+
+  // ---- Typed command helpers ----
+
+  YqCommandResult toggleAllowRemote() =>
+      dispatch({'op': 'toggle_allow_remote'});
+
+  YqCommandResult newTicket() => dispatch({'op': 'new_ticket'});
+
+  YqCommandResult disconnectAll() => dispatch({'op': 'disconnect_all'});
+
+  YqCommandResult answerPrompt(String decision, {required bool trust}) =>
+      dispatch({
+        'op': 'prompt_answer',
+        'decision': decision,
+        'trust': trust,
+      });
+
+  YqShareParseResult parseShareText(String text) {
+    final res = dispatch({'op': 'parse_share_text', 'text': text});
+    if (!res.ok) {
+      return const YqShareParseResult(ok: false);
+    }
+    final id = res.raw['id']?.toString();
+    final code = res.raw['code']?.toString();
+    final isTicket = res.raw['isTicket'] == true;
+    return YqShareParseResult(
+      ok: true,
+      id: (id != null && id.isNotEmpty) ? id : null,
+      code: (code != null && code.isNotEmpty) ? code : null,
+      isTicket: isTicket,
+    );
+  }
+
+  YqCommandResult saveAlias(String alias) =>
+      dispatch({'op': 'save_alias', 'alias': alias});
+
+  YqCommandResult saveNetwork({
+    required String serverUrl,
+    required String registrationCode,
+  }) => dispatch({
+    'op': 'save_network',
+    'serverUrl': serverUrl,
+    'registrationCode': registrationCode,
+  });
+
+  YqCommandResult setLanDiscovery(bool enabled) =>
+      dispatch({'op': 'set_lan_discovery', 'enabled': enabled});
+
+  YqCommandResult setOverlayShow(bool show) =>
+      dispatch({'op': 'set_overlay_show', 'show': show});
+
+  YqCommandResult saveSecurity({
+    required bool authCode,
+    required bool authPrompt,
+    required bool authDual,
+    required int refreshMode,
+  }) => dispatch({
+    'op': 'save_security',
+    'authCode': authCode,
+    'authPrompt': authPrompt,
+    'authDual': authDual,
+    'refreshMode': refreshMode,
+  });
+
+  String? generatePassword() {
+    final res = dispatch({'op': 'generate_password'});
+    if (!res.ok) return null;
+    final pw = res.raw['password']?.toString();
+    return (pw != null && pw.isNotEmpty) ? pw : null;
+  }
+
+  YqCommandResult changePassword({
+    required String password,
+    required String confirm,
+  }) => dispatch({
+    'op': 'change_password',
+    'password': password,
+    'confirm': confirm,
+  });
+
+  YqCommandResult untrustDevice(String key) =>
+      dispatch({'op': 'untrust_device', 'key': key});
+
+  YqCommandResult connect({
+    required String target,
+    required String code,
+    required String permission,
+  }) => dispatch({
+    'op': 'connect',
+    'target': target,
+    'code': code,
+    'permission': permission,
+  });
+
+  YqCommandResult disconnectSession() =>
+      dispatch({'op': 'disconnect_session'});
+
+  YqCommandResult answerPin({required bool trust}) =>
+      dispatch({'op': 'pin_answer', 'trust': trust});
+
+  YqCommandResult selectDisplay(Object id) =>
+      dispatch({'op': 'select_display', 'id': id});
+
+  YqCommandResult setAudio(bool enabled) =>
+      dispatch({'op': 'set_audio', 'enabled': enabled});
+
+  YqCommandResult setRemoteMute(bool muted) =>
+      dispatch({'op': 'set_remote_mute', 'muted': muted});
+
+  YqCommandResult setClipboard(bool enabled) =>
+      dispatch({'op': 'set_clipboard', 'enabled': enabled});
+
+  YqCommandResult sendShortcut(String combo) =>
+      dispatch({'op': 'send_shortcut', 'combo': combo});
+
+  YqCommandResult sendText(String text) =>
+      dispatch({'op': 'send_text', 'text': text});
+
+  // ---- Zero-JSON high-frequency input C-ABI ----
+
+  void sendMouseMove(double nx, double ny) {
+    final clampedX = nx.clamp(0.0, 1.0);
+    final clampedY = ny.clamp(0.0, 1.0);
+    _native?.mouseMove(clampedX, clampedY);
+  }
+
+  void sendMouseRel(int dx, int dy) {
+    _native?.mouseRel(dx, dy);
+  }
+
+  void sendMouseButton(int button, bool down, double nx, double ny) {
+    final clampedX = nx.clamp(0.0, 1.0);
+    final clampedY = ny.clamp(0.0, 1.0);
+    _native?.mouseButton(button, down, clampedX, clampedY);
+  }
+
+  void sendWheel(int dx120, int dy120, double nx, double ny) {
+    final clampedX = nx.clamp(0.0, 1.0);
+    final clampedY = ny.clamp(0.0, 1.0);
+    _native?.wheel(dx120, dy120, clampedX, clampedY);
+  }
+
+  void sendKey(int scancode, bool extended, bool down) {
+    _native?.key(scancode, extended, down);
+  }
+
+  void releaseAllInput() {
+    if (_native != null) {
+      _native.releaseAll();
+    } else {
+      _mockReleaseAllCount++;
+    }
+  }
+
+  @override
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _pollTimer?.cancel();
+    _mockSessionTimer?.cancel();
+    releaseAllInput();
+    unawaited(videoTexture.disposeTexture());
+    _native?.shutdown();
+    super.dispose();
+  }
+
+  // ---- Deterministic Offline / Mock implementation ----
+
+  static YqState _defaultMockState() {
+    return const YqState(
+      deviceName: 'YQ-WORKSTATION',
+      deviceId: '482910635',
+      deviceCode: 'A7K9M2',
+      allowRemote: true,
+      beingControlled: false,
+      ticket: 'yq1://482910635?code=A7K9M2',
+      authSummary: '验证码或弹窗确认',
+      footerStatus: '离线演示模式（未加载 yq_ffi）',
+      footerOnline: true,
+      assistHint: '',
+      serverUrl: '',
+      registrationCode: '',
+      lanDiscovery: true,
+      discoveryStatus: '局域网 mDNS 发现已开启',
+      networkStatus: '',
+      networkStatusKind: YqNetworkStatusKind.none,
+      machineAlias: 'YQ-WORKSTATION',
+      aliasStatus: '',
+      overlayShow: true,
+      security: YqSecurityState(
+        authCode: true,
+        authPrompt: true,
+        authDual: false,
+        refreshMode: 0,
+        passwordStatus: '',
+        trustedDevices: [
+          YqTrustedDevice(
+            key: 'dev-studio-01',
+            name: '研发主力机 MacBook Pro',
+            permission: '控制桌面',
+          ),
+        ],
+      ),
+      devices: [
+        YqDeviceItem(
+          id: '619204831',
+          name: '设计部渲染主机',
+          platform: 'Windows',
+          online: true,
+          controlled: false,
+        ),
+        YqDeviceItem(
+          id: '738491205',
+          name: 'CI 构建节点 Ubuntu',
+          platform: 'Linux',
+          online: false,
+          controlled: false,
+        ),
+      ],
+      recentDevices: [
+        YqRecentDevice(
+          id: '619204831',
+          displayId: '619 204 831',
+          name: '设计部渲染主机',
+          platform: 'Windows',
+          online: true,
+        ),
+      ],
+    );
+  }
+
+  YqCommandResult _handleMockDispatch(Map<String, dynamic> cmd) {
+    final op = cmd['op']?.toString() ?? '';
+    switch (op) {
+      case 'toggle_allow_remote':
+        final next = !_state.allowRemote;
+        _state = _state.copyWith(
+          allowRemote: next,
+          assistHint: next ? '已允许远程控制本机' : '已暂停接收远程协助连接',
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'new_ticket':
+        final code = _randomCode(6);
+        _state = _state.copyWith(
+          deviceCode: code,
+          ticket: 'yq1://${_state.deviceId}?code=$code',
+          assistHint: '已刷新临时连接票据与验证码',
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'disconnect_all':
+        _state = _state.copyWith(
+          beingControlled: false,
+          assistHint: '已断开所有正在控制本机的连接',
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'prompt_answer':
+        final action =
+            (cmd['action'] ?? cmd['decision'] ?? 'reject').toString();
+        _state = _state.copyWith(
+          clearPrompt: true,
+          beingControlled: action == 'control' || action == 'view',
+          assistHint: action == 'reject' ? '已拒绝远程协助请求' : '已授权远端会话',
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'parse_share_text':
+        final text = (cmd['text'] ?? '').toString().trim();
+        return _mockParseShareText(text);
+
+      case 'save_alias':
+        final alias = (cmd['alias'] ?? '').toString().trim();
+        if (alias.isEmpty) {
+          _state = _state.copyWith(aliasStatus: '设备别名不能为空');
+          return const YqCommandResult(ok: false, message: '设备别名不能为空');
+        }
+        _state = _state.copyWith(
+          machineAlias: alias,
+          deviceName: alias,
+          aliasStatus: '已保存设备别名：$alias',
+        );
+        return const YqCommandResult(ok: true, message: '已保存');
+
+      case 'save_network':
+        final serverUrl = (cmd['serverUrl'] ?? '').toString().trim();
+        final regCode = (cmd['registrationCode'] ?? '').toString().trim();
+        if (serverUrl.isEmpty) {
+          _state = _state.copyWith(
+            serverUrl: '',
+            registrationCode: regCode,
+            networkStatus: '已清空目录服务器地址，当前仅使用直连/局域网模式',
+            networkStatusKind: YqNetworkStatusKind.info,
+          );
+          return const YqCommandResult(ok: true);
+        }
+        final uri = Uri.tryParse(serverUrl);
+        final validHost =
+            uri != null &&
+            (uri.scheme == 'http' ||
+                uri.scheme == 'https' ||
+                uri.scheme == 'wss' ||
+                uri.scheme == 'ws') &&
+            uri.host.isNotEmpty;
+        if (!validHost) {
+          _state = _state.copyWith(
+            serverUrl: serverUrl,
+            registrationCode: regCode,
+            networkStatus: '注册失败：服务器地址格式无效，请使用 https:// 或 http://',
+            networkStatusKind: YqNetworkStatusKind.error,
+            footerOnline: false,
+            footerStatus: '目录服务器连接异常',
+          );
+          return const YqCommandResult(ok: false, message: '服务器地址格式无效');
+        }
+        if (regCode.toLowerCase() == 'invalid' || regCode == '0000') {
+          _state = _state.copyWith(
+            serverUrl: serverUrl,
+            registrationCode: regCode,
+            networkStatus: '注册被拒绝：注册码无效或已过期，请核对后重试',
+            networkStatusKind: YqNetworkStatusKind.error,
+            footerOnline: false,
+            footerStatus: '目录注册失败',
+          );
+          return const YqCommandResult(ok: false, message: '注册码无效');
+        }
+        _state = _state.copyWith(
+          serverUrl: serverUrl,
+          registrationCode: regCode,
+          networkStatus: '已成功注册并连接至目录服务器（${uri.host}）',
+          networkStatusKind: YqNetworkStatusKind.ok,
+          footerOnline: true,
+          footerStatus: '已连接目录服务器',
+        );
+        return const YqCommandResult(ok: true, message: '注册成功');
+
+      case 'set_lan_discovery':
+        final enabled = cmd['enabled'] == true;
+        _state = _state.copyWith(
+          lanDiscovery: enabled,
+          discoveryStatus: enabled ? '局域网 mDNS 发现已开启' : '局域网发现已关闭',
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'set_overlay_show':
+        _state = _state.copyWith(overlayShow: cmd['show'] == true);
+        return const YqCommandResult(ok: true);
+
+      case 'save_security':
+        final authCode = cmd['authCode'] == true;
+        final authPrompt = cmd['authPrompt'] == true;
+        final authDual = cmd['authDual'] == true;
+        final refreshMode = (cmd['refreshMode'] is num)
+            ? (cmd['refreshMode'] as num).toInt().clamp(0, 2)
+            : 0;
+        final summary = authDual
+            ? '验证码 + 弹窗双重验证'
+            : (authCode && authPrompt)
+            ? '验证码或弹窗确认'
+            : authCode
+            ? '仅访问验证码'
+            : '仅弹窗手动同意';
+        _state = _state.copyWith(
+          authSummary: summary,
+          security: _state.security.copyWith(
+            authCode: authCode,
+            authPrompt: authPrompt,
+            authDual: authDual,
+            refreshMode: refreshMode,
+          ),
+        );
+        return const YqCommandResult(ok: true, message: '安全策略已更新');
+
+      case 'generate_password':
+        final pw = _randomCode(16);
+        return YqCommandResult(ok: true, raw: {'ok': true, 'password': pw});
+
+      case 'change_password':
+        final pw = (cmd['password'] ?? '').toString();
+        final confirm = (cmd['confirm'] ?? '').toString();
+        if (pw.length < 12) {
+          _state = _state.copyWith(
+            security: _state.security.copyWith(passwordStatus: '密码长度至少 12 位'),
+          );
+          return const YqCommandResult(ok: false, message: '密码长度至少 12 位');
+        }
+        if (pw != confirm) {
+          _state = _state.copyWith(
+            security: _state.security.copyWith(passwordStatus: '两次输入的访问密码不一致'),
+          );
+          return const YqCommandResult(ok: false, message: '两次输入不一致');
+        }
+        _state = _state.copyWith(
+          deviceCode: pw,
+          security: _state.security.copyWith(passwordStatus: '访问密码已更新'),
+        );
+        return const YqCommandResult(ok: true, message: '访问密码已更新');
+
+      case 'untrust_device':
+        final key = (cmd['key'] ?? '').toString();
+        final remaining = _state.security.trustedDevices
+            .where((d) => d.key != key)
+            .toList(growable: false);
+        _state = _state.copyWith(
+          security: _state.security.copyWith(trustedDevices: remaining),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'connect':
+        final target = (cmd['target'] ?? '').toString().trim();
+        final permission = (cmd['permission'] ?? 'control').toString();
+        if (target.isEmpty) {
+          _state = _state.copyWith(assistHint: '请输入伙伴设备 ID 或分享票据');
+          return const YqCommandResult(ok: false, message: '目标不能为空');
+        }
+        _state = _state.copyWith(
+          assistHint: '',
+          session: YqSessionState(
+            phase: YqSessionPhase.connected,
+            peerLabel: target,
+            notice: '离线演示会话',
+            readOnly: permission == 'view',
+            signal: YqSignalLevel.good,
+            sessionTime: '00:01',
+            hudTelemetry: '60 fps · 14 ms · H.265 DXGI',
+            hudRelay: false,
+            width: 1920,
+            height: 1080,
+            frameSeq: 1,
+            clipboardOn: true,
+            audioOn: true,
+            remoteMuted: false,
+            displays: const [
+              YqDisplayInfo(
+                rawId: 0,
+                name: '主显示器 1 (1920×1080)',
+                width: 1920,
+                height: 1080,
+                primary: true,
+                active: true,
+              ),
+              YqDisplayInfo(
+                rawId: 1,
+                name: '扩展显示器 2 (2560×1440)',
+                width: 2560,
+                height: 1440,
+                primary: false,
+                active: false,
+              ),
+            ],
+          ),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'disconnect_session':
+        _state = _state.copyWith(session: const YqSessionState());
+        return const YqCommandResult(ok: true);
+
+      case 'pin_answer':
+        final trust = cmd['trust'] == true;
+        if (trust) {
+          _state = _state.copyWith(
+            session: _state.session.copyWith(
+              clearPinAlert: true,
+              phase: YqSessionPhase.connected,
+            ),
+          );
+        } else {
+          _state = _state.copyWith(session: const YqSessionState());
+        }
+        return const YqCommandResult(ok: true);
+
+      case 'select_display':
+        final targetId = cmd['id']?.toString();
+        final updatedDisplays = _state.session.displays
+            .map((d) => d.copyWith(active: d.idLabel == targetId))
+            .toList(growable: false);
+        _state = _state.copyWith(
+          session: _state.session.copyWith(displays: updatedDisplays),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'set_audio':
+        _state = _state.copyWith(
+          session: _state.session.copyWith(audioOn: cmd['enabled'] == true),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'set_remote_mute':
+        _state = _state.copyWith(
+          session: _state.session.copyWith(remoteMuted: cmd['muted'] == true),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'set_clipboard':
+        _state = _state.copyWith(
+          session: _state.session.copyWith(clipboardOn: cmd['enabled'] == true),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'send_shortcut':
+      case 'send_text':
+        return const YqCommandResult(ok: true);
+
+      default:
+        return YqCommandResult(ok: false, message: '未知指令：$op');
+    }
+  }
+
+  YqCommandResult _mockParseShareText(String text) {
+    if (text.isEmpty) {
+      return const YqCommandResult(ok: false);
+    }
+    if (text.startsWith('YQ1.')) {
+      return YqCommandResult(
+        ok: true,
+        raw: {
+          'ok': true,
+          'id': text,
+          'code': '',
+          'isTicket': true,
+        },
+      );
+    }
+    if (text.startsWith('yq1://')) {
+      final uri = Uri.tryParse(text);
+      if (uri != null && uri.host.isNotEmpty) {
+        return YqCommandResult(
+          ok: true,
+          raw: {
+            'ok': true,
+            'id': uri.host,
+            'code': uri.queryParameters['code'] ?? '',
+            'isTicket': true,
+          },
+        );
+      }
+    }
+
+    final idMatch = RegExp(
+      r'(?:设备\s*ID|ID|伙伴\s*ID)\s*[:：]\s*([0-9][0-9\s-]{5,})',
+      caseSensitive: false,
+    ).firstMatch(text);
+    final codeMatch = RegExp(
+      r'(?:验证码|密码|访问码|code)\s*[:：]\s*([A-Za-z0-9]{4,16})',
+      caseSensitive: false,
+    ).firstMatch(text);
+
+    if (idMatch != null || codeMatch != null) {
+      final rawId = idMatch?.group(1)?.replaceAll(RegExp(r'[\s-]+'), '') ?? '';
+      final rawCode = codeMatch?.group(1)?.trim() ?? '';
+      if (rawId.isNotEmpty || rawCode.isNotEmpty) {
+        return YqCommandResult(
+          ok: true,
+          raw: {
+            'ok': true,
+            'id': rawId,
+            'code': rawCode,
+            'isTicket': false,
+          },
+        );
+      }
+    }
+    return const YqCommandResult(ok: false);
+  }
+
+  static String _randomCode(int length) {
+    const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+    final rng = Random();
+    return List.generate(
+      length,
+      (_) => alphabet[rng.nextInt(alphabet.length)],
+    ).join();
+  }
+}

@@ -1,0 +1,44 @@
+#ifndef RUNNER_FLUTTER_WINDOW_H_
+#define RUNNER_FLUTTER_WINDOW_H_
+
+#include <flutter/dart_project.h>
+#include <flutter/flutter_view_controller.h>
+
+#include <memory>
+
+#include "win32_window.h"
+#include "yq_video_texture.h"
+
+// A window that hosts a Flutter view and the zero-copy DXGI video texture hook.
+class FlutterWindow : public Win32Window {
+ public:
+  // Creates a new FlutterWindow hosting a Flutter view running |project|.
+  explicit FlutterWindow(const flutter::DartProject& project);
+  virtual ~FlutterWindow();
+
+ protected:
+  // Win32Window:
+  bool OnCreate() override;
+  void OnDestroy() override;
+  LRESULT MessageHandler(HWND window, UINT const message, WPARAM const wparam,
+                         LPARAM const lparam) noexcept override;
+
+ private:
+  bool SetFullscreen(bool enabled);
+
+  // The project to run.
+  flutter::DartProject project_;
+
+  // The Flutter instance hosted by this window.
+  std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
+
+  // Zero-copy DXGI shared texture registrar & MethodChannel bridge.
+  std::unique_ptr<YqVideoTextureBridge> video_texture_bridge_;
+
+  bool is_fullscreen_ = false;
+  LONG saved_style_ = 0;
+  LONG saved_ex_style_ = 0;
+  RECT saved_rect_{};
+};
+
+#endif  // RUNNER_FLUTTER_WINDOW_H_
