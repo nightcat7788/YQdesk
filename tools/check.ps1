@@ -63,7 +63,7 @@ function Invoke-Step {
 }
 
 Invoke-Step "cargo fmt --all -- --check" { cargo fmt --all -- --check }
-Invoke-Step "cargo clippy -p yq-core -p yq-server -p yq-platform-windows -p yq-bench -p yq-app-desktop --all-targets -- -D warnings" { cargo clippy -p yq-core -p yq-server -p yq-platform-windows -p yq-bench -p yq-app-desktop --all-targets -- -D warnings }
+Invoke-Step "cargo clippy -p yq-core -p yq-server -p yq-platform-windows -p yq-bench -p yq-app-desktop -p yq-ffi --all-targets -- -D warnings" { cargo clippy -p yq-core -p yq-server -p yq-platform-windows -p yq-bench -p yq-app-desktop -p yq-ffi --all-targets -- -D warnings }
 Invoke-Step "cargo clippy -p yq-core -p yq-server --all-targets --features testutil -- -D warnings" { cargo clippy -p yq-core -p yq-server --all-targets --features testutil -- -D warnings }
 Invoke-Step "cargo clippy -p yq-core --all-targets --features opus -- -D warnings" { cargo clippy -p yq-core --all-targets --features opus -- -D warnings }
 Invoke-Step "cargo test --workspace" { cargo test --workspace }
