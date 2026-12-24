@@ -1,8 +1,9 @@
 //! `yq-app-desktop` 进程入口：先开 DPI 感知（必须在任何窗口之前），再起日志
-//! （标准错误 + `data_dir()/yqdesk.log`），解析命令行后分发到被控端/主控端。
+//! （标准错误 + `data_dir()/yqdesk.log`），解析命令行后分发到被控端/主控端（无参数双击默认进入主窗口）。
 //!
 //! 标准输出只承载协议行（`TICKET …`、`CONNECTED`、`FIRST_FRAME …`）；日志与
 //! 人为消息一律走标准错误。`run` 返回 `Err` 时打印错误并以非 0 退出码结束。
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use clap::Parser as _;
 use tracing_subscriber::EnvFilter;
@@ -22,7 +23,7 @@ fn main() {
     init_tracing();
 
     let cli = Cli::parse();
-    let result = match cli.command {
+    let result = match cli.command_or_default() {
         Command::Controlled(args) => match ControlledOpts::try_from(args) {
             Ok(opts) => controlled::run(opts),
             Err(error) => Err(error),

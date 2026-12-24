@@ -33,7 +33,15 @@ pub(crate) const RUNTIME_SHUTDOWN_BOUND: Duration = Duration::from_secs(2);
 #[derive(Parser, Debug)]
 pub struct Cli {
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
+}
+
+impl Cli {
+    /// 无参数启动（资源管理器直接双击 `.exe`）默认进入主窗口（`controlled` 默认配置）。
+    pub fn command_or_default(self) -> Command {
+        self.command
+            .unwrap_or_else(|| Command::Controlled(ControlledArgs::default()))
+    }
 }
 
 /// 子命令。
@@ -79,6 +87,19 @@ pub struct ControlledArgs {
     /// `control`（自动允许控制）。
     #[arg(long, default_value = "off")]
     pub auto_accept: String,
+}
+
+impl Default for ControlledArgs {
+    fn default() -> Self {
+        Self {
+            relay: "default".into(),
+            display: 0,
+            width: 1920,
+            height: 1080,
+            bitrate_kbps: 8000,
+            auto_accept: "off".into(),
+        }
+    }
 }
 
 /// 主控端向被控端申请的权限。
