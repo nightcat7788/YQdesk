@@ -50,7 +50,6 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::OnceLock;
 use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -104,14 +103,15 @@ mod center;
 #[path = "controller_ui.rs"]
 mod ui;
 pub(crate) use center::{
-    CenterAction, DisplayWatches, SoundLeaf, SoundWatches, center_action, dispatch_display_action,
-    dispatch_sound_action, format_elapsed, security_note, signal_for,
+    CenterAction, DisplayWatches, SoundLeaf, SoundWatches, center_action, clear_display_controls,
+    clear_sound_controls, dispatch_display_action, dispatch_sound_action, format_elapsed,
+    install_display_controls, install_sound_controls, security_note, signal_for,
 };
-use center::{DISPLAY_ACTIONS, DISPLAY_W, SOUND_ACTIONS, SOUND_W};
-pub use center::{DisplayRowState, SoundRowState, center_items, sound_row};
+pub use center::{DisplayRowState, SoundRowState, center_items, shortcut_items, sound_row};
 use ui::build_ui;
 pub(crate) use ui::{
-    first_frame_ms, format_stats, open_stream_window, panel_numbers, refresh_center_rows,
+    bind_stream_window_close, first_frame_ms, open_stream_window, panel_numbers,
+    refresh_center_rows,
 };
 
 /// 等界面线程起好、等句柄交回的上界（与被控端一致）。
@@ -123,10 +123,6 @@ pub(crate) const TEARDOWN_BOUND: Duration = Duration::from_secs(3);
 const ERROR_WINDOW_STAY: Duration = Duration::from_secs(3);
 /// 浮层刷新间隔。
 pub(crate) const STATS_INTERVAL: Duration = Duration::from_millis(200);
-
-/// 等被控端 `Features` 到账的上界：握手返回在读取任务记账之前，连接后立刻
-/// 读 `peer_features()` 会拿到"还没到"的零（Task 6 的测试同一纪律）。
-const PEER_FEATURES_BOUND: Duration = Duration::from_secs(2);
 
 /// 解码器预建线程的句柄（`run` 在起界面线程之前启动；`controller_flow` 的
 /// 产品管线在握手后按 [`can_reuse_prebuilt`] 复用或现建；连接失败等未消费
@@ -143,16 +139,6 @@ pub(crate) fn spawn_prebuild(gpu: &Gpu) -> Result<PrebuiltDecoderHandle, AppErro
         .name("decoder-prebuild".to_string())
         .spawn(move || controller_decoder_prebuilt(&gpu))
         .map_err(|e| AppError::Startup(format!("解码器预建线程：{e}")))
-}
-
-/// 占位的预建句柄（Task 10 的注入点用）：注入管线的路径不碰 MF 解码器，
-/// 但 [`ControllerUi`] 的形状要一个值。线程立即以 Err 收场；起不来（线程
-/// 资源耗尽这类）按启动错误交回。
-pub fn idle_prebuild() -> Result<PrebuiltDecoderHandle, AppError> {
-    std::thread::Builder::new()
-        .name("decoder-prebuild-idle".to_string())
-        .spawn(|| Err(PlatformError::Other("未预建解码器：注入管线不用它".into())))
-        .map_err(|e| AppError::Startup(format!("占位预建线程：{e}")))
 }
 
 /// 界面收尾句柄：退出事件循环前先把窗口藏起来（与基准的
@@ -362,33 +348,52 @@ pub struct ControllerUi {
     pub window: StreamWindowHandle,
     pub handoff: UiHandoff,
     pub gpu: Gpu,
-    pub decoder_build: PrebuiltDecoderHandle,
     pub answers: tokio::sync::mpsc::UnboundedReceiver<PinAnswer>,
+    pub disconnect_tx: tokio::sync::mpsc::UnboundedSender<()>,
+    pub disconnect_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
+    pub disconnecting: Arc<AtomicBool>,
 }
 
 /// 子命令路径（Task 10）：起解码器预建线程 → 在新 UI 线程上建串流窗口与
 /// pin 告警按钮 → 交回句柄。
-pub fn spawn_controller_ui(gpu: &Gpu) -> Result<ControllerUi, AppError> {
+pub fn spawn_controller_ui(gpu: &Gpu) -> Result<(ControllerUi, PrebuiltDecoderHandle), AppError> {
     let decoder_build = spawn_prebuild(gpu)?;
     let (answer_tx, answers) = tokio::sync::mpsc::unbounded_channel::<PinAnswer>();
+    let (disconnect_tx, disconnect_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let disconnecting = Arc::new(AtomicBool::new(false));
     let (ui_tx, ui_rx) = std::sync::mpsc::channel::<UiHandoff>();
+    let build_disc_tx = disconnect_tx.clone();
+    let build_disconnecting = Arc::clone(&disconnecting);
     let host = UiHost::spawn(
         gpu,
-        move |globals: &UiGlobals| build_ui(globals, ui_tx, answer_tx),
+        move |globals: &UiGlobals| {
+            build_ui(
+                globals,
+                ui_tx,
+                answer_tx,
+                build_disc_tx,
+                build_disconnecting,
+            )
+        },
         UI_START_TIMEOUT,
     )
     .map_err(|e| AppError::Startup(format!("界面线程：{e}")))?;
     let handoff = ui_rx
         .recv_timeout(UI_HANDOFF_TIMEOUT)
         .map_err(|_| AppError::Startup("界面线程没有交回窗口句柄".into()))?;
-    Ok(ControllerUi {
-        host,
-        window: handoff.window.clone(),
-        handoff,
-        gpu: gpu.clone(),
+    Ok((
+        ControllerUi {
+            host,
+            window: handoff.window.clone(),
+            handoff,
+            gpu: gpu.clone(),
+            answers,
+            disconnect_tx,
+            disconnect_rx,
+            disconnecting,
+        },
         decoder_build,
-        answers,
-    })
+    ))
 }
 
 /// 产品接收管线的构造器（Task 10）：解码器预建句柄的取用（按
@@ -502,10 +507,7 @@ pub(crate) fn product_pipeline_factory(decoder_build: PrebuiltDecoderHandle) -> 
 /// 事件循环随流程退出）。
 pub fn run(opts: ControllerOpts) -> Result<(), AppError> {
     let gpu = pick_render_gpu()?;
-    let mut ui = spawn_controller_ui(&gpu)?;
-    // 产品工厂要捕获预建句柄（握手后按协商结果复用或现建）；把它从 ui 里
-    // 取出，ui 留一个立即收场的占位（controller_flow 不碰这个字段）。
-    let decoder_build = std::mem::replace(&mut ui.decoder_build, idle_prebuild()?);
+    let (ui, decoder_build) = spawn_controller_ui(&gpu)?;
     let host = ui.host.clone();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -543,33 +545,235 @@ async fn wait_peer_features(session: &Arc<ControllerSession>) -> PeerFeatures {
     }
 }
 
+/// 单场会话的功能接线集合（子命令路径与主进程守护路径共用）：
+/// 声音控制中心 + `run_sound`、多显示器控制中心 + `run_display`、
+/// 文件传输控制中心条目（含 `opts.files` 自动打开）以及剪贴板三件套。
+/// 在 `Down` 或会话结束时调用 [`SessionFeatures::teardown`] 统一干净卸载。
+pub(crate) struct SessionFeatures {
+    window: StreamWindowHandle,
+    features_task: tokio::task::JoinHandle<()>,
+    clipboard_tasks: Vec<tokio::task::JoinHandle<()>>,
+    sound_shutdown_tx: watch::Sender<bool>,
+    sound_task: tokio::task::JoinHandle<()>,
+    display_shutdown_tx: watch::Sender<bool>,
+    display_task: tokio::task::JoinHandle<()>,
+    pub(crate) latency_swap_tx:
+        tokio::sync::mpsc::UnboundedSender<watch::Receiver<ReceiverSnapshot>>,
+    pub(crate) switch_rx: tokio::sync::mpsc::UnboundedReceiver<(u8, u16, u16)>,
+}
+
+impl SessionFeatures {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn start(
+        session: Arc<ControllerSession>,
+        window: StreamWindowHandle,
+        control: bool,
+        video_snapshot: watch::Receiver<ReceiverSnapshot>,
+        initial_display: u8,
+        display_control: tokio::sync::broadcast::Receiver<ControlMessage>,
+        clipboard_rx: watch::Receiver<bool>,
+        initial_clipboard_on: bool,
+        auto_open_files: bool,
+    ) -> Self {
+        let initial_features = session.peer_features();
+        let (peer_audio_tx, peer_audio_rx) = watch::channel(initial_features.has(FEATURE_AUDIO));
+        let (sound_on_tx, sound_on_rx) = watch::channel(false);
+        let (muted_tx, muted_rx) = watch::channel(false);
+        let (restore_tx, restore_rx) = watch::channel(true);
+        let (sound_action_tx, sound_action_rx) =
+            tokio::sync::mpsc::unbounded_channel::<SoundLeaf>();
+        install_sound_controls(
+            SoundWatches {
+                sound_on: sound_on_rx,
+                speaker_muted: muted_rx,
+                restore_on_end: restore_rx,
+                peer_audio: peer_audio_rx,
+                control,
+            },
+            sound_action_tx,
+        );
+        let (display_row_tx, display_row_rx) = watch::channel(DisplayRowState {
+            displays: Vec::new(),
+            current: initial_display,
+            peer_multi_display: initial_features.has(FEATURE_MULTI_DISPLAY),
+        });
+        let (display_action_tx, display_action_rx) = tokio::sync::mpsc::unbounded_channel::<u8>();
+        install_display_controls(
+            DisplayWatches {
+                row: display_row_rx,
+            },
+            display_action_tx,
+        );
+        refresh_center_rows(&window);
+
+        let features_task = {
+            let file_session = Arc::clone(&session);
+            let file_window = window.clone();
+            let entry_window = window.clone();
+            let file_runtime = tokio::runtime::Handle::current();
+            let display_row_for_features = display_row_tx.clone();
+            tokio::spawn(async move {
+                let peer = wait_peer_features(&file_session).await;
+                let _ = peer_audio_tx.send(peer.has(FEATURE_AUDIO));
+                if peer.has(FEATURE_MULTI_DISPLAY) {
+                    display_row_for_features.send_modify(|row| {
+                        row.peer_multi_display = true;
+                    });
+                }
+                let available = control && peer.has(FEATURE_FILE_TRANSFER);
+                if !available {
+                    tracing::debug!("对端没有宣告文件传输或本端只读，控制中心的叶子保持灰");
+                }
+                file_window.with_component(move |ui| {
+                    if available {
+                        crate::file_transfer::install_center_entry(
+                            Arc::clone(&file_session),
+                            peer,
+                            file_runtime,
+                            entry_window,
+                        );
+                    }
+                    crate::stream_panel::refresh_center(ui);
+                    if available && auto_open_files {
+                        crate::file_transfer::open_from_center();
+                    }
+                });
+            })
+        };
+
+        let mut clipboard_tasks = Vec::new();
+        if control {
+            let (outgoing_tx, outgoing_rx) = tokio::sync::mpsc::channel(16);
+            let (incoming_tx, incoming_rx) = tokio::sync::mpsc::channel(16);
+            clipboard_tasks.push(tokio::spawn(yq_core::clipboard::run_clipboard_sync(
+                Box::new(WinClipboard::new()),
+                outgoing_tx,
+                incoming_rx,
+                clipboard_rx,
+            )));
+            clipboard_tasks.push(tokio::spawn(yq_core::clipboard::send_controller_clipboard(
+                outgoing_rx,
+                Arc::clone(&session),
+            )));
+            clipboard_tasks.push(tokio::spawn(
+                yq_core::clipboard::receive_controller_clipboard(Arc::clone(&session), incoming_tx),
+            ));
+            if let Err(error) = session.set_clipboard_sync(initial_clipboard_on).await {
+                tracing::warn!(error = %error, "无法告诉被控端同步剪贴板状态");
+            }
+        }
+
+        let (sound_shutdown_tx, sound_shutdown_rx) = watch::channel(false);
+        let (latency_swap_tx, latency_swap_rx) =
+            tokio::sync::mpsc::unbounded_channel::<watch::Receiver<ReceiverSnapshot>>();
+        let sound_task = tokio::spawn(run_sound(
+            Arc::clone(&session),
+            window.clone(),
+            video_snapshot,
+            latency_swap_rx,
+            sound_on_tx,
+            muted_tx,
+            restore_tx,
+            sound_action_rx,
+            sound_shutdown_rx,
+        ));
+
+        let (display_shutdown_tx, display_shutdown_rx) = watch::channel(false);
+        let (switch_tx, switch_rx) = tokio::sync::mpsc::unbounded_channel::<(u8, u16, u16)>();
+        let display_task = tokio::spawn(run_display(
+            Arc::clone(&session),
+            window.clone(),
+            display_row_tx,
+            display_action_rx,
+            switch_tx,
+            initial_display,
+            display_control,
+            display_shutdown_rx,
+        ));
+
+        Self {
+            window,
+            features_task,
+            clipboard_tasks,
+            sound_shutdown_tx,
+            sound_task,
+            display_shutdown_tx,
+            display_task,
+            latency_swap_tx,
+            switch_rx,
+        }
+    }
+
+    pub(crate) async fn teardown(mut self) {
+        self.features_task.abort();
+        for task in self.clipboard_tasks {
+            task.abort();
+        }
+        self.window.with_component(|ui| {
+            crate::file_transfer::teardown_center_entry();
+            crate::stream_panel::refresh_center(ui);
+        });
+        let _ = self.sound_shutdown_tx.send(true);
+        match tokio::time::timeout(TEARDOWN_BOUND, &mut self.sound_task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(error = %error, "声音接线任务 panic"),
+            Err(_) => {
+                self.sound_task.abort();
+                tracing::warn!("声音接线没有在 {} s 内停下", TEARDOWN_BOUND.as_secs());
+            }
+        }
+        clear_sound_controls();
+        let _ = self.display_shutdown_tx.send(true);
+        match tokio::time::timeout(TEARDOWN_BOUND, &mut self.display_task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(error = %error, "显示屏接线任务 panic"),
+            Err(_) => {
+                self.display_task.abort();
+                tracing::warn!("显示屏接线没有在 {} s 内停下", TEARDOWN_BOUND.as_secs());
+            }
+        }
+        clear_display_controls();
+        refresh_center_rows(&self.window);
+    }
+}
+
 /// 主流程（Task 10 的「跑会话」半边，裁决 R-2A-8）：按目标建端点 → 连接
 /// → 注入的接收管线 → 等离开条件。不建运行时、不开事件循环、不做界面
 /// 收尾：调用方带着自己的运行时与已存在的窗口来（子命令用
 /// [`with_ui_teardown`] 包住它；主窗口路径直接 spawn，串流窗口由这里在
-/// 收场时隐藏）。`gpu` 就是窗口所用（界面线程建的 handoff 同源）的那块
-/// 渲染 GPU：产品管线的解码器也建在它上面。子命令路径带着计划 2C 的声音
-/// 与显示屏接线、计划 2B 的文件叶子；主进程的守护路径把它们装在
-/// `supervise.rs` 里。
+/// 收场时隐藏）。
 pub async fn controller_flow(
     ui: ControllerUi,
     opts: ControllerOpts,
     deps: ControllerDeps,
+    pipeline: PipelineFactory,
+) -> Result<(), AppError> {
+    controller_flow_with_connected(ui, opts, deps, pipeline, None).await
+}
+
+pub(crate) async fn controller_flow_with_connected(
+    ui: ControllerUi,
+    opts: ControllerOpts,
+    deps: ControllerDeps,
     mut pipeline: PipelineFactory,
+    mut on_connected: Option<Box<dyn FnMut() + Send>>,
 ) -> Result<(), AppError> {
     let ControllerUi {
         host,
         window,
         handoff,
         gpu,
-        decoder_build,
         mut answers,
+        disconnect_tx,
+        mut disconnect_rx,
+        disconnecting,
     } = ui;
-    // 1. 目标解析（票据解码错误走 AppError::Connect(Ticket(..))；票据文本
-    //    常从聊天窗口粘贴而来，先 trim 再解码，评审 A-M5）。目录目标在这
-    //    里再 lookup 一次（主窗口分发已把离线/未知挡在前面——人手快过目录
-    //    的窗口期里对端可能刚掉线）。局域网目标不再解析（裁决 R-2A-20）：
-    //    分发的命中把设备随目标带来，这里没有浏览。
+    // 即便调用方（无头测试）跳过 open_stream_window 直接建窗，也在进入拨号
+    // 之前绑定好 ✕ / HUD「断开」/ Alt+F4，保证连上之前就能立即取消。
+    bind_stream_window_close(&window, disconnect_tx.clone(), Arc::clone(&disconnecting));
+    let mut gone = host.gone();
+
+    // 1. 目标解析（支持在解析/查询目录期间被用户关闭窗口立即取消）。
     let (relay, dial) = match &opts.target {
         ConnectTarget::Ticket(text) => {
             let ticket = Ticket::decode_from_string(text.trim())
@@ -581,14 +785,22 @@ pub async fn controller_flow(
                 window.set_status("还没有配置服务器".into());
                 AppError::Startup("按设备 ID 连接需要服务器地址：设置 › 网络".into())
             })?;
-            let reply = handle
-                .dir
-                .lookup(&handle.secret, short_id)
-                .await
-                .map_err(|error| {
-                    window.set_status("未找到设备".into());
-                    AppError::Startup(format!("目录查询失败：{error}"))
-                })?;
+            let lookup = tokio::select! {
+                biased;
+                _ = disconnect_rx.recv() => {
+                    hide_stream_window(&window);
+                    return Ok(());
+                }
+                _ = gone.changed() => {
+                    hide_stream_window(&window);
+                    return Ok(());
+                }
+                reply = handle.dir.lookup(&handle.secret, short_id) => reply,
+            };
+            let reply = lookup.map_err(|error| {
+                window.set_status("未找到设备".into());
+                AppError::Startup(format!("目录查询失败：{error}"))
+            })?;
             if !reply.online {
                 window.set_status("对方不在线".into());
                 return Err(AppError::Startup("对方不在线".into()));
@@ -597,23 +809,11 @@ pub async fn controller_flow(
                 window.set_status("对方不在线".into());
                 return Err(AppError::Startup("对方没有可连接的地址".into()));
             };
-            // partner-code 非空 → 随目标带给流程（拨号时现包 PasswordInput）。
             let password = code.clone().filter(|code| !code.trim().is_empty());
             (RelayOpt::Default, Dial::Addr(addr, password))
         }
-        ConnectTarget::Lan { device, code } => {
-            // Task 12 的局域网直连（设计 7.2），R-2A-20 之后流程半边没有
-            // 浏览：分发的命中把解析好的设备随目标带来，拨号地址直接从它
-            // 组装。不经服务器、无中继（目标在本地网段：中继关着，直连不
-            // 成就是不成，不悄悄绕公共中继）。
-            lan_dial(device, code.as_deref())?
-        }
+        ConnectTarget::Lan { device, code } => lan_dial(device, code.as_deref())?,
     };
-    // pin 标签按目标算：票据 = 被控端公钥的 JSON（既有形式）；地址路径
-    // （目录/局域网）= 对端节点 id 的字符串形式，`addr.id.to_string()`。
-    // 注意这不是目录回包里的 `public_key` 字符串（评审 N-T10-4 的措辞）：
-    // 两者从同一把节点私钥派生、同一台设备永远同一个值，TOFU 认的就是
-    // `to_string()` 这个形式——别把它「改」回公钥串，那是另一个条目形状。
     let label = match &dial {
         Dial::Ticket(ticket) => serde_json::to_string(&ticket.addr.id)
             .map_err(|e| AppError::Startup(format!("序列化节点公钥：{e}")))?,
@@ -621,21 +821,31 @@ pub async fn controller_flow(
     };
     let pins = deps.pins.as_deref().map(|store| (store, label.as_str()));
 
-    // 端点：中继模式跟目标走；这一侧不接受入站连接。节点私钥给端点一
-    //    个跨重启的身份；读不出来换新了就记一句。
     let node_key = deps.node_key;
     if node_key.replaced_unreadable {
         tracing::warn!("节点密钥读不出来，已换成新的：这台机器的身份变了");
     }
-    let node = build_endpoint(&EndpointConfig {
+    let endpoint_cfg = EndpointConfig {
         relay,
         bind: None,
         accept: false,
         secret_key: Some(node_key.key),
         cc: Default::default(),
-    })
-    .await
-    .map_err(|e| AppError::Startup(format!("建立端点：{e}")))?;
+    };
+    let node = tokio::select! {
+        biased;
+        _ = disconnect_rx.recv() => {
+            hide_stream_window(&window);
+            return Ok(());
+        }
+        _ = gone.changed() => {
+            hide_stream_window(&window);
+            return Ok(());
+        }
+        built = build_endpoint(&endpoint_cfg) => {
+            built.map_err(|e| AppError::Startup(format!("建立端点：{e}")))?
+        }
+    };
 
     // 3. t0 紧贴连接——FIRST_FRAME 的起点与基准的 first_frame_ms 一致。
     let t0 = monotonic_ns();
@@ -644,21 +854,12 @@ pub async fn controller_flow(
         max_width: 3840,
         max_height: 2160,
     };
-    // 「对方正在确认授权…」的状态行提示，两条路径共用。
     let authorizing = |window: &StreamWindowHandle| {
         let window = window.clone();
         move || window.set_status("对方正在确认授权…".into())
     };
-    // 4a. 主进程路径（R-2A-8）的会话守护（Task 13）：connect 闭包把一次拨
-    //     号（含 pin 告警的交互）封成可反复调的形态交给 `supervise_sessions`，
-    //     事件由 `crate::supervise::run_supervised` 消费——Connected 换新会
-    //     话对象重建接收管线、Down 状态条「网络切换中…」不拆窗口、用户点
-    //     断开 → shutdown。子命令路径不守护（见 4b）：脚本与基准期望「对端
-    //     收线 = 进程收场」，静默重连会把它们吊住；R-2A-8 的理由（设备页信
-    //     息条、守护重连、状态条都读活会话）本来就是主进程的事。
+    // 4a. 主进程路径（R-2A-8）的会话守护（Task 13）。
     if opts.in_process {
-        // pin 告警的答案接收端跨拨号共享（Arc + 互斥）：守护的拨号是串行
-        // 的，互斥锁只是把接收端借给在飞的那一场。
         let answers = Arc::new(Mutex::new(Some(answers)));
         let connect = {
             let (node, dial, caps, window, permission, pins_arc, label) = (
@@ -683,9 +884,6 @@ pub async fn controller_flow(
                 );
                 Box::pin(async move {
                     let pins = pins_arc.as_deref().map(|store| (store, label.as_str()));
-                    // std 互斥的守卫不能跨 await（future 要 Send）：把接收端
-                    // 从槽里取出来借给这一场，回来再放回去。守护串行拨号，
-                    // 槽空着只是上一场还没放回——用备用空通道顶住形状。
                     let (spare_tx, spare_rx) = tokio::sync::mpsc::unbounded_channel();
                     let mut rx = {
                         let mut guard = answers.lock().unwrap_or_else(PoisonError::into_inner);
@@ -714,133 +912,87 @@ pub async fn controller_flow(
         let (events_tx, events_rx) = tokio::sync::mpsc::channel(8);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         supervise_sessions(connect, events_tx, shutdown_rx);
-        let (disconnect_tx, disconnect) = tokio::sync::mpsc::unbounded_channel::<()>();
         return crate::supervise::run_supervised(SupervisedFlow {
             opts,
             window,
             gpu,
             handoff,
             pipeline,
-            decoder_build,
             events: events_rx,
             shutdown: shutdown_tx,
-            gone: host.gone(),
-            disconnect_tx,
-            disconnect,
-            disconnecting: Arc::new(AtomicBool::new(false)),
+            gone,
+            disconnect: disconnect_rx,
+            disconnecting,
             live_input: LiveSink::empty(),
             current: CurrentSession::empty(),
             node,
             pins: deps.pins.clone(),
             label,
             t0,
+            on_connected,
         })
         .await;
     }
-    // 4b. 连接换“先问再信”（子命令路径，不守护）：被控端出示的公钥与 pin
-    //    记录不符时（IdentityChanged），connect_trusting_new_key 把两个公
-    //    钥摆到窗口的模态告警里等人回答（60 s）——“信任并连接”把新公钥
-    //    记进 pin 再连一次；“取消”、超时、`--no-pin` 都原样返回错误。对方
-    //    确认授权时状态行先说一声。
-    let outcome = connect_trusting_new_key(
-        || {
-            dial_once(
-                &node,
-                &dial,
-                &capabilities,
-                opts.permission,
-                pins,
-                authorizing(&window),
-            )
-        },
-        pins,
-        &mut answers,
-        {
-            let window = window.clone();
-            move |text| window.set_pin_alert_text(text)
-        },
-    )
-    .await;
-    // 人没来得及回答（60 秒）时告警还挂着：不管怎么结束都先收起来。
+    // 4b. 子命令路径（不守护）：同样支持连上之前按 ✕ / Alt+F4 立即取消。
+    let outcome = tokio::select! {
+        biased;
+        _ = disconnect_rx.recv() => {
+            window.set_pin_alert_text(Default::default());
+            let _ = tokio::time::timeout(TEARDOWN_BOUND, node.endpoint.close()).await;
+            hide_stream_window(&window);
+            return Ok(());
+        }
+        _ = gone.changed() => {
+            window.set_pin_alert_text(Default::default());
+            let _ = tokio::time::timeout(TEARDOWN_BOUND, node.endpoint.close()).await;
+            hide_stream_window(&window);
+            return Ok(());
+        }
+        outcome = connect_trusting_new_key(
+            || {
+                dial_once(
+                    &node,
+                    &dial,
+                    &capabilities,
+                    opts.permission,
+                    pins,
+                    authorizing(&window),
+                )
+            },
+            pins,
+            &mut answers,
+            {
+                let window = window.clone();
+                move |text| window.set_pin_alert_text(text)
+            },
+        ) => outcome,
+    };
     window.set_pin_alert_text(Default::default());
     let session = match outcome {
         Ok(session) => session,
-        // 连接失败：状态行给用户看（IdentityChanged 会写出两个公钥，Busy
-        // 亦然）。子命令的窗口留 3 s 让人读完；主进程路径不阻塞主窗口，
-        // 状态留着等收场隐藏。预建的解码器没人要了：占位就地丢弃。
         Err(error) => {
-            drop(decoder_build);
             window.set_status(error.to_string());
             tracing::warn!(error = %error, "连接被控端失败");
-            if !opts.in_process {
-                tokio::time::sleep(ERROR_WINDOW_STAY).await;
-            }
+            tokio::time::sleep(ERROR_WINDOW_STAY).await;
             hide_stream_window(&window);
             return Err(AppError::Connect(error));
         }
     };
+    if let Some(cb) = on_connected.as_mut() {
+        cb();
+    }
     let session = Arc::new(session);
-    // 能不能控制看被控端给的，不看自己要的。
     let control = session.permission() == permission::CONTROL;
     if !control {
         tracing::info!("只读会话：被控端只允许观看");
     }
 
-    // 控制广播的订阅越早越好：被控端握手一完就发 `DisplayList`，广播只发
-    // 给订阅时已在的接收端——订阅先于一切会话工作，清单就不可能漏（真正
-    // 的接收端 run_display 在窗口接线之后才 spawn，用这份提前订阅的）。
+    // 控制广播的订阅越早越好：确保不漏握手后立即发来的 DisplayList。
     let display_control = session.subscribe_control();
 
-    // 裁决 R34：连接一建立就打印 `CONNECTED` 并立刻刷新（冒烟测试等这一
-    // 行确认建链）。它在一切特性等待之前（评审 SF-A）：对端一条可选特性都
-    // 不宣布时，这行也不能等 2 s。主进程路径不打印：标准输出是被控端的
-    // 协议行（TICKET / …），混进 CONNECTED 会把两头的协议流都弄坏。
-    if !opts.in_process {
-        println!("CONNECTED");
-        let _ = std::io::stdout().flush();
-    }
+    println!("CONNECTED");
+    let _ = std::io::stdout().flush();
 
-    // ===== 2C：声音接线 =====
-    // 三个 watch 驱动 center_items 的勾选（center_items 经 SOUND_W 读现值），
-    // 装在窗口接线之前：attach_panel 的首次重排就要读到正确的行。对端的
-    // 特性宣布先等它到账（握手返回在记账之前），只读会话的行也在这里定形。
-    let peer_audio = wait_peer_audio(&session).await;
-    let (sound_on_tx, sound_on_rx) = watch::channel(false);
-    let (muted_tx, muted_rx) = watch::channel(false);
-    let (restore_tx, restore_rx) = watch::channel(true);
-    if SOUND_W
-        .set(SoundWatches {
-            sound_on: sound_on_rx,
-            speaker_muted: muted_rx,
-            restore_on_end: restore_rx,
-            peer_audio,
-            control,
-        })
-        .is_err()
-    {
-        tracing::warn!("声音行的 watch 已装过（一个进程只有一条主控会话）");
-    }
-    let (sound_action_tx, sound_action_rx) = tokio::sync::mpsc::unbounded_channel::<SoundLeaf>();
-    if SOUND_ACTIONS.set(sound_action_tx).is_err() {
-        tracing::warn!("声音动作的邮箱已装过（一个进程只有一条主控会话）");
-    }
-    // ===== 2C：显示屏行的接线（数据装在窗口接线之前，动作的邮箱同理）=====
-    let (display_row_tx, display_row_rx) = watch::channel(DisplayRowState::off());
-    if DISPLAY_W
-        .set(DisplayWatches {
-            row: display_row_rx,
-        })
-        .is_err()
-    {
-        tracing::warn!("显示屏行的 watch 已装过（一个进程只有一条主控会话）");
-    }
-    let (display_action_tx, display_action_rx) = tokio::sync::mpsc::unbounded_channel::<u8>();
-    if DISPLAY_ACTIONS.set(display_action_tx).is_err() {
-        tracing::warn!("切换动作的邮箱已装过（一个进程只有一条主控会话）");
-    }
-    // 可控制会话开输入通道（Task 4 的 open_input 在核心里也拒绝只读会话，
-    // 这里按 control 判断：只读会话从源头就没有输入流）。`input` 原件留给
-    // 下面的 drive_receiver，交给界面线程的那一份在窗口接线里克隆。
     let input = if control {
         Some(
             session
@@ -852,46 +1004,23 @@ pub async fn controller_flow(
         None
     };
 
-    // 5. 接收管线（注入的构造器：产品 = MF 解码器 + SlintPresenter，带着换
-    //    显示器的重建材料；无头测试 = 假上屏器，没有材料）。会话句柄留在手
-    //    里：下面的接线与 drive_receiver 还要用它（wait_closed、
-    //    connection_info、剪贴板开关）。
-    drop(decoder_build);
     let welcome = session.welcome();
     let BuiltPipeline { receiver, kit } = pipeline(Arc::clone(&session), gpu, handoff)?;
-    // 连接成功后的状态行按权限写：只读会话明说。
+    window.set_connected(true);
+    window.set_peer_label(crate::controlled::short_id(&session.remote_id()));
     window.set_status(if control {
         "已连接，等待第一帧…".into()
     } else {
         "已连接（只读），等待第一帧…".into()
     });
 
-    // 窗口接线（一次排到界面线程上）：采集面开关与只读标记、输入采集、
-    // 控制中心与断开。剪贴板开关的 watch 默认关着（Task 5 的同步在
-    // 开关打开那一刻取基线，会话之前剪贴板里的内容不会被发出去）；可控制
-    // 会话在下面把开关打开。`input` 与 `session` 交给闭包的都是克隆的那份。
-    let (disconnect_tx, disconnect) = tokio::sync::mpsc::unbounded_channel::<()>();
-    let (clipboard_tx, clipboard_rx) = tokio::sync::watch::channel(false);
-    // 断开按钮按下过的标志：按下后提示条归按钮所有，统计 tick 不再碰它
-    //（见 [`drive_receiver`] 与 [`set_notice_unless_disconnecting`]）。
-    let disconnecting = Arc::new(AtomicBool::new(false));
+    let (clipboard_tx, clipboard_rx) = tokio::sync::watch::channel(control);
     let runtime = tokio::runtime::Handle::current();
     let sink = input
         .clone()
         .map(|input| Arc::new(input) as Arc<dyn InputSink>);
     let ui_session = Arc::clone(&session);
     let ui_clipboard_tx = clipboard_tx.clone();
-    let ui_disconnecting = Arc::clone(&disconnecting);
-    // 评审 R-T10-1：串流窗口的 ✕ = 藏起 + 断开（第二次注册覆盖
-    // open_stream_window 的只藏不断）。子进程路径里隐藏本就结束事件循环，
-    // 这里的断开让收尾更干净（先 ReleaseAll 再停管线）；主进程路径里没有
-    // 这一下，会话会吊在藏起来的窗口后面，single-flight 也不放行。克隆在
-    // 闭包外取好：闭包是 move，receiver 借着 `window`。
-    let close_weak = window.component();
-    let close_tx = disconnect_tx.clone();
-    let close_disconnecting = Arc::clone(&disconnecting);
-    // 安全行（Task 11）的数据：对端在名单里吗、身份注记（节点 id 缩写 +
-    // pin 状态）。名单与 pin 库在这里读一次（会话建立时的事实）。
     let security_peer = session.remote_id();
     let security_trusted = crate::paths::data_dir()
         .ok()
@@ -913,14 +1042,7 @@ pub async fn controller_flow(
             ui,
             Rc::new(RefCell::new(PanelState {
                 control,
-                // 开关的初始值就是会话的真相：可控制会话的同步随连随开，
-                // 只读会话的按钮老实读“关”（attach_panel 把这份状态推给
-                // 窗口，按钮从接线起就说真话）。主进程路径（in_process）不
-                // 起本机剪贴板三件套（一个进程两套同步会搅了两台机器的剪贴
-                // 板，评审 S-T10-3），初始的远端开关消息也不发——开关老实读
-                // “关”，这就是本计划的边界；主窗口路径的剪贴板同步是后续
-                // 的进程内仲裁设计（评审 Dev 6 判词）。
-                clipboard_on: control && !opts.in_process,
+                clipboard_on: control,
                 ..PanelState::default()
             })),
             Rc::new(move |on: bool| {
@@ -928,14 +1050,10 @@ pub async fn controller_flow(
                     ui.window().set_fullscreen(on);
                 }
             }),
-            // 文字框发出去的文字由 attach_panel 交给采集（它编序号、切段）。
             capture.clone(),
-            // 全屏和文字由 attach_panel 自己接走，这里只收剪贴板开关。
             Rc::new(RefCell::new(move |effect: Effect| match effect {
                 Effect::Fullscreen(_) | Effect::SendText(_) => {}
                 Effect::ClipboardSync(on) => {
-                    // 只读会话在这里也拦一道：开关的保证不只靠
-                    // yq_core::panel::apply 的闸门（那道闸仍在）。
                     if control {
                         let _ = ui_clipboard_tx.send(on);
                         let remote = remote.clone();
@@ -948,23 +1066,6 @@ pub async fn controller_flow(
                 }
             })),
         );
-        // 评审 R-T10-1：串流窗口的 ✕ = 藏起 + 断开（第二次注册覆盖
-        // open_stream_window 的只藏不断）。
-        ui.on_close_window(move || {
-            let _ = close_tx.send(());
-            close_disconnecting.store(true, Ordering::Relaxed);
-            if let Some(ui) = close_weak.upgrade()
-                && let Err(error) = ui.hide()
-            {
-                tracing::warn!(error = %error, "串流窗口藏不起来：关闭按钮没有生效");
-            }
-        });
-        // 安全行（Task 11）：勾选态喂进去，信任开关就地切换——名单的读写
-        // 走 settings_ui（信任按节点公钥记，存的是「可通过设备列表远控」
-        // 的控制权限），落盘后就地重排菜单。勾选态只在会话开始时喂这一次
-        // （评审 N-T11-4）：会话中途在设置 › 安全 里把这台设备移出名单，
-        // 「已信任此设备」不会自己跟上，要等重连；中途同步需要一条从设置
-        // 页到活会话窗口的通路，超出本次修复的几行，留作后续。
         ui.set_security_trusted(security_trusted);
         ui.set_security_note(security_note_text.into());
         let toggle_weak = ui.as_weak();
@@ -986,9 +1087,6 @@ pub async fn controller_flow(
                     &crate::controlled::short_id(&toggle_peer),
                 )
             } else {
-                // 名单的键是节点 id 的 JSON 串（核心 revoke 的键形状）：序
-                // 列化失败就警告并返回，不拿空键去删——空键的删除是无声的
-                // 空操作，失败必须响（评审 N-T11-3）。
                 let key = match serde_json::to_string(&toggle_peer) {
                     Ok(key) => key,
                     Err(error) => {
@@ -1005,120 +1103,24 @@ pub async fn controller_flow(
             ui.set_security_trusted(next);
             crate::stream_panel::refresh_center(&ui);
         });
-        let weak = ui.as_weak();
-        ui.on_disconnect(move || {
-            if let Some(ui) = weak.upgrade() {
-                ui.set_notice("正在断开…".into());
-            }
-            ui_disconnecting.store(true, Ordering::Relaxed);
-            let _ = disconnect_tx.send(());
-        });
     });
 
-    // 文件传输叶子的可用位（Task 10，裁决 R-2B-12 的等待形状）：等对端的
-    // 特性宣告记到账（握手把它放上了线，读任务异步记账），然后按「本端拿
-    // 到 CONTROL 授予且对端宣告了」点亮控制中心的叶子并重排；`--files`
-    // （设备页的文件传输入口）时顺带装配并打开文件窗口。老构建安静超时，
-    // 叶子保持灰。真正的引擎装配在点叶子的那一刻（file_transfer.rs）。
-    {
-        let file_session = Arc::clone(&session);
-        let file_window_handle = window.clone();
-        let entry_window = window.clone();
-        let file_runtime = tokio::runtime::Handle::current();
-        let file_auto_open = opts.files;
-        tokio::spawn(async move {
-            let peer = wait_peer_features(&file_session).await;
-            let available = control && peer.has(FEATURE_FILE_TRANSFER);
-            if !available {
-                tracing::debug!("对端没有宣告文件传输或本端只读，控制中心的叶子保持灰");
-            }
-            file_window_handle.with_component(move |ui| {
-                if available {
-                    crate::file_transfer::install_center_entry(
-                        Arc::clone(&file_session),
-                        peer,
-                        file_runtime,
-                        entry_window,
-                    );
-                }
-                crate::stream_panel::refresh_center(ui);
-                // 自动打开也在界面线程上（Task 10 复审 R1）：CENTER_ENTRY
-                // 是界面线程的 thread-local，工作线程上的调用读到的是这条
-                // 线程自己的空槽，设备页的入口永远打不开。装条目、点叶子
-                // 与打开窗口落在同一条线程上，入口才是活的。
-                if available && file_auto_open {
-                    crate::file_transfer::open_from_center();
-                }
-            });
-        });
-    }
-
-    // 剪贴板同步，只在可控制会话里（且只在子进程路径）：本机剪贴板 ↔ 会
-    // 话的三件套，然后把开关打开（远端的 set_clipboard_sync(true) 也随开
-    // 关一起发）。主进程路径（in_process）两样都不做——主进程自己可能正
-    // 开着被控端的剪贴板同步，一个进程里两套同步会把两台机器的剪贴板搅在
-    // 一起；无头测试也因此不碰本机剪贴板。控制中心的开关按上面 PanelState
-    // 的初始值老实读“关”（评审 S-T10-3）。
-    let mut clipboard_tasks = Vec::new();
-    if control && !opts.in_process {
-        let (outgoing_tx, outgoing_rx) = tokio::sync::mpsc::channel(16);
-        let (incoming_tx, incoming_rx) = tokio::sync::mpsc::channel(16);
-        clipboard_tasks.push(tokio::spawn(yq_core::clipboard::run_clipboard_sync(
-            Box::new(WinClipboard::new()),
-            outgoing_tx,
-            incoming_rx,
-            clipboard_rx,
-        )));
-        clipboard_tasks.push(tokio::spawn(yq_core::clipboard::send_controller_clipboard(
-            outgoing_rx,
-            Arc::clone(&session),
-        )));
-        clipboard_tasks.push(tokio::spawn(
-            yq_core::clipboard::receive_controller_clipboard(Arc::clone(&session), incoming_tx),
-        ));
-        let _ = clipboard_tx.send(true);
-        if let Err(error) = session.set_clipboard_sync(true).await {
-            tracing::warn!(error = %error, "无法告诉被控端开始同步剪贴板");
-        }
-    }
-
-    // 驱动接收管线直到离开；join 的结果在这里决定退出码。
-    let mut gone = host.gone();
-    // 声音接线：叶动作 → 协议消息/声音接收端的启停（在会话收尾时一并收）。
-    // video_latency 的换手通道：drive_receiver 重建接收管线后把新快照交给
-    // run_sound 的搬运任务（评审 SF-2）。
-    let (sound_shutdown_tx, sound_shutdown_rx) = watch::channel(false);
-    let (latency_swap_tx, latency_swap_rx) =
-        tokio::sync::mpsc::unbounded_channel::<watch::Receiver<ReceiverSnapshot>>();
-    let mut sound_task = tokio::spawn(run_sound(
+    let mut features = SessionFeatures::start(
         Arc::clone(&session),
         window.clone(),
+        control,
         receiver.snapshot.clone(),
-        latency_swap_rx,
-        sound_on_tx,
-        muted_tx,
-        restore_tx,
-        sound_action_rx,
-        sound_shutdown_rx,
-    ));
-    // 显示屏接线：清单/切换回执驱动行的勾选，叶动作发 SelectDisplay；
-    // DisplaySwitched 经 switch_rx 交给 drive_receiver 重建接收管线（在
-    // 会话收尾时一并收）。
-    let (display_shutdown_tx, display_shutdown_rx) = watch::channel(false);
-    let (switch_tx, switch_rx) = tokio::sync::mpsc::unbounded_channel::<(u8, u16, u16)>();
-    let mut display_task = tokio::spawn(run_display(
-        Arc::clone(&session),
-        window.clone(),
-        display_row_tx,
-        display_action_rx,
-        switch_tx,
         welcome.display.display_id,
         display_control,
-        display_shutdown_rx,
-    ));
+        clipboard_rx,
+        control,
+        opts.files,
+    )
+    .await;
+
     let mut wiring = Control {
         input,
-        disconnect,
+        disconnect: disconnect_rx,
         disconnecting,
     };
     let end = drive_receiver(
@@ -1128,70 +1130,28 @@ pub async fn controller_flow(
         &mut gone,
         &mut wiring,
         kit,
-        switch_rx,
-        latency_swap_tx,
+        &mut features.switch_rx,
+        &features.latency_swap_tx,
         t0,
         opts.exit_after_first_frame,
     )
     .await;
-    // 剪贴板三件套随会话收：abort 让它们立刻停下来（通道关闭后它们自己也
-    // 会退出，这里只是不等下一轮轮询）。
-    for task in clipboard_tasks {
-        task.abort();
-    }
-    // 文件会话随会话收（Task 10）：泵中止、文件窗口藏起、串流窗口的拖放
-    // 处理器摘掉，控制中心的条目清掉。
-    window.with_component(|_| crate::file_transfer::teardown_center_entry());
+    features.teardown().await;
 
-    // 声音接线随会话收：请求退出（任务在退出路上 stop + join 声音接收端），
-    // 限时等它；到时没停就中止——取消路径上接收端句柄的 Drop 自己会再发
-    // 一次停。
-    let _ = sound_shutdown_tx.send(true);
-    match tokio::time::timeout(TEARDOWN_BOUND, &mut sound_task).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::warn!(error = %error, "声音接线任务 panic"),
-        Err(_) => {
-            sound_task.abort();
-            tracing::warn!("声音接线没有在 {} s 内停下", TEARDOWN_BOUND.as_secs());
-        }
-    }
-    // 显示屏接线随会话收：它不持有任何设备，限时收不上就中止。
-    let _ = display_shutdown_tx.send(true);
-    match tokio::time::timeout(TEARDOWN_BOUND, &mut display_task).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::warn!(error = %error, "显示屏接线任务 panic"),
-        Err(_) => {
-            display_task.abort();
-            tracing::warn!("显示屏接线没有在 {} s 内停下", TEARDOWN_BOUND.as_secs());
-        }
-    }
-
-    // 收尾：`ControllerSession` 没有 close()——关掉本端端点（连带关掉与被控
-    // 端的连接），被控端会看到连接结束并走它自己的收尾。限时内没关上只记
-    // 日志：端点随即随 `node` 一起被丢弃。
     if tokio::time::timeout(TEARDOWN_BOUND, node.endpoint.close())
         .await
         .is_err()
     {
         tracing::warn!("端点没有在 {} s 内关闭", TEARDOWN_BOUND.as_secs());
     }
-    // 主进程路径：会话收场就藏起串流窗口（主窗口还在，事件循环不退）。
-    if opts.in_process {
-        hide_stream_window(&window);
-    }
     match end {
         ReceiverEnd::FirstFrame(past_ms) => {
-            if !opts.in_process {
-                // 协议行只走标准输出，立刻刷新（冒烟测试在读它）。
-                println!("FIRST_FRAME {past_ms:.3}");
-                let _ = std::io::stdout().flush();
-            }
+            println!("FIRST_FRAME {past_ms:.3}");
+            let _ = std::io::stdout().flush();
             Ok(())
         }
         ReceiverEnd::UiGone => Ok(()),
-        // 断开也是用户要走的路：与窗口关闭同样干净地结束。
         ReceiverEnd::Disconnected => Ok(()),
-        // 窗口马上随进程关闭，状态行写了也没人能读到。
         ReceiverEnd::ConnectionEnded => Ok(()),
         ReceiverEnd::Failed(reason) => Err(AppError::Stream(reason)),
     }
@@ -1329,13 +1289,16 @@ async fn drive_receiver(
     gone: &mut watch::Receiver<bool>,
     control: &mut Control,
     kit: Option<RebuildKit>,
-    mut switches: tokio::sync::mpsc::UnboundedReceiver<(u8, u16, u16)>,
-    latency_swap_tx: tokio::sync::mpsc::UnboundedSender<watch::Receiver<ReceiverSnapshot>>,
+    switches: &mut tokio::sync::mpsc::UnboundedReceiver<(u8, u16, u16)>,
+    latency_swap_tx: &tokio::sync::mpsc::UnboundedSender<watch::Receiver<ReceiverSnapshot>>,
     t0: u64,
     exit_after_first_frame: bool,
 ) -> ReceiverEnd {
     let mut snapshot = receiver.snapshot.clone();
     let mut first = receiver.first_frame.clone();
+    let welcome = session.welcome();
+    let mut frame_w = welcome.width;
+    let mut frame_h = welcome.height;
     // 句柄装在 Option 里：换显示器的重建要"停旧 → 按新尺寸重建 → 换新"，
     // teardown 消费句柄，取走才能换。
     let mut receiver = Some(receiver);
@@ -1369,8 +1332,12 @@ async fn drive_receiver(
             _ = stats_ticker.tick() => {
                 let snap = snapshot.borrow_and_update().clone();
                 let info = session.connection_info();
-                window.set_stats(format_stats(&snap));
-                window.set_panel_text(format_panel(&panel_numbers(&snap, &info)));
+                let panel = panel_numbers(&snap, &info);
+                window.set_panel_text(format_panel(&panel));
+                window.set_hud_telemetry(
+                    yq_core::panel::format_hud_telemetry(&panel, frame_w, frame_h),
+                    matches!(info.path, PathKind::Relay),
+                );
                 // 标题条的两格数据与浮层同源同刻：信号档来自往返与丢包
                 // （统计面板归的类），计时来自会话的 t0。浮层 200 ms 一跳，
                 // 条跟着跳（brief：以面板更新的速率）。
@@ -1415,6 +1382,8 @@ async fn drive_receiver(
                                 snapshot = new.snapshot.clone();
                                 first = new.first_frame.clone();
                                 receiver = Some(new);
+                                frame_w = width;
+                                frame_h = height;
                                 window.set_physical_size(width as u32, height as u32);
                                 // 声音的 video_latency 转发换手到新接收端的
                                 // 快照（评审 SF-2）；声音接线已收（通道关闭）
@@ -1490,7 +1459,7 @@ async fn drive_receiver(
 /// presenter。`VideoBridge` 只要求 `Send`（presenter 从解码线程拿它够用），
 /// 共享要跨线程，桥装进 `Mutex`（锁内的转发很轻——两半都只是往事件循环
 /// 派发）；旧管线先停再重建，实际不会有两头并发转发。
-struct BridgeShare(Arc<Mutex<Box<dyn VideoBridge>>>);
+pub(crate) struct BridgeShare(pub(crate) Arc<Mutex<Box<dyn VideoBridge>>>);
 
 impl VideoBridge for BridgeShare {
     fn submit_frame(&self, texture: wgpu::Texture, on_rendered: Box<dyn FnOnce(u64) + Send>) {
@@ -1518,7 +1487,7 @@ pub struct RebuildKit {
 /// 丢给 blocking 线程并限时）→ `run_receiver`。bridge 是 [`BridgeShare`]
 /// 委托的窗口 bridge；接收端从起步态等关键帧，重建后的画面由新管线的
 /// 第 0 帧关键帧喂活（R-2C-5）。
-async fn rebuild_receiver(
+pub(crate) async fn rebuild_receiver(
     kit: &RebuildKit,
     session: &Arc<ControllerSession>,
     width: u16,
@@ -1592,6 +1561,7 @@ async fn run_display(
             message = control.recv() => match message {
                 Ok(ControlMessage::DisplayList { displays }) => {
                     row.displays = displays;
+                    row.peer_multi_display = session.peer_features().has(FEATURE_MULTI_DISPLAY);
                     let _ = row_tx.send(row.clone());
                     refresh_center_rows(&window);
                 }
@@ -1648,22 +1618,6 @@ pub(crate) async fn teardown(receiver: ReceiverHandle) -> Result<(), String> {
             Err(reason)
         }
     }
-}
-
-/// 控制中心有一行的读数变了（声音的勾选、显示屏的清单/当前）：请求一次
-/// 等被控端的 `Features` 到账（握手返回在读取任务记账之前——零也可能是
-/// "还没到"）：上界内读到非零就按位判断，超时按没宣布算（老构建对端）。
-async fn wait_peer_audio(session: &ControllerSession) -> bool {
-    let settled = tokio::time::timeout(PEER_FEATURES_BOUND, async {
-        while session.peer_features().bits() == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await;
-    if settled.is_err() {
-        tracing::info!("被控端没有宣布任何可选特性：可选功能全关");
-    }
-    session.peer_features().has(FEATURE_AUDIO)
 }
 
 #[cfg(test)]

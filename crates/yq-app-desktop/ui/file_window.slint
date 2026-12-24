@@ -379,6 +379,7 @@ export component FileWindow inherits Window {
     callback pause-all();
     callback resume-all();
     callback cancel-all();
+    callback start-drag();
     callback close-requested();
 
     VerticalLayout {
@@ -388,9 +389,18 @@ export component FileWindow inherits Window {
         padding-bottom: 12px;
         spacing: 10px;
 
-        // 自绘标题行：标题文字加关闭（无边框窗口没有原生 X）。
+        // 自绘标题行：标题文字加关闭（无边框窗口没有原生 X），整行支持左键拖拽。
         Rectangle {
             height: 32px;
+            TouchArea {
+                width: 100%;
+                height: 100%;
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                        root.start-drag();
+                    }
+                }
+            }
             HorizontalLayout {
                 spacing: 8px;
                 Text {

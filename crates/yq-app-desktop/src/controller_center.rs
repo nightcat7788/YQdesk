@@ -112,33 +112,61 @@ pub fn sound_row(state: SoundRowState) -> CenterItem {
 }
 
 pub(crate) struct SoundWatches {
-    pub(super) sound_on: watch::Receiver<bool>,
-    pub(super) speaker_muted: watch::Receiver<bool>,
-    pub(super) restore_on_end: watch::Receiver<bool>,
-    pub(super) peer_audio: bool,
-    pub(super) control: bool,
+    pub(crate) sound_on: watch::Receiver<bool>,
+    pub(crate) speaker_muted: watch::Receiver<bool>,
+    pub(crate) restore_on_end: watch::Receiver<bool>,
+    pub(crate) peer_audio: watch::Receiver<bool>,
+    pub(crate) control: bool,
 }
 
-pub(super) static SOUND_W: OnceLock<SoundWatches> = OnceLock::new();
+static SOUND_W: std::sync::Mutex<Option<SoundWatches>> = std::sync::Mutex::new(None);
+static SOUND_ACTIONS: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<SoundLeaf>>> =
+    std::sync::Mutex::new(None);
+
+pub(crate) fn install_sound_controls(
+    watches: SoundWatches,
+    actions: tokio::sync::mpsc::UnboundedSender<SoundLeaf>,
+) {
+    *SOUND_W
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(watches);
+    *SOUND_ACTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(actions);
+}
+
+pub(crate) fn clear_sound_controls() {
+    *SOUND_W
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    *SOUND_ACTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
 
 fn sound_state() -> SoundRowState {
-    match SOUND_W.get() {
+    match SOUND_W
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
         Some(watches) => SoundRowState {
             sound_on: *watches.sound_on.borrow(),
             speaker_muted: *watches.speaker_muted.borrow(),
             restore_on_end: *watches.restore_on_end.borrow(),
-            peer_audio: watches.peer_audio,
+            peer_audio: *watches.peer_audio.borrow(),
             control: watches.control,
         },
         None => SoundRowState::off(),
     }
 }
 
-pub(super) static SOUND_ACTIONS: OnceLock<tokio::sync::mpsc::UnboundedSender<SoundLeaf>> =
-    OnceLock::new();
-
 pub(crate) fn dispatch_sound_action(leaf: SoundLeaf) {
-    match SOUND_ACTIONS.get() {
+    match SOUND_ACTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
         Some(actions) => {
             if actions.send(leaf).is_err() {
                 tracing::warn!("声音动作没有接收方（会话已结束）");
@@ -201,23 +229,51 @@ pub(crate) fn display_row(state: DisplayRowState) -> CenterItem {
 }
 
 pub(crate) struct DisplayWatches {
-    pub(super) row: watch::Receiver<DisplayRowState>,
+    pub(crate) row: watch::Receiver<DisplayRowState>,
 }
 
-pub(super) static DISPLAY_W: OnceLock<DisplayWatches> = OnceLock::new();
+static DISPLAY_W: std::sync::Mutex<Option<DisplayWatches>> = std::sync::Mutex::new(None);
+static DISPLAY_ACTIONS: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<u8>>> =
+    std::sync::Mutex::new(None);
+
+pub(crate) fn install_display_controls(
+    watches: DisplayWatches,
+    actions: tokio::sync::mpsc::UnboundedSender<u8>,
+) {
+    *DISPLAY_W
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(watches);
+    *DISPLAY_ACTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(actions);
+}
+
+pub(crate) fn clear_display_controls() {
+    *DISPLAY_W
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    *DISPLAY_ACTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
 
 fn display_state() -> DisplayRowState {
-    match DISPLAY_W.get() {
+    match DISPLAY_W
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
         Some(watches) => watches.row.borrow().clone(),
         None => DisplayRowState::off(),
     }
 }
 
-pub(super) static DISPLAY_ACTIONS: OnceLock<tokio::sync::mpsc::UnboundedSender<u8>> =
-    OnceLock::new();
-
 pub(crate) fn dispatch_display_action(display_id: u8) {
-    match DISPLAY_ACTIONS.get() {
+    match DISPLAY_ACTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
         Some(actions) => {
             if actions.send(display_id).is_err() {
                 tracing::warn!("切换动作没有接收方（会话已结束）");
@@ -231,6 +287,7 @@ pub fn center_items(ui: &StreamWindow) -> Vec<CenterItem> {
     fn leaves(items: Vec<CenterLeaf>) -> slint::ModelRc<CenterLeaf> {
         slint::ModelRc::from(Rc::new(slint::VecModel::from(items)))
     }
+    let writable = !ui.get_read_only() && ui.get_input_enabled();
     let no_shortcut = slint::SharedString::new();
     let no_note = slint::SharedString::new();
     let fullscreen_leaf = CenterLeaf {
@@ -295,7 +352,7 @@ pub fn center_items(ui: &StreamWindow) -> Vec<CenterItem> {
                 CenterLeaf {
                     id: "clipboard-sync".into(),
                     label: "剪贴板同步".into(),
-                    enabled: true,
+                    enabled: writable,
                     checked: ui.get_clipboard_on(),
                     shortcut: no_shortcut.clone(),
                     note: no_note.clone(),
@@ -311,7 +368,7 @@ pub fn center_items(ui: &StreamWindow) -> Vec<CenterItem> {
                 CenterLeaf {
                     id: "relative-mouse".into(),
                     label: "相对鼠标模式".into(),
-                    enabled: true,
+                    enabled: writable,
                     checked: ui.get_relative(),
                     shortcut: no_shortcut.clone(),
                     note: no_note.clone(),
@@ -319,7 +376,7 @@ pub fn center_items(ui: &StreamWindow) -> Vec<CenterItem> {
                 CenterLeaf {
                     id: "send-text".into(),
                     label: "发送文字…".into(),
-                    enabled: true,
+                    enabled: writable,
                     checked: false,
                     shortcut: no_shortcut.clone(),
                     note: no_note.clone(),
@@ -370,6 +427,31 @@ pub(crate) fn signal_for(rtt_ms: Option<f64>, lost_fraction: Option<f32>) -> &'s
         (Some(_), Some(_)) => "poor",
         _ => "",
     }
+}
+
+/// 快捷键弹出菜单的列表（数据来源于 `yq_core::panel::WINDOWS_SHORTCUTS`）。
+pub fn shortcut_items() -> Vec<crate::ui::ShortcutItem> {
+    yq_core::panel::WINDOWS_SHORTCUTS
+        .iter()
+        .map(|combo| {
+            let desc = match combo.id {
+                "win" => "开始菜单",
+                "alt-tab" => "切换窗口",
+                "win-d" => "显示桌面",
+                "win-e" => "文件资源管理器",
+                "win-r" => "运行对话框",
+                "ctrl-shift-esc" => "任务管理器",
+                "alt-f4" => "关闭当前窗口",
+                "prtsc" => "截屏",
+                _ => combo.label,
+            };
+            crate::ui::ShortcutItem {
+                id: combo.id.into(),
+                label: desc.into(),
+                keys: combo.label.into(),
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn format_elapsed(start_ns: u64, now_ns: u64) -> String {

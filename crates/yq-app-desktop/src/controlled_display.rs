@@ -4,6 +4,46 @@ use super::*;
 
 pub(super) const SWITCH_BUILD_BOUND: Duration = Duration::from_secs(10);
 
+/// 在途媒体构建任务（一轮 spawn_blocking）：等待连接期间预建捕获与编码器，
+/// 任何退出路径经 Drop 中止。
+pub(super) struct PendingBuild(Option<JoinHandle<Result<ControlledMedia, PlatformError>>>);
+
+impl Drop for PendingBuild {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
+impl PendingBuild {
+    pub(super) fn empty() -> Self {
+        Self(None)
+    }
+
+    pub(super) fn start(&mut self, opts: &ControlledOpts) {
+        if self.0.is_none() {
+            let (width, height, bitrate_kbps, display) =
+                (opts.width, opts.height, opts.bitrate_kbps, opts.display);
+            self.0 = Some(tokio::task::spawn_blocking(move || {
+                controlled_media(
+                    Codec::H264,
+                    width,
+                    height,
+                    bitrate_kbps,
+                    120,
+                    display,
+                    false,
+                )
+            }));
+        }
+    }
+
+    pub(super) fn take(&mut self) -> Option<JoinHandle<Result<ControlledMedia, PlatformError>>> {
+        self.0.take()
+    }
+}
+
 pub(super) async fn display_inventory(
     gpu: &Gpu,
 ) -> Vec<yq_platform_windows::media::DesktopDisplay> {
@@ -90,6 +130,7 @@ pub(super) fn injector_desktop_bounds(entries: &[DisplayEntry]) -> Option<Displa
     virtual_desktop_bounds().or_else(|| desktop_bounds(entries))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn switch_display(
     session: &Arc<ControlledSession>,
     sender: &mut Option<SenderHandle>,
@@ -97,6 +138,7 @@ pub(super) async fn switch_display(
     opts: &ControlledOpts,
     displays: &[DisplayEntry],
     display_map: &DisplayMap,
+    current_display: &mut u8,
     display_id: u8,
 ) {
     if !session.peer_features().has(FEATURE_MULTI_DISPLAY) {
@@ -113,6 +155,13 @@ pub(super) async fn switch_display(
             return;
         }
     };
+    if target == *current_display && sender.is_some() {
+        tracing::debug!(
+            display = target,
+            "SelectDisplay 目标已是当前显示器：跳过重建"
+        );
+        return;
+    }
     tracing::info!(display = target, "切换显示器：停旧视频发送管线");
 
     if let Some(old) = sender.take() {
@@ -183,6 +232,7 @@ pub(super) async fn switch_display(
     };
     *snapshot = new_sender.snapshot.clone();
     *sender = Some(new_sender);
+    *current_display = target;
     match (
         display_rect(target, displays),
         injector_desktop_bounds(displays),

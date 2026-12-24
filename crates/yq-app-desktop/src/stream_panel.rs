@@ -1,5 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use slint::ComponentHandle as _;
@@ -24,6 +26,7 @@ pub const TOOLBAR_DWELL: Duration = Duration::from_millis(400);
 /// `controller.rs` 的 `center_items`。名字留 pub(crate)：相对模式的开关
 /// 不走面板（stream_input.rs 的接线），也从这里重排。
 pub(crate) fn refresh_center(ui: &StreamWindow) {
+    ui.set_file_transfer_enabled(crate::file_transfer::center_leaf_available());
     ui.set_center_items(slint::ModelRc::from(std::rc::Rc::new(
         slint::VecModel::from(crate::controller::center_items(ui)),
     )));
@@ -32,12 +35,21 @@ pub(crate) fn refresh_center(ui: &StreamWindow) {
 /// Copies the panel state into the window's properties, then rebuilds the
 /// control center's list from them.
 pub fn show(ui: &StreamWindow, state: &PanelState) {
+    let was_fullscreen = ui.get_fullscreen();
     ui.set_stats_shown(state.stats_shown);
     ui.set_about_shown(state.about_shown);
     ui.set_clipboard_on(state.clipboard_on);
     // 全屏的窗口属性也从状态出口走：全屏叶的文案（全屏/退出全屏）与列表
-    // 重排都跟这一个真值。
+    // 重排都跟这一个真值；进入全屏自动取消固定并收起 HUD，退出全屏恢复固定。
     ui.set_fullscreen(state.fullscreen);
+    if !was_fullscreen && state.fullscreen {
+        ui.set_hud_pinned(false);
+        ui.set_toolbar_shown(false);
+        ui.set_active_popover(Default::default());
+    } else if was_fullscreen && !state.fullscreen {
+        ui.set_hud_pinned(true);
+        ui.set_hud_collapsed(false);
+    }
     refresh_center(ui);
 }
 
@@ -55,9 +67,21 @@ pub fn attach_panel(
     text_out: Option<SharedCapture>,
     effects: EffectSink,
 ) {
+    attach_panel_with_control(ui, panel, None, fullscreen, text_out, effects);
+}
+
+pub(crate) fn attach_panel_with_control(
+    ui: &StreamWindow,
+    panel: SharedPanel,
+    live_control: Option<Arc<AtomicBool>>,
+    fullscreen: Rc<dyn Fn(bool)>,
+    text_out: Option<SharedCapture>,
+    effects: EffectSink,
+) {
     fn act(
         ui: Option<&StreamWindow>,
         panel: &SharedPanel,
+        live_control: &Option<Arc<AtomicBool>>,
         fullscreen: &Rc<dyn Fn(bool)>,
         text_out: &Option<SharedCapture>,
         effects: &EffectSink,
@@ -65,6 +89,13 @@ pub fn attach_panel(
     ) {
         let produced = {
             let mut state = panel.borrow_mut();
+            if let Some(flag) = live_control {
+                let control = flag.load(Ordering::Acquire);
+                state.control = control;
+                if !control {
+                    state.clipboard_on = false;
+                }
+            }
             apply(&mut state, action)
         };
         if let Some(ui) = ui {
@@ -110,8 +141,10 @@ pub fn attach_panel(
                     // (the next rest on the edge, after it is gone, raises it).
                     if at_edge.get()
                         && let Some(ui) = weak.upgrade()
+                        && !ui.get_hud_collapsed()
                         && !ui.get_toolbar_shown()
                         && !ui.get_about_shown()
+                        && !ui.get_close_confirm_shown()
                         && ui.get_pin_alert_text().is_empty()
                     {
                         ui.set_toolbar_shown(true);
@@ -124,8 +157,9 @@ pub fn attach_panel(
     // a callback that borrowed the component would keep it alive.
     macro_rules! wire {
         ($register:ident, $action:expr) => {{
-            let (panel, effects, fullscreen, text_out, weak) = (
+            let (panel, live_control, effects, fullscreen, text_out, weak) = (
                 Rc::clone(&panel),
+                live_control.clone(),
                 Rc::clone(&effects),
                 Rc::clone(&fullscreen),
                 text_out.clone(),
@@ -135,6 +169,7 @@ pub fn attach_panel(
                 act(
                     weak.upgrade().as_ref(),
                     &panel,
+                    &live_control,
                     &fullscreen,
                     &text_out,
                     &effects,
@@ -149,8 +184,9 @@ pub fn attach_panel(
     wire!(on_close_about, Action::CloseAbout);
     wire!(on_toggle_clipboard, Action::ToggleClipboard);
     {
-        let (panel, effects, fullscreen, text_out, weak) = (
+        let (panel, live_control, effects, fullscreen, text_out, weak) = (
             Rc::clone(&panel),
+            live_control.clone(),
             Rc::clone(&effects),
             Rc::clone(&fullscreen),
             text_out.clone(),
@@ -160,6 +196,7 @@ pub fn attach_panel(
             act(
                 weak.upgrade().as_ref(),
                 &panel,
+                &live_control,
                 &fullscreen,
                 &text_out,
                 &effects,
@@ -171,8 +208,9 @@ pub fn attach_panel(
     // `center_action`，这里只把结果喂给面板状态或对应的接线。叶点完不自动
     // 收菜单：勾选开关常常连着点，收起交给「点在菜单外」。
     {
-        let (panel, effects, fullscreen, text_out, weak) = (
+        let (panel, live_control, effects, fullscreen, text_out, weak) = (
             Rc::clone(&panel),
+            live_control.clone(),
             Rc::clone(&effects),
             Rc::clone(&fullscreen),
             text_out.clone(),
@@ -183,9 +221,15 @@ pub fn attach_panel(
                 return;
             };
             match crate::controller::center_action(&row, &leaf) {
-                Some(crate::controller::CenterAction::Panel(action)) => {
-                    act(Some(&ui), &panel, &fullscreen, &text_out, &effects, action)
-                }
+                Some(crate::controller::CenterAction::Panel(action)) => act(
+                    Some(&ui),
+                    &panel,
+                    &live_control,
+                    &fullscreen,
+                    &text_out,
+                    &effects,
+                    action,
+                ),
                 // 相对鼠标走 stream_input 的接线（只读会话在那里被拦）。
                 Some(crate::controller::CenterAction::ToggleRelative) => {
                     ui.invoke_toggle_relative();
@@ -196,8 +240,13 @@ pub fn attach_panel(
                 Some(crate::controller::CenterAction::ToggleTrusted) => {
                     ui.invoke_toggle_security_trusted();
                 }
-                // 发送文字的浮条：显示与收起是窗口自己的状态。
-                Some(crate::controller::CenterAction::TextBar) => ui.set_text_shown(true),
+                // 发送文字的浮条：只读会话禁用，可写会话打开后立即聚焦输入框。
+                Some(crate::controller::CenterAction::TextBar) => {
+                    if !ui.get_read_only() && ui.get_input_enabled() {
+                        ui.set_text_shown(true);
+                        ui.invoke_focus_text_input();
+                    }
+                }
                 // 文件传输（Task 10）：装配/亮出这条会话的文件窗口；会话
                 // 不在或不可用时 file_transfer.rs 自己静默把关。
                 Some(crate::controller::CenterAction::FileTransfer) => {
@@ -218,6 +267,26 @@ pub fn attach_panel(
                     crate::controller::dispatch_display_action(display_id);
                 }
                 None => {}
+            }
+        });
+    }
+    // 快捷键弹出菜单（⌨ ▾）：填充 Windows 常用组合键并经现有 InputSender 发送。
+    ui.set_shortcut_items(slint::ModelRc::from(std::rc::Rc::new(
+        slint::VecModel::from(crate::controller::shortcut_items()),
+    )));
+    {
+        let (text_out, weak) = (text_out.clone(), weak.clone());
+        ui.on_send_shortcut(move |id: slint::SharedString| {
+            let Some(ui) = weak.upgrade() else {
+                return;
+            };
+            if ui.get_read_only() || !ui.get_input_enabled() {
+                return;
+            }
+            if let (Some(combo), Some(capture)) = (yq_core::panel::shortcut_by_id(&id), &text_out) {
+                capture
+                    .borrow_mut()
+                    .send_combo(combo.keys, yq_core::clock::monotonic_ns());
             }
         });
     }

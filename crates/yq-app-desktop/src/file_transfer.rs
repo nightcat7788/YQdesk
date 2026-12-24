@@ -374,30 +374,39 @@ fn rebuild_transfers(
     window.set_transfer_summary(summary_parts.join("，"));
 }
 
-/// 在资源管理器里选中该文件（「打开位置」）。失败只记日志，界面上没有
-/// 别的出口。
+/// 在资源管理器里选中该文件（「打开位置」）。经 Win32 原生 Shell API
+/// `SHOpenFolderAndSelectItems` 在短后台线程打开，避免拼接 `explorer /select,`
+/// 带来的逗号/空格参数注入，也不阻塞界面线程。
 fn open_location(path: &str) {
-    let spawned = std::process::Command::new("explorer")
-        .arg(format!("/select,{path}"))
-        .spawn();
+    let target = PathBuf::from(path);
+    let spawned = std::thread::Builder::new()
+        .name("open-location".into())
+        .spawn(move || {
+            if let Err(error) = yq_platform_windows::open_folder_and_select(&target) {
+                tracing::warn!(error = %error, "打开位置没有成功");
+            }
+        });
     if let Err(error) = spawned {
-        tracing::warn!(error = %error, "打开位置没有成功");
+        tracing::warn!(error = %error, "打开位置线程没有起起来");
     }
 }
 
 /// 文件会话的把手：close() 中止泵、藏起文件窗口、摘掉拖放处理器。随会话
-/// 生灭——flow 的收尾与中心条目的清理都会调它。
+/// 生灭——flow 的收尾与中心条目的清理都会调它；实现 `Drop` 兜底，防止装配
+/// 竞态下丢弃把手时泄漏泵任务与窗口。
 pub struct FileSessionHandle {
     pumps: Vec<tokio::task::JoinHandle<()>>,
     file_window: FileWindowHandle,
     stream_window: StreamWindowHandle,
+    closed: std::sync::atomic::AtomicBool,
 }
 
 impl FileSessionHandle {
-    /// 会话收尾：泵全部中止（引擎自己的任务握弱引用，随引擎散）、文件窗
-    /// 口藏起（组件由 keep-alive 的"只攥最近一个"策略回收）、串流窗口的
-    /// 拖放处理器摘掉（钩子槽回到空）。界面的活都派发回界面线程。
+    /// 会话收尾：幂等中止泵、藏起文件窗口、摘掉串流窗口拖放处理器。
     pub fn close(&self) {
+        if self.closed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         for pump in &self.pumps {
             pump.abort();
         }
@@ -418,6 +427,12 @@ impl FileSessionHandle {
                 tracing::debug!(error = %error, "文件窗口亮起时已经不在");
             }
         });
+    }
+}
+
+impl Drop for FileSessionHandle {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -606,6 +621,7 @@ pub fn attach_file_session(
         pumps,
         file_window,
         stream_window,
+        closed: std::sync::atomic::AtomicBool::new(false),
     })
 }
 
@@ -1112,6 +1128,18 @@ fn build_and_wire_file_window(
                     }
                 }
             });
+        }
+    });
+    file_window.on_start_drag({
+        let window = file_window.clone();
+        move || {
+            if let Some(ui) = window.component().upgrade() {
+                use slint::ComponentHandle as _;
+                use slint::winit_030::WinitWindowAccessor as _;
+                let _ = ui
+                    .window()
+                    .with_winit_window(|winit_window| winit_window.drag_window());
+            }
         }
     });
     file_window.on_close_requested({

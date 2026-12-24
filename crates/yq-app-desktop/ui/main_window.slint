@@ -2,7 +2,7 @@
 // 设置）+ 三个页面（设备页、远程协助、设置）+ 被控请求的模态提示。布局与
 // 用词按 UU 远程的公开截图（ui-reference.md §2–§3，颜色字号见 §7 与
 // theme.slint）。接口的属性与回调名是后续计划（2A/2B/2C）的合同，保持原样。
-import { LineEdit, CheckBox, AboutSlint } from "std-widgets.slint";
+import { LineEdit, CheckBox, AboutSlint, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import {
     Card, PrimaryButton, SecondaryButton, ToggleSwitch, StatusPill, TitleBarButton,
@@ -17,6 +17,15 @@ import { SettingsAbout } from "settings_about.slint";
 // 可信设备名单的一行（Task 11，settings_security.slint 定义）：再从根文件
 // 导出，生成 API 里才有这个类型（Rust 侧的 ui.rs 要喂它）。
 export { TrustedDeviceItem }
+
+// 最近连接设备卡片项（最多 6 台，横向展示在远程伙伴设备卡片下方）。
+export struct RecentDeviceItem {
+    id: string,
+    display-id: string,
+    name: string,
+    platform: string,
+    online: bool,
+}
 
 // 侧边栏「我的设备」里的一行。id 是稳定标识（本计划里本机是 "local"，
 // 9 位短 ID 由 2A 提供）；controlled 表示「这台设备正被本机控制」（本机是
@@ -58,6 +67,7 @@ export component MainWindow inherits Window {
     in-out property <string> partner-id;
     in-out property <string> partner-code;
     in property <string> assist-hint;
+    in property <bool> assist-hint-dismissible: false;
     in property <string> status;
     in property <string> detail;
     in property <string> product-version;
@@ -83,6 +93,13 @@ export component MainWindow inherits Window {
     in-out property <string> new-password-again;
     in property <string> password-status;         // 修改结果 / 拒绝原因，空串不显示
     in property <[TrustedDeviceItem]> trusted-devices;
+    // —— PPDesk UI/UE 升级：最近连接、验证策略摘要、侧栏状态脚标、顶部提示条设置 ——
+    in property <[RecentDeviceItem]> recent-devices;
+    in property <string> auth-summary: "每次远控结束刷新";
+    in property <string> footer-status: "局域网直连就绪";
+    in property <bool> footer-online: true;
+    in property <bool> overlay-show: true;
+    in property <string> overlay-status;
 
     callback select-page(string);
     callback select-device(string);
@@ -118,6 +135,11 @@ export component MainWindow inherits Window {
     //    set_minimized 与 hide（隐藏 = 今天原生 X 的行为，事件循环随之结束）。
     callback minimize();
     callback close-window();
+    callback start-drag();
+    callback show-stream-window();
+    callback connect-recent(string);
+    callback partner-id-edited(string);
+    callback overlay-show-changed(bool);
 
     // 内容的根：比这更窄时固定宽度的伙伴字段列会挤出去，给个下限（评审
     // Minor）。Window 本体不能同时写 width 和 min-width，下限放在这里。
@@ -126,6 +148,15 @@ export component MainWindow inherits Window {
         // ---- 自绘标题栏：左记号加产品名，右刷新 / 最小化 / 关闭 ----
         Rectangle {
             height: 48px;
+            TouchArea {
+                width: 100%;
+                height: 100%;
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                        root.start-drag();
+                    }
+                }
+            }
             HorizontalLayout {
                 padding-left: 16px;
                 padding-right: 10px;
@@ -151,7 +182,10 @@ export component MainWindow inherits Window {
                     font-weight: 700;
                     vertical-alignment: center;
                 }
-                Rectangle { background: transparent; horizontal-stretch: 1; }
+                Rectangle {
+                    background: transparent;
+                    horizontal-stretch: 1;
+                }
                 // 刷新：2A 接设备列表的重新拉取；本计划无操作。
                 TitleBarButton { icon: "refresh"; }
                 TitleBarButton {
@@ -213,6 +247,43 @@ export component MainWindow inherits Window {
                         label: "设置";
                         active: root.page == "settings";
                         clicked => { root.select-page("settings"); }
+                    }
+                    // 侧栏底部状态脚标（目录在线 / 局域网直连就绪 + 版本号）
+                    Rectangle {
+                        height: 1px;
+                        background: Theme.sidebar-line;
+                        vertical-stretch: 0;
+                    }
+                    Rectangle {
+                        height: 36px;
+                        vertical-stretch: 0;
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 6px;
+                            Rectangle {
+                                width: 6px;
+                                height: 6px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 3px;
+                                background: root.footer-online ? Theme.online : Theme.offline;
+                            }
+                            Text {
+                                text: root.footer-status;
+                                font-size: 11px;
+                                color: Theme.text-secondary;
+                                overflow: elide;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                            }
+                            Text {
+                                text: root.product-version == "" ? "v0.1.0" : "v" + root.product-version;
+                                font-family: Theme.mono-font-family;
+                                font-size: 11px;
+                                color: Theme.text-secondary;
+                                vertical-alignment: center;
+                            }
+                        }
                     }
                 }
             }
@@ -304,134 +375,134 @@ export component MainWindow inherits Window {
                                         toggled(_) => { root.toggle-allow-remote(); }
                                     }
                                 }
-                                // 正文：本设备 ID（大号粗体，三位一组）、
-                                // 验证码（圆点遮盖 + 眼睛 + 铅笔）、复制并分享。
-                                HorizontalLayout {
-                                    spacing: 24px;
-                                    alignment: start;
-                                    VerticalLayout {
-                                        spacing: 6px;
-                                        horizontal-stretch: 1;
-                                        Text {
-                                            text: "本设备ID";
-                                            font-size: Theme.body-size;
-                                            color: Theme.text-label;
-                                        }
-                                        Text {
-                                            text: root.device-id == "" ? "—" : root.device-id;
-                                            font-size: Theme.id-size;
-                                            font-weight: 700;
-                                            color: Theme.text-main;
-                                        }
-                                    }
-                                    VerticalLayout {
-                                        spacing: 6px;
-                                        horizontal-stretch: 1;
-                                        Text {
-                                            text: "本设备验证码";
-                                            font-size: Theme.body-size;
-                                            color: Theme.text-label;
-                                        }
-                                        HorizontalLayout {
-                                            spacing: 10px;
-                                            // 遮盖时只画圆点：不出现数字字形；
-                                            // 显示时才是验证码本身（没设置就给 "—"）。
-                                            if root.code-visible: Text {
-                                                text: root.device-code == "" ? "—" : root.device-code;
-                                                font-size: 22px;
+                                // 正文与票据区：关闭「允许他人远程协助」时柔化灰显（保持可读，开关保留满不透明度）。
+                                VerticalLayout {
+                                    spacing: 14px;
+                                    opacity: root.allow-remote ? 1.0 : 0.62;
+                                    HorizontalLayout {
+                                        spacing: 24px;
+                                        alignment: start;
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            horizontal-stretch: 1;
+                                            Text {
+                                                text: "本设备ID";
+                                                font-size: Theme.body-size;
+                                                color: Theme.text-label;
+                                            }
+                                            Text {
+                                                text: root.device-id == "" ? "—" : root.device-id;
+                                                font-family: Theme.mono-font-family;
+                                                font-size: Theme.id-size;
+                                                font-weight: 700;
+                                                letter-spacing: 0.5px;
                                                 color: Theme.text-main;
-                                                vertical-alignment: center;
-                                            }
-                                            if !root.code-visible: Text {
-                                                // 遮盖行只画圆点：数字不出现在画面上。
-                                                // 圆点数固定 8 个（参考的样子）；没有
-                                                // 验证码时给 "—"（2A 才有）。
-                                                text: root.device-code == "" ? "—" : "●●●●●●●●";
-                                                font-size: 20px;
-                                                letter-spacing: 4px;
-                                                color: Theme.text-main;
-                                                vertical-alignment: center;
-                                            }
-                                            EyeIcon {
-                                                enabled: true;
-                                                clicked => { root.reveal-code(); }
-                                            }
-                                            // 铅笔（设置访问密码）：Task 11
-                                            // 接上——跳设置 › 安全。
-                                            PencilIcon {
-                                                enabled: true;
-                                                clicked => { root.edit-code(); }
                                             }
                                         }
-                                    }
-                                    SecondaryButton {
-                                        text: "复制并分享";
-                                        // Task 11 启用：把 ID 和验证码复制到
-                                        // 剪贴板（用户点击才复制）。
-                                        enabled: true;
-                                        clicked => { root.copy-and-share(); }
-                                    }
-                                }
-                                // 票据行（局域网直连的今天的票据）：票据文字
-                                // 折在一行里（超出省略），右边是可选的二维码
-                                // 方块与复制/重新生成。
-                                Rectangle {
-                                    background: Theme.window-bg;
-                                    border-radius: 6px;
-                                    vertical-stretch: 0;
-                                    height: ticket-row.preferred-height + 12px;
-                                    ticket-row := HorizontalLayout {
-                                        padding-left: 12px;
-                                        padding-right: 12px;
-                                        padding-top: 6px;
-                                        padding-bottom: 6px;
-                                        spacing: 12px;
                                         VerticalLayout {
                                             spacing: 4px;
                                             horizontal-stretch: 1;
                                             Text {
-                                                text: "连接票据（局域网直连）";
-                                                font-size: Theme.small-size;
-                                                color: Theme.text-secondary;
-                                            }
-                                            LineEdit {
-                                                read-only: true;
-                                                text: root.ticket;
-                                                vertical-stretch: 0;
-                                            }
-                                            // 今天的状态与明细（等待主控端、
-                                            // 已连接、复制结果都写在这里）。
-                                            if root.status != "": Text {
-                                                text: root.status;
+                                                text: "本设备验证码";
                                                 font-size: Theme.body-size;
-                                                color: Theme.text-main;
+                                                color: Theme.text-label;
                                             }
-                                            if root.detail != "": Text {
-                                                text: root.detail;
+                                            HorizontalLayout {
+                                                spacing: 10px;
+                                                if root.code-visible: Text {
+                                                    text: root.device-code == "" ? "—" : root.device-code;
+                                                    font-family: Theme.mono-font-family;
+                                                    font-size: 22px;
+                                                    letter-spacing: 1px;
+                                                    color: Theme.text-main;
+                                                    vertical-alignment: center;
+                                                }
+                                                if !root.code-visible: Text {
+                                                    text: root.device-code == "" ? "—" : "●●●●●●●●";
+                                                    font-size: 20px;
+                                                    letter-spacing: 4px;
+                                                    color: Theme.text-main;
+                                                    vertical-alignment: center;
+                                                }
+                                                EyeIcon {
+                                                    enabled: true;
+                                                    clicked => { root.reveal-code(); }
+                                                }
+                                                PencilIcon {
+                                                    enabled: true;
+                                                    clicked => { root.edit-code(); }
+                                                }
+                                            }
+                                            if root.auth-summary != "": Text {
+                                                text: root.auth-summary;
                                                 font-size: Theme.small-size;
                                                 color: Theme.text-secondary;
-                                                wrap: word-wrap;
+                                                overflow: elide;
                                             }
                                         }
-                                        // 二维码：后续计划给图才有；白底方块
-                                        // 96×96，紧挨票据文字的右边。
-                                        if root.ticket-qr.width > 0: Rectangle {
-                                            width: 96px;
-                                            height: 96px;
-                                            background: white;
-                                            Image {
-                                                source: root.ticket-qr;
+                                        SecondaryButton {
+                                            text: "复制并分享";
+                                            enabled: true;
+                                            clicked => { root.copy-and-share(); }
+                                        }
+                                    }
+                                    // 票据行（局域网直连的今天的票据）：票据文字
+                                    // 折在一行里（超出省略），右边是可选的二维码
+                                    // 方块与复制/重新生成。
+                                    Rectangle {
+                                        background: Theme.window-bg;
+                                        border-radius: 6px;
+                                        vertical-stretch: 0;
+                                        height: ticket-row.preferred-height + 12px;
+                                        ticket-row := HorizontalLayout {
+                                            padding-left: 12px;
+                                            padding-right: 12px;
+                                            padding-top: 6px;
+                                            padding-bottom: 6px;
+                                            spacing: 12px;
+                                            VerticalLayout {
+                                                spacing: 4px;
+                                                horizontal-stretch: 1;
+                                                Text {
+                                                    text: "连接票据（局域网直连）";
+                                                    font-size: Theme.small-size;
+                                                    color: Theme.text-secondary;
+                                                }
+                                                LineEdit {
+                                                    read-only: true;
+                                                    text: root.ticket;
+                                                    vertical-stretch: 0;
+                                                }
+                                                if root.status != "": Text {
+                                                    text: root.status;
+                                                    font-size: Theme.body-size;
+                                                    color: Theme.text-main;
+                                                }
+                                                if root.detail != "": Text {
+                                                    text: root.detail;
+                                                    font-size: Theme.small-size;
+                                                    color: Theme.text-secondary;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+                                            if root.ticket-qr.width > 0: Rectangle {
                                                 width: 96px;
                                                 height: 96px;
+                                                background: white;
+                                                Image {
+                                                    source: root.ticket-qr;
+                                                    width: 96px;
+                                                    height: 96px;
+                                                }
                                             }
-                                        }
-                                        SecondaryButton {
-                                            text: "复制";
-                                            clicked => { root.copy-ticket(); }
-                                        }
-                                        SecondaryButton {
-                                            text: "重新生成";
-                                            clicked => { root.new-ticket(); }
+                                            SecondaryButton {
+                                                text: "复制";
+                                                clicked => { root.copy-ticket(); }
+                                            }
+                                            SecondaryButton {
+                                                text: "重新生成";
+                                                clicked => { root.new-ticket(); }
+                                            }
                                         }
                                     }
                                 }
@@ -456,11 +527,11 @@ export component MainWindow inherits Window {
                                         color: Theme.text-secondary;
                                     }
                                 }
-                                // 提示条：有内容才出现；剪贴板识别、按设备
-                                // ID 连接的说明都走这里，链接是「关闭自动识别」。
+                                // 提示条：有内容才出现；剪贴板自动识别提示带「关闭自动识别」链接，
+                                // 其余连接错误/提示不显示无关的关闭自动识别链接。
                                 if root.assist-hint != "": HintBar {
                                     text: root.assist-hint;
-                                    link-text: "关闭自动识别";
+                                    link-text: root.assist-hint-dismissible ? "关闭自动识别" : "";
                                     link-clicked => { root.dismiss-hint(); }
                                 }
                                 HorizontalLayout {
@@ -480,7 +551,8 @@ export component MainWindow inherits Window {
                                                 width: 100%;
                                                 height: 100%;
                                                 text <=> root.partner-id;
-                                                placeholder-text: "请输入设备ID";
+                                                placeholder-text: "请输入设备ID或粘贴分享文案";
+                                                edited(text) => { root.partner-id-edited(text); }
                                             }
                                         }
                                     }
@@ -507,6 +579,81 @@ export component MainWindow inherits Window {
                                         // ID 为空时是灰的（参考 §2 卡片 2）。
                                         enabled: root.partner-id != "";
                                         clicked => { root.connect(); }
+                                    }
+                                }
+                            }
+                        }
+                        // 最近连接：横向最多 6 台卡片；空态时不渲染任何占位噪音。
+                        if root.recent-devices.length > 0: VerticalLayout {
+                            spacing: 8px;
+                            vertical-stretch: 0;
+                            Text {
+                                text: "最近连接";
+                                font-size: Theme.small-size;
+                                font-weight: 600;
+                                color: Theme.text-secondary;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                for recent in root.recent-devices: Rectangle {
+                                    width: root.recent-devices.length <= 4 ? 162px
+                                        : root.recent-devices.length == 5 ? 128px : 106px;
+                                    height: 60px;
+                                    border-radius: Theme.card-radius;
+                                    background: recent-touch.has-hover ? Theme.hover-bg : Theme.card-bg;
+                                    border-width: 1px;
+                                    border-color: recent-touch.has-hover ? Theme.primary : Theme.card-border;
+                                    clip: true;
+
+                                    recent-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.connect-recent(recent.id); }
+                                    }
+
+                                    VerticalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        padding-top: 8px;
+                                        padding-bottom: 8px;
+                                        spacing: 4px;
+                                        alignment: center;
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            Rectangle {
+                                                width: 16px;
+                                                height: 16px;
+                                                y: (parent.height - self.height) / 2;
+                                                PlatformMark {
+                                                    width: 16px;
+                                                    height: 16px;
+                                                    platform: recent.platform == "" ? "windows" : recent.platform;
+                                                }
+                                            }
+                                            Text {
+                                                text: recent.name;
+                                                font-size: 13px;
+                                                font-weight: 600;
+                                                color: Theme.text-main;
+                                                overflow: elide;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                            }
+                                            Rectangle {
+                                                width: 6px;
+                                                height: 6px;
+                                                y: (parent.height - self.height) / 2;
+                                                border-radius: 3px;
+                                                background: recent.online ? Theme.online : Theme.offline;
+                                            }
+                                        }
+                                        Text {
+                                            text: recent.display-id;
+                                            font-family: Theme.mono-font-family;
+                                            font-size: 11px;
+                                            color: Theme.text-secondary;
+                                            overflow: elide;
+                                        }
                                     }
                                 }
                             }
@@ -579,6 +726,13 @@ export component MainWindow inherits Window {
                                 vertical-alignment: center;
                             }
                             Rectangle { background: transparent; horizontal-stretch: 1; }
+                        }
+                        // 在设备页发起连接失败/忙时，提示条同样可见。
+                        if root.assist-hint != "": HintBar {
+                            vertical-stretch: 0;
+                            text: root.assist-hint;
+                            link-text: root.assist-hint-dismissible ? "关闭自动识别" : "";
+                            link-clicked => { root.dismiss-hint(); }
                         }
                         // 第二行（参考的版式）：这台设备正被本机控制时才是
                         // 「被控中」——位在选中设备的 controlled 上，与窗口级
@@ -655,11 +809,9 @@ export component MainWindow inherits Window {
                                             color: white;
                                             horizontal-alignment: center;
                                         }
-                                        // 「显示远控窗口」：被控端面板是 2A 的；
-                                        // 按钮先放在这里，本计划不接回调。
                                         PrimaryButton {
                                             text: "显示远控窗口";
-                                            clicked => { }
+                                            clicked => { root.show-stream-window(); }
                                         }
                                     }
                                 }
@@ -813,51 +965,60 @@ export component MainWindow inherits Window {
                                 clicked => { root.select-settings("about"); }
                             }
                         }
-                        Rectangle {
+                        ScrollView {
                             horizontal-stretch: 1;
-                            if root.settings-section == "machine": SettingsMachine {
-                                machine-name: root.device-name;
-                                machine-id: root.device-id;
-                                version: root.product-version;
-                                status: root.status;
-                                detail: root.detail;
-                                // 别名行（Task 10 的组件，Task 11 接进落盘）。
-                                machine-alias <=> root.machine-alias;
-                                save-alias() => { root.save-alias(); }
-                            }
-                            if root.settings-section == "general": SettingsGeneral { }
-                            if root.settings-section == "security": SettingsSecurity {
-                                // 安全分区（Task 11）：属性与回调经窗口转发
-                                // 进 Rust（settings_ui 的装配）。
-                                auth-code <=> root.security-auth-code;
-                                auth-prompt <=> root.security-auth-prompt;
-                                auth-dual <=> root.security-auth-dual;
-                                auth-mode-changed() => { root.security-mode-changed(); }
-                                refresh-never <=> root.security-refresh-never;
-                                refresh-daily <=> root.security-refresh-daily;
-                                refresh-after <=> root.security-refresh-after;
-                                refresh-selected(index) => { root.security-refresh-selected(index); }
-                                new-password <=> root.new-password;
-                                new-password-again <=> root.new-password-again;
-                                change-password() => { root.change-password(); }
-                                generate-password() => { root.generate-password(); }
-                                password-status: root.password-status;
-                                trusted-devices: root.trusted-devices;
-                                untrust-device(key) => { root.untrust-device(key); }
-                            }
-                            if root.settings-section == "network": SettingsNetwork {
-                                // 网络两行（Task 10 的组件，Task 11 接进落盘）；
-                                // 局域网发现开关与状态行（2A Task 12）。
-                                server-url <=> root.server-url;
-                                registration-code <=> root.registration-code;
-                                save-network() => { root.save-network(); }
-                                lan-discovery <=> root.lan-discovery;
-                                discovery-status: root.discovery-status;
-                                lan-discovery-changed() => { root.lan-discovery-changed(); }
-                            }
-                            if root.settings-section == "about": SettingsAbout {
-                                product-name: "YQdesk";
-                                version: root.product-version;
+                            content-width: self.visible-width;
+                            content-height: settings-content.preferred-height;
+                            settings-content := VerticalLayout {
+                                width: parent.content-width;
+                                if root.settings-section == "machine": SettingsMachine {
+                                    machine-name: root.device-name;
+                                    machine-id: root.device-id;
+                                    version: root.product-version;
+                                    status: root.status;
+                                    detail: root.detail;
+                                    // 别名行（Task 10 的组件，Task 11 接进落盘）。
+                                    machine-alias <=> root.machine-alias;
+                                    save-alias() => { root.save-alias(); }
+                                }
+                                if root.settings-section == "general": SettingsGeneral {
+                                    overlay-show: root.overlay-show;
+                                    overlay-status: root.overlay-status;
+                                    overlay-show-changed(next) => { root.overlay-show-changed(next); }
+                                }
+                                if root.settings-section == "security": SettingsSecurity {
+                                    // 安全分区（Task 11）：属性与回调经窗口转发
+                                    // 进 Rust（settings_ui 的装配）。
+                                    auth-code <=> root.security-auth-code;
+                                    auth-prompt <=> root.security-auth-prompt;
+                                    auth-dual <=> root.security-auth-dual;
+                                    auth-mode-changed() => { root.security-mode-changed(); }
+                                    refresh-never <=> root.security-refresh-never;
+                                    refresh-daily <=> root.security-refresh-daily;
+                                    refresh-after <=> root.security-refresh-after;
+                                    refresh-selected(index) => { root.security-refresh-selected(index); }
+                                    new-password <=> root.new-password;
+                                    new-password-again <=> root.new-password-again;
+                                    change-password() => { root.change-password(); }
+                                    generate-password() => { root.generate-password(); }
+                                    password-status: root.password-status;
+                                    trusted-devices: root.trusted-devices;
+                                    untrust-device(key) => { root.untrust-device(key); }
+                                }
+                                if root.settings-section == "network": SettingsNetwork {
+                                    // 网络两行（Task 10 的组件，Task 11 接进落盘）；
+                                    // 局域网发现开关与状态行（2A Task 12）。
+                                    server-url <=> root.server-url;
+                                    registration-code <=> root.registration-code;
+                                    save-network() => { root.save-network(); }
+                                    lan-discovery <=> root.lan-discovery;
+                                    discovery-status: root.discovery-status;
+                                    lan-discovery-changed() => { root.lan-discovery-changed(); }
+                                }
+                                if root.settings-section == "about": SettingsAbout {
+                                    product-name: "YQdesk";
+                                    version: root.product-version;
+                                }
                             }
                         }
                     }

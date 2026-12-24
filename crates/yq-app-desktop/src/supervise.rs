@@ -16,7 +16,6 @@ use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use slint::ComponentHandle as _;
 use slint::wgpu_30::wgpu;
@@ -32,7 +31,6 @@ use yq_core::transport::controller::{
 };
 use yq_platform_windows::gpu::Gpu;
 use yq_platform_windows::present::VideoBridge;
-use yq_platform_windows::slint_ui::{VideoView, request_redraw_now};
 
 use crate::stream_input::{Capture, InputSink, SharedCapture};
 use crate::stream_panel::{EffectSink, SharedPanel};
@@ -133,55 +131,20 @@ impl CurrentSession {
     }
 }
 
-/// 重连会话的视频桥必须回到界面线程上现建（`VideoView` 要窗口）：经
-/// `with_component` 派发过去现建，本线程有界等它交回。
-const BRIDGE_BOUND: Duration = Duration::from_secs(10);
-
-/// 重连会话的新视频桥：第一个 `VideoView` 已随首场会话进了 presenter；
-/// 重建的接收管线要一个新的桥。同一窗口的 rendering notifier 只能注册
-/// 一次——第二个 `VideoView` 的注册失败由它自己记成警告，画面照常显示
-/// （`show_frame` 直接走事件循环），只有重连会话的渲染确认时刻收不到
-/// （首帧确认对重连会话缺失，仅此而已；托管的窗口关闭后这里按错误收场）。
-fn fresh_video_bridge(window: &StreamWindowHandle) -> Result<Box<dyn VideoBridge>, AppError> {
-    let (tx, rx) = std::sync::mpsc::channel::<Box<dyn VideoBridge>>();
-    window.with_component(move |ui| {
-        let weak = ui.as_weak();
-        let show_frame = move |img: slint::Image| {
-            if let Some(ui) = weak.upgrade() {
-                ui.set_frame(img);
-                request_redraw_now(ui.window());
-            }
-        };
-        let weak = ui.as_weak();
-        let set_stats = move |text: String| {
-            if let Some(ui) = weak.upgrade() {
-                ui.set_stats(text.into());
-            }
-        };
-        let _ = tx.send(Box::new(VideoView::new(ui.window(), show_frame, set_stats)));
-    });
-    rx.recv_timeout(BRIDGE_BOUND)
-        .map_err(|_| AppError::Startup("重连会话的视频桥没有建出来：串流窗口已经关闭".into()))
-}
-
 /// 守护循环的全部随身物：窗口与注入点、事件与 shutdown 两头、跨会话槽、
 /// 收尾要用的端点与安全行的料。窗口接线在首场会话建立时做一次（回调捕
 /// 获的 LiveSink/CurrentSession/通道跨会话存活），之后的每场 `Connected`
-/// 只做会话级的更新与管线重建。
+/// 只做会话级的更新、功能挂载（文件/声音/多显示器/剪贴板）与管线重建。
 pub(crate) struct SupervisedFlow {
     pub opts: ControllerOpts,
     pub window: StreamWindowHandle,
     pub gpu: Gpu,
-    /// 首场会话的 handoff：设备/队列是同一副（窗口就是它们建的），画面桥
-    /// 只用一次（管线工厂吃掉它）；重连的桥经 [`fresh_video_bridge`] 现建。
+    /// 窗口唯一的 handoff：设备/队列与 VideoBridge 经 [`BridgeShare`] 跨重连复用。
     pub handoff: crate::controller::UiHandoff,
     pub pipeline: crate::controller::PipelineFactory,
-    /// 占位预建线程（主进程路径不碰它，就地收场）。
-    pub decoder_build: crate::controller::PrebuiltDecoderHandle,
     pub events: mpsc::Receiver<SessionEvent>,
     pub shutdown: watch::Sender<bool>,
     pub gone: watch::Receiver<bool>,
-    pub disconnect_tx: mpsc::UnboundedSender<()>,
     pub disconnect: mpsc::UnboundedReceiver<()>,
     pub disconnecting: Arc<AtomicBool>,
     pub live_input: Arc<LiveSink>,
@@ -191,6 +154,8 @@ pub(crate) struct SupervisedFlow {
     pub pins: Option<Arc<yq_core::pin::PinStore>>,
     pub label: String,
     pub t0: u64,
+    /// 首次 `Connected` 成功后的钩子（用于主窗口在确认连上后再记入最近连接）。
+    pub on_connected: Option<Box<dyn FnMut() + Send>>,
 }
 
 /// 守护循环的离开方式（收尾共用一个出口）。
@@ -225,11 +190,9 @@ pub(crate) async fn run_supervised(flow: SupervisedFlow) -> Result<(), AppError>
         gpu,
         handoff,
         pipeline,
-        decoder_build,
         mut events,
         shutdown,
         mut gone,
-        disconnect_tx,
         mut disconnect,
         disconnecting,
         live_input,
@@ -238,18 +201,24 @@ pub(crate) async fn run_supervised(flow: SupervisedFlow) -> Result<(), AppError>
         pins,
         label,
         t0,
+        mut on_connected,
     } = flow;
     let mut pipeline = pipeline;
-    // 接管随身的 handoff 件：管线工厂每场会话各拿一份 handoff，设备/队列
-    // 是同一副（窗口就是它们建的），画面桥每场现建（见 fresh_video_bridge）。
+    // 用 BridgeShare 包装初始唯一 VideoView：首场与后续每次重连都复用它，
+    // 不再重复调用 VideoView::new 触发 set_rendering_notifier(AlreadySet)。
     let handoff_device = handoff.device.clone();
     let handoff_queue = handoff.queue.clone();
-    drop(handoff);
-    drop(decoder_build);
+    let shared_view: Arc<StdMutex<Box<dyn VideoBridge>>> = Arc::new(StdMutex::new(handoff.view));
     let mut receiver: Option<ReceiverHandle> = None;
+    let mut kit: Option<controller::RebuildKit> = None;
+    let mut features: Option<controller::SessionFeatures> = None;
     let mut snapshot: Option<watch::Receiver<ReceiverSnapshot>> = None;
     let mut first: Option<watch::Receiver<Option<u64>>> = None;
+    let mut frame_size: (u16, u16) = (0, 0);
     let mut security_wired = false;
+    let mut pending_files_auto_open = opts.files;
+    let control_flag = Arc::new(AtomicBool::new(false));
+    let (clipboard_tx, _clipboard_rx) = watch::channel(false);
     let mut stats_ticker = tokio::time::interval(controller::STATS_INTERVAL);
     let leaving = loop {
         if opts.exit_after_first_frame
@@ -264,57 +233,92 @@ pub(crate) async fn run_supervised(flow: SupervisedFlow) -> Result<(), AppError>
             event = events.recv() => match event {
                 None => break Leaving::SupervisorGone,
                 Some(SessionEvent::Connected(session)) => {
-                    match on_connected(
+                    if let Some(old_features) = features.take() {
+                        old_features.teardown().await;
+                    }
+                    if let Some(old) = receiver.take()
+                        && let Err(reason) = controller::teardown(old).await
+                    {
+                        tracing::warn!(reason = %reason, "旧接收管线没有收干净");
+                    }
+                    let _ = kit.take();
+                    let had_control = control_flag.load(Ordering::Acquire);
+                    let first_connect = !security_wired;
+                    match on_connected_session(
                         &window,
                         &gpu,
                         &mut pipeline,
                         (&handoff_device, &handoff_queue),
+                        &shared_view,
                         *session,
                         &live_input,
                         &current,
+                        &control_flag,
+                        &clipboard_tx,
+                        first_connect,
+                        had_control,
+                        std::mem::take(&mut pending_files_auto_open),
                     )
                     .await
                     {
                         Ok(built) => {
-                            // 旧管线还没收（不该发生：Down 先于重连的
-                            // Connected，Down 已收过）也照样收掉。
-                            if let Some(old) = receiver.replace(built.receiver)
-                                && let Err(reason) = controller::teardown(old).await
-                            {
-                                tracing::warn!(reason = %reason, "旧接收管线没有收干净");
-                            }
+                            receiver = Some(built.receiver);
+                            kit = built.kit;
+                            features = Some(built.features);
                             snapshot = Some(built.snapshot);
                             first = Some(built.first);
+                            frame_size = (built.width, built.height);
+                            controller::set_notice_unless_disconnecting(
+                                &window,
+                                &disconnecting,
+                                String::new(),
+                            );
                             if !security_wired {
                                 security_wired = true;
                                 wire_stream_window(
                                     &window,
-                                    &disconnect_tx,
-                                    &disconnecting,
                                     &live_input,
                                     &current,
+                                    &control_flag,
+                                    &clipboard_tx,
                                     built.control,
+                                    built.clipboard_on,
+                                    built.remote_id,
                                     (&pins, &label),
                                 );
+                            } else {
+                                let clip = built.clipboard_on;
+                                window.with_component(move |ui| {
+                                    ui.set_clipboard_on(clip);
+                                    crate::stream_panel::refresh_center(ui);
+                                });
+                            }
+                            if let Some(mut cb) = on_connected.take() {
+                                cb();
                             }
                         }
                         Err(error) => {
-                            // 装配失败不在这里就地返回（评审 S-13-1）：带上
-                            // 错误破到循环外，让共享的收尾跑（松键、停管线、
-                            // 关端点、藏窗口），错误在收尾旁边交回。
                             break Leaving::Failed(error);
                         }
                     }
                 }
                 Some(SessionEvent::Down { reason }) => {
-                    // 网络切换中：不拆窗口、不清被控状态；旧接收管线随死
-                    // 连接收掉，等守护的下一场 Connected。
                     tracing::info!(reason = %reason, "会话连接断开，守护开始重试");
+                    window.set_connected(false);
                     window.set_status("网络切换中…".into());
+                    controller::set_notice_unless_disconnecting(
+                        &window,
+                        &disconnecting,
+                        "网络切换中…".into(),
+                    );
+                    if let Some(old_features) = features.take() {
+                        old_features.teardown().await;
+                    }
                     if let Some(old) = receiver.take() {
                         if let Err(reason) = controller::teardown(old).await {
                             tracing::warn!(reason = %reason, "旧接收管线没有收干净");
                         }
+                        kit = None;
                         snapshot = None;
                         first = None;
                         live_input.set(None);
@@ -323,21 +327,53 @@ pub(crate) async fn run_supervised(flow: SupervisedFlow) -> Result<(), AppError>
                 }
                 Some(SessionEvent::GivenUp(error)) => break Leaving::GivenUp(error),
             },
+            switched = recv_switch(&mut features) => {
+                if let Some((display_id, width, height)) = switched {
+                    let (Some(kit_ref), Some(session)) = (kit.as_ref(), current.get()) else {
+                        tracing::debug!("这条接收管线没有重建材料或会话已不在，DisplaySwitched 不重建");
+                        continue;
+                    };
+                    tracing::info!(display = display_id, width, height, "按 DisplaySwitched 重建接收管线");
+                    if let Some(old) = receiver.take()
+                        && let Err(reason) = controller::teardown(old).await
+                    {
+                        tracing::warn!(reason = %reason, "旧接收管线没有干净停下；继续重建");
+                    }
+                    match controller::rebuild_receiver(kit_ref, &session, width, height).await {
+                        Ok(new) => {
+                            snapshot = Some(new.snapshot.clone());
+                            first = Some(new.first_frame.clone());
+                            if let Some(f) = features.as_ref() {
+                                let _ = f.latency_swap_tx.send(new.snapshot.clone());
+                            }
+                            receiver = Some(new);
+                            frame_size = (width, height);
+                            window.set_physical_size(width as u32, height as u32);
+                        }
+                        Err(reason) => {
+                            tracing::warn!(reason = %reason, display = display_id, "接收管线重建失败");
+                            controller::set_notice_unless_disconnecting(
+                                &window,
+                                &disconnecting,
+                                format!("切换显示器失败：{reason}"),
+                            );
+                        }
+                    }
+                }
+            }
             _ = stats_ticker.tick() => {
                 if let (Some(receiver), Some(snapshot)) = (&receiver, &mut snapshot) {
                     let snap = snapshot.borrow_and_update().clone();
                     let Some(session) = current.get() else {
-                        // 这一支状态机造不出来（评审 N-13-4）：current 与
-                        // receiver 在 on_connected 里同设、Down 臂里同清，
-                        // 「有管线没有会话」不该存在——真发生了是会话槽被
-                        // 外力动了，不是守护进程死了；同样按意外收场处理。
                         break Leaving::SupervisorGone;
                     };
                     let info = session.connection_info();
-                    window.set_stats(controller::format_stats(&snap));
-                    window.set_panel_text(yq_core::panel::format_panel(
-                        &controller::panel_numbers(&snap, &info),
-                    ));
+                    let panel = controller::panel_numbers(&snap, &info);
+                    window.set_panel_text(yq_core::panel::format_panel(&panel));
+                    window.set_hud_telemetry(
+                        yq_core::panel::format_hud_telemetry(&panel, frame_size.0, frame_size.1),
+                        matches!(info.path, yq_core::transport::PathKind::Relay),
+                    );
                     window.set_signal(
                         controller::signal_for(info.rtt_ms, info.lost_fraction).to_string(),
                     );
@@ -361,7 +397,6 @@ pub(crate) async fn run_supervised(flow: SupervisedFlow) -> Result<(), AppError>
             answer = disconnect.recv() => {
                 match answer {
                     Some(()) => {
-                        // 用户点断开 = shutdown：守护停，会话收，流程结束。
                         window.set_notice("正在断开…".into());
                         disconnecting.store(true, Ordering::Relaxed);
                         let _ = shutdown.send(true);
@@ -385,8 +420,11 @@ pub(crate) async fn run_supervised(flow: SupervisedFlow) -> Result<(), AppError>
         },
         "supervised flow leaving; tearing down"
     );
-    // 收尾序（与既有路径一致）：松键 → 停管线 → 关端点（限时）→ 藏窗口。
+    // 收尾序：松键 → 卸载每会话功能 → 停管线 → 关端点（限时）→ 藏窗口。
     live_input.release_all();
+    if let Some(old_features) = features.take() {
+        old_features.teardown().await;
+    }
     if let Some(receiver) = receiver.take()
         && let Err(reason) = controller::teardown(receiver).await
     {
@@ -436,26 +474,40 @@ async fn watch_first_frame(first: &mut Option<watch::Receiver<Option<u64>>>) {
     }
 }
 
+async fn recv_switch(features: &mut Option<controller::SessionFeatures>) -> Option<(u8, u16, u16)> {
+    match features.as_mut() {
+        Some(f) => f.switch_rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// 一场 `Connected` 的会话级装配：会话进槽、输入通道进汇、权限开关更新、
-/// 接收管线重建。返回新管线与它的两份 watch，附本次授予的权限（接线的
-/// 初值用第一场的）。
-async fn on_connected(
+/// 接收管线重建（保留 RebuildKit）与文件/声音/多显示器/剪贴板功能挂载。
+#[allow(clippy::too_many_arguments)]
+async fn on_connected_session(
     window: &StreamWindowHandle,
     gpu: &Gpu,
     pipeline: &mut crate::controller::PipelineFactory,
     handoff_parts: (&wgpu::Device, &wgpu::Queue),
+    shared_view: &Arc<StdMutex<Box<dyn VideoBridge>>>,
     session: ControllerSession,
     live_input: &Arc<LiveSink>,
     current: &Arc<CurrentSession>,
+    control_flag: &Arc<AtomicBool>,
+    clipboard_tx: &watch::Sender<bool>,
+    first_connect: bool,
+    had_control: bool,
+    auto_open_files: bool,
 ) -> Result<BuiltSession, AppError> {
     let session = Arc::new(session);
-    // 能不能控制看被控端给的，不看自己要的。
+    let remote_id = session.remote_id();
     let control = session.permission() == permission::CONTROL;
     if !control {
         tracing::info!("只读会话：被控端只允许观看");
     }
+    let display_control = session.subscribe_control();
+    control_flag.store(control, Ordering::Release);
     current.set(Some(Arc::clone(&session)));
-    // 可控制会话开输入通道（核心里也拒绝只读会话）；重连的新通道换进槽。
     let input = if control {
         Some(
             session
@@ -467,59 +519,79 @@ async fn on_connected(
         None
     };
     live_input.set(input);
-    window.with_component({
-        move |ui| {
-            ui.set_input_enabled(control);
-            ui.set_read_only(!control);
-        }
+    window.with_component(move |ui| {
+        ui.set_input_enabled(control);
+        ui.set_read_only(!control);
     });
-    // 接收管线：每场会话一份 handoff（设备/队列同源，桥现建）。
+
     let (device, queue) = handoff_parts;
-    let view = fresh_video_bridge(window)?;
     let handoff = crate::controller::UiHandoff {
         window: window.clone(),
         device: device.clone(),
         queue: queue.clone(),
-        view,
+        view: Box::new(controller::BridgeShare(Arc::clone(shared_view))),
     };
-    // 产品工厂随管线交出的换显示器重建材料（计划 2C）这一路暂不接：守护
-    // 路径的显示屏切换随合并后的对齐任务一起来，材料在这里先放掉。
-    let receiver = pipeline(Arc::clone(&session), gpu.clone(), handoff)?.receiver;
-    // 连接成功后的状态行按权限写：只读会话明说。
+    let crate::controller::BuiltPipeline { receiver, kit } =
+        pipeline(Arc::clone(&session), gpu.clone(), handoff)?;
+    let welcome = session.welcome();
+    window.set_connected(true);
+    window.set_peer_label(crate::controlled::short_id(&remote_id));
     window.set_status(if control {
         "已连接，等待第一帧…".into()
     } else {
         "已连接（只读），等待第一帧…".into()
     });
-    // 两份 watch 先取（receiver 随结构体字面量移动）。
+    let clipboard_on = if !control {
+        false
+    } else if first_connect || !had_control {
+        true
+    } else {
+        *clipboard_tx.borrow()
+    };
+    let _ = clipboard_tx.send(clipboard_on);
     let snapshot = receiver.snapshot.clone();
     let first = receiver.first_frame.clone();
+    let features = controller::SessionFeatures::start(
+        Arc::clone(&session),
+        window.clone(),
+        control,
+        snapshot.clone(),
+        welcome.display.display_id,
+        display_control,
+        clipboard_tx.subscribe(),
+        clipboard_on,
+        auto_open_files,
+    )
+    .await;
     Ok(BuiltSession {
         control,
+        clipboard_on,
+        remote_id,
+        width: welcome.width,
+        height: welcome.height,
         receiver,
+        kit,
+        features,
         snapshot,
         first,
     })
 }
 
-/// 首场会话的窗口接线（自 `controller.rs` 的接线块搬来，会话件换成跨会
-/// 话槽）：输入采集、控制中心、✕=藏起+断开、断开按钮、安全行（Task 11）。
-/// 勾选态只在会话开始时喂这一次（评审 N-T11-4 的同一策略）。
+/// 首场会话的窗口接线：输入采集、控制中心、安全行（Task 11）。
+/// ✕ / 断开 / WM_CLOSE 已在建窗阶段由 `bind_stream_window_close` 注册。
 #[allow(clippy::too_many_arguments)]
 fn wire_stream_window(
     window: &StreamWindowHandle,
-    disconnect_tx: &mpsc::UnboundedSender<()>,
-    disconnecting: &Arc<AtomicBool>,
     live_input: &Arc<LiveSink>,
     current: &Arc<CurrentSession>,
+    control_flag: &Arc<AtomicBool>,
+    clipboard_tx: &watch::Sender<bool>,
     control: bool,
+    clipboard_on: bool,
+    security_peer: iroh::EndpointId,
     security: (&Option<Arc<yq_core::pin::PinStore>>, &str),
 ) {
     let (pins, label) = security;
-    let security_peer = current
-        .get()
-        .map(|session| session.remote_id())
-        .expect("接线只在首场会话建立时发生");
     let security_trusted = crate::paths::data_dir()
         .ok()
         .and_then(|dir| yq_core::settings::TrustedDevices::open(&dir).ok())
@@ -528,68 +600,45 @@ fn wire_stream_window(
         .is_some();
     let security_note_text = controller::security_note(pins.as_deref(), label, &security_peer);
     let capture_sink = Arc::clone(live_input) as Arc<dyn InputSink>;
-    // 接线闭包要 'static：借用的两端先把克隆取好（同一发送端的克隆——
-    // close 与 disconnect 按钮各留一份，槽同一个）。
-    let close_tx = disconnect_tx.clone();
-    let notice_tx = disconnect_tx.clone();
-    let close_disconnecting = Arc::clone(disconnecting);
-    let notice_disconnecting = Arc::clone(disconnecting);
     let clipboard_current = Arc::clone(current);
+    let panel_control = Arc::clone(control_flag);
+    let effect_control = Arc::clone(control_flag);
+    let effect_clipboard_tx = clipboard_tx.clone();
     let runtime = tokio::runtime::Handle::current();
     window.with_component(move |ui| {
         let capture: SharedCapture = Rc::new(RefCell::new(Capture::new(capture_sink)));
         crate::stream_input::attach(ui, Rc::clone(&capture));
         let weak = ui.as_weak();
-        crate::stream_panel::attach_panel(
+        crate::stream_panel::attach_panel_with_control(
             ui,
             Rc::new(RefCell::new(PanelState {
                 control,
-                // 开关的初始值就是会话的真相：主进程路径不起本机剪贴板三
-                // 件套（一个进程两套同步会搅了两台机器的剪贴板，评审
-                // S-T10-3），开关老实读「关」。
-                clipboard_on: false,
+                clipboard_on,
                 ..PanelState::default()
             })) as SharedPanel,
+            Some(panel_control),
             Rc::new(move |on: bool| {
                 if let Some(ui) = weak.upgrade() {
                     ui.window().set_fullscreen(on);
                 }
             }),
-            // 文字框发出去的文字由 attach_panel 交给采集（它编序号、切段）。
             Some(Rc::clone(&capture)),
-            // 全屏和文字由 attach_panel 自己接走，这里只收剪贴板开关。
             Rc::new(RefCell::new(move |effect: Effect| match effect {
                 Effect::Fullscreen(_) | Effect::SendText(_) => {}
                 Effect::ClipboardSync(on) => {
-                    // 只读会话在这里也拦一道：开关的保证不只靠
-                    // yq_core::panel::apply 的闸门（那道闸仍在）。会话取
-                    // 当前槽——重连后指到新会话。
-                    if control
-                        && let Some(remote) = clipboard_current.get()
-                    {
-                        runtime.spawn(async move {
-                            if let Err(error) = remote.set_clipboard_sync(on).await {
-                                tracing::warn!(error = %error, "剪贴板开关没有送到被控端");
-                            }
-                        });
+                    if effect_control.load(Ordering::Acquire) {
+                        let _ = effect_clipboard_tx.send(on);
+                        if let Some(remote) = clipboard_current.get() {
+                            runtime.spawn(async move {
+                                if let Err(error) = remote.set_clipboard_sync(on).await {
+                                    tracing::warn!(error = %error, "剪贴板开关没有送到被控端");
+                                }
+                            });
+                        }
                     }
                 }
             })) as EffectSink,
         );
-        // ✕ = 藏起 + 断开（评审 R-T10-1，第二次注册覆盖
-        // open_stream_window 的只藏不断）。
-        let weak = ui.as_weak();
-        ui.on_close_window(move || {
-            let _ = close_tx.send(());
-            close_disconnecting.store(true, Ordering::Relaxed);
-            if let Some(ui) = weak.upgrade()
-                && let Err(error) = ui.hide()
-            {
-                tracing::warn!(error = %error, "串流窗口藏不起来：关闭按钮没有生效");
-            }
-        });
-        // 安全行（Task 11）：勾选态喂进去，信任开关就地切换——名单的读写
-        // 走 settings_ui（信任按节点公钥记），落盘后就地重排菜单。
         ui.set_security_trusted(security_trusted);
         ui.set_security_note(security_note_text.into());
         let toggle_weak = ui.as_weak();
@@ -611,8 +660,6 @@ fn wire_stream_window(
                     &crate::controlled::short_id(&toggle_peer),
                 )
             } else {
-                // 名单的键是节点 id 的 JSON 串（核心 revoke 的键形状）：序
-                // 列化失败就警告并返回，不拿空键去删（评审 N-T11-3）。
                 let key = match serde_json::to_string(&toggle_peer) {
                     Ok(key) => key,
                     Err(error) => {
@@ -629,21 +676,19 @@ fn wire_stream_window(
             ui.set_security_trusted(next);
             crate::stream_panel::refresh_center(&ui);
         });
-        let weak = ui.as_weak();
-        ui.on_disconnect(move || {
-            if let Some(ui) = weak.upgrade() {
-                ui.set_notice("正在断开…".into());
-            }
-            notice_disconnecting.store(true, Ordering::Relaxed);
-            let _ = notice_tx.send(());
-        });
     });
 }
 
-/// 一场 `Connected` 建出的接收管线与它的两份 watch，附本次授予的权限。
+/// 一场 `Connected` 建出的接收管线、重建材料、每会话功能接线与两份 watch。
 struct BuiltSession {
     control: bool,
+    clipboard_on: bool,
+    remote_id: iroh::EndpointId,
+    width: u16,
+    height: u16,
     receiver: ReceiverHandle,
+    kit: Option<controller::RebuildKit>,
+    features: controller::SessionFeatures,
     snapshot: watch::Receiver<ReceiverSnapshot>,
     first: watch::Receiver<Option<u64>>,
 }

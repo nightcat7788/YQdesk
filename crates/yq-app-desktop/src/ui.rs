@@ -3,6 +3,9 @@
 //! `slint::invoke_from_event_loop` 排队。
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::ThreadId;
 
 use yq_core::settings::CodeRefresh;
@@ -18,13 +21,40 @@ include!(concat!(env!("OUT_DIR"), "/file_window.rs"));
 // （组件句柄不是 `Send`，不能放进可跨线程 move 的句柄里）。把强引用留在
 // 创建组件的界面线程的线程本地存储里：组件与界面线程同寿，工作线程里的
 // `Weak::upgrade` 才有东西可升级。
+static NEXT_STREAM_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
+
 thread_local! {
     static MAIN_WINDOW_KEEP_ALIVE: RefCell<Vec<MainWindow>> = const { RefCell::new(Vec::new()) };
-    static STREAM_WINDOW_KEEP_ALIVE: RefCell<Vec<StreamWindow>> = const { RefCell::new(Vec::new()) };
+    // 按单调 id 托管活着的串流窗口；最后一个 StreamWindowHandle 离开时通过 RAII
+    // 回到界面线程移除，既释放旧会话的窗口与 wgpu 交换链，也不干扰并存窗口（含并发测试）。
+    static STREAM_WINDOW_KEEP_ALIVE: RefCell<HashMap<u64, StreamWindow>> =
+        RefCell::new(HashMap::new());
     // 文件窗口是每会话一个（Task 10 的 attach/close 生命周期），不是单例：
     // 只攥着最近的一个（评审 S3），新会话建窗时顶掉旧的，关闭的会话不再
     // 攒着看不见的活组件。
     static FILE_WINDOW_KEEP_ALIVE: RefCell<Option<FileWindow>> = const { RefCell::new(None) };
+}
+
+struct StreamWindowGuard {
+    id: u64,
+    ui_thread: ThreadId,
+}
+
+impl Drop for StreamWindowGuard {
+    fn drop(&mut self) {
+        let id = self.id;
+        if std::thread::current().id() == self.ui_thread {
+            STREAM_WINDOW_KEEP_ALIVE.with(|keep_alive| {
+                keep_alive.borrow_mut().remove(&id);
+            });
+        } else {
+            let _ = slint::invoke_from_event_loop(move || {
+                STREAM_WINDOW_KEEP_ALIVE.with(|keep_alive| {
+                    keep_alive.borrow_mut().remove(&id);
+                });
+            });
+        }
+    }
 }
 
 /// 被控端主窗口的句柄。`Send`：只持有 `slint::Weak` 和界面线程 id，
@@ -136,9 +166,21 @@ impl MainWindowHandle {
         self.dispatch(move |window| window.set_partner_code(value.into()));
     }
 
-    /// 设置远程协助页的提示条；空串不显示。
+    /// 设置远程协助页/设备页的提示条（非剪贴板自动识别提示，不显示「关闭自动识别」）；空串不显示。
     pub fn set_assist_hint(&self, value: String) {
-        self.dispatch(move |window| window.set_assist_hint(value.into()));
+        self.dispatch(move |window| {
+            window.set_assist_hint(value.into());
+            window.set_assist_hint_dismissible(false);
+        });
+    }
+
+    /// 设置剪贴板自动识别提示条（带「关闭自动识别」链接）。
+    pub fn set_autofill_hint(&self, value: String) {
+        self.dispatch(move |window| {
+            let dismissible = !value.is_empty();
+            window.set_assist_hint(value.into());
+            window.set_assist_hint_dismissible(dismissible);
+        });
     }
 
     /// 设置状态行。
@@ -244,6 +286,38 @@ impl MainWindowHandle {
     /// 设置「信任此设备」复选框的当前值（双向）。
     pub fn set_trust_checked(&self, value: bool) {
         self.dispatch(move |window| window.set_trust_checked(value));
+    }
+
+    /// 设置最近连接设备卡片列表（最多 6 台）。
+    pub fn set_recent_devices(&self, value: Vec<RecentDeviceItem>) {
+        self.dispatch(move |window| {
+            window.set_recent_devices(slint::ModelRc::from(std::rc::Rc::new(
+                slint::VecModel::from(value),
+            )));
+        });
+    }
+
+    /// 设置本设备验证码下方的验证方式与刷新策略摘要文案。
+    pub fn set_auth_summary(&self, value: String) {
+        self.dispatch(move |window| window.set_auth_summary(value.into()));
+    }
+
+    /// 设置侧栏底部状态脚标文字与在线点颜色。
+    pub fn set_footer_status(&self, value: String, online: bool) {
+        self.dispatch(move |window| {
+            window.set_footer_status(value.into());
+            window.set_footer_online(online);
+        });
+    }
+
+    /// 设置「被远程控制时显示顶部提示条」开关当前值。
+    pub fn set_overlay_show(&self, value: bool) {
+        self.dispatch(move |window| window.set_overlay_show(value));
+    }
+
+    /// 设置「被远程控制时显示顶部提示条」的提示/拒绝信息（空串不显示）。
+    pub fn set_overlay_status(&self, value: String) {
+        self.dispatch(move |window| window.set_overlay_status(value.into()));
     }
 
     /// 注册侧边栏页面项（远程协助 / 设置）的回调。在界面线程上调用。
@@ -393,9 +467,58 @@ impl MainWindowHandle {
         self.register(move |window| window.on_close_window(callback));
     }
 
+    /// 注册标题栏拖动回调。在界面线程上调用。
+    pub fn on_start_drag(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_start_drag(callback));
+    }
+
+    /// 注册设备页「显示远控窗口」按钮回调。在界面线程上调用。
+    pub fn on_show_stream_window(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_show_stream_window(callback));
+    }
+
+    /// 注册点击「最近连接」卡片的回调（参数为设备 ID 或票据）。
+    pub fn on_connect_recent(&self, callback: impl Fn(slint::SharedString) + 'static) {
+        self.register(move |window| window.on_connect_recent(callback));
+    }
+
+    /// 注册伙伴设备 ID 输入框编辑回调（用于智能粘贴解析）。
+    pub fn on_partner_id_edited(&self, callback: impl Fn(slint::SharedString) + 'static) {
+        self.register(move |window| window.on_partner_id_edited(callback));
+    }
+
+    /// 注册「被远程控制时显示顶部提示条」开关回调。
+    pub fn on_overlay_show_changed(&self, callback: impl Fn(bool) + 'static) {
+        self.register(move |window| window.on_overlay_show_changed(callback));
+    }
+
     /// 最小化窗口。窗口已被丢弃时无事可做。
     pub fn minimize(&self) {
         self.dispatch(|window| window.window().set_minimized(true));
+    }
+
+    /// 从隐藏/最小化状态恢复并置前显示主窗口（系统托盘「显示主窗口」使用）。
+    pub fn show_and_raise(&self) {
+        self.dispatch(|window| {
+            use slint::winit_030::WinitWindowAccessor as _;
+            let _ = window.window().with_winit_window(|winit_window| {
+                winit_window.set_visible(true);
+                winit_window.set_minimized(false);
+                winit_window.focus_window();
+            });
+            let _ = window.show();
+            window.window().set_minimized(false);
+        });
+    }
+
+    /// 隐藏到系统托盘（只隐藏 OS 窗口，保持 Slint 事件循环常驻；无托盘时走 `hide()`）。
+    pub fn hide_to_tray(&self) {
+        self.dispatch(|window| {
+            use slint::winit_030::WinitWindowAccessor as _;
+            let _ = window
+                .window()
+                .with_winit_window(|winit_window| winit_window.set_visible(false));
+        });
     }
 
     /// 隐藏窗口（与原生关闭按钮同一效果：最后一个窗口隐藏后事件循环结束）。
@@ -445,30 +568,28 @@ impl MainWindowHandle {
 pub struct StreamWindowHandle {
     weak: slint::Weak<StreamWindow>,
     ui_thread: ThreadId,
+    _keep_alive: Arc<StreamWindowGuard>,
 }
 
-/// 串流窗口标题条的逻辑高度（`Theme.stream-strip-height` 的 40px；.slint
-/// 那边同值，两处要保持一致——stream_window.slint 把 Theme 导出进了生成
-/// API，`tests/ui_stream_headless.rs` 读回编译后的 token 钉住这一条）。
-/// `set_physical_size` 用它在窗口化模式下把窗口加高一条，画面才保得住
-/// 自己的尺寸。
-pub const STREAM_STRIP_HEIGHT_LOGICAL: f32 = 40.0;
+/// 串流窗口标题条的逻辑高度（`Theme.stream-strip-height` 的 0px：悬浮深色胶囊
+/// HUD 悬于全画面之上，不占画面高度；两处同值并由无头测试钉住一致）。
+pub const STREAM_STRIP_HEIGHT_LOGICAL: f32 = 0.0;
 
 impl StreamWindowHandle {
     /// 在界面线程上创建组件并返回句柄。
     pub fn new() -> Result<Self, slint::PlatformError> {
         let component = StreamWindow::new()?;
         let weak = component.as_weak();
-        STREAM_WINDOW_KEEP_ALIVE.with(|keep_alive| keep_alive.borrow_mut().push(component));
+        let ui_thread = std::thread::current().id();
+        let id = NEXT_STREAM_WINDOW_ID.fetch_add(1, Ordering::Relaxed);
+        STREAM_WINDOW_KEEP_ALIVE.with(|keep_alive| {
+            keep_alive.borrow_mut().insert(id, component);
+        });
         Ok(Self {
             weak,
-            ui_thread: std::thread::current().id(),
+            ui_thread,
+            _keep_alive: Arc::new(StreamWindowGuard { id, ui_thread }),
         })
-    }
-
-    /// 设置统计浮层文本。
-    pub fn set_stats(&self, value: String) {
-        self.dispatch(move |window| window.set_stats(value.into()));
     }
 
     /// 设置标题条的连接质量档位："good" | "fair" | "poor"（"" 不画格）。
@@ -479,6 +600,52 @@ impl StreamWindowHandle {
     /// 设置标题条的会话计时（"00:02:01"）。
     pub fn set_session_time(&self, value: String) {
         self.dispatch(move |window| window.set_session_time(value.into()));
+    }
+
+    /// 设置当前会话是否已建立连接（决定点击 ✕ 时是否弹出断开确认框）。
+    pub fn set_connected(&self, value: bool) {
+        self.dispatch(move |window| window.set_connected(value));
+    }
+
+    /// 设置悬浮胶囊左侧的对端标识名称。
+    pub fn set_peer_label(&self, value: String) {
+        self.dispatch(move |window| window.set_peer_label(value.into()));
+    }
+
+    /// 设置悬浮胶囊右侧内联等宽遥测字符串与中转标志。
+    pub fn set_hud_telemetry(&self, value: String, relay: bool) {
+        self.dispatch(move |window| {
+            window.set_hud_telemetry(value.into());
+            window.set_hud_relay(relay);
+        });
+    }
+
+    /// 设置 HUD 上 1-click「文件」按钮是否可用。
+    pub fn set_file_transfer_enabled(&self, value: bool) {
+        self.dispatch(move |window| window.set_file_transfer_enabled(value));
+    }
+
+    /// 设置 ⌨ 快捷键弹出菜单的条目列表（在界面线程调用）。
+    pub fn set_shortcut_items(&self, value: Vec<ShortcutItem>) {
+        if std::thread::current().id() == self.ui_thread {
+            if let Some(window) = self.weak.upgrade() {
+                window.set_shortcut_items(slint::ModelRc::from(std::rc::Rc::new(
+                    slint::VecModel::from(value),
+                )));
+            }
+        } else {
+            tracing::warn!("set_shortcut_items 只能在界面线程上调用，更新被丢弃");
+        }
+    }
+
+    /// 注册快捷键弹出菜单点击回调（参数为 shortcut id）。在界面线程调用。
+    pub fn on_send_shortcut(&self, callback: impl Fn(slint::SharedString) + 'static) {
+        self.register(move |window| window.on_send_shortcut(callback));
+    }
+
+    /// 注册窗口化模式下悬浮胶囊空白处拖动窗口回调。在界面线程调用。
+    pub fn on_start_drag(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_start_drag(callback));
     }
 
     /// 设置全屏状态（窗口属性；操作系统那一半在 stream_panel 的全屏接线里）。
@@ -618,6 +785,21 @@ impl StreamWindowHandle {
     pub fn show(&self) -> Result<(), slint::PlatformError> {
         let window = self.weak.upgrade().ok_or_else(closed_window)?;
         window.show()
+    }
+
+    /// 从隐藏或最小化状态恢复并置前显示串流窗口（设备页「显示远控窗口」使用）。
+    pub fn show_and_raise(&self) {
+        self.dispatch(|window| {
+            use slint::winit_030::WinitWindowAccessor as _;
+            let _ = window.window().with_winit_window(|winit_window| {
+                winit_window.set_visible(true);
+                winit_window.set_minimized(false);
+                winit_window.focus_window();
+            });
+            let _ = window.show();
+            window.window().set_minimized(false);
+            window.window().request_redraw();
+        });
     }
 
     fn dispatch(&self, apply: impl FnOnce(&StreamWindow) + Send + 'static) {
@@ -864,6 +1046,11 @@ impl FileWindowHandle {
         self.register(move |window| window.on_cancel_all(callback));
     }
 
+    /// 注册标题行左键拖动回调。在界面线程上调用。
+    pub fn on_start_drag(&self, callback: impl Fn() + 'static) {
+        self.register(move |window| window.on_start_drag(callback));
+    }
+
     /// 注册标题行「关闭」的回调。在界面线程上调用。
     pub fn on_close_requested(&self, callback: impl Fn() + 'static) {
         self.register(move |window| window.on_close_requested(callback));
@@ -873,6 +1060,21 @@ impl FileWindowHandle {
     pub fn show(&self) -> Result<(), slint::PlatformError> {
         let window = self.weak.upgrade().ok_or_else(closed_window)?;
         window.show()
+    }
+
+    /// 从隐藏或最小化状态恢复并置前显示串流窗口（设备页「显示远控窗口」使用）。
+    pub fn show_and_raise(&self) {
+        self.dispatch(|window| {
+            use slint::winit_030::WinitWindowAccessor as _;
+            let _ = window.window().with_winit_window(|winit_window| {
+                winit_window.set_visible(true);
+                winit_window.set_minimized(false);
+                winit_window.focus_window();
+            });
+            let _ = window.show();
+            window.window().set_minimized(false);
+            window.window().request_redraw();
+        });
     }
 
     /// 隐藏窗口。窗口已被丢弃时返回错误。
@@ -918,7 +1120,7 @@ fn closed_window() -> slint::PlatformError {
 /// 只对恰好 9 位数字的串生效（其余原样返回）——本设备 ID 是 2A 提供的，
 /// 在那之前输入什么都原样显示。Slint 表达式切不了字符串，分组只能在
 /// Rust 这边做（setter 里调）。
-fn group_thin_id(raw: &str) -> String {
+pub(crate) fn group_thin_id(raw: &str) -> String {
     let digits = raw.len() == 9 && raw.bytes().all(|b| b.is_ascii_digit());
     if !digits {
         return raw.to_owned();

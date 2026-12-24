@@ -490,6 +490,18 @@ async fn trusted_closure_prefers_the_persistent_list() {
     assert_eq!(closure(&reconnecting), Some(permission::CONTROL));
     // 谁都不在：None（去弹窗）。
     assert_eq!(closure(&test_id(11)), None);
+
+    // 回归（#3b）：显式断开 / 换票 / 关闭允许远控时调 grace.clear()，
+    // 未在持久名单里的会话宽限必须立即失效，防止被踢方静默重连。
+    let ephemeral = test_id(12);
+    grace.remember(&ephemeral, permission::CONTROL, Duration::from_secs(120));
+    assert_eq!(closure(&ephemeral), Some(permission::CONTROL));
+    grace.clear();
+    assert_eq!(
+        closure(&ephemeral),
+        None,
+        "grace.clear() 后原宽限对端必须立即失去免确认权限"
+    );
 }
 
 /// R2（Task 9 评审）：限流表是 std 的阻塞锁之后，毒化也夺不走它的语义——
@@ -1882,36 +1894,16 @@ fn a_short_fixed_password_is_refused_with_the_explainer() {
     assert!(stored.fixed.is_none(), "被拒的密码不得留下记录");
 }
 
-/// 一键生成的访问密码：16 个字符、只含 31 字符无易混字符表、
-/// `PasswordRecord::new_fixed` 接受（达到 R-2A-6 的门槛）。
+/// 一键生成的访问密码：16 字符、31 字符无易混表、满足长度门槛。
 #[test]
 fn the_generated_password_is_sixteen_strong_characters() {
     let generated = settings_ui::generate_fixed_password().expect("测试：生成访问密码");
-    assert_eq!(
-        generated.chars().count(),
-        16,
-        "一键生成的访问密码必须 16 个字符"
-    );
+    assert_eq!(generated.chars().count(), 16);
     let alphabet: Vec<char> = auth_ui::CODE_ALPHABET.iter().map(|&b| b as char).collect();
-    assert!(
-        generated.chars().all(|ch| alphabet.contains(&ch)),
-        "生成的密码只能含 31 字符无易混字符表"
-    );
-    assert!(
-        PasswordRecord::new_fixed(&generated).is_ok(),
-        "生成的密码必须达到固定密码的长度门槛"
-    );
+    assert!(generated.chars().all(|ch| alphabet.contains(&ch)));
+    assert!(PasswordRecord::new_fixed(&generated).is_ok());
 }
 
-// ===========================================================================
-// 访问密码的「修改」不在界面线程上派生（Task 11 评审 S-T11-1）。窗口装配
-// 走 `security_ui::register_settings_callbacks`（评审 R-T11-1 搬出来的那一
-// 段），平台用 `common/snapshots.rs` 的无头软件平台（与 ui_snapshots 同一
-// 个专用界面线程；本测试是该二进制里唯一用它的）。
-// ===========================================================================
-
-// 本二进制只用 `on_ui_thread`（界面线程 + 无头软件平台）；渲染与像素的
-// 帮手归 ui_snapshots，在这里没用到，压掉 dead_code。
 #[allow(dead_code)]
 #[path = "common/snapshots.rs"]
 mod snapshots;
@@ -1919,8 +1911,7 @@ mod snapshots;
 use yq_app_desktop::security_ui;
 use yq_app_desktop::ui::MainWindowHandle;
 
-/// 「修改」一点，回调就返回：Argon2id 的派生不在回调里同步跑（跑完状态
-/// 行才会回投），点按钮不冻住窗口。派生本身照样发生：有界等待记录落盘。
+/// 「修改」回调不阻塞界面线程同步派生 Argon2id，但后台阻塞任务仍会完成落盘。
 #[test]
 fn the_password_change_returns_without_deriving() {
     let dir = tempdir().unwrap();
@@ -1931,11 +1922,7 @@ fn the_password_change_returns_without_deriving() {
         .unwrap();
     let handle = runtime.handle().clone();
     snapshots::on_ui_thread(move || {
-        // 数据目录指到临时目录：这个测试不许碰用户的 %LOCALAPPDATA%（环境
-        // 变量在记录落盘之后才撤，见下面的等待循环之后）。本二进制的其他
-        // 测试不读这个变量，set_var 的并发顾虑不适用。
-        // SAFETY: edition 2024 把进程环境的修改标成 unsafe；这里没有别的
-        // 线程在读它（见上）。
+        // SAFETY: 本二进制其他测试不读 YQDESK_DATA_DIR。
         unsafe { std::env::set_var("YQDESK_DATA_DIR", &dir_path) };
         let window = MainWindowHandle::new().unwrap();
         let ui = window.component().upgrade().unwrap();
@@ -1944,36 +1931,20 @@ fn the_password_change_returns_without_deriving() {
         ui.set_new_password_again(candidate.into());
         security_ui::register_settings_callbacks(&window, &handle);
         ui.invoke_change_password();
-        // 回调一返回就读状态行：派生不在回调里时它还是空的（结果要等阻塞
-        // 任务完成才回投）；派生若还在回调里同步跑，读到的已经是
-        // 「访问密码已更新」——这就是这条测试要钉住的旧形状。
-        assert_eq!(
-            ui.get_password_status(),
-            "",
-            "「修改」回调返回时状态行已被写：派生还在界面线程上同步跑"
-        );
+        assert_eq!(ui.get_password_status(), "", "派生不得在界面线程同步跑");
     });
-    // 派生确实发生了（只是不在界面线程上）：有界等待访问密码的记录落盘
-    // （ARGON_BOUND 防挂起，不当速度断言）。记录存在即阻塞任务已经调过
-    // data_dir()——此刻撤掉环境变量是安全的。
     let deadline = std::time::Instant::now() + ARGON_BOUND;
     let store = PasswordStoreFile::open(dir.path()).unwrap();
     while store.load().unwrap().fixed.is_none() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "访问密码的记录没有在 {ARGON_BOUND:?} 内落盘：派生没有发生"
-        );
+        assert!(std::time::Instant::now() < deadline, "访问密码未在界内落盘");
         std::thread::sleep(Duration::from_millis(50));
     }
-    // SAFETY: 同上，本二进制没有别的读者。
+    // SAFETY: 同上。
     unsafe { std::env::remove_var("YQDESK_DATA_DIR") };
     runtime.shutdown_timeout(Duration::from_secs(5));
 }
 
-/// 中继限码是纯函数（Task 13）：走中继的会话起步码率钳到
-/// [`yq_app_desktop::supervise::RELAY_BITRATE_CAP_KBPS`]（20 000 kbps，裁决
-/// R-2A-5），直连原样，低于上限不放大。会话建立时钳一次；路径升级回直连
-/// 不回补（计划 3 的自适应管动态）。Debug 构建即跑，无性能界限。
+/// 中继起步码率钳到 20 000 kbps，直连与低请求原样。
 #[test]
 fn a_relay_session_is_rate_capped_in_the_config() {
     use yq_app_desktop::supervise::{RELAY_BITRATE_CAP_KBPS, capped_bitrate_kbps};
@@ -1981,22 +1952,9 @@ fn a_relay_session_is_rate_capped_in_the_config() {
 
     assert_eq!(
         capped_bitrate_kbps(80_000, PathKind::Relay),
-        RELAY_BITRATE_CAP_KBPS,
-        "走中继的请求码率必须钳到上限"
+        RELAY_BITRATE_CAP_KBPS
     );
-    assert_eq!(
-        capped_bitrate_kbps(80_000, PathKind::Relay),
-        20_000,
-        "上限是 20 000 kbps"
-    );
-    assert_eq!(
-        capped_bitrate_kbps(8_000, PathKind::Direct),
-        8_000,
-        "直连的码率原样"
-    );
-    assert_eq!(
-        capped_bitrate_kbps(15_000, PathKind::Relay),
-        15_000,
-        "低于上限的请求不放大"
-    );
+    assert_eq!(capped_bitrate_kbps(80_000, PathKind::Relay), 20_000);
+    assert_eq!(capped_bitrate_kbps(8_000, PathKind::Direct), 8_000);
+    assert_eq!(capped_bitrate_kbps(15_000, PathKind::Relay), 15_000);
 }

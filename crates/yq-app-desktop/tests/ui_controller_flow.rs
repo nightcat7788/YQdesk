@@ -259,6 +259,24 @@ fn ladder_offer() -> VideoOffer {
     }
 }
 
+fn make_controller_ui(
+    window: StreamWindowHandle,
+    handoff: UiHandoff,
+    gpu: yq_platform_windows::gpu::Gpu,
+) -> ControllerUi {
+    let (disconnect_tx, disconnect_rx) = tokio::sync::mpsc::unbounded_channel();
+    ControllerUi {
+        host: yq_app_desktop::controlled::UiHost::detached(),
+        window,
+        handoff,
+        gpu,
+        answers: tokio::sync::mpsc::unbounded_channel().1,
+        disconnect_tx,
+        disconnect_rx,
+        disconnecting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    }
+}
+
 /// 主流程（裁决 R-2A-8）：串流窗口在本进程的软件平台上；被控端的阶梯第
 /// 一档只认测试主控端的密钥（评审 S-T10-2：目录拨号走 trusted 档，不是
 /// 自动接受——提示档恒拒，谁都不该走到它）+ 假采集/编码发送；主控端
@@ -325,14 +343,7 @@ async fn the_stream_window_rides_the_main_process() {
     assert_eq!(read_status(&window), "连接中…", "连接前必须是连接中");
 
     let gpu = yq_platform_windows::gpu::pick_render_gpu().expect("测试：枚举渲染 GPU");
-    let ui = ControllerUi {
-        host: yq_app_desktop::controlled::UiHost::detached(),
-        window: window.clone(),
-        handoff,
-        gpu,
-        decoder_build: yq_app_desktop::controller::idle_prebuild().expect("测试：占位预建线程"),
-        answers: tokio::sync::mpsc::unbounded_channel().1,
-    };
+    let ui = make_controller_ui(window.clone(), handoff, gpu);
     let opts = ControllerOpts {
         target: ConnectTarget::Directory {
             short_id,
@@ -470,14 +481,7 @@ async fn the_in_process_flow_ends_when_the_stream_window_closes() {
         (window, handoff)
     });
     let gpu = yq_platform_windows::gpu::pick_render_gpu().expect("测试：枚举渲染 GPU");
-    let ui = ControllerUi {
-        host: yq_app_desktop::controlled::UiHost::detached(),
-        window: window.clone(),
-        handoff,
-        gpu,
-        decoder_build: yq_app_desktop::controller::idle_prebuild().expect("测试：占位预建线程"),
-        answers: tokio::sync::mpsc::unbounded_channel().1,
-    };
+    let ui = make_controller_ui(window.clone(), handoff, gpu);
     let opts = ControllerOpts {
         target: ConnectTarget::Ticket(ticket.encode_to_string()),
         no_pin: true,
@@ -630,14 +634,7 @@ async fn a_failed_session_assembly_still_hides_the_stream_window() {
     assert!(visible(&window), "前置：show 过的串流窗口必须可见");
 
     let gpu = yq_platform_windows::gpu::pick_render_gpu().expect("测试：枚举渲染 GPU");
-    let ui = ControllerUi {
-        host: yq_app_desktop::controlled::UiHost::detached(),
-        window: window.clone(),
-        handoff,
-        gpu,
-        decoder_build: yq_app_desktop::controller::idle_prebuild().expect("测试：占位预建线程"),
-        answers: tokio::sync::mpsc::unbounded_channel().1,
-    };
+    let ui = make_controller_ui(window.clone(), handoff, gpu);
     let opts = ControllerOpts {
         target: ConnectTarget::Ticket(ticket.encode_to_string()),
         no_pin: true,
@@ -687,6 +684,112 @@ async fn a_failed_session_assembly_still_hides_the_stream_window() {
         "装配失败也必须走共享收尾：串流窗口要被藏起来（评审 S-13-1）"
     );
     // 被控端的接受回合随本端端点收线。
+    let _ = accept.await;
+}
+
+/// 回归（#4）：在会话尚未 `Connected`（仍在等待被控端确认授权）时点击 ✕，
+/// 必须立即取消拨号、干净退出进程内流程、隐藏窗口并放行 single-flight。
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_stream_window_before_connected_exits_and_releases_flight() {
+    let controlled = build_endpoint(&EndpointConfig {
+        bind: Some("127.0.0.1:0".parse().expect("测试：解析回环地址")),
+        accept: true,
+        ..Default::default()
+    })
+    .await
+    .expect("测试：绑定被控端");
+    let tokens = TicketTokens::default();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("测试：时钟在 UNIX 纪元之后")
+        .as_millis() as u64;
+    tokens.insert(TOKEN, now_ms + TICKET_TTL.as_millis() as u64);
+    // 授权提示一直挂着不回答，确保会话停在 Connected 之前。
+    let (release_prompt_tx, release_prompt_rx) = tokio::sync::oneshot::channel::<()>();
+    let hooks = AuthHooks {
+        trusted: StdArc::new(|_| None),
+        password: None,
+        prompt: Some(Box::new(move |_| {
+            Box::pin(async move {
+                let _ = release_prompt_rx.await;
+                Decision::Reject(RejectReason::Unauthorized)
+            }) as std::pin::Pin<Box<dyn std::future::Future<Output = Decision> + Send>>
+        })),
+    };
+    let accept = tokio::spawn({
+        let controlled = controlled.clone();
+        async move { accept_controller_auth(&controlled, ladder_offer(), false, tokens, hooks, 0).await }
+    });
+    let ticket = new_ticket(controlled.addr.clone(), TOKEN, TICKET_TTL).expect("测试：造票据");
+
+    let (window, handoff) = on_ui(|| {
+        let window = StreamWindowHandle::new().expect("测试：创建串流窗口");
+        window.set_status("连接中…".into());
+        window.show().expect("测试：显示串流窗口");
+        let handoff = UiHandoff::headless(window.clone()).expect("测试：无头 handoff");
+        (window, handoff)
+    });
+    let gpu = yq_platform_windows::gpu::pick_render_gpu().expect("测试：枚举渲染 GPU");
+    let ui = make_controller_ui(window.clone(), handoff, gpu);
+    let opts = ControllerOpts {
+        target: ConnectTarget::Ticket(ticket.encode_to_string()),
+        no_pin: true,
+        exit_after_first_frame: false,
+        permission: permission::CONTROL,
+        in_process: true,
+        files: false,
+    };
+    let deps = ControllerDeps {
+        node_key: NodeKey {
+            key: iroh::SecretKey::generate(),
+            replaced_unreadable: false,
+        },
+        pins: None,
+        directory: None,
+        settings: SettingsFile::default(),
+    };
+    let flight = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let flight_task = Arc::clone(&flight);
+    let pipeline = fake_pipeline(&window);
+    let flow_task = tokio::spawn(async move {
+        let res = controller_flow(ui, opts, deps, pipeline).await;
+        flight_task.store(false, std::sync::atomic::Ordering::Release);
+        res
+    });
+
+    // 等主控端进入「对方正在确认授权…」（尚未 Connected）。
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if read_status(&window).contains("确认授权") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("主控端没有进入授权等待阶段");
+
+    // 尚未 Connected 时触发关闭回调：必须立即取消拨号并干净退出。
+    on_ui({
+        let window = window.clone();
+        move || {
+            if let Some(ui) = window.component().upgrade() {
+                assert!(!ui.get_connected(), "关闭时必须仍未 Connected");
+                ui.invoke_close_window();
+            }
+        }
+    });
+
+    tokio::time::timeout(CLOSE_BOUND_POLL, flow_task)
+        .await
+        .expect("连上之前点关闭没有取消拨号并收场")
+        .expect("controller_flow 任务 panic")
+        .expect("连上之前点关闭必须干净返回 Ok(())");
+    assert!(
+        !flight.load(std::sync::atomic::Ordering::Acquire),
+        "连上之前关闭后 single-flight 必须释放"
+    );
+    let _ = release_prompt_tx.send(());
     let _ = accept.await;
 }
 

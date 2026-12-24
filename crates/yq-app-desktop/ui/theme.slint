@@ -47,16 +47,29 @@ export global Theme {
     // 提示条：浅蓝底，文字主色，链接主色蓝。
     out property <color> hint-bg: #E8F3FF;
 
-    // 串流窗口（§4/§7）：标题条底 #F2F3F5、高 40；「控制中心」胶囊底
-    // #E5E6EB、圆角 8px，悬停加深一档。
-    out property <color> strip-bg: #F2F3F5;
-    out property <color> strip-pill-bg: #E5E6EB;
-    out property <color> strip-pill-hover: #DCDEE3;
-    out property <length> stream-strip-height: 40px;
+    // 串流窗口：全画面（y: 0, height: 100%），悬浮深色胶囊 HUD 不占画面高度。
+    out property <length> stream-strip-height: 0px;
+
+    // 串流窗口深色悬浮 HUD 视觉变量（PPDesk 风格深色半透明胶囊）。
+    out property <color> hud-bg: rgba(30, 32, 36, 0.92);
+    out property <color> hud-panel-bg: #1E2024;
+    out property <color> hud-border: rgba(255, 255, 255, 0.14);
+    out property <color> hud-hover: rgba(255, 255, 255, 0.12);
+    out property <color> hud-active-bg: rgba(51, 112, 255, 0.30);
+    out property <color> hud-divider: rgba(255, 255, 255, 0.14);
+    out property <color> hud-text: #F2F4F8;
+    out property <color> hud-text-muted: #9DA6B5;
+    out property <color> hud-text-disabled: #5C6470;
+    out property <color> hud-danger-bg: #E5484D;
+    out property <color> hud-danger-hover: #CC393E;
+    out property <color> hud-direct: #4ADE80;
+    out property <color> hud-relay: #FBBF24;
+    out property <color> hud-poor: #F87171;
 
     // 设备页大卡片：壁纸的纯色占位（本计划不加载图片）。
     out property <color> wallpaper: #4C7BE5;
 
-    // 字体：Windows 上用雅黑。
+    // 字体：Windows 上正文用雅黑，等宽数字/ID/遥测用 Consolas。
     out property <string> font-family: "Microsoft YaHei UI";
+    out property <string> mono-font-family: "Consolas";
 }

@@ -167,10 +167,8 @@ fn wheel(ui: &StreamWindow, position: slint::LogicalPosition) {
 }
 
 // —— 控制中心的几何（control_center.slint 的常量，测试按它点行）——
-// 标题条高 40、菜单面板顶 44（条 + 4）、主列宽 240、右缘 12、行高 44；
-// 子列宽 280、与主列间距 8，顶边对齐展开的行（本表的行都在分隔线之上）。
-// STRIP_H 来自 ui.rs 的常量（见文件头部的 use）——不再有第三个 40。
-const MENU_Y: f32 = 44.0;
+// 菜单面板顶 54、主列宽 240、右缘 12、行高 44；子列宽 280、与主列间距 8。
+const MENU_Y: f32 = 54.0;
 const ROW_H: f32 = 44.0;
 const PANEL_W: f32 = 240.0;
 const SUB_W: f32 = 280.0;
@@ -213,9 +211,12 @@ fn set_items(ui: &StreamWindow) {
 fn pointer_and_wheel_events_become_input_events() {
     on_ui_thread(|| {
         let (ui, recorder, _capture) = capturing();
-        // 窗口化：标题条占了顶部 40px，采集面是条下面的 1920x1040。
+        // 全画面（STRIP_H = 0）：采集面占满 1920x1080。
         let centre = point(960.0, 540.0);
-        let (x, y) = (normalize(960.0, 1920.0), normalize(540.0 - STRIP_H, 1040.0));
+        let (x, y) = (
+            normalize(960.0, 1920.0),
+            normalize(540.0 - STRIP_H, 1080.0 - STRIP_H),
+        );
         move_to(&ui, centre);
         button(&ui, centre, slint::language::PointerEventButton::Left, true);
         button(
@@ -333,6 +334,7 @@ fn the_strip_comes_up_after_a_rest_on_the_top_edge_and_leaves_with_the_pointer()
         let seen = Arc::new(Seen::default());
         with_panel(&ui, PanelState::default(), Some(capture), &seen);
         ui.set_fullscreen(true);
+        ui.set_hud_pinned(false);
         assert!(!ui.get_toolbar_shown());
         move_to(&ui, point(960.0, 1.0));
         // At the edge the picture still gets its events: the remote cursor
@@ -347,8 +349,8 @@ fn the_strip_comes_up_after_a_rest_on_the_top_edge_and_leaves_with_the_pointer()
             ui.get_toolbar_shown(),
             "resting on the top edge did not show the strip"
         );
-        // Over the strip itself the picture gets no events, so it stays.
-        move_to(&ui, point(960.0, 14.0));
+        // Over the centered HUD capsule itself (y=10..46) the picture gets no events, so it stays.
+        move_to(&ui, point(960.0, 26.0));
         assert!(
             ui.get_toolbar_shown(),
             "the strip hid while the pointer was on it"
@@ -372,6 +374,7 @@ fn a_passing_touch_of_the_top_edge_does_not_raise_the_strip() {
         let seen = Arc::new(Seen::default());
         with_panel(&ui, PanelState::default(), Some(capture), &seen);
         ui.set_fullscreen(true);
+        ui.set_hud_pinned(false);
         move_to(&ui, point(960.0, 1.0));
         move_to(&ui, point(960.0, 60.0));
         wait_for_timers(TOOLBAR_DWELL);
@@ -391,6 +394,7 @@ fn the_dwell_does_not_raise_the_strip_while_a_modal_is_open() {
         let seen = Arc::new(Seen::default());
         with_panel(&ui, PanelState::default(), None, &seen);
         ui.set_fullscreen(true);
+        ui.set_hud_pinned(false);
         // Resting on the top edge when the About panel opens: the callback
         // finds the modal and stays silent.
         move_to(&ui, point(960.0, 1.0));
@@ -418,6 +422,16 @@ fn the_dwell_does_not_raise_the_strip_while_a_modal_is_open() {
             !ui.get_toolbar_shown(),
             "the strip rose under the pin alert"
         );
+        // Close-confirm modal also blocks top-edge HUD raise.
+        ui.set_pin_alert_text(String::new().into());
+        move_to(&ui, point(960.0, 540.0));
+        move_to(&ui, point(960.0, 1.0));
+        ui.set_close_confirm_shown(true);
+        wait_for_timers(TOOLBAR_DWELL);
+        assert!(
+            !ui.get_toolbar_shown(),
+            "the HUD rose under the close-confirm modal"
+        );
     });
 }
 
@@ -426,6 +440,7 @@ fn clicks_on_the_top_edge_reach_the_capture_too() {
     on_ui_thread(|| {
         let (ui, recorder, _capture) = capturing();
         ui.set_fullscreen(true);
+        ui.set_hud_pinned(false);
         let edge = point(480.0, 1.0);
         button(&ui, edge, slint::language::PointerEventButton::Left, true);
         button(&ui, edge, slint::language::PointerEventButton::Left, false);
@@ -570,13 +585,12 @@ fn the_about_dialog_stops_clicks_on_the_picture() {
             "a click went through the About dialog"
         );
         ui.set_about_shown(false);
-        // 窗口化时 y=10 在标题条里，采集面从条下面开始：挪到画面上。
         move_to(&ui, point(10.0, 100.0));
         assert_eq!(
             recorder.kinds(),
             [InputKind::MouseMove {
                 x: normalize(10.0, 1920.0),
-                y: normalize(60.0, 1040.0),
+                y: normalize(100.0 - STRIP_H, 1080.0 - STRIP_H),
             }]
         );
     });
@@ -656,23 +670,121 @@ fn the_text_entry_takes_the_focus_and_its_text_goes_to_the_capture() {
     });
 }
 
-/// 指针回到画面上，浮条跟着收起（与旧工具栏同一规矩：正在输入时不收，
-/// 收了焦点就没了——那半边与旧工具栏一样不单测）。
+/// 打开发送文字浮条时自动聚焦输入框（移鼠标经过画面不会瞬间消失），
+/// 点击画布或失焦后收起浮条。
 #[test]
-fn the_text_bar_hides_when_the_pointer_returns_to_the_picture() {
+fn the_text_bar_auto_focuses_and_hides_when_dismissed() {
     on_ui_thread(|| {
         let (ui, recorder, capture) = capturing();
         let seen = Arc::new(Seen::default());
         with_panel(&ui, PanelState::default(), Some(capture), &seen);
-        ui.set_text_shown(true);
+        // 真实交互入口：从控制中心 / 更多菜单触发 send-text。
+        ui.invoke_center_action("more".into(), "send-text".into());
+        flush(&ui);
+        assert!(ui.get_text_shown(), "send-text 动作没有打开 text-bar");
+        assert!(
+            ui.get_typing(),
+            "打开 text-shown 必须自动聚焦 text-input（防止移鼠标经过画面即消失）"
+        );
+        // 自动聚焦状态下把鼠标移过画面：浮条保持打开，不被误收起。
         move_to(&ui, point(960.0, 540.0));
-        assert!(!ui.get_text_shown(), "the text bar stayed over the picture");
+        assert!(
+            ui.get_text_shown(),
+            "自动聚焦的发送文字浮条在鼠标移过画面时不应消失"
+        );
+        // 点击画面空白处：收起浮条并清除聚焦。
+        button(
+            &ui,
+            point(960.0, 540.0),
+            slint::language::PointerEventButton::Left,
+            true,
+        );
+        button(
+            &ui,
+            point(960.0, 540.0),
+            slint::language::PointerEventButton::Left,
+            false,
+        );
+        flush(&ui);
+        assert!(!ui.get_text_shown(), "点击画布后发送文字浮条应收起");
+        assert!(!ui.get_typing(), "收起发送文字浮条后应退出 typing 态");
+        assert!(
+            recorder
+                .kinds()
+                .iter()
+                .any(|k| matches!(k, InputKind::ReleaseAll)),
+            "打开 text-shown 自动聚焦时应先发 ReleaseAll 抬起远端按键"
+        );
+    });
+}
+
+/// 回归（#12 / #15）：任一弹出层打开时 `is_overlay_active` 为真（挂起远端按键），
+/// `Esc` 优先按层级在本地关闭浮层；只读会话禁用相对鼠标与发送文字；
+/// `Capture::send_combo` 同步清理 `keys_down` 并记录回声抑制。
+#[test]
+fn popover_key_gating_escape_dismiss_readonly_leaves_and_combo_echo() {
+    on_ui_thread(|| {
+        let (ui, recorder, capture) = capturing();
+        let seen = Arc::new(Seen::default());
+        with_panel(&ui, PanelState::default(), Some(Rc::clone(&capture)), &seen);
+
+        assert!(!yq_app_desktop::stream_input::is_overlay_active(&ui));
+        ui.set_active_popover("more".into());
+        assert!(yq_app_desktop::stream_input::is_overlay_active(&ui));
+        assert!(yq_app_desktop::stream_input::dismiss_top_overlay_on_escape(
+            &ui
+        ));
+        assert_eq!(ui.get_active_popover().as_str(), "");
+        assert!(!yq_app_desktop::stream_input::is_overlay_active(&ui));
+
+        ui.set_center_shown(true);
+        assert!(yq_app_desktop::stream_input::is_overlay_active(&ui));
+        assert!(yq_app_desktop::stream_input::dismiss_top_overlay_on_escape(
+            &ui
+        ));
+        assert!(!ui.get_center_shown());
+
+        ui.set_close_confirm_shown(true);
+        assert!(yq_app_desktop::stream_input::is_overlay_active(&ui));
+        assert!(yq_app_desktop::stream_input::dismiss_top_overlay_on_escape(
+            &ui
+        ));
+        assert!(!ui.get_close_confirm_shown());
+
+        ui.set_pin_alert_text("身份告警".into());
+        assert!(yq_app_desktop::stream_input::is_overlay_active(&ui));
+        ui.set_pin_alert_text(Default::default());
+
+        // 只读会话禁用相对鼠标模式与发送文字叶。
+        ui.set_read_only(true);
+        let items = center_items(&ui);
+        let more = &items[4].children;
+        for idx in 0..more.row_count() {
+            let leaf = more.row_data(idx).unwrap();
+            if leaf.id.as_str() == "relative-mouse" || leaf.id.as_str() == "send-text" {
+                assert!(!leaf.enabled, "只读会话必须禁用 {} 叶子", leaf.id);
+            }
+        }
+
+        // send_combo 清理 keys_down 并记录 echo key_up。
+        recorder.0.lock().unwrap().clear();
+        let mut cap = capture.borrow_mut();
+        cap.key(0x1D, true, 1_000_000_000);
+        cap.send_combo(&[(0x1D, false), (0x2A, false)], 1_010_000_000);
+        let sent_after_combo = recorder.kinds().len();
+        // 5ms 内的同键 KeyUp 应被回声守卫吞掉，不会重复发出。
+        cap.key(0x1D, false, 1_015_000_000);
         assert_eq!(
-            recorder.kinds(),
-            [InputKind::MouseMove {
-                x: normalize(960.0, 1920.0),
-                y: normalize(500.0, 1040.0),
-            }]
+            recorder.kinds().len(),
+            sent_after_combo,
+            "send_combo 后的同键回声 KeyUp 必须被 echo guard 拦截"
+        );
+        // 之前按着的 0x1D 已被 send_combo 从 keys_down 移除：再次 KeyDown 不会被误当自动重复吞掉。
+        cap.key(0x1D, true, 1_050_000_000);
+        assert_eq!(
+            recorder.kinds().len(),
+            sent_after_combo + 1,
+            "send_combo 释放的键必须从 keys_down 移除"
         );
     });
 }
@@ -684,6 +796,7 @@ fn the_strip_leaves_with_the_pointer_in_a_read_only_session_too() {
         let seen = Arc::new(Seen::default());
         with_panel(&ui, PanelState::default(), Some(capture), &seen);
         ui.set_fullscreen(true);
+        ui.set_hud_pinned(false);
         ui.set_input_enabled(false);
         // The raise was never gated on the capture: the strip still calls
         // `top-edge(true)`, and after the dwell the strip is up.
@@ -755,45 +868,44 @@ fn relative_mode_sends_deltas_and_the_switch_respects_a_read_only_session() {
     });
 }
 
-/// 标题条画在窗口化模式（顶部点击到不了采集面），全屏下藏起来直到顶边
-/// 停留（toolbar-shown），再盖回画面上——条的画与藏用「它挡不挡事件」来
-/// 断言（PNG 的样子由快照测试盯着）。
+/// 悬浮深色胶囊 HUD 只占顶部居中区域（不遮挡远端顶角），居中胶囊接住点击与滚轮；
+/// 取消固定并隐藏后同一居中位置落回远端画面，顶边唤起后重新接住事件。
 #[test]
 fn the_strip_is_drawn_windowed_and_hidden_until_a_top_edge_rest_in_fullscreen() {
     on_ui_thread(|| {
         let (ui, recorder, _capture) = capturing();
-        // 窗口化：条占顶部，条上的按下与滚轮都到不了采集。
+        // 窗口化默认固定：顶部居中胶囊 (960, 26) 接住点击与滚轮，不漏到远端。
         button(
             &ui,
-            point(100.0, 20.0),
+            point(960.0, 26.0),
             slint::language::PointerEventButton::Left,
             true,
         );
         button(
             &ui,
-            point(100.0, 20.0),
+            point(960.0, 26.0),
             slint::language::PointerEventButton::Left,
             false,
         );
-        wheel(&ui, point(100.0, 20.0));
+        wheel(&ui, point(960.0, 26.0));
         assert!(
             recorder.kinds().is_empty(),
-            "a windowed click or wheel went through the strip"
+            "a click or wheel on the centered HUD went through to the remote canvas"
         );
-        // 条下面就是画面：第一行点得到。
+        // 远端左上角 (40, 20) 不被整行顶条遮挡：点击直接落到远端画布！
         button(
             &ui,
-            point(100.0, 41.0),
+            point(40.0, 20.0),
             slint::language::PointerEventButton::Left,
             true,
         );
         button(
             &ui,
-            point(100.0, 41.0),
+            point(40.0, 20.0),
             slint::language::PointerEventButton::Left,
             false,
         );
-        let (x, y) = (normalize(100.0, 1920.0), normalize(1.0, 1040.0));
+        let (x, y) = (normalize(40.0, 1920.0), normalize(20.0, 1080.0));
         assert_eq!(
             recorder.kinds(),
             [
@@ -812,23 +924,23 @@ fn the_strip_is_drawn_windowed_and_hidden_until_a_top_edge_rest_in_fullscreen() 
                 },
             ]
         );
-        // 全屏且条收起：画面占满窗口，同一位置落到画面上。（两轮点击之间
-        // 隔过回声窗：上一轮刚发过同键的 down/up，25 ms 内再来会被回声
-        // 卫兵当回声丢掉。）
+        // 全屏且 HUD 收起（未固定、toolbar_shown=false）：居中位置 (960, 26) 落回远端画布。
         ui.set_fullscreen(true);
-        move_to(&ui, point(960.0, 540.0)); // 先把指针挪离，别停在顶边触发条上
+        ui.set_hud_pinned(false);
+        ui.set_toolbar_shown(false);
+        move_to(&ui, point(500.0, 540.0));
         recorder.0.lock().unwrap().clear();
         std::thread::sleep(std::time::Duration::from_millis(30));
-        let (fx, fy) = (normalize(100.0, 1920.0), normalize(20.0, 1080.0));
+        let (fx, fy) = (normalize(960.0, 1920.0), normalize(26.0, 1080.0));
         button(
             &ui,
-            point(100.0, 20.0),
+            point(960.0, 26.0),
             slint::language::PointerEventButton::Left,
             true,
         );
         button(
             &ui,
-            point(100.0, 20.0),
+            point(960.0, 26.0),
             slint::language::PointerEventButton::Left,
             false,
         );
@@ -850,21 +962,21 @@ fn the_strip_is_drawn_windowed_and_hidden_until_a_top_edge_rest_in_fullscreen() 
                 },
             ]
         );
-        // 全屏且条盖回来（顶边停留之后的状态）：又挡住了。
+        // 全屏顶边唤起后（toolbar_shown=true）：居中胶囊再次挡住事件。
         ui.set_toolbar_shown(true);
         button(
             &ui,
-            point(100.0, 20.0),
+            point(960.0, 26.0),
             slint::language::PointerEventButton::Left,
             true,
         );
         button(
             &ui,
-            point(100.0, 20.0),
+            point(960.0, 26.0),
             slint::language::PointerEventButton::Left,
             false,
         );
-        wheel(&ui, point(100.0, 20.0));
+        wheel(&ui, point(960.0, 26.0));
         assert_eq!(
             recorder.kinds(),
             [
@@ -882,7 +994,7 @@ fn the_strip_is_drawn_windowed_and_hidden_until_a_top_edge_rest_in_fullscreen() 
                     y: fy
                 },
             ],
-            "the fullscreen strip let events through"
+            "the fullscreen HUD let events through"
         );
     });
 }
@@ -905,38 +1017,16 @@ fn the_picture_area_is_the_window_minus_the_strip() {
     });
 }
 
-/// 控制中心：点胶囊开、点外面收；收的动作本身也不能落到采集面。
+/// 悬浮 HUD 弹出面板（更多 / 快捷键）：打开后点外面收起，不漏点击或滚轮给远端画布。
 #[test]
 fn the_center_opens_on_the_pill_and_closes_on_an_outside_click() {
     on_ui_thread(|| {
         let (ui, recorder, _capture) = capturing();
         set_items(&ui);
-        assert!(!ui.get_center_shown());
-        // 沿标题条从右往左扫到胶囊（按钮宽度随字体走，扫描最稳）。
-        for x in (1600..1790).rev().step_by(5) {
-            button(
-                &ui,
-                point(x as f32, 20.0),
-                slint::language::PointerEventButton::Left,
-                true,
-            );
-            button(
-                &ui,
-                point(x as f32, 20.0),
-                slint::language::PointerEventButton::Left,
-                false,
-            );
-            if ui.get_center_shown() {
-                break;
-            }
-        }
-        assert!(ui.get_center_shown(), "the pill never opened the center");
-        // 条件元素（整层菜单）的重建要过一遍事件处理；真实的事件循环每轮
-        // 都做，这里手动做一次（与 move_to 里的放行同一件事）。
+        assert_eq!(ui.get_active_popover().as_str(), "");
+        ui.set_active_popover("more".into());
         flush(&ui);
-        // 点在菜单外面：收起，而且这一下点击不落到画面上。Slint 在松开一
-        // 个抓取的按下之后会补一个合成移动（悬停态刷新）；菜单已经收起，
-        // 这一条落在画面上是平台行为——除它之外不许有别的事件漏过去。
+        // 点在弹出面板外面：收起，且不漏按下/滚轮到远端画布。
         button(
             &ui,
             point(300.0, 500.0),
@@ -949,9 +1039,10 @@ fn the_center_opens_on_the_pill_and_closes_on_an_outside_click() {
             slint::language::PointerEventButton::Left,
             false,
         );
-        assert!(
-            !ui.get_center_shown(),
-            "an outside click did not close the center"
+        assert_eq!(
+            ui.get_active_popover().as_str(),
+            "",
+            "an outside click did not close the HUD popover"
         );
         assert_eq!(
             recorder.kinds(),
@@ -959,10 +1050,203 @@ fn the_center_opens_on_the_pill_and_closes_on_an_outside_click() {
                 x: normalize(300.0, 1920.0),
                 y: normalize(500.0 - STRIP_H, 1080.0 - STRIP_H),
             }],
-            "菜单开着时漏了按下或滚轮（只允许收起后那一条合成悬停移动）"
+            "弹出菜单开着时漏了按下或滚轮（只允许收起后那一条合成悬停移动）"
         );
-        // 收起时一并收子列。
-        assert_eq!(ui.get_center_open_id().as_str(), "");
+    });
+}
+
+/// 快捷键弹出菜单：发送组合键按序 KeyDown、逆序 KeyUp；只读模式下完全不发送。
+#[test]
+fn shortcut_popover_sends_keydown_in_order_and_keyup_in_reverse() {
+    on_ui_thread(|| {
+        let (ui, recorder, capture) = capturing();
+        let seen = Arc::new(Seen::default());
+        with_panel(
+            &ui,
+            PanelState {
+                control: true,
+                ..PanelState::default()
+            },
+            Some(capture),
+            &seen,
+        );
+        assert_eq!(
+            ui.get_shortcut_items().row_count(),
+            yq_core::panel::WINDOWS_SHORTCUTS.len()
+        );
+        ui.invoke_send_shortcut("ctrl-shift-esc".into());
+        assert_eq!(
+            recorder.kinds(),
+            [
+                InputKind::KeyDown {
+                    scan: 0x1D,
+                    extended: false
+                },
+                InputKind::KeyDown {
+                    scan: 0x2A,
+                    extended: false
+                },
+                InputKind::KeyDown {
+                    scan: 0x01,
+                    extended: false
+                },
+                InputKind::KeyUp {
+                    scan: 0x01,
+                    extended: false
+                },
+                InputKind::KeyUp {
+                    scan: 0x2A,
+                    extended: false
+                },
+                InputKind::KeyUp {
+                    scan: 0x1D,
+                    extended: false
+                },
+            ]
+        );
+        recorder.0.lock().unwrap().clear();
+        ui.invoke_send_shortcut("win-d".into());
+        assert_eq!(
+            recorder.kinds(),
+            [
+                InputKind::KeyDown {
+                    scan: 0x5B,
+                    extended: true
+                },
+                InputKind::KeyDown {
+                    scan: 0x20,
+                    extended: false
+                },
+                InputKind::KeyUp {
+                    scan: 0x20,
+                    extended: false
+                },
+                InputKind::KeyUp {
+                    scan: 0x5B,
+                    extended: true
+                },
+            ]
+        );
+        // 只读模式下禁用发送
+        recorder.0.lock().unwrap().clear();
+        ui.set_read_only(true);
+        ui.invoke_send_shortcut("win".into());
+        assert!(
+            recorder.kinds().is_empty(),
+            "read-only session must not send shortcut combos"
+        );
+    });
+}
+
+/// 折叠 `^` 收起为居中极简 `⌄` 标签并可点开恢复；取消固定后回画布自动隐藏。
+#[test]
+fn hud_collapse_and_unpin_behave_as_specified() {
+    on_ui_thread(|| {
+        let (ui, _recorder, capture) = capturing();
+        let seen = Arc::new(Seen::default());
+        with_panel(&ui, PanelState::default(), Some(capture), &seen);
+        // 1. 手动收起 -> 点居中极简 `⌄` 标签 (960, 14) 展开
+        ui.set_hud_collapsed(true);
+        flush(&ui);
+        button(
+            &ui,
+            point(960.0, 14.0),
+            slint::language::PointerEventButton::Left,
+            true,
+        );
+        button(
+            &ui,
+            point(960.0, 14.0),
+            slint::language::PointerEventButton::Left,
+            false,
+        );
+        assert!(!ui.get_hud_collapsed(), "点击 ⌄ 唤起标签没有展开 HUD");
+        assert!(ui.get_toolbar_shown(), "展开后 toolbar-shown 应为真");
+
+        // 2. 取消固定 -> 光标回到画布自动隐藏 -> 顶边停留重新唤起
+        ui.set_hud_pinned(false);
+        ui.set_toolbar_shown(true);
+        move_to(&ui, point(960.0, 540.0));
+        assert!(
+            !ui.get_toolbar_shown(),
+            "未固定时指针回到画布没有自动隐藏 HUD"
+        );
+        move_to(&ui, point(960.0, 1.0));
+        wait_for_timers(TOOLBAR_DWELL);
+        assert!(
+            ui.get_toolbar_shown(),
+            "未固定隐藏后顶边停留没有重新唤起 HUD"
+        );
+    });
+}
+
+/// 活跃会话点右上角 [✕] 弹出深色确认框；未连接直接关闭；确认框挡住画布点击。
+#[test]
+fn close_button_prompts_confirmation_only_when_connected() {
+    on_ui_thread(|| {
+        let (ui, recorder, _capture) = capturing();
+        let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let closed = Arc::clone(&closed);
+            ui.on_close_window(move || {
+                closed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+        // 右上角窗控胶囊的 [✕] 按钮中心：右缘 10、内边距 4、按钮宽 28 → x = 1920 - 10 - 4 - 14 = 1892, y = 28
+        let close_btn = point(1892.0, 28.0);
+        // 1. 未连接：直接调用 close-window，不弹窗
+        ui.set_connected(false);
+        button(
+            &ui,
+            close_btn,
+            slint::language::PointerEventButton::Left,
+            true,
+        );
+        button(
+            &ui,
+            close_btn,
+            slint::language::PointerEventButton::Left,
+            false,
+        );
+        assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!ui.get_close_confirm_shown());
+
+        // 2. 已连接：弹出关窗确认框，不直接关闭
+        ui.set_connected(true);
+        button(
+            &ui,
+            close_btn,
+            slint::language::PointerEventButton::Left,
+            true,
+        );
+        button(
+            &ui,
+            close_btn,
+            slint::language::PointerEventButton::Left,
+            false,
+        );
+        assert_eq!(
+            closed.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "活跃会话点 ✕ 不应直接关闭"
+        );
+        assert!(
+            ui.get_close_confirm_shown(),
+            "活跃会话点 ✕ 应弹出关窗确认弹窗"
+        );
+        flush(&ui);
+
+        // 弹窗期间画布点击被拦截
+        button(
+            &ui,
+            point(200.0, 200.0),
+            slint::language::PointerEventButton::Left,
+            true,
+        );
+        assert!(
+            recorder.kinds().is_empty(),
+            "关窗确认弹窗打开期间点击泄漏到了远端画布"
+        );
     });
 }
 
@@ -1072,7 +1356,7 @@ fn a_row_with_children_expands_and_center_action_carries_row_and_leaf_ids() {
             recorder.kinds()
                 == [InputKind::MouseMove {
                     x: normalize(1520.0, 1920.0),
-                    y: normalize(118.0 - STRIP_H, 1080.0 - STRIP_H),
+                    y: normalize(128.0 - STRIP_H, 1080.0 - STRIP_H),
                 }],
             "菜单开着时漏了按下或滚轮（只允许收起后那一条合成悬停移动）: {:?}",
             recorder.kinds()

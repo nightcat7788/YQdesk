@@ -1,24 +1,56 @@
-// 设置 › 常规：占位卡片。2A 在这个文件里补全自己的分组（开关、单选组），
-// 不必动设置页的其余部分。
+// 设置 › 常规：被控端提示条开关（远程输入 1.5s 内禁止关闭并给出提示）。
 import { Theme } from "theme.slint";
-import { Card } from "widgets.slint";
+import { Card, ToggleSwitch } from "widgets.slint";
 
 export component SettingsGeneral inherits Rectangle {
+    in property <bool> overlay-show: true;
+    in property <string> overlay-status;
+    callback overlay-show-changed(bool);
+
     background: transparent;
     VerticalLayout {
         padding: 24px;
+        spacing: 16px;
         Card {
             vertical-stretch: 0;
             VerticalLayout {
                 padding: Theme.card-pad;
-                alignment: center;
-                Text {
-                    text: "此分区在后续步骤补全";
-                    color: Theme.text-secondary;
-                    font-size: Theme.body-size;
-                    horizontal-alignment: center;
+                spacing: 14px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    VerticalLayout {
+                        spacing: 4px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: "被远程控制时显示顶部提示条";
+                            font-size: Theme.card-title-size;
+                            font-weight: 700;
+                            color: Theme.text-main;
+                        }
+                        Text {
+                            text: "开启后，他人远程控制本机时在屏幕顶部显示半透明状态提示条（接入前 3 秒始终强制提示）";
+                            font-size: Theme.body-size;
+                            color: Theme.text-secondary;
+                            wrap: word-wrap;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        ToggleSwitch {
+                            checked: root.overlay-show;
+                            enabled: true;
+                            toggled(next) => { root.overlay-show-changed(next); }
+                        }
+                    }
+                }
+                if root.overlay-status != "": Text {
+                    text: root.overlay-status;
+                    font-size: Theme.small-size;
+                    color: Theme.danger;
+                    wrap: word-wrap;
                 }
             }
         }
+        Rectangle { background: transparent; vertical-stretch: 1; }
     }
 }

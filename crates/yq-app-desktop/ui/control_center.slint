@@ -1,14 +1,11 @@
-// 控制中心（Task S2，参考 §4 的菜单）：列表由 Rust 供（controller.rs 的
-// center_items，2B/2C 往同一张表和同一个 id→动作的 match 里加行），这里只
-// 管画与点。白底圆角面板带阴影；一级行是图标加文字，有子项的行右侧是 ›，
-// 悬停或点击在左侧展开第二列（菜单贴着窗口右缘，参考里子列也开在左边）；
-// 勾选的叶有主色勾，说明是标签下的灰色小字，禁用灰、危险红。菜单（含子
-// 列）开着时，落在它上面的指针与滚轮都到不了采集面：接住层就地吃掉，点
-// 在菜单之外才收。
+// 串流窗口控制中心与深色悬浮 HUD 弹出菜单（显示器 / 声音 / 快捷键 / 更多）。
+// 所有菜单列表由 Rust 驱动，支持深色半透明胶囊 HUD 弹出面板以及保留兼容的
+// CenterMenu 两列菜单。菜单开着时，落在面板与透明接住层上的指针与滚轮全部
+// 就地吃掉，绝不泄漏到远端采集面。
+import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 
-// 一级行里的一列子项。checked 画主色勾；note 是标签下的灰色小字（空串不
-// 画）；enabled 为假灰字不可点；shortcut 在行尾灰字（空串不画）。
+// 一级行里的一列子项。
 export struct CenterLeaf {
     id: string,
     label: string,
@@ -18,11 +15,10 @@ export struct CenterLeaf {
     note: string,
 }
 
-// 一级行。icon 是画好的记号名（见 CenterIcon）；danger 用危险红；children
-// 非空才有 › 与子列。
+// 一级行。
 export struct CenterItem {
     id: string,
-    icon: string, // "display" | "quality" | "window" | "sound" | "security" | "peripherals" | "more" | "fullscreen" | "exit" | ""
+    icon: string,
     label: string,
     enabled: bool,
     danger: bool,
@@ -30,16 +26,21 @@ export struct CenterItem {
     children: [CenterLeaf],
 }
 
-// 控制中心的行图标：20×20，全部用基本图形画（参考 §1：不复制它的图）。
-// tint 跟行走：普通行主文字色、危险行危险红、禁用行占位灰；空串不画。
+// OS 快捷键弹出菜单的一行（由 yq_core::panel::WINDOWS_SHORTCUTS 驱动）。
+export struct ShortcutItem {
+    id: string,
+    label: string,
+    keys: string,
+}
+
+// 控制中心的行图标：20×20，用基本图形绘制。
 export component CenterIcon inherits Rectangle {
     in property <string> kind;
-    in property <color> tint: Theme.text-main;
+    in property <color> tint: Theme.hud-text;
     width: 20px;
     height: 20px;
     background: transparent;
 
-    // 显示屏：显示器加支架。
     if root.kind == "display": Path {
         width: 20px;
         height: 20px;
@@ -52,7 +53,6 @@ export component CenterIcon inherits Rectangle {
         stroke-line-cap: round;
         stroke-line-join: round;
     }
-    // 画质：相框里的山与太阳。
     if root.kind == "quality": Rectangle {
         width: 20px;
         height: 20px;
@@ -78,7 +78,6 @@ export component CenterIcon inherits Rectangle {
             background: root.tint;
         }
     }
-    // 窗口：一个方框。
     if root.kind == "window": Path {
         width: 20px;
         height: 20px;
@@ -90,7 +89,6 @@ export component CenterIcon inherits Rectangle {
         stroke-width: 1.5px;
         stroke-line-join: round;
     }
-    // 声音：喇叭加一条声波。
     if root.kind == "sound": Rectangle {
         width: 20px;
         height: 20px;
@@ -115,7 +113,6 @@ export component CenterIcon inherits Rectangle {
             stroke-line-cap: round;
         }
     }
-    // 安全：盾牌。
     if root.kind == "security": Path {
         width: 20px;
         height: 20px;
@@ -127,7 +124,6 @@ export component CenterIcon inherits Rectangle {
         stroke-width: 1.5px;
         stroke-line-join: round;
     }
-    // 外设：游戏手柄（两个圆头加两只键）。
     if root.kind == "peripherals": Rectangle {
         width: 20px;
         height: 20px;
@@ -146,7 +142,6 @@ export component CenterIcon inherits Rectangle {
         Rectangle { x: 5.5px; y: 8px; width: 2px; height: 2px; border-radius: 1px; background: root.tint; }
         Rectangle { x: 12.5px; y: 8px; width: 2px; height: 2px; border-radius: 1px; background: root.tint; }
     }
-    // 更多：四颗点的方格。
     if root.kind == "more": Rectangle {
         width: 20px;
         height: 20px;
@@ -156,7 +151,6 @@ export component CenterIcon inherits Rectangle {
         Rectangle { x: 3px; y: 11px; width: 6px; height: 6px; border-radius: 1.5px; background: root.tint; }
         Rectangle { x: 11px; y: 11px; width: 6px; height: 6px; border-radius: 1.5px; background: root.tint; }
     }
-    // 全屏：四角的括号。
     if root.kind == "fullscreen": Path {
         width: 20px;
         height: 20px;
@@ -169,7 +163,6 @@ export component CenterIcon inherits Rectangle {
         stroke-line-cap: round;
         stroke-line-join: round;
     }
-    // 退出：门框加向外的箭头。
     if root.kind == "exit": Path {
         width: 20px;
         height: 20px;
@@ -184,24 +177,87 @@ export component CenterIcon inherits Rectangle {
     }
 }
 
-// 控制中心的整层：全窗口的透明层（接住层在最底），面板在胶囊下方，子列
-// 开在主列左侧。几何与 headless 测试对齐（tests/ui_stream_headless.rs 的
-// 常量）：主列宽 240、右缘 12、行高 44、面板顶 = 标题条 + 4、面板上下
-// 内边距各 4；子列宽 280、与主列间距 8、顶边对齐展开的行（本表的展开行
-// 都在分组线之上，行的顶边 = 面板顶 + 4 + 行序 × 44；往下越过分组线的行
-// 要 2B/2C 自己复核这个近似）。
-export component CenterMenu inherits Rectangle {
+// 深色菜单里的一行叶子（复用于 HudPopover 的 显示器 / 声音 / 更多）。
+component DarkLeafRow inherits Rectangle {
+    in property <CenterLeaf> leaf;
+    in property <bool> row-enabled: true;
+    property <bool> is-enabled: root.row-enabled && root.leaf.enabled;
+    callback clicked();
+    height: root.leaf.note == "" ? 36px : 56px;
+    border-radius: 6px;
+    background: root.is-enabled && row-touch.has-hover ? Theme.hud-hover : transparent;
+
+    row-touch := TouchArea {
+        enabled: root.is-enabled;
+        mouse-cursor: root.is-enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+        Rectangle {
+            width: 14px;
+            height: parent.height;
+            if root.leaf.checked: Path {
+                width: 12px;
+                height: 12px;
+                x: 1px;
+                y: (parent.height - self.height) / 2;
+                viewbox-width: 14;
+                viewbox-height: 14;
+                commands: "M 2.5 7.5 L 6 11 L 11.5 3.5";
+                fill: transparent;
+                stroke: Theme.primary;
+                stroke-width: 2px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.leaf.label;
+                color: root.is-enabled ? Theme.hud-text : Theme.hud-text-disabled;
+                font-size: 13px;
+                overflow: elide;
+            }
+            if root.leaf.note != "": Text {
+                text: root.leaf.note;
+                color: Theme.hud-text-muted;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+        }
+        if root.leaf.shortcut != "": Text {
+            text: root.leaf.shortcut;
+            color: Theme.hud-text-muted;
+            font-family: Theme.mono-font-family;
+            font-size: 11px;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// 悬浮 HUD 下方的深色弹出面板：一次只开一个（"display" | "sound" | "shortcuts" | "more"）。
+export component HudPopover inherits Rectangle {
+    in property <string> kind;
     in property <[CenterItem]> items;
-    in-out property <string> open-id; // 展开子列的一级行 id；"" 全收起
-    callback action(string, string);  // (行 id, 叶 id 或 "")
-    callback close-requested();       // 点在菜单与子列之外
+    in property <[ShortcutItem]> shortcuts;
+    in property <bool> input-enabled: true;
+    in property <length> anchor-x: 0px;
+    callback action(string, string);
+    callback send-shortcut(string);
+    callback close-requested();
 
     width: 100%;
     height: 100%;
     background: transparent;
 
-    // 接住层：菜单之外的指针归它，点了就收；滚轮就地吃掉——漏给采集面
-    // 的话，翻菜单的滚轮会滚到远端。
+    // 透明接住层：点击外部收起，滚轮就地吃掉不漏给远端画面。
     TouchArea {
         width: 100%;
         height: 100%;
@@ -209,20 +265,231 @@ export component CenterMenu inherits Rectangle {
         scroll-event => { return accept; }
     }
 
-    // 主列。
+    pop := Rectangle {
+        property <length> max-h: max(80px, parent.height - 66px);
+        property <length> content-h: pop-col.preferred-height + 12px;
+        width: root.kind == "shortcuts" ? 248px : 264px;
+        height: min(self.content-h, self.max-h);
+        x: max(12px, min(root.anchor-x - self.width / 2, parent.width - self.width - 12px));
+        y: min(54px, max(8px, parent.height - self.height - 12px));
+        background: Theme.hud-panel-bg;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Theme.hud-border;
+        clip: true;
+        drop-shadow-blur: 16px;
+        drop-shadow-color: rgba(0, 0, 0, 0.45);
+        drop-shadow-offset-y: 6px;
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            scroll-event => { return accept; }
+        }
+
+        ScrollView {
+            width: 100%;
+            height: 100%;
+            content-width: self.width;
+            content-height: pop-col.preferred-height + 12px;
+
+        pop-col := VerticalLayout {
+            x: 6px;
+            y: 6px;
+            width: parent.width - 12px;
+            spacing: 2px;
+
+            // 显示器弹出面板
+            if root.kind == "display": VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: "切换远端显示器";
+                    color: Theme.hud-text-muted;
+                    font-size: 11px;
+                    height: 22px;
+                    vertical-alignment: center;
+                }
+                for item in root.items: VerticalLayout {
+                    if item.id == "display": VerticalLayout {
+                        spacing: 2px;
+                        if item.children.length == 0: Text {
+                            text: "仅检测到单一显示器";
+                            color: Theme.hud-text-disabled;
+                            font-size: 12px;
+                            height: 32px;
+                            vertical-alignment: center;
+                        }
+                        for leaf in item.children: DarkLeafRow {
+                            leaf: leaf;
+                            row-enabled: item.enabled;
+                            clicked => { root.action("display", leaf.id); }
+                        }
+                    }
+                }
+            }
+
+            // 声音弹出面板
+            if root.kind == "sound": VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: "远端声音";
+                    color: Theme.hud-text-muted;
+                    font-size: 11px;
+                    height: 22px;
+                    vertical-alignment: center;
+                }
+                for item in root.items: VerticalLayout {
+                    if item.id == "sound": VerticalLayout {
+                        spacing: 2px;
+                        for leaf in item.children: DarkLeafRow {
+                            leaf: leaf;
+                            row-enabled: item.enabled;
+                            clicked => { root.action("sound", leaf.id); }
+                        }
+                    }
+                }
+            }
+
+            // 快捷键弹出面板（发送到远端）
+            if root.kind == "shortcuts": VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: root.input-enabled ? "发送系统组合键到远端" : "只读模式：组合键不可用";
+                    color: Theme.hud-text-muted;
+                    font-size: 11px;
+                    height: 22px;
+                    vertical-alignment: center;
+                }
+                for sc in root.shortcuts: Rectangle {
+                    height: 34px;
+                    border-radius: 6px;
+                    background: root.input-enabled && sc-touch.has-hover ? Theme.hud-hover : transparent;
+
+                    sc-touch := TouchArea {
+                        enabled: root.input-enabled;
+                        mouse-cursor: root.input-enabled ? pointer : default;
+                        clicked => {
+                            root.send-shortcut(sc.id);
+                            root.close-requested();
+                        }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 8px;
+                        Text {
+                            text: sc.label;
+                            color: root.input-enabled ? Theme.hud-text : Theme.hud-text-disabled;
+                            font-size: 13px;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                        Rectangle {
+                            height: 20px;
+                            y: (parent.height - self.height) / 2;
+                            width: keys-txt.preferred-width + 10px;
+                            border-radius: 4px;
+                            background: rgba(255, 255, 255, 0.08);
+                            keys-txt := Text {
+                                text: sc.keys;
+                                color: root.input-enabled ? Theme.hud-text-muted : Theme.hud-text-disabled;
+                                font-family: Theme.mono-font-family;
+                                font-size: 11px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 更多弹出面板：相对鼠标 / 发送文字 / 统计面板 / 安全信任 / 关于
+            if root.kind == "more": VerticalLayout {
+                spacing: 2px;
+                for item in root.items: VerticalLayout {
+                    if item.id == "more": VerticalLayout {
+                        spacing: 2px;
+                        for leaf in item.children: VerticalLayout {
+                            if leaf.id == "relative-mouse" || leaf.id == "send-text" || leaf.id == "stats-panel": DarkLeafRow {
+                                leaf: leaf;
+                                row-enabled: item.enabled;
+                                clicked => {
+                                    root.action("more", leaf.id);
+                                    if (leaf.id == "send-text") {
+                                        root.close-requested();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Rectangle { height: 1px; background: Theme.hud-divider; }
+                for item in root.items: VerticalLayout {
+                    if item.id == "security": VerticalLayout {
+                        spacing: 2px;
+                        for leaf in item.children: DarkLeafRow {
+                            leaf: leaf;
+                            row-enabled: item.enabled;
+                            clicked => { root.action("security", leaf.id); }
+                        }
+                    }
+                }
+                Rectangle { height: 1px; background: Theme.hud-divider; }
+                for item in root.items: VerticalLayout {
+                    if item.id == "more": VerticalLayout {
+                        spacing: 2px;
+                        for leaf in item.children: VerticalLayout {
+                            if leaf.id == "about": DarkLeafRow {
+                                leaf: leaf;
+                                row-enabled: item.enabled;
+                                clicked => {
+                                    root.action("more", leaf.id);
+                                    root.close-requested();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        }
+    }
+}
+
+// 保留兼容的完整控制中心菜单（深色视觉对齐 HUD），供按 center-shown 打开时使用。
+export component CenterMenu inherits Rectangle {
+    in property <[CenterItem]> items;
+    in-out property <string> open-id;
+    callback action(string, string);
+    callback close-requested();
+
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    TouchArea {
+        width: 100%;
+        height: 100%;
+        clicked => { root.close-requested(); }
+        scroll-event => { return accept; }
+    }
+
     panel := Rectangle {
         x: parent.width - self.width - 12px;
-        y: Theme.stream-strip-height + 4px;
+        y: 54px;
         width: 240px;
         height: panel-col.preferred-height + 8px;
-        background: Theme.card-bg;
-        border-radius: Theme.card-radius;
+        background: Theme.hud-panel-bg;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Theme.hud-border;
         clip: true;
-        drop-shadow-blur: 12px;
-        drop-shadow-color: rgba(31, 35, 41, 0.18);
-        drop-shadow-offset-y: 2px;
+        drop-shadow-blur: 14px;
+        drop-shadow-color: rgba(0, 0, 0, 0.45);
+        drop-shadow-offset-y: 4px;
 
-        // 行间的滚轮挡板：行的 TouchArea 不收滚轮，拒到这里就地吃掉。
         TouchArea {
             width: 100%;
             height: 100%;
@@ -234,16 +501,14 @@ export component CenterMenu inherits Rectangle {
             width: 100%;
 
             for item[index] in root.items: VerticalLayout {
-                // 全屏行与退出行上面有一条分组线（参考截图的分组：普通行、
-                // 全屏、退出各一组）。
                 if item.id == "fullscreen" || item.id == "exit": Rectangle {
                     height: 1px;
-                    background: Theme.card-border;
+                    background: Theme.hud-divider;
                 }
 
                 Rectangle {
                     height: 44px;
-                    background: item.enabled && row-touch.has-hover ? Theme.hover-bg : transparent;
+                    background: item.enabled && row-touch.has-hover ? Theme.hud-hover : transparent;
 
                     row-touch := TouchArea {
                         enabled: item.enabled;
@@ -255,9 +520,6 @@ export component CenterMenu inherits Rectangle {
                                 root.action(item.id, "");
                             }
                         }
-                        // 悬停展开子列；悬到没有子项的行上把开着的子列收了
-                        // （一次只开一个）。移开不收：指针去子列的路上有条
-                        // 缝，收了就永远走不到子列里。
                         changed has-hover => {
                             if (self.has-hover) {
                                 root.open-id = item.children.length > 0 ? item.id : "";
@@ -277,23 +539,23 @@ export component CenterMenu inherits Rectangle {
                                 height: 20px;
                                 y: (parent.height - self.height) / 2;
                                 kind: item.icon;
-                                tint: !item.enabled ? Theme.text-placeholder
-                                    : item.danger ? Theme.danger : Theme.text-main;
+                                tint: !item.enabled ? Theme.hud-text-disabled
+                                    : item.danger ? Theme.danger : Theme.hud-text;
                             }
                         }
                         Text {
                             text: item.label;
-                            color: !item.enabled ? Theme.text-placeholder
-                                : item.danger ? Theme.danger : Theme.text-main;
-                            font-size: 16px;
+                            color: !item.enabled ? Theme.hud-text-disabled
+                                : item.danger ? Theme.danger : Theme.hud-text;
+                            font-size: 14px;
                             vertical-alignment: center;
                             overflow: elide;
                             horizontal-stretch: 1;
                         }
                         if item.shortcut != "": Text {
                             text: item.shortcut;
-                            color: Theme.text-secondary;
-                            font-size: 12px;
+                            color: Theme.hud-text-muted;
+                            font-size: 11px;
                             vertical-alignment: center;
                         }
                         if item.children.length > 0: Path {
@@ -304,7 +566,7 @@ export component CenterMenu inherits Rectangle {
                             viewbox-height: 12;
                             commands: "M 4.5 2.5 L 9 6 L 4.5 9.5";
                             fill: transparent;
-                            stroke: item.enabled ? Theme.text-secondary : Theme.text-placeholder;
+                            stroke: item.enabled ? Theme.hud-text-muted : Theme.hud-text-disabled;
                             stroke-width: 1.6px;
                             stroke-line-cap: round;
                             stroke-line-join: round;
@@ -315,24 +577,22 @@ export component CenterMenu inherits Rectangle {
         }
     }
 
-    // 子列：open-id 指向的行的第二列，开在主列左侧、行顶对齐；窗口底部放
-    // 不下就整体上移（贴底 8px）。for 的身子里不能直接是 if，包一层透明
-    // Rectangle（不接事件，挡不住底下的接住层）。
     for item[index] in root.items: Rectangle {
         background: transparent;
 
         if item.id == root.open-id && item.enabled && item.children.length > 0: Rectangle {
             x: panel.x - self.width - 8px;
-            y: max(Theme.stream-strip-height + 4px,
-                min(Theme.stream-strip-height + 4px + index * 44px, parent.height - self.height - 8px));
+            y: max(54px, min(54px + index * 44px, parent.height - self.height - 8px));
             width: 280px;
             height: sub-col.preferred-height + 8px;
-            background: Theme.card-bg;
-            border-radius: Theme.card-radius;
+            background: Theme.hud-panel-bg;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.hud-border;
             clip: true;
-            drop-shadow-blur: 12px;
-            drop-shadow-color: rgba(31, 35, 41, 0.18);
-            drop-shadow-offset-y: 2px;
+            drop-shadow-blur: 14px;
+            drop-shadow-color: rgba(0, 0, 0, 0.45);
+            drop-shadow-offset-y: 4px;
 
             TouchArea {
                 width: 100%;
@@ -345,11 +605,8 @@ export component CenterMenu inherits Rectangle {
                 width: 100%;
 
                 for leaf in item.children: Rectangle {
-                    // 行高固定：没说明的叶保持参考的 44px；带说明的叶按两行
-                    // 说明留高（本表的叶都没有 note，带说明的行是 2A 的，折
-                    // 行更多时要再来定）。行高不能去问布局的高（那是环）。
                     height: leaf.note == "" ? 44px : 72px;
-                    background: leaf.enabled && leaf-touch.has-hover ? Theme.hover-bg : transparent;
+                    background: leaf.enabled && leaf-touch.has-hover ? Theme.hud-hover : transparent;
 
                     leaf-touch := TouchArea {
                         enabled: leaf.enabled;
@@ -357,12 +614,10 @@ export component CenterMenu inherits Rectangle {
                         clicked => { root.action(item.id, leaf.id); }
                     }
 
-                    leaf-col := HorizontalLayout {
+                    HorizontalLayout {
                         padding-left: 12px;
                         padding-right: 10px;
                         spacing: 10px;
-                        // 勾选列：有勾画主色勾，没勾留空位（参考里勾与首行
-                        // 文字对齐；说明折行的行 2A 再细调）。
                         Rectangle {
                             width: 16px;
                             height: parent.height;
@@ -386,21 +641,21 @@ export component CenterMenu inherits Rectangle {
                             alignment: center;
                             Text {
                                 text: leaf.label;
-                                color: leaf.enabled ? Theme.text-main : Theme.text-placeholder;
-                                font-size: 16px;
+                                color: leaf.enabled ? Theme.hud-text : Theme.hud-text-disabled;
+                                font-size: 14px;
                                 overflow: elide;
                             }
                             if leaf.note != "": Text {
                                 text: leaf.note;
-                                color: Theme.text-secondary;
+                                color: Theme.hud-text-muted;
                                 font-size: 12px;
                                 wrap: word-wrap;
                             }
                         }
                         if leaf.shortcut != "": Text {
                             text: leaf.shortcut;
-                            color: Theme.text-secondary;
-                            font-size: 12px;
+                            color: Theme.hud-text-muted;
+                            font-size: 11px;
                             vertical-alignment: center;
                         }
                     }

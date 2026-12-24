@@ -5,6 +5,7 @@
 
 pub mod auth_ui;
 pub mod controlled;
+mod controlled_shell;
 pub mod controller;
 pub mod file_transfer;
 pub mod paths;

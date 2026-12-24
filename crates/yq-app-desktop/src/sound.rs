@@ -136,6 +136,12 @@ async fn sound_on(
         sound_notice(window, "对端不支持声音传输");
         return;
     }
+    // Drain stale broadcast backlog accumulated while idle (clipboard/display
+    // traffic) so we neither trip RecvError::Lagged nor read an old reply.
+    while matches!(
+        control.try_recv(),
+        Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+    ) {}
     let _ = sound_on_tx.send(true);
     refresh_center_rows(window);
     if let Err(error) = session
@@ -155,6 +161,9 @@ async fn sound_on(
                 }
                 Err(reason) => {
                     let _ = sound_on_tx.send(false);
+                    let _ = session
+                        .send_control(ControlMessage::AudioRequest { on: false })
+                        .await;
                     sound_notice(window, reason);
                 }
             }
@@ -298,20 +307,28 @@ async fn forward_glass_to_glass(
     mut swaps: tokio::sync::mpsc::UnboundedReceiver<watch::Receiver<ReceiverSnapshot>>,
     video_latency: watch::Sender<Option<u64>>,
 ) {
+    let mut snapshot_open = true;
     loop {
-        let glass_to_glass = snapshot.borrow_and_update().glass_to_glass_p50_ns;
-        if video_latency.send(glass_to_glass).is_err() {
-            return; // 声音接收端没了
+        if snapshot_open {
+            let glass_to_glass = snapshot.borrow_and_update().glass_to_glass_p50_ns;
+            if video_latency.send(glass_to_glass).is_err() {
+                return; // 声音接收端没了
+            }
         }
         tokio::select! {
             // 换手：新接收端的快照接管，回到循环顶喂它的现值。
             swapped = swaps.recv() => match swapped {
-                Some(new_snapshot) => snapshot = new_snapshot,
+                Some(new_snapshot) => {
+                    snapshot = new_snapshot;
+                    snapshot_open = true;
+                }
                 None => return, // swap 通道关了：会话在收尾
             },
-            changed = snapshot.changed() => {
+            // 换显示器时 drive_receiver 先拆旧接收端再建新接收端：旧快照关闭
+            // 不能退出搬运任务，暂停监听直到 swaps 送来新快照（或 swaps 关闭）。
+            changed = snapshot.changed(), if snapshot_open => {
                 if changed.is_err() {
-                    return; // 视频接收端没了
+                    snapshot_open = false;
                 }
             }
         }
@@ -395,5 +412,40 @@ mod tests {
             .await
             .expect("搬运任务没有退出")
             .expect("搬运任务 panic");
+    }
+
+    #[tokio::test]
+    async fn forwarder_survives_old_receiver_drop_before_new_snapshot_arrives() {
+        let snapshot = |ns: Option<u64>| ReceiverSnapshot {
+            glass_to_glass_p50_ns: ns,
+            ..ReceiverSnapshot::default()
+        };
+        let (first_tx, first_rx) = watch::channel(snapshot(Some(40_000_000)));
+        let (swap_tx, swap_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (latency_tx, mut latency_rx) = watch::channel(None);
+        let task = tokio::spawn(forward_glass_to_glass(first_rx, swap_rx, latency_tx));
+
+        latency_rx.changed().await.unwrap();
+        assert_eq!(*latency_rx.borrow_and_update(), Some(40_000_000));
+
+        // Simulate display switch: old receiver tears down BEFORE new one builds.
+        drop(first_tx);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let (second_tx, second_rx) = watch::channel(snapshot(Some(25_000_000)));
+        swap_tx
+            .send(second_rx)
+            .expect("forwarder must still be alive");
+        tokio::time::timeout(Duration::from_secs(1), latency_rx.changed())
+            .await
+            .expect("new snapshot must flow after old receiver dropped")
+            .unwrap();
+        assert_eq!(*latency_rx.borrow_and_update(), Some(25_000_000));
+
+        drop(second_tx);
+        drop(swap_tx);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

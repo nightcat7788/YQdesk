@@ -666,6 +666,22 @@ impl Capture {
         self.typing = was_typing;
     }
 
+    /// Sends a synthetic OS shortcut combo to the controlled side: every
+    /// `(scan, extended)` key is pressed in order (`KeyDown`) and then released
+    /// in reverse order (`KeyUp`). Removes released keys from `keys_down` and
+    /// records `note_key_up` on `echo` so same-machine echoes are suppressed.
+    pub fn send_combo(&mut self, keys: &[(u16, bool)], now: u64) {
+        for &(scan, extended) in keys {
+            self.emit(InputKind::KeyDown { scan, extended }, now);
+        }
+        for &(scan, extended) in keys.iter().rev() {
+            let key = (scan, extended);
+            self.keys_down.retain(|other| *other != key);
+            self.echo.note_key_up(key, now);
+            self.emit(InputKind::KeyUp { scan, extended }, now);
+        }
+    }
+
     fn push_text(&mut self, text: &str, now: u64) {
         for chunk in split_text(text) {
             self.emit(InputKind::Text(chunk), now);
@@ -780,6 +796,43 @@ fn ui_button(button: slint::language::PointerEventButton) -> UiButton {
     }
 }
 
+/// Whether any local popover or modal overlay is currently covering the stream
+/// window, suspending remote keyboard/IME forwarding.
+pub fn is_overlay_active(ui: &StreamWindow) -> bool {
+    !ui.get_active_popover().is_empty()
+        || ui.get_center_shown()
+        || !ui.get_pin_alert_text().is_empty()
+        || ui.get_about_shown()
+        || ui.get_close_confirm_shown()
+}
+
+/// Closes the topmost dismissible local overlay when `Esc` is pressed locally.
+/// Returns `true` if a local overlay or text bar was dismissed.
+pub fn dismiss_top_overlay_on_escape(ui: &StreamWindow) -> bool {
+    if ui.get_close_confirm_shown() {
+        ui.set_close_confirm_shown(false);
+        return true;
+    }
+    if ui.get_about_shown() {
+        ui.invoke_close_about();
+        return true;
+    }
+    if !ui.get_active_popover().is_empty() {
+        ui.set_active_popover(Default::default());
+        return true;
+    }
+    if ui.get_center_shown() {
+        ui.set_center_shown(false);
+        ui.set_center_open_id(Default::default());
+        return true;
+    }
+    if ui.get_text_shown() {
+        ui.set_text_shown(false);
+        return true;
+    }
+    false
+}
+
 /// Wires the stream window to a capture: Slint's pointer and wheel
 /// callbacks, winit's key, IME and focus events, and the injected-input
 /// filter. Runs on the UI thread, once the window exists.
@@ -818,15 +871,14 @@ pub fn attach(ui: &StreamWindow, capture: SharedCapture) {
     let window = ui.window();
     {
         let (capture, weak) = (Rc::clone(&capture), ui.as_weak());
+        let swallow_esc_up = std::cell::Cell::new(false);
         // The hook is one slot per window: this is the only registration.
         window.on_winit_window_event(move |_window, event: &WinitWindowEvent| {
-            // The About panel is a modal: keys and input-method events must
-            // not drive the remote machine while it is open. The hook only
-            // reads the window's property here; the state and its two
-            // transitions live on the capture, and `key`, `composition` and
-            // `commit_text` swallow everything while it is suspended.
-            let about_shown = weak.upgrade().is_some_and(|ui| ui.get_about_shown());
-            let mut capture = capture.borrow_mut();
+            // Any local popover or modal suspends remote keyboard/IME events:
+            // keys stay local and `Esc` dismisses the topmost local overlay.
+            let ui_now = weak.upgrade();
+            let modal_shown = ui_now.as_ref().is_some_and(is_overlay_active);
+            let mut cap = capture.borrow_mut();
             let now = yq_core::clock::monotonic_ns();
             match event {
                 WinitWindowEvent::KeyboardInput {
@@ -837,44 +889,63 @@ pub fn attach(ui: &StreamWindow, capture: SharedCapture) {
                     // winit 合成的按下/抬起（窗口得到或失去焦点时）不转发：失焦由下面的事件统一处理。
                     if !*is_synthetic && let Some(scan) = event.physical_key.to_scancode() {
                         let pressed = event.state == ElementState::Pressed;
-                        if about_shown {
-                            capture.about_opened(now);
+                        let is_esc = split_scancode(scan) == (0x01, false);
+                        if is_esc && !pressed && swallow_esc_up.replace(false) {
+                            return EventResult::Propagate;
+                        }
+                        if modal_shown {
+                            cap.about_opened(now);
                         } else {
-                            capture.about_closed();
+                            cap.about_closed();
+                        }
+                        if is_esc && pressed {
+                            drop(cap);
+                            if let Some(ui) = ui_now.as_ref()
+                                && dismiss_top_overlay_on_escape(ui)
+                            {
+                                swallow_esc_up.set(true);
+                                return EventResult::Propagate;
+                            }
+                            if modal_shown {
+                                swallow_esc_up.set(true);
+                                return EventResult::Propagate;
+                            }
+                            capture.borrow_mut().key(scan, pressed, now);
+                            return EventResult::Propagate;
                         }
                         // Ctrl+Alt+Shift+R 开关相对鼠标模式：R 自己不发出去。
-                        if pressed && capture.toggles_relative(scan) {
-                            drop(capture);
-                            if let Some(ui) = weak.upgrade()
+                        if !modal_shown && pressed && cap.toggles_relative(scan) {
+                            drop(cap);
+                            if let Some(ui) = ui_now.as_ref()
                                 && ui.get_input_enabled()
                             {
                                 ui.set_relative(!ui.get_relative());
                             }
                         } else {
-                            capture.key(scan, pressed, now);
+                            cap.key(scan, pressed, now);
                         }
                     }
                 }
                 WinitWindowEvent::Ime(Ime::Preedit(text, _)) => {
-                    if about_shown {
-                        capture.about_opened(now);
+                    if modal_shown {
+                        cap.about_opened(now);
                     } else {
-                        capture.about_closed();
+                        cap.about_closed();
                     }
-                    capture.composition(!text.is_empty())
+                    cap.composition(!text.is_empty())
                 }
                 WinitWindowEvent::Ime(Ime::Commit(text)) => {
-                    if about_shown {
-                        capture.about_opened(now);
+                    if modal_shown {
+                        cap.about_opened(now);
                     } else {
-                        capture.about_closed();
+                        cap.about_closed();
                     }
-                    capture.commit_text(text, now)
+                    cap.commit_text(text, now)
                 }
                 WinitWindowEvent::Focused(false) => {
-                    capture.focus_lost(now);
+                    cap.focus_lost(now);
                     // 光标得在别的程序里露面：相对模式随焦点一起结束。
-                    drop(capture);
+                    drop(cap);
                     if let Some(ui) = weak.upgrade()
                         && ui.get_relative()
                     {
@@ -1008,8 +1079,7 @@ fn finish_on_winit_window(window: &slint::Window) -> bool {
             let RawWindowHandle::Win32(h) = handle.as_raw() else {
                 return true;
             };
-            let hwnd = windows::Win32::Foundation::HWND(h.hwnd.get() as *mut core::ffi::c_void);
-            match InjectedInputFilter::install(hwnd) {
+            match InjectedInputFilter::install(h.hwnd.get()) {
                 Ok(filter) => {
                     FILTER.with(|slot| *slot.borrow_mut() = Some(filter));
                     true

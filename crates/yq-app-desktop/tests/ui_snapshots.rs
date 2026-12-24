@@ -16,34 +16,26 @@ use std::rc::Rc;
 
 use slint::{ComponentHandle as _, platform::software_renderer::MinimalSoftwareWindow};
 
-use yq_app_desktop::controller::center_items;
-// 标题条高度的断言区域取 ui.rs 的常量（与 Theme 的 token 由一条测试钉住），
-// 不再有第三处 40。
-use yq_app_desktop::ui::{DeviceItem, MainWindowHandle, STREAM_STRIP_HEIGHT_LOGICAL, StreamWindow};
+use yq_app_desktop::controller::{center_items, shortcut_items};
+use yq_app_desktop::ui::{DeviceItem, MainWindowHandle, RecentDeviceItem, StreamWindow};
 
 use snapshots::{
     HEIGHT, WIDTH, buffers_equal, count_color, count_color_in, last_window, on_ui_thread, render,
     save_png, snapshot_dir,
 };
 
-/// 标题条高度的整型形式（断言区域的像素界）。
-const STRIP_H: u32 = STREAM_STRIP_HEIGHT_LOGICAL as u32;
-
 /// 主题里的主色蓝（#3370FF）、窗口底色（#F5F6F8）、提示条底（#E8F3FF），
 /// 断言直接引用同一组值。
 const PRIMARY: (u8, u8, u8) = (0x33, 0x70, 0xFF);
 const WINDOW_BG: (u8, u8, u8) = (0xF5, 0xF6, 0xF8);
 const HINT_BG: (u8, u8, u8) = (0xE8, 0xF3, 0xFF);
-/// 串流窗口标题条（#F2F3F5）、胶囊底（#E5E6EB）、信号格绿（#34C724）。
-const STRIP_BG: (u8, u8, u8) = (0xF2, 0xF3, 0xF5);
-const PILL_BG: (u8, u8, u8) = (0xE5, 0xE6, 0xEB);
+/// 串流窗口深色 HUD 底色（#1E2024）、红色断开按钮（#E5484D）、在线绿（#34C724）。
+const HUD_DARK: (u8, u8, u8) = (0x1E, 0x20, 0x24);
+const HUD_DANGER: (u8, u8, u8) = (0xE5, 0x48, 0x4D);
 const ONLINE: (u8, u8, u8) = (0x34, 0xC7, 0x24);
 
-/// 票据行里二维码方块（96×96）的中心：方块会插在票据输入框（右缘约 x=717）
-/// 与「复制」按钮（左缘约 x=733）之间、行内垂直居中（行约 y=283..355，中心
-/// y≈319）。本计划从不画它，默认渲染里这 10×10 应全是票据行的底色
-/// （Theme.window-bg，断言依此盯住「默认不画方块」）。
-const QR_CENTRE: (u32, u32) = (725, 319);
+/// 票据行里二维码方块（96×96）的中心：默认不画方块，中心应全是票据行底色。
+const QR_CENTRE: (u32, u32) = (725, 336);
 
 /// 「允许他人远程协助」开关在画面上的位置（本设备卡片标题行的右端，
 /// 约 x=908..944、y=161..179）。区域约定同 count_color_in：(x0, x1, y0, y1)。
@@ -244,17 +236,22 @@ fn the_window_being_controlled_bar_is_a_fact_of_its_own() {
     });
 }
 
-/// 提示条要容得下 brief 指定的长句（按设备 ID 连接的说明）：一行放不下
-/// 就折行，不许省略号截断。短提示一行，长提示两行——提示条底色的像素
-/// 量说出条的高度。
+/// 提示条要容得下长句：一行放不下就折行，不许省略号截断；且「关闭自动识别」
+/// 链接仅在剪贴板自动识别提示（`set_autofill_hint`）时显示，普通连接错误不显示。
 #[test]
 fn the_hint_bar_wraps_the_long_hint() {
     on_ui_thread(|| {
         let (handle, window) = assist_window();
-        handle.set_assist_hint("已根据剪贴板自动填入连接票据".into());
+        handle.set_autofill_hint("已根据剪贴板自动填入连接票据".into());
         let short = render(&window);
+        // 剪贴板自动识别提示右侧应出现主色蓝「关闭自动识别」链接。
+        let autofill_link = count_color_in(&short, (840, 960, 490, 560), PRIMARY, 4);
+        assert!(
+            autofill_link > 20,
+            "剪贴板自动识别提示应显示「关闭自动识别」链接（蓝像素 {autofill_link} 个）"
+        );
         handle.set_assist_hint(
-            "按设备 ID 连接在第 2A 步提供：现在可以把对方的连接票据粘贴到“伙伴的设备ID”里。".into(),
+            "按设备 ID 连接需要自建目录服务器：请先在 设置 › 网络 中填入服务器地址与注册码，或者直接把对方的连接票据粘贴到“伙伴的设备ID”里。".into(),
         );
         let long = render(&window);
         save("assist-hint.png", &long);
@@ -263,6 +260,12 @@ fn the_hint_bar_wraps_the_long_hint() {
         assert!(
             long_bar > short_bar + 5000,
             "长提示没有折行（短提示 {short_bar} 个提示底像素，长提示 {long_bar} 个）"
+        );
+        // 普通连接错误提示不应显示「关闭自动识别」链接。
+        let error_link = count_color_in(&long, (840, 960, 490, 570), PRIMARY, 4);
+        assert_eq!(
+            error_link, 0,
+            "普通连接提示不应显示「关闭自动识别」链接（蓝像素 {error_link} 个）"
         );
     });
 }
@@ -416,19 +419,138 @@ fn the_window_background_fills_the_frame() {
     });
 }
 
-// —— 串流窗口（Task S2）：标题条、控制中心菜单。 ——
+/// 关闭「允许他人远程协助」时，本设备卡片主体柔化灰显（保持可读），顶部开关变灰。
+#[test]
+fn the_local_device_card_dims_when_allow_remote_is_false() {
+    on_ui_thread(|| {
+        let (handle, window) = assist_window();
+        let enabled = render(&window);
+        handle.set_allow_remote(false);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        slint::platform::update_timers_and_animations();
+        let disabled = render(&window);
+        save("assist-disabled.png", &disabled);
+        assert!(
+            !buffers_equal(&enabled, &disabled),
+            "关闭允许远程协助后卡片画面未变化"
+        );
+        // 卡片正文 ID 区（x=300..520, y=200..260）：启用时有深色字形，禁用时
+        // opacity: 0.5 柔化，深色（< 60）像素明显减少。
+        let dark_enabled = count_color_in(&enabled, (300, 520, 200, 260), (31, 35, 41), 25);
+        let dark_disabled = count_color_in(&disabled, (300, 520, 200, 260), (31, 35, 41), 25);
+        assert!(
+            dark_enabled > dark_disabled,
+            "关闭允许远程协助后本设备卡片主体没有柔化灰显（开 {dark_enabled}，关 {dark_disabled}）"
+        );
+    });
+}
 
-/// 一个 1000×700 的串流窗口，标题条的数据（信号、计时、统计）与控制中心
-/// 的列表都是样例值；控制中心的勾选位与接线后的会话一致（同步开着）。
+/// 最近连接卡片：空态不渲染占位噪音；填入 6 台（含超长名称）横向展示且不裁切。
+#[test]
+fn the_recent_devices_row_renders_up_to_six_and_hides_when_empty() {
+    on_ui_thread(|| {
+        let (handle, window) = assist_window();
+        let empty = render(&window);
+        let empty_white = count_color_in(&empty, (280, 970, 580, 690), (255, 255, 255), 2);
+        let recents = vec![
+            RecentDeviceItem {
+                id: "293874622".into(),
+                display_id: "293\u{2009}874\u{2009}622".into(),
+                name: "研发部超长名称工作站-Win11".into(),
+                platform: "windows".into(),
+                online: true,
+            },
+            RecentDeviceItem {
+                id: "518203944".into(),
+                display_id: "518\u{2009}203\u{2009}944".into(),
+                name: "设计台 Mac".into(),
+                platform: "macos".into(),
+                online: true,
+            },
+            RecentDeviceItem {
+                id: "774129005".into(),
+                display_id: "774\u{2009}129\u{2009}005".into(),
+                name: "测试机 Linux".into(),
+                platform: "linux".into(),
+                online: false,
+            },
+            RecentDeviceItem {
+                id: "881029384".into(),
+                display_id: "881\u{2009}029\u{2009}384".into(),
+                name: "家用台式机".into(),
+                platform: "windows".into(),
+                online: true,
+            },
+            RecentDeviceItem {
+                id: "662910483".into(),
+                display_id: "662\u{2009}910\u{2009}483".into(),
+                name: "财务笔记本".into(),
+                platform: "windows".into(),
+                online: true,
+            },
+            RecentDeviceItem {
+                id: "110293847".into(),
+                display_id: "110\u{2009}293\u{2009}847".into(),
+                name: "演示机".into(),
+                platform: "windows".into(),
+                online: true,
+            },
+        ];
+        handle.set_recent_devices(recents);
+        handle.set_footer_status("目录在线 · 端到端加密".into(), true);
+        let with_recents = render(&window);
+        save("assist-recent.png", &with_recents);
+        let filled_white = count_color_in(&with_recents, (280, 970, 580, 690), (255, 255, 255), 2);
+        assert!(
+            filled_white > empty_white + 5000,
+            "最近连接卡片没有在底部渲染（空 {empty_white}，有 {filled_white}）"
+        );
+        // 侧栏底部状态脚标（x=0..250, y=650..700）画出在线绿点。
+        let footer_dot = count_color_in(&with_recents, (0, 60, 650, 700), ONLINE, 4);
+        assert!(
+            footer_dot > 10,
+            "侧栏底部状态脚标没有画出在线绿点（{footer_dot} 个）"
+        );
+    });
+}
+
+/// 设置 › 常规：「被远程控制时显示顶部提示条」开关卡片渲染。
+#[test]
+fn the_general_settings_renders_overlay_toggle() {
+    on_ui_thread(|| {
+        let (handle, window) = assist_window();
+        handle.set_page("settings".into());
+        handle.set_settings_section("general".into());
+        handle.set_overlay_show(true);
+        let img = render(&window);
+        save("settings-general.png", &img);
+        let toggle = count_color_in(&img, (800, 980, 70, 200), PRIMARY, 4);
+        assert!(
+            toggle > 100,
+            "设置 › 常规没有渲染开启态的顶部提示条开关（蓝像素 {toggle} 个）"
+        );
+    });
+}
+
+// —— 串流窗口（PPDesk 风格深色居中悬浮胶囊 HUD、快捷键弹窗、关窗确认）——
+
 fn stream_window(fullscreen: bool) -> (StreamWindow, Rc<MinimalSoftwareWindow>) {
     let ui = StreamWindow::new().unwrap();
     ui.window()
         .set_size(slint::PhysicalSize::new(WIDTH, HEIGHT));
+    ui.set_connected(true);
+    ui.set_peer_label("公司电脑".into());
     ui.set_signal("good".into());
     ui.set_session_time("00:02:01".into());
-    ui.set_stats("60 fps  g2g 12.0 ms  seq 42".into());
+    ui.set_hud_telemetry("18 ms · 6.2 Mbps · 1080p · 60 fps · 直连".into());
+    ui.set_hud_relay(false);
+    ui.set_file_transfer_enabled(true);
     ui.set_fullscreen(fullscreen);
+    ui.set_hud_pinned(!fullscreen);
     ui.set_clipboard_on(true);
+    ui.set_shortcut_items(slint::ModelRc::from(std::rc::Rc::new(
+        slint::VecModel::from(shortcut_items()),
+    )));
     ui.set_center_items(slint::ModelRc::from(std::rc::Rc::new(
         slint::VecModel::from(center_items(&ui)),
     )));
@@ -438,86 +560,141 @@ fn stream_window(fullscreen: bool) -> (StreamWindow, Rc<MinimalSoftwareWindow>) 
     (ui, window)
 }
 
-/// 窗口化：标题条常驻（信号格、计时、胶囊、窗口按钮），画面占其余部分；
-/// 全屏：条先藏（顶边停留前）再盖回来（toolbar-shown）。条的有无用条底色
-/// 的像素量断言，样子由 PNG 给控制器看。
+/// 串流窗口：全画面（左上角不被遮挡）+ 居中深色悬浮胶囊 HUD + 右上角极简深色窗控；
+/// 收起态仅留顶边居中极简 `⌄` 唤起标签；全屏默认纯画面，顶边唤起后悬出 HUD。
 #[test]
-fn the_stream_strip_is_drawn_windowed_and_overlays_fullscreen() {
+fn the_stream_hud_renders_dark_centered_capsule_and_collapsed_pill() {
     on_ui_thread(|| {
         let (ui, window) = stream_window(false);
         let image = render(&window);
-        save("stream-windowed.png", &image);
-        // 顶部 40px 是标题条：条底色成片；信号格是绿的；胶囊在按钮左边。
-        let strip = count_color_in(&image, (0, WIDTH, 0, STRIP_H), STRIP_BG, 2);
+        save("stream-hud-windowed.png", &image);
+
+        // 左上角 (0..60, 0..45) 是纯画面黑底，不被任何浅色整行顶条遮挡。
+        let top_left_black = count_color_in(&image, (0, 60, 0, 45), (0, 0, 0), 2);
         assert!(
-            strip > (WIDTH * 30) as usize,
-            "窗口化没有画出标题条（顶部条底色 {strip} 个）"
+            top_left_black > 2500,
+            "左上角远端画布被遮挡了（黑像素 {top_left_black} 个）"
         );
-        let bars = count_color_in(&image, (0, 80, 0, STRIP_H), ONLINE, 2);
-        assert!(bars > 20, "信号格没有画出来（绿像素 {bars} 个）");
-        let pill = count_color_in(&image, (550, WIDTH, 0, STRIP_H), PILL_BG, 2);
-        assert!(pill > 500, "控制中心胶囊没有画出（胶囊底色 {pill} 个）");
-        // 条下面是画面（没有帧时是黑底）：按 40px 分界，画面区域成片黑。
-        let picture = count_color_in(&image, (0, WIDTH, STRIP_H + 1, HEIGHT), (0, 0, 0), 2);
+        // 顶部居中深色半透明胶囊 HUD（y=10..46）：有深色底、在线绿点、红色断开胶囊。
+        let hud_dark = count_color_in(&image, (100, 880, 10, 46), HUD_DARK, 8);
         assert!(
-            picture > (WIDTH * 600) as usize,
-            "画面区域没有占到条以下的部分（黑像素 {picture} 个）"
+            hud_dark > 8000,
+            "居中深色胶囊 HUD 没有画出来（深色像素 {hud_dark} 个）"
+        );
+        let hud_dot = count_color_in(&image, (80, 260, 10, 46), ONLINE, 6);
+        assert!(
+            hud_dot > 20,
+            "HUD 在线绿点没有画出来（绿像素 {hud_dot} 个）"
+        );
+        let hud_red = count_color_in(&image, (600, 880, 10, 46), HUD_DANGER, 10);
+        assert!(
+            hud_red > 200,
+            "HUD 红色「断开」胶囊没有画出来（红像素 {hud_red} 个）"
+        );
+        // 右上角极简深色窗控胶囊 [—][□][✕]（x=890..992, y=12..44）。
+        let win_ctrl = count_color_in(&image, (890, 992, 12, 44), HUD_DARK, 8);
+        assert!(
+            win_ctrl > 1000,
+            "窗口化右上角极简深色窗控胶囊没有画出来（深色像素 {win_ctrl} 个）"
         );
 
-        // 全屏且条收起：顶部没有条底色——画面顶到窗口顶。
-        ui.set_fullscreen(true);
-        let hidden = render(&window);
-        let gone = count_color_in(&hidden, (0, WIDTH, 0, STRIP_H), STRIP_BG, 2);
+        // 收起态：完整胶囊消失，仅留顶边居中极简 `⌄` 唤起标签。
+        ui.set_hud_collapsed(true);
+        let collapsed = render(&window);
+        save("stream-hud-collapsed.png", &collapsed);
+        let collapsed_left = count_color_in(&collapsed, (120, 420, 10, 46), HUD_DARK, 8);
         assert!(
-            gone < 100,
-            "全屏下标题条没有随 toolbar-shown 收起（条底色 {gone} 个）"
+            collapsed_left < 50,
+            "收起态左侧仍残留完整胶囊（{collapsed_left} 个深色像素）"
         );
-        // 顶边停留之后（toolbar-shown=true）：条盖回画面上，画面还在下面。
-        ui.set_toolbar_shown(true);
-        let shown = render(&window);
-        save("stream-fullscreen-strip.png", &shown);
-        let back = count_color_in(&shown, (0, WIDTH, 0, STRIP_H), STRIP_BG, 2);
+        let collapsed_tab = count_color_in(&collapsed, (468, 532, 4, 24), HUD_DARK, 8);
         assert!(
-            back > (WIDTH * 30) as usize,
-            "全屏下条没有盖回来（顶部条底色 {back} 个）"
+            collapsed_tab > 400,
+            "收起态顶边居中唤起标签没有画出来（{collapsed_tab} 个深色像素）"
+        );
+
+        // 全屏且未唤起：纯画面，顶部既无 HUD 也无窗控胶囊。
+        ui.set_hud_collapsed(false);
+        ui.set_fullscreen(true);
+        ui.set_hud_pinned(false);
+        ui.set_toolbar_shown(false);
+        let fs_clean = render(&window);
+        let fs_top_black = count_color_in(&fs_clean, (0, WIDTH, 0, 50), (0, 0, 0), 2);
+        assert!(
+            fs_top_black > (WIDTH * 49) as usize,
+            "全屏默认态顶部应纯画面（黑像素 {fs_top_black} 个）"
+        );
+
+        // 全屏顶边唤起（toolbar_shown = true）：悬出深色胶囊 HUD，且无右上角窗控胶囊。
+        ui.set_toolbar_shown(true);
+        let fs_shown = render(&window);
+        save("stream-hud-fullscreen.png", &fs_shown);
+        let fs_hud = count_color_in(&fs_shown, (100, 900, 10, 46), HUD_DARK, 8);
+        assert!(
+            fs_hud > 8000,
+            "全屏唤起后深色胶囊 HUD 没有画出来（{fs_hud} 个）"
+        );
+        let fs_corner = count_color_in(&fs_shown, (920, 995, 10, 46), (0, 0, 0), 2);
+        assert!(
+            fs_corner > 2400,
+            "全屏下不应绘制右上角窗控胶囊（黑像素 {fs_corner} 个）"
         );
     });
 }
 
-/// 控制中心开着（更多已展开）：白色圆角面板在胶囊下方，子列在主列左侧，
-/// 勾选的叶有主色勾（剪贴板同步默认开）；收起后画面回到没有菜单的样子。
-/// 2C 在「窗口」之后加了「声音」行、2A 的 Task 11 在「窗口」与「更多」之间
-/// 加了「安全」行：更多从第 2 行挪到第 4 行（行序 × 44px），子列与勾的断言
-/// 区域随这两次行列变化整体下移 88px——本测试的既有断言原样保留，只有
-/// 区域坐标随行列变化有意的挪动。
+/// 快捷键弹出菜单、更多弹出菜单与活跃会话关窗确认深色弹窗渲染断言。
 #[test]
-fn the_center_menu_opens_under_the_pill_with_a_check() {
+fn the_stream_popovers_and_close_confirm_render_in_dark_theme() {
     on_ui_thread(|| {
         let (ui, window) = stream_window(false);
-        ui.set_center_shown(true);
-        ui.set_center_open_id("more".into());
-        let image = render(&window);
-        save("stream-menu-open.png", &image);
-        // 主列（宽 240，右缘 12 → x 748..988；声音行与安全行都插进来后
-        // 七行高约 318 → y 44..362）：白底成片。主列向下长了两行，面板
-        // 顶没动，所以这块计数区域原样保留。
-        let panel = count_color_in(&image, (752, 984, 48, 270), (255, 255, 255), 2);
+
+        // 1. 快捷键弹出菜单（⌨ ▾）
+        ui.set_active_popover("shortcuts".into());
+        let sc_img = render(&window);
+        save("stream-shortcuts-popover.png", &sc_img);
+        let sc_panel = count_color_in(&sc_img, (320, 680, 54, 360), HUD_DARK, 6);
         assert!(
-            panel > 15000,
-            "控制中心主列没有画在胶囊下方（面板白 {panel} 个）"
+            sc_panel > 20000,
+            "快捷键深色弹出面板没有画出来（深色像素 {sc_panel} 个）"
         );
-        // 子列（宽 280，主列左 8 → x 460..740，更多行顶边对齐；声音行与
-        // 安全行都插进来后更多在 index 4 → y 224..452）。
-        let sub = count_color_in(&image, (464, 736, 228, 448), (255, 255, 255), 2);
-        assert!(sub > 15000, "更多子列没有展开（子列白 {sub} 个）");
-        // 第 0 叶（剪贴板同步，勾选）左边的勾是主色蓝：x 472..486、叶内
-        // y 228..272 的勾在中心线附近。
-        let check = count_color_in(&image, (470, 492, 239, 261), PRIMARY, 2);
-        assert!(check > 8, "勾选叶没有画主色勾（蓝 {check} 个）");
-        // 收起：画面与没开菜单时不同。
-        ui.set_center_shown(false);
-        ui.set_center_open_id(String::new().into());
-        let closed = render(&window);
-        assert!(!buffers_equal(&image, &closed), "菜单收起没有改变画面");
+
+        // 2. 更多弹出菜单（更多 ▾，含信任/相对鼠标/统计面板等勾选）
+        ui.set_stats_shown(true);
+        ui.set_panel_text("路径  直连\n往返  18.0 ms\n帧率  60.0 fps".into());
+        ui.set_security_trusted(true);
+        ui.set_security_note("ab12cd34…ef78 · 身份已固定".into());
+        ui.set_center_items(slint::ModelRc::from(std::rc::Rc::new(
+            slint::VecModel::from(center_items(&ui)),
+        )));
+        ui.set_active_popover("more".into());
+        let more_img = render(&window);
+        save("stream-more-popover.png", &more_img);
+        let more_panel = count_color_in(&more_img, (320, 680, 54, 340), HUD_DARK, 6);
+        assert!(
+            more_panel > 15000,
+            "更多深色弹出面板没有画出来（深色像素 {more_panel} 个）"
+        );
+        let check_blue = count_color_in(&more_img, (340, 640, 54, 340), PRIMARY, 6);
+        assert!(
+            check_blue > 8,
+            "更多弹出面板的勾选项没有画出主色勾（蓝像素 {check_blue} 个）"
+        );
+
+        // 3. 活跃会话关窗确认深色模态弹窗
+        ui.set_active_popover(String::new().into());
+        ui.set_stats_shown(false);
+        ui.set_close_confirm_shown(true);
+        let confirm_img = render(&window);
+        save("stream-close-confirm.png", &confirm_img);
+        let modal_card = count_color_in(&confirm_img, (320, 680, 260, 440), HUD_DARK, 6);
+        assert!(
+            modal_card > 15000,
+            "关窗确认深色弹窗没有居中画出来（深色像素 {modal_card} 个）"
+        );
+        let modal_danger = count_color_in(&confirm_img, (480, 670, 340, 430), HUD_DANGER, 10);
+        assert!(
+            modal_danger > 1000,
+            "关窗确认弹窗缺少红色「断开并关闭」按钮（红像素 {modal_danger} 个）"
+        );
     });
 }

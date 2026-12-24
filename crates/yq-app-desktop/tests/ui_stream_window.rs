@@ -9,7 +9,6 @@ use yq_app_desktop::ui::StreamWindowHandle;
 #[ignore = "需要桌面会话和显卡"]
 fn stream_window_handle_creates_and_setters_do_not_panic() {
     let handle = StreamWindowHandle::new().unwrap();
-    handle.set_stats("0 fps  0 kbps".into());
     handle.set_status("连接中…".into());
     handle.set_physical_size(1280, 720);
     let _component = handle.component();

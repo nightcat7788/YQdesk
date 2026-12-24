@@ -79,6 +79,7 @@ fn save_security_from_window(window: &MainWindowHandle) {
         },
         None => return,
     };
+    window.set_auth_summary(settings_ui::format_auth_summary(&security));
     match crate::paths::data_dir() {
         Ok(dir) => {
             let result = (|| -> Result<(), AppError> {
@@ -166,7 +167,16 @@ where
 /// （评审 S-T11-1）：Argon2id 不在界面线程上跑。
 #[doc(hidden)]
 pub fn register_settings_callbacks(window: &MainWindowHandle, runtime: &tokio::runtime::Handle) {
+    register_settings_callbacks_with_reload(window, runtime, None);
+}
+
+pub(crate) fn register_settings_callbacks_with_reload(
+    window: &MainWindowHandle,
+    runtime: &tokio::runtime::Handle,
+    presence_reload: Option<tokio::sync::watch::Sender<u64>>,
+) {
     let alias_window = window.clone();
+    let alias_reload = presence_reload.clone();
     window.on_save_alias(move || {
         if let Some(ui) = alias_window.component().upgrade() {
             let alias = ui.get_machine_alias().to_string();
@@ -175,6 +185,8 @@ pub fn register_settings_callbacks(window: &MainWindowHandle, runtime: &tokio::r
                     Ok(store) => {
                         if let Err(error) = settings_ui::save_alias(&store, &alias) {
                             tracing::warn!(error = %error, "别名没有保存");
+                        } else if let Some(tx) = &alias_reload {
+                            tx.send_modify(|n| *n = n.wrapping_add(1));
                         }
                     }
                     Err(error) => tracing::warn!(error = %error, "设置存储打不开，别名没有保存"),
@@ -184,6 +196,7 @@ pub fn register_settings_callbacks(window: &MainWindowHandle, runtime: &tokio::r
         }
     });
     let network_window = window.clone();
+    let network_reload = presence_reload;
     window.on_save_network(move || {
         if let Some(ui) = network_window.component().upgrade() {
             let server_url = ui.get_server_url().to_string();
@@ -197,6 +210,8 @@ pub fn register_settings_callbacks(window: &MainWindowHandle, runtime: &tokio::r
                             settings_ui::save_network(&store, &server_url, &registration_code)
                         {
                             tracing::warn!(error = %error, "网络设置没有保存");
+                        } else if let Some(tx) = &network_reload {
+                            tx.send_modify(|n| *n = n.wrapping_add(1));
                         }
                     }
                     Err(error) => {

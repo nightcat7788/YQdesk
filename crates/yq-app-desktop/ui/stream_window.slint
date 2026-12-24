@@ -1,65 +1,191 @@
-// 主控端串流窗口（Task S2 起的外壳形态，参考 §4）：无边框窗口，顶部一条
-// 浅色标题条——左边信号格（连接质量）和会话计时，右边「控制中心」胶囊和
-// 最小化、最大化、关闭；条下面是画面。窗口化时条常驻、画面占其余部分；
-// 全屏时条藏起来，指针在顶边停一会儿再盖回来，回到画面就收（停留的计时
-// 在 Rust，stream_panel.rs）。控制中心是数据驱动的菜单：列表由 Rust 供
-// （controller.rs 的 center_items），点条目把 (行 id, 叶 id) 交回 Rust。
-// 画面上还保留：右上角一行紧凑统计、可选的统计面板、提示条、只读标记、
-// 发送文字的浮条（旧工具栏的文字框搬到这里）、关于和公钥告警。
+// 主控端串流窗口：全画面（y: 0, height: 100%）+ 顶部居中深色半透明悬浮胶囊 HUD +
+// 窗口化右上角极简深色窗控胶囊 [—][□][✕] + 快捷键弹出菜单 + 活跃会话关窗确认弹窗。
 import { Button } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { TitleBarButton, SignalMark } from "widgets.slint";
-import { CenterItem, CenterMenu } from "control_center.slint";
-// 把 Theme 再导出进本文件的生成 API：标题条的高度在 Rust 那边有一个常量
-// （ui.rs 的 STREAM_STRIP_HEIGHT_LOGICAL，set_physical_size 要用它给窗口
-// 加高一条），测试靠读回编译后的 token 钉住两处一致。只从本文件导出——
-// 主窗口的生成代码与它一起 include 进 src/ui.rs，两边都导出会撞名。
-export { Theme }
+import { CenterItem, CenterMenu, HudPopover, ShortcutItem } from "control_center.slint";
+
+// 导出 Theme 与 ShortcutItem 给 Rust 生成 API（Theme.stream-strip-height 与
+// ui.rs 的 STREAM_STRIP_HEIGHT_LOGICAL 由测试钉住一致）。
+export { Theme, ShortcutItem }
+
+// 胶囊内高频 1-click 按钮（支持自定义矢量图标、下拉箭头、激活态与禁用态）。
+component HudButton inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> keyboard-icon: false;
+    in property <bool> dropdown: false;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    property <color> fg: !root.enabled ? Theme.hud-text-disabled
+        : root.active ? #93C5FD : Theme.hud-text;
+
+    height: 26px;
+    width: inner.preferred-width + 12px;
+    border-radius: 13px;
+    horizontal-stretch: 0;
+    background: !root.enabled ? transparent
+        : root.active ? Theme.hud-active-bg
+        : touch.has-hover ? Theme.hud-hover : transparent;
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+
+    inner := HorizontalLayout {
+        spacing: 4px;
+        alignment: center;
+        if root.keyboard-icon: Rectangle {
+            width: 15px;
+            height: 11px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 2px;
+            border-width: 1.2px;
+            border-color: root.fg;
+            background: transparent;
+            Rectangle { x: 2.5px; y: 2.5px; width: 2px; height: 2px; background: root.fg; }
+            Rectangle { x: 6px; y: 2.5px; width: 2px; height: 2px; background: root.fg; }
+            Rectangle { x: 9.5px; y: 2.5px; width: 2px; height: 2px; background: root.fg; }
+            Rectangle { x: 3.5px; y: 6.5px; width: 8px; height: 1.8px; border-radius: 0.9px; background: root.fg; }
+        }
+        if root.label != "": Text {
+            text: root.label;
+            color: root.fg;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+        if root.dropdown: Path {
+            width: 7px;
+            height: 5px;
+            y: (parent.height - self.height) / 2 + 0.5px;
+            viewbox-width: 8;
+            viewbox-height: 5;
+            commands: "M 1 1 L 4 4 L 7 1";
+            fill: transparent;
+            stroke: root.fg;
+            stroke-width: 1.3px;
+            stroke-line-cap: round;
+            stroke-line-join: round;
+        }
+    }
+}
+
+// 窗口化右上角极简深色窗控按钮（最小化 / 最大化 / 关闭）。
+component DarkWinButton inherits Rectangle {
+    in property <string> icon; // "minimize" | "maximize" | "close"
+    callback clicked();
+
+    width: 28px;
+    height: 24px;
+    border-radius: 12px;
+    horizontal-stretch: 0;
+    background: touch.has-hover
+        ? (root.icon == "close" ? Theme.hud-danger-bg : Theme.hud-hover)
+        : transparent;
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    if root.icon == "minimize": Path {
+        width: 12px;
+        height: 12px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        commands: "M 2.5 6 L 9.5 6";
+        fill: transparent;
+        stroke: Theme.hud-text;
+        stroke-width: 1.4px;
+        stroke-line-cap: round;
+    }
+    if root.icon == "maximize": Path {
+        width: 12px;
+        height: 12px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        commands: "M 3 3 L 9 3 L 9 9 L 3 9 Z";
+        fill: transparent;
+        stroke: Theme.hud-text;
+        stroke-width: 1.3px;
+        stroke-line-join: round;
+    }
+    if root.icon == "close": Path {
+        width: 12px;
+        height: 12px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        commands: "M 3 3 L 9 9 M 9 3 L 3 9";
+        fill: transparent;
+        stroke: touch.has-hover ? white : Theme.hud-text;
+        stroke-width: 1.4px;
+        stroke-line-cap: round;
+    }
+}
 
 export component StreamWindow inherits Window {
     title: "YQdesk";
-    // 无边框：标题条自己画（参考 §4）。窗口按钮的接线在 controller.rs
-    // （build_ui）：最小化 / 最大化还原 / 关闭（隐藏）。
     no-frame: true;
     background: black;
     default-font-family: Theme.font-family;
 
     in-out property <image> frame;
-    in-out property <string> stats;
     in-out property <string> status;
 
-    // ---- 采集（Task 10）----
+    // ---- 采集 ----
     in property <bool> input-enabled: true;
     callback pointer-seen(length, length, length, length, PointerEventKind, PointerEventButton);
     callback scroll-seen(length, length, length, length, length, length);
 
-    // ---- 标题条与控制中心（Task S2）----
-    // toolbar-shown 指「标题条显示着」。窗口化时条常驻，这个状态不起作用；
-    // 全屏时条只在顶边停留之后盖回来（top-edge + stream_panel.rs 的停留
-    // 计时），指针回到画面就收。
-    in-out property <bool> toolbar-shown;
+    // ---- 悬浮 HUD 与控制中心 ----
+    in-out property <bool> toolbar-shown: false;
     in property <bool> fullscreen: false;
-    // 连接质量的档位："good" | "fair" | "poor"（"" 不画格——建立估计前）。
+    in-out property <bool> hud-pinned: true;
+    in-out property <bool> hud-collapsed: false;
+    in-out property <string> active-popover: ""; // "" | "display" | "sound" | "shortcuts" | "more"
+    in property <bool> connected: false;
+    in-out property <bool> close-confirm-shown: false;
+
+    in property <string> peer-label: "";
+    in property <string> hud-telemetry: "";
+    in property <bool> hud-relay: false;
+    in property <bool> file-transfer-enabled: false;
+    in property <[ShortcutItem]> shortcut-items;
+
+    // 连接质量档位："good" | "fair" | "poor" | ""
     in property <string> signal;
-    // 会话计时，"00:02:01"。
     in property <string> session-time;
     in property <[CenterItem]> center-items;
     in-out property <bool> center-shown;
-    // 展开子列的一级行 id；"" 全收起。
     in-out property <string> center-open-id;
-    // 控制中心的动作：(行 id, 叶 id 或 "")。id → 动作的表在 Rust
-    // （controller.rs 的 center_action），2B/2C 往那里加行。
+
     callback center-action(string, string);
+    callback send-shortcut(string);
+    callback start-drag();
     callback minimize();
     callback toggle-maximize();
-    // 无边框窗口没有原生 X：条上的关闭走这条（隐藏窗口 = 事件循环结束，
-    // 与从前原生 X 的效果一致）。
     callback close-window();
-    // 发送文字的浮条（旧工具栏的文字框）：控制中心的「发送文字…」把它叫
-    // 出来，发送后或指针回到画面就收。
     in-out property <bool> text-shown;
+    public function focus-text-input() {
+        text-input.focus();
+    }
+    changed text-shown => {
+        if (self.text-shown) {
+            text-input.focus();
+        } else {
+            text-input.clear-focus();
+        }
+    }
 
-    // ---- 面板与浮层（Task 11）----
+    // ---- 面板与浮层 ----
     in-out property <bool> stats-shown;
     in-out property <bool> about-shown;
     in-out property <bool> clipboard-on;
@@ -67,10 +193,9 @@ export component StreamWindow inherits Window {
     in property <string> notice;
     in property <string> panel-text;
     in property <string> pin-alert-text;
-    // 安全行（Task 11）：对端是否在可信名单（勾选态 = 名单里有它，点击切
-    // 换）与只读的身份注记（对端节点 id 缩写 + pin 状态）。
     in-out property <bool> security-trusted;
     in property <string> security-note;
+
     callback toggle-security-trusted();
     callback toggle-fullscreen();
     callback toggle-clipboard();
@@ -81,23 +206,21 @@ export component StreamWindow inherits Window {
     callback send-text(string);
     callback trust-key();
     callback cancel-key();
-    // 指针到了顶边触发条上（true），或回到画面上（false）。停满一小会儿
-    // 标题条才出来，计时在 Rust 里（stream_panel.rs）。
     callback top-edge(bool);
-    // 发送文字的浮条有焦点：按键和输入法的文字归它，不发给被控端（见
-    // stream_input.rs）。
+
     in-out property <bool> typing: text-input.has-focus;
     callback typing-changed(bool);
-
     changed typing => { root.typing-changed(self.typing); }
 
-    // 相对鼠标模式（"锁定指针"，游戏用）：位移按增量发，光标藏起来、到窗口边就回到中央。
     in-out property <bool> relative: false;
     callback toggle-relative();
     callback relative-changed(bool);
     changed relative => { root.relative-changed(self.relative); }
 
-    // 画面出来之前居中显示 status；第一帧到达后它被画面盖住。
+    // 悬浮胶囊是否展开可见：收起态隐藏；否则固定或顶边唤起时可见。
+    property <bool> hud-visible: !root.hud-collapsed && (root.toolbar-shown || root.hud-pinned);
+
+    // 画面出来之前居中显示 status。
     Text {
         text: root.status;
         color: white;
@@ -107,30 +230,30 @@ export component StreamWindow inherits Window {
         horizontal-alignment: center;
     }
 
-    // 画面：窗口化时让开标题条（画面保得住自己的尺寸——窗口多出的条高是
-    // set_physical_size 加的，见 ui.rs）。
+    // 画面：全画面占满窗口（y: 0, height: 100%）。
     Image {
         source: root.frame;
+        x: 0;
+        y: 0;
         width: 100%;
-        y: root.fullscreen ? 0 : Theme.stream-strip-height;
-        height: root.fullscreen ? parent.height : parent.height - Theme.stream-strip-height;
+        height: 100%;
     }
 
-    // 采集面：指针事件和滚轮都从这里转给 Rust。键盘不走 Slint（扫描码经
-    // winit 的事件钩子取，见 stream_input.rs）。
+    // 采集面：占满整个窗口（顶角不被浅灰整行遮挡）。
     pad := TouchArea {
+        x: 0;
+        y: 0;
         width: 100%;
-        y: root.fullscreen ? 0 : Theme.stream-strip-height;
-        height: root.fullscreen ? parent.height : parent.height - Theme.stream-strip-height;
+        height: 100%;
 
         pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && root.text-shown) {
+                text-input.clear-focus();
+                root.text-shown = false;
+            }
             if (event.kind == PointerEventKind.move) {
-                // 指针回到画面里：它离开了标题条和浮层（在那两处时事件到
-                // 不了这里）。收条与收浮条都是窗口自己的状态，与采集无关：
-                // 只读会话（input-enabled 为假）也要能收；正在输入时不收
-                // 浮条：收了焦点就没了。
                 root.top-edge(false);
-                if (root.toolbar-shown && !root.typing) {
+                if (root.toolbar-shown && !root.typing && !root.hud-pinned && root.active-popover == "") {
                     root.toolbar-shown = false;
                 }
                 if (root.text-shown && !root.typing) {
@@ -149,11 +272,10 @@ export component StreamWindow inherits Window {
         }
     }
 
-    // 顶边触发条：指针停在这里一小会儿，标题条就盖回来（全屏）。窗口化
-    // 时条常驻、画面不顶到窗口顶，这条没有用，不接事件。这一条上的指针
-    // 事件照常转给采集——远端画面最上面的 3 像素仍然点得到，光标也跟得到。
+    // 顶边触发条：HUD 隐藏且非手动收起态时，指针停在顶边 3px 触发唤起，
+    // 同时把指针和滚轮原样转给远端画面。
     trigger := TouchArea {
-        visible: root.fullscreen;
+        visible: !root.hud-visible && !root.hud-collapsed;
         x: 0;
         y: 0;
         width: 100%;
@@ -175,187 +297,469 @@ export component StreamWindow inherits Window {
         }
     }
 
-    // 标题条（参考 §4）：浅色条，左边信号格与会话计时，右边「控制中心」
-    // 胶囊与最小化、最大化、关闭。窗口化常驻；全屏只在 toolbar-shown 时盖
-    // 在画面上——整条接住指针，盖回来的时候事件不漏给画面。
-    strip := Rectangle {
-        y: 0;
-        width: 100%;
-        height: Theme.stream-strip-height;
-        visible: !root.fullscreen || root.toolbar-shown;
-        background: Theme.strip-bg;
+    // 收起态顶边居中极简唤起标签 `⌄`（点击展开 HUD）。
+    collapsed-pill := Rectangle {
+        visible: root.hud-collapsed;
+        width: 56px;
+        height: 20px;
+        x: (parent.width - self.width) / 2;
+        y: 4px;
+        border-radius: 10px;
+        background: collapsed-touch.has-hover ? Theme.hud-panel-bg : Theme.hud-bg;
+        border-width: 1px;
+        border-color: Theme.hud-border;
+        drop-shadow-blur: 8px;
+        drop-shadow-color: rgba(0, 0, 0, 0.35);
+        drop-shadow-offset-y: 2px;
 
-        // 与画面的分界线。
-        Rectangle {
-            y: parent.height - 1px;
-            height: 1px;
-            width: 100%;
-            background: Theme.sidebar-line;
+        collapsed-touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                root.hud-collapsed = false;
+                root.toolbar-shown = true;
+            }
+            scroll-event => { return accept; }
         }
 
-        // 全屏时条盖在画面上：条身接住指针，滚轮也就地吃掉——条上滚轮
-        // 滚到远端是最意外的输入。
+        Path {
+            width: 12px;
+            height: 8px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            viewbox-width: 12;
+            viewbox-height: 8;
+            commands: "M 2 2 L 6 6 L 10 2";
+            fill: transparent;
+            stroke: Theme.hud-text;
+            stroke-width: 1.6px;
+            stroke-line-cap: round;
+            stroke-line-join: round;
+        }
+    }
+
+    // 顶部居中深色半透明悬浮胶囊 HUD（不压顶角，左右远端 OS 顶角均可点击）。
+    hud := Rectangle {
+        visible: root.hud-visible;
+        y: 10px;
+        height: 36px;
+        width: hud-row.preferred-width;
+        x: max(10px, min((parent.width - self.width) / 2, parent.width - self.width - (root.fullscreen ? 10px : 114px)));
+        border-radius: 18px;
+        background: Theme.hud-bg;
+        border-width: 1px;
+        border-color: Theme.hud-border;
+        drop-shadow-blur: 14px;
+        drop-shadow-color: rgba(0, 0, 0, 0.38);
+        drop-shadow-offset-y: 4px;
+
+        // 整块接住指针和滚轮；窗口化拖动空白处拖动窗口。
+        TouchArea {
+            scroll-event => { return accept; }
+            pointer-event(event) => {
+                if (!root.fullscreen && event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                    root.start-drag();
+                }
+            }
+        }
+
+        hud-row := HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 7px;
+            spacing: 3px;
+            alignment: center;
+
+            // 1. 在线质量圆点 + 对端标识
+            HorizontalLayout {
+                spacing: 6px;
+                padding-right: 2px;
+                Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 4px;
+                    background: root.signal == "poor" ? Theme.hud-poor
+                        : root.signal == "fair" ? Theme.hud-relay
+                        : (root.signal == "good" || root.connected) ? Theme.online
+                        : Theme.hud-text-muted;
+                }
+                Text {
+                    text: root.peer-label == "" ? "远端桌面" : root.peer-label;
+                    color: Theme.hud-text;
+                    font-size: 12px;
+                    font-weight: 600;
+                    max-width: 68px;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+            }
+
+            Rectangle { width: 1px; height: 16px; y: (parent.height - self.height) / 2; background: Theme.hud-divider; }
+
+            // 2. 显示器 ▾
+            HudButton {
+                label: "显示器";
+                dropdown: true;
+                y: (parent.height - self.height) / 2;
+                active: root.active-popover == "display";
+                clicked => {
+                    root.center-shown = false;
+                    root.active-popover = root.active-popover == "display" ? "" : "display";
+                }
+            }
+
+            // 3. 声音 ▾
+            HudButton {
+                label: "声音";
+                dropdown: true;
+                y: (parent.height - self.height) / 2;
+                active: root.active-popover == "sound";
+                clicked => {
+                    root.center-shown = false;
+                    root.active-popover = root.active-popover == "sound" ? "" : "sound";
+                }
+            }
+
+            // 4. 快捷键 ▾（矢量键盘图标 + 下拉箭头）
+            HudButton {
+                keyboard-icon: true;
+                dropdown: true;
+                y: (parent.height - self.height) / 2;
+                enabled: !root.read-only && root.input-enabled;
+                active: root.active-popover == "shortcuts";
+                clicked => {
+                    root.center-shown = false;
+                    root.active-popover = root.active-popover == "shortcuts" ? "" : "shortcuts";
+                }
+            }
+
+            // 5. 剪贴板内联开关
+            Rectangle {
+                height: 26px;
+                y: (parent.height - self.height) / 2;
+                width: clip-inner.preferred-width + 12px;
+                border-radius: 13px;
+                background: !root.read-only && clip-touch.has-hover ? Theme.hud-hover : transparent;
+
+                clip-touch := TouchArea {
+                    enabled: !root.read-only;
+                    mouse-cursor: !root.read-only ? pointer : default;
+                    clicked => { root.toggle-clipboard(); }
+                }
+
+                clip-inner := HorizontalLayout {
+                    spacing: 5px;
+                    alignment: center;
+                    Text {
+                        text: "剪贴板";
+                        color: root.read-only ? Theme.hud-text-disabled : Theme.hud-text;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                    // 迷你轨道开关（22×12）
+                    Rectangle {
+                        width: 22px;
+                        height: 12px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 6px;
+                        background: root.clipboard-on && !root.read-only ? Theme.primary : rgba(255, 255, 255, 0.22);
+                        Rectangle {
+                            width: 8px;
+                            height: 8px;
+                            y: 2px;
+                            x: root.clipboard-on && !root.read-only ? 12px : 2px;
+                            border-radius: 4px;
+                            background: white;
+                        }
+                    }
+                }
+            }
+
+            // 6. 文件 1-click 按钮
+            HudButton {
+                label: "文件";
+                y: (parent.height - self.height) / 2;
+                enabled: root.file-transfer-enabled;
+                clicked => {
+                    root.active-popover = "";
+                    root.center-action("more", "file-transfer");
+                }
+            }
+
+            // 7. 全屏 1-click 按钮
+            HudButton {
+                label: root.fullscreen ? "退出" : "全屏";
+                y: (parent.height - self.height) / 2;
+                active: root.fullscreen;
+                clicked => {
+                    root.active-popover = "";
+                    root.toggle-fullscreen();
+                }
+            }
+
+            // 8. 更多 ▾
+            HudButton {
+                label: "更多";
+                dropdown: true;
+                y: (parent.height - self.height) / 2;
+                active: root.active-popover == "more";
+                clicked => {
+                    root.center-shown = false;
+                    root.active-popover = root.active-popover == "more" ? "" : "more";
+                }
+            }
+
+            // 9. 内联等宽实时遥测（左右留白避免贴紧分割线与红色断开胶囊；窄窗口 < 760px 自动隐藏）
+            if root.width >= 760px && (root.hud-telemetry != "" || root.session-time != ""): Rectangle {
+                width: 4px;
+                background: transparent;
+            }
+            if root.width >= 760px && (root.hud-telemetry != "" || root.session-time != ""): Rectangle {
+                width: 1px;
+                height: 16px;
+                y: (parent.height - self.height) / 2;
+                background: Theme.hud-divider;
+            }
+            if root.width >= 760px && (root.hud-telemetry != "" || root.session-time != ""): Rectangle {
+                width: 5px;
+                background: transparent;
+            }
+            if root.width >= 760px && (root.hud-telemetry != "" || root.session-time != ""): Text {
+                text: root.hud-telemetry != "" ? root.hud-telemetry : root.session-time;
+                font-family: Theme.mono-font-family;
+                font-size: 11px;
+                max-width: root.width >= 1100px ? 280px : 248px;
+                overflow: elide;
+                vertical-alignment: center;
+                color: root.signal == "poor" ? Theme.hud-poor
+                    : (root.hud-relay || root.signal == "fair") ? Theme.hud-relay
+                    : root.signal == "good" ? Theme.hud-direct
+                    : Theme.hud-text-muted;
+            }
+            if root.width >= 760px && (root.hud-telemetry != "" || root.session-time != ""): Rectangle {
+                width: 6px;
+                background: transparent;
+            }
+
+            // 10. 红色断开胶囊
+            Rectangle {
+                height: 24px;
+                y: (parent.height - self.height) / 2;
+                width: disc-txt.preferred-width + 14px;
+                border-radius: 12px;
+                background: disc-touch.has-hover ? Theme.hud-danger-hover : Theme.hud-danger-bg;
+
+                disc-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.active-popover = "";
+                        root.disconnect();
+                    }
+                }
+                disc-txt := Text {
+                    text: "断开";
+                    color: white;
+                    font-size: 12px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            // 11. 📌 固定切换
+            Rectangle {
+                width: 24px;
+                height: 24px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 12px;
+                background: root.hud-pinned ? Theme.hud-active-bg
+                    : pin-touch.has-hover ? Theme.hud-hover : transparent;
+
+                pin-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        if (root.hud-pinned) {
+                            root.hud-pinned = false;
+                            root.toolbar-shown = true;
+                        } else {
+                            root.hud-pinned = true;
+                        }
+                    }
+                }
+                // 图钉几何图标
+                Path {
+                    width: 12px;
+                    height: 12px;
+                    x: 6px;
+                    y: 6px;
+                    viewbox-width: 12;
+                    viewbox-height: 12;
+                    commands: "M 4 2 L 8 2 L 7.5 5.5 L 9.5 7 L 2.5 7 L 4.5 5.5 Z M 6 7 L 6 10.5";
+                    fill: root.hud-pinned ? #93C5FD : transparent;
+                    stroke: root.hud-pinned ? #93C5FD : Theme.hud-text-muted;
+                    stroke-width: 1.2px;
+                    stroke-line-cap: round;
+                    stroke-line-join: round;
+                }
+            }
+
+            // 12. ^ 收起
+            Rectangle {
+                width: 24px;
+                height: 24px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 12px;
+                background: collapse-touch.has-hover ? Theme.hud-hover : transparent;
+
+                collapse-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.active-popover = "";
+                        root.center-shown = false;
+                        root.toolbar-shown = false;
+                        root.hud-collapsed = true;
+                    }
+                }
+                Path {
+                    width: 12px;
+                    height: 8px;
+                    x: 6px;
+                    y: 8px;
+                    viewbox-width: 12;
+                    viewbox-height: 8;
+                    commands: "M 2 6 L 6 2 L 10 6";
+                    fill: transparent;
+                    stroke: Theme.hud-text-muted;
+                    stroke-width: 1.5px;
+                    stroke-line-cap: round;
+                    stroke-line-join: round;
+                }
+            }
+        }
+    }
+
+    // 窗口化右上角极简深色悬浮窗控胶囊 [—] [□] [✕]
+    win-controls := Rectangle {
+        visible: !root.fullscreen;
+        x: parent.width - self.width - 10px;
+        y: 12px;
+        height: 32px;
+        width: win-ctrl-row.preferred-width;
+        border-radius: 16px;
+        background: Theme.hud-bg;
+        border-width: 1px;
+        border-color: Theme.hud-border;
+        drop-shadow-blur: 10px;
+        drop-shadow-color: rgba(0, 0, 0, 0.35);
+        drop-shadow-offset-y: 2px;
+
         TouchArea {
             scroll-event => { return accept; }
         }
 
-        HorizontalLayout {
-            padding-left: 12px;
-            padding-right: 8px;
-            spacing: 8px;
-
-            Rectangle {
-                width: 15px;
-                height: parent.height;
-                SignalMark {
-                    width: parent.width;
-                    height: 14px;
-                    y: (parent.height - self.height) / 2;
-                    signal: root.signal;
-                }
-            }
-            Text {
-                text: root.session-time;
-                color: Theme.text-main;
-                font-size: 13px;
-                vertical-alignment: center;
-            }
-            Rectangle { horizontal-stretch: 1; }
-
-            // 「控制中心」胶囊：点开菜单（参考 §7 的胶囊底色与圆角）。包一
-            // 层定宽的壳：壳不占位的话，胶囊会溢出压到窗口按钮上。
-            Rectangle {
-                height: parent.height;
-                width: pill-layout.preferred-width;
-                horizontal-stretch: 0;
-                pill := Rectangle {
-                    height: 28px;
-                    y: (parent.height - self.height) / 2;
-                    width: parent.width;
-                    border-radius: 8px;
-                    background: pill-touch.has-hover ? Theme.strip-pill-hover : Theme.strip-pill-bg;
-
-                    pill-layout := HorizontalLayout {
-                        padding-left: 12px;
-                        padding-right: 12px;
-                        spacing: 6px;
-                        // 记号：四颗点的小方格（图标自己画，§1）。
-                        Rectangle {
-                            width: 14px;
-                            height: parent.height;
-                            Rectangle { x: 3px; y: 4px; width: 3px; height: 3px; border-radius: 1.5px; background: Theme.text-main; }
-                            Rectangle { x: 8px; y: 4px; width: 3px; height: 3px; border-radius: 1.5px; background: Theme.text-main; }
-                            Rectangle { x: 3px; y: 9px; width: 3px; height: 3px; border-radius: 1.5px; background: Theme.text-main; }
-                            Rectangle { x: 8px; y: 9px; width: 3px; height: 3px; border-radius: 1.5px; background: Theme.text-main; }
-                        }
-                        Text {
-                            text: "控制中心";
-                            color: Theme.text-main;
-                            font-size: 13px;
-                            vertical-alignment: center;
-                        }
-                    }
-
-                    pill-touch := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => {
-                            root.center-shown = true;
-                            root.center-open-id = "";
-                        }
-                    }
-                }
-            }
-            TitleBarButton {
+        win-ctrl-row := HorizontalLayout {
+            padding-left: 4px;
+            padding-right: 4px;
+            spacing: 2px;
+            alignment: center;
+            DarkWinButton {
                 icon: "minimize";
+                y: (parent.height - self.height) / 2;
                 clicked => { root.minimize(); }
             }
-            TitleBarButton {
+            DarkWinButton {
                 icon: "maximize";
+                y: (parent.height - self.height) / 2;
                 clicked => { root.toggle-maximize(); }
             }
-            TitleBarButton {
+            DarkWinButton {
                 icon: "close";
-                clicked => { root.close-window(); }
+                y: (parent.height - self.height) / 2;
+                clicked => {
+                    if (root.connected) {
+                        root.active-popover = "";
+                        root.center-shown = false;
+                        root.close-confirm-shown = true;
+                    } else {
+                        root.close-window();
+                    }
+                }
             }
         }
     }
 
-    // 右上角一行紧凑统计（计划 A 的浮层）：标题条出来时让开一条。
-    Rectangle {
-        x: parent.width - self.width - 8px;
-        y: (root.fullscreen && !root.toolbar-shown ? 0px : Theme.stream-strip-height) + 8px;
-        width: overlay-text.preferred-width + 16px;
-        height: overlay-text.preferred-height + 12px;
-        background: rgba(0, 0, 0, 0.55);
-        border-radius: 6px;
-
-        overlay_text := Text {
-            text: root.stats;
-            color: white;
-            x: 8px;
-            y: 6px;
-            font-size: 13px;
+    // 只读标记（左上角极简深色琥珀徽章）
+    if root.read-only: Rectangle {
+        x: 12px;
+        y: 12px;
+        width: ro-txt.preferred-width + 16px;
+        height: 24px;
+        border-radius: 12px;
+        background: Theme.hud-bg;
+        border-width: 1px;
+        border-color: rgba(251, 191, 36, 0.45);
+        ro-txt := Text {
+            text: "只读";
+            color: Theme.hud-relay;
+            font-size: 12px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
         }
     }
 
-    // 只读标记
-    if root.read-only: Text {
-        x: 8px;
-        y: (root.fullscreen && !root.toolbar-shown ? 0px : Theme.stream-strip-height) + 10px;
-        text: "只读";
-        color: #ffb000;
-        font-size: 13px;
-    }
-
-    // 提示条（画面中断、等待恢复）
+    // 提示条（画面中断、等待恢复 / 正在断开…）
     if root.notice != "": Rectangle {
         x: (parent.width - self.width) / 2;
         y: parent.height / 2 - 20px;
-        width: notice-text.preferred-width + 24px;
-        height: notice-text.preferred-height + 12px;
-        background: rgba(0, 0, 0, 0.7);
-        border-radius: 6px;
+        width: notice-text.preferred-width + 28px;
+        height: notice-text.preferred-height + 16px;
+        background: Theme.hud-bg;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Theme.hud-border;
 
         notice-text := Text {
-            x: 12px;
-            y: 6px;
+            x: 14px;
+            y: 8px;
             text: root.notice;
-            color: white;
+            color: Theme.hud-text;
             font-size: 14px;
         }
     }
 
-    // 统计面板（不挡指针：面板上按下、移动都落回采集面）
-    if root.stats-shown: Rectangle {
-        x: parent.width - self.width - 8px;
-        y: (root.fullscreen && !root.toolbar-shown ? 0px : Theme.stream-strip-height) + 48px;
-        width: panel-text.preferred-width + 16px;
-        height: panel-text.preferred-height + 12px;
-        background: rgba(0, 0, 0, 0.7);
-        border-radius: 6px;
+    // 统计面板（不挡指针，悬于右上角窗控胶囊下方；仅在有数据时显示）
+    if root.stats-shown && root.panel-text != "": Rectangle {
+        x: parent.width - self.width - 10px;
+        y: 52px;
+        width: panel-text.preferred-width + 20px;
+        height: panel-text.preferred-height + 16px;
+        background: Theme.hud-bg;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Theme.hud-border;
 
         panel-text := Text {
-            x: 8px;
-            y: 6px;
+            x: 10px;
+            y: 8px;
             text: root.panel-text;
-            color: white;
-            font-size: 13px;
+            color: Theme.hud-text;
+            font-family: Theme.mono-font-family;
+            font-size: 12px;
         }
     }
 
-    // 发送文字的浮条（旧工具栏的文字框搬到这里）：贴着底边居中。不显示时
-    // 只是不可见（不可见的元素不接指针事件），这样它的输入框的焦点状态从
-    // 外面看得到。
+    // 发送文字的浮条：贴着底边居中。
     text-bar := Rectangle {
         visible: root.text-shown;
         x: (parent.width - self.width) / 2;
         y: parent.height - self.height - 24px;
         width: 360px;
         height: 36px;
-        background: rgba(24, 24, 24, 0.88);
-        border-radius: 6px;
+        background: Theme.hud-bg;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Theme.hud-border;
 
-        // 整块接住指针：浮条上的事件不漏给画面。
         TouchArea { }
 
         Rectangle {
@@ -363,14 +767,12 @@ export component StreamWindow inherits Window {
             y: 4px;
             width: parent.width - 8px;
             height: parent.height - 8px;
-            background: #202020;
-            border-radius: 4px;
-            border-color: text-input.has-focus ? #2aa5ff : #606060;
+            background: #141619;
+            border-radius: 5px;
+            border-color: text-input.has-focus ? Theme.primary : #4B5563;
             border-width: 1px;
             clip: true;
 
-            // 用 TextInput 直接拼而不用 std-widgets 的 LineEdit：后者不暴露
-            // 有没有焦点，而按键该不该发给被控端取决于它。
             text-input := TextInput {
                 x: 8px;
                 width: parent.width - 16px;
@@ -383,26 +785,35 @@ export component StreamWindow inherits Window {
                     root.send-text(self.text);
                     self.text = "";
                     self.clear-focus();
-                    // 发完就收：浮条是「发送文字」这个动作的，不是常驻的。
                     root.text-shown = false;
                 }
             }
 
-            // 占位文字（TextInput 自己没有这个属性；文字不接指针事件）
             if text-input.text == "": Text {
                 x: 8px;
                 width: parent.width - 16px;
                 height: 100%;
                 text: "输入文字，回车发送";
-                color: #909090;
+                color: Theme.hud-text-muted;
                 font-size: 13px;
                 vertical-alignment: center;
             }
         }
     }
 
-    // 控制中心（胶囊点开；点在菜单之外收——收起的活儿在 CenterMenu 的接住
-    // 层，通过 close-requested 回来）。
+    // 悬浮 HUD 弹出面板（显示器 / 声音 / 快捷键 / 更多）
+    if root.active-popover != "": HudPopover {
+        kind: root.active-popover;
+        items: root.center-items;
+        shortcuts: root.shortcut-items;
+        input-enabled: !root.read-only && root.input-enabled;
+        anchor-x: hud.x + hud.width / 2;
+        action(row, leaf) => { root.center-action(row, leaf); }
+        send-shortcut(id) => { root.send-shortcut(id); }
+        close-requested() => { root.active-popover = ""; }
+    }
+
+    // 兼容完整控制中心菜单
     if root.center-shown: CenterMenu {
         items: root.center-items;
         open-id <=> root.center-open-id;
@@ -413,9 +824,99 @@ export component StreamWindow inherits Window {
         }
     }
 
-    // 关于（模态：盖住整个窗口，挡住落在画面上的点击）。Slint 的
-    // AboutSlint 组件在主窗口的设置 › 关于（S1 搬过去，许可证要求它在分
-    // 发前出现一次即可）。
+    // 活跃会话关窗确认弹窗（深色居中模态）
+    if root.close-confirm-shown: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: rgba(0, 0, 0, 0.58);
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            scroll-event => { return accept; }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 356px;
+                    height: confirm-col.preferred-height;
+                    background: Theme.hud-panel-bg;
+                    border-radius: 12px;
+                    border-width: 1px;
+                    border-color: Theme.hud-border;
+                    drop-shadow-blur: 24px;
+                    drop-shadow-color: rgba(0, 0, 0, 0.55);
+                    drop-shadow-offset-y: 8px;
+
+                    confirm-col := VerticalLayout {
+                        padding: 20px;
+                        spacing: 14px;
+                        Text {
+                            text: "断开并关闭窗口";
+                            font-size: 16px;
+                            font-weight: 700;
+                            color: Theme.hud-text;
+                        }
+                        Text {
+                            text: "正在远控中，确定断开并关闭窗口？";
+                            font-size: 13px;
+                            color: Theme.hud-text-muted;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            alignment: end;
+                            spacing: 10px;
+                            Rectangle {
+                                width: 80px;
+                                height: 32px;
+                                border-radius: 6px;
+                                background: cancel-btn-touch.has-hover ? Theme.hud-hover : rgba(255, 255, 255, 0.08);
+                                border-width: 1px;
+                                border-color: Theme.hud-border;
+                                cancel-btn-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.close-confirm-shown = false; }
+                                }
+                                Text {
+                                    text: "取消";
+                                    color: Theme.hud-text;
+                                    font-size: 13px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            Rectangle {
+                                width: 108px;
+                                height: 32px;
+                                border-radius: 6px;
+                                background: ok-btn-touch.has-hover ? Theme.hud-danger-hover : Theme.hud-danger-bg;
+                                ok-btn-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.close-confirm-shown = false;
+                                        root.close-window();
+                                    }
+                                }
+                                Text {
+                                    text: "断开并关闭";
+                                    color: white;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 关于（模态）
     if root.about-shown: Rectangle {
         width: 100%;
         height: 100%;
@@ -424,6 +925,7 @@ export component StreamWindow inherits Window {
         TouchArea {
             width: 100%;
             height: 100%;
+            scroll-event => { return accept; }
         }
 
         VerticalLayout {
@@ -433,27 +935,27 @@ export component StreamWindow inherits Window {
                 Rectangle {
                     width: about-col.preferred-width;
                     height: about-col.preferred-height;
-                    background: #202020;
-                    border-radius: 8px;
-                    border-color: gray;
+                    background: Theme.hud-panel-bg;
+                    border-radius: 10px;
+                    border-color: Theme.hud-border;
                     border-width: 1px;
 
                     about-col := VerticalLayout {
-                        padding: 16px;
+                        padding: 18px;
                         spacing: 10px;
                         Text {
                             text: "YQdesk";
                             font-size: 20px;
                             font-weight: 700;
-                            color: white;
+                            color: Theme.hud-text;
                         }
                         Text {
-                            text: "Windows 对 Windows 的远程桌面（第 1 步）";
-                            color: #c0c0c0;
+                            text: "Windows 对 Windows 的远程桌面";
+                            color: Theme.hud-text-muted;
                         }
                         Text {
-                            text: "相对鼠标模式（游戏用）：控制中心的开关打开，Ctrl+Alt+Shift+R 开关，窗口失去焦点时自动关闭。";
-                            color: #c0c0c0;
+                            text: "相对鼠标模式（游戏用）：在「更多 ▾」菜单切换，或按 Ctrl+Alt+Shift+R 开关，窗口失去焦点时自动关闭。";
+                            color: Theme.hud-text-muted;
                             width: 360px;
                             wrap: word-wrap;
                         }
@@ -476,6 +978,7 @@ export component StreamWindow inherits Window {
         TouchArea {
             width: 100%;
             height: 100%;
+            scroll-event => { return accept; }
         }
 
         VerticalLayout {
@@ -485,23 +988,23 @@ export component StreamWindow inherits Window {
                 Rectangle {
                     width: alert-col.preferred-width;
                     height: alert-col.preferred-height;
-                    background: #202020;
-                    border-radius: 8px;
-                    border-color: #ffb000;
+                    background: Theme.hud-panel-bg;
+                    border-radius: 10px;
+                    border-color: Theme.hud-relay;
                     border-width: 1px;
 
                     alert-col := VerticalLayout {
-                        padding: 16px;
+                        padding: 18px;
                         spacing: 10px;
                         Text {
                             text: "被控端的身份变了";
                             font-size: 16px;
                             font-weight: 700;
-                            color: #ffb000;
+                            color: Theme.hud-relay;
                         }
                         Text {
                             text: root.pin-alert-text;
-                            color: white;
+                            color: Theme.hud-text;
                             width: 420px;
                             wrap: word-wrap;
                         }

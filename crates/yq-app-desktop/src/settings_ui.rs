@@ -13,7 +13,7 @@
 //! 句柄的部分：它的状态行直接喂设置 › 网络。
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, Watcher};
@@ -29,6 +29,16 @@ use yq_core::transport::controller::PasswordInput;
 use crate::AppError;
 use crate::auth_ui;
 use crate::ui::MainWindowHandle;
+
+/// 进程级 `SettingsStore` 读改写互斥锁：串行化来自界面回调、presence 注册缓存与
+/// 提示条位置保存的并发 load→modify→save，防止后写覆盖先写。
+static SETTINGS_RMW_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_settings_rmw() -> MutexGuard<'static, ()> {
+    SETTINGS_RMW_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
 
 /// 在线心跳的周期（设计 7.10：每 30 s 一次 publish 顺带刷新在线状态）。
 pub const HEARTBEAT: Duration = Duration::from_secs(30);
@@ -122,10 +132,8 @@ pub async fn run_presence_with_period(
             tokio::select! {
                 _ = ticker.tick() => true,
                 changed = watcher.updated() => {
-                    // 地址变了：立即发布（watcher 的首值也算一次——端点刚
-                    // 上线时地址从无到有）。
-                    let _ = changed;
-                    true
+                    // 端点已关闭时 watcher 断开：跳出循环，避免 100% CPU 空转。
+                    changed.is_ok()
                 }
                 _ = shutdown.changed() => false,
             }
@@ -134,10 +142,14 @@ pub async fn run_presence_with_period(
             break;
         }
         if registered.is_none() {
-            // 别名现读现用（Task 11）：注册（或注册重试）那一刻才读
-            // settings.json——设置里改了别名，下一次注册重试就带上新别名，
-            // 不用重启应用。注册码同一口读（Task 10 的语义不变）。
-            let snapshot = settings.load().unwrap_or_default();
+            // 别名现读现用（Task 11）：读失败记录警告并等下个心跳重试，不拿默认值覆盖。
+            let snapshot = match settings.load() {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    tracing::warn!(error = %error, "settings.json 读不出来，跳过本轮注册");
+                    continue;
+                }
+            };
             match register_self(
                 handle.dir.as_ref(),
                 &handle.secret,
@@ -200,11 +212,20 @@ pub async fn register_self(
         .await
     {
         Ok(short_id) => {
-            // 短 ID 写回 settings.json（缓存；别名与网络字段原样保留）。
-            let mut loaded = settings.load().unwrap_or_default();
-            loaded.short_id = Some(short_id.clone());
-            if let Err(error) = settings.save(&loaded) {
-                tracing::warn!(error = %error, "短 ID 没有写进 settings.json");
+            // 短 ID 写回 settings.json（串行读改写；读失败报错不拿默认值覆盖用户配置）。
+            {
+                let _guard = lock_settings_rmw();
+                match settings.load() {
+                    Ok(mut loaded) => {
+                        loaded.short_id = Some(short_id.clone());
+                        if let Err(error) = settings.save(&loaded) {
+                            tracing::warn!(error = %error, "短 ID 没有写进 settings.json");
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, "settings.json 读不出来，不覆盖写入短 ID");
+                    }
+                }
             }
             on_event(PresenceEvent::Registered {
                 short_id: short_id.clone(),
@@ -257,25 +278,26 @@ pub async fn resolve_directory_target(
     Some((addr, password))
 }
 
-/// 设置 › 本机信息 的别名落盘（settings.json 的 device_alias）：读改写，
-/// 其余字段原样保留。改动下次注册时随 `RegisterRequest.name` 带上。
+/// 设置 › 本机信息 的别名落盘（settings.json 的 device_alias）：串行读改写，
+/// 其余字段原样保留。
 pub fn save_alias(
     store: &SettingsStore,
     alias: &str,
 ) -> Result<(), yq_core::settings::SettingsError> {
+    let _guard = lock_settings_rmw();
     let mut loaded = store.load()?;
     loaded.device_alias = alias.trim().to_string();
     store.save(&loaded)
 }
 
 /// 设置 › 网络 的服务器地址与注册码落盘（settings.json 的 `server_url` /
-/// `registration_code`）：读改写。空地址 = 未配置（裁决 R-2A-2），下一轮
-/// presence 起生效；改动后注册码只进 settings.json，不进日志。
+/// `registration_code`）：串行读改写。
 pub fn save_network(
     store: &SettingsStore,
     server_url: &str,
     registration_code: &str,
 ) -> Result<(), yq_core::settings::SettingsError> {
+    let _guard = lock_settings_rmw();
     let mut loaded = store.load()?;
     loaded.server_url = server_url.trim().to_string();
     loaded.registration_code = registration_code.to_string();
@@ -283,15 +305,113 @@ pub fn save_network(
 }
 
 /// 设置 › 网络 的局域网发现开关落盘（settings.json 的 `lan_discovery`）：
-/// 读改写，其余字段原样保留。宣告任务每次醒来现读这个值（2 s 轮询）——
-/// 开着即宣告，关掉即 unregister（Task 12）。
+/// 串行读改写，其余字段原样保留。
 pub fn save_lan_discovery(
     store: &SettingsStore,
     enabled: bool,
 ) -> Result<(), yq_core::settings::SettingsError> {
+    let _guard = lock_settings_rmw();
     let mut loaded = store.load()?;
     loaded.lan_discovery = enabled;
     store.save(&loaded)
+}
+
+/// 设置 › 常规 的「被远程控制时显示顶部提示条」落盘（串行读改写）。
+pub fn save_overlay_show(
+    store: &SettingsStore,
+    show: bool,
+) -> Result<(), yq_core::settings::SettingsError> {
+    let _guard = lock_settings_rmw();
+    let mut loaded = store.load()?;
+    loaded.overlay_show = show;
+    store.save(&loaded)
+}
+
+/// 被控端顶部提示条位置持久化落盘（串行读改写）。
+pub fn save_overlay_pos(
+    store: &SettingsStore,
+    pos: yq_core::overlay::SavedOverlayPos,
+) -> Result<(), yq_core::settings::SettingsError> {
+    let _guard = lock_settings_rmw();
+    let mut loaded = store.load()?;
+    loaded.overlay_pos = Some(pos);
+    store.save(&loaded)
+}
+
+/// 把 `SettingsFile.recent_devices` 映射成主窗口横向「最近连接」卡片项（最多 6 台）。
+/// 在线点默认 false，由目录 `Devices` 列表和成功建链事件动态同步真实在线态。
+pub fn recent_device_items(settings: &SettingsFile) -> Vec<crate::ui::RecentDeviceItem> {
+    settings
+        .recent_devices
+        .iter()
+        .take(yq_core::settings::MAX_RECENT_DEVICES)
+        .map(|entry| {
+            let display_id = crate::ui::group_thin_id(&entry.id);
+            let name = if entry.name.trim().is_empty() {
+                display_id.clone()
+            } else {
+                entry.name.clone()
+            };
+            crate::ui::RecentDeviceItem {
+                id: entry.id.clone().into(),
+                display_id: display_id.into(),
+                name: name.into(),
+                platform: entry.platform.clone().into(),
+                online: false,
+            }
+        })
+        .collect()
+}
+
+/// 把一次真正建链成功的连接写入 `settings.json` 的 `recent_devices` 并返回更新后的卡片列表。
+/// 串行化读改写，且读取失败时绝不拿默认值覆盖用户配置。
+pub fn record_recent_device(
+    data_dir: &Path,
+    id: String,
+    name: String,
+    platform: String,
+    now_ms: u64,
+) -> Option<Vec<crate::ui::RecentDeviceItem>> {
+    let _guard = lock_settings_rmw();
+    let store = SettingsStore::open(data_dir).ok()?;
+    let mut file = match store.load() {
+        Ok(file) => file,
+        Err(error) => {
+            tracing::warn!(error = %error, "settings.json 读不出来，跳过最近连接写入以免覆盖配置");
+            return None;
+        }
+    };
+    file.record_recent(yq_core::settings::RecentDevice {
+        id,
+        name,
+        platform,
+        last_connected_unix_ms: now_ms,
+    });
+    if let Err(error) = store.save(&file) {
+        tracing::warn!(error = %error, "最近连接记录没有写进 settings.json");
+    }
+    Some(recent_device_items(&file))
+}
+
+/// 本设备卡片验证码下方的验证方式与刷新策略一句话摘要。
+pub fn format_auth_summary(security: &SecuritySettings) -> String {
+    let mode = if security.dual {
+        "双重验证"
+    } else if security.code && security.prompt {
+        "验证码 / 询问"
+    } else if security.code {
+        "验证码连接"
+    } else if security.prompt {
+        "免密询问"
+    } else {
+        "仅可信设备"
+    };
+    let refresh = match security.refresh {
+        CodeRefresh::Never => "永不自动刷新",
+        CodeRefresh::Daily => "每日刷新",
+        CodeRefresh::AfterSession => "每次远控结束刷新",
+    };
+    format!("{mode} · {refresh}")
 }
 
 // ===========================================================================
@@ -362,6 +482,7 @@ pub fn save_security(
     passwords: &PasswordStoreFile,
     s: SecuritySettings,
 ) -> Result<(), AppError> {
+    let _guard = lock_settings_rmw();
     let mut loaded = settings.load().map_err(settings_error)?;
     loaded.auth_code = s.code;
     loaded.auth_prompt = s.prompt || s.dual;
@@ -465,9 +586,9 @@ pub(crate) async fn run_lan_announcer(
         tokio::select! {
             _ = ticker.tick() => {}
             changed = watcher.updated() => {
-                // 地址变了：立即重宣告（首值也算一次——端点刚上线时地址
-                // 从无到有，与 presence 的循环同一处理）。
-                let _ = changed;
+                if changed.is_err() {
+                    break;
+                }
             }
             _ = shutdown.changed() => break,
         }
@@ -695,5 +816,29 @@ mod tests {
         assert!(announce_switch(&store), "开关开着就要宣告");
         std::fs::write(dir.path().join("settings.json"), full(false)).unwrap();
         assert!(!announce_switch(&store), "开关关着就不宣告");
+    }
+
+    #[test]
+    fn corrupt_settings_file_is_not_overwritten_by_record_recent_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let corrupt = "{ not valid json";
+        std::fs::write(&path, corrupt).unwrap();
+        assert!(
+            record_recent_device(
+                dir.path(),
+                "123456789".into(),
+                "测试机".into(),
+                "windows".into(),
+                1_700_000_000_000,
+            )
+            .is_none(),
+            "settings.json 损坏时必须拒绝覆盖并返回 None"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            corrupt,
+            "损坏的 settings.json 内容不得被默认值覆盖"
+        );
     }
 }

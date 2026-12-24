@@ -1,5 +1,7 @@
 //! Controlled-side ticket rendering, main window wiring, and `UiHost`.
 
+use slint::ComponentHandle as _;
+
 use super::*;
 
 pub(super) fn fresh_ticket(
@@ -86,7 +88,11 @@ pub(super) fn build_ui(
     gpu: Arc<Gpu>,
     runtime: tokio::runtime::Handle,
     controlling: Arc<Mutex<Option<String>>>,
+    active_outgoing: ActiveOutgoing,
+    presence_reload: tokio::sync::watch::Sender<u64>,
     trust_flag: Arc<AtomicBool>,
+    tray_active: Arc<AtomicBool>,
+    quitting: Arc<AtomicBool>,
 ) -> Result<Box<dyn UiHandle>, std::string::String> {
     let window = MainWindowHandle::new().map_err(|e| format!("创建主窗口失败：{e}"))?;
     window.set_status("启动中".into());
@@ -98,6 +104,8 @@ pub(super) fn build_ui(
     window.set_device_name(local_host_name());
     window.set_devices(vec![local_device()]);
     window.set_lan_discovery(true);
+    window.set_overlay_show(true);
+    window.set_footer_status("局域网直连就绪".into(), true);
 
     match crate::paths::data_dir() {
         Ok(data_dir) => {
@@ -106,6 +114,8 @@ pub(super) fn build_ui(
                 .map_err(|e| AppError::Startup(format!("设置存储：{e}")))
             {
                 Ok(file) => {
+                    window.set_recent_devices(settings_ui::recent_device_items(&file));
+                    window.set_overlay_show(file.overlay_show);
                     window.set_machine_alias(file.device_alias);
                     window.set_server_url(file.server_url);
                     window.set_registration_code(file.registration_code);
@@ -125,6 +135,7 @@ pub(super) fn build_ui(
                 }
             });
             window.set_security_mode(security.code, security.prompt, security.dual);
+            window.set_auth_summary(settings_ui::format_auth_summary(&security));
             window.set_security_refresh(security.refresh);
             security_ui::refresh_trusted_devices(&window, &data_dir);
         }
@@ -138,7 +149,9 @@ pub(super) fn build_ui(
         let _ = tx.send(Request::NewTicket);
     });
     let tx = requests_tx.clone();
+    let disc_outgoing = Arc::clone(&active_outgoing);
     window.on_disconnect_all(move || {
+        disconnect_active_outgoing(&disc_outgoing);
         let _ = tx.send(Request::Disconnect);
     });
     let tx = prompt_tx.clone();
@@ -209,7 +222,7 @@ pub(super) fn build_ui(
         nav.set_page("settings".into());
     });
 
-    security_ui::register_settings_callbacks(&window, &runtime);
+    security_ui::register_settings_callbacks_with_reload(&window, &runtime, Some(presence_reload));
 
     let visible = std::cell::Cell::new(false);
     let reveal = window.clone();
@@ -225,39 +238,108 @@ pub(super) fn build_ui(
         runtime,
         flight: Arc::new(AtomicBool::new(false)),
         controlling,
+        active_outgoing,
+    });
+
+    let autofill_off = std::rc::Rc::new(std::cell::Cell::new(false));
+
+    let show_active = Arc::clone(&shared.active_outgoing);
+    window.on_show_stream_window(move || {
+        if let Some((_, stream_window)) = lock_shared(&show_active).as_ref() {
+            stream_window.show_and_raise();
+        }
     });
 
     let connect = window.clone();
     let connect_shared = Arc::clone(&shared);
     window.on_connect(move || {
         if let Some(ui) = connect.component().upgrade() {
-            let partner = ui.get_partner_id().to_string();
-            let code = ui.get_partner_code().to_string();
-            let code = (!code.trim().is_empty()).then(|| code.trim().to_owned());
-            dispatch_connect(&connect, partner.trim(), code, &connect_shared);
+            let raw_partner = ui.get_partner_id().to_string();
+            let raw_code = ui.get_partner_code().to_string();
+            let (partner, parsed_code) = match yq_core::settings::parse_share_text(&raw_partner) {
+                Some((id, opt_code)) => {
+                    if id != raw_partner {
+                        ui.set_partner_id(id.clone().into());
+                    }
+                    if let Some(ref c) = opt_code
+                        && raw_code.trim().is_empty()
+                    {
+                        ui.set_partner_code(c.clone().into());
+                    }
+                    (id, opt_code)
+                }
+                None => (raw_partner.trim().to_owned(), None),
+            };
+            let code = if !raw_code.trim().is_empty() {
+                Some(raw_code.trim().to_owned())
+            } else {
+                parsed_code
+            };
+            dispatch_connect(&connect, partner.trim(), code, false, &connect_shared);
         }
+    });
+    let edit_win = window.clone();
+    let edit_autofill_off = std::rc::Rc::clone(&autofill_off);
+    window.on_partner_id_edited(move |raw| {
+        if edit_autofill_off.get() {
+            return;
+        }
+        let raw_str = raw.as_str();
+        let looks_like_paste = raw_str.contains('\n')
+            || raw_str.contains('：')
+            || raw_str.contains(':')
+            || (raw_str.trim().starts_with("YQ1.") && raw_str != raw_str.trim());
+        if !looks_like_paste {
+            return;
+        }
+        if let Some((id, opt_code)) = yq_core::settings::parse_share_text(raw_str)
+            && let Some(ui) = edit_win.component().upgrade()
+        {
+            if id != raw_str {
+                ui.set_partner_id(id.into());
+            }
+            if let Some(code) = opt_code {
+                ui.set_partner_code(code.into());
+                ui.set_assist_hint("已自动识别粘贴的设备ID与验证码".into());
+                ui.set_assist_hint_dismissible(true);
+            }
+        }
+    });
+    let recent_win = window.clone();
+    let recent_shared = Arc::clone(&shared);
+    window.on_connect_recent(move |id| {
+        let id = id.to_string();
+        let code = recent_win.component().upgrade().and_then(|ui| {
+            let prev = ui.get_partner_id().to_string();
+            let same_target = prev.trim() == id.trim();
+            ui.set_partner_id(id.clone().into());
+            if !same_target {
+                ui.set_partner_code(String::new().into());
+                None
+            } else {
+                let c = ui.get_partner_code().to_string();
+                (!c.trim().is_empty()).then(|| c.trim().to_owned())
+            }
+        });
+        dispatch_connect(&recent_win, id.trim(), code, false, &recent_shared);
     });
     let enter = window.clone();
     let enter_shared = Arc::clone(&shared);
     window.on_enter_desktop(move |id| {
         let id = id.to_string();
         if id != "local" {
-            dispatch_connect(&enter, id.trim(), None, &enter_shared);
+            dispatch_connect(&enter, id.trim(), None, false, &enter_shared);
         }
     });
-    let single = Arc::clone(&shared.flight);
     let transfer = window.clone();
+    let transfer_shared = Arc::clone(&shared);
     window.on_file_transfer(move |id| {
-        if id.starts_with("YQ1.") {
-            if single.load(Ordering::Acquire) {
-                transfer.set_assist_hint(CONNECT_BUSY_HINT.into());
-            } else {
-                start_controller_child(&transfer, id.trim(), &single, true);
-            }
+        let id = id.to_string();
+        if id != "local" {
+            dispatch_connect(&transfer, id.trim(), None, true, &transfer_shared);
         }
     });
 
-    let autofill_off = std::rc::Rc::new(std::cell::Cell::new(false));
     let dismiss = window.clone();
     let off = std::rc::Rc::clone(&autofill_off);
     window.on_dismiss_hint(move || {
@@ -265,21 +347,54 @@ pub(super) fn build_ui(
         dismiss.set_assist_hint(String::new());
     });
 
+    let drag_win = window.clone();
+    window.on_start_drag(move || {
+        if let Some(ui) = drag_win.component().upgrade() {
+            use slint::winit_030::WinitWindowAccessor as _;
+            let _ = ui
+                .window()
+                .with_winit_window(|winit_window| winit_window.drag_window());
+        }
+    });
     let title = window.clone();
     window.on_minimize(move || title.minimize());
     let title = window.clone();
+    let close_tray = Arc::clone(&tray_active);
+    let close_quit = Arc::clone(&quitting);
     window.on_close_window(move || {
-        let _ = title.hide();
+        if close_tray.load(Ordering::Acquire) && !close_quit.load(Ordering::Acquire) {
+            title.hide_to_tray();
+        } else {
+            let _ = title.hide();
+        }
     });
+    if let Some(ui) = window.component().upgrade() {
+        let req_tray = Arc::clone(&tray_active);
+        let req_quit = Arc::clone(&quitting);
+        let req_win = window.clone();
+        ui.window().on_close_requested(move || {
+            if req_tray.load(Ordering::Acquire) && !req_quit.load(Ordering::Acquire) {
+                req_win.hide_to_tray();
+                slint::CloseRequestResponse::KeepWindowShown
+            } else {
+                slint::CloseRequestResponse::HideWindow
+            }
+        });
+    }
 
     window.show().map_err(|e| format!("显示主窗口失败：{e}"))?;
     if !autofill_off.get()
         && let Ok(Some(text)) = WinClipboard::new().text()
+        && let Some((id, opt_code)) = yq_core::settings::parse_share_text(&text)
     {
-        let trimmed = text.trim();
-        if trimmed.starts_with("YQ1.") {
-            window.set_partner_id(trimmed.to_string());
-            window.set_assist_hint("已根据剪贴板自动填入连接票据".into());
+        window.set_partner_id(id.clone());
+        if let Some(code) = opt_code {
+            window.set_partner_code(code);
+            window.set_autofill_hint("已根据剪贴板自动填入设备ID与验证码".into());
+        } else if id.starts_with("YQ1.") {
+            window.set_autofill_hint("已根据剪贴板自动填入连接票据".into());
+        } else {
+            window.set_autofill_hint("已根据剪贴板自动填入设备ID".into());
         }
     }
     let _ = window_tx.send(window);
