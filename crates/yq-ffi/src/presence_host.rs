@@ -93,25 +93,23 @@ pub(crate) async fn run_presence_supervisor(
                 // endpoint address so the service remains the sole directory
                 // heartbeat owner. Keep the device list & account peer state
                 // fresh (read-only) for outgoing controller sessions.
-                if let Ok(rows) = handle.dir.devices(&handle.secret).await {
-                    let local_id = {
-                        let cur = state.lock().device_id.clone();
-                        if cur.is_empty() {
-                            settings.short_id.clone()
-                        } else {
-                            Some(cur)
-                        }
-                    };
-                    let local_pk = handle.secret.public().to_string();
-                    crate::account_host::apply_account_devices_and_peers(
-                        &data_dir,
-                        &local_pk,
-                        local_id.as_deref(),
-                        rows,
-                        &state,
-                        &controlling_short_id,
-                    );
-                }
+                let local_id = {
+                    let cur = state.lock().device_id.clone();
+                    if cur.is_empty() {
+                        settings.short_id.clone()
+                    } else {
+                        Some(cur)
+                    }
+                };
+                sync_devices_from_server(
+                    &data_dir,
+                    &settings,
+                    &handle,
+                    local_id.as_deref(),
+                    &state,
+                    &controlling_short_id,
+                )
+                .await;
                 continue;
             }
 
@@ -174,19 +172,91 @@ pub(crate) async fn run_presence_supervisor(
             if registered.is_some() {
                 let addr = watcher.get();
                 let _ = handle.dir.publish(&handle.secret, &addr).await;
-                if let Ok(rows) = handle.dir.devices(&handle.secret).await {
-                    let local_pk = handle.secret.public().to_string();
-                    crate::account_host::apply_account_devices_and_peers(
-                        &data_dir,
-                        &local_pk,
-                        registered.as_deref(),
-                        rows,
-                        &state,
-                        &controlling_short_id,
-                    );
-                }
             }
+
+            let effective_local_id = registered.clone().or_else(|| {
+                let cur = state.lock().device_id.clone();
+                if cur.is_empty() {
+                    settings.short_id.clone()
+                } else {
+                    Some(cur)
+                }
+            });
+            sync_devices_from_server(
+                &data_dir,
+                &settings,
+                &handle,
+                effective_local_id.as_deref(),
+                &state,
+                &controlling_short_id,
+            )
+            .await;
         }
+    }
+}
+
+async fn sync_devices_from_server(
+    data_dir: &std::path::Path,
+    settings: &yq_core::settings::SettingsFile,
+    handle: &DirectoryHandle,
+    local_short_id: Option<&str>,
+    state: &Arc<AppState>,
+    controlling_short_id: &Arc<Mutex<Option<String>>>,
+) {
+    let url = settings.server_url.trim();
+    let active_acct = yq_core::settings::AccountSessionStore::open(data_dir)
+        .and_then(|s| s.load())
+        .ok()
+        .filter(|acct| {
+            acct.is_logged_in()
+                && acct.server_url.trim().trim_end_matches('/') == url.trim_end_matches('/')
+        });
+
+    if let Some(acct) = active_acct {
+        match handle.dir.account_devices(&acct.session_token).await {
+            Ok(rows) => {
+                let local_pk = handle.secret.public().to_string();
+                crate::account_host::apply_account_devices_and_peers(
+                    data_dir,
+                    &local_pk,
+                    local_short_id,
+                    rows,
+                    state,
+                    controlling_short_id,
+                );
+                return;
+            }
+            Err(DirectoryError::Status(401)) => {
+                // Token was revoked or expired (e.g. logged out on GUI): clear
+                // stale account & peer trust files immediately.
+                if let Ok(store) = yq_core::settings::AccountSessionStore::open(data_dir) {
+                    let _ = store.clear();
+                }
+                if let Ok(peers) = yq_core::settings::AccountPeersStore::open(data_dir) {
+                    let _ = peers.clear();
+                }
+                state.update(|s| {
+                    s.account.logged_in = false;
+                    s.account.this_device_bound = false;
+                    s.account.peer_count = 0;
+                    s.account.status_message = "账号会话已失效，请重新登录".to_owned();
+                    s.account.status_kind = "error".to_owned();
+                });
+            }
+            Err(_) => return,
+        }
+    }
+
+    if let Ok(rows) = handle.dir.devices(&handle.secret).await {
+        let local_pk = handle.secret.public().to_string();
+        crate::account_host::apply_account_devices_and_peers(
+            data_dir,
+            &local_pk,
+            local_short_id,
+            rows,
+            state,
+            controlling_short_id,
+        );
     }
 }
 
@@ -200,12 +270,17 @@ pub(crate) fn apply_directory_devices(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
+    let local_footer_online = state.lock().footer_online;
 
     let mut online_map = std::collections::HashMap::new();
     let mut list: Vec<DeviceSnapshot> = Vec::with_capacity(rows.len());
     for row in rows {
-        online_map.insert(row.short_id.clone(), row.online);
-        if local_short_id == Some(row.short_id.as_str()) {
+        let is_self = local_short_id.is_some_and(|sid| !sid.is_empty() && sid == row.short_id);
+        let online = row.online || (is_self && local_footer_online);
+        online_map.insert(row.short_id.clone(), online);
+        // Legacy non-account directory mode hides self; account-bound mode retains
+        // ALL devices under the account (including this machine, online & offline).
+        if is_self && !row.account_bound {
             continue;
         }
         let controlled = active_target.as_deref() == Some(row.short_id.as_str());
@@ -225,14 +300,21 @@ pub(crate) fn apply_directory_devices(
             alias: row.alias,
             hostname,
             platform,
-            online: row.online,
+            online,
             controlled,
+            is_self,
             account_bound: row.account_bound,
             last_seen_unix_ms: row.last_seen_unix_ms.unwrap_or(0),
             mac: row.wol_mac,
             broadcast: row.wol_broadcast,
         });
     }
+    list.sort_by(|a, b| {
+        b.online
+            .cmp(&a.online)
+            .then_with(|| b.is_self.cmp(&a.is_self))
+            .then_with(|| a.id.cmp(&b.id))
+    });
     state.update(|s| {
         let bindings: std::collections::HashMap<String, (String, String)> = s
             .wol_targets

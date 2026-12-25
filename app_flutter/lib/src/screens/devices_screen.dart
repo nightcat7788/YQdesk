@@ -20,7 +20,7 @@ class DevicesScreen extends StatefulWidget {
   State<DevicesScreen> createState() => _DevicesScreenState();
 }
 
-enum _DeviceFilter { all, online, wol }
+enum _DeviceFilter { all, online, offline, wol }
 
 class _DevicesScreenState extends State<DevicesScreen> {
   final TextEditingController _searchController = TextEditingController();
@@ -213,17 +213,36 @@ class _DevicesScreenState extends State<DevicesScreen> {
     final state = widget.bridge.state;
     final p = YqTheme.paletteOf(context);
     final selfId = state.deviceId.replaceAll(RegExp(r'[\s\u2009\u00A0]+'), '');
-    final remoteDevices = state.devices
-        .where((d) {
+    bool isSelfDevice(YqDeviceItem d) {
+      if (d.isSelf) return true;
+      final id = d.id.replaceAll(RegExp(r'[\s\u2009\u00A0]+'), '');
+      return selfId.isNotEmpty && id == selfId;
+    }
+
+    final visibleDevices =
+        state.devices.where((d) {
           final id = d.id.replaceAll(RegExp(r'[\s\u2009\u00A0]+'), '');
           if (id == 'local') return false;
-          if (selfId.isNotEmpty && id == selfId) return false;
+          // When logged in, display ALL bound devices under the account
+          // (including this machine, online peers, and offline peers).
+          if (!state.account.loggedIn && isSelfDevice(d)) return false;
           return true;
-        })
-        .toList(growable: false);
-    final filtered = remoteDevices
+        }).toList()..sort((a, b) {
+          if (a.online != b.online) return a.online ? -1 : 1;
+          final aSelf = isSelfDevice(a);
+          final bSelf = isSelfDevice(b);
+          if (aSelf != bSelf) return aSelf ? -1 : 1;
+          return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+        });
+
+    final onlineCount = visibleDevices.where((d) => d.online).length;
+    final offlineCount = visibleDevices.length - onlineCount;
+    final wolCount = visibleDevices.where((d) => d.mac.isNotEmpty).length;
+
+    final filtered = visibleDevices
         .where((d) {
           if (_filter == _DeviceFilter.online && !d.online) return false;
+          if (_filter == _DeviceFilter.offline && d.online) return false;
           if (_filter == _DeviceFilter.wol && d.mac.isEmpty) return false;
           if (_query.isEmpty) return true;
           final q = _query.toLowerCase();
@@ -329,7 +348,14 @@ class _DevicesScreenState extends State<DevicesScreen> {
                 ],
               ),
               SizedBox(height: isCompact ? 10 : 16),
-              _buildAccountBanner(context, state.account, compact: isCompact),
+              _buildAccountBanner(
+                context,
+                state.account,
+                totalDevices: visibleDevices.length,
+                onlineCount: onlineCount,
+                offlineCount: offlineCount,
+                compact: isCompact,
+              ),
               if (state.networkStatusKind == YqNetworkStatusKind.error &&
                   state.networkStatus.isNotEmpty) ...[
                 SizedBox(height: isCompact ? 10 : 16),
@@ -346,7 +372,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
               SizedBox(height: isCompact ? 10 : 18),
               if (widget.bridge.isLoading)
                 _buildLoadingState(context)
-              else if (remoteDevices.isEmpty)
+              else if (visibleDevices.isEmpty)
                 _buildEmptyState(context, state.account)
               else ...[
                 Wrap(
@@ -374,25 +400,28 @@ class _DevicesScreenState extends State<DevicesScreen> {
                       children: [
                         ChoiceChip(
                           key: const Key('devices_filter_all'),
-                          label: Text('全部 (${remoteDevices.length})'),
+                          label: Text('全部 (${visibleDevices.length})'),
                           selected: _filter == _DeviceFilter.all,
                           onSelected: (_) =>
                               setState(() => _filter = _DeviceFilter.all),
                         ),
                         ChoiceChip(
                           key: const Key('devices_filter_online'),
-                          label: Text(
-                            '在线 (${remoteDevices.where((d) => d.online).length})',
-                          ),
+                          label: Text('在线 ($onlineCount)'),
                           selected: _filter == _DeviceFilter.online,
                           onSelected: (_) =>
                               setState(() => _filter = _DeviceFilter.online),
                         ),
                         ChoiceChip(
+                          key: const Key('devices_filter_offline'),
+                          label: Text('离线 ($offlineCount)'),
+                          selected: _filter == _DeviceFilter.offline,
+                          onSelected: (_) =>
+                              setState(() => _filter = _DeviceFilter.offline),
+                        ),
+                        ChoiceChip(
                           key: const Key('devices_filter_wol'),
-                          label: Text(
-                            '支持 WOL (${remoteDevices.where((d) => d.mac.isNotEmpty).length})',
-                          ),
+                          label: Text('支持 WOL ($wolCount)'),
                           selected: _filter == _DeviceFilter.wol,
                           onSelected: (_) =>
                               setState(() => _filter = _DeviceFilter.wol),
@@ -476,25 +505,32 @@ class _DevicesScreenState extends State<DevicesScreen> {
                                 width: cardW,
                                 child: _DeviceWallCard(
                                   device: device,
+                                  isSelf: isSelfDevice(device),
                                   isGrid: true,
                                   compact: isCompact,
                                   onConnect:
                                       (
                                         permission, {
                                         bool headlessTerminal = false,
-                                      }) => widget.bridge.connect(
-                                        target: device.id,
-                                        code: '',
-                                        permission: permission,
-                                        headlessTerminal: headlessTerminal,
-                                      ),
+                                      }) {
+                                        final res = widget.bridge.connect(
+                                          target: device.id,
+                                          code: '',
+                                          permission: permission,
+                                          headlessTerminal: headlessTerminal,
+                                        );
+                                        if (!res.ok && res.message.isNotEmpty) {
+                                          _showSnack(res.message);
+                                        }
+                                      },
                                   onBindMac: () => _openWolBindDialog(device),
                                   onWake: () => _wakeDevice(device),
                                   onRename: () => _openRenameDialog(device),
                                   onPasswordConnect: () =>
                                       _openPasswordConnectDialog(device),
-                                  onUnbindDevice: () =>
-                                      _confirmUnbindDevice(device),
+                                  onUnbindDevice: isSelfDevice(device)
+                                      ? _unbindLocalDevice
+                                      : () => _confirmUnbindDevice(device),
                                 ),
                               ),
                             )
@@ -511,24 +547,32 @@ class _DevicesScreenState extends State<DevicesScreen> {
                             padding: const EdgeInsets.only(bottom: 12),
                             child: _DeviceWallCard(
                               device: device,
+                              isSelf: isSelfDevice(device),
                               isGrid: false,
+                              compact: isCompact,
                               onConnect:
                                   (
                                     permission, {
                                     bool headlessTerminal = false,
-                                  }) => widget.bridge.connect(
-                                    target: device.id,
-                                    code: '',
-                                    permission: permission,
-                                    headlessTerminal: headlessTerminal,
-                                  ),
+                                  }) {
+                                    final res = widget.bridge.connect(
+                                      target: device.id,
+                                      code: '',
+                                      permission: permission,
+                                      headlessTerminal: headlessTerminal,
+                                    );
+                                    if (!res.ok && res.message.isNotEmpty) {
+                                      _showSnack(res.message);
+                                    }
+                                  },
                               onBindMac: () => _openWolBindDialog(device),
                               onWake: () => _wakeDevice(device),
                               onRename: () => _openRenameDialog(device),
                               onPasswordConnect: () =>
                                   _openPasswordConnectDialog(device),
-                              onUnbindDevice: () =>
-                                  _confirmUnbindDevice(device),
+                              onUnbindDevice: isSelfDevice(device)
+                                  ? _unbindLocalDevice
+                                  : () => _confirmUnbindDevice(device),
                             ),
                           ),
                         )
@@ -580,6 +624,9 @@ class _DevicesScreenState extends State<DevicesScreen> {
   Widget _buildAccountBanner(
     BuildContext context,
     YqAccountState account, {
+    int totalDevices = 0,
+    int onlineCount = 0,
+    int offlineCount = 0,
     bool compact = false,
   }) {
     final p = YqTheme.paletteOf(context);
@@ -758,7 +805,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
                         ),
                         const SizedBox(height: 4),
                         Text(
-                          '已关联 ${account.peerCount} 台同账号互信对端设备${account.requirePassword ? ' · 本机已启用连接密码二次校验' : ''}',
+                          '账号下共 $totalDevices 台设备（在线 $onlineCount · 离线 $offlineCount）${account.requirePassword ? ' · 本机已启用连接密码二次校验' : ''}',
                           style: TextStyle(
                             color: p.textSecondary,
                             fontSize: 12.5,
@@ -950,6 +997,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
 class _DeviceWallCard extends StatelessWidget {
   const _DeviceWallCard({
     required this.device,
+    this.isSelf = false,
     required this.isGrid,
     this.compact = false,
     required this.onConnect,
@@ -961,6 +1009,7 @@ class _DeviceWallCard extends StatelessWidget {
   });
 
   final YqDeviceItem device;
+  final bool isSelf;
   final bool isGrid;
   final bool compact;
   final void Function(String permission, {bool headlessTerminal}) onConnect;
@@ -1027,6 +1076,14 @@ class _DeviceWallCard extends StatelessWidget {
                       fontWeight: FontWeight.w700,
                     ),
                   ),
+                  if (isSelf)
+                    _StatusChip(
+                      key: Key('device_self_badge_${device.id}'),
+                      label: '本机',
+                      bg: p.navActiveBg,
+                      border: p.navActiveBorder,
+                      fg: p.navActiveFg,
+                    ),
                   _StatusChip(
                     label: device.online ? '在线' : '离线',
                     bg: device.online ? p.okBg : p.cardSubtleBg,
@@ -1115,6 +1172,7 @@ class _DeviceWallCard extends StatelessWidget {
     final actionsBlock = Wrap(
       spacing: compact ? 6 : 8,
       runSpacing: compact ? 6 : 8,
+      crossAxisAlignment: WrapCrossAlignment.center,
       children: [
         OutlinedButton.icon(
           key: Key('device_bind_mac_${device.id}'),
@@ -1123,7 +1181,7 @@ class _DeviceWallCard extends StatelessWidget {
           icon: const Icon(Icons.memory_rounded, size: 15),
           label: Text(hasMac ? '编辑 MAC' : '绑定 MAC'),
         ),
-        if (device.online) ...[
+        if (!isSelf && device.online) ...[
           OutlinedButton(
             style: outlinedStyle,
             onPressed: () => onConnect('view'),
@@ -1150,7 +1208,7 @@ class _DeviceWallCard extends StatelessWidget {
             icon: const Icon(Icons.desktop_windows_rounded, size: 16),
             label: const Text('远程桌面'),
           ),
-        ] else if (hasMac)
+        ] else if (!isSelf && hasMac)
           FilledButton.icon(
             key: Key('device_wol_wake_${device.id}'),
             style: filledStyle,
@@ -1178,7 +1236,7 @@ class _DeviceWallCard extends StatelessWidget {
               side: BorderSide(color: p.errorBorder),
             ),
             icon: const Icon(Icons.link_off_rounded, size: 15),
-            label: const Text('从账号移除'),
+            label: Text(isSelf ? '解绑本机' : '从账号移除'),
           ),
         ],
       ],

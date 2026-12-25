@@ -505,14 +505,25 @@ fn account_c_abi_end_to_end_bind_rename_wol_sync_security_and_logout() {
             assert_eq!(dev["name"], "MacBook 工作室");
             assert_eq!(dev["hostname"], "PeerMacBook");
             assert_eq!(dev["accountBound"], true);
+            assert_eq!(dev["isSelf"], false);
             assert!(dev["lastSeenUnixMs"].as_u64().unwrap_or(0) > 0);
             assert_eq!(s["account"]["peerCount"], 1);
+            // Local bound machine must ALSO appear in `devices` with `isSelf == true`!
+            assert_eq!(s["devices"].as_array().unwrap().len(), 2);
+            assert!(
+                s["devices"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|d| d["isSelf"] == true && d["accountBound"] == true)
+            );
             renamed_ok = true;
             break;
         }
         std::thread::sleep(Duration::from_millis(30));
     }
     assert!(renamed_ok, "accountRenameDevice did not update devices");
+    assert_eq!(dispatch(&json!({ "op": "refresh_devices" }))["ok"], true);
 
     // Verify `account_peers.json` recorded the peer EndpointId.
     let peers = AccountPeersStore::open(tmp.path()).unwrap().load().unwrap();

@@ -1087,6 +1087,7 @@ class YqDeviceItem {
     required this.platform,
     required this.online,
     required this.controlled,
+    this.isSelf = false,
     this.mac = '',
     this.broadcast = '',
     this.alias = '',
@@ -1100,6 +1101,7 @@ class YqDeviceItem {
   final String platform;
   final bool online;
   final bool controlled;
+  final bool isSelf;
   final String mac;
   final String broadcast;
   final String alias;
@@ -1114,6 +1116,7 @@ class YqDeviceItem {
       platform: _asString(json['platform']),
       online: _asBool(json['online']),
       controlled: _asBool(json['controlled']),
+      isSelf: _asBool(json['isSelf']),
       mac: _asString(json['mac']),
       broadcast: _asString(json['broadcast']),
       alias: _asString(json['alias']),
@@ -1128,6 +1131,7 @@ class YqDeviceItem {
     String? platform,
     bool? online,
     bool? controlled,
+    bool? isSelf,
     String? mac,
     String? broadcast,
     String? alias,
@@ -1141,6 +1145,7 @@ class YqDeviceItem {
       platform: platform ?? this.platform,
       online: online ?? this.online,
       controlled: controlled ?? this.controlled,
+      isSelf: isSelf ?? this.isSelf,
       mac: mac ?? this.mac,
       broadcast: broadcast ?? this.broadcast,
       alias: alias ?? this.alias,

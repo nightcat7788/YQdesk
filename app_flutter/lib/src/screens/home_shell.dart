@@ -45,9 +45,16 @@ class _HomeShellState extends State<HomeShell> {
     });
   }
 
+  void _selectTab(YqNavTab tab) {
+    setState(() => _currentTab = tab);
+    if (tab == YqNavTab.devices) {
+      widget.bridge.refresh();
+    }
+  }
+
   Future<void> _handleAccountAction() async {
     if (widget.bridge.state.account.loggedIn) {
-      setState(() => _currentTab = YqNavTab.devices);
+      _selectTab(YqNavTab.devices);
       return;
     }
     await showDialog<YqCommandResult>(
@@ -92,7 +99,7 @@ class _HomeShellState extends State<HomeShell> {
               account: state.account,
               footerOnline: state.footerOnline,
               footerStatus: state.footerStatus,
-              onSelectTab: (tab) => setState(() => _currentTab = tab),
+              onSelectTab: _selectTab,
               onAccountTap: _handleAccountAction,
             ),
             VerticalDivider(width: 1, thickness: 1, color: p.border),
@@ -176,8 +183,7 @@ class _HomeShellState extends State<HomeShell> {
       bottomNavigationBar: NavigationBar(
         key: const Key('mobile_navigation_bar'),
         selectedIndex: _currentTab.index,
-        onDestinationSelected: (idx) =>
-            setState(() => _currentTab = YqNavTab.values[idx]),
+        onDestinationSelected: (idx) => _selectTab(YqNavTab.values[idx]),
         destinations: YqNavTab.values
             .map(
               (tab) =>

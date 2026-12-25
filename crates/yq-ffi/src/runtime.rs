@@ -522,6 +522,12 @@ enum Command {
         id: String,
         alias: String,
     },
+    #[serde(
+        alias = "refreshDevices",
+        alias = "accountRefresh",
+        alias = "account_refresh"
+    )]
+    RefreshDevices,
 }
 
 fn default_bind_this_device() -> bool {
@@ -1110,6 +1116,10 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             Err(err) => DispatchResponse::err(err).to_json(),
         },
         Command::AccountLogout => match rt.account.logout() {
+            Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::RefreshDevices => match rt.account.refresh_devices() {
             Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
             Err(err) => DispatchResponse::err(err).to_json(),
         },

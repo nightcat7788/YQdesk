@@ -477,7 +477,10 @@ class YqFfiBridge extends ChangeNotifier {
     mockWheels.clear();
     mockKeys.clear();
     mockGamepads.clear();
+    mockSentTexts.clear();
   }
+
+  final List<String> mockSentTexts = <String>[];
 
   void _syncCursorLockFromState({bool forceUnlock = false}) {
     final session = _state.session;
@@ -509,7 +512,7 @@ class YqFfiBridge extends ChangeNotifier {
 
   void refresh() {
     if (_native != null) {
-      _refreshFromNative();
+      dispatch({'op': 'refresh_devices'});
     } else {
       notifyListeners();
     }
@@ -683,12 +686,14 @@ class YqFfiBridge extends ChangeNotifier {
 
   YqCommandResult accountLogin({
     required String serverUrl,
+    String registrationCode = '',
     required String username,
     required String password,
     bool bindThisDevice = true,
   }) => dispatch({
     'op': 'account_login',
     'serverUrl': serverUrl,
+    if (registrationCode.isNotEmpty) 'registrationCode': registrationCode,
     'username': username,
     'password': password,
     'bindThisDevice': bindThisDevice,
@@ -1306,6 +1311,10 @@ class YqFfiBridge extends ChangeNotifier {
           isRegister: op == 'account_register',
           cmd: cmd,
         );
+
+      case 'refresh_devices':
+      case 'account_refresh':
+        return const YqCommandResult(ok: true);
 
       case 'account_logout':
         _state = _state.copyWith(
@@ -2078,7 +2087,12 @@ class YqFfiBridge extends ChangeNotifier {
         return _handleMockServiceOp(op);
 
       case 'send_shortcut':
+        return const YqCommandResult(ok: true);
       case 'send_text':
+        final txt = (cmd['text'] ?? '').toString();
+        if (txt.isNotEmpty) {
+          mockSentTexts.add(txt);
+        }
         return const YqCommandResult(ok: true);
 
       case 'set_color_mode':

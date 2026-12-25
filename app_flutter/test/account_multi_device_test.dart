@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:yqdesk_flutter/main.dart';
@@ -613,6 +614,160 @@ void main() {
       await tester.tap(find.text('注册账号'));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'Logged-in DevicesScreen shows ALL account devices (including this machine, online peers, and offline peers) with offline filter',
+    (WidgetTester tester) async {
+      final bridge = YqFfiBridge.mock(
+        initialState: const YqState(
+          deviceId: '310031137',
+          account: YqAccountState(
+            loggedIn: true,
+            username: 'nightcat',
+            thisDeviceBound: true,
+            peerCount: 2,
+          ),
+          devices: [
+            YqDeviceItem(
+              id: '310031137',
+              name: 'YQ-NB',
+              hostname: 'YQ-NB',
+              platform: 'windows',
+              online: true,
+              controlled: false,
+              accountBound: true,
+            ),
+            YqDeviceItem(
+              id: '619204831',
+              name: '工作室主机',
+              hostname: 'STUDIO-PC',
+              platform: 'windows',
+              online: true,
+              controlled: false,
+              accountBound: true,
+            ),
+            YqDeviceItem(
+              id: '730534867',
+              name: 'YQ-AMD',
+              hostname: 'YQ-AMD',
+              platform: 'windows',
+              online: false,
+              controlled: false,
+              accountBound: true,
+              lastSeenUnixMs: 1766600000000,
+            ),
+          ],
+        ),
+      );
+      addTearDown(bridge.dispose);
+
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(YqDeskApp(bridge: bridge));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('nav_item_devices')));
+      await tester.pumpAndSettle();
+
+      // ALL 3 bound devices (this machine + online peer + offline peer) are shown!
+      expect(find.text('YQ-NB'), findsOneWidget);
+      expect(find.text('工作室主机'), findsOneWidget);
+      expect(find.text('YQ-AMD'), findsOneWidget);
+      expect(
+        find.byKey(const Key('device_self_badge_310031137')),
+        findsOneWidget,
+      );
+      // Self device must NOT expose self-connect button, while online peer does.
+      expect(find.byKey(const Key('device_desktop_310031137')), findsNothing);
+      expect(find.byKey(const Key('device_desktop_619204831')), findsOneWidget);
+
+      // Offline filter chip exists and filters strictly to offline devices.
+      expect(find.byKey(const Key('devices_filter_offline')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('devices_filter_offline')));
+      await tester.pumpAndSettle();
+      expect(find.text('YQ-AMD'), findsOneWidget);
+      expect(find.text('YQ-NB'), findsNothing);
+      expect(find.text('工作室主机'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'StreamScreen supports Chinese IME composition/commit via TextInputClient and suppresses duplicate KeyRepeatEvent',
+    (WidgetTester tester) async {
+      final bridge = YqFfiBridge.mock(
+        initialState: const YqState(
+          deviceId: '310031137',
+          session: YqSessionState(
+            phase: YqSessionPhase.connected,
+            peerLabel: 'YQ-AMD (730 534 867)',
+            width: 1920,
+            height: 1080,
+          ),
+        ),
+      );
+      addTearDown(bridge.dispose);
+
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(YqDeskApp(bridge: bridge));
+      await tester.pumpAndSettle();
+
+      // Simulate Windows/macOS/Mobile IME composing "nihao" (uncommitted) -> nothing sent yet.
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: '  nihao',
+          selection: TextSelection.collapsed(offset: 7),
+          composing: TextRange(start: 2, end: 7),
+        ),
+      );
+      await tester.pump();
+      expect(bridge.mockSentTexts, isEmpty);
+
+      // IME commits "你好世界！" (composing collapsed) -> forwarded to remote via sendText!
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: '  你好世界！',
+          selection: TextSelection.collapsed(offset: 7),
+          composing: TextRange.empty,
+        ),
+      );
+      await tester.pump();
+      expect(bridge.mockSentTexts, ['你好世界！']);
+
+      // Direct full-width Chinese punctuation commit ("，。？") -> forwarded via sendText!
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: '  ，。？',
+          selection: TextSelection.collapsed(offset: 5),
+          composing: TextRange.empty,
+        ),
+      );
+      await tester.pump();
+      expect(bridge.mockSentTexts, ['你好世界！', '，。？']);
+
+      // Hardware English 'a' + KeyRepeatEvent + WM_CHAR duplicate 'a' echo:
+      // sends 1 KeyDown + 1 KeyUp scancode, suppresses KeyRepeatEvent, and does NOT double-type 'a'!
+      bridge.clearMockInputLogs();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyA, character: 'a');
+      await tester.sendKeyRepeatEvent(LogicalKeyboardKey.keyA, character: 'a');
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: '  a',
+          selection: TextSelection.collapsed(offset: 3),
+          composing: TextRange.empty,
+        ),
+      );
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyA);
+      await tester.pump();
+      expect(bridge.mockKeys.where((k) => k.down).length, 1);
+      expect(bridge.mockKeys.where((k) => !k.down).length, 1);
+      expect(bridge.mockSentTexts, isEmpty);
     },
   );
 }

@@ -550,6 +550,50 @@ impl AccountHost {
         })
     }
 
+    /// Immediately fetches the latest account/directory device list from the
+    /// server (both online and offline devices) without waiting for the 30s
+    /// heartbeat timer.
+    pub fn refresh_devices(&self) -> Result<String, String> {
+        let session = AccountSessionStore::open(&self.data_dir)
+            .and_then(|s| s.load())
+            .unwrap_or_default();
+        if session.is_logged_in() {
+            let data_dir = self.data_dir.clone();
+            let secret_key = self.secret_key.clone();
+            let state = Arc::clone(&self.state);
+            let controlling_short_id = Arc::clone(&self.controlling_short_id);
+            self.runtime.spawn(async move {
+                let settings = SettingsStore::open(&data_dir)
+                    .and_then(|s| s.load())
+                    .unwrap_or_default();
+                let url = if session.server_url.trim().is_empty() {
+                    settings.server_url.trim().to_owned()
+                } else {
+                    session.server_url.trim().to_owned()
+                };
+                if url.is_empty() {
+                    return;
+                }
+                if let Ok(dir) = HttpDirectory::new(&url, &settings.registration_code)
+                    && let Ok(rows) = dir.account_devices(&session.session_token).await
+                {
+                    let local_pk = secret_key.public().to_string();
+                    let local_id = resolve_local_short_id(&data_dir, &state);
+                    apply_account_devices_and_peers(
+                        &data_dir,
+                        &local_pk,
+                        local_id.as_deref(),
+                        rows,
+                        &state,
+                        &controlling_short_id,
+                    );
+                }
+            });
+        }
+        self.controlled.reload_presence();
+        Ok("正在同步最新设备状态…".to_owned())
+    }
+
     /// Logs out immediately: clears `account.json` and `account_peers.json`
     /// synchronously (revoking passwordless peer trust right away), resets
     /// `AppState`, and invalidates the server session in the background.
@@ -1171,15 +1215,19 @@ mod tests {
         let snap = state.snapshot();
         assert!(snap.account.this_device_bound);
         assert_eq!(snap.account.peer_count, 1);
-        assert_eq!(snap.devices.len(), 1);
-        assert_eq!(snap.devices[0].id, "444555666");
-        assert_eq!(snap.devices[0].name, "Studio Mac");
-        assert_eq!(snap.devices[0].alias, "Studio Mac");
-        assert_eq!(snap.devices[0].hostname, "MacBookPro");
-        assert_eq!(snap.devices[0].platform, "macos");
-        assert!(snap.devices[0].account_bound);
-        assert_eq!(snap.devices[0].last_seen_unix_ms, 9_500);
-        assert_eq!(snap.devices[0].mac, "AA:BB:CC:DD:EE:01");
+        // Account view must include ALL bound devices (both local self + offline peer).
+        assert_eq!(snap.devices.len(), 2);
+        assert_eq!(snap.devices[0].id, "111222333");
+        assert!(snap.devices[0].online);
+        assert_eq!(snap.devices[1].id, "444555666");
+        assert!(!snap.devices[1].online);
+        assert_eq!(snap.devices[1].name, "Studio Mac");
+        assert_eq!(snap.devices[1].alias, "Studio Mac");
+        assert_eq!(snap.devices[1].hostname, "MacBookPro");
+        assert_eq!(snap.devices[1].platform, "macos");
+        assert!(snap.devices[1].account_bound);
+        assert_eq!(snap.devices[1].last_seen_unix_ms, 9_500);
+        assert_eq!(snap.devices[1].mac, "AA:BB:CC:DD:EE:01");
         assert!(is_same_account_trusted_peer(dir.path(), &peer_key.public()));
 
         // Remote unbind detected on next heartbeat -> clears peers immediately.

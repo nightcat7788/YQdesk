@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -32,10 +33,25 @@ class StreamScreen extends StatefulWidget {
 }
 
 class _StreamScreenState extends State<StreamScreen>
-    with WidgetsBindingObserver {
+    with WidgetsBindingObserver, TextInputClient {
+  static const String _kImeSentinel = '  ';
+  static const TextEditingValue _kImeSentinelValue = TextEditingValue(
+    text: _kImeSentinel,
+    selection: TextSelection.collapsed(offset: _kImeSentinel.length),
+  );
+
   final FocusNode _canvasFocusNode = FocusNode(debugLabel: 'StreamCanvasFocus');
   final YqVirtualKeybarController _keybarController =
       YqVirtualKeybarController();
+  TextInputConnection? _imeConnection;
+  TextEditingValue _imeValue = _kImeSentinelValue;
+  bool _isImeComposing = false;
+  Offset _lastPointerLocalPos = const Offset(320, 240);
+  String? _lastHardwareChar;
+  DateTime? _lastHardwareCharAt;
+  DateTime? _lastHardwareBackspaceAt;
+  DateTime? _lastHardwareEnterAt;
+
   StreamSubscription<List<String>>? _dropSub;
   Timer? _toastTimer;
   int? _textureId;
@@ -59,9 +75,11 @@ class _StreamScreenState extends State<StreamScreen>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     HardwareKeyboard.instance.addHandler(_handleGlobalKeyEvent);
+    _canvasFocusNode.addListener(_handleCanvasFocusChanged);
     _lastSeenNotice = widget.bridge.state.session.notice;
     _dropSub = widget.bridge.onFilesDropped.listen(_handleFilesDropped);
     unawaited(_ensureTexture());
+    WidgetsBinding.instance.addPostFrameCallback((_) => _syncImeConnection());
   }
 
   @override
@@ -75,6 +93,7 @@ class _StreamScreenState extends State<StreamScreen>
       _isKeybarOpen = false;
       _hudTextFocused = false;
     }
+    WidgetsBinding.instance.addPostFrameCallback((_) => _syncImeConnection());
   }
 
   Future<void> _ensureTexture() async {
@@ -161,6 +180,8 @@ class _StreamScreenState extends State<StreamScreen>
 
   @override
   void dispose() {
+    _detachImeConnection();
+    _canvasFocusNode.removeListener(_handleCanvasFocusChanged);
     HardwareKeyboard.instance.removeHandler(_handleGlobalKeyEvent);
     WidgetsBinding.instance.removeObserver(this);
     _dropSub?.cancel();
@@ -247,11 +268,244 @@ class _StreamScreenState extends State<StreamScreen>
     return false;
   }
 
+  void _handleCanvasFocusChanged() {
+    if (!_canvasFocusNode.hasFocus) {
+      _isImeComposing = false;
+    }
+    _syncImeConnection();
+  }
+
+  bool get _shouldAttachIme {
+    if (!mounted || !_canvasFocusNode.hasFocus) return false;
+    final session = widget.bridge.state.session;
+    return session.phase == YqSessionPhase.connected &&
+        !session.readOnly &&
+        !session.headlessTerminal &&
+        !session.relativeMouse &&
+        !_hudTextFocused &&
+        !_hasAnyTextOverlayOpen;
+  }
+
+  bool get _isDesktopPlatform =>
+      defaultTargetPlatform == TargetPlatform.windows ||
+      defaultTargetPlatform == TargetPlatform.macOS ||
+      defaultTargetPlatform == TargetPlatform.linux;
+
+  void _syncImeConnection() {
+    if (!mounted) return;
+    if (_shouldAttachIme) {
+      if (_imeConnection == null || !_imeConnection!.attached) {
+        _imeConnection = TextInput.attach(
+          this,
+          const TextInputConfiguration(
+            inputType: TextInputType.text,
+            autocorrect: false,
+            enableSuggestions: false,
+            inputAction: TextInputAction.newline,
+          ),
+        );
+        _resetImeEditingState();
+        _updateImeGeometry(_lastPointerLocalPos);
+        if (_isDesktopPlatform) {
+          // Enables Win32 IMM32/TSF (Microsoft Pinyin / Sogou) & macOS/Linux IME
+          // on the desktop canvas without popping an on-screen touch keyboard.
+          _imeConnection!.show();
+        }
+      }
+    } else {
+      _detachImeConnection();
+    }
+  }
+
+  void _detachImeConnection() {
+    _isImeComposing = false;
+    final conn = _imeConnection;
+    _imeConnection = null;
+    if (conn != null && conn.attached) {
+      conn.close();
+    }
+  }
+
+  void _resetImeEditingState() {
+    _imeValue = _kImeSentinelValue;
+    _isImeComposing = false;
+    final conn = _imeConnection;
+    if (conn != null && conn.attached) {
+      conn.setEditingState(_kImeSentinelValue);
+    }
+  }
+
+  void _updateImeGeometry(Offset localPos) {
+    _lastPointerLocalPos = localPos;
+    final conn = _imeConnection;
+    if (conn == null || !conn.attached || !mounted) return;
+    final renderObj = context.findRenderObject();
+    if (renderObj is RenderBox && renderObj.hasSize) {
+      final size = renderObj.size;
+      final cx = localPos.dx.clamp(0.0, size.width);
+      final cy = localPos.dy.clamp(0.0, size.height);
+      final caret = Rect.fromLTWH(cx, cy, 1, 20);
+      conn.setEditableSizeAndTransform(size, renderObj.getTransformTo(null));
+      conn.setCaretRect(caret);
+      conn.setComposingRect(caret);
+    }
+  }
+
+  void _openSoftKeyboard() {
+    if (!_canvasFocusNode.hasFocus) {
+      _canvasFocusNode.requestFocus();
+    }
+    _syncImeConnection();
+    _imeConnection?.show();
+  }
+
+  // ---- TextInputClient implementation for CJK IME & soft keyboard ----
+
+  @override
+  TextEditingValue? get currentTextEditingValue => _imeValue;
+
+  @override
+  AutofillScope? get currentAutofillScope => null;
+
+  @override
+  void updateEditingValue(TextEditingValue value) {
+    final session = widget.bridge.state.session;
+    if (session.readOnly ||
+        _hudTextFocused ||
+        _hasAnyTextOverlayOpen ||
+        session.phase != YqSessionPhase.connected) {
+      _resetImeEditingState();
+      return;
+    }
+
+    final composing = value.composing.isValid && !value.composing.isCollapsed;
+    _isImeComposing = composing;
+    if (composing) {
+      // Keep uncommitted Pinyin/IME preedit string untouched until candidate commit.
+      _imeValue = value;
+      return;
+    }
+
+    final now = DateTime.now();
+
+    // Soft-keyboard Backspace deletes into our 2-space sentinel prefix.
+    if (value.text.length < _kImeSentinel.length && value.text.trim().isEmpty) {
+      _resetImeEditingState();
+      final recentHwBs =
+          _lastHardwareBackspaceAt != null &&
+          now.difference(_lastHardwareBackspaceAt!).inMilliseconds <= 80;
+      if (!recentHwBs) {
+        widget.bridge.sendKey(0x0E, false, true);
+        widget.bridge.sendKey(0x0E, false, false);
+        _keybarController.consumeLatchedModifiers();
+      }
+      return;
+    }
+
+    final String committed;
+    if (value.text.startsWith(_kImeSentinel)) {
+      committed = value.text.substring(_kImeSentinel.length);
+    } else {
+      committed = value.text.trimLeft();
+    }
+
+    _resetImeEditingState();
+    if (committed.isEmpty) return;
+
+    // Deduplicate single ASCII characters already dispatched as hardware scancodes.
+    if (_lastHardwareChar != null &&
+        _lastHardwareCharAt != null &&
+        committed == _lastHardwareChar &&
+        now.difference(_lastHardwareCharAt!).inMilliseconds <= 80) {
+      _lastHardwareChar = null;
+      return;
+    }
+
+    if (committed == '\n' || committed == '\r\n') {
+      final recentHwEnter =
+          _lastHardwareEnterAt != null &&
+          now.difference(_lastHardwareEnterAt!).inMilliseconds <= 80;
+      if (!recentHwEnter) {
+        widget.bridge.sendKey(0x1C, false, true);
+        widget.bridge.sendKey(0x1C, false, false);
+        _keybarController.consumeLatchedModifiers();
+      }
+      return;
+    }
+
+    widget.bridge.sendText(committed);
+    _keybarController.consumeLatchedModifiers();
+  }
+
+  @override
+  void performAction(TextInputAction action) {
+    final session = widget.bridge.state.session;
+    if (session.readOnly || session.phase != YqSessionPhase.connected) return;
+    if (action == TextInputAction.newline ||
+        action == TextInputAction.done ||
+        action == TextInputAction.send ||
+        action == TextInputAction.go ||
+        action == TextInputAction.search) {
+      final now = DateTime.now();
+      final recentHwEnter =
+          _lastHardwareEnterAt != null &&
+          now.difference(_lastHardwareEnterAt!).inMilliseconds <= 80;
+      if (!recentHwEnter) {
+        widget.bridge.sendKey(0x1C, false, true);
+        widget.bridge.sendKey(0x1C, false, false);
+        _keybarController.consumeLatchedModifiers();
+      }
+    }
+  }
+
+  @override
+  void updateFloatingCursor(RawFloatingCursorPoint point) {}
+
+  @override
+  void showAutocorrectionPromptRect(int start, int end) {}
+
+  @override
+  void connectionClosed() {
+    _isImeComposing = false;
+    _imeConnection = null;
+  }
+
+  @override
+  void performPrivateCommand(String action, Map<String, dynamic> data) {}
+
+  @override
+  void insertTextPlaceholder(Size size) {}
+
+  @override
+  void removeTextPlaceholder() {}
+
+  @override
+  void showToolbar() {}
+
+  @override
+  void insertContent(KeyboardInsertedContent content) {}
+
+  @override
+  void didChangeInputControl(
+    TextInputControl? oldControl,
+    TextInputControl? newControl,
+  ) {}
+
+  @override
+  void performSelector(String selectorName) {}
+
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
     final session = widget.bridge.state.session;
     if (session.readOnly ||
         _hudTextFocused ||
+        _hasAnyTextOverlayOpen ||
         session.phase != YqSessionPhase.connected) {
+      return KeyEventResult.ignored;
+    }
+
+    // While local CJK IME is actively composing candidates (e.g. Pinyin "nihao"),
+    // leave all keys (1-9, Space, Enter, Backspace, Esc, Arrows) to the OS IME.
+    if (_isImeComposing) {
       return KeyEventResult.ignored;
     }
 
@@ -260,7 +514,27 @@ class _StreamScreenState extends State<StreamScreen>
       return KeyEventResult.ignored;
     }
 
-    if (event is KeyDownEvent || event is KeyRepeatEvent) {
+    // Remote OS already generates typematic auto-repeat while a key stays down;
+    // swallowing local KeyRepeatEvent avoids double-speed repeat.
+    if (event is KeyRepeatEvent) {
+      return KeyEventResult.handled;
+    }
+
+    if (event is KeyDownEvent) {
+      final now = DateTime.now();
+      if (!HardwareKeyboard.instance.isControlPressed &&
+          !HardwareKeyboard.instance.isAltPressed &&
+          !HardwareKeyboard.instance.isMetaPressed &&
+          event.character != null &&
+          event.character!.isNotEmpty) {
+        _lastHardwareChar = event.character;
+        _lastHardwareCharAt = now;
+      }
+      if (mapped.code == 0x0E && !mapped.extended) {
+        _lastHardwareBackspaceAt = now;
+      } else if (mapped.code == 0x1C) {
+        _lastHardwareEnterAt = now;
+      }
       widget.bridge.sendKey(mapped.code, mapped.extended, true);
       return KeyEventResult.handled;
     }
@@ -431,10 +705,13 @@ class _StreamScreenState extends State<StreamScreen>
       }
       if (!focused) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted && !_hudTextFocused) {
+          if (mounted && !_hudTextFocused && !_hasAnyTextOverlayOpen) {
             _canvasFocusNode.requestFocus();
           }
+          _syncImeConnection();
         });
+      } else {
+        _syncImeConnection();
       }
     }
 
@@ -566,25 +843,26 @@ class _StreamScreenState extends State<StreamScreen>
                   _showToast(res.message, isWarning: true);
                 }
               },
-              onSendGamepad: ({
-                int padIndex = 0,
-                int buttons = 0,
-                int leftTrigger = 0,
-                int rightTrigger = 0,
-                int thumbLx = 0,
-                int thumbLy = 0,
-                int thumbRx = 0,
-                int thumbRy = 0,
-              }) => widget.bridge.sendGamepad(
-                padIndex: padIndex,
-                buttons: buttons,
-                leftTrigger: leftTrigger,
-                rightTrigger: rightTrigger,
-                thumbLx: thumbLx,
-                thumbLy: thumbLy,
-                thumbRx: thumbRx,
-                thumbRy: thumbRy,
-              ),
+              onSendGamepad:
+                  ({
+                    int padIndex = 0,
+                    int buttons = 0,
+                    int leftTrigger = 0,
+                    int rightTrigger = 0,
+                    int thumbLx = 0,
+                    int thumbLy = 0,
+                    int thumbRx = 0,
+                    int thumbRy = 0,
+                  }) => widget.bridge.sendGamepad(
+                    padIndex: padIndex,
+                    buttons: buttons,
+                    leftTrigger: leftTrigger,
+                    rightTrigger: rightTrigger,
+                    thumbLx: thumbLx,
+                    thumbLy: thumbLy,
+                    thumbRx: thumbRx,
+                    thumbRy: thumbRy,
+                  ),
               onClose: () {
                 setState(() => _isGamepadOpen = false);
                 _restoreCanvasFocusIfIdle();
@@ -721,6 +999,7 @@ class _StreamScreenState extends State<StreamScreen>
               onKey: widget.bridge.sendKey,
               onToggleMacKeySwap: (enabled) =>
                   _handleToggleMacKeySwap(enabled, showToast: false),
+              onOpenSoftKeyboard: _openSoftKeyboard,
               onClose: () => setState(() => _isKeybarOpen = false),
             ),
           if (_isFileDrawerOpen &&
@@ -881,6 +1160,41 @@ class _StreamScreenState extends State<StreamScreen>
                     ),
                   ),
                   if (!session.readOnly) ...[
+                    Container(
+                      width: 1,
+                      height: 14,
+                      color: const Color(0xFF2D3E5B),
+                    ),
+                    InkWell(
+                      key: const Key('narrow_ime_btn'),
+                      borderRadius: BorderRadius.circular(999),
+                      onTap: _openSoftKeyboard,
+                      child: const Padding(
+                        padding: EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 4,
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.translate_rounded,
+                              size: 13,
+                              color: Color(0xFFFDE68A),
+                            ),
+                            SizedBox(width: 4),
+                            Text(
+                              '输入法',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
                     Container(
                       width: 1,
                       height: 14,
@@ -1052,6 +1366,7 @@ class _StreamScreenState extends State<StreamScreen>
             onMouseButton: widget.bridge.sendMouseButton,
             onWheel: widget.bridge.sendWheel,
             onReleaseAll: widget.bridge.releaseAllInput,
+            onLocalPointerUpdate: _updateImeGeometry,
             child: Center(
               child: AspectRatio(
                 aspectRatio: aspectRatio,

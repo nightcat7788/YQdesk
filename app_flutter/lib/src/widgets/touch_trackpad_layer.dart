@@ -24,6 +24,7 @@ class YqTouchTrackpadLayer extends StatefulWidget {
     required this.onMouseButton,
     required this.onWheel,
     required this.onReleaseAll,
+    this.onLocalPointerUpdate,
     required this.child,
   });
 
@@ -40,6 +41,7 @@ class YqTouchTrackpadLayer extends StatefulWidget {
   onMouseButton;
   final void Function(int dx120, int dy120, double nx, double ny) onWheel;
   final VoidCallback onReleaseAll;
+  final ValueChanged<Offset>? onLocalPointerUpdate;
   final Widget child;
 
   @override
@@ -199,6 +201,7 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
   // ---- Native desktop mouse handlers (100% preserved) ----
 
   void _handleMouseHoverOrMove(PointerEvent event) {
+    widget.onLocalPointerUpdate?.call(event.localPosition);
     if (!_canSendInput) return;
     if (widget.relativeMouse) {
       final dx = event.delta.dx.round();
@@ -213,6 +216,7 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
   }
 
   void _handleMouseDown(PointerDownEvent event) {
+    widget.onLocalPointerUpdate?.call(event.localPosition);
     widget.onRequestCanvasFocus();
     if (!_canSendInput) return;
     final (nx, ny) = _normalizeCanvasPoint(event.localPosition);

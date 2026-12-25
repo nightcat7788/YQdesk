@@ -209,6 +209,7 @@ mod tests {
                 platform: "windows".to_owned(),
                 online: false,
                 controlled: false,
+                is_self: false,
                 account_bound: false,
                 last_seen_unix_ms: 0,
                 mac: String::new(),

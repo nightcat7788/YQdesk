@@ -266,6 +266,7 @@ pub struct DeviceSnapshot {
     pub platform: String,
     pub online: bool,
     pub controlled: bool,
+    pub is_self: bool,
     pub account_bound: bool,
     pub last_seen_unix_ms: u64,
     pub mac: String,
