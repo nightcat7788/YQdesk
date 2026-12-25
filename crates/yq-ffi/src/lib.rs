@@ -1306,4 +1306,64 @@ mod tests {
 
         unsafe { yq_ffi_shutdown() };
     }
+
+    #[test]
+    fn v3_phase1_cursor_state_snapshot_and_startup_mute_recovery() {
+        use yq_core::protocol::CursorShape;
+
+        let _guard = TEST_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let recovery_file = tmp.path().join("mute_recovery.json");
+
+        #[cfg(windows)]
+        let current_sys_muted = {
+            use yq_core::platform::SpeakerMute;
+            yq_platform_windows::audio_mute::EndpointMute::new()
+                .ok()
+                .and_then(|d| d.get_muted().ok())
+                .unwrap_or(false)
+        };
+        #[cfg(not(windows))]
+        let current_sys_muted = false;
+
+        std::fs::write(
+            &recovery_file,
+            serde_json::json!({ "originalMuted": current_sys_muted }).to_string(),
+        )
+        .unwrap();
+        assert!(recovery_file.exists());
+
+        let dir_c = CString::new(tmp.path().to_str().unwrap()).unwrap();
+        unsafe {
+            yq_ffi_shutdown();
+            assert_eq!(yq_ffi_init(dir_c.as_ptr()), 0);
+        }
+
+        #[cfg(windows)]
+        assert!(
+            !recovery_file.exists(),
+            "yq_ffi_init must self-heal and remove stale mute_recovery.json on startup"
+        );
+
+        let state_str = take_c_string(unsafe { yq_ffi_get_state_json() });
+        let parsed: serde_json::Value = serde_json::from_str(&state_str).unwrap();
+        assert_eq!(parsed["session"]["cursorShape"], "default");
+        assert_eq!(parsed["session"]["remoteCursorLocked"], false);
+
+        unsafe { yq_ffi_shutdown() };
+
+        // Direct unit check on controller_host cursor state apply + disconnect/reconnect reset.
+        let app_state = state::AppState::default();
+        controller_host::apply_remote_cursor_state(&app_state, CursorShape::Pointer, false);
+        assert_eq!(app_state.snapshot().session.cursor_shape, "pointer");
+        assert!(!app_state.snapshot().session.remote_cursor_locked);
+
+        controller_host::apply_remote_cursor_state(&app_state, CursorShape::Hidden, true);
+        assert_eq!(app_state.snapshot().session.cursor_shape, "hidden");
+        assert!(app_state.snapshot().session.remote_cursor_locked);
+
+        app_state.update(|s| controller_host::reset_remote_cursor_state(&mut s.session));
+        assert_eq!(app_state.snapshot().session.cursor_shape, "default");
+        assert!(!app_state.snapshot().session.remote_cursor_locked);
+    }
 }

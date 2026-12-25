@@ -18,6 +18,8 @@ pub mod clipboard;
 #[cfg(windows)]
 pub mod color;
 #[cfg(windows)]
+pub mod cursor;
+#[cfg(windows)]
 pub mod decoder;
 #[cfg(windows)]
 pub mod desktop_switch;

@@ -12,9 +12,9 @@ use tokio::sync::{mpsc, watch};
 use yq_core::auth::GraceTrust;
 use yq_core::port_forward::run_controlled_port_forward;
 use yq_core::protocol::{
-    ColorMode, ControlMessage, DisplayEntry, DisplayInfo, FEATURE_GAMEPAD, FEATURE_HIGH_FPS,
-    FEATURE_MULTI_DISPLAY, FEATURE_TRUE_COLOR_444, QualityTier, RejectReason, our_features,
-    permission,
+    ColorMode, ControlMessage, DisplayEntry, DisplayInfo, FEATURE_CURSOR_SHAPE, FEATURE_GAMEPAD,
+    FEATURE_HIGH_FPS, FEATURE_MULTI_DISPLAY, FEATURE_TRUE_COLOR_444, QualityTier, RejectReason,
+    our_features, permission,
 };
 use yq_core::settings::{PasswordStoreFile, SettingsStore, TrustedDevices};
 use yq_core::ticket::{TICKET_TTL, Ticket, generate_token, new_ticket};
@@ -54,7 +54,7 @@ use yq_core::media::send::{AdaptMode, SenderConfig, SenderHandle, SenderSnapshot
 #[cfg(windows)]
 use yq_core::platform::{
     CapturedFrame, EncodedBytes, Encoder, EncoderCapabilities, InputInjector, PlatformError,
-    ScaleTier, SpeakerMute,
+    ScaleTier,
 };
 #[cfg(windows)]
 use yq_core::protocol::{AUDIO_CODEC_OPUS, AudioFormat, Codec, InputKind};
@@ -63,9 +63,11 @@ use yq_core::transport::Incoming;
 #[cfg(windows)]
 use yq_platform_windows::audio_capture::LoopbackCapture;
 #[cfg(windows)]
-use yq_platform_windows::audio_mute::EndpointMute;
+use yq_platform_windows::audio_mute::{MuteReason, SpeakerMuteCoordinator};
 #[cfg(windows)]
 use yq_platform_windows::capture_dxgi::DxgiCapture;
+#[cfg(windows)]
+use yq_platform_windows::cursor::{CURSOR_POLL_INTERVAL, WinCursorMonitor};
 #[cfg(windows)]
 use yq_platform_windows::gpu::{Gpu, pick_render_gpu};
 #[cfg(windows)]
@@ -876,15 +878,15 @@ impl InputInjector for OverlayNotingInjector {
 #[cfg(windows)]
 struct PrivacyCurtainGuard {
     handle: Option<PrivacyCurtainHandle>,
-    pre_privacy_muted: Option<bool>,
+    mute_coord: Arc<SpeakerMuteCoordinator>,
 }
 
 #[cfg(windows)]
 impl PrivacyCurtainGuard {
-    fn new() -> Self {
+    fn new(mute_coord: Arc<SpeakerMuteCoordinator>) -> Self {
         Self {
             handle: None,
-            pre_privacy_muted: None,
+            mute_coord,
         }
     }
 
@@ -904,13 +906,8 @@ impl PrivacyCurtainGuard {
         // Clean up any stale handle before creating a fresh curtain.
         self.deactivate();
         let handle = PrivacyCurtainHandle::activate(events).map_err(|e| e.to_string())?;
-        let pre_muted = EndpointMute::new().ok().and_then(|mut dev| {
-            let orig = dev.get_muted().ok();
-            let _ = dev.set_muted(true);
-            orig
-        });
+        let _ = self.mute_coord.set_muted(MuteReason::Privacy, true);
         self.handle = Some(handle);
-        self.pre_privacy_muted = pre_muted;
         Ok(())
     }
 
@@ -918,11 +915,7 @@ impl PrivacyCurtainGuard {
         if let Some(handle) = self.handle.take() {
             handle.shutdown();
         }
-        if let Some(prev_muted) = self.pre_privacy_muted.take()
-            && let Ok(mut dev) = EndpointMute::new()
-        {
-            let _ = dev.set_muted(prev_muted);
-        }
+        let _ = self.mute_coord.set_muted(MuteReason::Privacy, false);
     }
 }
 
@@ -1059,11 +1052,21 @@ async fn run_controlled_session_windows(
         Arc::clone(&gamepad_bridge),
     ));
 
+    let mute_coord = Arc::new(SpeakerMuteCoordinator::new(data_dir.clone()));
+    let session_mute_guard = mute_coord.session_guard();
+
     let (audio_shut_tx, audio_shut_rx) = watch::channel(false);
     let mut audio_task = tokio::spawn(run_audio_control_windows(
         Arc::clone(&session),
         session.granted() == permission::CONTROL,
+        Arc::clone(&mute_coord),
         audio_shut_rx,
+    ));
+
+    let (cursor_shut_tx, cursor_shut_rx) = watch::channel(false);
+    let cursor_task = tokio::spawn(run_cursor_monitor_windows(
+        Arc::clone(&session),
+        cursor_shut_rx,
     ));
 
     let entries = enumerate_display_entries(&gpu).await;
@@ -1084,7 +1087,7 @@ async fn run_controlled_session_windows(
     let mut current_dims = initial_stream_dims();
 
     let (curtain_ev_tx, mut curtain_ev_rx) = mpsc::unbounded_channel::<PrivacyCurtainEvent>();
-    let mut privacy_guard = PrivacyCurtainGuard::new();
+    let mut privacy_guard = PrivacyCurtainGuard::new(Arc::clone(&mute_coord));
     let (mut term_host, mut term_rx) = ControlledTerminalHost::new(data_dir);
 
     let lost = loop {
@@ -1464,6 +1467,15 @@ async fn run_controlled_session_windows(
         }
     };
 
+    let _ = cursor_shut_tx.send(true);
+    cursor_task.abort();
+    // Tear down privacy curtain and restore pre-session speaker mute state
+    // IMMEDIATELY before awaiting any slow pipeline joins (`pf_task`,
+    // `audio_task`, `sender.join()`, `session.close()`). `session_mute_guard`
+    // also restores on `Drop` if this future is aborted mid-await.
+    privacy_guard.deactivate();
+    session_mute_guard.restore_now();
+
     term_host.close_all();
     let _ = pf_stop_tx.send(true);
     if tokio::time::timeout(PIPELINE_JOIN_BOUND, &mut pf_task)
@@ -1472,9 +1484,6 @@ async fn run_controlled_session_windows(
     {
         pf_task.abort();
     }
-    // Always tear down privacy curtain and restore pre-privacy mute BEFORE
-    // audio_task finishes its own session-level mute restoration.
-    privacy_guard.deactivate();
 
     let _ = audio_shut_tx.send(true);
     if tokio::time::timeout(PIPELINE_JOIN_BOUND, &mut audio_task)
@@ -1635,9 +1644,42 @@ async fn incoming_loop_windows(
 }
 
 #[cfg(windows)]
+async fn run_cursor_monitor_windows(
+    session: Arc<ControlledSession>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut monitor = WinCursorMonitor::new();
+    let mut ticker = tokio::time::interval(CURSOR_POLL_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            _ = ticker.tick() => {
+                if !session.peer_features().has(FEATURE_CURSOR_SHAPE) {
+                    continue;
+                }
+                if let Some(state) = monitor.poll_change()
+                    && session
+                        .send_control(ControlMessage::CursorState {
+                            shape: state.shape,
+                            locked: state.locked,
+                        })
+                        .await
+                        .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 async fn run_audio_control_windows(
     session: Arc<ControlledSession>,
     granted_control: bool,
+    mute_coord: Arc<SpeakerMuteCoordinator>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     const AUDIO_FORMAT: AudioFormat = AudioFormat {
@@ -1648,10 +1690,6 @@ async fn run_audio_control_windows(
     };
     let mut control = session.subscribe_control();
     let mut sender: Option<(AudioSenderHandle, watch::Sender<bool>)> = None;
-    let mut mute_device = EndpointMute::new().ok();
-    let original_muted = mute_device.as_ref().and_then(|d| d.get_muted().ok());
-    let mut mute_changed = false;
-    let mut restore_on_end = true;
 
     loop {
         tokio::select! {
@@ -1699,13 +1737,9 @@ async fn run_audio_control_windows(
                         let _ = tokio::time::timeout(PIPELINE_JOIN_BOUND, handle.join()).await;
                     }
                 }
-                Ok(ControlMessage::SetSpeakerMute { muted, restore_on_end: restore }) => {
-                    if granted_control
-                        && let Some(dev) = mute_device.as_mut()
-                        && dev.set_muted(muted).is_ok()
-                    {
-                        mute_changed = true;
-                        restore_on_end = restore;
+                Ok(ControlMessage::SetSpeakerMute { muted, restore_on_end }) => {
+                    if granted_control {
+                        let _ = mute_coord.set_remote_mute(muted, restore_on_end);
                     }
                 }
                 Ok(_) => {}
@@ -1718,12 +1752,6 @@ async fn run_audio_control_windows(
     if let Some((handle, _tx)) = sender.take() {
         handle.stop();
         let _ = tokio::time::timeout(PIPELINE_JOIN_BOUND, handle.join()).await;
-    }
-    if restore_on_end
-        && mute_changed
-        && let (Some(dev), Some(orig)) = (mute_device.as_mut(), original_muted)
-    {
-        let _ = dev.set_muted(orig);
     }
 }
 

@@ -12,11 +12,11 @@ use std::time::Instant;
 use iroh::SecretKey;
 use yq_core::protocol::{
     AudioDatagram, CONTROL_MAX_LEN, ClipboardMessage, Codec, ColorMode, ControlMessage,
-    FRAME_HEADER_LEN, FrameHeader, InputEvent, InputKind, MAX_TOTAL_SHARDS, MouseButton,
-    MoveDatagram, QualityTier, ReceiverReport, SHARD_HEADER_LEN, SenderStats, ShardHeader,
-    StreamReport, decode_audio_datagram, decode_clipboard, decode_control, decode_input,
-    decode_move_datagram, encode_audio_datagram, encode_clipboard, encode_control, encode_input,
-    encode_move_datagram, wire::decode,
+    CursorShape, FRAME_HEADER_LEN, FrameHeader, InputEvent, InputKind, MAX_TOTAL_SHARDS,
+    MouseButton, MoveDatagram, QualityTier, ReceiverReport, SHARD_HEADER_LEN, SenderStats,
+    ShardHeader, StreamReport, decode_audio_datagram, decode_clipboard, decode_control,
+    decode_input, decode_move_datagram, encode_audio_datagram, encode_clipboard, encode_control,
+    encode_input, encode_move_datagram, wire::decode,
 };
 use yq_core::ticket::{TICKET_TTL, Ticket, new_ticket};
 
@@ -216,6 +216,10 @@ fn control_frames_take_broken_and_lying_input() {
             batch_id: 99,
             ok: true,
             message: "mounted".into(),
+        },
+        ControlMessage::CursorState {
+            shape: CursorShape::Hidden,
+            locked: true,
         },
     ];
     let honest: Vec<Vec<u8>> = messages

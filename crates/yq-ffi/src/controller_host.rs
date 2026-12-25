@@ -16,7 +16,7 @@ use yq_core::discovery::{self, LanDevice};
 use yq_core::panel::{PanelNumbers, format_hud_telemetry};
 use yq_core::pin::PinStore;
 use yq_core::protocol::{
-    Capabilities, Codec, ColorMode, ControlMessage, DisplayEntry, FEATURE_AUDIO,
+    Capabilities, Codec, ColorMode, ControlMessage, CursorShape, DisplayEntry, FEATURE_AUDIO,
     FEATURE_FILE_TRANSFER, FEATURE_GAMEPAD, FEATURE_HIGH_FPS, FEATURE_PORT_FORWARD,
     FEATURE_PRIVACY_MODE, FEATURE_QUALITY_TIER, FEATURE_TERMINAL, FEATURE_TRUE_COLOR_444,
     FEATURE_WOL_RELAY, QualityTier, our_features, permission,
@@ -818,6 +818,7 @@ async fn run_controller_task(
                         s.session.gamepad_backend.clear();
                         s.session.port_forward_supported = port_forward_supported;
                         s.session.clipboard_sync = Default::default();
+                        reset_remote_cursor_state(&mut s.session);
                     });
                     if can_control {
                         gamepad_host = Some(ControllerGamepadHost::start(
@@ -924,6 +925,7 @@ async fn run_controller_task(
                         s.session.privacy_mode = false;
                         s.session.gamepad_enabled = false;
                         s.session.gamepad_backend.clear();
+                        reset_remote_cursor_state(&mut s.session);
                     });
                 }
                 Some(SessionEvent::GivenUp(err)) => {
@@ -1127,6 +1129,9 @@ async fn run_controller_task(
                     clip_host
                         .coordinator()
                         .on_remote_files_mounted(batch_id, ok, message);
+                }
+                Some(ControlMessage::CursorState { shape, locked }) => {
+                    apply_remote_cursor_state(&ctx.state, shape, locked);
                 }
                 _ => {}
             },
@@ -1660,6 +1665,20 @@ fn set_session_error(state: &Arc<AppState>, error: String) {
         s.session.error = error;
         s.session.notice.clear();
         s.session.pin_alert = None;
+        reset_remote_cursor_state(&mut s.session);
+    });
+}
+
+pub(crate) fn reset_remote_cursor_state(session: &mut SessionSnapshot) {
+    session.cursor_shape = CursorShape::Default.as_str().to_owned();
+    session.remote_cursor_locked = false;
+}
+
+pub(crate) fn apply_remote_cursor_state(state: &AppState, shape: CursorShape, locked: bool) {
+    let shape_str = shape.as_str().to_owned();
+    state.update(|s| {
+        s.session.cursor_shape = shape_str;
+        s.session.remote_cursor_locked = locked;
     });
 }
 

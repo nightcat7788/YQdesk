@@ -89,6 +89,11 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
     };
     std::fs::create_dir_all(&data_dir).map_err(|e| format!("无法创建数据目录：{e}"))?;
 
+    #[cfg(windows)]
+    {
+        let _ = yq_platform_windows::audio_mute::recover_stale_mute(&data_dir);
+    }
+
     let node_key = load_or_create_node_key(&data_dir)?;
     let endpoint_id = node_key.key.public();
 

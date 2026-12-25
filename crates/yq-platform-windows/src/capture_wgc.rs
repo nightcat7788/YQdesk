@@ -145,6 +145,11 @@ fn open_session(gpu: &Gpu, display_id: u8) -> Result<WgcSession, PlatformError> 
         let session = pool
             .CreateCaptureSession(&item)
             .map_err(|e| other("CreateCaptureSession", e))?;
+        // Hide the OS cursor embedded in WGC frames so the controller renders
+        // a single 0ms local hardware cursor without double-cursor ghosting.
+        // Older Windows builds lacking IGraphicsCaptureSession2 return an
+        // unsupported HRESULT, which we ignore gracefully.
+        let _ = session.SetIsCursorCaptureEnabled(false);
         session
             .StartCapture()
             .map_err(|e| other("StartCapture", e))?;

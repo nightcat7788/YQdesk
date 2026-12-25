@@ -640,7 +640,8 @@ fn every_control_message_variant_encodes_within_the_bound() {
             | ControlMessage::SetGamepadEnabled { .. }
             | ControlMessage::GamepadBackendState { .. }
             | ControlMessage::ClipboardStageFiles { .. }
-            | ControlMessage::ClipboardFilesMounted { .. } => encode_control(msg),
+            | ControlMessage::ClipboardFilesMounted { .. }
+            | ControlMessage::CursorState { .. } => encode_control(msg),
         }
     }
     let samples = [
@@ -838,6 +839,10 @@ fn every_control_message_variant_encodes_within_the_bound() {
             batch_id: 7,
             ok: true,
             message: String::new(),
+        },
+        ControlMessage::CursorState {
+            shape: CursorShape::Pointer,
+            locked: true,
         },
     ];
     for msg in &samples {
@@ -1051,4 +1056,63 @@ fn true_color_fps_and_gamepad_variants_append_after_wol_and_round_trip() {
         );
         assert_eq!(decode_control(&frame).unwrap(), *message);
     }
+}
+
+#[test]
+fn cursor_state_variant_appends_after_clipboard_and_round_trips() {
+    assert_eq!(FEATURE_CURSOR_SHAPE, 1 << 13);
+    assert_ne!(our_features() & FEATURE_CURSOR_SHAPE, 0);
+    assert_eq!(CursorShape::default(), CursorShape::Default);
+
+    let expected_shapes = [
+        (0u32, CursorShape::Default, "default"),
+        (1, CursorShape::Text, "text"),
+        (2, CursorShape::Pointer, "pointer"),
+        (3, CursorShape::Wait, "wait"),
+        (4, CursorShape::Progress, "progress"),
+        (5, CursorShape::Crosshair, "crosshair"),
+        (6, CursorShape::ResizeNwSe, "nwse"),
+        (7, CursorShape::ResizeNeSw, "nesw"),
+        (8, CursorShape::ResizeEw, "ew"),
+        (9, CursorShape::ResizeNs, "ns"),
+        (10, CursorShape::Move, "move"),
+        (11, CursorShape::NotAllowed, "not_allowed"),
+        (12, CursorShape::Help, "help"),
+        (13, CursorShape::Hidden, "hidden"),
+    ];
+    for (wire_idx, shape, name) in expected_shapes {
+        assert_eq!(shape.as_str(), name);
+        assert_eq!(CursorShape::from_name(name), Some(shape));
+        assert_eq!(
+            encode(&shape).unwrap(),
+            wire_idx.to_le_bytes().to_vec(),
+            "CursorShape::{shape:?} wire index must be frozen at {wire_idx}"
+        );
+
+        let msg = ControlMessage::CursorState {
+            shape,
+            locked: shape == CursorShape::Hidden,
+        };
+        let frame = encode_control(&msg).unwrap();
+        // Strictly after ClipboardFilesMounted (variant 53): wire index 54.
+        assert_eq!(&frame[4..8], &54u32.to_le_bytes());
+        assert!(
+            matches!(
+                prefix_decode_control(&frame),
+                Err(ControlReadError::Unknown)
+            ),
+            "prefix-only decoder must skip CursorState"
+        );
+        assert!(
+            matches!(
+                pre_stream_report_decode_control(&frame),
+                Err(ControlReadError::Unknown)
+            ),
+            "pre-3A decoder must skip CursorState"
+        );
+        assert_eq!(decode_control(&frame).unwrap(), msg);
+        let dbg = format!("{msg:?}");
+        assert!(dbg.contains("CursorState"));
+    }
+    assert_eq!(CursorShape::from_name("unknown_cursor"), None);
 }

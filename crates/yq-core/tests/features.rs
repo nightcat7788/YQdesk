@@ -88,6 +88,10 @@ fn the_product_announces_all_the_bits_we_speak() {
         our_features() & FEATURE_RICH_CLIPBOARD != 0,
         "rich clipboard bit must be on"
     );
+    assert!(
+        our_features() & FEATURE_CURSOR_SHAPE != 0,
+        "cursor shape sync bit must be on"
+    );
     assert_eq!(
         our_features(),
         FEATURE_FILE_TRANSFER
@@ -102,7 +106,8 @@ fn the_product_announces_all_the_bits_we_speak() {
             | FEATURE_PORT_FORWARD
             | FEATURE_TRUE_COLOR_444
             | FEATURE_HIGH_FPS
-            | FEATURE_RICH_CLIPBOARD,
+            | FEATURE_RICH_CLIPBOARD
+            | FEATURE_CURSOR_SHAPE,
         "every announced feature flag must match"
     );
 }
@@ -212,6 +217,7 @@ async fn the_product_announcement_reads_back_on_both_ends() {
         assert!(peer.has(FEATURE_TRUE_COLOR_444));
         assert!(peer.has(FEATURE_HIGH_FPS));
         assert!(peer.has(FEATURE_RICH_CLIPBOARD));
+        assert!(peer.has(FEATURE_CURSOR_SHAPE));
         assert!(!peer.is_empty());
     }
     remote.close().await;

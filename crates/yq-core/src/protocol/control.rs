@@ -147,6 +147,70 @@ impl ColorMode {
     }
 }
 
+/// Hardware cursor shape reported by the controlled side.
+/// Append-only: never renumber, only add at the end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CursorShape {
+    #[default]
+    Default,
+    Text,
+    Pointer,
+    Wait,
+    Progress,
+    Crosshair,
+    ResizeNwSe,
+    ResizeNeSw,
+    ResizeEw,
+    ResizeNs,
+    Move,
+    NotAllowed,
+    Help,
+    Hidden,
+}
+
+impl CursorShape {
+    /// Wire/JSON lowercase identifier matching the FFI `cursorShape` contract.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Text => "text",
+            Self::Pointer => "pointer",
+            Self::Wait => "wait",
+            Self::Progress => "progress",
+            Self::Crosshair => "crosshair",
+            Self::ResizeNwSe => "nwse",
+            Self::ResizeNeSw => "nesw",
+            Self::ResizeEw => "ew",
+            Self::ResizeNs => "ns",
+            Self::Move => "move",
+            Self::NotAllowed => "not_allowed",
+            Self::Help => "help",
+            Self::Hidden => "hidden",
+        }
+    }
+
+    /// Parses the JSON lowercase identifier into a [`CursorShape`].
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s {
+            "default" => Some(Self::Default),
+            "text" => Some(Self::Text),
+            "pointer" => Some(Self::Pointer),
+            "wait" => Some(Self::Wait),
+            "progress" => Some(Self::Progress),
+            "crosshair" => Some(Self::Crosshair),
+            "nwse" => Some(Self::ResizeNwSe),
+            "nesw" => Some(Self::ResizeNeSw),
+            "ew" => Some(Self::ResizeEw),
+            "ns" => Some(Self::ResizeNs),
+            "move" => Some(Self::Move),
+            "not_allowed" => Some(Self::NotAllowed),
+            "help" => Some(Self::Help),
+            "hidden" => Some(Self::Hidden),
+            _ => None,
+        }
+    }
+}
+
 /// Append-only: never renumber, only add at the end. Peers that only know a
 /// prefix of these variants stay compatible: unknown bodies decode to
 /// [`ControlReadError::Unknown`] and are skipped.
@@ -436,6 +500,13 @@ pub enum ControlMessage {
         batch_id: u64,
         ok: bool,
         message: String,
+    },
+    /// Controlled → controller: reports active system cursor shape and whether
+    /// the remote desktop has confined/hidden the cursor (e.g. FPS game lock).
+    /// Gated on the peer's `FEATURE_CURSOR_SHAPE`.
+    CursorState {
+        shape: CursorShape,
+        locked: bool,
     },
 }
 
@@ -732,6 +803,11 @@ impl std::fmt::Debug for ControlMessage {
                 .field("batch_id", batch_id)
                 .field("ok", ok)
                 .field("message", message)
+                .finish(),
+            Self::CursorState { shape, locked } => f
+                .debug_struct("CursorState")
+                .field("shape", shape)
+                .field("locked", locked)
                 .finish(),
         }
     }

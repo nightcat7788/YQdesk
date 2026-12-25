@@ -1,8 +1,8 @@
-//! Zero-copy triple-buffered D3D11 BGRA8 DXGI shared-handle presenter for
+//! Zero-copy quad-buffered (4-slot) D3D11 BGRA8 DXGI shared-handle presenter for
 //! Flutter Windows (`FlutterDesktopTextureRegistrar` GPU surface descriptor).
 //!
 //! Architecture:
-//! - Three `DXGI_FORMAT_B8G8R8A8_UNORM` textures created with
+//! - Four `DXGI_FORMAT_B8G8R8A8_UNORM` textures created with
 //!   `D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE` and
 //!   `D3D11_RESOURCE_MISC_SHARED`, each exposing its legacy DXGI shared handle
 //!   via `IDXGIResource::GetSharedHandle`.
@@ -10,11 +10,13 @@
 //!   directly (so overlapping or out-of-order acquires on Flutter's raster
 //!   thread can never have their texture overwritten):
 //!   1. Pass 1: pick a slot that is neither `latest_ready` nor in
-//!      `acquired_keeps`.
-//!   2. Pass 2: if 2 slots are in `acquired_keeps` and the 3rd is an
-//!      unacquired `latest_ready`, reclaim that 3rd slot and clear
+//!      `acquired_keeps` (with 4 slots, even when 2 slots are concurrently held
+//!      by Flutter's dual-buffered raster thread and 1 slot is `latest_ready`,
+//!      the 4th slot remains idle and hits Pass 1 with zero jitter).
+//!   2. Pass 2: if 3 slots are in `acquired_keeps` and the 4th is an
+//!      unacquired `latest_ready`, reclaim that 4th slot and clear
 //!      `latest_ready = None` under the lock before conversion starts.
-//!   3. Pass 3: if all 3 slots are simultaneously held in `acquired_keeps`,
+//!   3. Pass 3: if all 4 slots are simultaneously held in `acquired_keeps`,
 //!      allocate a fresh shared BGRA8 texture outside the lock and swap it
 //!      into a slot while leaving the old `ID3D11Texture2D` alive in
 //!      `acquired_keeps` until `release_surface` fires.
@@ -58,6 +60,9 @@ pub struct AcquiredDxgiSurface {
     pub submitted_ns: u64,
 }
 
+/// Number of BGRA8 DXGI shared texture slots in the ring pool.
+pub const SURFACE_SLOT_COUNT: usize = 4;
+
 /// Cap on the render-confirmation queue so orphaned releases cannot grow
 /// unbounded when no presenter is actively draining it.
 const MAX_RENDERED_QUEUE: usize = 256;
@@ -75,7 +80,7 @@ struct PoolState {
     next_slot_id: u32,
     width: u32,
     height: u32,
-    slots: Option<[TextureSlot; 3]>,
+    slots: Option<[TextureSlot; SURFACE_SLOT_COUNT]>,
     latest_ready: Option<usize>,
     /// Keeps every slot texture currently checked out by Flutter alive (with
     /// refcount) even across out-of-order releases, resolution changes, or
@@ -113,26 +118,22 @@ struct CallbackState {
 enum SlotPick {
     /// Pass 1: slot is neither `latest_ready` nor acquired.
     ReuseIdle(usize),
-    /// Pass 2: 2 slots are acquired; 3rd is unacquired `latest_ready`, so
+    /// Pass 2: 3 slots are acquired; 4th is unacquired `latest_ready`, so
     /// reclaim it and clear `latest_ready` before writing.
     ReclaimLatest(usize),
-    /// Pass 3: all 3 slots are currently acquired; allocate a fresh shared
+    /// Pass 3: all 4 slots are currently acquired; allocate a fresh shared
     /// texture and swap it into the chosen slot index.
     ReplaceAcquired(usize),
 }
 
-/// Pure 3-pass slot selection over `[slot_id; 3]`, `latest_ready`, and the
+/// Pure 3-pass slot selection over `[slot_id; 4]`, `latest_ready`, and the
 /// set of currently acquired slot IDs (`is_acquired`).
 fn select_writable_slot(
-    slot_ids: [u32; 3],
+    slot_ids: [u32; SURFACE_SLOT_COUNT],
     latest_ready: Option<usize>,
     mut is_acquired: impl FnMut(u32) -> bool,
 ) -> SlotPick {
-    let acquired = [
-        is_acquired(slot_ids[0]),
-        is_acquired(slot_ids[1]),
-        is_acquired(slot_ids[2]),
-    ];
+    let acquired = slot_ids.map(&mut is_acquired);
 
     // Pass 1: neither latest_ready nor acquired.
     for (idx, &acq) in acquired.iter().enumerate() {
@@ -141,16 +142,16 @@ fn select_writable_slot(
         }
     }
 
-    // Pass 2: unacquired latest_ready (when the other 2 slots are acquired).
+    // Pass 2: unacquired latest_ready (when the other 3 slots are acquired).
     if let Some(latest) = latest_ready
         && !acquired[latest]
     {
         return SlotPick::ReclaimLatest(latest);
     }
 
-    // Pass 3: all 3 slots are currently acquired; never overwrite an acquired
+    // Pass 3: all 4 slots are currently acquired; never overwrite an acquired
     // texture in-place — pick a non-latest slot to swap a fresh texture into.
-    for idx in 0..3 {
+    for idx in 0..SURFACE_SLOT_COUNT {
         if Some(idx) != latest_ready {
             return SlotPick::ReplaceAcquired(idx);
         }
@@ -187,7 +188,7 @@ fn allocate_shared_bgra(
     Ok((texture, handle.0 as usize))
 }
 
-/// Thread-safe triple-buffered DXGI shared-surface pool shared between the
+/// Thread-safe quad-buffered DXGI shared-surface pool shared between the
 /// FFI boundary (Flutter raster thread) and [`FlutterDxgiPresenter`] (decode
 /// thread).
 pub struct FlutterSurfacePool {
@@ -327,7 +328,7 @@ impl FlutterSurfacePool {
             if state.width == width && state.height == height && state.slots.is_some() {
                 let slot_ids = {
                     let slots = state.slots.as_ref().expect("slots checked above");
-                    [slots[0].slot_id, slots[1].slot_id, slots[2].slot_id]
+                    std::array::from_fn(|i| slots[i].slot_id)
                 };
                 match select_writable_slot(slot_ids, state.latest_ready, |id| {
                     state.acquired_keeps.contains_key(&id)
@@ -350,7 +351,7 @@ impl FlutterSurfacePool {
             }
         }
 
-        // Pass 3: all 3 slots were simultaneously held by Flutter. Allocate a
+        // Pass 3: all 4 slots were simultaneously held by Flutter. Allocate a
         // fresh shared texture outside the lock and swap it in so the old
         // texture remains untouched in `acquired_keeps` until released.
         if let Some(idx) = replace_idx {
@@ -375,17 +376,17 @@ impl FlutterSurfacePool {
             }
         }
 
-        // Slow path: first frame or resolution changed — allocate 3 new BGRA8
+        // Slow path: first frame or resolution changed — allocate 4 new BGRA8
         // shared textures outside the lock.
-        let mut created_raw = Vec::with_capacity(3);
-        for _ in 0..3 {
+        let mut created_raw = Vec::with_capacity(SURFACE_SLOT_COUNT);
+        for _ in 0..SURFACE_SLOT_COUNT {
             created_raw.push(allocate_shared_bgra(device, width, height)?);
         }
 
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mut iter = created_raw.into_iter();
-        let mut make_slot = || {
-            let (texture, shared_handle) = iter.next().expect("3 textures allocated");
+        let quad: [TextureSlot; SURFACE_SLOT_COUNT] = std::array::from_fn(|_| {
+            let (texture, shared_handle) = iter.next().expect("4 textures allocated");
             let slot_id = state.alloc_slot_id();
             TextureSlot {
                 slot_id,
@@ -395,13 +396,12 @@ impl FlutterSurfacePool {
                 height,
                 submitted_ns: 0,
             }
-        };
-        let triple = [make_slot(), make_slot(), make_slot()];
-        let first_id = triple[0].slot_id;
-        let first_tex = triple[0].texture.clone();
+        });
+        let first_id = quad[0].slot_id;
+        let first_tex = quad[0].texture.clone();
         state.width = width;
         state.height = height;
-        state.slots = Some(triple);
+        state.slots = Some(quad);
         state.latest_ready = None;
         Ok((0, first_id, first_tex))
     }
@@ -441,7 +441,7 @@ impl FlutterSurfacePool {
 }
 
 /// [`Presenter`] implementation that converts decoded NV12 frames into the
-/// shared [`FlutterSurfacePool`]'s triple-buffered BGRA8 DXGI shared textures.
+/// shared [`FlutterSurfacePool`]'s quad-buffered BGRA8 DXGI shared textures.
 pub struct FlutterDxgiPresenter {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -452,9 +452,9 @@ pub struct FlutterDxgiPresenter {
 
 impl FlutterDxgiPresenter {
     /// Creates a presenter bound to `gpu` and publishing frames into `pool`.
-    /// If `initial_width > 0 && initial_height > 0`, pre-allocates the 3
+    /// If `initial_width > 0 && initial_height > 0`, pre-allocates the 4
     /// BGRA8 shared slots eagerly; subsequent frames with different dimensions
-    /// automatically recreate the 3 slots.
+    /// automatically recreate the 4 slots.
     pub fn new(
         gpu: &Gpu,
         pool: Arc<FlutterSurfacePool>,
@@ -530,37 +530,32 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn overlapping_acquires_pick_third_free_slot_and_never_overwrite_held_slot() {
-        // Scenario from Round 1 review:
-        // slot_ids = [1, 2, 3].
-        // 1. Frame 0 published to idx 0 (id=1), Flutter acquires idx 0 (id=1).
-        // 2. Frame 1 published to idx 1 (id=2), Flutter acquires idx 1 (id=2) BEFORE releasing id=1.
-        // 3. Next writable pick must choose idx 2 (id=3), NEVER idx 0 (still held by Flutter).
-        let slot_ids = [1, 2, 3];
-        let mut acquired = HashSet::new();
-        acquired.insert(1);
-        acquired.insert(2);
+    fn two_acquired_plus_latest_ready_picks_fourth_idle_slot_without_jitter() {
+        // High-refresh dual-buffered rasterization:
+        // 2 slots concurrently held by Flutter's raster thread (id=1, id=2) +
+        // 1 slot published as `latest_ready` (idx=2, id=3).
+        // With 4 slots, idx=3 (id=4) MUST hit Pass 1 `ReuseIdle(3)` directly!
+        let slot_ids = [1, 2, 3, 4];
+        let acquired: HashSet<u32> = [1, 2].into_iter().collect();
 
-        let pick = select_writable_slot(slot_ids, Some(1), |id| acquired.contains(&id));
-        assert_eq!(pick, SlotPick::ReuseIdle(2));
-    }
-
-    #[test]
-    fn two_acquired_slots_with_unacquired_latest_reclaims_latest_safely() {
-        let slot_ids = [10, 11, 12];
-        let mut acquired = HashSet::new();
-        acquired.insert(10);
-        acquired.insert(11);
-
-        // idx 2 is latest_ready and unacquired -> Pass 2 reclaims idx 2.
         let pick = select_writable_slot(slot_ids, Some(2), |id| acquired.contains(&id));
-        assert_eq!(pick, SlotPick::ReclaimLatest(2));
+        assert_eq!(pick, SlotPick::ReuseIdle(3));
     }
 
     #[test]
-    fn all_three_slots_acquired_requests_fresh_replacement_never_overwrites() {
-        let slot_ids = [20, 21, 22];
-        let acquired: HashSet<u32> = [20, 21, 22].into_iter().collect();
+    fn three_acquired_slots_with_unacquired_latest_reclaims_latest_safely() {
+        let slot_ids = [10, 11, 12, 13];
+        let acquired: HashSet<u32> = [10, 11, 12].into_iter().collect();
+
+        // idx 3 is latest_ready and unacquired -> Pass 2 reclaims idx 3.
+        let pick = select_writable_slot(slot_ids, Some(3), |id| acquired.contains(&id));
+        assert_eq!(pick, SlotPick::ReclaimLatest(3));
+    }
+
+    #[test]
+    fn all_four_slots_acquired_requests_fresh_replacement_never_overwrites() {
+        let slot_ids = [20, 21, 22, 23];
+        let acquired: HashSet<u32> = [20, 21, 22, 23].into_iter().collect();
 
         let pick = select_writable_slot(slot_ids, Some(1), |id| acquired.contains(&id));
         assert_eq!(pick, SlotPick::ReplaceAcquired(0));

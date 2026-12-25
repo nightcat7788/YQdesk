@@ -371,6 +371,9 @@ pub struct SessionSnapshot {
     pub gamepad_backend: String,
     pub port_forward_supported: bool,
     pub clipboard_sync: ClipboardSyncSnapshot,
+    /// `"default" | "text" | "pointer" | "wait" | "progress" | "crosshair" | "nwse" | "nesw" | "ew" | "ns" | "move" | "not_allowed" | "help" | "hidden"`.
+    pub cursor_shape: String,
+    pub remote_cursor_locked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -543,6 +546,8 @@ impl Default for SessionSnapshot {
             gamepad_backend: String::new(),
             port_forward_supported: false,
             clipboard_sync: ClipboardSyncSnapshot::default(),
+            cursor_shape: "default".to_owned(),
+            remote_cursor_locked: false,
         }
     }
 }

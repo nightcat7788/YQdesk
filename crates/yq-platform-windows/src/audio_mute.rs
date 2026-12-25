@@ -1,18 +1,12 @@
-//! The controlled machine's speaker mute on the [`SpeakerMute`] trait:
-//! `IAudioEndpointVolume` on the default render endpoint.
-//!
-//! Grant and restore are the session's business, not this control's: the
-//! controller only sends a mute request to a session holding the CONTROL
-//! grant (the receiver-side permission check lives in the app wiring, and
-//! the session records the original mute state before its first mute and
-//! restores it on the way out - `MuteGuard` in the controlled side's audio
-//! block, so a dropped session never leaves the machine silent). This type
-//! only executes the two calls, `SetMute`/`GetMute`, and reports every
-//! `HRESULT` as a typed error: a device that vanished under the endpoint
-//! volume interface is [`PlatformError::DeviceLost`], everything else
-//! [`PlatformError::Other`] - never a panic.
+//! The controlled machine's speaker mute on the [`SpeakerMute`] trait
+//! (`IAudioEndpointVolume` on the default render endpoint) plus the
+//! reference-counted RAII [`SpeakerMuteCoordinator`] and `<data_dir>/mute_recovery.json`
+//! crash self-healing helper.
 
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
@@ -22,6 +16,64 @@ use yq_core::platform::{PlatformError, SpeakerMute};
 
 use crate::audio_capture::wasapi_error;
 
+/// Recovery file persisted inside `<data_dir>` before muting system speakers so
+/// an abnormal exit / crash can restore the user's pre-session speaker state on
+/// the next `yq_ffi_init`.
+pub const MUTE_RECOVERY_FILENAME: &str = "mute_recovery.json";
+
+/// Independent reasons capable of holding the controlled machine's speakers muted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MuteReason {
+    /// Controller requested `ControlMessage::SetSpeakerMute { muted: true, .. }`.
+    Remote,
+    /// Controlled-side privacy curtain is active.
+    Privacy,
+}
+
+impl MuteReason {
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Remote => 1 << 0,
+            Self::Privacy => 1 << 1,
+        }
+    }
+}
+
+/// On-disk JSON payload persisted in `<data_dir>/mute_recovery.json`
+/// (`{"originalMuted": false}` / `{"originalMuted": true}`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MuteRecoveryRecord {
+    pub original_muted: bool,
+}
+
+impl MuteRecoveryRecord {
+    pub fn to_json_bytes(self) -> Vec<u8> {
+        if self.original_muted {
+            br#"{"originalMuted":true}"#.to_vec()
+        } else {
+            br#"{"originalMuted":false}"#.to_vec()
+        }
+    }
+
+    pub fn from_json_str(raw: &str) -> Option<Self> {
+        let inner = raw.trim().strip_prefix('{')?.strip_suffix('}')?.trim();
+        let inner = inner.strip_suffix(',').unwrap_or(inner).trim();
+        let (key, val) = inner.split_once(':')?;
+        if key.trim() != r#""originalMuted""# {
+            return None;
+        }
+        match val.trim() {
+            "true" => Some(Self {
+                original_muted: true,
+            }),
+            "false" => Some(Self {
+                original_muted: false,
+            }),
+            _ => None,
+        }
+    }
+}
+
 /// The endpoint volume control of the machine's default render endpoint.
 pub struct EndpointMute {
     volume: IAudioEndpointVolume,
@@ -29,8 +81,7 @@ pub struct EndpointMute {
 
 // SAFETY: `IAudioEndpointVolume` is an agile (free-threaded) COM interface
 // activated in the MTA: no field is bound to a thread or apartment, so
-// moving the control between threads is sound (the session's mute guard
-// owns it wherever it runs; `ensure_mta` re-joins any caller).
+// moving the control between threads is sound (`ensure_mta` re-joins any caller).
 unsafe impl Send for EndpointMute {}
 
 impl EndpointMute {
@@ -81,17 +132,482 @@ impl SpeakerMute for EndpointMute {
     }
 }
 
+type MuteFactory = Box<dyn Fn() -> Result<Box<dyn SpeakerMute>, PlatformError> + Send + Sync>;
+
+struct CoordinatorInner {
+    device: Option<Box<dyn SpeakerMute>>,
+    active_reasons: u8,
+    original_muted: Option<bool>,
+    restore_on_end: bool,
+}
+
+impl CoordinatorInner {
+    fn ensure_device<'a>(
+        &'a mut self,
+        factory: &MuteFactory,
+    ) -> Result<&'a mut dyn SpeakerMute, PlatformError> {
+        if self.device.is_none() {
+            self.device = Some(factory()?);
+        }
+        Ok(self.device.as_deref_mut().expect("device initialized"))
+    }
+
+    fn get_muted_with_retry(&mut self, factory: &MuteFactory) -> Result<bool, PlatformError> {
+        match self.ensure_device(factory)?.get_muted() {
+            Ok(muted) => Ok(muted),
+            Err(PlatformError::DeviceLost(_)) => {
+                self.device = None;
+                self.ensure_device(factory)?.get_muted()
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn set_muted_with_retry(
+        &mut self,
+        factory: &MuteFactory,
+        muted: bool,
+    ) -> Result<(), PlatformError> {
+        match self.ensure_device(factory)?.set_muted(muted) {
+            Ok(()) => Ok(()),
+            Err(PlatformError::DeviceLost(_)) => {
+                self.device = None;
+                self.ensure_device(factory)?.set_muted(muted)
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn recovery_file_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(MUTE_RECOVERY_FILENAME)
+}
+
+fn write_recovery_file(data_dir: &Path, original_muted: bool) -> Result<(), PlatformError> {
+    std::fs::create_dir_all(data_dir)
+        .map_err(|e| PlatformError::Other(format!("create mute recovery dir: {e}")))?;
+    let payload = MuteRecoveryRecord { original_muted }.to_json_bytes();
+    let final_path = recovery_file_path(data_dir);
+    let tmp_path = data_dir.join("mute_recovery.json.tmp");
+
+    let write_tmp = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp_path)?;
+        f.write_all(&payload)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    match write_tmp {
+        Ok(()) => {
+            if std::fs::rename(&tmp_path, &final_path).is_err() {
+                let _ = std::fs::remove_file(&tmp_path);
+                std::fs::write(&final_path, &payload)
+                    .map_err(|e| PlatformError::Other(format!("write mute recovery: {e}")))?;
+            }
+        }
+        Err(_) => {
+            std::fs::write(&final_path, &payload)
+                .map_err(|e| PlatformError::Other(format!("write mute recovery: {e}")))?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_recovery_file(data_dir: &Path) {
+    let _ = std::fs::remove_file(recovery_file_path(data_dir));
+    let _ = std::fs::remove_file(data_dir.join("mute_recovery.json.tmp"));
+}
+
+/// Thread-safe reference-counted coordinator unifying [`MuteReason::Remote`]
+/// and [`MuteReason::Privacy`] so interleaved toggles or session disconnects
+/// never trap the controlled machine's speakers in a muted state.
+pub struct SpeakerMuteCoordinator {
+    data_dir: PathBuf,
+    factory: MuteFactory,
+    inner: Mutex<CoordinatorInner>,
+}
+
+impl SpeakerMuteCoordinator {
+    /// Creates a coordinator backed by Windows [`EndpointMute`] on the default
+    /// render endpoint.
+    pub fn new(data_dir: PathBuf) -> Self {
+        Self::with_factory(data_dir, || {
+            EndpointMute::new().map(|m| Box::new(m) as Box<dyn SpeakerMute>)
+        })
+    }
+
+    /// Creates a coordinator with an already-constructed [`SpeakerMute`]
+    /// implementation (primarily for deterministic unit testing).
+    pub fn with_device(data_dir: PathBuf, device: Box<dyn SpeakerMute>) -> Self {
+        Self {
+            data_dir,
+            factory: Box::new(|| Err(PlatformError::DeviceLost("injected device lost".into()))),
+            inner: Mutex::new(CoordinatorInner {
+                device: Some(device),
+                active_reasons: 0,
+                original_muted: None,
+                restore_on_end: true,
+            }),
+        }
+    }
+
+    /// Creates a coordinator using a custom [`SpeakerMute`] factory.
+    pub fn with_factory<F>(data_dir: PathBuf, factory: F) -> Self
+    where
+        F: Fn() -> Result<Box<dyn SpeakerMute>, PlatformError> + Send + Sync + 'static,
+    {
+        Self {
+            data_dir,
+            factory: Box::new(factory),
+            inner: Mutex::new(CoordinatorInner {
+                device: None,
+                active_reasons: 0,
+                original_muted: None,
+                restore_on_end: true,
+            }),
+        }
+    }
+
+    /// Creates an RAII session guard whose `Drop` (or explicit
+    /// [`SessionMuteGuard::restore_now`]) immediately restores `original_muted`
+    /// and removes `mute_recovery.json` even while `Arc<SpeakerMuteCoordinator>`
+    /// clones are still held by background tasks.
+    pub fn session_guard(self: &Arc<Self>) -> SessionMuteGuard {
+        SessionMuteGuard {
+            coord: Arc::clone(self),
+        }
+    }
+
+    /// Updates [`MuteReason::Remote`] along with its `restore_on_end` policy.
+    pub fn set_remote_mute(&self, muted: bool, restore_on_end: bool) -> Result<(), PlatformError> {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.restore_on_end = restore_on_end;
+        self.apply_reason_locked(&mut guard, MuteReason::Remote, muted)
+    }
+
+    /// Sets or clears an individual [`MuteReason`].
+    pub fn set_muted(&self, reason: MuteReason, muted: bool) -> Result<(), PlatformError> {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        self.apply_reason_locked(&mut guard, reason, muted)
+    }
+
+    fn apply_reason_locked(
+        &self,
+        guard: &mut CoordinatorInner,
+        reason: MuteReason,
+        muted: bool,
+    ) -> Result<(), PlatformError> {
+        let bit = reason.bit();
+        if muted {
+            if guard.active_reasons == 0 {
+                let orig = guard.get_muted_with_retry(&self.factory)?;
+                // Persist recovery file BEFORE muting system speakers so a hard
+                // crash at any point afterwards self-heals on next startup.
+                write_recovery_file(&self.data_dir, orig)?;
+                if let Err(err) = guard.set_muted_with_retry(&self.factory, true) {
+                    remove_recovery_file(&self.data_dir);
+                    return Err(err);
+                }
+                guard.original_muted = Some(orig);
+                guard.active_reasons = bit;
+            } else {
+                guard.active_reasons |= bit;
+            }
+            Ok(())
+        } else {
+            if guard.active_reasons & bit == 0 {
+                return Ok(());
+            }
+            let next = guard.active_reasons & !bit;
+            if next != 0 {
+                // Another reason is still holding the speakers muted.
+                guard.active_reasons = next;
+                return Ok(());
+            }
+            // All active mute reasons have cleared mid-session: restore
+            // `original_muted` and remove `mute_recovery.json`.
+            guard.active_reasons = 0;
+            let orig = guard.original_muted.take();
+            guard.restore_on_end = true;
+            let res = if let Some(orig_val) = orig {
+                guard.set_muted_with_retry(&self.factory, orig_val)
+            } else {
+                Ok(())
+            };
+            remove_recovery_file(&self.data_dir);
+            res
+        }
+    }
+
+    /// Idempotently clears all active mute reasons at session end, restoring
+    /// `original_muted` when `restore_on_end` is enabled and deleting
+    /// `mute_recovery.json`.
+    pub fn restore_and_clear(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let had_active = guard.active_reasons != 0 || guard.original_muted.is_some();
+        guard.active_reasons = 0;
+        let orig = guard.original_muted.take();
+        let should_restore = guard.restore_on_end;
+        guard.restore_on_end = true;
+        if had_active {
+            if should_restore
+                && let Some(orig_val) = orig
+                && let Err(err) = guard.set_muted_with_retry(&self.factory, orig_val)
+            {
+                tracing::warn!(error = %err, "会话结束恢复被控端扬声器音量状态失败");
+            }
+            remove_recovery_file(&self.data_dir);
+        }
+    }
+}
+
+impl Drop for SpeakerMuteCoordinator {
+    fn drop(&mut self) {
+        self.restore_and_clear();
+    }
+}
+
+/// Session-scoped RAII guard ensuring speaker mute restoration runs immediately
+/// when a controlled session exits (prior to slow background task `join`s).
+pub struct SessionMuteGuard {
+    coord: Arc<SpeakerMuteCoordinator>,
+}
+
+impl SessionMuteGuard {
+    /// Immediately restores speaker mute state and removes `mute_recovery.json`.
+    /// Subsequent calls (including `Drop`) are no-ops.
+    pub fn restore_now(&self) {
+        self.coord.restore_and_clear();
+    }
+}
+
+impl Drop for SessionMuteGuard {
+    fn drop(&mut self) {
+        self.coord.restore_and_clear();
+    }
+}
+
+/// Checks `<data_dir>/mute_recovery.json` on startup and restores the original
+/// system speaker mute state if a previous session crashed while muted.
+pub fn recover_stale_mute(data_dir: &Path) -> bool {
+    recover_stale_mute_with(data_dir, || {
+        EndpointMute::new().map(|m| Box::new(m) as Box<dyn SpeakerMute>)
+    })
+}
+
+/// Testable core of [`recover_stale_mute`] accepting an injectable
+/// [`SpeakerMute`] constructor.
+pub fn recover_stale_mute_with<F>(data_dir: &Path, open_device: F) -> bool
+where
+    F: FnOnce() -> Result<Box<dyn SpeakerMute>, PlatformError>,
+{
+    let path = recovery_file_path(data_dir);
+    if !path.exists() {
+        return false;
+    }
+    match std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| MuteRecoveryRecord::from_json_str(&raw))
+    {
+        Some(record) => match open_device() {
+            Ok(mut dev) => match dev.set_muted(record.original_muted) {
+                Ok(()) => {
+                    tracing::info!(
+                        original_muted = record.original_muted,
+                        "检测到残留 mute_recovery.json，已自愈恢复扬声器静音状态"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "执行 mute_recovery.json 扬声器静音自愈失败");
+                }
+            },
+            Err(err) => {
+                tracing::warn!(error = %err, "无可用音频输出设备执行 mute_recovery.json 自愈");
+            }
+        },
+        None => {
+            tracing::warn!("检测到损坏的 mute_recovery.json，已自动清理");
+        }
+    }
+    remove_recovery_file(data_dir);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[derive(Default)]
+    struct FakeAudioState {
+        muted: bool,
+        set_calls: Vec<bool>,
+        recovery_existed_before_mute: bool,
+    }
+
+    struct FakeSpeakerMute {
+        state: Arc<Mutex<FakeAudioState>>,
+        recovery_path: PathBuf,
+    }
+
+    impl FakeSpeakerMute {
+        fn new(initial_muted: bool, recovery_path: PathBuf) -> (Self, Arc<Mutex<FakeAudioState>>) {
+            let state = Arc::new(Mutex::new(FakeAudioState {
+                muted: initial_muted,
+                set_calls: Vec::new(),
+                recovery_existed_before_mute: false,
+            }));
+            (
+                Self {
+                    state: Arc::clone(&state),
+                    recovery_path,
+                },
+                state,
+            )
+        }
+    }
+
+    impl SpeakerMute for FakeSpeakerMute {
+        fn get_muted(&self) -> Result<bool, PlatformError> {
+            Ok(self.state.lock().unwrap().muted)
+        }
+
+        fn set_muted(&mut self, muted: bool) -> Result<(), PlatformError> {
+            let mut guard = self.state.lock().unwrap();
+            if muted
+                && self.recovery_path.exists()
+                && let Ok(raw) = std::fs::read_to_string(&self.recovery_path)
+                && MuteRecoveryRecord::from_json_str(&raw).is_some()
+            {
+                guard.recovery_existed_before_mute = true;
+            }
+            guard.muted = muted;
+            guard.set_calls.push(muted);
+            Ok(())
+        }
+    }
+
     #[test]
     fn the_mute_type_is_send() {
-        // The trait demands Send so the session's mute guard can own the
-        // control across the task's threads; the COM wrapper must satisfy
-        // it statically. This is a compile-time check with a value to keep
-        // clippy honest.
         fn assert_send<T: Send>() {}
+        fn assert_sync<T: Sync>() {}
         assert_send::<EndpointMute>();
+        assert_send::<SpeakerMuteCoordinator>();
+        assert_sync::<SpeakerMuteCoordinator>();
+    }
+
+    #[test]
+    fn cross_toggling_privacy_and_remote_mute_writes_recovery_first_and_never_locks_muted() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec_path = dir.path().join(MUTE_RECOVERY_FILENAME);
+        let (fake, state) = FakeSpeakerMute::new(false, rec_path.clone());
+        let coord = SpeakerMuteCoordinator::with_device(dir.path().to_path_buf(), Box::new(fake));
+
+        // 1. Remote mute ON: must persist mute_recovery.json BEFORE set_muted(true).
+        coord.set_remote_mute(true, true).unwrap();
+        assert!(state.lock().unwrap().muted);
+        assert!(state.lock().unwrap().recovery_existed_before_mute);
+        let record =
+            MuteRecoveryRecord::from_json_str(&std::fs::read_to_string(&rec_path).unwrap())
+                .unwrap();
+        assert!(!record.original_muted);
+
+        // 2. Privacy curtain ON while remote mute already active: keeps originalMuted = false!
+        coord.set_muted(MuteReason::Privacy, true).unwrap();
+        assert!(state.lock().unwrap().muted);
+        let record2 =
+            MuteRecoveryRecord::from_json_str(&std::fs::read_to_string(&rec_path).unwrap())
+                .unwrap();
+        assert!(!record2.original_muted);
+
+        // 3. Remote mute OFF while privacy still ON: speakers MUST remain muted!
+        coord.set_remote_mute(false, true).unwrap();
+        assert!(state.lock().unwrap().muted);
+        assert!(rec_path.exists());
+
+        // 4. Privacy OFF: all reasons cleared -> restores originalMuted (false) & deletes recovery file!
+        coord.set_muted(MuteReason::Privacy, false).unwrap();
+        assert!(!state.lock().unwrap().muted);
+        assert!(!rec_path.exists());
+
+        // 5. Reverse interleaving: Privacy ON -> Remote ON -> Privacy OFF -> Remote OFF.
+        coord.set_muted(MuteReason::Privacy, true).unwrap();
+        assert!(state.lock().unwrap().muted);
+        coord.set_remote_mute(true, true).unwrap();
+        coord.set_muted(MuteReason::Privacy, false).unwrap();
+        assert!(state.lock().unwrap().muted);
+        assert!(rec_path.exists());
+        coord.set_remote_mute(false, true).unwrap();
+        assert!(!state.lock().unwrap().muted);
+        assert!(!rec_path.exists());
+    }
+
+    #[test]
+    fn drop_session_guard_and_stale_recovery_self_heal_speakers_reliably() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec_path = dir.path().join(MUTE_RECOVERY_FILENAME);
+
+        // Case 1: SessionMuteGuard drops BEFORE background Arc clone drops -> restores immediately!
+        {
+            let (fake, state) = FakeSpeakerMute::new(false, rec_path.clone());
+            let coord = Arc::new(SpeakerMuteCoordinator::with_device(
+                dir.path().to_path_buf(),
+                Box::new(fake),
+            ));
+            let session_guard = coord.session_guard();
+            let bg_clone = Arc::clone(&coord);
+            coord.set_muted(MuteReason::Privacy, true).unwrap();
+            bg_clone.set_remote_mute(true, true).unwrap();
+            assert!(state.lock().unwrap().muted);
+            assert!(rec_path.exists());
+
+            // Dropping session_guard restores immediately even while bg_clone lives!
+            drop(session_guard);
+            assert!(!state.lock().unwrap().muted);
+            assert!(!rec_path.exists());
+            let calls_after_guard = state.lock().unwrap().set_calls.len();
+
+            // Dropping remaining Arcs is a clean idempotent no-op.
+            drop(bg_clone);
+            drop(coord);
+            assert_eq!(state.lock().unwrap().set_calls.len(), calls_after_guard);
+        }
+
+        // Case 2: Originally muted machine (originalMuted: true) stays muted on restore.
+        {
+            let (fake, state) = FakeSpeakerMute::new(true, rec_path.clone());
+            let coord =
+                SpeakerMuteCoordinator::with_device(dir.path().to_path_buf(), Box::new(fake));
+            coord.set_muted(MuteReason::Privacy, true).unwrap();
+            let record =
+                MuteRecoveryRecord::from_json_str(&std::fs::read_to_string(&rec_path).unwrap())
+                    .unwrap();
+            assert!(record.original_muted);
+            coord.set_muted(MuteReason::Privacy, false).unwrap();
+            assert!(state.lock().unwrap().muted);
+            assert!(!rec_path.exists());
+        }
+
+        // Case 3: restore_on_end = false leaves muted at session end while deleting recovery file.
+        {
+            let (fake, state) = FakeSpeakerMute::new(false, rec_path.clone());
+            let coord =
+                SpeakerMuteCoordinator::with_device(dir.path().to_path_buf(), Box::new(fake));
+            coord.set_remote_mute(true, false).unwrap();
+            assert!(state.lock().unwrap().muted);
+            drop(coord);
+            assert!(state.lock().unwrap().muted);
+            assert!(!rec_path.exists());
+        }
+
+        // Case 4: Simulated process crash left stale mute_recovery.json on disk.
+        assert!(!recover_stale_mute_with(dir.path(), || {
+            panic!("must not open audio device when no recovery file exists")
+        }));
+        std::fs::write(&rec_path, r#"{"originalMuted":false}"#).unwrap();
+        let (fake2, state2) = FakeSpeakerMute::new(true, rec_path.clone());
+        let recovered = recover_stale_mute_with(dir.path(), || Ok(Box::new(fake2)));
+        assert!(recovered);
+        assert!(!state2.lock().unwrap().muted);
+        assert!(!rec_path.exists());
     }
 }
