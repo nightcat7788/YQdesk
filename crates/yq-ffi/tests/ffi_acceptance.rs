@@ -1,0 +1,373 @@
+//! Black-box C-ABI acceptance tests for `yq-ffi` R2/R3/R4 contracts.
+//!
+//! Uses isolated temporary directories via `tempfile::tempdir()` so the host's
+//! `%LOCALAPPDATA%` is never read or modified.
+
+use std::ffi::{CStr, CString, c_char};
+use std::sync::Mutex;
+
+use serde_json::{Value, json};
+use yq_ffi::{
+    yq_ffi_dispatch_json, yq_ffi_free_string, yq_ffi_get_state_json, yq_ffi_init,
+    yq_ffi_input_gamepad, yq_ffi_shutdown,
+};
+
+// Serialize tests sharing the process-wide FFI runtime singleton.
+static FFI_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn take_c_string(ptr: *mut c_char) -> String {
+    assert!(!ptr.is_null(), "FFI returned null string pointer");
+    // SAFETY: `ptr` was allocated by `yq_ffi_*` and is freed immediately below.
+    let s = unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .expect("FFI must return valid UTF-8")
+        .to_owned();
+    unsafe { yq_ffi_free_string(ptr) };
+    s
+}
+
+fn get_state() -> Value {
+    let raw = unsafe { yq_ffi_get_state_json() };
+    let text = take_c_string(raw);
+    serde_json::from_str(&text).expect("yq_ffi_get_state_json must return valid JSON")
+}
+
+fn dispatch(cmd: &Value) -> Value {
+    let cstr = CString::new(cmd.to_string()).expect("JSON command has no interior NUL");
+    let raw = unsafe { yq_ffi_dispatch_json(cstr.as_ptr()) };
+    let text = take_c_string(raw);
+    serde_json::from_str(&text).expect("yq_ffi_dispatch_json must return valid JSON")
+}
+
+#[test]
+fn ffi_c_abi_exposes_r2_r3_schema_persists_crud_across_restart_and_guards_gamepad_bounds() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_c = CString::new(tmp.path().to_str().unwrap()).unwrap();
+
+    unsafe {
+        yq_ffi_shutdown();
+        yq_ffi_free_string(std::ptr::null_mut());
+        assert_eq!(yq_ffi_init(dir_c.as_ptr()), 0);
+    }
+
+    // 1. Verify initial camelCase schema for R2/R3 top-level and session fields.
+    let state = get_state();
+    assert!(state["keymapPresets"].is_array());
+    let builtins = state["keymapPresets"].as_array().unwrap();
+    assert!(builtins.len() >= 3, "expected built-in keymap presets");
+    let builtin_ids: Vec<&str> = builtins.iter().filter_map(|p| p["id"].as_str()).collect();
+    for id in ["builtin-fps", "builtin-moba", "builtin-office"] {
+        assert!(builtin_ids.contains(&id), "missing built-in preset {id}");
+    }
+    assert_eq!(state["activeKeymapId"], "builtin-fps");
+    assert!(state["shortcutMacros"].is_array());
+    assert!(state["portForwards"].is_array());
+
+    let session = &state["session"];
+    for key in [
+        "colorMode",
+        "colorSupported",
+        "targetFps",
+        "highFpsSupported",
+        "gamepadEnabled",
+        "gamepadSupported",
+        "gamepadBackend",
+        "portForwardSupported",
+    ] {
+        assert!(session.get(key).is_some(), "missing session.{key}");
+    }
+    assert_eq!(session["colorMode"], "yuv420");
+    assert_eq!(session["targetFps"], 0);
+    assert_eq!(session["gamepadEnabled"], false);
+
+    // 2. Null dispatch & idle live-session command rejections.
+    let null_resp: Value = serde_json::from_str(&take_c_string(unsafe {
+        yq_ffi_dispatch_json(std::ptr::null())
+    }))
+    .unwrap();
+    assert_eq!(null_resp["ok"], false);
+
+    for cmd in [
+        json!({ "op": "set_color_mode", "mode": "yuv444" }),
+        json!({ "op": "set_color_mode", "mode": "invalid_mode" }),
+        json!({ "op": "set_target_fps", "fps": 120 }),
+        json!({ "op": "set_target_fps", "fps": 144 }),
+        json!({ "op": "set_target_fps", "fps": 99 }),
+        json!({ "op": "set_gamepad_enabled", "enabled": true }),
+        json!({ "op": "macro_replay", "id": "nonexistent" }),
+    ] {
+        assert_eq!(
+            dispatch(&cmd)["ok"],
+            false,
+            "idle/invalid command should fail: {cmd}"
+        );
+    }
+
+    // 3. Keymap CRUD & built-in protection.
+    assert_eq!(
+        dispatch(&json!({ "op": "keymap_delete", "id": "builtin-fps" }))["ok"],
+        false,
+        "built-in preset must not be deletable"
+    );
+    assert_eq!(
+        dispatch(&json!({ "op": "keymap_select", "id": "builtin-moba" }))["ok"],
+        true
+    );
+    assert_eq!(get_state()["activeKeymapId"], "builtin-moba");
+
+    assert_eq!(
+        dispatch(&json!({
+            "op": "keymap_save",
+            "preset": {
+                "id": "accept-custom-km",
+                "name": "验收键位",
+                "category": "自定义",
+                "builtin": false,
+                "bindings": [
+                    {
+                        "id": "b-space",
+                        "label": "Space",
+                        "kind": "key",
+                        "scancode": 57,
+                        "extended": false,
+                        "mouseButton": 0,
+                        "x": 0.5,
+                        "y": 0.8,
+                        "size": 56.0
+                    }
+                ]
+            }
+        }))["ok"],
+        true
+    );
+    assert_eq!(get_state()["activeKeymapId"], "accept-custom-km");
+
+    // 4. Macro CRUD.
+    assert_eq!(
+        dispatch(&json!({
+            "op": "macro_save",
+            "macro": {
+                "id": "accept-macro-1",
+                "name": "验收宏",
+                "steps": [
+                    { "scancode": 29, "extended": false, "down": true, "delayMs": 0, "label": "Ctrl" },
+                    { "scancode": 46, "extended": false, "down": true, "delayMs": 10, "label": "C" },
+                    { "scancode": 46, "extended": false, "down": false, "delayMs": 10, "label": "C" },
+                    { "scancode": 29, "extended": false, "down": false, "delayMs": 10, "label": "Ctrl" }
+                ]
+            }
+        }))["ok"],
+        true
+    );
+
+    // 5. Port forward CRUD & validation.
+    for invalid_pf in [
+        json!({ "op": "port_forward_add", "name": "ZeroLocal", "localPort": 0, "remoteHost": "127.0.0.1", "remotePort": 8080 }),
+        json!({ "op": "port_forward_add", "name": "ZeroRemote", "localPort": 18080, "remoteHost": "127.0.0.1", "remotePort": 0 }),
+        json!({ "op": "port_forward_add", "name": "LongHost", "localPort": 18081, "remoteHost": "a".repeat(300), "remotePort": 8080 }),
+    ] {
+        assert_eq!(
+            dispatch(&invalid_pf)["ok"],
+            false,
+            "invalid port forward must be rejected: {invalid_pf}"
+        );
+    }
+
+    assert_eq!(
+        dispatch(&json!({
+            "op": "port_forward_add",
+            "name": "Acceptance Tunnel",
+            "localPort": 19080,
+            "remoteHost": "127.0.0.1",
+            "remotePort": 3000
+        }))["ok"],
+        true
+    );
+    let after_add = get_state();
+    let rules = after_add["portForwards"].as_array().unwrap();
+    assert_eq!(rules.len(), 1);
+    let pf_id = rules[0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(rules[0]["localPort"], 19080);
+    assert_eq!(rules[0]["remotePort"], 3000);
+    assert_eq!(rules[0]["enabled"], true);
+
+    assert_eq!(
+        dispatch(&json!({ "op": "port_forward_toggle", "id": pf_id, "enabled": false }))["ok"],
+        true
+    );
+    assert_eq!(dispatch(&json!({ "op": "disconnect_session" }))["ok"], true);
+    let after_dc = get_state();
+    assert_eq!(after_dc["portForwards"].as_array().unwrap().len(), 1);
+    assert_eq!(after_dc["portForwards"][0]["enabled"], false);
+    assert_eq!(after_dc["portForwards"][0]["boundPort"], 0);
+
+    // 6. High-frequency gamepad C-ABI accepts 0..4 and ignores >= 4 without panicking.
+    unsafe {
+        for pad in 0..4u8 {
+            yq_ffi_input_gamepad(pad, 0x1000, 128, 64, 12_000, -12_000, 500, -500);
+            yq_ffi_input_gamepad(pad, 0, 0, 0, 0, 0, 0, 0);
+        }
+        for out_of_range in [4u8, 5, 16, 255] {
+            yq_ffi_input_gamepad(
+                out_of_range,
+                0xFFFF,
+                255,
+                255,
+                i16::MAX,
+                i16::MIN,
+                i16::MAX,
+                i16::MIN,
+            );
+        }
+    }
+
+    // 7. Shutdown + re-init on the same temp dir preserves keymaps, macros, and port forwards.
+    unsafe {
+        yq_ffi_shutdown();
+        assert_eq!(yq_ffi_init(dir_c.as_ptr()), 0);
+    }
+    let reloaded = get_state();
+    assert_eq!(reloaded["activeKeymapId"], "accept-custom-km");
+    assert!(
+        reloaded["keymapPresets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "accept-custom-km")
+    );
+    assert_eq!(reloaded["shortcutMacros"].as_array().unwrap().len(), 1);
+    assert_eq!(reloaded["shortcutMacros"][0]["id"], "accept-macro-1");
+    assert_eq!(reloaded["portForwards"].as_array().unwrap().len(), 1);
+    assert_eq!(reloaded["portForwards"][0]["id"], pf_id);
+    assert_eq!(reloaded["portForwards"][0]["enabled"], false);
+
+    // 8. Clean up created entries via C-ABI delete/remove commands.
+    assert_eq!(
+        dispatch(&json!({ "op": "port_forward_remove", "id": pf_id }))["ok"],
+        true
+    );
+    assert_eq!(
+        dispatch(&json!({ "op": "keymap_delete", "id": "accept-custom-km" }))["ok"],
+        true
+    );
+    assert_eq!(
+        dispatch(&json!({ "op": "macro_delete", "id": "accept-macro-1" }))["ok"],
+        true
+    );
+
+    let cleaned = get_state();
+    assert!(cleaned["portForwards"].as_array().unwrap().is_empty());
+    assert!(cleaned["shortcutMacros"].as_array().unwrap().is_empty());
+    assert_eq!(cleaned["activeKeymapId"], "builtin-fps");
+
+    unsafe { yq_ffi_shutdown() };
+}
+
+#[test]
+fn read_only_session_refuses_media_fps_and_gamepad_dispatch_synchronously() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    use yq_core::protocol::{Codec, DisplayInfo, our_features};
+    use yq_core::ticket::{TICKET_TTL, new_ticket};
+    use yq_core::transport::controlled::{AcceptOutcome, VideoOffer, accept_controller_within};
+    use yq_core::transport::{EndpointConfig, build_endpoint};
+
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let stop_srv_clone = Arc::clone(&stop_srv);
+    let (ticket_tx, ticket_rx) = std::sync::mpsc::channel::<String>();
+
+    let srv = rt.spawn(async move {
+        let ep = build_endpoint(&EndpointConfig {
+            bind: Some("127.0.0.1:0".parse().unwrap()),
+            accept: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let token = [0x66u8; 32];
+        let ticket = new_ticket(ep.addr.clone(), token, TICKET_TTL).unwrap();
+        ticket_tx.send(ticket.encode_to_string()).unwrap();
+        let offer = VideoOffer {
+            display: DisplayInfo {
+                display_id: 0,
+                width: 1280,
+                height: 720,
+            },
+            codec: Codec::H264,
+            width: 1280,
+            height: 720,
+        };
+        let mut sessions = Vec::new();
+        while !stop_srv_clone.load(Ordering::Relaxed) {
+            if let Ok(Ok(AcceptOutcome::Session(s))) = tokio::time::timeout(
+                Duration::from_millis(100),
+                accept_controller_within(
+                    &ep,
+                    token,
+                    offer.clone(),
+                    false,
+                    Duration::from_secs(5),
+                    our_features(),
+                ),
+            )
+            .await
+            {
+                sessions.push(Arc::new(s));
+            }
+        }
+        let _ = ep.endpoint.close().await;
+    });
+
+    let ticket = ticket_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_c = CString::new(tmp.path().to_str().unwrap()).unwrap();
+    unsafe {
+        yq_ffi_shutdown();
+        assert_eq!(yq_ffi_init(dir_c.as_ptr()), 0);
+    }
+
+    assert_eq!(
+        dispatch(&json!({
+            "op": "connect",
+            "target": ticket,
+            "permission": "view"
+        }))["ok"],
+        true
+    );
+
+    let start = Instant::now();
+    let mut connected = false;
+    while start.elapsed() < Duration::from_secs(5) {
+        let s = get_state();
+        if s["session"]["phase"] == "connected" {
+            connected = true;
+            assert_eq!(s["session"]["readOnly"], true);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(connected, "VIEW loopback session must connect");
+
+    for cmd in [
+        json!({ "op": "set_color_mode", "mode": "yuv444" }),
+        json!({ "op": "set_target_fps", "fps": 120 }),
+        json!({ "op": "set_gamepad_enabled", "enabled": true }),
+    ] {
+        let resp = dispatch(&cmd);
+        assert_eq!(
+            resp["ok"], false,
+            "read-only session must synchronously refuse {cmd}, got {resp}"
+        );
+    }
+
+    unsafe { yq_ffi_shutdown() };
+    stop_srv.store(true, Ordering::Relaxed);
+    let _ = rt.block_on(srv);
+}

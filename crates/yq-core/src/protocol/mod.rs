@@ -18,13 +18,14 @@ pub use audio::{
     AudioDatagram, AudioFormat, DisplayEntry, decode_audio_datagram, encode_audio_datagram,
 };
 pub use control::{
-    CONTROL_MAX_LEN, Capabilities, ControlMessage, ControlReadError, DisplayInfo, QualityTier,
-    ReceiverReport, RejectReason, SenderStats, StreamReport, decode_control, encode_control,
-    read_control, write_control,
+    CONTROL_MAX_LEN, Capabilities, ColorMode, ControlMessage, ControlReadError, DisplayInfo,
+    QualityTier, ReceiverReport, RejectReason, SenderStats, StreamReport, decode_control,
+    encode_control, read_control, write_control,
 };
 pub use features::{
-    FEATURE_AUDIO, FEATURE_FEC, FEATURE_FILE_TRANSFER, FEATURE_MULTI_DISPLAY, FEATURE_PRIVACY_MODE,
-    FEATURE_QUALITY_TIER, FEATURE_TERMINAL, FEATURE_WOL_RELAY, PeerFeatures, our_features,
+    FEATURE_AUDIO, FEATURE_FEC, FEATURE_FILE_TRANSFER, FEATURE_GAMEPAD, FEATURE_HIGH_FPS,
+    FEATURE_MULTI_DISPLAY, FEATURE_PORT_FORWARD, FEATURE_PRIVACY_MODE, FEATURE_QUALITY_TIER,
+    FEATURE_TERMINAL, FEATURE_TRUE_COLOR_444, FEATURE_WOL_RELAY, PeerFeatures, our_features,
 };
 pub use file::{
     ChunkHeaderError, FILE_CHUNK_HEADER_LEN, FILE_CHUNK_LEN, FILE_CHUNK_MAX_LEN,

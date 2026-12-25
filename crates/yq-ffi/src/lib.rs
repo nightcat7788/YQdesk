@@ -12,6 +12,11 @@ mod auth_store;
 mod controlled_host;
 mod controller_host;
 mod file_host;
+mod gamepad_host;
+mod input_sink;
+mod port_forward_host;
+mod presence_host;
+mod preset_host;
 mod runtime;
 pub mod service_host;
 mod state;
@@ -225,6 +230,39 @@ pub unsafe extern "C" fn yq_ffi_input_release_all() {
     let _ = catch_unwind(AssertUnwindSafe(runtime::input_release_all));
 }
 
+/// Forwards an XInput-compatible gamepad state snapshot (`pad_index` in `0..4`).
+/// Out-of-range `pad_index >= 4` is safely ignored.
+///
+/// # Safety
+/// Safe to call from any thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yq_ffi_input_gamepad(
+    pad_index: u8,
+    buttons: u16,
+    left_trigger: u8,
+    right_trigger: u8,
+    thumb_lx: i16,
+    thumb_ly: i16,
+    thumb_rx: i16,
+    thumb_ry: i16,
+) {
+    if pad_index >= 4 {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        runtime::input_gamepad(
+            pad_index,
+            buttons,
+            left_trigger,
+            right_trigger,
+            thumb_lx,
+            thumb_ly,
+            thumb_rx,
+            thumb_ry,
+        )
+    }));
+}
+
 // ===========================================================================
 // 3. Windows D3D11 zero-copy GPU texture C-ABI
 // ===========================================================================
@@ -326,6 +364,9 @@ mod tests {
             yq_ffi_input_wheel(0, 120, 0.5, 0.5);
             yq_ffi_input_key(0x1E, false, true);
             yq_ffi_input_release_all();
+            yq_ffi_input_gamepad(0, 0x1000, 128, 0, 1000, -1000, 0, 0);
+            yq_ffi_input_gamepad(4, 0x1000, 0, 0, 0, 0, 0, 0);
+            yq_ffi_input_gamepad(255, 0xFFFF, 255, 255, i16::MAX, i16::MIN, 0, 0);
 
             // Null dispatch returns structured error JSON.
             let resp_text = take_c_string(yq_ffi_dispatch_json(std::ptr::null()));
@@ -1009,5 +1050,203 @@ mod tests {
         assert_eq!(svc["supported"], true);
         #[cfg(not(windows))]
         assert_eq!(svc["supported"], false);
+    }
+
+    #[test]
+    fn stage4a_and_uu_features_schema_commands_and_pipeline_invariants() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_c = CString::new(tmp.path().to_str().unwrap()).unwrap();
+
+        unsafe {
+            yq_ffi_shutdown();
+            assert_eq!(yq_ffi_init(dir_c.as_ptr()), 0);
+        }
+
+        let state_str = take_c_string(unsafe { yq_ffi_get_state_json() });
+        let state: serde_json::Value = serde_json::from_str(&state_str).unwrap();
+
+        // Top-level persisted fields.
+        for key in [
+            "portForwards",
+            "keymapPresets",
+            "activeKeymapId",
+            "shortcutMacros",
+        ] {
+            assert!(state.get(key).is_some(), "missing top-level key {key}");
+        }
+        assert_eq!(state["keymapPresets"].as_array().unwrap().len(), 3);
+        assert_eq!(state["activeKeymapId"], "builtin-fps");
+
+        // Session fields.
+        for key in [
+            "colorMode",
+            "colorSupported",
+            "targetFps",
+            "highFpsSupported",
+            "gamepadEnabled",
+            "gamepadSupported",
+            "gamepadBackend",
+            "portForwardSupported",
+        ] {
+            assert!(
+                state["session"].get(key).is_some(),
+                "missing session key {key}"
+            );
+        }
+        assert_eq!(state["session"]["colorMode"], "yuv420");
+        assert_eq!(state["session"]["targetFps"], 0);
+
+        // Idle session rejects live session media/gamepad commands cleanly.
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "set_color_mode", "mode": "yuv444" }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "set_color_mode", "mode": "bad" }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "set_target_fps", "fps": 120 }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "set_target_fps", "fps": 75 }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "set_gamepad_enabled", "enabled": true }))["ok"],
+            false
+        );
+
+        // Port forward CRUD works idle and persists across disconnect_session and restart.
+        assert_eq!(
+            dispatch_val(&serde_json::json!({
+                "op": "port_forward_add",
+                "name": "Dev HTTP",
+                "localPort": 18080,
+                "remoteHost": "127.0.0.1",
+                "remotePort": 8080
+            }))["ok"],
+            true
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "disconnect_session" }))["ok"],
+            true
+        );
+        let after_dc: serde_json::Value =
+            serde_json::from_str(&take_c_string(unsafe { yq_ffi_get_state_json() })).unwrap();
+        assert_eq!(after_dc["portForwards"].as_array().unwrap().len(), 1);
+        let pf_id = after_dc["portForwards"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(after_dc["portForwards"][0]["boundPort"], 0);
+        assert_eq!(
+            dispatch_val(&serde_json::json!({
+                "op": "port_forward_toggle",
+                "id": pf_id,
+                "enabled": false
+            }))["ok"],
+            true
+        );
+
+        // Keymap and macro CRUD.
+        assert_eq!(
+            dispatch_val(&serde_json::json!({
+                "op": "keymap_save",
+                "preset": {
+                    "id": "custom-test",
+                    "name": "测试方案",
+                    "category": "自定义",
+                    "builtin": false,
+                    "bindings": [
+                        {
+                            "id": "k1",
+                            "label": "Space",
+                            "kind": "key",
+                            "scancode": 57,
+                            "extended": false,
+                            "mouseButton": 0,
+                            "x": 0.5,
+                            "y": 0.5,
+                            "size": 52.0
+                        }
+                    ]
+                }
+            }))["ok"],
+            true
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({
+                "op": "macro_save",
+                "macro": {
+                    "id": "m-test",
+                    "name": "测试宏",
+                    "steps": [
+                        { "scancode": 29, "extended": false, "down": true, "delayMs": 10, "label": "Ctrl" },
+                        { "scancode": 29, "extended": false, "down": false, "delayMs": 10, "label": "Ctrl" }
+                    ]
+                }
+            }))["ok"],
+            true
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "macro_replay", "id": "m-test" }))["ok"],
+            false
+        );
+
+        // YUV 4:4:4 preserves Codec::Yuv444 and AdaptMode::Off across Smooth tier and 144Hz.
+        {
+            use yq_core::media::send::AdaptMode;
+            use yq_core::protocol::{Codec, ColorMode, QualityTier};
+            use yq_core::transport::PathKind;
+
+            assert_eq!(
+                controlled_host::effective_sender_params(
+                    ColorMode::Yuv444,
+                    QualityTier::Smooth,
+                    PathKind::Direct,
+                    144
+                ),
+                (Codec::Yuv444, 4_000, AdaptMode::Off, 144, false)
+            );
+            assert_eq!(
+                controlled_host::effective_sender_params(
+                    ColorMode::Yuv420,
+                    QualityTier::Smooth,
+                    PathKind::Direct,
+                    120
+                ),
+                (Codec::H264, 4_000, AdaptMode::V2, 120, true)
+            );
+        }
+
+        // Shutdown & reload preserves port_forwards, keymap_presets, shortcut_macros.
+        unsafe {
+            yq_ffi_shutdown();
+            assert_eq!(yq_ffi_init(dir_c.as_ptr()), 0);
+        }
+        let reloaded: serde_json::Value =
+            serde_json::from_str(&take_c_string(unsafe { yq_ffi_get_state_json() })).unwrap();
+        assert_eq!(reloaded["portForwards"].as_array().unwrap().len(), 1);
+        assert_eq!(reloaded["portForwards"][0]["enabled"], false);
+        assert_eq!(reloaded["keymapPresets"].as_array().unwrap().len(), 4);
+        assert_eq!(reloaded["activeKeymapId"], "custom-test");
+        assert_eq!(reloaded["shortcutMacros"].as_array().unwrap().len(), 1);
+
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "port_forward_remove", "id": pf_id }))["ok"],
+            true
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "keymap_delete", "id": "custom-test" }))["ok"],
+            true
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "macro_delete", "id": "m-test" }))["ok"],
+            true
+        );
+        unsafe { yq_ffi_shutdown() };
     }
 }

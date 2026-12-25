@@ -30,6 +30,8 @@ pub mod encoder;
 #[cfg(windows)]
 pub mod flutter_present;
 #[cfg(windows)]
+pub mod gamepad;
+#[cfg(windows)]
 pub mod gpu;
 #[cfg(windows)]
 pub mod gpu_wait;
@@ -59,6 +61,15 @@ pub mod texture;
 mod texture_pool;
 #[cfg(windows)]
 pub mod tray;
+#[cfg(windows)]
+pub mod true_color;
+
+#[cfg(windows)]
+pub use gamepad::{WinGamepadInjector, XInputPoller};
+#[cfg(windows)]
+pub use media::{controlled_encoder_for, controller_decoder_for};
+#[cfg(windows)]
+pub use true_color::{WinYuv444Decoder, WinYuv444Encoder};
 
 /// Normalizes a Windows path into a NUL-terminated UTF-16 buffer suitable for
 /// Shell APIs (`ILCreateFromPathW`):

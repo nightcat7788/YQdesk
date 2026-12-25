@@ -65,6 +65,82 @@ pub struct WolBinding {
     pub name: String,
 }
 
+fn default_localhost() -> String {
+    "127.0.0.1".to_owned()
+}
+
+/// One virtual key/button binding inside a [`KeymapPreset`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct KeymapBinding {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub scan: u16,
+    #[serde(default)]
+    pub extended: bool,
+    #[serde(default)]
+    pub mouse_button: String,
+    #[serde(default)]
+    pub x: f32,
+    #[serde(default)]
+    pub y: f32,
+    #[serde(default)]
+    pub size: f32,
+}
+
+/// Saved cloud/local keymap overlay preset persisted in `settings.json`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct KeymapPreset {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub builtin: bool,
+    #[serde(default)]
+    pub bindings: Vec<KeymapBinding>,
+}
+
+/// One recorded keyboard step inside a [`ShortcutMacro`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MacroStep {
+    pub scan: u16,
+    #[serde(default)]
+    pub extended: bool,
+    #[serde(default)]
+    pub down: bool,
+    #[serde(default)]
+    pub delay_ms: u32,
+    #[serde(default)]
+    pub label: String,
+}
+
+/// Saved shortcut macro persisted in `settings.json`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShortcutMacro {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub steps: Vec<MacroStep>,
+}
+
+/// Saved TCP-over-QUIC port-forwarding rule persisted in `settings.json`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedPortForwardRule {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub local_port: u16,
+    #[serde(default = "default_localhost")]
+    pub remote_host: String,
+    pub remote_port: u16,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
 /// serde 默认的布尔 `true` 开关（如 `overlay_show`）。
 fn default_true() -> bool {
     true
@@ -120,6 +196,18 @@ pub struct SettingsFile {
     /// Saved Wake-on-LAN MAC bindings keyed by normalized device id.
     #[serde(default)]
     pub wol_bindings: BTreeMap<String, WolBinding>,
+    /// Saved cloud/local keymap overlay presets.
+    #[serde(default)]
+    pub keymap_presets: Vec<KeymapPreset>,
+    /// Active keymap preset id (`""` = none).
+    #[serde(default)]
+    pub active_keymap_id: String,
+    /// Saved shortcut macros.
+    #[serde(default)]
+    pub shortcut_macros: Vec<ShortcutMacro>,
+    /// Saved TCP-over-QUIC port-forwarding rules.
+    #[serde(default)]
+    pub port_forwards: Vec<SavedPortForwardRule>,
 }
 
 impl Default for SettingsFile {
@@ -138,6 +226,10 @@ impl Default for SettingsFile {
             overlay_pos: None,
             allow_terminal: true,
             wol_bindings: BTreeMap::new(),
+            keymap_presets: Vec::new(),
+            active_keymap_id: String::new(),
+            shortcut_macros: Vec::new(),
+            port_forwards: Vec::new(),
         }
     }
 }
@@ -775,6 +867,43 @@ mod tests {
                     name: "studio-pc".to_string(),
                 },
             )]),
+            keymap_presets: vec![KeymapPreset {
+                id: "fps-1".to_string(),
+                name: "FPS 射击".to_string(),
+                category: "fps".to_string(),
+                builtin: false,
+                bindings: vec![KeymapBinding {
+                    id: "b1".to_string(),
+                    label: "W".to_string(),
+                    kind: "key".to_string(),
+                    scan: 0x11,
+                    extended: false,
+                    mouse_button: String::new(),
+                    x: 0.2,
+                    y: 0.7,
+                    size: 48.0,
+                }],
+            }],
+            active_keymap_id: "fps-1".to_string(),
+            shortcut_macros: vec![ShortcutMacro {
+                id: "m1".to_string(),
+                name: "TaskMgr".to_string(),
+                steps: vec![MacroStep {
+                    scan: 0x1D,
+                    extended: false,
+                    down: true,
+                    delay_ms: 0,
+                    label: "Ctrl".to_string(),
+                }],
+            }],
+            port_forwards: vec![SavedPortForwardRule {
+                id: "pf1".to_string(),
+                name: "Web".to_string(),
+                local_port: 18080,
+                remote_host: "127.0.0.1".to_string(),
+                remote_port: 8080,
+                enabled: true,
+            }],
         };
         settings.save(&file)?;
         assert_eq!(settings.load()?, file);
@@ -1384,6 +1513,10 @@ mod tests {
 
         let after_unbind = store.remove_wol_binding("123-456-789")?;
         assert!(after_unbind.wol_bindings.is_empty());
+        assert!(after_unbind.keymap_presets.is_empty());
+        assert!(after_unbind.active_keymap_id.is_empty());
+        assert!(after_unbind.shortcut_macros.is_empty());
+        assert!(after_unbind.port_forwards.is_empty());
         Ok(())
     }
 }

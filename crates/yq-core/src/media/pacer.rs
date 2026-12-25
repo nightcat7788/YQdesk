@@ -118,6 +118,8 @@ mod tests {
     const CAP_60_NS: u64 = 1_000_000_000 / 60;
     /// 1/120 s cap interval in ns.
     const CAP_120_NS: u64 = 1_000_000_000 / 120;
+    /// 1/144 s cap interval in ns.
+    const CAP_144_NS: u64 = 1_000_000_000 / 144;
     /// One frame of a 144 fps source, in ns.
     const STEP_144_NS: u64 = 1_000_000_000 / 144;
     /// One frame of a 60 fps source, in ns.
@@ -177,6 +179,16 @@ mod tests {
         assert!(
             (1199..=1201).contains(&times.len()),
             "144 fps source capped at 120 must release 1200 ±1 frames in 10 s, got {}",
+            times.len()
+        );
+    }
+
+    #[test]
+    fn source_240hz_capped_at_144_releases_1440_in_10s() {
+        let times = release_times(240, Duration::from_nanos(CAP_144_NS), 10);
+        assert!(
+            (1439..=1441).contains(&times.len()),
+            "240 fps source capped at 144 must release 1440 ±1 frames in 10 s, got {}",
             times.len()
         );
     }

@@ -91,7 +91,7 @@ use crate::media::fec::FecCodec;
 use crate::media::freeze::{FreezeMeter, FreezeReport};
 use crate::media::slot::LatestSlot;
 use crate::platform::{CodedFrame, Decoder, Presenter};
-use crate::protocol::{ControlMessage, ReceiverReport, StreamReport};
+use crate::protocol::{Codec, ControlMessage, ReceiverReport, StreamReport};
 use crate::stats::Samples;
 use crate::transport::controller::{
     ControllerSession, FrameReadError, FrameStream, MAX_PAYLOAD_LEN,
@@ -162,6 +162,10 @@ pub struct ReceiverConfig {
     /// How often the report task sends [`ReceiverReport`] and refreshes the
     /// snapshot.
     pub report_interval: Duration,
+    /// Optional codec filter (`None` accepts any codec). When `Some(expected)`
+    /// is set, stale in-flight frames from another codec are skipped before
+    /// `decoder.decode` without counting toward `MAX_CONSECUTIVE_FAILURES`.
+    pub expected_codec: Option<Codec>,
 }
 
 impl Default for ReceiverConfig {
@@ -170,6 +174,7 @@ impl Default for ReceiverConfig {
             frame_deadline: Duration::from_millis(60),
             keyframe_deadline: Duration::from_secs(1),
             report_interval: Duration::from_millis(100),
+            expected_codec: None,
         }
     }
 }
@@ -562,6 +567,7 @@ pub fn run_receiver<D: Decoder + 'static, P: Presenter + 'static>(
         let stop_rx = stop_rx.clone();
         let session = Arc::clone(&session);
         let frame_deadline = cfg.frame_deadline;
+        let expected_codec = cfg.expected_codec;
         std::thread::Builder::new()
             .name("yq-recv-decode".into())
             .spawn(move || {
@@ -572,6 +578,7 @@ pub fn run_receiver<D: Decoder + 'static, P: Presenter + 'static>(
                     pipeline,
                     stop_rx,
                     frame_deadline,
+                    expected_codec,
                 )
             })
     };
@@ -591,6 +598,7 @@ pub fn run_receiver<D: Decoder + 'static, P: Presenter + 'static>(
         stop_rx.clone(),
         cfg.frame_deadline,
         cfg.keyframe_deadline,
+        cfg.expected_codec,
     ));
 
     // Unit 5: report task; it is also the one unit that sends KeyframeRequests.
@@ -758,7 +766,17 @@ async fn accept_task(
             _ = stop_rx.changed() => return,
         };
         match stream {
-            Ok(Some(stream)) => {
+            Ok(Some(mut stream)) => {
+                if !codec_matches(cfg.expected_codec, stream.header.codec) {
+                    debug!(
+                        seq = stream.header.seq,
+                        got = stream.header.codec,
+                        expected = ?cfg.expected_codec,
+                        "stopping stale video stream with mismatched codec at ingress"
+                    );
+                    let _ = stream.recv.stop(0u32.into());
+                    continue;
+                }
                 let header_ns = monotonic_ns();
                 pipeline.received.fetch_add(1, Ordering::Relaxed);
                 pipeline.record_accepted_seq(stream.header.seq, stream.header.is_keyframe());
@@ -788,6 +806,12 @@ async fn accept_task(
             }
         }
     }
+}
+
+/// Returns whether an incoming frame's wire `codec` matches `expected_codec`
+/// (`true` when no filter is configured).
+pub(crate) fn codec_matches(expected_codec: Option<Codec>, header_codec: u8) -> bool {
+    expected_codec.is_none_or(|expected| Codec::from_u8(header_codec) == Some(expected))
 }
 
 /// Unit 2: reads one frame's payload under its deadline, then drops the
@@ -900,6 +924,7 @@ fn decode_loop<D: Decoder, P: Presenter>(
     pipeline: Arc<Pipeline>,
     stop_rx: watch::Receiver<bool>,
     frame_deadline: Duration,
+    expected_codec: Option<Codec>,
 ) {
     enum FrontAction {
         Decode,
@@ -923,6 +948,17 @@ fn decode_loop<D: Decoder, P: Presenter>(
     let enqueue = |frame: CompleteFrame,
                    last_decoded: Option<u64>,
                    reorder: &mut BTreeMap<u64, (CompleteFrame, Instant)>| {
+        if let Some(expected) = expected_codec
+            && Codec::from_u8(frame.coded.header.codec) != Some(expected)
+        {
+            debug!(
+                seq = frame.coded.header.seq,
+                got = frame.coded.header.codec,
+                ?expected,
+                "skipping stale frame with mismatched codec"
+            );
+            return;
+        }
         let seq = frame.coded.header.seq;
         let is_keyframe = frame.coded.header.is_keyframe();
         let sync_now = pipeline.sync_state.load(Ordering::Relaxed);

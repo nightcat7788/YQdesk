@@ -221,6 +221,17 @@ fn fps_cap_interval_ns(fps: u32) -> u64 {
     }
 }
 
+/// Combines the adaptation controller's requested fps cap with `SenderConfig::max_fps`:
+/// when `max_fps > 0` (`60 | 120 | 144`), it acts as a hard ceiling even when
+/// adaptation requests uncapped (`0`) or a higher cap.
+fn effective_fps_cap(adapt_fps_cap: u32, max_fps: u32) -> u32 {
+    match (adapt_fps_cap, max_fps) {
+        (0, m) => m,
+        (a, 0) => a,
+        (a, m) => a.min(m),
+    }
+}
+
 /// One encoded frame's timings, in microseconds.
 #[derive(Clone, Copy)]
 struct StageSample {
@@ -439,16 +450,6 @@ pub fn run_sender<C: Capture + 'static, E: Encoder + 'static>(
     if tokio::runtime::Handle::try_current().is_err() {
         return Err(NoRuntime);
     }
-    // With adapt on, every receiver report rewrites the fps cap (including
-    // back to 0), so a configured max_fps is lost until the first cut. No
-    // caller combines them today; warn once at pipeline start and change
-    // nothing.
-    if cfg.adapt != AdaptMode::Off && cfg.max_fps != 0 {
-        warn!(
-            max_fps = cfg.max_fps,
-            "SenderConfig sets max_fps together with adapt; the adaptation controller owns the fps cap and overrides max_fps"
-        );
-    }
     let enc_caps = encoder.capabilities();
     let adapt_on = cfg.adapt != AdaptMode::Off;
     let initial_fec_ratio = match cfg.fec.mode {
@@ -599,6 +600,7 @@ pub fn run_sender<C: Capture + 'static, E: Encoder + 'static>(
         tokio::spawn(adapt_task(
             Arc::clone(&session),
             Arc::clone(&pipeline),
+            cfg.max_fps,
             stop_rx.clone(),
         ))
     });
@@ -1490,6 +1492,7 @@ async fn keyframe_task(
 async fn adapt_task(
     session: Arc<ControlledSession>,
     pipeline: Arc<Pipeline>,
+    max_fps: u32,
     mut stop_rx: watch::Receiver<bool>,
 ) {
     let mut control = session.subscribe_control();
@@ -1586,7 +1589,7 @@ async fn adapt_task(
                 fps_cap,
                 rebuild,
             } => {
-                pipeline.set_fps_cap(fps_cap);
+                pipeline.set_fps_cap(effective_fps_cap(fps_cap, max_fps));
                 if asked_kbps != Some(bitrate_kbps) {
                     asked_kbps = Some(bitrate_kbps);
                     *lock_shared(&pipeline.bitrate_request) = Some(bitrate_kbps);
@@ -1601,7 +1604,7 @@ async fn adapt_task(
                 rebuild,
                 scale,
             } => {
-                pipeline.set_fps_cap(fps_cap);
+                pipeline.set_fps_cap(effective_fps_cap(fps_cap, max_fps));
                 if asked_kbps != Some(bitrate_kbps) {
                     asked_kbps = Some(bitrate_kbps);
                     *lock_shared(&pipeline.bitrate_request) = Some(bitrate_kbps);
@@ -1710,5 +1713,21 @@ async fn fec_task(
             }
             Err(_) => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_fps_cap_enforces_max_fps_ceiling() {
+        assert_eq!(effective_fps_cap(0, 0), 0);
+        assert_eq!(effective_fps_cap(0, 60), 60);
+        assert_eq!(effective_fps_cap(0, 120), 120);
+        assert_eq!(effective_fps_cap(0, 144), 144);
+        assert_eq!(effective_fps_cap(30, 120), 30);
+        assert_eq!(effective_fps_cap(60, 0), 60);
+        assert_eq!(effective_fps_cap(60, 30), 30);
     }
 }

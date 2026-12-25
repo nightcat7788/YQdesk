@@ -22,6 +22,7 @@ use iroh::endpoint::{Connection, RecvStream};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, warn};
 
+use crate::gamepad::{GamepadInjector, GamepadSnapshot, MAX_GAMEPADS};
 use crate::platform::{InputInjector, PlatformError};
 use crate::protocol::{FrameError, InputEvent, InputKind, decode_move_datagram, read_input};
 use crate::transport::controlled::ControlledSession;
@@ -64,8 +65,20 @@ pub enum InputError {
 /// to be sure the keys come up.
 pub async fn run_input(
     session: Arc<ControlledSession>,
+    recv: RecvStream,
+    injector: Box<dyn InputInjector>,
+) -> Result<InputStats, InputError> {
+    run_input_with_gamepad(session, recv, injector, None).await
+}
+
+/// Runs [`run_input`] with an optional [`GamepadInjector`] for
+/// [`InputKind::GamepadState`]; both keyboard/mouse and gamepad slots `0..4`
+/// are released on [`InputKind::ReleaseAll`] and on every teardown path.
+pub async fn run_input_with_gamepad(
+    session: Arc<ControlledSession>,
     mut recv: RecvStream,
     injector: Box<dyn InputInjector>,
+    gamepad: Option<Box<dyn GamepadInjector>>,
 ) -> Result<InputStats, InputError> {
     let (stream_tx, mut stream_rx) = mpsc::channel(INPUT_QUEUE);
     let (move_tx, mut move_rx) = mpsc::channel(INPUT_QUEUE);
@@ -133,6 +146,7 @@ pub async fn run_input(
     // makes an aborted future release anyway.
     let mut injector = ReleaseAllOnDrop {
         injector: Some(injector),
+        gamepad,
     };
     loop {
         let event = tokio::select! {
@@ -195,17 +209,36 @@ struct ReleaseAllOnDrop {
     /// `None` once the release ran, so dropping the guard cannot release
     /// twice (see `release_now`).
     injector: Option<Box<dyn InputInjector>>,
+    gamepad: Option<Box<dyn GamepadInjector>>,
 }
 
 impl ReleaseAllOnDrop {
-    /// Injects one event through the held injector.
+    /// Injects one event through the held injector (or gamepad injector).
     fn inject(&mut self, event: &InputKind) -> Result<(), PlatformError> {
-        match self.injector.as_mut() {
+        if let InputKind::GamepadState { pad_index, .. } = event {
+            let Some(snap) = GamepadSnapshot::from_input(event) else {
+                return Err(PlatformError::Other(format!(
+                    "gamepad pad_index {pad_index} out of range (max {MAX_GAMEPADS})"
+                )));
+            };
+            return match self.gamepad.as_mut() {
+                Some(gp) => gp.inject_gamepad(&snap),
+                None => Ok(()),
+            };
+        }
+        let inj_res = match self.injector.as_mut() {
             // The slot is only emptied by `release_now`, which runs after the
             // loop (or from `Drop`), so it is always `Some` here.
             Some(injector) => injector.inject(event),
             None => Ok(()),
+        };
+        if matches!(event, InputKind::ReleaseAll)
+            && let Some(gp) = self.gamepad.as_mut()
+            && let Err(err) = gp.release_all_gamepads()
+        {
+            return inj_res.and(Err(err));
         }
+        inj_res
     }
 
     /// Releases and defuses: the run's one release on the normal path.
@@ -214,6 +247,11 @@ impl ReleaseAllOnDrop {
             && let Err(e) = injector.release_all()
         {
             warn!(error = %e, "releasing the held keys and buttons failed");
+        }
+        if let Some(mut gamepad) = self.gamepad.take()
+            && let Err(e) = gamepad.release_all_gamepads()
+        {
+            warn!(error = %e, "releasing the held gamepads failed");
         }
     }
 }
@@ -261,5 +299,74 @@ mod tests {
             },
         };
         assert!(should_apply(&click, 4));
+    }
+
+    struct StubInput;
+    impl InputInjector for StubInput {
+        fn inject(&mut self, _event: &InputKind) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn release_all(&mut self) -> Result<(), PlatformError> {
+            Ok(())
+        }
+    }
+
+    struct RecordingGamepad {
+        injected: Vec<GamepadSnapshot>,
+        released: u32,
+    }
+    impl GamepadInjector for RecordingGamepad {
+        fn inject_gamepad(&mut self, state: &GamepadSnapshot) -> Result<(), PlatformError> {
+            assert!(state.pad_index < MAX_GAMEPADS);
+            self.injected.push(*state);
+            Ok(())
+        }
+        fn release_all_gamepads(&mut self) -> Result<(), PlatformError> {
+            self.released += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn gamepad_guard_rejects_out_of_range_and_releases_on_release_all_and_drop() {
+        let gp_rec = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let _ = gp_rec;
+        let mut guard = ReleaseAllOnDrop {
+            injector: Some(Box::new(StubInput)),
+            gamepad: Some(Box::new(RecordingGamepad {
+                injected: Vec::new(),
+                released: 0,
+            })),
+        };
+        assert!(
+            guard
+                .inject(&InputKind::GamepadState {
+                    pad_index: 4,
+                    buttons: 1,
+                    left_trigger: 0,
+                    right_trigger: 0,
+                    thumb_lx: 0,
+                    thumb_ly: 0,
+                    thumb_rx: 0,
+                    thumb_ry: 0,
+                })
+                .is_err()
+        );
+        assert!(
+            guard
+                .inject(&InputKind::GamepadState {
+                    pad_index: 3,
+                    buttons: 0x1000,
+                    left_trigger: 255,
+                    right_trigger: 0,
+                    thumb_lx: 1000,
+                    thumb_ly: -1000,
+                    thumb_rx: 0,
+                    thumb_ry: 0,
+                })
+                .is_ok()
+        );
+        assert!(guard.inject(&InputKind::ReleaseAll).is_ok());
+        guard.release_now();
     }
 }

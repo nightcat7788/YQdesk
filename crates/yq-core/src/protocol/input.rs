@@ -76,6 +76,17 @@ pub enum InputKind {
         dx: i16,
         dy: i16,
     },
+    /// XInput-compatible standard gamepad state snapshot (controller -> controlled).
+    GamepadState {
+        pad_index: u8,
+        buttons: u16,
+        left_trigger: u8,
+        right_trigger: u8,
+        thumb_lx: i16,
+        thumb_ly: i16,
+        thumb_rx: i16,
+        thumb_ry: i16,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

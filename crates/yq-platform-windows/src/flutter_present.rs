@@ -34,6 +34,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED,
     D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12};
 use windows::Win32::Graphics::Dxgi::IDXGIResource;
 use windows::core::Interface;
 use yq_core::clock::monotonic_ns;
@@ -478,15 +479,15 @@ impl FlutterDxgiPresenter {
 
 impl Presenter for FlutterDxgiPresenter {
     fn present(&mut self, texture: &VideoTexture) -> Result<u64, PlatformError> {
-        let nv12 = WinTexture::from_video(texture)?;
+        let src_tex = WinTexture::from_video(texture)?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: `nv12` is a valid D3D11 texture reference.
-        unsafe { nv12.GetDesc(&mut desc) };
+        // SAFETY: `src_tex` is a valid D3D11 texture reference.
+        unsafe { src_tex.GetDesc(&mut desc) };
         let width = desc.Width;
         let height = desc.Height;
         if width == 0 || height == 0 {
             return Err(PlatformError::Other(
-                "decoded NV12 texture has zero dimensions".into(),
+                "decoded texture has zero dimensions".into(),
             ));
         }
 
@@ -494,8 +495,23 @@ impl Presenter for FlutterDxgiPresenter {
             self.pool
                 .ensure_slots_and_pick_writable(&self.device, width, height)?;
 
-        self.converter
-            .nv12_to_bgra(&self.context, nv12, &dst_tex, width, height)?;
+        match desc.Format {
+            DXGI_FORMAT_NV12 => {
+                self.converter
+                    .nv12_to_bgra(&self.context, src_tex, &dst_tex, width, height)?;
+            }
+            DXGI_FORMAT_B8G8R8A8_UNORM => {
+                // Direct GPU copy for true-color 4:4:4 BGRA8 frames — zero chroma subsampling.
+                unsafe {
+                    self.context.CopyResource(&dst_tex, src_tex);
+                }
+            }
+            other => {
+                return Err(PlatformError::Other(format!(
+                    "unsupported decoded texture format for Flutter presenter: {other:?}"
+                )));
+            }
+        }
         self.gpu_sync.flush_and_wait(&self.context)?;
 
         let submitted_ns = monotonic_ns();
@@ -552,6 +568,8 @@ mod tests {
 
     #[test]
     fn release_surface_pushes_render_confirmation_timestamps() {
+        let _ = monotonic_ns();
+        std::thread::sleep(std::time::Duration::from_millis(1));
         let pool = FlutterSurfacePool::new();
         assert!(pool.acquire_surface().is_none());
         pool.release_surface(42, 123_456);

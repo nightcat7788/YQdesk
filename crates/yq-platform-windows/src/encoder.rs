@@ -268,6 +268,9 @@ pub struct MfEncoder {
     /// Rate-control mode the encoder was constructed with; kept for
     /// [`Encoder::rebuild_at`].
     rate_control: RateControl,
+    /// Target frame rate (fps) configured at construction; kept for
+    /// [`Encoder::rebuild_at`] and stream renegotiation.
+    frame_rate: u32,
     /// The render GPU this encoder runs on; kept for [`Encoder::rebuild_at`]
     /// (a rebuild constructs a fresh MFT on the same device).
     gpu: Gpu,
@@ -355,7 +358,35 @@ impl MfEncoder {
         gop: u32,
         rate_control: RateControl,
     ) -> Result<Self, PlatformError> {
+        Self::with_options(
+            gpu,
+            codec,
+            width,
+            height,
+            bitrate_kbps,
+            gop,
+            rate_control,
+            60,
+        )
+    }
+
+    /// Full constructor for [`MfEncoder`] allowing explicit `rate_control` and
+    /// target `frame_rate` (fps, e.g. `60`, `120`, `144`; `0` falls back to
+    /// `60`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_options(
+        gpu: &Gpu,
+        codec: Codec,
+        width: u16,
+        height: u16,
+        bitrate_kbps: u32,
+        gop: u32,
+        rate_control: RateControl,
+        frame_rate: u32,
+    ) -> Result<Self, PlatformError> {
         init_mf();
+        let target_subtype = coded_subtype(codec)?;
+        let fps = if frame_rate == 0 { 60 } else { frame_rate };
         let matches = encoders_on_adapter(gpu, codec)?;
         let Some((_info, activate)) = matches.into_iter().next() else {
             return Err(PlatformError::Unsupported(format!(
@@ -411,7 +442,7 @@ impl MfEncoder {
                         let subtype = t
                             .GetGUID(&MF_MT_SUBTYPE)
                             .map_err(|e| map_mf_err("read output MF_MT_SUBTYPE", e))?;
-                        if subtype == coded_subtype(codec) {
+                        if subtype == target_subtype {
                             output_type = Some(t);
                             break;
                         }
@@ -430,7 +461,7 @@ impl MfEncoder {
                 .SetUINT64(&MF_MT_FRAME_SIZE, pack_two32(w, h))
                 .map_err(|e| map_mf_err("set output MF_MT_FRAME_SIZE", e))?;
             output_type
-                .SetUINT64(&MF_MT_FRAME_RATE, pack_two32(60, 1))
+                .SetUINT64(&MF_MT_FRAME_RATE, pack_two32(fps, 1))
                 .map_err(|e| map_mf_err("set output MF_MT_FRAME_RATE", e))?;
             transform
                 .SetOutputType(0, &output_type, 0)
@@ -448,7 +479,7 @@ impl MfEncoder {
                 .SetUINT64(&MF_MT_FRAME_SIZE, pack_two32(w, h))
                 .map_err(|e| map_mf_err("set input MF_MT_FRAME_SIZE", e))?;
             input_type
-                .SetUINT64(&MF_MT_FRAME_RATE, pack_two32(60, 1))
+                .SetUINT64(&MF_MT_FRAME_RATE, pack_two32(fps, 1))
                 .map_err(|e| map_mf_err("set input MF_MT_FRAME_RATE", e))?;
             input_type
                 .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
@@ -548,6 +579,7 @@ impl MfEncoder {
                 intra_refresh_period: None,
                 gop,
                 rate_control,
+                frame_rate: fps,
                 gpu: gpu.clone(),
                 converter,
                 sync: GpuSync::new(&gpu.device)?,
@@ -555,7 +587,7 @@ impl MfEncoder {
                 nv12_slot: 0,
                 device_manager,
                 codec_api,
-                frame_ticks: 10_000_000i64 / 60,
+                frame_ticks: 10_000_000i64 / i64::from(fps),
                 sample_time: 0,
                 output_seq: 0,
                 pending: VecDeque::new(),
@@ -979,6 +1011,7 @@ impl MfEncoder {
     /// stream change: find the offered output type matching `self.codec` (it
     /// carries the real stream parameters) and re-set bitrate, size and cadence.
     fn renegotiate_output_type(&self) -> Result<(), PlatformError> {
+        let target_subtype = coded_subtype(self.codec)?;
         unsafe {
             let mut new_type = None;
             for index in 0..64u32 {
@@ -987,7 +1020,7 @@ impl MfEncoder {
                         let subtype = t.GetGUID(&MF_MT_SUBTYPE).map_err(|e| {
                             map_mf_err("read output MF_MT_SUBTYPE (renegotiate)", e)
                         })?;
-                        if subtype == coded_subtype(self.codec) {
+                        if subtype == target_subtype {
                             new_type = Some(t);
                             break;
                         }
@@ -1014,7 +1047,7 @@ impl MfEncoder {
                 )
                 .map_err(|e| map_mf_err("set MF_MT_FRAME_SIZE (renegotiate)", e))?;
             new_type
-                .SetUINT64(&MF_MT_FRAME_RATE, pack_two32(60, 1))
+                .SetUINT64(&MF_MT_FRAME_RATE, pack_two32(self.frame_rate, 1))
                 .map_err(|e| map_mf_err("set MF_MT_FRAME_RATE (renegotiate)", e))?;
             self.transform
                 .SetOutputType(0, &new_type, 0)
@@ -1148,7 +1181,7 @@ impl Encoder for MfEncoder {
     fn rebuild_at(&mut self, bitrate_kbps: u32) -> Result<(), PlatformError> {
         let (source_width, source_height) = (self.source_width, self.source_height);
         let intra_refresh_period = self.intra_refresh_period;
-        let mut rebuilt = Self::with_rate_control(
+        let mut rebuilt = Self::with_options(
             &self.gpu,
             self.codec,
             self.width,
@@ -1156,6 +1189,7 @@ impl Encoder for MfEncoder {
             bitrate_kbps,
             self.gop,
             self.rate_control,
+            self.frame_rate,
         )?;
         rebuilt.source_width = source_width;
         rebuilt.source_height = source_height;
@@ -1171,7 +1205,7 @@ impl Encoder for MfEncoder {
         let (source_width, source_height) = (self.source_width, self.source_height);
         let intra_refresh_period = self.intra_refresh_period;
         let (w, h) = scale.scaled(source_width, source_height);
-        let mut rebuilt = Self::with_rate_control(
+        let mut rebuilt = Self::with_options(
             &self.gpu,
             self.codec,
             w,
@@ -1179,6 +1213,7 @@ impl Encoder for MfEncoder {
             bitrate_kbps,
             self.gop,
             self.rate_control,
+            self.frame_rate,
         )?;
         rebuilt.source_width = source_width;
         rebuilt.source_height = source_height;
@@ -1244,12 +1279,8 @@ fn encoders_on_adapter(
 /// deduplicated, restricted to the adapter carrying `gpu`'s LUID, producing
 /// NV12 in and `codec` out.
 fn enumerate_hardware_encoders(gpu: &Gpu, codec: Codec) -> Result<Vec<IMFActivate>, PlatformError> {
-    enumerate_hardware_mfts_on_adapter(
-        gpu,
-        MFT_CATEGORY_VIDEO_ENCODER,
-        MFVideoFormat_NV12,
-        coded_subtype(codec),
-    )
+    let subtype = coded_subtype(codec)?;
+    enumerate_hardware_mfts_on_adapter(gpu, MFT_CATEGORY_VIDEO_ENCODER, MFVideoFormat_NV12, subtype)
 }
 
 #[cfg(test)]

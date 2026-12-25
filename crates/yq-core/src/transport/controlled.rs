@@ -1396,6 +1396,20 @@ impl ControlledSession {
         &self.conn
     }
 
+    /// Accepts the next incoming bidirectional stream opened by the
+    /// controller (used by optional subsystems such as port forwarding).
+    pub async fn accept_bi(&self) -> Result<(SendStream, RecvStream), SessionError> {
+        self.conn
+            .accept_bi()
+            .await
+            .map_err(|_| SessionError::Closed)
+    }
+
+    /// Records a refused optional subsystem request (e.g. unauthorized port forward).
+    pub(crate) fn record_refused(&self) {
+        self.refused.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Opens a fresh unidirectional stream for one video frame and writes the
     /// kind tag plus the frame header; payload follows via the [`VideoWriter`].
     /// A keyframe goes out at [`priority::HIGH`], ahead of the small P-frames

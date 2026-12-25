@@ -5,7 +5,7 @@
 //! multi-display switching, and zero-JSON low-latency input forwarding.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -13,18 +13,19 @@ use iroh::{EndpointAddr, SecretKey};
 use tokio::sync::{mpsc, watch};
 use yq_core::clock::monotonic_ns;
 use yq_core::discovery::{self, LanDevice};
-use yq_core::panel::{PanelNumbers, format_hud_telemetry, shortcut_by_id};
+use yq_core::panel::{PanelNumbers, format_hud_telemetry};
 use yq_core::pin::PinStore;
 use yq_core::protocol::{
-    Capabilities, Codec, ControlMessage, DisplayEntry, FEATURE_AUDIO, FEATURE_FILE_TRANSFER,
-    FEATURE_PRIVACY_MODE, FEATURE_QUALITY_TIER, FEATURE_TERMINAL, FEATURE_WOL_RELAY, InputEvent,
-    InputKind, MouseButton, QualityTier, our_features, permission,
+    Capabilities, Codec, ColorMode, ControlMessage, DisplayEntry, FEATURE_AUDIO,
+    FEATURE_FILE_TRANSFER, FEATURE_GAMEPAD, FEATURE_HIGH_FPS, FEATURE_PORT_FORWARD,
+    FEATURE_PRIVACY_MODE, FEATURE_QUALITY_TIER, FEATURE_TERMINAL, FEATURE_TRUE_COLOR_444,
+    FEATURE_WOL_RELAY, QualityTier, our_features, permission,
 };
 use yq_core::settings::{SettingsStore, parse_share_text};
 use yq_core::ticket::Ticket;
 use yq_core::transport::controller::{
-    ConnectError, ControllerSession, InputSender, PasswordInput, SessionEvent,
-    connect_controller_addr, connect_controller_report, supervise_sessions,
+    ConnectError, ControllerSession, PasswordInput, SessionEvent, connect_controller_addr,
+    connect_controller_report, supervise_sessions,
 };
 use yq_core::transport::endpoint::{EndpointConfig, build_endpoint};
 use yq_core::transport::pin_alert::{PinAnswer, connect_trusting_new_key};
@@ -32,6 +33,12 @@ use yq_core::transport::{ConnectionInfo, PathKind, RelayOpt};
 
 use crate::auth_store::{DirectoryHandle, NO_SERVER_HINT, record_recent_device};
 use crate::file_host::{ControllerFileHost, FileHostCmd};
+use crate::gamepad_host::ControllerGamepadHost;
+pub use crate::input_sink::LiveInputSink;
+#[cfg(test)]
+pub(crate) use crate::input_sink::{map_mouse_button, norm_coord, remap_mac_key};
+use crate::port_forward_host::PortForwardCoordinator;
+use crate::preset_host::MacroReplayCoordinator;
 use crate::state::{
     AppState, DisplaySnapshot, PinAlertSnapshot, SessionSnapshot, TargetKind, classify_target,
     format_elapsed, normalize_share_whitespace, normalize_short_id, short_id, signal_for,
@@ -53,6 +60,8 @@ use yq_core::clipboard::{
 #[cfg(windows)]
 use yq_core::media::recv::{ReceiverConfig, ReceiverHandle, ReceiverSnapshot, run_receiver};
 #[cfg(windows)]
+use yq_core::platform::{CodedFrame, Decoder, PlatformError, VideoTexture};
+#[cfg(windows)]
 use yq_core::protocol::AudioFormat;
 #[cfg(windows)]
 use yq_platform_windows::audio_playback::WasapiSink;
@@ -63,202 +72,18 @@ use yq_platform_windows::flutter_present::FlutterDxgiPresenter;
 #[cfg(windows)]
 use yq_platform_windows::gpu::{Gpu, pick_render_gpu};
 #[cfg(windows)]
-use yq_platform_windows::media::controller_decoder_on;
+use yq_platform_windows::media::controller_decoder_for;
 
 const LAN_BROWSE_WINDOW: Duration = Duration::from_secs(2);
 const TEARDOWN_BOUND: Duration = Duration::from_secs(3);
 const STATS_INTERVAL: Duration = Duration::from_millis(200);
 const AUDIO_REPLY_BOUND: Duration = Duration::from_secs(2);
-const TEXT_CHUNK_BYTES: usize = 1024;
 const KEYFRAME_WAIT_NOTICE: &str = "画面中断，等待恢复…";
 
-/// Lock-free / minimal-lock live input channel for high-frequency pointer and
-/// keyboard C-ABI functions.
-pub struct LiveInputSink {
-    sender: Mutex<Option<InputSender>>,
-    seq: AtomicU32,
-    mac_key_swap: AtomicBool,
-}
-
-impl Default for LiveInputSink {
-    fn default() -> Self {
-        Self {
-            sender: Mutex::new(None),
-            seq: AtomicU32::new(1),
-            mac_key_swap: AtomicBool::new(false),
-        }
-    }
-}
-
-/// Remaps PC AT Set-1 Ctrl (`0x1D`, `extended: false|true`) <-> Win/Cmd
-/// (`0x5B`/`0x5C`, `extended: true`) when Mac key swap is enabled.
-pub(crate) fn remap_mac_key(scancode: u16, extended: bool, swap: bool) -> (u16, bool) {
-    if !swap {
-        return (scancode, extended);
-    }
-    match (scancode, extended) {
-        (0x1D, false) => (0x5B, true),
-        (0x1D, true) => (0x5C, true),
-        (0x5B, true) => (0x1D, false),
-        (0x5C, true) => (0x1D, true),
-        other => other,
-    }
-}
-
-impl LiveInputSink {
-    pub fn set(&self, sender: Option<InputSender>) {
-        *self.sender.lock().unwrap_or_else(PoisonError::into_inner) = sender;
-    }
-
-    pub fn send_kind(&self, kind: InputKind) {
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        let event = InputEvent {
-            seq,
-            t_ns: monotonic_ns(),
-            kind,
-        };
-        let guard = self.sender.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(sender) = guard.as_ref() {
-            let _ = sender.send(event);
-        }
-    }
-
-    pub fn mouse_move(&self, nx: f32, ny: f32) {
-        self.send_kind(InputKind::MouseMove {
-            x: norm_coord(nx),
-            y: norm_coord(ny),
-        });
-    }
-
-    pub fn mouse_rel(&self, dx: i32, dy: i32) {
-        self.send_kind(InputKind::MouseRel {
-            dx: dx.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
-            dy: dy.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
-        });
-    }
-
-    pub fn mouse_button(&self, button: u8, down: bool, nx: f32, ny: f32) {
-        let Some(btn) = map_mouse_button(button) else {
-            return;
-        };
-        self.send_kind(InputKind::MouseButton {
-            button: btn,
-            down,
-            x: norm_coord(nx),
-            y: norm_coord(ny),
-        });
-    }
-
-    pub fn wheel(&self, dx_120: i32, dy_120: i32, nx: f32, ny: f32) {
-        self.send_kind(InputKind::Wheel {
-            dx: dx_120.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
-            dy: dy_120.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
-            x: norm_coord(nx),
-            y: norm_coord(ny),
-        });
-    }
-
-    pub fn set_mac_key_swap(&self, enabled: bool) {
-        let prev = self.mac_key_swap.swap(enabled, Ordering::AcqRel);
-        if prev != enabled {
-            self.release_all();
-        }
-    }
-
-    fn send_raw_key(&self, scancode: u16, extended: bool, down: bool) {
-        if down {
-            self.send_kind(InputKind::KeyDown {
-                scan: scancode,
-                extended,
-            });
-        } else {
-            self.send_kind(InputKind::KeyUp {
-                scan: scancode,
-                extended,
-            });
-        }
-    }
-
-    pub fn key(&self, scancode: u16, extended: bool, down: bool) {
-        let (scan, ext) = remap_mac_key(
-            scancode,
-            extended,
-            self.mac_key_swap.load(Ordering::Acquire),
-        );
-        self.send_raw_key(scan, ext, down);
-    }
-
-    pub fn release_all(&self) {
-        self.send_kind(InputKind::ReleaseAll);
-    }
-
-    pub fn set_relative_mouse(&self, relative: bool) {
-        self.send_kind(InputKind::PointerMode { relative });
-    }
-
-    pub fn send_text(&self, text: &str) {
-        let cleaned: String = text.chars().filter(|&c| c != '\0').collect();
-        if cleaned.is_empty() {
-            return;
-        }
-        let mut start = 0usize;
-        while start < cleaned.len() {
-            let mut end = (start + TEXT_CHUNK_BYTES).min(cleaned.len());
-            while end > start && !cleaned.is_char_boundary(end) {
-                end -= 1;
-            }
-            if end == start {
-                break;
-            }
-            self.send_kind(InputKind::Text(cleaned[start..end].to_owned()));
-            start = end;
-        }
-    }
-
-    pub fn send_shortcut(&self, combo: &str) -> Result<(), String> {
-        let keys =
-            resolve_shortcut_keys(combo).ok_or_else(|| format!("未知的系统快捷键组合：{combo}"))?;
-        for &(scan, extended) in keys {
-            self.send_raw_key(scan, extended, true);
-        }
-        for &(scan, extended) in keys.iter().rev() {
-            self.send_raw_key(scan, extended, false);
-        }
-        Ok(())
-    }
-}
-
-pub fn norm_coord(v: f32) -> u16 {
-    if !v.is_finite() {
-        return 0;
-    }
-    (v.clamp(0.0, 1.0) * 65535.0).round() as u16
-}
-
-pub fn map_mouse_button(button: u8) -> Option<MouseButton> {
-    match button {
-        1 => Some(MouseButton::Left),
-        2 => Some(MouseButton::Right),
-        3 => Some(MouseButton::Middle),
-        4 => Some(MouseButton::X1),
-        5 => Some(MouseButton::X2),
-        _ => None,
-    }
-}
-
-/// Resolves both the Phase 1 spec shortcut IDs (`ctrl_alt_del`, `win_d`,
-/// `win_l`, `alt_tab`, `alt_f4`, `task_mgr`) and `yq_core::panel` IDs.
-pub fn resolve_shortcut_keys(combo: &str) -> Option<&'static [(u16, bool)]> {
-    match combo {
-        "ctrl_alt_del" | "ctrl-alt-del" => Some(&[(0x1D, false), (0x38, false), (0x53, true)]),
-        "win_d" | "win-d" => Some(&[(0x5B, true), (0x20, false)]),
-        "win_l" | "win-l" => Some(&[(0x5B, true), (0x26, false)]),
-        "alt_tab" | "alt-tab" => Some(&[(0x38, false), (0x0F, false)]),
-        "alt_f4" | "alt-f4" => Some(&[(0x38, false), (0x3E, false)]),
-        "task_mgr" | "ctrl_shift_esc" | "ctrl-shift-esc" => {
-            Some(&[(0x1D, false), (0x2A, false), (0x01, false)])
-        }
-        other => shortcut_by_id(other).map(|c| c.keys),
+fn codec_for_color_mode(mode: ColorMode) -> Codec {
+    match mode {
+        ColorMode::Yuv444 => Codec::Yuv444,
+        ColorMode::Yuv420 => Codec::H264,
     }
 }
 
@@ -270,6 +95,9 @@ enum SessionControlCmd {
     SetClipboard(bool),
     SetRelativeMouse(bool),
     SetQualityTier(QualityTier),
+    SetColorMode(ColorMode),
+    SetTargetFps(u16),
+    SetGamepadEnabled(bool),
     SetPrivacyMode(bool),
     SetVideoPaused(bool),
     TerminalOpen {
@@ -303,6 +131,8 @@ pub struct ControllerHost {
     flight: Arc<AtomicBool>,
     active: Arc<Mutex<Option<ActiveControllerHandle>>>,
     pub input: Arc<LiveInputSink>,
+    pub port_forward: Arc<PortForwardCoordinator>,
+    pub macro_replay: Arc<MacroReplayCoordinator>,
 }
 
 impl ControllerHost {
@@ -313,6 +143,12 @@ impl ControllerHost {
         state: Arc<AppState>,
         controlling_short_id: Arc<Mutex<Option<String>>>,
     ) -> Self {
+        let port_forward = Arc::new(PortForwardCoordinator::new(
+            runtime.clone(),
+            data_dir.clone(),
+            Arc::clone(&state),
+        ));
+        let macro_replay = Arc::new(MacroReplayCoordinator::new(runtime.clone()));
         Self {
             runtime,
             data_dir,
@@ -322,6 +158,8 @@ impl ControllerHost {
             flight: Arc::new(AtomicBool::new(false)),
             active: Arc::new(Mutex::new(None)),
             input: Arc::new(LiveInputSink::default()),
+            port_forward,
+            macro_replay,
         }
     }
 
@@ -400,6 +238,7 @@ impl ControllerHost {
         });
 
         let ctx = SessionTaskCtx {
+            runtime: self.runtime.clone(),
             data_dir: self.data_dir.clone(),
             secret_key: self.secret_key.clone(),
             state: Arc::clone(&self.state),
@@ -407,6 +246,8 @@ impl ControllerHost {
             flight: Arc::clone(&self.flight),
             active: Arc::clone(&self.active),
             input: Arc::clone(&self.input),
+            port_forward: Arc::clone(&self.port_forward),
+            macro_replay: Arc::clone(&self.macro_replay),
             target_str,
             kind,
             code,
@@ -419,6 +260,8 @@ impl ControllerHost {
     }
 
     pub fn disconnect(&self) {
+        self.macro_replay.cancel_and_release(&self.input);
+        self.port_forward.teardown();
         let guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(handle) = guard.as_ref() {
             let _ = handle.cmd_tx.send(SessionControlCmd::Disconnect);
@@ -460,6 +303,21 @@ impl ControllerHost {
 
     pub fn set_quality_tier(&self, tier: QualityTier) -> Result<(), String> {
         self.send_cmd(SessionControlCmd::SetQualityTier(tier))
+    }
+
+    pub fn set_color_mode(&self, mode: ColorMode) -> Result<(), String> {
+        self.send_cmd(SessionControlCmd::SetColorMode(mode))
+    }
+
+    pub fn set_target_fps(&self, fps: u16) -> Result<(), String> {
+        if !matches!(fps, 0 | 60 | 120 | 144) {
+            return Err("不支持的目标帧率档位，仅支持 0/60/120/144".to_owned());
+        }
+        self.send_cmd(SessionControlCmd::SetTargetFps(fps))
+    }
+
+    pub fn set_gamepad_enabled(&self, enabled: bool) -> Result<(), String> {
+        self.send_cmd(SessionControlCmd::SetGamepadEnabled(enabled))
     }
 
     pub fn set_privacy_mode(&self, enabled: bool) -> Result<(), String> {
@@ -514,6 +372,7 @@ impl ControllerHost {
 }
 
 struct SessionTaskCtx {
+    runtime: tokio::runtime::Handle,
     data_dir: PathBuf,
     secret_key: SecretKey,
     state: Arc<AppState>,
@@ -521,6 +380,8 @@ struct SessionTaskCtx {
     flight: Arc<AtomicBool>,
     active: Arc<Mutex<Option<ActiveControllerHandle>>>,
     input: Arc<LiveInputSink>,
+    port_forward: Arc<PortForwardCoordinator>,
+    macro_replay: Arc<MacroReplayCoordinator>,
     target_str: String,
     kind: TargetKind,
     code: Option<String>,
@@ -746,9 +607,13 @@ async fn run_controller_task(
     let mut active_display_id: u8 = 0;
     let mut frame_dims: (u16, u16) = (0, 0);
     let mut applied_tier = QualityTier::Hd;
+    let mut active_color_mode = ColorMode::Yuv420;
+    let mut active_codec = Codec::H264;
+    let mut active_target_fps: u16 = 0;
     let mut recorded_recent = false;
     let mut stats_ticker = tokio::time::interval(STATS_INTERVAL);
     let mut file_host: Option<ControllerFileHost> = None;
+    let mut gamepad_host: Option<ControllerGamepadHost> = None;
     let mut headless_terminal = ctx.headless_terminal;
     let mut pending_headless_open = false;
     let mut connected_at_ns: u64 = 0;
@@ -777,6 +642,11 @@ async fn run_controller_task(
                 None => break,
                 Some(SessionEvent::Connected(session)) => {
                     // Tear down any previous session resources before installing new ones.
+                    ctx.macro_replay.cancel_and_release(&ctx.input);
+                    ctx.port_forward.teardown();
+                    if let Some(gp) = gamepad_host.take() {
+                        gp.stop().await;
+                    }
                     if let Some(mut fh) = file_host.take() {
                         fh.teardown();
                     }
@@ -797,6 +667,9 @@ async fn run_controller_task(
                     frame_dims = (welcome.width, welcome.height);
                     active_display_id = welcome.display.display_id;
                     applied_tier = QualityTier::Hd;
+                    active_color_mode = ColorMode::Yuv420;
+                    active_codec = welcome.codec;
+                    active_target_fps = 0;
                     current_control_rx = Some(session.subscribe_control());
 
                     if can_control {
@@ -813,7 +686,7 @@ async fn run_controller_task(
 
                     #[cfg(windows)]
                     {
-                        match build_windows_receiver(&gpu, &session, welcome.codec, welcome.width, welcome.height) {
+                        match build_windows_receiver(&gpu, &session, active_codec, welcome.width, welcome.height) {
                             Ok(handle) => {
                                 snapshot_rx = Some(handle.snapshot.clone());
                                 receiver = Some(handle);
@@ -854,6 +727,10 @@ async fn run_controller_task(
                     let privacy_supported = peer.has(FEATURE_PRIVACY_MODE) && can_control;
                     let file_supported = peer.has(FEATURE_FILE_TRANSFER) && can_control;
                     let terminal_supported = peer.has(FEATURE_TERMINAL) && can_control;
+                    let color_supported = peer.has(FEATURE_TRUE_COLOR_444) && can_control;
+                    let high_fps_supported = peer.has(FEATURE_HIGH_FPS) && can_control;
+                    let gamepad_supported = peer.has(FEATURE_GAMEPAD) && can_control;
+                    let port_forward_supported = peer.has(FEATURE_PORT_FORWARD) && can_control;
                     let peer_name = if !ctx.peer_label.is_empty() {
                         ctx.peer_label.clone()
                     } else {
@@ -886,7 +763,24 @@ async fn run_controller_task(
                         s.session.width = u32::from(welcome.width);
                         s.session.height = u32::from(welcome.height);
                         s.session.pin_alert = None;
+                        s.session.color_mode = active_color_mode.as_str().to_owned();
+                        s.session.color_supported = color_supported;
+                        s.session.target_fps = active_target_fps;
+                        s.session.high_fps_supported = high_fps_supported;
+                        s.session.gamepad_enabled = false;
+                        s.session.gamepad_supported = gamepad_supported;
+                        s.session.gamepad_backend.clear();
+                        s.session.port_forward_supported = port_forward_supported;
                     });
+                    if can_control {
+                        gamepad_host = Some(ControllerGamepadHost::start(
+                            &ctx.runtime,
+                            Arc::clone(&ctx.input),
+                            false,
+                            false,
+                        ));
+                    }
+                    ctx.port_forward.attach_session(&session);
 
                     if headless_terminal {
                         let _ = session
@@ -937,10 +831,18 @@ async fn run_controller_task(
                     }
                 }
                 Some(SessionEvent::Down { .. }) => {
+                    ctx.macro_replay.cancel_and_release(&ctx.input);
+                    if let Some(gp) = gamepad_host.take() {
+                        gp.stop().await;
+                    }
+                    ctx.port_forward.teardown();
                     ctx.input.set(None);
                     current_session = None;
                     current_control_rx = None;
                     applied_tier = QualityTier::Hd;
+                    active_color_mode = ColorMode::Yuv420;
+                    active_codec = Codec::H264;
+                    active_target_fps = 0;
                     pending_headless_open = false;
                     if let Some(tx) = pending_wol_reply.take() {
                         let _ = tx.send(Err("远控连接中断，WOL 代发失败".to_owned()));
@@ -965,6 +867,8 @@ async fn run_controller_task(
                         s.session.phase = "reconnecting".to_owned();
                         s.session.notice = "网络切换中，正在自动重连…".to_owned();
                         s.session.privacy_mode = false;
+                        s.session.gamepad_enabled = false;
+                        s.session.gamepad_backend.clear();
                     });
                 }
                 Some(SessionEvent::GivenUp(err)) => {
@@ -976,6 +880,7 @@ async fn run_controller_task(
                 Some(ControlMessage::Features { .. }) => {
                     if let Some(session) = current_session.as_ref() {
                         sync_peer_capabilities(session, &ctx.state, &mut file_host);
+                        ctx.port_forward.attach_session(session);
                         if pending_headless_open {
                             pending_headless_open = false;
                             if session.permission() == permission::CONTROL
@@ -1015,6 +920,7 @@ async fn run_controller_task(
                         rebuild_windows_receiver(
                             &gpu,
                             session,
+                            active_codec,
                             width,
                             height,
                             &mut receiver,
@@ -1037,6 +943,7 @@ async fn run_controller_task(
                             rebuild_windows_receiver(
                                 &gpu,
                                 session,
+                                active_codec,
                                 frame_dims.0,
                                 frame_dims.1,
                                 &mut receiver,
@@ -1045,6 +952,86 @@ async fn run_controller_task(
                             .await;
                         }
                     }
+                }
+                Some(ControlMessage::ColorModeApplied { mode, reason }) => {
+                    active_color_mode = mode;
+                    active_codec = codec_for_color_mode(mode);
+                    ctx.state.update(|s| {
+                        s.session.color_mode = mode.as_str().to_owned();
+                        if !reason.is_empty() {
+                            s.session.notice = reason;
+                        } else {
+                            s.session.notice = match mode {
+                                ColorMode::Yuv444 => {
+                                    "已切换至 YUV 4:4:4 真彩无损文字模式".to_owned()
+                                }
+                                ColorMode::Yuv420 => "已切换至 YUV 4:2:0 均衡模式".to_owned(),
+                            };
+                        }
+                    });
+                    #[cfg(windows)]
+                    if let Some(session) = current_session.as_ref()
+                        && frame_dims.0 > 0
+                        && frame_dims.1 > 0
+                    {
+                        rebuild_windows_receiver(
+                            &gpu,
+                            session,
+                            active_codec,
+                            frame_dims.0,
+                            frame_dims.1,
+                            &mut receiver,
+                            &mut snapshot_rx,
+                        )
+                        .await;
+                    }
+                }
+                Some(ControlMessage::TargetFpsApplied { fps }) => {
+                    active_target_fps = fps;
+                    ctx.state.update(|s| {
+                        s.session.target_fps = fps;
+                        s.session.notice = if fps == 0 {
+                            "已切换至自动帧率".to_owned()
+                        } else {
+                            format!("已切换至 {fps} Hz 高刷档位")
+                        };
+                    });
+                    #[cfg(windows)]
+                    if let Some(session) = current_session.as_ref()
+                        && frame_dims.0 > 0
+                        && frame_dims.1 > 0
+                    {
+                        rebuild_windows_receiver(
+                            &gpu,
+                            session,
+                            active_codec,
+                            frame_dims.0,
+                            frame_dims.1,
+                            &mut receiver,
+                            &mut snapshot_rx,
+                        )
+                        .await;
+                    }
+                }
+                Some(ControlMessage::GamepadBackendState {
+                    enabled,
+                    backend,
+                    reason,
+                }) => {
+                    let can_control = current_session
+                        .as_ref()
+                        .is_some_and(|s| s.permission() == permission::CONTROL);
+                    if let Some(gp) = gamepad_host.as_ref() {
+                        gp.set_read_only(!can_control);
+                        gp.set_enabled(enabled && can_control);
+                    }
+                    ctx.state.update(|s| {
+                        s.session.gamepad_enabled = enabled && can_control;
+                        s.session.gamepad_backend = backend;
+                        if !reason.is_empty() && !enabled {
+                            s.session.notice = reason;
+                        }
+                    });
                 }
                 Some(ControlMessage::PrivacyModeState { enabled, reason }) => {
                     ctx.state.update(|s| {
@@ -1136,6 +1123,60 @@ async fn run_controller_task(
                         } else if should_send_quality_tier(applied_tier, tier) {
                             let _ = session
                                 .send_control(ControlMessage::SetQualityTier { tier })
+                                .await;
+                        }
+                    }
+                }
+                Some(SessionControlCmd::SetColorMode(mode)) => {
+                    if let Some(session) = current_session.as_ref() {
+                        if session.permission() != permission::CONTROL {
+                            ctx.state.update(|s| {
+                                s.session.notice = "仅观看模式下不可切换色彩模式".to_owned();
+                            });
+                        } else if !session.peer_features().has(FEATURE_TRUE_COLOR_444) {
+                            ctx.state.update(|s| {
+                                s.session.notice = "对端版本暂不支持 4:4:4 真彩模式".to_owned();
+                            });
+                        } else if mode != active_color_mode {
+                            let _ = session
+                                .send_control(ControlMessage::SetColorMode { mode })
+                                .await;
+                        }
+                    }
+                }
+                Some(SessionControlCmd::SetTargetFps(fps)) => {
+                    if let Some(session) = current_session.as_ref() {
+                        if session.permission() != permission::CONTROL {
+                            ctx.state.update(|s| {
+                                s.session.notice = "仅观看模式下不可调整目标帧率".to_owned();
+                            });
+                        } else if !session.peer_features().has(FEATURE_HIGH_FPS) {
+                            ctx.state.update(|s| {
+                                s.session.notice = "对端版本暂不支持高帧率档位".to_owned();
+                            });
+                        } else if matches!(fps, 0 | 60 | 120 | 144) && fps != active_target_fps {
+                            let _ = session
+                                .send_control(ControlMessage::SetTargetFps { fps })
+                                .await;
+                        }
+                    }
+                }
+                Some(SessionControlCmd::SetGamepadEnabled(enabled)) => {
+                    if let Some(session) = current_session.as_ref() {
+                        if session.permission() != permission::CONTROL {
+                            ctx.state.update(|s| {
+                                s.session.notice = "仅观看模式下不可启用手柄透传".to_owned();
+                            });
+                        } else if !session.peer_features().has(FEATURE_GAMEPAD) {
+                            ctx.state.update(|s| {
+                                s.session.notice = "对端版本暂不支持手柄透传".to_owned();
+                            });
+                        } else {
+                            if !enabled && let Some(gp) = gamepad_host.as_ref() {
+                                gp.set_enabled(false);
+                            }
+                            let _ = session
+                                .send_control(ControlMessage::SetGamepadEnabled { enabled })
                                 .await;
                         }
                     }
@@ -1307,6 +1348,7 @@ async fn run_controller_task(
                     let bitrate_kbps = ((panel.decoded_bytes_per_sec.saturating_mul(8)) / 1000)
                         .min(u64::from(u32::MAX)) as u32;
                     sync_peer_capabilities(session, &ctx.state, &mut file_host);
+                    ctx.port_forward.refresh_state_counters();
                     if pending_headless_open
                         && monotonic_ns().saturating_sub(connected_at_ns) >= 2_000_000_000
                     {
@@ -1339,6 +1381,11 @@ async fn run_controller_task(
     }
 
     let _ = sup_shut_tx.send(true);
+    ctx.macro_replay.cancel_and_release(&ctx.input);
+    if let Some(gp) = gamepad_host.take() {
+        gp.stop().await;
+    }
+    ctx.port_forward.teardown();
     ctx.input.release_all();
     ctx.input.set(None);
     if let Some(mut fh) = file_host.take() {
@@ -1534,11 +1581,19 @@ fn sync_peer_capabilities(
     let privacy_supported = peer.has(FEATURE_PRIVACY_MODE) && can_control;
     let file_supported = peer.has(FEATURE_FILE_TRANSFER) && can_control;
     let terminal_supported = peer.has(FEATURE_TERMINAL) && can_control;
+    let color_supported = peer.has(FEATURE_TRUE_COLOR_444) && can_control;
+    let high_fps_supported = peer.has(FEATURE_HIGH_FPS) && can_control;
+    let gamepad_supported = peer.has(FEATURE_GAMEPAD) && can_control;
+    let port_forward_supported = peer.has(FEATURE_PORT_FORWARD) && can_control;
     state.update(|s| {
         s.session.quality_supported = quality_supported;
         s.session.privacy_supported = privacy_supported;
         s.session.file_supported = file_supported;
         s.session.terminal_supported = terminal_supported;
+        s.session.color_supported = color_supported;
+        s.session.high_fps_supported = high_fps_supported;
+        s.session.gamepad_supported = gamepad_supported;
+        s.session.port_forward_supported = port_forward_supported;
     });
     if file_supported && let Some(fh) = file_host.as_mut() {
         fh.attach_if_ready(session);
@@ -1648,6 +1703,7 @@ fn build_panel_numbers(snap: &ReceiverSnapshot, info: &ConnectionInfo) -> PanelN
 async fn rebuild_windows_receiver(
     gpu: &Gpu,
     session: &Arc<ControllerSession>,
+    codec: Codec,
     width: u16,
     height: u16,
     receiver: &mut Option<ReceiverHandle>,
@@ -1658,15 +1714,24 @@ async fn rebuild_windows_receiver(
         let _ = tokio::time::timeout(TEARDOWN_BOUND, old.join()).await;
     }
     *snapshot_rx = None;
-    let codec = session.welcome().codec;
     match build_windows_receiver(gpu, session, codec, width, height) {
         Ok(new_recv) => {
             *snapshot_rx = Some(new_recv.snapshot.clone());
             *receiver = Some(new_recv);
         }
         Err(err) => {
-            tracing::warn!(error = %err, width, height, "重建主控端视频解码管线失败");
+            tracing::warn!(error = %err, width, height, ?codec, "重建主控端视频解码管线失败");
         }
+    }
+}
+
+#[cfg(windows)]
+struct BoxedDecoder(Box<dyn Decoder>);
+
+#[cfg(windows)]
+impl Decoder for BoxedDecoder {
+    fn decode(&mut self, frame: &CodedFrame) -> Result<Option<VideoTexture>, PlatformError> {
+        self.0.decode(frame)
     }
 }
 
@@ -1678,15 +1743,18 @@ fn build_windows_receiver(
     width: u16,
     height: u16,
 ) -> Result<ReceiverHandle, String> {
-    let decoder = controller_decoder_on(gpu, codec, width, height).map_err(|e| e.to_string())?;
+    let decoder = controller_decoder_for(gpu, codec, width, height).map_err(|e| e.to_string())?;
     let pool = VideoSurfaceBridge::global().pool();
     let presenter = FlutterDxgiPresenter::new(gpu, pool, u32::from(width), u32::from(height))
         .map_err(|e| e.to_string())?;
     run_receiver(
         Arc::clone(session),
-        decoder,
+        BoxedDecoder(decoder),
         presenter,
-        ReceiverConfig::default(),
+        ReceiverConfig {
+            expected_codec: Some(codec),
+            ..ReceiverConfig::default()
+        },
     )
     .map_err(|e| e.to_string())
 }

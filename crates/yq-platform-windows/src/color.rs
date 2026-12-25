@@ -50,6 +50,7 @@ pub fn bt709_limited_y(r: u8, g: u8, b: u8) -> f64 {
 enum Direction {
     BgraToNv12,
     Nv12ToBgra,
+    BgraToBgra,
 }
 
 /// The video processor for one device: enumerator, processor and the video
@@ -159,6 +160,20 @@ impl ColorConverter {
             .submit()
     }
 
+    /// GPU-scales/copies a BGRA8 texture onto a BGRA8 destination texture of
+    /// `dst_w x dst_h` without leaving the RGB full-range color space.
+    pub fn bgra_to_bgra(
+        &self,
+        context: &ID3D11DeviceContext,
+        src: &ID3D11Texture2D,
+        dst: &ID3D11Texture2D,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Result<(), PlatformError> {
+        self.make_pass(context, src, dst, dst_w, dst_h, Direction::BgraToBgra)?
+            .submit()
+    }
+
     /// Prepares a reusable BGRA -> NV12 pass for a fixed texture pair: views
     /// are created and the colour spaces pinned once, so
     /// [`ConvertPass::submit`] is a single `VideoProcessorBlt` per frame -
@@ -185,6 +200,7 @@ impl ColorConverter {
         let (stream_space, output_space) = match direction {
             Direction::BgraToNv12 => (BGRA_COLOR_SPACE, NV12_COLOR_SPACE),
             Direction::Nv12ToBgra => (NV12_COLOR_SPACE, BGRA_COLOR_SPACE),
+            Direction::BgraToBgra => (BGRA_COLOR_SPACE, BGRA_COLOR_SPACE),
         };
         unsafe {
             video_context.VideoProcessorSetStreamFrameFormat(

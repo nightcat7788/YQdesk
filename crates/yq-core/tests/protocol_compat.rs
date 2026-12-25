@@ -557,6 +557,10 @@ fn enum_values_are_stable() {
     assert_eq!(StreamKind::File as u8, 4);
     // 计划 3B：视频分片流占 5。
     assert_eq!(StreamKind::VideoShard as u8, 5);
+    // 端口转发流占 6；YUV 4:4:4 编解码器占 3。
+    assert_eq!(StreamKind::PortForward as u8, 6);
+    assert_eq!(Codec::Yuv444 as u8, 3);
+    assert_eq!(Codec::from_u8(3), Some(Codec::Yuv444));
 }
 
 #[test]
@@ -628,7 +632,13 @@ fn every_control_message_variant_encodes_within_the_bound() {
             | ControlMessage::TerminalClose { .. }
             | ControlMessage::TerminalExited { .. }
             | ControlMessage::WolRelayRequest { .. }
-            | ControlMessage::WolRelayResult { .. } => encode_control(msg),
+            | ControlMessage::WolRelayResult { .. }
+            | ControlMessage::SetColorMode { .. }
+            | ControlMessage::ColorModeApplied { .. }
+            | ControlMessage::SetTargetFps { .. }
+            | ControlMessage::TargetFpsApplied { .. }
+            | ControlMessage::SetGamepadEnabled { .. }
+            | ControlMessage::GamepadBackendState { .. } => encode_control(msg),
         }
     }
     let samples = [
@@ -803,6 +813,21 @@ fn every_control_message_variant_encodes_within_the_bound() {
             ok: true,
             message: "已发送魔术包".into(),
         },
+        ControlMessage::SetColorMode {
+            mode: ColorMode::Yuv444,
+        },
+        ControlMessage::ColorModeApplied {
+            mode: ColorMode::Yuv444,
+            reason: String::new(),
+        },
+        ControlMessage::SetTargetFps { fps: 144 },
+        ControlMessage::TargetFpsApplied { fps: 144 },
+        ControlMessage::SetGamepadEnabled { enabled: true },
+        ControlMessage::GamepadBackendState {
+            enabled: true,
+            backend: "vigem".into(),
+            reason: String::new(),
+        },
     ];
     for msg in &samples {
         let frame = encode_by_match(msg).expect("every ControlMessage variant must encode");
@@ -944,6 +969,65 @@ fn terminal_and_wol_variants_append_after_privacy_mode_and_round_trip() {
             ),
             "pre-3A decoder must skip variant {}",
             36 + idx
+        );
+        assert_eq!(decode_control(&frame).unwrap(), *message);
+    }
+}
+
+#[test]
+fn true_color_fps_and_gamepad_variants_append_after_wol_and_round_trip() {
+    assert_eq!(FEATURE_GAMEPAD, 1 << 8);
+    assert_eq!(FEATURE_PORT_FORWARD, 1 << 9);
+    assert_eq!(FEATURE_TRUE_COLOR_444, 1 << 10);
+    assert_eq!(FEATURE_HIGH_FPS, 1 << 11);
+    assert_ne!(our_features() & FEATURE_GAMEPAD, 0);
+    assert_ne!(our_features() & FEATURE_PORT_FORWARD, 0);
+    assert_ne!(our_features() & FEATURE_TRUE_COLOR_444, 0);
+    assert_ne!(our_features() & FEATURE_HIGH_FPS, 0);
+
+    assert_eq!(ColorMode::default(), ColorMode::Yuv420);
+    assert_eq!(ColorMode::Yuv420.as_str(), "yuv420");
+    assert_eq!(ColorMode::Yuv444.as_str(), "yuv444");
+    assert_eq!(ColorMode::from_name("yuv420"), Some(ColorMode::Yuv420));
+    assert_eq!(ColorMode::from_name("yuv444"), Some(ColorMode::Yuv444));
+    assert_eq!(ColorMode::from_name("other"), None);
+
+    let messages = [
+        ControlMessage::SetColorMode {
+            mode: ColorMode::Yuv444,
+        },
+        ControlMessage::ColorModeApplied {
+            mode: ColorMode::Yuv444,
+            reason: String::new(),
+        },
+        ControlMessage::SetTargetFps { fps: 144 },
+        ControlMessage::TargetFpsApplied { fps: 144 },
+        ControlMessage::SetGamepadEnabled { enabled: true },
+        ControlMessage::GamepadBackendState {
+            enabled: true,
+            backend: "vigem".into(),
+            reason: String::new(),
+        },
+    ];
+    for (idx, message) in messages.iter().enumerate() {
+        let frame = encode_control(message).unwrap();
+        // Strictly after WolRelayResult (variant 45): wire indices 46..=51.
+        assert_eq!(&frame[4..8], &((46 + idx) as u32).to_le_bytes());
+        assert!(
+            matches!(
+                prefix_decode_control(&frame),
+                Err(ControlReadError::Unknown)
+            ),
+            "prefix-only decoder must skip variant {}",
+            46 + idx
+        );
+        assert!(
+            matches!(
+                pre_stream_report_decode_control(&frame),
+                Err(ControlReadError::Unknown)
+            ),
+            "pre-3A decoder must skip variant {}",
+            46 + idx
         );
         assert_eq!(decode_control(&frame).unwrap(), *message);
     }

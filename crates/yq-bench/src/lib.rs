@@ -18,6 +18,7 @@ pub mod quiet_window;
 pub mod report;
 pub mod scene;
 pub mod stream;
+pub mod true_color;
 pub mod weaknet;
 
 pub(crate) mod click;
@@ -41,6 +42,7 @@ pub use directory::DirectoryOpts;
 pub use file::{FileOpts, check_file, run_file};
 pub use first_frame::{FirstFrameOpts, run_first_frame};
 pub use stream::{Detail, Source, StreamOpts, run_stream};
+pub use true_color::{TrueColorOpts, TrueColorReport, check_true_color, run_true_color};
 pub use weaknet::{Cc, ImpairedProfile, RateMode, proposed_gate_notes};
 
 /// Parses `--adapt off|v1|v2` (bare `--adapt` maps to `v1` via clap).
@@ -196,6 +198,9 @@ pub enum Command {
     /// directory client, the impaired link, the fake presenter. No window,
     /// no desktop; the numbers are labelled `in-process-loopback`.
     Directory(DirectoryArgs),
+    /// Stage 4A benchmark: 4:4:4 true-color lossless-text fidelity vs BT.709
+    /// 4:2:0 and 120Hz/144Hz FramePacer + Yuv444 throughput.
+    TrueColor(TrueColorArgs),
     /// The controlled-side child role (spawned by the scenarios).
     #[command(name = "_controlled", hide = true)]
     Controlled(ControlledArgs),
@@ -469,6 +474,29 @@ impl From<AudioArgs> for AudioOpts {
 }
 
 #[derive(Debug, Args)]
+pub struct TrueColorArgs {
+    /// Number of dirty-tile desktop frames to measure per high-FPS loop.
+    #[arg(long, default_value_t = 144)]
+    pub frames: usize,
+    /// Optional JSON report output path.
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// Check fidelity and high-FPS thresholds; exit 1 on a miss.
+    #[arg(long)]
+    pub check: bool,
+}
+
+impl From<TrueColorArgs> for TrueColorOpts {
+    fn from(args: TrueColorArgs) -> Self {
+        Self {
+            frames: args.frames,
+            out: args.out,
+            check: args.check,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
 pub struct FileArgs {
     /// Sampling window of the report, seconds (the transfer itself runs to
     /// completion inside the scenario's bound).
@@ -732,6 +760,25 @@ pub fn run_command(command: Command) -> Result<i32, String> {
             stream::print_table(&report);
             if opts.check {
                 match directory::check_directory(&report) {
+                    Ok(()) => Ok(0),
+                    Err(misses) => {
+                        for miss in misses {
+                            println!("{miss}");
+                        }
+                        Ok(1)
+                    }
+                }
+            } else {
+                Ok(0)
+            }
+        }
+        Command::TrueColor(args) => {
+            let opts = TrueColorOpts::from(args);
+            let check = opts.check;
+            let report = true_color::run_true_color(opts)?;
+            true_color::print_report(&report);
+            if check {
+                match true_color::check_true_color(&report) {
                     Ok(()) => Ok(0),
                     Err(misses) => {
                         for miss in misses {

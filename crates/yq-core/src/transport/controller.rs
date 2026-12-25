@@ -1402,6 +1402,15 @@ impl ControllerSession {
         }
     }
 
+    /// Opens a raw bidirectional stream on the session connection (used by
+    /// optional subsystems such as port forwarding).
+    pub async fn open_bi(&self) -> Result<(SendStream, RecvStream), SessionError> {
+        self.conn
+            .open_bi()
+            .await
+            .map_err(|e| SessionError::Open(e.to_string()))
+    }
+
     /// Completes when the controlled machine closes the connection (or the
     /// connection is lost).
     pub async fn wait_closed(&self) {

@@ -1737,3 +1737,171 @@ async fn out_of_order_p_frame_completion_breaks_sync_instead_of_decoding() {
     assert_eq!(traces, [3, 4]);
     receiver.stop();
 }
+
+#[tokio::test]
+async fn expected_codec_skips_stale_mismatched_frames_without_tripping_decode_limit() {
+    struct CountingBadCodecDecoder {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl Decoder for CountingBadCodecDecoder {
+        fn decode(&mut self, frame: &CodedFrame) -> Result<Option<VideoTexture>, PlatformError> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if frame.header.codec != Codec::Yuv444.as_u8() {
+                return Err(PlatformError::Other("unexpected codec".into()));
+            }
+            Ok(Some(VideoTexture::new(frame.header.seq)))
+        }
+    }
+
+    let (remote, session) = connected_pair().await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let receiver = run_receiver(
+        session.clone(),
+        CountingBadCodecDecoder {
+            calls: Arc::clone(&calls),
+        },
+        FakePresenter::default(),
+        ReceiverConfig {
+            expected_codec: Some(Codec::Yuv444),
+            ..ReceiverConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Send 35 stale H.264 frames (> MAX_CONSECUTIVE_FAILURES = 30).
+    for seq in 0..35u64 {
+        let h = FrameHeader {
+            seq,
+            capture_ns: seq,
+            codec: Codec::H264.as_u8(),
+            flags: if seq == 0 { FLAG_KEYFRAME } else { 0 },
+            display_id: 0,
+            width: 1920,
+            height: 1080,
+            payload_len: 4,
+        };
+        let mut w = remote.open_video(&h).await.unwrap();
+        w.write_payload(&[1, 2, 3, 4]).await.unwrap();
+        w.finish().unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        receiver.running(),
+        "stale mismatched-codec frames must not trip MAX_CONSECUTIVE_FAILURES"
+    );
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "decoder.decode must never be called on mismatched-codec frames"
+    );
+
+    // Now send a valid Yuv444 keyframe (seq 35) and verify it decodes and presents.
+    let h = FrameHeader {
+        seq: 35,
+        capture_ns: 35,
+        codec: Codec::Yuv444.as_u8(),
+        flags: FLAG_KEYFRAME,
+        display_id: 0,
+        width: 1920,
+        height: 1080,
+        payload_len: 4,
+    };
+    let mut w = remote.open_video(&h).await.unwrap();
+    w.write_payload(&[9, 8, 7, 6]).await.unwrap();
+    w.finish().unwrap();
+
+    let traces = wait_for_traces(&receiver, Duration::from_secs(2), Vec::new(), &[35]).await;
+    assert_eq!(traces, [35]);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    receiver.stop();
+    receiver.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn expected_codec_ignores_stale_high_seq_frames_on_live_codec_switch_reset() {
+    // Reproduces live Yuv444 -> H264 codec switch where the controlled side
+    // rebuilds run_sender (resetting seq to 0) while stale high-seq Yuv444
+    // frames remain in flight and arrive on the new H264 receiver.
+    async fn send_codec(
+        remote: &Arc<yq_core::transport::controlled::ControlledSession>,
+        codec: Codec,
+        seq: u64,
+        key: bool,
+    ) {
+        let mut h = header(seq, key, 4);
+        h.codec = codec.as_u8();
+        let mut w = remote.open_video(&h).await.unwrap();
+        w.write_payload(&[1, 2, 3, 4]).await.unwrap();
+        w.finish().unwrap();
+    }
+
+    // Case 1: stale Yuv444 P-frame (seq=50) arrives BEFORE new H264 keyframe (seq=0).
+    let (remote, session) = connected_pair().await;
+    let receiver = run_receiver(
+        session,
+        decoder(),
+        FakePresenter::default(),
+        ReceiverConfig {
+            expected_codec: Some(Codec::H264),
+            ..ReceiverConfig::default()
+        },
+    )
+    .unwrap();
+
+    send_codec(&remote, Codec::Yuv444, 50, false).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    for (seq, kf) in [(0, true), (1, false), (2, false), (3, false)] {
+        send_codec(&remote, Codec::H264, seq, kf).await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let traces1 =
+        wait_for_traces(&receiver, Duration::from_secs(1), Vec::new(), &[0, 1, 2, 3]).await;
+    receiver.stop();
+    receiver.join().await.unwrap();
+    assert_eq!(
+        traces1,
+        [0, 1, 2, 3],
+        "stale Yuv444 seq=50 before H264 seq=0 must not trap sync_state and drop H264 P-frames 1..=3"
+    );
+
+    // Case 2: stale Yuv444 frame (seq=50) arrives AFTER new H264 keyframe (seq=0).
+    let (remote2, session2) = connected_pair().await;
+    let receiver2 = run_receiver(
+        session2,
+        decoder(),
+        FakePresenter::default(),
+        ReceiverConfig {
+            expected_codec: Some(Codec::H264),
+            ..ReceiverConfig::default()
+        },
+    )
+    .unwrap();
+
+    send_codec(&remote2, Codec::H264, 0, true).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    send_codec(&remote2, Codec::Yuv444, 50, false).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    for seq in 1..=3u64 {
+        send_codec(&remote2, Codec::H264, seq, false).await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let traces2 = wait_for_traces(
+        &receiver2,
+        Duration::from_secs(1),
+        Vec::new(),
+        &[0, 1, 2, 3],
+    )
+    .await;
+    receiver2.stop();
+    receiver2.join().await.unwrap();
+    assert_eq!(
+        traces2,
+        [0, 1, 2, 3],
+        "delayed stale Yuv444 seq=50 after H264 seq=0 must not break sync_state for H264 P-frames 1..=3"
+    );
+}

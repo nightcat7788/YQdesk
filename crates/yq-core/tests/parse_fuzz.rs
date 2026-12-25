@@ -11,12 +11,12 @@ use std::time::Instant;
 
 use iroh::SecretKey;
 use yq_core::protocol::{
-    AudioDatagram, CONTROL_MAX_LEN, ClipboardMessage, Codec, ControlMessage, FRAME_HEADER_LEN,
-    FrameHeader, InputEvent, InputKind, MAX_TOTAL_SHARDS, MouseButton, MoveDatagram, QualityTier,
-    ReceiverReport, SHARD_HEADER_LEN, SenderStats, ShardHeader, StreamReport,
-    decode_audio_datagram, decode_clipboard, decode_control, decode_input, decode_move_datagram,
-    encode_audio_datagram, encode_clipboard, encode_control, encode_input, encode_move_datagram,
-    wire::decode,
+    AudioDatagram, CONTROL_MAX_LEN, ClipboardMessage, Codec, ColorMode, ControlMessage,
+    FRAME_HEADER_LEN, FrameHeader, InputEvent, InputKind, MAX_TOTAL_SHARDS, MouseButton,
+    MoveDatagram, QualityTier, ReceiverReport, SHARD_HEADER_LEN, SenderStats, ShardHeader,
+    StreamReport, decode_audio_datagram, decode_clipboard, decode_control, decode_input,
+    decode_move_datagram, encode_audio_datagram, encode_clipboard, encode_control, encode_input,
+    encode_move_datagram, wire::decode,
 };
 use yq_core::ticket::{TICKET_TTL, Ticket, new_ticket};
 
@@ -193,6 +193,21 @@ fn control_frames_take_broken_and_lying_input() {
             ok: true,
             message: "ok".into(),
         },
+        ControlMessage::SetColorMode {
+            mode: ColorMode::Yuv444,
+        },
+        ControlMessage::ColorModeApplied {
+            mode: ColorMode::Yuv420,
+            reason: "fallback".into(),
+        },
+        ControlMessage::SetTargetFps { fps: 120 },
+        ControlMessage::TargetFpsApplied { fps: 144 },
+        ControlMessage::SetGamepadEnabled { enabled: true },
+        ControlMessage::GamepadBackendState {
+            enabled: true,
+            backend: "fallback".into(),
+            reason: "ViGEmBus absent".into(),
+        },
     ];
     let honest: Vec<Vec<u8>> = messages
         .iter()
@@ -315,6 +330,22 @@ fn input_frames_take_broken_and_lying_input() {
         ),
         event(6, 7, InputKind::Text("你好，YQdesk".into())),
         event(7, 8, InputKind::ReleaseAll),
+        event(8, 9, InputKind::PointerMode { relative: true }),
+        event(9, 10, InputKind::MouseRel { dx: -12, dy: 24 }),
+        event(
+            10,
+            11,
+            InputKind::GamepadState {
+                pad_index: 1,
+                buttons: 0xF001,
+                left_trigger: 120,
+                right_trigger: 255,
+                thumb_lx: -12345,
+                thumb_ly: 23456,
+                thumb_rx: -1,
+                thumb_ry: 32767,
+            },
+        ),
     ];
     let honest: Vec<Vec<u8>> = events
         .iter()

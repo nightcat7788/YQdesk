@@ -35,12 +35,17 @@ pub(crate) fn is_device_lost(code: HRESULT) -> bool {
         || code == MF_E_DXGI_VIDEO_DEVICE_LOCKED
 }
 
-/// Elementary-stream GUID for `codec` (used by encoder output and decoder input).
-pub(crate) fn coded_subtype(codec: Codec) -> GUID {
+/// Elementary-stream GUID for `codec` (used by hardware MF encoder output
+/// and decoder input). [`Codec::Yuv444`] runs through the dedicated lossless
+/// YCoCg-R pipeline (`crate::true_color`) rather than Media Foundation MFTs.
+pub(crate) fn coded_subtype(codec: Codec) -> Result<GUID, PlatformError> {
     match codec {
-        Codec::H264 => MFVideoFormat_H264,
-        Codec::Hevc => MFVideoFormat_HEVC,
-        Codec::Av1 => MFVideoFormat_AV1,
+        Codec::H264 => Ok(MFVideoFormat_H264),
+        Codec::Hevc => Ok(MFVideoFormat_HEVC),
+        Codec::Av1 => Ok(MFVideoFormat_AV1),
+        Codec::Yuv444 => Err(PlatformError::Unsupported(
+            "Codec::Yuv444 uses software YCoCg-R pipeline, not Media Foundation".into(),
+        )),
     }
 }
 

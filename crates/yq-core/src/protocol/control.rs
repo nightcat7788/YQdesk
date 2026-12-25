@@ -119,6 +119,34 @@ impl QualityTier {
     }
 }
 
+/// Live video chroma / pixel mode requested by the controller.
+/// Append-only: never renumber, only add at the end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ColorMode {
+    #[default]
+    Yuv420,
+    Yuv444,
+}
+
+impl ColorMode {
+    /// Wire/JSON lowercase identifier (`"yuv420"`, `"yuv444"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Yuv420 => "yuv420",
+            Self::Yuv444 => "yuv444",
+        }
+    }
+
+    /// Parses the JSON lowercase identifier into a [`ColorMode`].
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s {
+            "yuv420" => Some(Self::Yuv420),
+            "yuv444" => Some(Self::Yuv444),
+            _ => None,
+        }
+    }
+}
+
 /// Append-only: never renumber, only add at the end. Peers that only know a
 /// prefix of these variants stay compatible: unknown bodies decode to
 /// [`ControlReadError::Unknown`] and are skipped.
@@ -367,6 +395,33 @@ pub enum ControlMessage {
     WolRelayResult {
         ok: bool,
         message: String,
+    },
+    /// Controller → controlled: switch chroma mode (`Yuv420` vs `Yuv444`).
+    SetColorMode {
+        mode: ColorMode,
+    },
+    /// Controlled → controller: confirms active color mode and optional note.
+    ColorModeApplied {
+        mode: ColorMode,
+        reason: String,
+    },
+    /// Controller → controlled: request target frame rate (`0` = auto, `60`, `120`, `144`).
+    SetTargetFps {
+        fps: u16,
+    },
+    /// Controlled → controller: confirms active target frame rate.
+    TargetFpsApplied {
+        fps: u16,
+    },
+    /// Controller → controlled: enable or disable virtual gamepad injection.
+    SetGamepadEnabled {
+        enabled: bool,
+    },
+    /// Controlled → controller: reports active virtual gamepad backend state.
+    GamepadBackendState {
+        enabled: bool,
+        backend: String,
+        reason: String,
     },
 }
 
@@ -618,6 +673,33 @@ impl std::fmt::Debug for ControlMessage {
                 .debug_struct("WolRelayResult")
                 .field("ok", ok)
                 .field("message", message)
+                .finish(),
+            Self::SetColorMode { mode } => {
+                f.debug_struct("SetColorMode").field("mode", mode).finish()
+            }
+            Self::ColorModeApplied { mode, reason } => f
+                .debug_struct("ColorModeApplied")
+                .field("mode", mode)
+                .field("reason", reason)
+                .finish(),
+            Self::SetTargetFps { fps } => f.debug_struct("SetTargetFps").field("fps", fps).finish(),
+            Self::TargetFpsApplied { fps } => f
+                .debug_struct("TargetFpsApplied")
+                .field("fps", fps)
+                .finish(),
+            Self::SetGamepadEnabled { enabled } => f
+                .debug_struct("SetGamepadEnabled")
+                .field("enabled", enabled)
+                .finish(),
+            Self::GamepadBackendState {
+                enabled,
+                backend,
+                reason,
+            } => f
+                .debug_struct("GamepadBackendState")
+                .field("enabled", enabled)
+                .field("backend", backend)
+                .field("reason", reason)
                 .finish(),
         }
     }

@@ -68,6 +68,22 @@ fn the_product_announces_all_the_bits_we_speak() {
         our_features() & FEATURE_WOL_RELAY != 0,
         "WOL relay works end to end; the bit must be on"
     );
+    assert!(
+        our_features() & FEATURE_GAMEPAD != 0,
+        "gamepad passthrough bit must be on"
+    );
+    assert!(
+        our_features() & FEATURE_PORT_FORWARD != 0,
+        "port forwarding bit must be on"
+    );
+    assert!(
+        our_features() & FEATURE_TRUE_COLOR_444 != 0,
+        "true color 4:4:4 bit must be on"
+    );
+    assert!(
+        our_features() & FEATURE_HIGH_FPS != 0,
+        "high FPS bit must be on"
+    );
     assert_eq!(
         our_features(),
         FEATURE_FILE_TRANSFER
@@ -77,8 +93,12 @@ fn the_product_announces_all_the_bits_we_speak() {
             | FEATURE_QUALITY_TIER
             | FEATURE_PRIVACY_MODE
             | FEATURE_TERMINAL
-            | FEATURE_WOL_RELAY,
-        "no other feature's plan has turned its bit on yet"
+            | FEATURE_WOL_RELAY
+            | FEATURE_GAMEPAD
+            | FEATURE_PORT_FORWARD
+            | FEATURE_TRUE_COLOR_444
+            | FEATURE_HIGH_FPS,
+        "every announced feature flag must match"
     );
 }
 
@@ -182,6 +202,10 @@ async fn the_product_announcement_reads_back_on_both_ends() {
         assert!(peer.has(FEATURE_PRIVACY_MODE));
         assert!(peer.has(FEATURE_TERMINAL));
         assert!(peer.has(FEATURE_WOL_RELAY));
+        assert!(peer.has(FEATURE_GAMEPAD));
+        assert!(peer.has(FEATURE_PORT_FORWARD));
+        assert!(peer.has(FEATURE_TRUE_COLOR_444));
+        assert!(peer.has(FEATURE_HIGH_FPS));
         assert!(!peer.is_empty());
     }
     remote.close().await;

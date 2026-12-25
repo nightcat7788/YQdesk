@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use yq_core::auth::{RateLimitConfig, RateLimiterState};
-use yq_core::protocol::QualityTier;
+use yq_core::gamepad::{GamepadSnapshot, MAX_GAMEPADS};
+use yq_core::protocol::{ColorMode, QualityTier};
 use yq_core::settings::{AuthStateFile, SettingsStore, parse_share_text};
 
 use crate::auth_store::{
@@ -22,14 +23,16 @@ use crate::controlled_host::{
 };
 use crate::controller_host::ControllerHost;
 use crate::file_host::{self, FileHostCmd};
+use crate::port_forward_host;
+use crate::preset_host;
 use crate::service_host::{
     ServiceAction, ServiceCoordinator, is_status_fresh, program_data_root,
     query_scm_service_status, read_service_status,
 };
 use crate::state::{
-    AppState, AppStateSnapshot, DispatchResponse, GeneratePasswordResponse, SecuritySnapshot,
-    ShareTextResponse, format_auth_summary, local_host_name, mode_to_refresh,
-    normalize_share_whitespace, refresh_to_mode, unix_ms_now,
+    AppState, AppStateSnapshot, DispatchResponse, GeneratePasswordResponse, KeymapPresetSnapshot,
+    SecuritySnapshot, ShareTextResponse, ShortcutMacroSnapshot, format_auth_summary,
+    local_host_name, mode_to_refresh, normalize_share_whitespace, refresh_to_mode, unix_ms_now,
 };
 use crate::video_surface::VideoSurfaceBridge;
 use crate::wol_host;
@@ -147,6 +150,8 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
         s.recent_devices = recent_list;
     });
     wol_host::sync_wol_state(&state, &settings.wol_bindings);
+    port_forward_host::sync_port_forwards_from_disk(&data_dir, &state);
+    preset_host::sync_presets_and_macros_from_disk(&data_dir, &state);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -328,8 +333,53 @@ enum Command {
     SetQualityTier {
         tier: String,
     },
+    SetColorMode {
+        mode: String,
+    },
+    SetTargetFps {
+        fps: u16,
+    },
+    SetGamepadEnabled {
+        enabled: bool,
+    },
     SetPrivacyMode {
         enabled: bool,
+    },
+    PortForwardAdd {
+        #[serde(default)]
+        name: String,
+        #[serde(rename = "localPort")]
+        local_port: u16,
+        #[serde(rename = "remoteHost", default)]
+        remote_host: String,
+        #[serde(rename = "remotePort")]
+        remote_port: u16,
+    },
+    PortForwardRemove {
+        id: String,
+    },
+    PortForwardToggle {
+        id: String,
+        enabled: bool,
+    },
+    KeymapSelect {
+        id: String,
+    },
+    KeymapSave {
+        preset: KeymapPresetSnapshot,
+    },
+    KeymapDelete {
+        id: String,
+    },
+    MacroSave {
+        #[serde(rename = "macro")]
+        macro_item: ShortcutMacroSnapshot,
+    },
+    MacroDelete {
+        id: String,
+    },
+    MacroReplay {
+        id: String,
     },
     SetVideoPaused {
         paused: bool,
@@ -670,8 +720,105 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             },
             None => DispatchResponse::err(format!("未知画质档位：{tier}")).to_json(),
         },
+        Command::SetColorMode { mode } => {
+            if let Err(err) = check_control_session(&rt.state, "切换色彩模式") {
+                return DispatchResponse::err(err).to_json();
+            }
+            let normalized = mode.trim().to_ascii_lowercase();
+            let parsed = match normalized.as_str() {
+                "yuv444" | "444" => Some(ColorMode::Yuv444),
+                "yuv420" | "420" => Some(ColorMode::Yuv420),
+                other => ColorMode::from_name(other),
+            };
+            match parsed {
+                Some(color_mode) => match rt.controller.set_color_mode(color_mode) {
+                    Ok(()) => DispatchResponse::ok().to_json(),
+                    Err(err) => DispatchResponse::err(err).to_json(),
+                },
+                None => DispatchResponse::err(format!("未知色彩模式：{mode}")).to_json(),
+            }
+        }
+        Command::SetTargetFps { fps } => {
+            if let Err(err) = check_control_session(&rt.state, "调整目标帧率") {
+                return DispatchResponse::err(err).to_json();
+            }
+            match rt.controller.set_target_fps(fps) {
+                Ok(()) => DispatchResponse::ok().to_json(),
+                Err(err) => DispatchResponse::err(err).to_json(),
+            }
+        }
+        Command::SetGamepadEnabled { enabled } => {
+            if let Err(err) = check_control_session(&rt.state, "切换手柄透传") {
+                return DispatchResponse::err(err).to_json();
+            }
+            match rt.controller.set_gamepad_enabled(enabled) {
+                Ok(()) => DispatchResponse::ok().to_json(),
+                Err(err) => DispatchResponse::err(err).to_json(),
+            }
+        }
         Command::SetPrivacyMode { enabled } => match rt.controller.set_privacy_mode(enabled) {
             Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::PortForwardAdd {
+            name,
+            local_port,
+            remote_host,
+            remote_port,
+        } => match rt
+            .controller
+            .port_forward
+            .add_rule(&name, local_port, &remote_host, remote_port)
+        {
+            Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::PortForwardRemove { id } => match rt.controller.port_forward.remove_rule(&id) {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::PortForwardToggle { id, enabled } => {
+            match rt.controller.port_forward.toggle_rule(&id, enabled) {
+                Ok(()) => DispatchResponse::ok().to_json(),
+                Err(err) => DispatchResponse::err(err).to_json(),
+            }
+        }
+        Command::KeymapSelect { id } => {
+            match preset_host::select_keymap(&rt.data_dir, &rt.state, &id) {
+                Ok(()) => DispatchResponse::ok().to_json(),
+                Err(err) => DispatchResponse::err(err).to_json(),
+            }
+        }
+        Command::KeymapSave { preset } => {
+            match preset_host::save_keymap(&rt.data_dir, &rt.state, preset) {
+                Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
+                Err(err) => DispatchResponse::err(err).to_json(),
+            }
+        }
+        Command::KeymapDelete { id } => {
+            match preset_host::delete_keymap(&rt.data_dir, &rt.state, &id) {
+                Ok(()) => DispatchResponse::ok().to_json(),
+                Err(err) => DispatchResponse::err(err).to_json(),
+            }
+        }
+        Command::MacroSave { macro_item } => {
+            match preset_host::save_macro(&rt.data_dir, &rt.state, macro_item) {
+                Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
+                Err(err) => DispatchResponse::err(err).to_json(),
+            }
+        }
+        Command::MacroDelete { id } => {
+            match preset_host::delete_macro(&rt.data_dir, &rt.state, &id) {
+                Ok(()) => DispatchResponse::ok().to_json(),
+                Err(err) => DispatchResponse::err(err).to_json(),
+            }
+        }
+        Command::MacroReplay { id } => match rt.controller.macro_replay.replay(
+            &rt.state,
+            Arc::clone(&rt.controller.input),
+            &id,
+        ) {
+            Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
             Err(err) => DispatchResponse::err(err).to_json(),
         },
         Command::SetVideoPaused { paused } => match rt.controller.set_video_paused(paused) {
@@ -821,6 +968,19 @@ pub fn dispatch_json(cmd_str: &str) -> String {
     }
 }
 
+fn check_control_session(state: &AppState, action: &str) -> Result<(), String> {
+    let guard = state.lock();
+    if guard.session.phase != "connected" {
+        return Err(format!("当前没有已连接的远控会话，无法{action}"));
+    }
+    if guard.session.read_only {
+        return Err(format!(
+            "仅观看模式下不可{action}（read-only session cannot {action}）"
+        ));
+    }
+    Ok(())
+}
+
 fn default_terminal_cols() -> u16 {
     120
 }
@@ -862,5 +1022,33 @@ pub fn input_key(scancode: u16, extended: bool, down: bool) {
 pub fn input_release_all() {
     if let Some(rt) = current_runtime() {
         rt.controller.input.release_all();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn input_gamepad(
+    pad_index: u8,
+    buttons: u16,
+    left_trigger: u8,
+    right_trigger: u8,
+    thumb_lx: i16,
+    thumb_ly: i16,
+    thumb_rx: i16,
+    thumb_ry: i16,
+) {
+    if pad_index >= MAX_GAMEPADS {
+        return;
+    }
+    if let Some(rt) = current_runtime() {
+        rt.controller.input.gamepad(GamepadSnapshot {
+            pad_index,
+            buttons,
+            left_trigger,
+            right_trigger,
+            thumb_lx,
+            thumb_ly,
+            thumb_rx,
+            thumb_ry,
+        });
     }
 }

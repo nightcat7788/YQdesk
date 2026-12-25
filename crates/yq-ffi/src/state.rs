@@ -4,7 +4,7 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use yq_core::discovery;
 use yq_core::settings::CodeRefresh;
 
@@ -38,6 +38,129 @@ pub struct AppStateSnapshot {
     pub prompt: Option<PromptSnapshot>,
     pub session: SessionSnapshot,
     pub service: ServiceSnapshot,
+    pub port_forwards: Vec<PortForwardRuleSnapshot>,
+    pub keymap_presets: Vec<KeymapPresetSnapshot>,
+    pub active_keymap_id: String,
+    pub shortcut_macros: Vec<ShortcutMacroSnapshot>,
+}
+
+fn default_localhost() -> String {
+    "127.0.0.1".to_owned()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_binding_kind() -> String {
+    "key".to_owned()
+}
+
+fn default_category() -> String {
+    "自定义".to_owned()
+}
+
+fn default_half() -> f32 {
+    0.5
+}
+
+fn default_binding_size() -> f32 {
+    52.0
+}
+
+fn default_delay_ms() -> u32 {
+    20
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortForwardRuleSnapshot {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub local_port: u16,
+    #[serde(default)]
+    pub bound_port: u16,
+    #[serde(default = "default_localhost")]
+    pub remote_host: String,
+    #[serde(default)]
+    pub remote_port: u16,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub active_conns: u32,
+    #[serde(default)]
+    pub tx_bytes: u64,
+    #[serde(default)]
+    pub rx_bytes: u64,
+    #[serde(default)]
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeymapBindingSnapshot {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default = "default_binding_kind")]
+    pub kind: String,
+    #[serde(default, alias = "scan")]
+    pub scancode: u16,
+    #[serde(default)]
+    pub extended: bool,
+    #[serde(default)]
+    pub mouse_button: u8,
+    #[serde(default = "default_half")]
+    pub x: f32,
+    #[serde(default = "default_half")]
+    pub y: f32,
+    #[serde(default = "default_binding_size")]
+    pub size: f32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeymapPresetSnapshot {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_category")]
+    pub category: String,
+    #[serde(default, alias = "isBuiltin")]
+    pub builtin: bool,
+    #[serde(default, alias = "items")]
+    pub bindings: Vec<KeymapBindingSnapshot>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacroStepSnapshot {
+    #[serde(default, alias = "scan")]
+    pub scancode: u16,
+    #[serde(default)]
+    pub extended: bool,
+    #[serde(default = "default_true")]
+    pub down: bool,
+    #[serde(default = "default_delay_ms")]
+    pub delay_ms: u32,
+    #[serde(default)]
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShortcutMacroSnapshot {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub steps: Vec<MacroStepSnapshot>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -178,6 +301,17 @@ pub struct SessionSnapshot {
     pub terminal: TerminalSnapshot,
     pub displays: Vec<DisplaySnapshot>,
     pub pin_alert: Option<PinAlertSnapshot>,
+    /// `"yuv420" | "yuv444"`.
+    pub color_mode: String,
+    pub color_supported: bool,
+    /// `0 | 60 | 120 | 144`.
+    pub target_fps: u16,
+    pub high_fps_supported: bool,
+    pub gamepad_enabled: bool,
+    pub gamepad_supported: bool,
+    /// `"" | "vigem" | "fallback"`.
+    pub gamepad_backend: String,
+    pub port_forward_supported: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -306,6 +440,14 @@ impl Default for SessionSnapshot {
             terminal: TerminalSnapshot::default(),
             displays: Vec::new(),
             pin_alert: None,
+            color_mode: "yuv420".to_owned(),
+            color_supported: false,
+            target_fps: 0,
+            high_fps_supported: false,
+            gamepad_enabled: false,
+            gamepad_supported: false,
+            gamepad_backend: String::new(),
+            port_forward_supported: false,
         }
     }
 }
@@ -361,6 +503,10 @@ impl Default for AppStateSnapshot {
             prompt: None,
             session: SessionSnapshot::default(),
             service: ServiceSnapshot::default(),
+            port_forwards: Vec::new(),
+            keymap_presets: Vec::new(),
+            active_keymap_id: String::new(),
+            shortcut_macros: Vec::new(),
         }
     }
 }

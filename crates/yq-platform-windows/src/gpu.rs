@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ERROR_NOT_FOUND, IDXGIFactory1,
@@ -281,6 +281,115 @@ pub fn upload_bytes(
     Ok(())
 }
 
+/// Creates a CPU-readable staging texture (`D3D11_USAGE_STAGING`) of
+/// `width` × `height` in `format`. Callers on hot paths should allocate one
+/// staging texture and reuse it across frames via [`readback_into`].
+pub fn create_staging_texture(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+) -> Result<ID3D11Texture2D, PlatformError> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+    };
+    let mut staging = None;
+    unsafe {
+        device
+            .CreateTexture2D(&desc, None, Some(&mut staging))
+            .map_err(|e| other("CreateTexture2D(staging)", e))?
+    };
+    staging.ok_or_else(|| null("CreateTexture2D(staging) returned no texture"))
+}
+
+/// Copies a whole GPU `texture` into `dst` through a pre-allocated `staging`
+/// texture (`CopyResource` -> `Map` -> row-by-row copy honoring `RowPitch` ->
+/// `Unmap`), reusing `dst`'s heap allocation when its capacity is already large
+/// enough.
+pub fn readback_into(
+    context: &ID3D11DeviceContext,
+    texture: &ID3D11Texture2D,
+    staging: &ID3D11Texture2D,
+    row_bytes: usize,
+    rows: usize,
+    dst: &mut Vec<u8>,
+) -> Result<(), PlatformError> {
+    let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+    let mut stg_desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe {
+        texture.GetDesc(&mut src_desc);
+        staging.GetDesc(&mut stg_desc);
+    }
+    if src_desc.Width != stg_desc.Width
+        || src_desc.Height != stg_desc.Height
+        || src_desc.Format != stg_desc.Format
+    {
+        return Err(PlatformError::Other(format!(
+            "staging texture ({}x{}, {:?}) does not match source ({}x{}, {:?})",
+            stg_desc.Width,
+            stg_desc.Height,
+            stg_desc.Format,
+            src_desc.Width,
+            src_desc.Height,
+            src_desc.Format
+        )));
+    }
+    let row_bytes_u32 = u32::try_from(row_bytes)
+        .map_err(|_| PlatformError::Other(format!("row_bytes {row_bytes} exceeds u32")))?;
+    let rows_u32 = u32::try_from(rows)
+        .map_err(|_| PlatformError::Other(format!("rows {rows} exceeds u32")))?;
+    let max_rows = if src_desc.Format == DXGI_FORMAT_NV12 {
+        src_desc.Height.saturating_mul(3) / 2
+    } else {
+        src_desc.Height
+    };
+    if rows_u32 > max_rows {
+        return Err(PlatformError::Other(format!(
+            "readback rows {rows_u32} exceeds texture rows {max_rows}"
+        )));
+    }
+    let total = row_bytes
+        .checked_mul(rows)
+        .ok_or_else(|| PlatformError::Other("readback buffer size overflow".into()))?;
+
+    unsafe {
+        context.CopyResource(staging, texture);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        context
+            .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .map_err(|e| other("Map(staging)", e))?;
+        if row_bytes_u32 > mapped.RowPitch || mapped.pData.is_null() {
+            context.Unmap(staging, 0);
+            return Err(PlatformError::Other(format!(
+                "readback row_bytes {row_bytes_u32} exceeds mapped RowPitch {}",
+                mapped.RowPitch
+            )));
+        }
+        dst.resize(total, 0);
+        let base = mapped.pData.cast::<u8>();
+        for row in 0..rows {
+            let src = base.add(row * (mapped.RowPitch as usize));
+            let dst_off = row * row_bytes;
+            dst[dst_off..dst_off + row_bytes]
+                .copy_from_slice(core::slice::from_raw_parts(src, row_bytes));
+        }
+        context.Unmap(staging, 0);
+    }
+    Ok(())
+}
+
 /// Copies a whole texture back to CPU memory (GPU -> CPU) through a
 /// staging texture: CopyResource, Map, copy `row_bytes` per row for `rows`
 /// rows honoring the staging texture's own padded `RowPitch`, Unmap.
@@ -293,70 +402,11 @@ pub fn readback_bytes(
     let device = unsafe { context.GetDevice() }.map_err(|e| other("GetDevice", e))?;
     let mut src_desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { texture.GetDesc(&mut src_desc) };
-
-    let staging = {
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: src_desc.Width,
-            Height: src_desc.Height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: src_desc.Format,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            MiscFlags: 0,
-        };
-        let mut staging = None;
-        unsafe {
-            device
-                .CreateTexture2D(&desc, None, Some(&mut staging))
-                .map_err(|e| other("CreateTexture2D(staging)", e))?
-        };
-        staging.ok_or_else(|| null("CreateTexture2D(staging) returned no texture"))?
-    };
-
-    let row_bytes = u32::try_from(row_bytes)
-        .map_err(|_| PlatformError::Other(format!("row_bytes {row_bytes} exceeds u32")))?;
-    let rows = u32::try_from(rows)
-        .map_err(|_| PlatformError::Other(format!("rows {rows} exceeds u32")))?;
-    let max_rows = if src_desc.Format == DXGI_FORMAT_NV12 {
-        src_desc.Height.saturating_mul(3) / 2
-    } else {
-        src_desc.Height
-    };
-    if rows > max_rows {
-        return Err(PlatformError::Other(format!(
-            "readback rows {rows} exceeds texture rows {max_rows}"
-        )));
-    }
-    unsafe {
-        context.CopyResource(&staging, texture);
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        context
-            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-            .map_err(|e| other("Map(staging)", e))?;
-        if row_bytes > mapped.RowPitch || mapped.pData.is_null() {
-            context.Unmap(&staging, 0);
-            return Err(PlatformError::Other(format!(
-                "readback row_bytes {row_bytes} exceeds mapped RowPitch {}",
-                mapped.RowPitch
-            )));
-        }
-        let mut out = vec![0u8; (row_bytes as usize) * (rows as usize)];
-        let base = mapped.pData.cast::<u8>();
-        for row in 0..rows {
-            let src = base.add((row as usize) * (mapped.RowPitch as usize));
-            let dst = (row as usize) * (row_bytes as usize);
-            out[dst..dst + row_bytes as usize]
-                .copy_from_slice(core::slice::from_raw_parts(src, row_bytes as usize));
-        }
-        context.Unmap(&staging, 0);
-        Ok(out)
-    }
+    let staging =
+        create_staging_texture(&device, src_desc.Width, src_desc.Height, src_desc.Format)?;
+    let mut out = Vec::new();
+    readback_into(context, texture, &staging, row_bytes, rows, &mut out)?;
+    Ok(out)
 }
 
 #[cfg(test)]

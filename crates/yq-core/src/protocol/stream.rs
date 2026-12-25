@@ -25,6 +25,9 @@ pub enum StreamKind {
     /// of this kind coming from a controller as a stream of an unknown
     /// kind — which is exactly what a build from before plan 3B does with it.
     VideoShard = 5,
+    /// Bidirectional TCP-over-QUIC port-forwarding tunnel opened by the
+    /// controller (`[StreamKind::PortForward][remote_port u16 LE][host_len u16 LE][host]`).
+    PortForward = 6,
 }
 
 /// Append-only: never renumber, only add at the end.
@@ -33,6 +36,7 @@ pub enum Codec {
     H264 = 0,
     Hevc = 1,
     Av1 = 2,
+    Yuv444 = 3,
 }
 
 impl Codec {
@@ -45,6 +49,7 @@ impl Codec {
             0 => Some(Codec::H264),
             1 => Some(Codec::Hevc),
             2 => Some(Codec::Av1),
+            3 => Some(Codec::Yuv444),
             _ => None,
         }
     }

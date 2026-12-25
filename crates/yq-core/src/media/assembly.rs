@@ -16,8 +16,8 @@ use tracing::{debug, warn};
 
 use crate::clock::monotonic_ns;
 use crate::media::fec::FecCodec;
-use crate::media::recv::{CompleteFrame, Pipeline};
-use crate::protocol::{FrameHeader, MAX_TOTAL_SHARDS, ShardHeader};
+use crate::media::recv::{CompleteFrame, Pipeline, codec_matches};
+use crate::protocol::{Codec, FrameHeader, MAX_TOTAL_SHARDS, ShardHeader};
 use crate::transport::controller::{ControllerSession, MAX_PAYLOAD_LEN};
 
 /// Maximum number of concurrent in-flight frames retained in [`FrameSet`].
@@ -369,6 +369,7 @@ pub(crate) async fn assembly_task(
     mut stop_rx: watch::Receiver<bool>,
     frame_deadline: Duration,
     keyframe_deadline: Duration,
+    expected_codec: Option<Codec>,
 ) {
     let set = Arc::new(Mutex::new(FrameSet::new(frame_deadline, keyframe_deadline)));
     let mut ticker = tokio::time::interval(SWEEP_INTERVAL);
@@ -390,6 +391,16 @@ pub(crate) async fn assembly_task(
             Ok(Some(stream)) => stream,
             Ok(None) | Err(_) => return,
         };
+        if !codec_matches(expected_codec, stream.frame.codec) {
+            debug!(
+                seq = stream.frame.seq,
+                got = stream.frame.codec,
+                ?expected_codec,
+                "stopping stale shard stream with mismatched codec at ingress"
+            );
+            let _ = stream.recv.stop(0u32.into());
+            continue;
+        }
         let seq = stream.frame.seq;
         // Register the frame state synchronously on the first stripe so a
         // wholly-lost earlier frame triggers a gap break promptly and late

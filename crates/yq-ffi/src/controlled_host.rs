@@ -7,13 +7,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use iroh::{Endpoint, SecretKey, Watcher};
+use iroh::SecretKey;
 use tokio::sync::{mpsc, watch};
 use yq_core::auth::GraceTrust;
-use yq_core::directory::{DeviceRow, DirectoryError};
+use yq_core::port_forward::run_controlled_port_forward;
 use yq_core::protocol::{
-    ControlMessage, DisplayEntry, DisplayInfo, FEATURE_MULTI_DISPLAY, QualityTier, RejectReason,
-    our_features, permission,
+    ColorMode, ControlMessage, DisplayEntry, DisplayInfo, FEATURE_GAMEPAD, FEATURE_HIGH_FPS,
+    FEATURE_MULTI_DISPLAY, FEATURE_TRUE_COLOR_444, QualityTier, RejectReason, our_features,
+    permission,
 };
 use yq_core::settings::{PasswordStoreFile, SettingsStore, TrustedDevices};
 use yq_core::ticket::{TICKET_TTL, Ticket, generate_token, new_ticket};
@@ -26,17 +27,18 @@ use yq_core::transport::controller::RESUME_GRACE;
 use yq_core::transport::endpoint::{EndpointConfig, NodeEndpoint, build_endpoint};
 
 use crate::auth_store::{
-    DirectoryHandle, FfiAuthState, NO_SERVER_HINT, REGISTRATION_REFUSED_HINT, list_trusted_devices,
-    load_security, password_verifier, rotate_temp_code, save_overlay_pos, save_short_id,
-    trust_current, trusted_closure,
+    FfiAuthState, list_trusted_devices, load_security, password_verifier, rotate_temp_code,
+    save_overlay_pos, trust_current, trusted_closure,
 };
-use crate::state::{
-    AppState, DeviceSnapshot, PromptSnapshot, current_platform, local_host_name,
-    normalize_short_id, short_id, unix_ms_now,
-};
+#[cfg(test)]
+pub(crate) use crate::presence_host::apply_directory_devices;
+use crate::presence_host::{run_lan_announcer, run_presence_supervisor};
+use crate::state::{AppState, PromptSnapshot, short_id, unix_ms_now};
 use crate::terminal_host::ControlledTerminalHost;
 use crate::wol_host;
 
+#[cfg(windows)]
+use crate::gamepad_host::ControlledGamepadBridge;
 #[cfg(windows)]
 use yq_core::audio::opus::OpusCodec;
 #[cfg(windows)]
@@ -44,11 +46,14 @@ use yq_core::audio::sender::{AudioSenderHandle, run_audio_sender};
 #[cfg(windows)]
 use yq_core::clipboard::{read_clipboard_stream, run_clipboard_sync, send_controlled_clipboard};
 #[cfg(windows)]
-use yq_core::input::run_input;
+use yq_core::input::run_input_with_gamepad;
 #[cfg(windows)]
 use yq_core::media::send::{AdaptMode, SenderConfig, SenderHandle, SenderSnapshot, run_sender};
 #[cfg(windows)]
-use yq_core::platform::{InputInjector, PlatformError, SpeakerMute};
+use yq_core::platform::{
+    CapturedFrame, EncodedBytes, Encoder, EncoderCapabilities, InputInjector, PlatformError,
+    ScaleTier, SpeakerMute,
+};
 #[cfg(windows)]
 use yq_core::protocol::{AUDIO_CODEC_OPUS, AudioFormat, Codec, InputKind};
 #[cfg(windows)]
@@ -58,15 +63,17 @@ use yq_platform_windows::audio_capture::LoopbackCapture;
 #[cfg(windows)]
 use yq_platform_windows::audio_mute::EndpointMute;
 #[cfg(windows)]
+use yq_platform_windows::capture_dxgi::DxgiCapture;
+#[cfg(windows)]
 use yq_platform_windows::clipboard::WinClipboard;
 #[cfg(windows)]
-use yq_platform_windows::gpu::Gpu;
+use yq_platform_windows::gpu::{Gpu, pick_render_gpu};
 #[cfg(windows)]
 use yq_platform_windows::input::{
     DisplayMap, DisplayRect, SendInputInjector, virtual_desktop_bounds,
 };
 #[cfg(windows)]
-use yq_platform_windows::media::{ControlledMedia, controlled_media, enumerate_displays};
+use yq_platform_windows::media::{controlled_encoder_for, enumerate_displays};
 #[cfg(windows)]
 use yq_platform_windows::overlay::{OverlayEvent, OverlayHandle};
 #[cfg(windows)]
@@ -75,8 +82,6 @@ use yq_platform_windows::power::SleepInhibitor;
 use yq_platform_windows::privacy_curtain::{PrivacyCurtainEvent, PrivacyCurtainHandle};
 
 const RENEW_AHEAD: Duration = Duration::from_secs(120);
-const HEARTBEAT: Duration = Duration::from_secs(30);
-const ANNOUNCE_POLL: Duration = Duration::from_secs(2);
 const PIPELINE_JOIN_BOUND: Duration = Duration::from_secs(3);
 const DEFAULT_WIDTH: u16 = 1920;
 const DEFAULT_HEIGHT: u16 = 1080;
@@ -115,6 +120,46 @@ pub(crate) fn quality_tier_params(
         QualityTier::Hd | QualityTier::Original => yq_core::media::send::AdaptMode::Off,
     };
     (bitrate_kbps, adapt, 0)
+}
+
+/// Computes effective sender parameters `(codec, bitrate_kbps, adapt, max_fps, rebuild_shrinks)`
+/// preserving `Codec::Yuv444` and `AdaptMode::Off` when `ColorMode::Yuv444` is active.
+#[cfg(any(windows, test))]
+pub(crate) fn effective_sender_params(
+    color_mode: ColorMode,
+    tier: QualityTier,
+    path_kind: yq_core::transport::PathKind,
+    target_fps: u16,
+) -> (
+    yq_core::protocol::Codec,
+    u32,
+    yq_core::media::send::AdaptMode,
+    u32,
+    bool,
+) {
+    let (bitrate_kbps, tier_adapt, _) = quality_tier_params(tier, path_kind);
+    let max_fps = u32::from(target_fps);
+    match color_mode {
+        ColorMode::Yuv444 => (
+            yq_core::protocol::Codec::Yuv444,
+            bitrate_kbps,
+            yq_core::media::send::AdaptMode::Off,
+            max_fps,
+            false,
+        ),
+        ColorMode::Yuv420 => (
+            yq_core::protocol::Codec::H264,
+            bitrate_kbps,
+            tier_adapt,
+            max_fps,
+            true,
+        ),
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn is_supported_target_fps(fps: u16) -> bool {
+    matches!(fps, 0 | 60 | 120 | 144)
 }
 
 #[derive(Debug)]
@@ -690,6 +735,11 @@ async fn run_controlled_session(
     }
     #[cfg(not(windows))]
     {
+        let (pf_stop_tx, pf_stop_rx) = watch::channel(false);
+        let pf_task = tokio::spawn(run_controlled_port_forward(
+            Arc::clone(&session),
+            pf_stop_rx,
+        ));
         let mut control = session.subscribe_control();
         let (mut term_host, mut term_rx) = ControlledTerminalHost::new(data_dir);
         let lost = loop {
@@ -717,6 +767,28 @@ async fn run_controlled_session(
                             wol_host::handle_wol_relay_request(&s, mac, broadcast).await;
                         });
                     }
+                    Ok(ControlMessage::SetColorMode { .. }) => {
+                        let _ = session
+                            .send_control(ControlMessage::ColorModeApplied {
+                                mode: ColorMode::Yuv420,
+                                reason: "当前被控端平台暂不支持 4:4:4 真彩编码".to_owned(),
+                            })
+                            .await;
+                    }
+                    Ok(ControlMessage::SetTargetFps { .. }) => {
+                        let _ = session
+                            .send_control(ControlMessage::TargetFpsApplied { fps: 0 })
+                            .await;
+                    }
+                    Ok(ControlMessage::SetGamepadEnabled { .. }) => {
+                        let _ = session
+                            .send_control(ControlMessage::GamepadBackendState {
+                                enabled: false,
+                                backend: String::new(),
+                                reason: "当前被控端平台暂不支持虚拟手柄注入".to_owned(),
+                            })
+                            .await;
+                    }
                     Ok(other) => {
                         let _ = term_host.handle_control_message(&session, other).await;
                     }
@@ -725,6 +797,11 @@ async fn run_controlled_session(
                 }
             }
         };
+        let _ = pf_stop_tx.send(true);
+        if tokio::time::timeout(PIPELINE_JOIN_BOUND, pf_task)
+            .await
+            .is_err()
+        {}
         term_host.close_all();
         let _ = tokio::time::timeout(PIPELINE_JOIN_BOUND, session.close()).await;
         lost
@@ -812,6 +889,40 @@ impl Drop for PrivacyCurtainGuard {
 }
 
 #[cfg(windows)]
+struct BoxedEncoder(Box<dyn Encoder>);
+
+#[cfg(windows)]
+impl Encoder for BoxedEncoder {
+    fn encode(
+        &mut self,
+        frame: CapturedFrame,
+        force_keyframe: bool,
+    ) -> Result<EncodedBytes, PlatformError> {
+        self.0.encode(frame, force_keyframe)
+    }
+
+    fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> Result<bool, PlatformError> {
+        self.0.set_bitrate_kbps(bitrate_kbps)
+    }
+
+    fn rebuild_at(&mut self, bitrate_kbps: u32) -> Result<(), PlatformError> {
+        self.0.rebuild_at(bitrate_kbps)
+    }
+
+    fn rebuild_scaled(&mut self, bitrate_kbps: u32, scale: ScaleTier) -> Result<(), PlatformError> {
+        self.0.rebuild_scaled(bitrate_kbps, scale)
+    }
+
+    fn set_intra_refresh(&mut self, period: Option<u32>) -> Result<bool, PlatformError> {
+        self.0.set_intra_refresh(period)
+    }
+
+    fn capabilities(&self) -> EncoderCapabilities {
+        self.0.capabilities()
+    }
+}
+
+#[cfg(windows)]
 async fn run_controlled_session_windows(
     session: Arc<ControlledSession>,
     data_dir: PathBuf,
@@ -820,23 +931,33 @@ async fn run_controlled_session_windows(
     shutdown_rx: &mut watch::Receiver<bool>,
     overlay: Option<Arc<OverlayHandle>>,
 ) -> bool {
+    let mut active_color_mode = ColorMode::Yuv420;
+    let mut active_target_fps: u16 = 0;
     let mut current_tier = QualityTier::Hd;
-    let (init_bitrate_kbps, init_adapt, init_max_fps) =
-        quality_tier_params(current_tier, session.path_kind());
+    let (init_codec, init_bitrate_kbps, init_adapt, init_max_fps, init_shrinks) =
+        effective_sender_params(
+            active_color_mode,
+            current_tier,
+            session.path_kind(),
+            active_target_fps,
+        );
     let media_res = tokio::task::spawn_blocking(move || {
-        controlled_media(
-            Codec::H264,
+        let gpu = pick_render_gpu()?;
+        let capture = Box::new(DxgiCapture::new(&gpu, 0)?);
+        let encoder = controlled_encoder_for(
+            &gpu,
+            init_codec,
             DEFAULT_WIDTH,
             DEFAULT_HEIGHT,
             init_bitrate_kbps,
             120,
-            0,
-            false,
-        )
+            init_max_fps,
+        )?;
+        Ok::<_, PlatformError>((gpu, capture, encoder))
     })
     .await;
 
-    let media: ControlledMedia = match media_res {
+    let (gpu, capture, encoder) = match media_res {
         Ok(Ok(m)) => m,
         Ok(Err(err)) => {
             tracing::warn!(error = %err, "被控端采集/编码初始化失败");
@@ -852,15 +973,15 @@ async fn run_controlled_session_windows(
 
     let sender_handle = match run_sender(
         Arc::clone(&session),
-        media.capture,
-        media.encoder,
+        capture,
+        BoxedEncoder(encoder),
         SenderConfig {
-            codec: Codec::H264,
+            codec: init_codec,
             bitrate_kbps: init_bitrate_kbps,
             keyframe_interval: 120,
             max_fps: init_max_fps,
             adapt: init_adapt,
-            rebuild_shrinks_frames: true,
+            rebuild_shrinks_frames: init_shrinks,
             intra_refresh: false,
             fec: yq_core::media::fec::FecConfig::default(),
         },
@@ -876,6 +997,13 @@ async fn run_controlled_session_windows(
         Some(sender_handle.snapshot.clone());
     let mut sender: Option<SenderHandle> = Some(sender_handle);
 
+    let gamepad_bridge = Arc::new(ControlledGamepadBridge::new());
+    let (pf_stop_tx, pf_stop_rx) = watch::channel(false);
+    let mut pf_task = tokio::spawn(run_controlled_port_forward(
+        Arc::clone(&session),
+        pf_stop_rx,
+    ));
+
     let control = session.subscribe_control();
     let display_map = DisplayMap::default();
     let mut incoming = tokio::spawn(incoming_loop_windows(
@@ -883,6 +1011,7 @@ async fn run_controlled_session_windows(
         control,
         display_map.clone(),
         overlay,
+        Arc::clone(&gamepad_bridge),
     ));
 
     let (audio_shut_tx, audio_shut_rx) = watch::channel(false);
@@ -892,7 +1021,7 @@ async fn run_controlled_session_windows(
         audio_shut_rx,
     ));
 
-    let entries = enumerate_display_entries(&media.gpu).await;
+    let entries = enumerate_display_entries(&gpu).await;
     if let (Some(rect), Some(desktop)) = (
         find_display_rect(0, &entries),
         virtual_desktop_bounds().or_else(|| compute_desktop_bounds(&entries)),
@@ -957,17 +1086,24 @@ async fn run_controlled_session_windows(
                         continue;
                     }
                     let (w, h) = (target.info.width, target.info.height);
-                    let (bitrate_kbps, adapt, max_fps) =
-                        quality_tier_params(current_tier, session.path_kind());
+                    let (codec, bitrate_kbps, adapt, max_fps, rebuild_shrinks) =
+                        effective_sender_params(
+                            active_color_mode,
+                            current_tier,
+                            session.path_kind(),
+                            active_target_fps,
+                        );
                     if let Some(new_sender) = rebuild_sender_pipeline(
                         &session,
                         &mut sender,
                         display_id,
+                        codec,
                         w,
                         h,
                         bitrate_kbps,
                         adapt,
                         max_fps,
+                        rebuild_shrinks,
                     )
                     .await
                     {
@@ -991,8 +1127,13 @@ async fn run_controlled_session_windows(
                     }
                 }
                 Ok(ControlMessage::SetQualityTier { tier }) => {
-                    let (bitrate_kbps, adapt, max_fps) =
-                        quality_tier_params(tier, session.path_kind());
+                    let (codec, bitrate_kbps, adapt, max_fps, rebuild_shrinks) =
+                        effective_sender_params(
+                            active_color_mode,
+                            tier,
+                            session.path_kind(),
+                            active_target_fps,
+                        );
                     if tier == current_tier && sender.is_some() {
                         let _ = session
                             .send_control(ControlMessage::QualityTierApplied {
@@ -1017,11 +1158,13 @@ async fn run_controlled_session_windows(
                         &session,
                         &mut sender,
                         current_display,
+                        codec,
                         w,
                         h,
                         bitrate_kbps,
                         adapt,
                         max_fps,
+                        rebuild_shrinks,
                     )
                     .await
                     {
@@ -1044,6 +1187,140 @@ async fn run_controlled_session_windows(
                             })
                             .await;
                     }
+                }
+                Ok(ControlMessage::SetColorMode { mode }) => {
+                    if session.granted() != permission::CONTROL
+                        || !session.peer_features().has(FEATURE_TRUE_COLOR_444)
+                    {
+                        let _ = session
+                            .send_control(ControlMessage::ColorModeApplied {
+                                mode: active_color_mode,
+                                reason: "当前会话无权或不支持真彩色彩切换".to_owned(),
+                            })
+                            .await;
+                        continue;
+                    }
+                    if mode == active_color_mode && sender.is_some() {
+                        let _ = session
+                            .send_control(ControlMessage::ColorModeApplied {
+                                mode,
+                                reason: String::new(),
+                            })
+                            .await;
+                        continue;
+                    }
+                    if sender.is_none() {
+                        active_color_mode = mode;
+                        let _ = session
+                            .send_control(ControlMessage::ColorModeApplied {
+                                mode,
+                                reason: String::new(),
+                            })
+                            .await;
+                        continue;
+                    }
+                    let (w, h) = current_dims;
+                    let (codec, bitrate_kbps, adapt, max_fps, rebuild_shrinks) =
+                        effective_sender_params(
+                            mode,
+                            current_tier,
+                            session.path_kind(),
+                            active_target_fps,
+                        );
+                    if let Some(new_sender) = rebuild_sender_pipeline(
+                        &session,
+                        &mut sender,
+                        current_display,
+                        codec,
+                        w,
+                        h,
+                        bitrate_kbps,
+                        adapt,
+                        max_fps,
+                        rebuild_shrinks,
+                    )
+                    .await
+                    {
+                        snapshot = Some(new_sender.snapshot.clone());
+                        sender = Some(new_sender);
+                        active_color_mode = mode;
+                        let _ = session
+                            .send_control(ControlMessage::ColorModeApplied {
+                                mode,
+                                reason: String::new(),
+                            })
+                            .await;
+                    } else {
+                        let _ = session
+                            .send_control(ControlMessage::ColorModeApplied {
+                                mode: active_color_mode,
+                                reason: "色彩模式重建失败，已保持当前编码".to_owned(),
+                            })
+                            .await;
+                    }
+                }
+                Ok(ControlMessage::SetTargetFps { fps }) => {
+                    if session.granted() != permission::CONTROL
+                        || !session.peer_features().has(FEATURE_HIGH_FPS)
+                        || !is_supported_target_fps(fps)
+                    {
+                        let _ = session
+                            .send_control(ControlMessage::TargetFpsApplied {
+                                fps: active_target_fps,
+                            })
+                            .await;
+                        continue;
+                    }
+                    if sender.is_none() {
+                        active_target_fps = fps;
+                        let _ = session
+                            .send_control(ControlMessage::TargetFpsApplied { fps })
+                            .await;
+                        continue;
+                    }
+                    let (w, h) = current_dims;
+                    let (codec, bitrate_kbps, adapt, max_fps, rebuild_shrinks) =
+                        effective_sender_params(
+                            active_color_mode,
+                            current_tier,
+                            session.path_kind(),
+                            fps,
+                        );
+                    if let Some(new_sender) = rebuild_sender_pipeline(
+                        &session,
+                        &mut sender,
+                        current_display,
+                        codec,
+                        w,
+                        h,
+                        bitrate_kbps,
+                        adapt,
+                        max_fps,
+                        rebuild_shrinks,
+                    )
+                    .await
+                    {
+                        snapshot = Some(new_sender.snapshot.clone());
+                        sender = Some(new_sender);
+                        active_target_fps = fps;
+                        let _ = session
+                            .send_control(ControlMessage::TargetFpsApplied { fps })
+                            .await;
+                    } else {
+                        let _ = session
+                            .send_control(ControlMessage::TargetFpsApplied {
+                                fps: active_target_fps,
+                            })
+                            .await;
+                    }
+                }
+                Ok(ControlMessage::SetGamepadEnabled { enabled }) => {
+                    let msg = gamepad_bridge.set_enabled(
+                        enabled,
+                        session.granted() == permission::CONTROL,
+                        session.peer_features().has(FEATURE_GAMEPAD),
+                    );
+                    let _ = session.send_control(msg).await;
                 }
                 Ok(ControlMessage::SetPrivacyMode { enabled }) => {
                     if session.granted() != permission::CONTROL {
@@ -1094,17 +1371,24 @@ async fn run_controlled_session_windows(
                         }
                     } else if sender.is_none() {
                         let (w, h) = current_dims;
-                        let (bitrate_kbps, adapt, max_fps) =
-                            quality_tier_params(current_tier, session.path_kind());
+                        let (codec, bitrate_kbps, adapt, max_fps, rebuild_shrinks) =
+                            effective_sender_params(
+                                active_color_mode,
+                                current_tier,
+                                session.path_kind(),
+                                active_target_fps,
+                            );
                         if let Some(new_sender) = rebuild_sender_pipeline(
                             &session,
                             &mut sender,
                             current_display,
+                            codec,
                             w,
                             h,
                             bitrate_kbps,
                             adapt,
                             max_fps,
+                            rebuild_shrinks,
                         )
                         .await
                         {
@@ -1136,6 +1420,13 @@ async fn run_controlled_session_windows(
     };
 
     term_host.close_all();
+    let _ = pf_stop_tx.send(true);
+    if tokio::time::timeout(PIPELINE_JOIN_BOUND, &mut pf_task)
+        .await
+        .is_err()
+    {
+        pf_task.abort();
+    }
     // Always tear down privacy curtain and restore pre-privacy mute BEFORE
     // audio_task finishes its own session-level mute restoration.
     privacy_guard.deactivate();
@@ -1167,40 +1458,38 @@ async fn rebuild_sender_pipeline(
     session: &Arc<ControlledSession>,
     sender: &mut Option<SenderHandle>,
     display_id: u8,
+    codec: Codec,
     width: u16,
     height: u16,
     bitrate_kbps: u32,
     adapt: AdaptMode,
     max_fps: u32,
+    rebuild_shrinks_frames: bool,
 ) -> Option<SenderHandle> {
     if let Some(old) = sender.take() {
         old.stop();
         let _ = tokio::time::timeout(PIPELINE_JOIN_BOUND, old.join()).await;
     }
     let rebuilt = tokio::task::spawn_blocking(move || {
-        controlled_media(
-            Codec::H264,
-            width,
-            height,
-            bitrate_kbps,
-            120,
-            display_id,
-            false,
-        )
+        let gpu = pick_render_gpu()?;
+        let capture = Box::new(DxgiCapture::new(&gpu, display_id)?);
+        let encoder =
+            controlled_encoder_for(&gpu, codec, width, height, bitrate_kbps, 120, max_fps)?;
+        Ok::<_, PlatformError>((capture, encoder))
     })
     .await;
     match rebuilt {
-        Ok(Ok(new_media)) => match run_sender(
+        Ok(Ok((capture, encoder))) => match run_sender(
             Arc::clone(session),
-            new_media.capture,
-            new_media.encoder,
+            capture,
+            BoxedEncoder(encoder),
             SenderConfig {
-                codec: Codec::H264,
+                codec,
                 bitrate_kbps,
                 keyframe_interval: 120,
                 max_fps,
                 adapt,
-                rebuild_shrinks_frames: true,
+                rebuild_shrinks_frames,
                 intra_refresh: false,
                 fec: yq_core::media::fec::FecConfig::default(),
             },
@@ -1243,6 +1532,7 @@ async fn incoming_loop_windows(
     mut control: tokio::sync::broadcast::Receiver<ControlMessage>,
     display_map: DisplayMap,
     overlay: Option<Arc<OverlayHandle>>,
+    gamepad_bridge: Arc<ControlledGamepadBridge>,
 ) {
     let incoming_tx = if session.granted() == permission::CONTROL {
         let (sync_tx, sync_rx) = watch::channel(false);
@@ -1283,14 +1573,16 @@ async fn incoming_loop_windows(
                 let session = Arc::clone(&session);
                 let map = display_map.clone();
                 let ov = overlay.clone();
+                let gp = gamepad_bridge.injector();
                 tokio::spawn(async move {
-                    let _ = run_input(
+                    let _ = run_input_with_gamepad(
                         session,
                         recv,
                         Box::new(OverlayNotingInjector {
                             inner: SendInputInjector::from_map(map),
                             overlay: ov,
                         }),
+                        Some(gp),
                     )
                     .await;
                 });
@@ -1451,341 +1743,4 @@ fn compute_desktop_bounds(displays: &[DisplayEntry]) -> Option<DisplayRect> {
         width: right - left,
         height: bottom - top,
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_presence_supervisor(
-    data_dir: PathBuf,
-    secret: SecretKey,
-    endpoint: Endpoint,
-    state: Arc<AppState>,
-    controlling_short_id: Arc<Mutex<Option<String>>>,
-    mut shutdown: watch::Receiver<bool>,
-    mut reload: watch::Receiver<u64>,
-    mut service_delegated: watch::Receiver<bool>,
-) {
-    loop {
-        if *shutdown.borrow_and_update() {
-            break;
-        }
-        let settings = SettingsStore::open(&data_dir)
-            .and_then(|s| s.load())
-            .unwrap_or_default();
-
-        let Some(handle) = DirectoryHandle::from_settings(&settings, secret.clone()) else {
-            if !*service_delegated.borrow() {
-                state.update(|s| {
-                    s.footer_status = "未配置目录服务器".to_owned();
-                    s.footer_online = false;
-                    if s.assist_hint.is_empty() {
-                        s.assist_hint = NO_SERVER_HINT.to_owned();
-                    }
-                });
-            }
-            tokio::select! {
-                _ = shutdown.changed() => break,
-                _ = service_delegated.changed() => continue,
-                res = reload.changed() => {
-                    if res.is_err() {
-                        break;
-                    }
-                    continue;
-                }
-            }
-        };
-
-        let mut ticker = tokio::time::interval(HEARTBEAT);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut watcher = endpoint.watch_addr();
-        let mut registered: Option<String> = None;
-
-        loop {
-            let step = tokio::select! {
-                _ = shutdown.changed() => 0u8,
-                res = reload.changed() => {
-                    if res.is_err() { 0 } else { 1 }
-                }
-                res = service_delegated.changed() => {
-                    if res.is_err() { 0 } else { 1 }
-                }
-                _ = ticker.tick() => 2,
-                changed = watcher.updated() => {
-                    if changed.is_ok() { 2 } else { 0 }
-                }
-            };
-            if step == 0 {
-                return;
-            }
-            if step == 1 {
-                break;
-            }
-
-            if *service_delegated.borrow_and_update() {
-                // While YQdeskService is active, NEVER register/publish GUI's
-                // endpoint address so the service remains the sole directory
-                // heartbeat owner. Keep the device list fresh (read-only) for
-                // outgoing controller sessions.
-                if let Ok(rows) = handle.dir.devices(&handle.secret).await {
-                    let local_id = {
-                        let cur = state.lock().device_id.clone();
-                        if cur.is_empty() {
-                            settings.short_id.clone()
-                        } else {
-                            Some(cur)
-                        }
-                    };
-                    apply_directory_devices(
-                        &state,
-                        &controlling_short_id,
-                        local_id.as_deref(),
-                        rows,
-                    );
-                }
-                continue;
-            }
-
-            if registered.is_none() {
-                let snap = SettingsStore::open(&data_dir)
-                    .and_then(|s| s.load())
-                    .unwrap_or_default();
-                let name = if snap.device_alias.trim().is_empty() {
-                    local_host_name()
-                } else {
-                    snap.device_alias.trim().to_owned()
-                };
-                match handle
-                    .dir
-                    .register(
-                        &handle.secret,
-                        &name,
-                        current_platform(),
-                        &snap.registration_code,
-                    )
-                    .await
-                {
-                    Ok(short_id) => {
-                        let _ = save_short_id(&data_dir, &short_id);
-                        registered = Some(short_id.clone());
-                        state.update(|s| {
-                            s.device_id = short_id.clone();
-                            s.footer_status = "已连接目录服务器 · 在线".to_owned();
-                            s.footer_online = true;
-                            s.network_status = format!("已连接服务器，设备 ID：{short_id}");
-                            s.network_status_kind = "success".to_owned();
-                            if s.assist_hint == NO_SERVER_HINT
-                                || s.assist_hint == REGISTRATION_REFUSED_HINT
-                            {
-                                s.assist_hint.clear();
-                            }
-                        });
-                    }
-                    Err(DirectoryError::Status(401)) => {
-                        state.update(|s| {
-                            s.footer_status = "目录注册被拒绝".to_owned();
-                            s.footer_online = false;
-                            s.network_status = REGISTRATION_REFUSED_HINT.to_owned();
-                            s.network_status_kind = "error".to_owned();
-                            s.assist_hint = REGISTRATION_REFUSED_HINT.to_owned();
-                        });
-                    }
-                    Err(err) => {
-                        tracing::debug!(error = %err, "目录注册失败，稍后重试");
-                        state.update(|s| {
-                            s.footer_status = "目录服务器连接失败".to_owned();
-                            s.footer_online = false;
-                            s.network_status = "无法连接服务器，请检查地址与网络后重试".to_owned();
-                            s.network_status_kind = "error".to_owned();
-                        });
-                    }
-                }
-            }
-
-            if registered.is_some() {
-                let addr = watcher.get();
-                let _ = handle.dir.publish(&handle.secret, &addr).await;
-                if let Ok(rows) = handle.dir.devices(&handle.secret).await {
-                    apply_directory_devices(
-                        &state,
-                        &controlling_short_id,
-                        registered.as_deref(),
-                        rows,
-                    );
-                }
-            }
-        }
-    }
-}
-
-pub(crate) fn apply_directory_devices(
-    state: &Arc<AppState>,
-    controlling_short_id: &Arc<Mutex<Option<String>>>,
-    local_short_id: Option<&str>,
-    rows: Vec<DeviceRow>,
-) {
-    let active_target = controlling_short_id
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-
-    let mut online_map = std::collections::HashMap::new();
-    let mut list: Vec<DeviceSnapshot> = Vec::with_capacity(rows.len());
-    for row in rows {
-        online_map.insert(row.short_id.clone(), row.online);
-        if local_short_id == Some(row.short_id.as_str()) {
-            continue;
-        }
-        let controlled = active_target.as_deref() == Some(row.short_id.as_str());
-        list.push(DeviceSnapshot {
-            id: row.short_id,
-            name: row.name,
-            platform: "windows".to_owned(),
-            online: row.online,
-            controlled,
-            mac: String::new(),
-            broadcast: String::new(),
-        });
-    }
-    state.update(|s| {
-        let bindings: std::collections::HashMap<String, (String, String)> = s
-            .wol_targets
-            .iter()
-            .map(|t| {
-                (
-                    normalize_short_id(&t.id),
-                    (t.mac.clone(), t.broadcast.clone()),
-                )
-            })
-            .collect();
-        for dev in &mut list {
-            let key = normalize_short_id(&dev.id);
-            if let Some((mac, broadcast)) = bindings.get(&key) {
-                dev.mac = mac.clone();
-                dev.broadcast = broadcast.clone();
-            }
-        }
-        s.devices = list;
-        for rec in &mut s.recent_devices {
-            if let Some(&online) = online_map.get(&rec.id) {
-                rec.online = online;
-            }
-        }
-        for target in &mut s.wol_targets {
-            let key = normalize_short_id(&target.id);
-            if let Some(&online) = online_map.get(&key) {
-                target.online = online;
-            }
-        }
-    });
-}
-
-async fn run_lan_announcer(
-    endpoint: Endpoint,
-    id: iroh::EndpointId,
-    data_dir: PathBuf,
-    state: Arc<AppState>,
-    mut shutdown: watch::Receiver<bool>,
-    mut service_delegated: watch::Receiver<bool>,
-) {
-    let mut watcher = endpoint.watch_addr();
-    let mut announcer: Option<yq_core::discovery::Announcer> = None;
-    let mut announced: Option<(String, std::net::SocketAddr)> = None;
-    let mut ticker = tokio::time::interval(ANNOUNCE_POLL);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-    loop {
-        tokio::select! {
-            _ = ticker.tick() => {}
-            changed = watcher.updated() => {
-                if changed.is_err() {
-                    break;
-                }
-            }
-            _ = service_delegated.changed() => {}
-            _ = shutdown.changed() => break,
-        }
-        if *service_delegated.borrow_and_update() {
-            if let Some(old) = announcer.take() {
-                let _ = tokio::task::spawn_blocking(move || old.stop()).await;
-            }
-            announced = None;
-            let msg = "局域网发现已交由系统服务托管";
-            state.update(|s| {
-                if s.discovery_status != msg {
-                    s.discovery_status = msg.to_owned();
-                }
-            });
-            continue;
-        }
-        let loaded = SettingsStore::open(&data_dir).and_then(|s| s.load());
-        let enabled = loaded.as_ref().map(|f| f.lan_discovery).unwrap_or(false);
-        let file = loaded.unwrap_or_default();
-        let direct = watcher
-            .get()
-            .ip_addrs()
-            .copied()
-            .find(|addr| addr.port() != yq_core::discovery::SERVICE_PORT_FALLBACK);
-
-        match (enabled, direct) {
-            (true, Some(direct)) => {
-                let instance = match file.short_id.as_deref() {
-                    Some(short) if !short.trim().is_empty() => format!("YQdesk-{short}"),
-                    _ => format!("YQdesk-{}", yq_core::discovery::id_hex_prefix(&id)),
-                };
-                if announced.as_ref() != Some(&(instance.clone(), direct)) {
-                    if let Some(old) = announcer.take() {
-                        let _ = tokio::task::spawn_blocking(move || old.stop()).await;
-                    }
-                    announced = None;
-                    let inst_clone = instance.clone();
-                    match tokio::task::spawn_blocking(move || {
-                        yq_core::discovery::Announcer::announce(&inst_clone, &id, direct)
-                    })
-                    .await
-                    {
-                        Ok(Ok(new_ann)) => {
-                            announcer = Some(new_ann);
-                            announced = Some((instance, direct));
-                            state.update(|s| {
-                                s.discovery_status =
-                                    "局域网发现开启中：本机正在局域网里宣告，其他设备输入 IP 就能直连"
-                                        .to_owned();
-                            });
-                        }
-                        Ok(Err(err)) => {
-                            state.update(|s| {
-                                s.discovery_status =
-                                    format!("局域网发现开启中，但宣告失败：{err}（稍后重试）");
-                            });
-                        }
-                        Err(err) => {
-                            state.update(|s| {
-                                s.discovery_status =
-                                    format!("局域网发现开启中，但宣告失败：{err}（稍后重试）");
-                            });
-                        }
-                    }
-                }
-            }
-            _ => {
-                if let Some(old) = announcer.take() {
-                    let _ = tokio::task::spawn_blocking(move || old.stop()).await;
-                }
-                announced = None;
-                let msg = if enabled {
-                    "局域网发现开启中：等待可宣告的直连地址…"
-                } else {
-                    "局域网发现已关闭"
-                };
-                state.update(|s| {
-                    if s.discovery_status != msg {
-                        s.discovery_status = msg.to_owned();
-                    }
-                });
-            }
-        }
-    }
-
-    if let Some(old) = announcer.take() {
-        let _ = tokio::task::spawn_blocking(move || old.stop()).await;
-    }
 }

@@ -541,6 +541,8 @@ fn plan(
         InputKind::PointerMode { .. } => Vec::new(),
         // A delta that arrived after relative mode had ended.
         InputKind::MouseRel { .. } => Vec::new(),
+        // Gamepad state is dispatched by `WinGamepadInjector` via `GamepadInjector`.
+        InputKind::GamepadState { .. } => Vec::new(),
         InputKind::ReleaseAll => release_all_plan(pressed),
     }
 }

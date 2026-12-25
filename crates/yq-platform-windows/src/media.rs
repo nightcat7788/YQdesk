@@ -12,7 +12,7 @@
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_NOT_FOUND, IDXGIDevice};
 use windows::Win32::Graphics::Gdi::HMONITOR;
-use yq_core::platform::{Capture, PlatformError, RateControl};
+use yq_core::platform::{Capture, Decoder, Encoder, PlatformError, RateControl};
 use yq_core::protocol::{Codec, DisplayEntry, DisplayInfo};
 
 use crate::capture_dxgi::DxgiCapture;
@@ -22,6 +22,7 @@ use crate::encoder::MfEncoder;
 use crate::gpu::{Gpu, pick_render_gpu};
 #[cfg(feature = "testutil")]
 use crate::synth_capture::{SynthCapture, SynthDetail};
+use crate::true_color::{WinYuv444Decoder, WinYuv444Encoder};
 
 /// Windows 的一百分之一百：96 DPI 是 100 %（缩放 ‰ = dpi × 1000 ÷ 96）。
 const BASE_DPI: u32 = 96;
@@ -224,6 +225,48 @@ pub fn controller_decoder_prebuilt(gpu: &Gpu) -> Result<MfDecoder, PlatformError
 /// pre-build.
 pub fn can_reuse_prebuilt(codec: Codec) -> bool {
     codec == Codec::H264
+}
+
+/// Builds a controlled-side [`Encoder`] on `gpu` for `codec` (`H264`/`Hevc`/`Av1`
+/// via Media Foundation at `fps`, or `Yuv444` via [`WinYuv444Encoder`]).
+pub fn controlled_encoder_for(
+    gpu: &Gpu,
+    codec: Codec,
+    width: u16,
+    height: u16,
+    bitrate_kbps: u32,
+    gop: u32,
+    fps: u32,
+) -> Result<Box<dyn Encoder>, PlatformError> {
+    match codec {
+        Codec::H264 | Codec::Hevc | Codec::Av1 => Ok(Box::new(MfEncoder::with_options(
+            gpu,
+            codec,
+            width,
+            height,
+            bitrate_kbps,
+            gop,
+            RateControl::default(),
+            fps,
+        )?)),
+        Codec::Yuv444 => Ok(Box::new(WinYuv444Encoder::new(gpu, width, height)?)),
+    }
+}
+
+/// Builds a controller-side [`Decoder`] on `gpu` for `codec` (`H264`/`Hevc`/`Av1`
+/// via Media Foundation, or `Yuv444` via [`WinYuv444Decoder`]).
+pub fn controller_decoder_for(
+    gpu: &Gpu,
+    codec: Codec,
+    width: u16,
+    height: u16,
+) -> Result<Box<dyn Decoder>, PlatformError> {
+    match codec {
+        Codec::H264 | Codec::Hevc | Codec::Av1 => {
+            Ok(Box::new(MfDecoder::new(gpu, codec, width, height)?))
+        }
+        Codec::Yuv444 => Ok(Box::new(WinYuv444Decoder::new(gpu, width, height)?)),
+    }
 }
 
 // ===== 2C Task 9：多显示器清单 =====
@@ -576,5 +619,6 @@ mod tests {
         assert!(can_reuse_prebuilt(Codec::H264));
         assert!(!can_reuse_prebuilt(Codec::Hevc));
         assert!(!can_reuse_prebuilt(Codec::Av1));
+        assert!(!can_reuse_prebuilt(Codec::Yuv444));
     }
 }

@@ -25,6 +25,14 @@ pub const FEATURE_PRIVACY_MODE: u64 = 1 << 5;
 pub const FEATURE_TERMINAL: u64 = 1 << 6;
 /// This build can relay Wake-on-LAN magic packets on its local subnet.
 pub const FEATURE_WOL_RELAY: u64 = 1 << 7;
+/// This build supports XInput-compatible gamepad state passthrough.
+pub const FEATURE_GAMEPAD: u64 = 1 << 8;
+/// This build supports TCP-over-QUIC bidirectional port forwarding.
+pub const FEATURE_PORT_FORWARD: u64 = 1 << 9;
+/// This build supports YUV 4:4:4 true-color lossless-text mode.
+pub const FEATURE_TRUE_COLOR_444: u64 = 1 << 10;
+/// This build supports 60 / 120 / 144 Hz target frame-rate negotiation.
+pub const FEATURE_HIGH_FPS: u64 = 1 << 11;
 
 /// The features this build speaks. Every bit stays off until its own feature
 /// plan turns it on — and a plan does so only once its feature works end to
@@ -50,6 +58,10 @@ pub fn our_features() -> u64 {
         | FEATURE_PRIVACY_MODE
         | FEATURE_TERMINAL
         | FEATURE_WOL_RELAY
+        | FEATURE_GAMEPAD
+        | FEATURE_PORT_FORWARD
+        | FEATURE_TRUE_COLOR_444
+        | FEATURE_HIGH_FPS
 }
 
 /// Read-only view of the flags a peer announced in its `Features` message;

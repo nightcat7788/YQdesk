@@ -197,3 +197,32 @@ async fn input_frames_travel_on_a_loopback_stream() {
     let (got, _conn, _controlled) = server.await.unwrap();
     assert_eq!(got, events);
 }
+
+#[test]
+fn gamepad_state_input_round_trips_and_rejects_corrupted_frames() {
+    let gp = event(
+        42,
+        123_456,
+        InputKind::GamepadState {
+            pad_index: 2,
+            buttons: yq_core::gamepad::A | yq_core::gamepad::RIGHT_SHOULDER,
+            left_trigger: 128,
+            right_trigger: 255,
+            thumb_lx: -16_000,
+            thumb_ly: 32_000,
+            thumb_rx: 512,
+            thumb_ry: -32_768,
+        },
+    );
+    let frame = encode_input(&gp).unwrap();
+    assert_eq!(decode_input(&frame).unwrap(), gp);
+    // Truncated body -> Closed
+    assert!(matches!(
+        decode_input(&frame[..frame.len() - 1]),
+        Err(FrameError::Closed)
+    ));
+    // Mutated variant index -> Unknown
+    let mut bad = frame.clone();
+    bad[16] = 99;
+    assert!(matches!(decode_input(&bad), Err(FrameError::Unknown)));
+}

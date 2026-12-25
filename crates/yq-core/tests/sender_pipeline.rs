@@ -768,3 +768,52 @@ async fn the_cap_can_change_while_running() {
         "halving the cap must halve the rate: first {first}, second {second}"
     );
 }
+
+#[tokio::test]
+async fn adapt_v2_respects_max_fps_ceiling_after_receiver_reports() {
+    let (remote, session) = connected_pair().await;
+    let (capture, control) = FakeCapture::new(1920, 1080);
+    let sender = run_sender(
+        remote,
+        capture,
+        encoder(),
+        SenderConfig {
+            bitrate_kbps: 8000,
+            max_fps: 20,
+            adapt: yq_core::media::send::AdaptMode::V2,
+            ..SenderConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Feed a clean ReceiverReport so adapt_task runs (V2 tier 0 requests 30 fps;
+    // max_fps = 20 must remain the hard ceiling).
+    session
+        .send_control(yq_core::protocol::ControlMessage::ReceiverReport(
+            yq_core::protocol::ReceiverReport {
+                received: 60,
+                decoded: 60,
+                dropped_stale: 0,
+                late: 0,
+                last_decoded_seq: 59,
+            },
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Push frames at ~60+ Hz for 1 second; max_fps = 20 must cap delivered frames around 20.
+    let start = tokio::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(1) {
+        control.push_frame();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let markers = read_markers(&session, Duration::from_millis(600)).await;
+    sender.stop();
+    sender.join().await.unwrap();
+    assert!(
+        (16..=24).contains(&markers.len()),
+        "AdaptMode::V2 with max_fps=20 must cap source around 20 frames in 1s (below V2's 30 fps), got {}",
+        markers.len()
+    );
+}

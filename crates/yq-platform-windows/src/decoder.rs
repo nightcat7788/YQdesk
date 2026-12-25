@@ -1098,13 +1098,14 @@ fn display_aperture(media_type: &IMFMediaType) -> Aperture {
 /// Builds the compressed input media type: codec's elementary stream,
 /// progressive, configured frame size, nominal 60 fps cadence.
 fn make_input_type(codec: Codec, width: u32, height: u32) -> Result<IMFMediaType, PlatformError> {
+    let subtype = coded_subtype(codec)?;
     unsafe {
         let input_type = MFCreateMediaType().map_err(|e| map_mf_err("MFCreateMediaType", e))?;
         input_type
             .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
             .map_err(|e| map_mf_err("set MF_MT_MAJOR_TYPE", e))?;
         input_type
-            .SetGUID(&MF_MT_SUBTYPE, &coded_subtype(codec))
+            .SetGUID(&MF_MT_SUBTYPE, &subtype)
             .map_err(|e| map_mf_err("set input MF_MT_SUBTYPE", e))?;
         input_type
             .SetUINT64(&MF_MT_FRAME_SIZE, pack_two32(width, height))
@@ -1171,9 +1172,10 @@ fn decoder_candidates(gpu: &Gpu, codec: Codec) -> Result<Vec<IMFActivate>, Platf
 /// only its M-JPEG decoder in the hardware category, while H.264 goes
 /// through the inbox "Microsoft H264 Video Decoder MF" backed by DXVA.
 fn enum_all_decoders(codec: Codec) -> Result<Vec<IMFActivate>, PlatformError> {
+    let subtype = coded_subtype(codec)?;
     let input_type = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
-        guidSubtype: coded_subtype(codec),
+        guidSubtype: subtype,
     };
     let output_type = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
@@ -1216,12 +1218,8 @@ fn enum_all_decoders(codec: Codec) -> Result<Vec<IMFActivate>, PlatformError> {
 /// (the OS filters by the `MFT_ENUM_ADAPTER_LUID` blob attribute handed to
 /// `MFTEnum2`).
 fn enumerate_hardware_decoders(gpu: &Gpu, codec: Codec) -> Result<Vec<IMFActivate>, PlatformError> {
-    enumerate_hardware_mfts_on_adapter(
-        gpu,
-        MFT_CATEGORY_VIDEO_DECODER,
-        coded_subtype(codec),
-        MFVideoFormat_NV12,
-    )
+    let subtype = coded_subtype(codec)?;
+    enumerate_hardware_mfts_on_adapter(gpu, MFT_CATEGORY_VIDEO_DECODER, subtype, MFVideoFormat_NV12)
 }
 
 #[cfg(test)]

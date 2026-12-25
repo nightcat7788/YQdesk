@@ -10,5 +10,6 @@ pub mod recovery;
 pub mod recv;
 pub mod send;
 pub mod slot;
+pub mod yuv444;
 
 pub use fec::{FecCodec, FecConfig, FecError, FecMode, FecRatio, FecReport, RatioController};
