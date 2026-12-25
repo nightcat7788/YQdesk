@@ -358,6 +358,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final p = YqTheme.paletteOf(context);
     return Column(
       children: [
+        _buildServiceManagementCard(context, state.service),
+        const SizedBox(height: 16),
         YqSectionCard(
           title: '远控认证策略',
           subtitle: '选择本机接受远程协助时的验证方式与临时验证码刷新周期',
@@ -574,6 +576,280 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
         ),
       ],
+    );
+  }
+
+  Widget _buildServiceManagementCard(BuildContext context, YqServiceState svc) {
+    final p = YqTheme.paletteOf(context);
+    final isBusy =
+        svc.busy ||
+        svc.state == YqServicePhase.starting ||
+        svc.state == YqServicePhase.stopping;
+    final isRunning = svc.running || svc.state == YqServicePhase.running;
+
+    late final Color badgeBg;
+    late final Color badgeBorder;
+    late final Color badgeFg;
+    late final String badgeLabel;
+    IconData? badgeIcon;
+
+    if (!svc.supported) {
+      badgeBg = p.cardSubtleBg;
+      badgeBorder = p.border;
+      badgeFg = p.textMuted;
+      badgeLabel = '当前系统不支持';
+      badgeIcon = Icons.block_rounded;
+    } else if (isBusy) {
+      badgeBg = p.infoBg;
+      badgeBorder = p.infoBorder;
+      badgeFg = p.infoFg;
+      badgeLabel = '处理中...';
+      badgeIcon = null;
+    } else if (isRunning) {
+      badgeBg = p.okBg;
+      badgeBorder = p.okBorder;
+      badgeFg = p.okFg;
+      badgeLabel = '运行中 · 已开启 UAC 与锁屏穿透';
+      badgeIcon = Icons.verified_user_rounded;
+    } else if (svc.installed) {
+      badgeBg = p.warnBg;
+      badgeBorder = p.warnBorder;
+      badgeFg = p.warnFg;
+      badgeLabel = '已安装 · 未运行';
+      badgeIcon = Icons.pause_circle_outline_rounded;
+    } else {
+      badgeBg = p.cardSubtleBg;
+      badgeBorder = p.borderStrong;
+      badgeFg = p.textSecondary;
+      badgeLabel = '未安装（便携模式）';
+      badgeIcon = Icons.laptop_windows_rounded;
+    }
+
+    Widget buildSpinner(Color color) => SizedBox(
+      width: 15,
+      height: 15,
+      child: CircularProgressIndicator(strokeWidth: 2, color: color),
+    );
+
+    Widget buildPrimaryBtn({
+      required Key key,
+      required String label,
+      required IconData icon,
+      required VoidCallback onPressed,
+    }) {
+      final onPrimary = Theme.of(context).colorScheme.onPrimary;
+      return FilledButton(
+        key: key,
+        onPressed: isBusy ? null : onPressed,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            isBusy
+                ? buildSpinner(p.textMuted)
+                : Icon(icon, size: 17, color: onPrimary),
+            const SizedBox(width: 8),
+            Flexible(child: Text(label, softWrap: true)),
+          ],
+        ),
+      );
+    }
+
+    Widget buildOutlinedBtn({
+      required Key key,
+      required String label,
+      required IconData icon,
+      required VoidCallback onPressed,
+      bool danger = false,
+    }) {
+      return OutlinedButton(
+        key: key,
+        onPressed: isBusy ? null : onPressed,
+        style: danger
+            ? OutlinedButton.styleFrom(
+                foregroundColor: p.errorFg,
+                side: BorderSide(color: p.errorBorder, width: 1.3),
+              )
+            : null,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 17),
+            const SizedBox(width: 8),
+            Flexible(child: Text(label, softWrap: true)),
+          ],
+        ),
+      );
+    }
+
+    return YqSectionCard(
+      key: const Key('service_management_card'),
+      title: '无人值守系统服务（穿透 UAC 与锁屏）',
+      subtitle: '开机登录前远控解锁 Windows 锁屏、远程操控 UAC 管理员提权弹窗、关闭主界面后台 7×24 待机，并自动继承当前 9 位设备 ID 与访问密码',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            key: const Key('service_status_badge'),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+            decoration: BoxDecoration(
+              color: badgeBg,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: badgeBorder, width: 1.3),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (badgeIcon != null)
+                  Icon(badgeIcon, size: 16, color: badgeBorder)
+                else
+                  buildSpinner(badgeBorder),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    badgeLabel,
+                    style: TextStyle(
+                      color: badgeFg,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (svc.supported && isRunning) ...[
+            const SizedBox(height: 12),
+            Container(
+              key: const Key('service_telemetry_strip'),
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                color: p.cardSubtleBg,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: p.border),
+              ),
+              child: Wrap(
+                spacing: 10,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.desktop_windows_rounded,
+                        size: 15,
+                        color: p.okBorder,
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        '守护会话 ID: ${svc.consoleSessionId}',
+                        style: TextStyle(
+                          color: p.textPrimary,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                  Text(
+                    '·',
+                    style: TextStyle(
+                      color: p.textMuted,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  Text(
+                    '活跃输入桌面: ${svc.activeDesktop.isNotEmpty ? svc.activeDesktop : 'Default'}',
+                    style: TextStyle(
+                      color: p.textSecondary,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          if (!svc.supported) ...[
+            const SizedBox(height: 12),
+            const YqStatusBanner(
+              key: Key('service_unsupported_banner'),
+              kind: YqNetworkStatusKind.info,
+              message: '仅 Windows 被控端支持 SYSTEM 无人值守服务',
+            ),
+          ],
+          if (svc.supported && !svc.binaryFound) ...[
+            const SizedBox(height: 12),
+            const YqStatusBanner(
+              key: Key('service_binary_missing_banner'),
+              kind: YqNetworkStatusKind.error,
+              message: '未检测到同目录 yq-service.exe 服务组件',
+            ),
+          ],
+          if (svc.statusMessage.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            YqStatusBanner(
+              key: const Key('service_status_banner'),
+              kind: svc.statusKind == YqNetworkStatusKind.none
+                  ? YqNetworkStatusKind.info
+                  : svc.statusKind,
+              message: svc.statusMessage,
+            ),
+          ],
+          if (svc.supported) ...[
+            const SizedBox(height: 14),
+            Wrap(
+              spacing: 10,
+              runSpacing: 10,
+              children: [
+                if (!svc.installed && !isRunning)
+                  buildPrimaryBtn(
+                    key: const Key('service_install_btn'),
+                    label: '一键安装并启动服务（需管理员授权）',
+                    icon: Icons.admin_panel_settings_rounded,
+                    onPressed: () => widget.bridge.serviceInstall(),
+                  )
+                else if (isRunning) ...[
+                  buildPrimaryBtn(
+                    key: const Key('service_sync_btn'),
+                    label: '同步当前配置到服务',
+                    icon: Icons.sync_rounded,
+                    onPressed: () => widget.bridge.serviceSync(),
+                  ),
+                  buildOutlinedBtn(
+                    key: const Key('service_stop_btn'),
+                    label: '停止服务',
+                    icon: Icons.stop_circle_outlined,
+                    onPressed: () => widget.bridge.serviceStop(),
+                  ),
+                  buildOutlinedBtn(
+                    key: const Key('service_uninstall_btn'),
+                    label: '卸载服务',
+                    icon: Icons.delete_outline_rounded,
+                    danger: true,
+                    onPressed: () => widget.bridge.serviceUninstall(),
+                  ),
+                ] else ...[
+                  buildPrimaryBtn(
+                    key: const Key('service_start_btn'),
+                    label: '启动服务',
+                    icon: Icons.play_arrow_rounded,
+                    onPressed: () => widget.bridge.serviceStart(),
+                  ),
+                  buildOutlinedBtn(
+                    key: const Key('service_uninstall_btn'),
+                    label: '卸载服务',
+                    icon: Icons.delete_outline_rounded,
+                    danger: true,
+                    onPressed: () => widget.bridge.serviceUninstall(),
+                  ),
+                ],
+              ],
+            ),
+          ],
+        ],
+      ),
     );
   }
 

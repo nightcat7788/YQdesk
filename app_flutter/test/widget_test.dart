@@ -1379,8 +1379,12 @@ void main() {
       );
       expect(bridge.state.security.allowTerminal, isTrue);
 
+      await tester.ensureVisible(
+        find.byKey(const Key('security_allow_terminal_tile')),
+      );
       await tester.tap(find.byKey(const Key('security_allow_terminal_tile')));
       await tester.pumpAndSettle();
+      await tester.ensureVisible(find.byKey(const Key('save_security_button')));
       await tester.tap(find.byKey(const Key('save_security_button')));
       await tester.pumpAndSettle();
       expect(bridge.state.security.allowTerminal, isFalse);
@@ -1559,6 +1563,332 @@ void main() {
       await tester.tap(find.byKey(const Key('device_bind_mac_738491205')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('wol_bind_dialog')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  test('YqServiceState.fromJson parses all 6 service phases, telemetry, and status fields', () {
+    final runningState = YqState.fromJson({
+      'deviceId': '482910635',
+      'service': {
+        'supported': true,
+        'installed': true,
+        'running': true,
+        'busy': false,
+        'state': 'running',
+        'activeDesktop': 'Winlogon',
+        'consoleSessionId': 2,
+        'binaryFound': true,
+        'statusMessage': '服务运行正常',
+        'statusKind': 'ok',
+      },
+    });
+    expect(runningState.service.supported, isTrue);
+    expect(runningState.service.installed, isTrue);
+    expect(runningState.service.running, isTrue);
+    expect(runningState.service.busy, isFalse);
+    expect(runningState.service.state, YqServicePhase.running);
+    expect(runningState.service.activeDesktop, 'Winlogon');
+    expect(runningState.service.consoleSessionId, 2);
+    expect(runningState.service.binaryFound, isTrue);
+    expect(runningState.service.statusMessage, '服务运行正常');
+    expect(runningState.service.statusKind, YqNetworkStatusKind.ok);
+
+    final phaseMap = <String, YqServicePhase>{
+      'not_installed': YqServicePhase.notInstalled,
+      'stopped': YqServicePhase.stopped,
+      'starting': YqServicePhase.starting,
+      'running': YqServicePhase.running,
+      'stopping': YqServicePhase.stopping,
+      'unsupported': YqServicePhase.unsupported,
+    };
+    for (final entry in phaseMap.entries) {
+      final parsed = YqServiceState.fromJson({
+        'supported': entry.key != 'unsupported',
+        'state': entry.key,
+      });
+      expect(parsed.state, entry.value);
+    }
+
+    // Missing service field safely defaults to unsupported.
+    final empty = YqState.fromJson(const {});
+    expect(empty.service.supported, isFalse);
+    expect(empty.service.state, YqServicePhase.unsupported);
+    expect(empty.service.statusKind, YqNetworkStatusKind.none);
+  });
+
+  testWidgets(
+    'Stage 3C Settings > Security service card covers install, sync, stop, start, and uninstall lifecycle',
+    (WidgetTester tester) async {
+      final bridge = YqFfiBridge.mock();
+      addTearDown(bridge.dispose);
+
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(YqDeskApp(bridge: bridge));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('nav_item_settings')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings_tab_security')));
+      await tester.pumpAndSettle();
+
+      // Not installed initial state.
+      expect(find.byKey(const Key('service_management_card')), findsOneWidget);
+      expect(find.text('无人值守系统服务（穿透 UAC 与锁屏）'), findsOneWidget);
+      expect(find.text('未安装（便携模式）'), findsOneWidget);
+      expect(find.byKey(const Key('service_install_btn')), findsOneWidget);
+      expect(find.byKey(const Key('service_telemetry_strip')), findsNothing);
+
+      // Install -> running with telemetry + sync/stop/uninstall buttons.
+      await tester.tap(find.byKey(const Key('service_install_btn')));
+      await tester.pumpAndSettle();
+
+      expect(bridge.state.service.installed, isTrue);
+      expect(bridge.state.service.running, isTrue);
+      expect(find.text('运行中 · 已开启 UAC 与锁屏穿透'), findsOneWidget);
+      expect(find.byKey(const Key('service_telemetry_strip')), findsOneWidget);
+      expect(find.text('守护会话 ID: 1'), findsOneWidget);
+      expect(find.text('活跃输入桌面: Default'), findsOneWidget);
+      expect(find.byKey(const Key('service_sync_btn')), findsOneWidget);
+      expect(find.byKey(const Key('service_stop_btn')), findsOneWidget);
+      expect(find.byKey(const Key('service_uninstall_btn')), findsOneWidget);
+
+      // Sync config to service.
+      await tester.tap(find.byKey(const Key('service_sync_btn')));
+      await tester.pumpAndSettle();
+      final syncBanner = tester.widget<YqStatusBanner>(
+        find.byKey(const Key('service_status_banner')),
+      );
+      expect(syncBanner.kind, YqNetworkStatusKind.ok);
+      expect(find.textContaining('同步到系统服务'), findsOneWidget);
+
+      // Stop service -> stopped state (amber badge, start + uninstall buttons).
+      await tester.tap(find.byKey(const Key('service_stop_btn')));
+      await tester.pumpAndSettle();
+      expect(bridge.state.service.installed, isTrue);
+      expect(bridge.state.service.running, isFalse);
+      expect(find.text('已安装 · 未运行'), findsOneWidget);
+      expect(find.byKey(const Key('service_start_btn')), findsOneWidget);
+      expect(find.byKey(const Key('service_uninstall_btn')), findsOneWidget);
+      expect(find.byKey(const Key('service_telemetry_strip')), findsNothing);
+
+      // Start service -> running again.
+      await tester.tap(find.byKey(const Key('service_start_btn')));
+      await tester.pumpAndSettle();
+      expect(bridge.state.service.running, isTrue);
+      expect(find.text('运行中 · 已开启 UAC 与锁屏穿透'), findsOneWidget);
+
+      // Uninstall service -> back to portable mode.
+      await tester.tap(find.byKey(const Key('service_uninstall_btn')));
+      await tester.pumpAndSettle();
+      expect(bridge.state.service.installed, isFalse);
+      expect(bridge.state.service.running, isFalse);
+      expect(find.text('未安装（便携模式）'), findsOneWidget);
+      expect(find.byKey(const Key('service_install_btn')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Stage 3C Settings > Security handles busy anti-double-click, error banner, missing binary, and unsupported OS',
+    (WidgetTester tester) async {
+      final bridge = YqFfiBridge.mock(
+        initialState: const YqState(
+          deviceId: '482910635',
+          service: YqServiceState(
+            supported: true,
+            installed: true,
+            running: true,
+            busy: true,
+            state: YqServicePhase.stopping,
+            activeDesktop: 'Winlogon',
+            consoleSessionId: 1,
+            binaryFound: true,
+            statusMessage: '用户取消了 UAC 管理员授权',
+            statusKind: YqNetworkStatusKind.error,
+          ),
+        ),
+      );
+      addTearDown(bridge.dispose);
+
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(YqDeskApp(bridge: bridge));
+      await tester.pump();
+
+      await tester.tap(find.byKey(const Key('nav_item_settings')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('settings_tab_security')));
+      await tester.pump();
+
+      // Busy state shows blue 处理中... badge, spinner, error banner, and disables all buttons.
+      expect(find.text('处理中...'), findsOneWidget);
+      expect(find.byType(CircularProgressIndicator), findsWidgets);
+      final syncBtn = tester.widget<FilledButton>(
+        find.byKey(const Key('service_sync_btn')),
+      );
+      final stopBtn = tester.widget<OutlinedButton>(
+        find.byKey(const Key('service_stop_btn')),
+      );
+      final uninstallBtn = tester.widget<OutlinedButton>(
+        find.byKey(const Key('service_uninstall_btn')),
+      );
+      expect(syncBtn.onPressed, isNull);
+      expect(stopBtn.onPressed, isNull);
+      expect(uninstallBtn.onPressed, isNull);
+
+      final errBanner = tester.widget<YqStatusBanner>(
+        find.byKey(const Key('service_status_banner')),
+      );
+      expect(errBanner.kind, YqNetworkStatusKind.error);
+      expect(find.text('用户取消了 UAC 管理员授权'), findsOneWidget);
+
+      // Missing binary state shows dedicated warning banner & refuses mock install.
+      bridge.setMockState(
+        bridge.state.copyWith(
+          service: const YqServiceState(
+            supported: true,
+            installed: false,
+            running: false,
+            busy: false,
+            state: YqServicePhase.notInstalled,
+            binaryFound: false,
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(
+        find.byKey(const Key('service_binary_missing_banner')),
+        findsOneWidget,
+      );
+      expect(find.text('未检测到同目录 yq-service.exe 服务组件'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('service_install_btn')));
+      await tester.pump();
+      expect(bridge.state.service.installed, isFalse);
+      expect(
+        tester
+            .widget<YqStatusBanner>(
+              find.byKey(const Key('service_status_banner')),
+            )
+            .kind,
+        YqNetworkStatusKind.error,
+      );
+
+      // Unsupported OS state shows quiet info note and hides action buttons.
+      bridge.setMockState(
+        bridge.state.copyWith(
+          service: const YqServiceState(
+            supported: false,
+            state: YqServicePhase.unsupported,
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('当前系统不支持'), findsOneWidget);
+      expect(find.text('仅 Windows 被控端支持 SYSTEM 无人值守服务'), findsOneWidget);
+      expect(find.byKey(const Key('service_install_btn')), findsNothing);
+      expect(find.byKey(const Key('service_start_btn')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'Stage 3C AssistScreen renders service guard badge, non-owner code hint, and zero overflow at 360x800',
+    (WidgetTester tester) async {
+      final bridge = YqFfiBridge.mock(
+        initialState: const YqState(
+          deviceName: 'OFFICE-PC',
+          deviceId: '482910635',
+          deviceCode: 'A7K9M2',
+          allowRemote: true,
+          service: YqServiceState(
+            supported: true,
+            installed: false,
+            running: false,
+            state: YqServicePhase.notInstalled,
+            binaryFound: true,
+          ),
+        ),
+      );
+      addTearDown(bridge.dispose);
+
+      tester.view.physicalSize = const Size(360, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(YqDeskApp(bridge: bridge));
+      await tester.pumpAndSettle();
+
+      // Badge hidden when service is not running.
+      expect(find.byKey(const Key('assist_service_guard_badge')), findsNothing);
+      expect(find.byKey(const Key('local_device_code_text')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // Running with owner code: badge visible, temporary code still shown.
+      bridge.setMockState(
+        bridge.state.copyWith(
+          service: const YqServiceState(
+            supported: true,
+            installed: true,
+            running: true,
+            state: YqServicePhase.running,
+            activeDesktop: 'Winlogon',
+            consoleSessionId: 2,
+            binaryFound: true,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('assist_service_guard_badge')),
+        findsOneWidget,
+      );
+      expect(find.text('系统服务守护中（支持 UAC / 锁屏穿透）'), findsOneWidget);
+      expect(find.byKey(const Key('local_device_code_text')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // Running on non-owner Windows account (empty deviceCode): clear managed hint replaces empty code box.
+      bridge.setMockState(bridge.state.copyWith(deviceCode: ''));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('assist_service_guard_badge')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const Key('service_managed_code_hint')),
+        findsOneWidget,
+      );
+      expect(find.text('已由系统服务托管，请使用固定访问密码或可信设备连接'), findsOneWidget);
+      expect(find.byKey(const Key('local_device_code_text')), findsNothing);
+      expect(tester.takeException(), isNull);
+
+      // Also verify Settings > Security card has zero overflow at 360x800 across not-installed, running, and busy states.
+      await tester.tap(find.text('设置'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings_tab_security')));
+      await tester.pumpAndSettle();
+      expect(find.text('守护会话 ID: 2'), findsOneWidget);
+      expect(find.text('活跃输入桌面: Winlogon'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // Switch to not-installed (longest button label: 一键安装并启动服务（需管理员授权）) at 360x800.
+      bridge.setMockState(
+        bridge.state.copyWith(
+          service: const YqServiceState(
+            supported: true,
+            installed: false,
+            running: false,
+            state: YqServicePhase.notInstalled,
+            binaryFound: true,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('service_install_btn')), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );

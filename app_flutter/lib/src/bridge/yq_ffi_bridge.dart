@@ -572,6 +572,18 @@ class YqFfiBridge extends ChangeNotifier {
   YqCommandResult untrustDevice(String key) =>
       dispatch({'op': 'untrust_device', 'key': key});
 
+  // ---- Stage 3C Unattended Windows System Service commands ----
+
+  YqCommandResult serviceInstall() => dispatch({'op': 'service_install'});
+
+  YqCommandResult serviceUninstall() => dispatch({'op': 'service_uninstall'});
+
+  YqCommandResult serviceStart() => dispatch({'op': 'service_start'});
+
+  YqCommandResult serviceStop() => dispatch({'op': 'service_stop'});
+
+  YqCommandResult serviceSync() => dispatch({'op': 'service_sync'});
+
   YqCommandResult connect({
     required String target,
     required String code,
@@ -838,6 +850,18 @@ class YqFfiBridge extends ChangeNotifier {
             permission: '控制桌面',
           ),
         ],
+      ),
+      service: YqServiceState(
+        supported: true,
+        installed: false,
+        running: false,
+        busy: false,
+        state: YqServicePhase.notInstalled,
+        activeDesktop: '',
+        consoleSessionId: 0,
+        binaryFound: true,
+        statusMessage: '',
+        statusKind: YqNetworkStatusKind.none,
       ),
       devices: [
         YqDeviceItem(
@@ -1670,9 +1694,162 @@ class YqFfiBridge extends ChangeNotifier {
       case 'file_open_location':
         return const YqCommandResult(ok: true);
 
+      case 'service_install':
+      case 'service_uninstall':
+      case 'service_start':
+      case 'service_stop':
+      case 'service_sync':
+        return _handleMockServiceOp(op);
+
       case 'send_shortcut':
       case 'send_text':
         return const YqCommandResult(ok: true);
+
+      default:
+        return YqCommandResult(ok: false, message: '未知指令：$op');
+    }
+  }
+
+  YqCommandResult _handleMockServiceOp(String op) {
+    final svc = _state.service;
+    if (!svc.supported) {
+      const msg = '当前系统不支持 Windows 无人值守系统服务';
+      _state = _state.copyWith(
+        service: svc.copyWith(
+          statusMessage: msg,
+          statusKind: YqNetworkStatusKind.error,
+        ),
+      );
+      return const YqCommandResult(ok: false, message: msg);
+    }
+    if (svc.busy) {
+      return const YqCommandResult(ok: false, message: '系统服务操作正在执行中，请稍候');
+    }
+    if (!svc.binaryFound) {
+      const msg = '未检测到同目录 yq-service.exe 服务组件，请确认安装文件完整';
+      _state = _state.copyWith(
+        service: svc.copyWith(
+          statusMessage: msg,
+          statusKind: YqNetworkStatusKind.error,
+        ),
+      );
+      return const YqCommandResult(ok: false, message: msg);
+    }
+
+    switch (op) {
+      case 'service_install':
+        const msg = '无人值守系统服务已安装并启动，已继承当前设备 ID 与访问密码';
+        _state = _state.copyWith(
+          service: svc.copyWith(
+            installed: true,
+            running: true,
+            busy: false,
+            state: YqServicePhase.running,
+            activeDesktop: 'Default',
+            consoleSessionId: 1,
+            statusMessage: msg,
+            statusKind: YqNetworkStatusKind.ok,
+          ),
+        );
+        return const YqCommandResult(ok: true, message: msg);
+
+      case 'service_sync':
+        if (!svc.installed) {
+          const msg = '系统服务尚未安装，请先一键安装并启动服务';
+          _state = _state.copyWith(
+            service: svc.copyWith(
+              statusMessage: msg,
+              statusKind: YqNetworkStatusKind.error,
+            ),
+          );
+          return const YqCommandResult(ok: false, message: msg);
+        }
+        const msg = '已将当前设备配置、访问密码与可信设备同步到系统服务';
+        _state = _state.copyWith(
+          service: svc.copyWith(
+            statusMessage: msg,
+            statusKind: YqNetworkStatusKind.ok,
+          ),
+        );
+        return const YqCommandResult(ok: true, message: msg);
+
+      case 'service_stop':
+        if (!svc.installed) {
+          const msg = '系统服务尚未安装';
+          _state = _state.copyWith(
+            service: svc.copyWith(
+              statusMessage: msg,
+              statusKind: YqNetworkStatusKind.error,
+            ),
+          );
+          return const YqCommandResult(ok: false, message: msg);
+        }
+        const msg = '无人值守系统服务已停止，已自动恢复便携模式被控监听';
+        _state = _state.copyWith(
+          service: svc.copyWith(
+            installed: true,
+            running: false,
+            busy: false,
+            state: YqServicePhase.stopped,
+            activeDesktop: '',
+            consoleSessionId: 0,
+            statusMessage: msg,
+            statusKind: YqNetworkStatusKind.info,
+          ),
+        );
+        return const YqCommandResult(ok: true, message: msg);
+
+      case 'service_start':
+        if (!svc.installed) {
+          const msg = '系统服务尚未安装，请先一键安装并启动服务';
+          _state = _state.copyWith(
+            service: svc.copyWith(
+              statusMessage: msg,
+              statusKind: YqNetworkStatusKind.error,
+            ),
+          );
+          return const YqCommandResult(ok: false, message: msg);
+        }
+        const msg = '无人值守系统服务已启动，已开启 UAC 与锁屏穿透';
+        _state = _state.copyWith(
+          service: svc.copyWith(
+            installed: true,
+            running: true,
+            busy: false,
+            state: YqServicePhase.running,
+            activeDesktop: 'Default',
+            consoleSessionId: 1,
+            statusMessage: msg,
+            statusKind: YqNetworkStatusKind.ok,
+          ),
+        );
+        return const YqCommandResult(ok: true, message: msg);
+
+      case 'service_uninstall':
+        if (!svc.installed) {
+          const msg = '系统服务当前未安装';
+          _state = _state.copyWith(
+            service: svc.copyWith(
+              statusMessage: msg,
+              statusKind: YqNetworkStatusKind.info,
+            ),
+          );
+          return const YqCommandResult(ok: true, message: msg);
+        }
+        const msg = '无人值守系统服务已卸载，已恢复免安装绿色便携模式';
+        _state = _state.copyWith(
+          service: svc.copyWith(
+            installed: false,
+            running: false,
+            busy: false,
+            state: YqServicePhase.notInstalled,
+            activeDesktop: '',
+            consoleSessionId: 0,
+            statusMessage: msg,
+            statusKind: YqNetworkStatusKind.info,
+          ),
+        );
+        return const YqCommandResult(ok: true, message: msg);
 
       default:
         return YqCommandResult(ok: false, message: '未知指令：$op');

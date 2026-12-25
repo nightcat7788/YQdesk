@@ -205,189 +205,273 @@ class _AssistScreenState extends State<AssistScreen> {
           ),
         ],
       ),
-      child: AnimatedOpacity(
-        duration: const Duration(milliseconds: 180),
-        opacity: allow ? 1.0 : 0.52,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (state.service.running) ...[
             Container(
-              width: double.infinity,
-              padding: const EdgeInsets.all(16),
+              key: const Key('assist_service_guard_badge'),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
               decoration: BoxDecoration(
-                color: p.cardSubtleBg,
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: p.border, width: 1.2),
+                color: p.okBg,
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: p.okBorder, width: 1.3),
               ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  Row(
-                    children: [
-                      Text(
-                        '设备 ID',
-                        style: TextStyle(
-                          color: p.textSecondary,
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      const Spacer(),
-                      TextButton.icon(
-                        key: const Key('copy_share_text_button'),
-                        onPressed: !allow
-                            ? null
-                            : hasRegisteredId
-                            ? () => _copyText(
-                                '设备 ID：${state.formattedDeviceId}\n验证码：${state.deviceCode}',
-                                '分享文案（ID + 验证码）',
-                              )
-                            : state.ticket.isNotEmpty
-                            ? () => _copyText(state.ticket, '直连票据')
-                            : null,
-                        icon: const Icon(Icons.copy_all_rounded, size: 16),
-                        label: Text(hasRegisteredId ? '复制分享文案' : '复制直连票据'),
-                      ),
-                    ],
+                  Icon(
+                    Icons.verified_user_rounded,
+                    size: 15,
+                    color: p.okBorder,
                   ),
-                  const SizedBox(height: 4),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: SelectableText(
-                          state.formattedDeviceId,
-                          style: TextStyle(
-                            color: p.textPrimary,
-                            fontSize: 28,
-                            fontWeight: FontWeight.w800,
-                            letterSpacing: 1.2,
-                            fontFeatures: const [FontFeature.tabularFigures()],
-                          ),
-                        ),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: Text(
+                      '系统服务守护中（支持 UAC / 锁屏穿透）',
+                      style: TextStyle(
+                        color: p.okFg,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
                       ),
-                      IconButton(
-                        key: const Key('copy_device_id_button'),
-                        tooltip: hasRegisteredId ? '复制设备 ID' : '尚未注册设备 ID',
-                        onPressed: allow && hasRegisteredId
-                            ? () => _copyText(compactId, '设备 ID')
-                            : null,
-                        icon: const Icon(Icons.copy_rounded, size: 19),
-                      ),
-                    ],
-                  ),
-                  const Divider(height: 22),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              '临时验证码',
-                              style: TextStyle(
-                                color: p.textSecondary,
-                                fontSize: 12.5,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              displayCode,
-                              key: const Key('local_device_code_text'),
-                              style: TextStyle(
-                                color: p.textPrimary,
-                                fontSize: 20,
-                                fontWeight: FontWeight.w700,
-                                letterSpacing: 2.0,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      IconButton(
-                        key: const Key('toggle_local_code_visibility'),
-                        tooltip: _showLocalCode ? '隐藏验证码' : '显示验证码',
-                        onPressed: () =>
-                            setState(() => _showLocalCode = !_showLocalCode),
-                        icon: Icon(
-                          _showLocalCode
-                              ? Icons.visibility_off_rounded
-                              : Icons.visibility_rounded,
-                        ),
-                      ),
-                      IconButton(
-                        tooltip: '复制验证码',
-                        onPressed: allow
-                            ? () => _copyText(state.deviceCode, '验证码')
-                            : null,
-                        icon: const Icon(Icons.copy_rounded, size: 19),
-                      ),
-                    ],
+                    ),
                   ),
                 ],
               ),
             ),
-            const SizedBox(height: 14),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              crossAxisAlignment: WrapCrossAlignment.center,
+            const SizedBox(height: 12),
+          ],
+          AnimatedOpacity(
+            duration: const Duration(milliseconds: 180),
+            opacity: allow ? 1.0 : 0.52,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 6,
-                  ),
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(16),
                   decoration: BoxDecoration(
-                    color: p.infoBg,
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: p.infoBorder.withAlpha(140)),
+                    color: p.cardSubtleBg,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: p.border, width: 1.2),
                   ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Icon(
-                        Icons.verified_user_outlined,
-                        size: 15,
-                        color: p.infoBorder,
+                      Row(
+                        children: [
+                          Text(
+                            '设备 ID',
+                            style: TextStyle(
+                              color: p.textSecondary,
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const Spacer(),
+                          TextButton.icon(
+                            key: const Key('copy_share_text_button'),
+                            onPressed: !allow
+                                ? null
+                                : hasRegisteredId
+                                ? () => _copyText(
+                                    state.deviceCode.isNotEmpty
+                                        ? '设备 ID：${state.formattedDeviceId}\n验证码：${state.deviceCode}'
+                                        : '设备 ID：${state.formattedDeviceId}',
+                                    state.deviceCode.isNotEmpty
+                                        ? '分享文案（ID + 验证码）'
+                                        : '设备 ID',
+                                  )
+                                : state.ticket.isNotEmpty
+                                ? () => _copyText(state.ticket, '直连票据')
+                                : null,
+                            icon: const Icon(Icons.copy_all_rounded, size: 16),
+                            label: Text(hasRegisteredId ? '复制分享文案' : '复制直连票据'),
+                          ),
+                        ],
                       ),
-                      const SizedBox(width: 6),
-                      Text(
-                        state.authSummary.isNotEmpty
-                            ? state.authSummary
-                            : '验证码或弹窗确认',
-                        style: TextStyle(
-                          color: p.infoFg,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
+                      const SizedBox(height: 4),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: SelectableText(
+                              state.formattedDeviceId,
+                              style: TextStyle(
+                                color: p.textPrimary,
+                                fontSize: 28,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: 1.2,
+                                fontFeatures: const [
+                                  FontFeature.tabularFigures(),
+                                ],
+                              ),
+                            ),
+                          ),
+                          IconButton(
+                            key: const Key('copy_device_id_button'),
+                            tooltip: hasRegisteredId ? '复制设备 ID' : '尚未注册设备 ID',
+                            onPressed: allow && hasRegisteredId
+                                ? () => _copyText(compactId, '设备 ID')
+                                : null,
+                            icon: const Icon(Icons.copy_rounded, size: 19),
+                          ),
+                        ],
+                      ),
+                      const Divider(height: 22),
+                      if (state.service.running && state.deviceCode.isEmpty)
+                        Container(
+                          key: const Key('service_managed_code_hint'),
+                          width: double.infinity,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 10,
+                          ),
+                          decoration: BoxDecoration(
+                            color: p.infoBg,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(
+                              color: p.infoBorder.withAlpha(140),
+                            ),
+                          ),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Icon(
+                                Icons.lock_person_rounded,
+                                size: 17,
+                                color: p.infoBorder,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  '已由系统服务托管，请使用固定访问密码或可信设备连接',
+                                  style: TextStyle(
+                                    color: p.infoFg,
+                                    fontSize: 12.5,
+                                    height: 1.4,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        )
+                      else
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    '临时验证码',
+                                    style: TextStyle(
+                                      color: p.textSecondary,
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    displayCode,
+                                    key: const Key('local_device_code_text'),
+                                    style: TextStyle(
+                                      color: p.textPrimary,
+                                      fontSize: 20,
+                                      fontWeight: FontWeight.w700,
+                                      letterSpacing: 2.0,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            IconButton(
+                              key: const Key('toggle_local_code_visibility'),
+                              tooltip: _showLocalCode ? '隐藏验证码' : '显示验证码',
+                              onPressed: () => setState(
+                                () => _showLocalCode = !_showLocalCode,
+                              ),
+                              icon: Icon(
+                                _showLocalCode
+                                    ? Icons.visibility_off_rounded
+                                    : Icons.visibility_rounded,
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: '复制验证码',
+                              onPressed: allow
+                                  ? () => _copyText(state.deviceCode, '验证码')
+                                  : null,
+                              icon: const Icon(Icons.copy_rounded, size: 19),
+                            ),
+                          ],
                         ),
-                      ),
                     ],
                   ),
                 ),
-                OutlinedButton.icon(
-                  onPressed: allow && state.ticket.isNotEmpty
-                      ? () => _copyText(state.ticket, '直连票据')
-                      : null,
-                  icon: const Icon(Icons.link_rounded, size: 16),
-                  label: const Text('复制票据'),
+                const SizedBox(height: 14),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: p.infoBg,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: p.infoBorder.withAlpha(140)),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.verified_user_outlined,
+                            size: 15,
+                            color: p.infoBorder,
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            state.authSummary.isNotEmpty
+                                ? state.authSummary
+                                : '验证码或弹窗确认',
+                            style: TextStyle(
+                              color: p.infoFg,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: allow && state.ticket.isNotEmpty
+                          ? () => _copyText(state.ticket, '直连票据')
+                          : null,
+                      icon: const Icon(Icons.link_rounded, size: 16),
+                      label: const Text('复制票据'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: allow ? () => widget.bridge.newTicket() : null,
+                      icon: const Icon(Icons.refresh_rounded, size: 16),
+                      label: const Text('刷新票据'),
+                    ),
+                  ],
                 ),
-                OutlinedButton.icon(
-                  onPressed: allow ? () => widget.bridge.newTicket() : null,
-                  icon: const Icon(Icons.refresh_rounded, size: 16),
-                  label: const Text('刷新票据'),
-                ),
+                if (!allow) ...[
+                  const SizedBox(height: 12),
+                  const YqStatusBanner(
+                    kind: YqNetworkStatusKind.info,
+                    message: '当前已关闭「允许远控」，外部设备无法发起协助连接。',
+                  ),
+                ],
               ],
             ),
-            if (!allow) ...[
-              const SizedBox(height: 12),
-              const YqStatusBanner(
-                kind: YqNetworkStatusKind.info,
-                message: '当前已关闭「允许远控」，外部设备无法发起协助连接。',
-              ),
-            ],
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }

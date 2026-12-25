@@ -49,6 +49,84 @@ enum YqTouchMode {
 
 enum YqTerminalPhase { closed, opening, open, exited, error }
 
+enum YqServicePhase {
+  notInstalled,
+  stopped,
+  starting,
+  running,
+  stopping,
+  unsupported,
+}
+
+class YqServiceState {
+  const YqServiceState({
+    this.supported = false,
+    this.installed = false,
+    this.running = false,
+    this.busy = false,
+    this.state = YqServicePhase.unsupported,
+    this.activeDesktop = '',
+    this.consoleSessionId = 0,
+    this.binaryFound = false,
+    this.statusMessage = '',
+    this.statusKind = YqNetworkStatusKind.none,
+  });
+
+  final bool supported;
+  final bool installed;
+  final bool running;
+  final bool busy;
+  final YqServicePhase state;
+  final String activeDesktop;
+  final int consoleSessionId;
+  final bool binaryFound;
+  final String statusMessage;
+  final YqNetworkStatusKind statusKind;
+
+  factory YqServiceState.fromJson(Map<String, dynamic> json) {
+    final supported = _asBool(json['supported']);
+    final statusMsg = _asString(json['statusMessage']);
+    return YqServiceState(
+      supported: supported,
+      installed: _asBool(json['installed']),
+      running: _asBool(json['running']),
+      busy: _asBool(json['busy']),
+      state: _parseServicePhase(json['state'], supported: supported),
+      activeDesktop: _asString(json['activeDesktop']),
+      consoleSessionId: _asInt(json['consoleSessionId']),
+      binaryFound: _asBool(json['binaryFound']),
+      statusMessage: statusMsg,
+      statusKind: _parseNetworkKind(json['statusKind'], statusMsg),
+    );
+  }
+
+  YqServiceState copyWith({
+    bool? supported,
+    bool? installed,
+    bool? running,
+    bool? busy,
+    YqServicePhase? state,
+    String? activeDesktop,
+    int? consoleSessionId,
+    bool? binaryFound,
+    String? statusMessage,
+    YqNetworkStatusKind? statusKind,
+  }) {
+    return YqServiceState(
+      supported: supported ?? this.supported,
+      installed: installed ?? this.installed,
+      running: running ?? this.running,
+      busy: busy ?? this.busy,
+      state: state ?? this.state,
+      activeDesktop: activeDesktop ?? this.activeDesktop,
+      consoleSessionId: consoleSessionId ?? this.consoleSessionId,
+      binaryFound: binaryFound ?? this.binaryFound,
+      statusMessage: statusMessage ?? this.statusMessage,
+      statusKind: statusKind ?? this.statusKind,
+    );
+  }
+}
+
 class YqTerminalState {
   const YqTerminalState({
     this.phase = YqTerminalPhase.closed,
@@ -834,6 +912,7 @@ class YqState {
     this.aliasStatus = '',
     this.overlayShow = true,
     this.security = const YqSecurityState(),
+    this.service = const YqServiceState(),
     this.devices = const [],
     this.recentDevices = const [],
     this.wolTargets = const [],
@@ -861,6 +940,7 @@ class YqState {
   final String aliasStatus;
   final bool overlayShow;
   final YqSecurityState security;
+  final YqServiceState service;
   final List<YqDeviceItem> devices;
   final List<YqRecentDevice> recentDevices;
   final List<YqWolTarget> wolTargets;
@@ -901,6 +981,7 @@ class YqState {
       aliasStatus: _asString(json['aliasStatus']),
       overlayShow: _asBool(json['overlayShow'], fallback: true),
       security: YqSecurityState.fromJson(_asMap(json['security'])),
+      service: YqServiceState.fromJson(_asMap(json['service'])),
       devices: _asList(json['devices'])
           .map((e) => YqDeviceItem.fromJson(_asMap(e)))
           .toList(growable: false),
@@ -938,6 +1019,7 @@ class YqState {
     String? aliasStatus,
     bool? overlayShow,
     YqSecurityState? security,
+    YqServiceState? service,
     List<YqDeviceItem>? devices,
     List<YqRecentDevice>? recentDevices,
     List<YqWolTarget>? wolTargets,
@@ -966,6 +1048,7 @@ class YqState {
       aliasStatus: aliasStatus ?? this.aliasStatus,
       overlayShow: overlayShow ?? this.overlayShow,
       security: security ?? this.security,
+      service: service ?? this.service,
       devices: devices ?? this.devices,
       recentDevices: recentDevices ?? this.recentDevices,
       wolTargets: wolTargets ?? this.wolTargets,
@@ -1161,6 +1244,27 @@ YqTerminalPhase _parseTerminalPhase(Object? raw) {
     case 'closed':
     default:
       return YqTerminalPhase.closed;
+  }
+}
+
+YqServicePhase _parseServicePhase(Object? raw, {bool supported = false}) {
+  switch (_asString(raw).toLowerCase().trim()) {
+    case 'not_installed':
+      return YqServicePhase.notInstalled;
+    case 'stopped':
+      return YqServicePhase.stopped;
+    case 'starting':
+      return YqServicePhase.starting;
+    case 'running':
+      return YqServicePhase.running;
+    case 'stopping':
+      return YqServicePhase.stopping;
+    case 'unsupported':
+      return YqServicePhase.unsupported;
+    default:
+      return supported
+          ? YqServicePhase.notInstalled
+          : YqServicePhase.unsupported;
   }
 }
 
