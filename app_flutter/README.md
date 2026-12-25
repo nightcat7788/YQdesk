@@ -11,14 +11,14 @@ app_flutter/
 ├── lib/
 │   ├── main.dart                         # 应用入口与窗口生命周期挂载
 │   └── src/
-│       ├── bridge/yq_ffi_bridge.dart     # dart:ffi 动态库绑定、状态轮询、MethodChannel 与无 DLL Mock 模式
+│       ├── bridge/yq_ffi_bridge.dart     # dart:ffi 动态库绑定、状态轮询、refreshLan 探测与无 DLL Mock 模式
 │       ├── input/scancode_map.dart       # Flutter PhysicalKeyboardKey -> PC AT Set-1 硬件扫描码映射
-│       ├── models/yq_state.dart          # 不可变状态模型（设备、安全、会话遥测、画质、隐私屏、文件传输）
+│       ├── models/yq_state.dart          # 不可变状态模型（设备、局域网设备、安全、会话遥测、画质、隐私屏、文件传输）
 │       ├── theme/yq_theme.dart           # 高对比浅色/深色双主题 Token、中文字体回退栈与等宽样式助手
 │       ├── screens/
 │       │   ├── home_shell.dart           # 响应式主框架（桌面侧边栏/移动端底栏 + 一键三态主题切换）
-│       │   ├── assist_screen.dart        # 远程协助页（宽屏双主卡等高对齐、智能粘贴拆分、响应式最近连接网格）
-│       │   ├── devices_screen.dart       # 我的设备页（全量在线/离线设备墙、双高频按钮 + 右上角「⋯」更多菜单）
+│       │   ├── assist_screen.dart        # 远程协助页（宽屏双主卡等高对齐、智能粘贴拆分、四态局域网发现与最近连接网格）
+│       │   ├── devices_screen.dart       # 我的设备页（全量在线/离线设备墙、局域网筛选合并、双高频按钮 +「⋯」更多菜单）
 │       │   ├── settings_screen.dart      # 二级设置页（本机信息 / 常规 / 安全未保存提示 / 网络注册反馈 / 关于）
 │       │   └── stream_screen.dart        # 远控串流画布（零拷贝 Texture、原生中文 IME、键鼠捕获、拖拽传文件）
 │       └── widgets/
@@ -27,14 +27,25 @@ app_flutter/
 │           ├── virtual_keybar.dart       # 底部可折叠锁定态修饰键条（Ctrl/Alt/Shift/Win/F1-F12/Mac映射/中文键盘）
 │           ├── terminal_panel.dart       # 双形态复用加密终端（免桌面全屏模式 + 会话内深色毛玻璃侧滑抽屉）
 │           ├── file_transfer_drawer.dart # 响应式侧滑双向文件管理器（本机/远端四态目录浏览 + 传输队列）
-│           ├── dialogs.dart              # 账号登录注册、被控授权、公钥告警、备注/密码连接与 WOL 绑定唤醒弹窗
+│           ├── dialogs.dart              # 账号登录注册、被控授权、公钥告警、备注/密码与局域网验证码直连、WOL 唤醒弹窗
 │           └── status_banner.dart        # 高对比状态横条、分段胶囊、桌面微光悬停容器 YqHoverCard 与卡片底座
 ├── windows/runner/
 │   ├── flutter_window.{h,cpp}            # 顶层全屏切换、WM_DROPFILES 原生文件拖放、失焦自动释放 ClipCursor
 │   └── yq_video_texture.{h,cpp}          # D3D11 DXGI 共享句柄外部纹理注册器、后台 STA IFileOpenDialog 选文件
 └── test/
-    └── widget_test.dart                  # 响应式布局、主题、智能粘贴、磁吸 HUD、窄屏零溢出、文件四态与游标解锁测试
+    ├── widget_test.dart                  # 响应式布局、主题、智能粘贴、磁吸 HUD、窄屏零溢出、文件四态与游标解锁测试
+    └── lan_discovery_test.dart           # 局域网四态发现、Mock 合并、验证码/同账号直连及 360x800 窄屏测试
 ```
+
+---
+
+## 双栈局域网自动发现与验证码直连
+
+无需配置目录服务器或登录账号，同局域网设备即可自动互发现并建立纯内网低延迟直连：
+
+- **双栈探测与安全防伪造**：Rust `yq-core` 并行结合 mDNS（`_yqdesk._udp.local.` TXT 携带 `id`/`name`/`plat`/`sid`）与 Ed25519 签名 UDP `48710` 广播探测/单播响应（128-bit 随机 `nonce` 防重放，以报文源 IP 锁定真实可达物理网卡）；受控侧仅在 `lan_discovery && allow_remote && !service_delegated` 时响应，主控侧每 8s 刷新、25s 自动淘汰离线节点。
+- **双入口与组件复用**：「远程协助」页提供四态局域网发现卡片（已关闭一键开启 / 扫描中 / 空态 / 1~3 列响应式网格）；「我的设备」页提供 `局域网 (N)` 筛选胶囊、`局域网` 徽章与等宽 IP，并与同账号/目录设备按 `endpointId`/`shortId` 原位无损合并。
+- **验证码与同账号免密直连**：点击局域网设备弹出原位扩展的 `YqPasswordConnectDialog(lanMode: true)`（默认明文展示验证码、支持回车提交，同账号互信设备额外提供「同账号免密直连」按钮），通过 `lan:<id_b64>` 经 `RelayOpt::Disabled` 0ms 直连；`refresh_lan` FFI 命令支持主动触发扫描（Mock 模式下注入确定性局域网测试设备）。
 
 ---
 
