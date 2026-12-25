@@ -53,6 +53,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late bool _authDual;
   late int _refreshMode;
   late bool _allowTerminal;
+  late bool _accountAutoTrust;
+  late bool _accountRequirePassword;
 
   @override
   void initState() {
@@ -80,6 +82,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _authDual = sec.authDual;
     _refreshMode = sec.refreshMode;
     _allowTerminal = sec.allowTerminal;
+    _accountAutoTrust = sec.accountAutoTrust;
+    _accountRequirePassword = sec.accountRequirePassword;
   }
 
   @override
@@ -100,6 +104,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       authDual: _authDual,
       refreshMode: _refreshMode,
       allowTerminal: _allowTerminal,
+      accountAutoTrust: _accountAutoTrust,
+      accountRequirePassword: _accountRequirePassword,
     );
     if (!mounted) return;
     ScaffoldMessenger.of(context)
@@ -439,6 +445,42 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return Column(
       children: [
         _buildServiceManagementCard(context, state.service),
+        const SizedBox(height: 16),
+        YqSectionCard(
+          key: const Key('security_account_trust_card'),
+          title: '同账号多设备互信',
+          subtitle: '配置登录同一账号并绑定本机后的 Ed25519 公钥免密直连与高敏设备密码二次校验策略',
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              YqCheckTile(
+                key: const Key('security_account_auto_trust'),
+                value: _accountAutoTrust,
+                title: '允许同账号绑定设备免密直连',
+                subtitle: '同账号下的已绑定设备发起远控时自动授信，无需每次输入验证码或弹窗同意',
+                onChanged: (v) {
+                  setState(() {
+                    _accountAutoTrust = v;
+                  });
+                  _saveSecurity();
+                },
+              ),
+              const SizedBox(height: 10),
+              YqCheckTile(
+                key: const Key('security_account_require_password'),
+                value: _accountRequirePassword,
+                title: '同账号连接仍要求验证本机固定访问密码',
+                subtitle: '适用于高敏感设备：开启后即使同账号设备也需通过「凭密码连接」输入本机固定密码',
+                onChanged: (v) {
+                  setState(() {
+                    _accountRequirePassword = v;
+                  });
+                  _saveSecurity();
+                },
+              ),
+            ],
+          ),
+        ),
         const SizedBox(height: 16),
         YqSectionCard(
           title: '远控认证策略',

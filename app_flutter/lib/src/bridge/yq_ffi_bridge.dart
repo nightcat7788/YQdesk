@@ -651,6 +651,8 @@ class YqFfiBridge extends ChangeNotifier {
     required bool authDual,
     required int refreshMode,
     bool? allowTerminal,
+    bool? accountAutoTrust,
+    bool? accountRequirePassword,
   }) => dispatch({
     'op': 'save_security',
     'authCode': authCode,
@@ -658,7 +660,52 @@ class YqFfiBridge extends ChangeNotifier {
     'authDual': authDual,
     'refreshMode': refreshMode,
     'allowTerminal': ?allowTerminal,
+    'accountAutoTrust': ?accountAutoTrust,
+    'accountRequirePassword': ?accountRequirePassword,
   });
+
+  // ---- Account & Multi-Device Binding commands ----
+
+  YqCommandResult accountRegister({
+    required String serverUrl,
+    String registrationCode = '',
+    required String username,
+    required String password,
+    bool bindThisDevice = true,
+  }) => dispatch({
+    'op': 'account_register',
+    'serverUrl': serverUrl,
+    'registrationCode': registrationCode,
+    'username': username,
+    'password': password,
+    'bindThisDevice': bindThisDevice,
+  });
+
+  YqCommandResult accountLogin({
+    required String serverUrl,
+    required String username,
+    required String password,
+    bool bindThisDevice = true,
+  }) => dispatch({
+    'op': 'account_login',
+    'serverUrl': serverUrl,
+    'username': username,
+    'password': password,
+    'bindThisDevice': bindThisDevice,
+  });
+
+  YqCommandResult accountLogout() => dispatch({'op': 'account_logout'});
+
+  YqCommandResult accountBindLocal() => dispatch({'op': 'account_bind_local'});
+
+  YqCommandResult accountUnbindLocal() =>
+      dispatch({'op': 'account_unbind_local'});
+
+  YqCommandResult accountUnbindDevice(String id) =>
+      dispatch({'op': 'account_unbind_device', 'id': id});
+
+  YqCommandResult accountRenameDevice(String id, String alias) =>
+      dispatch({'op': 'account_rename_device', 'id': id, 'alias': alias});
 
   String? generatePassword() {
     final res = dispatch({'op': 'generate_password'});
@@ -1222,6 +1269,12 @@ class YqFfiBridge extends ChangeNotifier {
         final allowTerminal = cmd.containsKey('allowTerminal')
             ? cmd['allowTerminal'] == true
             : _state.security.allowTerminal;
+        final accountAutoTrust = cmd.containsKey('accountAutoTrust')
+            ? cmd['accountAutoTrust'] == true
+            : _state.security.accountAutoTrust;
+        final accountRequirePassword = cmd.containsKey('accountRequirePassword')
+            ? cmd['accountRequirePassword'] == true
+            : _state.security.accountRequirePassword;
         final summary = authDual
             ? '验证码 + 弹窗双重验证'
             : (authCode && authPrompt)
@@ -1231,15 +1284,131 @@ class YqFfiBridge extends ChangeNotifier {
             : '仅弹窗手动同意';
         _state = _state.copyWith(
           authSummary: summary,
+          account: _state.account.copyWith(
+            autoTrustPeers: accountAutoTrust,
+            requirePassword: accountRequirePassword,
+          ),
           security: _state.security.copyWith(
             authCode: authCode,
             authPrompt: authPrompt,
             authDual: authDual,
             refreshMode: refreshMode,
             allowTerminal: allowTerminal,
+            accountAutoTrust: accountAutoTrust,
+            accountRequirePassword: accountRequirePassword,
           ),
         );
         return const YqCommandResult(ok: true, message: '安全策略已更新');
+
+      case 'account_register':
+      case 'account_login':
+        return _handleMockAccountAuth(
+          isRegister: op == 'account_register',
+          cmd: cmd,
+        );
+
+      case 'account_logout':
+        _state = _state.copyWith(
+          account: YqAccountState(
+            loggedIn: false,
+            username: '',
+            thisDeviceBound: false,
+            autoTrustPeers: _state.security.accountAutoTrust,
+            requirePassword: _state.security.accountRequirePassword,
+            peerCount: 0,
+            busy: false,
+            statusMessage: '已退出账号并撤销同账号免密互信',
+            statusKind: YqNetworkStatusKind.info,
+          ),
+        );
+        return const YqCommandResult(ok: true, message: '已退出登录');
+
+      case 'account_bind_local':
+        if (!_state.account.loggedIn) {
+          return const YqCommandResult(ok: false, message: '请先登录账号后再绑定本机');
+        }
+        final boundPeers = _state.devices.where((d) => d.accountBound).length;
+        _state = _state.copyWith(
+          account: _state.account.copyWith(
+            thisDeviceBound: true,
+            peerCount: boundPeers,
+            busy: false,
+            statusMessage: '本机已绑定至账号 ${_state.account.username}',
+            statusKind: YqNetworkStatusKind.ok,
+          ),
+        );
+        return const YqCommandResult(ok: true, message: '本机已绑定至当前账号');
+
+      case 'account_unbind_local':
+        if (!_state.account.loggedIn) {
+          return const YqCommandResult(ok: false, message: '当前尚未登录账号');
+        }
+        _state = _state.copyWith(
+          account: _state.account.copyWith(
+            thisDeviceBound: false,
+            peerCount: 0,
+            busy: false,
+            statusMessage: '已解绑本机并清空本地同账号免密互信列表',
+            statusKind: YqNetworkStatusKind.info,
+          ),
+        );
+        return const YqCommandResult(ok: true, message: '已解绑本机');
+
+      case 'account_unbind_device':
+        final id = (cmd['id'] ?? '').toString().trim();
+        if (id.isEmpty) {
+          return const YqCommandResult(ok: false, message: '设备 ID 不能为空');
+        }
+        final nextDevices = _state.devices
+            .where((d) => d.id != id)
+            .toList(growable: false);
+        final nextBoundCount = nextDevices.where((d) => d.accountBound).length;
+        _state = _state.copyWith(
+          devices: nextDevices,
+          account: _state.account.copyWith(
+            peerCount: nextBoundCount,
+            statusMessage: '已从账号移除设备 ${formatGroupedDeviceId(id)}',
+            statusKind: YqNetworkStatusKind.info,
+          ),
+        );
+        return const YqCommandResult(ok: true, message: '已从账号移除该设备');
+
+      case 'account_rename_device':
+        final id = (cmd['id'] ?? '').toString().trim();
+        final alias = (cmd['alias'] ?? '').toString().trim();
+        if (id.isEmpty) {
+          return const YqCommandResult(ok: false, message: '设备 ID 不能为空');
+        }
+        if (alias.length > 64) {
+          return const YqCommandResult(ok: false, message: '设备备注不能超过 64 个字符');
+        }
+        final updatedDevices = _state.devices
+            .map((d) {
+              if (d.id != id) return d;
+              final fallbackName = d.hostname.isNotEmpty ? d.hostname : d.name;
+              return d.copyWith(
+                alias: alias,
+                name: alias.isNotEmpty ? alias : fallbackName,
+              );
+            })
+            .toList(growable: false);
+        final updatedRecent = _state.recentDevices
+            .map((r) {
+              if (r.id != id) return r;
+              final match = updatedDevices.where((d) => d.id == id).firstOrNull;
+              return r.copyWith(name: match?.name ?? r.name);
+            })
+            .toList(growable: false);
+        final msg = alias.isNotEmpty ? '已更新云端设备备注：$alias' : '已恢复设备默认主机名';
+        _state = _state.copyWith(
+          devices: updatedDevices,
+          recentDevices: updatedRecent,
+          account: _state.account.copyWith(
+            statusMessage: msg,
+            statusKind: YqNetworkStatusKind.ok,
+          ),
+        );
+        return YqCommandResult(ok: true, message: msg);
 
       case 'generate_password':
         final pw = _randomCode(16);
@@ -2001,9 +2170,7 @@ class YqFfiBridge extends ChangeNotifier {
           enabled: true,
           activeConns: 0,
         );
-        _state = _state.copyWith(
-          portForwards: [..._state.portForwards, rule],
-        );
+        _state = _state.copyWith(portForwards: [..._state.portForwards, rule]);
         return const YqCommandResult(ok: true, message: '已添加端口映射规则');
 
       case 'port_forward_remove':
@@ -2144,14 +2311,122 @@ class YqFfiBridge extends ChangeNotifier {
         for (final step in found.steps) {
           sendKey(step.scancode, step.extended, step.down);
         }
-        return YqCommandResult(
-          ok: true,
-          message: '已回放快捷键宏「${found.name}」',
-        );
+        return YqCommandResult(ok: true, message: '已回放快捷键宏「${found.name}」');
 
       default:
         return YqCommandResult(ok: false, message: '未知指令：$op');
     }
+  }
+
+  YqCommandResult _handleMockAccountAuth({
+    required bool isRegister,
+    required Map<String, dynamic> cmd,
+  }) {
+    final serverUrl = (cmd['serverUrl'] ?? '').toString().trim();
+    final regCode = (cmd['registrationCode'] ?? '').toString().trim();
+    final username = (cmd['username'] ?? '').toString().trim();
+    final password = (cmd['password'] ?? '').toString();
+    final bindThisDevice = cmd['bindThisDevice'] != false;
+
+    final uri = Uri.tryParse(serverUrl);
+    final validUrl =
+        uri != null &&
+        (uri.scheme == 'http' || uri.scheme == 'https') &&
+        uri.host.isNotEmpty;
+    if (!validUrl) {
+      const msg = '请输入有效的目录服务器地址（需以 http:// 或 https:// 开头）';
+      _state = _state.copyWith(
+        account: _state.account.copyWith(
+          busy: false,
+          statusMessage: msg,
+          statusKind: YqNetworkStatusKind.error,
+        ),
+      );
+      return const YqCommandResult(ok: false, message: msg);
+    }
+    if (username.length < 3 ||
+        username.length > 64 ||
+        !RegExp(r'^[A-Za-z0-9_.\-@]+$').hasMatch(username)) {
+      const msg = '用户名需为 3~64 位字母、数字或 _.-@';
+      _state = _state.copyWith(
+        account: _state.account.copyWith(
+          busy: false,
+          statusMessage: msg,
+          statusKind: YqNetworkStatusKind.error,
+        ),
+      );
+      return const YqCommandResult(ok: false, message: msg);
+    }
+    if (password.length < 8 || password.length > 128) {
+      const msg = '密码长度需在 8~128 位之间';
+      _state = _state.copyWith(
+        account: _state.account.copyWith(
+          busy: false,
+          statusMessage: msg,
+          statusKind: YqNetworkStatusKind.error,
+        ),
+      );
+      return const YqCommandResult(ok: false, message: msg);
+    }
+    if (isRegister &&
+        (regCode.toLowerCase() == 'invalid' || regCode == '0000')) {
+      const msg = '服务器注册码无效或已过期';
+      _state = _state.copyWith(
+        account: _state.account.copyWith(
+          busy: false,
+          statusMessage: msg,
+          statusKind: YqNetworkStatusKind.error,
+        ),
+      );
+      return const YqCommandResult(ok: false, message: msg);
+    }
+    if (isRegister && username.toLowerCase() == 'taken') {
+      const msg = '该用户名已被注册';
+      _state = _state.copyWith(
+        account: _state.account.copyWith(
+          busy: false,
+          statusMessage: msg,
+          statusKind: YqNetworkStatusKind.error,
+        ),
+      );
+      return const YqCommandResult(ok: false, message: msg);
+    }
+    if (!isRegister && password == 'wrongpass') {
+      const msg = '用户名或密码错误';
+      _state = _state.copyWith(
+        account: _state.account.copyWith(
+          busy: false,
+          statusMessage: msg,
+          statusKind: YqNetworkStatusKind.error,
+        ),
+      );
+      return const YqCommandResult(ok: false, message: msg);
+    }
+
+    final boundPeers = _state.devices.where((d) => d.accountBound).length;
+    final okMsg = isRegister
+        ? (bindThisDevice ? '账号注册成功，已自动绑定本机' : '账号注册并登录成功')
+        : (bindThisDevice ? '登录成功，已自动绑定本机' : '账号登录成功');
+    _state = _state.copyWith(
+      serverUrl: serverUrl,
+      registrationCode: isRegister && regCode.isNotEmpty
+          ? regCode
+          : _state.registrationCode,
+      footerOnline: true,
+      footerStatus: '已连接目录服务器',
+      account: YqAccountState(
+        loggedIn: true,
+        username: username,
+        thisDeviceBound: bindThisDevice,
+        autoTrustPeers: _state.security.accountAutoTrust,
+        requirePassword: _state.security.accountRequirePassword,
+        peerCount: boundPeers,
+        busy: false,
+        statusMessage: okMsg,
+        statusKind: YqNetworkStatusKind.ok,
+      ),
+    );
+    return YqCommandResult(ok: true, message: okMsg);
   }
 
   YqCommandResult _handleMockServiceOp(String op) {

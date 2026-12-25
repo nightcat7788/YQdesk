@@ -308,12 +308,52 @@ class YqKeymapPreset {
       category: '射击',
       builtin: true,
       bindings: [
-        YqKeymapBinding(id: 'fps-wasd', label: 'WASD', kind: 'dpad', x: 0.16, y: 0.68, size: 108),
-        YqKeymapBinding(id: 'fps-shift', label: 'Shift 冲刺', scancode: 0x2A, x: 0.14, y: 0.42),
-        YqKeymapBinding(id: 'fps-r', label: 'R 换弹', scancode: 0x13, x: 0.72, y: 0.46),
-        YqKeymapBinding(id: 'fps-space', label: '空格 跳跃', scancode: 0x39, x: 0.84, y: 0.74),
-        YqKeymapBinding(id: 'fps-fire', label: '左键 开火', kind: 'mouse', mouseButton: 1, x: 0.84, y: 0.56, size: 64),
-        YqKeymapBinding(id: 'fps-aim', label: '右键 开镜', kind: 'mouse', mouseButton: 2, x: 0.72, y: 0.64),
+        YqKeymapBinding(
+          id: 'fps-wasd',
+          label: 'WASD',
+          kind: 'dpad',
+          x: 0.16,
+          y: 0.68,
+          size: 108,
+        ),
+        YqKeymapBinding(
+          id: 'fps-shift',
+          label: 'Shift 冲刺',
+          scancode: 0x2A,
+          x: 0.14,
+          y: 0.42,
+        ),
+        YqKeymapBinding(
+          id: 'fps-r',
+          label: 'R 换弹',
+          scancode: 0x13,
+          x: 0.72,
+          y: 0.46,
+        ),
+        YqKeymapBinding(
+          id: 'fps-space',
+          label: '空格 跳跃',
+          scancode: 0x39,
+          x: 0.84,
+          y: 0.74,
+        ),
+        YqKeymapBinding(
+          id: 'fps-fire',
+          label: '左键 开火',
+          kind: 'mouse',
+          mouseButton: 1,
+          x: 0.84,
+          y: 0.56,
+          size: 64,
+        ),
+        YqKeymapBinding(
+          id: 'fps-aim',
+          label: '右键 开镜',
+          kind: 'mouse',
+          mouseButton: 2,
+          x: 0.72,
+          y: 0.64,
+        ),
       ],
     ),
     YqKeymapPreset(
@@ -322,12 +362,50 @@ class YqKeymapPreset {
       category: 'MOBA',
       builtin: true,
       bindings: [
-        YqKeymapBinding(id: 'moba-wasd', label: '移动', kind: 'dpad', x: 0.16, y: 0.70, size: 108),
-        YqKeymapBinding(id: 'moba-q', label: 'Q 技能', scancode: 0x10, x: 0.66, y: 0.72),
-        YqKeymapBinding(id: 'moba-w', label: 'W 技能', scancode: 0x11, x: 0.74, y: 0.58),
-        YqKeymapBinding(id: 'moba-e', label: 'E 技能', scancode: 0x12, x: 0.85, y: 0.50),
-        YqKeymapBinding(id: 'moba-r', label: 'R 大招', scancode: 0x13, x: 0.86, y: 0.70, size: 60),
-        YqKeymapBinding(id: 'moba-b', label: 'B 回城', scancode: 0x30, x: 0.55, y: 0.78),
+        YqKeymapBinding(
+          id: 'moba-wasd',
+          label: '移动',
+          kind: 'dpad',
+          x: 0.16,
+          y: 0.70,
+          size: 108,
+        ),
+        YqKeymapBinding(
+          id: 'moba-q',
+          label: 'Q 技能',
+          scancode: 0x10,
+          x: 0.66,
+          y: 0.72,
+        ),
+        YqKeymapBinding(
+          id: 'moba-w',
+          label: 'W 技能',
+          scancode: 0x11,
+          x: 0.74,
+          y: 0.58,
+        ),
+        YqKeymapBinding(
+          id: 'moba-e',
+          label: 'E 技能',
+          scancode: 0x12,
+          x: 0.85,
+          y: 0.50,
+        ),
+        YqKeymapBinding(
+          id: 'moba-r',
+          label: 'R 大招',
+          scancode: 0x13,
+          x: 0.86,
+          y: 0.70,
+          size: 60,
+        ),
+        YqKeymapBinding(
+          id: 'moba-b',
+          label: 'B 回城',
+          scancode: 0x30,
+          x: 0.55,
+          y: 0.78,
+        ),
       ],
     ),
     YqKeymapPreset(
@@ -336,12 +414,50 @@ class YqKeymapPreset {
       category: '效率',
       builtin: true,
       bindings: [
-        YqKeymapBinding(id: 'off-esc', label: 'Esc', scancode: 0x01, x: 0.14, y: 0.28),
-        YqKeymapBinding(id: 'off-tab', label: 'Tab', scancode: 0x0F, x: 0.14, y: 0.44),
-        YqKeymapBinding(id: 'off-ctrl', label: 'Ctrl', scancode: 0x1D, x: 0.14, y: 0.60),
-        YqKeymapBinding(id: 'off-enter', label: 'Enter', scancode: 0x1C, x: 0.85, y: 0.62),
-        YqKeymapBinding(id: 'off-pgup', label: 'PgUp', scancode: 0x49, extended: true, x: 0.85, y: 0.34),
-        YqKeymapBinding(id: 'off-pgdn', label: 'PgDn', scancode: 0x51, extended: true, x: 0.85, y: 0.48),
+        YqKeymapBinding(
+          id: 'off-esc',
+          label: 'Esc',
+          scancode: 0x01,
+          x: 0.14,
+          y: 0.28,
+        ),
+        YqKeymapBinding(
+          id: 'off-tab',
+          label: 'Tab',
+          scancode: 0x0F,
+          x: 0.14,
+          y: 0.44,
+        ),
+        YqKeymapBinding(
+          id: 'off-ctrl',
+          label: 'Ctrl',
+          scancode: 0x1D,
+          x: 0.14,
+          y: 0.60,
+        ),
+        YqKeymapBinding(
+          id: 'off-enter',
+          label: 'Enter',
+          scancode: 0x1C,
+          x: 0.85,
+          y: 0.62,
+        ),
+        YqKeymapBinding(
+          id: 'off-pgup',
+          label: 'PgUp',
+          scancode: 0x49,
+          extended: true,
+          x: 0.85,
+          y: 0.34,
+        ),
+        YqKeymapBinding(
+          id: 'off-pgdn',
+          label: 'PgDn',
+          scancode: 0x51,
+          extended: true,
+          x: 0.85,
+          y: 0.48,
+        ),
       ],
     ),
   ];
@@ -833,6 +949,69 @@ class YqTrustedDevice {
   }
 }
 
+class YqAccountState {
+  const YqAccountState({
+    this.loggedIn = false,
+    this.username = '',
+    this.thisDeviceBound = false,
+    this.autoTrustPeers = true,
+    this.requirePassword = false,
+    this.peerCount = 0,
+    this.busy = false,
+    this.statusMessage = '',
+    this.statusKind = YqNetworkStatusKind.none,
+  });
+
+  final bool loggedIn;
+  final String username;
+  final bool thisDeviceBound;
+  final bool autoTrustPeers;
+  final bool requirePassword;
+  final int peerCount;
+  final bool busy;
+  final String statusMessage;
+  final YqNetworkStatusKind statusKind;
+
+  factory YqAccountState.fromJson(Map<String, dynamic> json) {
+    final statusMsg = _asString(json['statusMessage']);
+    return YqAccountState(
+      loggedIn: _asBool(json['loggedIn']),
+      username: _asString(json['username']),
+      thisDeviceBound: _asBool(json['thisDeviceBound']),
+      autoTrustPeers: _asBool(json['autoTrustPeers'], fallback: true),
+      requirePassword: _asBool(json['requirePassword'], fallback: false),
+      peerCount: _asInt(json['peerCount']),
+      busy: _asBool(json['busy']),
+      statusMessage: statusMsg,
+      statusKind: _parseNetworkKind(json['statusKind'], statusMsg),
+    );
+  }
+
+  YqAccountState copyWith({
+    bool? loggedIn,
+    String? username,
+    bool? thisDeviceBound,
+    bool? autoTrustPeers,
+    bool? requirePassword,
+    int? peerCount,
+    bool? busy,
+    String? statusMessage,
+    YqNetworkStatusKind? statusKind,
+  }) {
+    return YqAccountState(
+      loggedIn: loggedIn ?? this.loggedIn,
+      username: username ?? this.username,
+      thisDeviceBound: thisDeviceBound ?? this.thisDeviceBound,
+      autoTrustPeers: autoTrustPeers ?? this.autoTrustPeers,
+      requirePassword: requirePassword ?? this.requirePassword,
+      peerCount: peerCount ?? this.peerCount,
+      busy: busy ?? this.busy,
+      statusMessage: statusMessage ?? this.statusMessage,
+      statusKind: statusKind ?? this.statusKind,
+    );
+  }
+}
+
 class YqSecurityState {
   const YqSecurityState({
     this.authCode = true,
@@ -840,6 +1019,8 @@ class YqSecurityState {
     this.authDual = false,
     this.refreshMode = 0,
     this.allowTerminal = true,
+    this.accountAutoTrust = true,
+    this.accountRequirePassword = false,
     this.passwordStatus = '',
     this.trustedDevices = const [],
   });
@@ -849,6 +1030,8 @@ class YqSecurityState {
   final bool authDual;
   final int refreshMode;
   final bool allowTerminal;
+  final bool accountAutoTrust;
+  final bool accountRequirePassword;
   final String passwordStatus;
   final List<YqTrustedDevice> trustedDevices;
 
@@ -859,6 +1042,11 @@ class YqSecurityState {
       authDual: _asBool(json['authDual'], fallback: false),
       refreshMode: _asInt(json['refreshMode']).clamp(0, 2),
       allowTerminal: _asBool(json['allowTerminal'], fallback: true),
+      accountAutoTrust: _asBool(json['accountAutoTrust'], fallback: true),
+      accountRequirePassword: _asBool(
+        json['accountRequirePassword'],
+        fallback: false,
+      ),
       passwordStatus: _asString(json['passwordStatus']),
       trustedDevices: _asList(json['trustedDevices'])
           .map((e) => YqTrustedDevice.fromJson(_asMap(e)))
@@ -872,6 +1060,8 @@ class YqSecurityState {
     bool? authDual,
     int? refreshMode,
     bool? allowTerminal,
+    bool? accountAutoTrust,
+    bool? accountRequirePassword,
     String? passwordStatus,
     List<YqTrustedDevice>? trustedDevices,
   }) {
@@ -881,6 +1071,9 @@ class YqSecurityState {
       authDual: authDual ?? this.authDual,
       refreshMode: refreshMode ?? this.refreshMode,
       allowTerminal: allowTerminal ?? this.allowTerminal,
+      accountAutoTrust: accountAutoTrust ?? this.accountAutoTrust,
+      accountRequirePassword:
+          accountRequirePassword ?? this.accountRequirePassword,
       passwordStatus: passwordStatus ?? this.passwordStatus,
       trustedDevices: trustedDevices ?? this.trustedDevices,
     );
@@ -896,6 +1089,10 @@ class YqDeviceItem {
     required this.controlled,
     this.mac = '',
     this.broadcast = '',
+    this.alias = '',
+    this.hostname = '',
+    this.accountBound = false,
+    this.lastSeenUnixMs = 0,
   });
 
   final String id;
@@ -905,6 +1102,10 @@ class YqDeviceItem {
   final bool controlled;
   final String mac;
   final String broadcast;
+  final String alias;
+  final String hostname;
+  final bool accountBound;
+  final int lastSeenUnixMs;
 
   factory YqDeviceItem.fromJson(Map<String, dynamic> json) {
     return YqDeviceItem(
@@ -915,6 +1116,10 @@ class YqDeviceItem {
       controlled: _asBool(json['controlled']),
       mac: _asString(json['mac']),
       broadcast: _asString(json['broadcast']),
+      alias: _asString(json['alias']),
+      hostname: _asString(json['hostname']),
+      accountBound: _asBool(json['accountBound']),
+      lastSeenUnixMs: _asInt(json['lastSeenUnixMs']),
     );
   }
 
@@ -925,6 +1130,10 @@ class YqDeviceItem {
     bool? controlled,
     String? mac,
     String? broadcast,
+    String? alias,
+    String? hostname,
+    bool? accountBound,
+    int? lastSeenUnixMs,
   }) {
     return YqDeviceItem(
       id: id,
@@ -934,6 +1143,10 @@ class YqDeviceItem {
       controlled: controlled ?? this.controlled,
       mac: mac ?? this.mac,
       broadcast: broadcast ?? this.broadcast,
+      alias: alias ?? this.alias,
+      hostname: hostname ?? this.hostname,
+      accountBound: accountBound ?? this.accountBound,
+      lastSeenUnixMs: lastSeenUnixMs ?? this.lastSeenUnixMs,
     );
   }
 }
@@ -1321,6 +1534,7 @@ class YqState {
     this.machineAlias = '',
     this.aliasStatus = '',
     this.overlayShow = true,
+    this.account = const YqAccountState(),
     this.security = const YqSecurityState(),
     this.service = const YqServiceState(),
     this.devices = const [],
@@ -1353,6 +1567,7 @@ class YqState {
   final String machineAlias;
   final String aliasStatus;
   final bool overlayShow;
+  final YqAccountState account;
   final YqSecurityState security;
   final YqServiceState service;
   final List<YqDeviceItem> devices;
@@ -1398,6 +1613,7 @@ class YqState {
       machineAlias: _asString(json['machineAlias']),
       aliasStatus: _asString(json['aliasStatus']),
       overlayShow: _asBool(json['overlayShow'], fallback: true),
+      account: YqAccountState.fromJson(_asMap(json['account'])),
       security: YqSecurityState.fromJson(_asMap(json['security'])),
       service: YqServiceState.fromJson(_asMap(json['service'])),
       devices: _asList(json['devices'])
@@ -1446,6 +1662,7 @@ class YqState {
     String? machineAlias,
     String? aliasStatus,
     bool? overlayShow,
+    YqAccountState? account,
     YqSecurityState? security,
     YqServiceState? service,
     List<YqDeviceItem>? devices,
@@ -1479,6 +1696,7 @@ class YqState {
       machineAlias: machineAlias ?? this.machineAlias,
       aliasStatus: aliasStatus ?? this.aliasStatus,
       overlayShow: overlayShow ?? this.overlayShow,
+      account: account ?? this.account,
       security: security ?? this.security,
       service: service ?? this.service,
       devices: devices ?? this.devices,

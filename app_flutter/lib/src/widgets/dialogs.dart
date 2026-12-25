@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../bridge/yq_ffi_bridge.dart';
 import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
 import 'status_banner.dart';
@@ -588,6 +589,665 @@ class _YqWolBindDialogState extends State<YqWolBindDialog> {
           key: const Key('wol_bind_save_btn'),
           onPressed: _save,
           child: const Text('保存绑定'),
+        ),
+      ],
+    );
+  }
+}
+
+/// Modal dialog for logging in or registering a YQdesk account and optionally
+/// binding this device to the account.
+class YqAccountAuthDialog extends StatefulWidget {
+  const YqAccountAuthDialog({
+    super.key,
+    required this.bridge,
+    this.initialRegisterMode = false,
+  });
+
+  final YqFfiBridge bridge;
+  final bool initialRegisterMode;
+
+  @override
+  State<YqAccountAuthDialog> createState() => _YqAccountAuthDialogState();
+}
+
+class _YqAccountAuthDialogState extends State<YqAccountAuthDialog> {
+  late bool _isRegister;
+  late final TextEditingController _serverUrlController;
+  late final TextEditingController _regCodeController;
+  final TextEditingController _usernameController = TextEditingController();
+  final TextEditingController _passwordController = TextEditingController();
+  final TextEditingController _confirmPasswordController =
+      TextEditingController();
+
+  bool _showRegCode = false;
+  bool _showPassword = false;
+  bool _bindThisDevice = true;
+  bool _submitted = false;
+  bool _closed = false;
+  String _errorMessage = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _isRegister = widget.initialRegisterMode;
+    final st = widget.bridge.state;
+    _serverUrlController = TextEditingController(text: st.serverUrl);
+    _regCodeController = TextEditingController(text: st.registrationCode);
+    widget.bridge.addListener(_onBridgeChanged);
+  }
+
+  @override
+  void dispose() {
+    widget.bridge.removeListener(_onBridgeChanged);
+    _serverUrlController.dispose();
+    _regCodeController.dispose();
+    _usernameController.dispose();
+    _passwordController.dispose();
+    _confirmPasswordController.dispose();
+    super.dispose();
+  }
+
+  void _onBridgeChanged() {
+    if (!mounted || _closed) return;
+    final acct = widget.bridge.state.account;
+    if (_submitted && !acct.busy) {
+      if (acct.loggedIn) {
+        _closed = true;
+        final msg = acct.statusMessage;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            Navigator.of(context).pop(YqCommandResult(ok: true, message: msg));
+          }
+        });
+        return;
+      }
+      if (acct.statusKind == YqNetworkStatusKind.error &&
+          acct.statusMessage.isNotEmpty) {
+        setState(() {
+          _submitted = false;
+          _errorMessage = acct.statusMessage;
+        });
+        return;
+      }
+    }
+    setState(() {});
+  }
+
+  void _clearError() {
+    if (_errorMessage.isNotEmpty) {
+      setState(() => _errorMessage = '');
+    }
+  }
+
+  void _submit() {
+    final isBusy = _submitted || widget.bridge.state.account.busy;
+    if (isBusy) return;
+
+    final serverUrl = _serverUrlController.text.trim();
+    final regCode = _regCodeController.text.trim();
+    final username = _usernameController.text.trim();
+    final password = _passwordController.text;
+    final confirmPassword = _confirmPasswordController.text;
+
+    final uri = Uri.tryParse(serverUrl);
+    final validUrl =
+        uri != null &&
+        (uri.scheme == 'http' || uri.scheme == 'https') &&
+        uri.host.isNotEmpty;
+    if (!validUrl) {
+      setState(() {
+        _errorMessage = '请输入有效的目录服务器地址（需以 http:// 或 https:// 开头）';
+      });
+      return;
+    }
+    if (username.length < 3 ||
+        username.length > 64 ||
+        !RegExp(r'^[A-Za-z0-9_.\-@]+$').hasMatch(username)) {
+      setState(() {
+        _errorMessage = '用户名需为 3~64 位字母、数字或 _.-@';
+      });
+      return;
+    }
+    if (password.length < 8 || password.length > 128) {
+      setState(() {
+        _errorMessage = '密码长度需在 8~128 位之间';
+      });
+      return;
+    }
+    if (_isRegister && password != confirmPassword) {
+      setState(() {
+        _errorMessage = '两次输入的密码不一致，请重新核对';
+      });
+      return;
+    }
+
+    setState(() {
+      _errorMessage = '';
+      _submitted = true;
+    });
+
+    final res = _isRegister
+        ? widget.bridge.accountRegister(
+            serverUrl: serverUrl,
+            registrationCode: regCode,
+            username: username,
+            password: password,
+            bindThisDevice: _bindThisDevice,
+          )
+        : widget.bridge.accountLogin(
+            serverUrl: serverUrl,
+            username: username,
+            password: password,
+            bindThisDevice: _bindThisDevice,
+          );
+
+    if (!mounted || _closed) return;
+    if (!res.ok) {
+      setState(() {
+        _submitted = false;
+        _errorMessage = res.message.isNotEmpty
+            ? res.message
+            : (_isRegister ? '注册失败，请检查服务器地址、注册码与账号信息' : '登录失败，请检查用户名与密码');
+      });
+      return;
+    }
+
+    final acct = widget.bridge.state.account;
+    if (acct.loggedIn && !acct.busy) {
+      _closed = true;
+      Navigator.of(context).pop(res);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = YqTheme.paletteOf(context);
+    final acct = widget.bridge.state.account;
+    final isBusy = _submitted || acct.busy;
+
+    return AlertDialog(
+      key: const Key('account_auth_dialog'),
+      insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+      title: Row(
+        children: [
+          Container(
+            width: 34,
+            height: 34,
+            decoration: BoxDecoration(
+              gradient: YqTheme.uuAccentGradient,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: const Icon(
+              Icons.account_circle_rounded,
+              color: Colors.white,
+              size: 20,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              _isRegister ? '注册 YQdesk 账号' : '登录 YQdesk 账号',
+              style: const TextStyle(
+                fontSize: 16.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+        ],
+      ),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 440),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              YqSegmentedPills<bool>(
+                key: const Key('account_auth_mode_toggle'),
+                expand: true,
+                value: _isRegister,
+                onChanged: (v) {
+                  if (isBusy) return;
+                  setState(() {
+                    _isRegister = v;
+                    _errorMessage = '';
+                  });
+                },
+                options: const [
+                  YqPillOption(
+                    value: false,
+                    label: '登录账号',
+                    icon: Icons.login_rounded,
+                  ),
+                  YqPillOption(
+                    value: true,
+                    label: '注册账号',
+                    icon: Icons.person_add_alt_1_rounded,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                key: const Key('account_server_url_field'),
+                controller: _serverUrlController,
+                enabled: !isBusy,
+                onChanged: (_) => _clearError(),
+                decoration: const InputDecoration(
+                  labelText: '目录服务器地址',
+                  hintText: 'https://dir.example.com:8443',
+                  prefixIcon: Icon(Icons.cloud_outlined, size: 19),
+                ),
+              ),
+              if (_isRegister) ...[
+                const SizedBox(height: 12),
+                TextField(
+                  key: const Key('account_reg_code_field'),
+                  controller: _regCodeController,
+                  enabled: !isBusy,
+                  obscureText: !_showRegCode,
+                  onChanged: (_) => _clearError(),
+                  decoration: InputDecoration(
+                    labelText: '服务器注册码（如服务端启用）',
+                    hintText: '团队或私有部署注册码，无要求可留空',
+                    prefixIcon: const Icon(Icons.key_rounded, size: 19),
+                    suffixIcon: IconButton(
+                      tooltip: _showRegCode ? '隐藏注册码' : '显示注册码',
+                      onPressed: () =>
+                          setState(() => _showRegCode = !_showRegCode),
+                      icon: Icon(
+                        _showRegCode
+                            ? Icons.visibility_off_rounded
+                            : Icons.visibility_rounded,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 12),
+              TextField(
+                key: const Key('account_username_field'),
+                controller: _usernameController,
+                enabled: !isBusy,
+                onChanged: (_) => _clearError(),
+                decoration: const InputDecoration(
+                  labelText: '用户名',
+                  hintText: '3~64 位字母、数字或 _.-@',
+                  prefixIcon: Icon(Icons.person_outline_rounded, size: 19),
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                key: const Key('account_password_field'),
+                controller: _passwordController,
+                enabled: !isBusy,
+                obscureText: !_showPassword,
+                onChanged: (_) => _clearError(),
+                onSubmitted: (_) {
+                  if (!_isRegister) _submit();
+                },
+                decoration: InputDecoration(
+                  labelText: '密码',
+                  hintText: '至少 8 位字符',
+                  prefixIcon: const Icon(Icons.lock_outline_rounded, size: 19),
+                  suffixIcon: IconButton(
+                    key: const Key('account_password_toggle'),
+                    tooltip: _showPassword ? '隐藏密码' : '显示密码',
+                    onPressed: () =>
+                        setState(() => _showPassword = !_showPassword),
+                    icon: Icon(
+                      _showPassword
+                          ? Icons.visibility_off_rounded
+                          : Icons.visibility_rounded,
+                    ),
+                  ),
+                ),
+              ),
+              if (_isRegister) ...[
+                const SizedBox(height: 12),
+                TextField(
+                  key: const Key('account_confirm_password_field'),
+                  controller: _confirmPasswordController,
+                  enabled: !isBusy,
+                  obscureText: !_showPassword,
+                  onChanged: (_) => _clearError(),
+                  onSubmitted: (_) => _submit(),
+                  decoration: const InputDecoration(
+                    labelText: '确认密码',
+                    hintText: '再次输入密码以确认',
+                    prefixIcon: Icon(Icons.verified_user_outlined, size: 19),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 12),
+              YqCheckTile(
+                key: const Key('account_bind_this_device_check'),
+                value: _bindThisDevice,
+                title: '登录后自动将本机绑定至该账号',
+                subtitle: '绑定后可在其他同账号设备上免密一键直连本机',
+                onChanged: (v) {
+                  if (isBusy) return;
+                  setState(() => _bindThisDevice = v);
+                },
+              ),
+              if (_errorMessage.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                YqStatusBanner(
+                  key: const Key('account_auth_error_banner'),
+                  kind: YqNetworkStatusKind.error,
+                  message: _errorMessage,
+                ),
+              ] else if (isBusy) ...[
+                const SizedBox(height: 12),
+                YqStatusBanner(
+                  kind: YqNetworkStatusKind.info,
+                  message: acct.statusMessage.isNotEmpty
+                      ? acct.statusMessage
+                      : (_isRegister ? '正在提交注册并连接目录服务器...' : '正在验证账号并同步设备...'),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        OutlinedButton(
+          onPressed: isBusy ? null : () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('account_auth_submit_btn'),
+          onPressed: isBusy ? null : _submit,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (isBusy) ...[
+                SizedBox(
+                  width: 15,
+                  height: 15,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: p.textMuted,
+                  ),
+                ),
+                const SizedBox(width: 8),
+              ],
+              Text(_isRegister ? '注册并登录' : '登录'),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Modal dialog for updating or clearing a cloud-synced device remark/alias.
+class YqDeviceRenameDialog extends StatefulWidget {
+  const YqDeviceRenameDialog({
+    super.key,
+    required this.device,
+    required this.onRename,
+  });
+
+  final YqDeviceItem device;
+  final YqCommandResult Function(String alias) onRename;
+
+  @override
+  State<YqDeviceRenameDialog> createState() => _YqDeviceRenameDialogState();
+}
+
+class _YqDeviceRenameDialogState extends State<YqDeviceRenameDialog> {
+  late final TextEditingController _aliasController;
+  String _errorMessage = '';
+
+  @override
+  void initState() {
+    super.initState();
+    final initial = widget.device.alias.isNotEmpty
+        ? widget.device.alias
+        : widget.device.name;
+    _aliasController = TextEditingController(text: initial);
+  }
+
+  @override
+  void dispose() {
+    _aliasController.dispose();
+    super.dispose();
+  }
+
+  void _submit(String alias) {
+    if (alias.length > 64) {
+      setState(() => _errorMessage = '设备备注不能超过 64 个字符');
+      return;
+    }
+    final res = widget.onRename(alias);
+    if (res.ok) {
+      Navigator.of(context).pop(res);
+    } else {
+      setState(() {
+        _errorMessage = res.message.isNotEmpty ? res.message : '保存设备备注失败';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = YqTheme.paletteOf(context);
+    final rawHostname = widget.device.hostname.trim();
+    return AlertDialog(
+      key: const Key('device_rename_dialog'),
+      insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+      title: Text(
+        '修改设备备注 · ${formatGroupedDeviceId(widget.device.id)}',
+        style: const TextStyle(fontSize: 16.5, fontWeight: FontWeight.w700),
+      ),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 420),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                '云端备注会同步到同一账号下的所有控制端设备，留空或点击「恢复默认主机名」将还原为设备原始名称。',
+                style: TextStyle(
+                  color: p.textSecondary,
+                  fontSize: 13,
+                  height: 1.45,
+                ),
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                key: const Key('device_rename_field'),
+                controller: _aliasController,
+                onChanged: (_) {
+                  if (_errorMessage.isNotEmpty) {
+                    setState(() => _errorMessage = '');
+                  }
+                },
+                onSubmitted: (v) => _submit(v.trim()),
+                decoration: const InputDecoration(
+                  labelText: '设备云端备注',
+                  hintText: '例如：家里主力台式机',
+                  prefixIcon: Icon(Icons.edit_outlined, size: 19),
+                ),
+              ),
+              if (rawHostname.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Text(
+                  '原始主机名：$rawHostname',
+                  style: TextStyle(color: p.textMuted, fontSize: 12),
+                ),
+              ],
+              if (_errorMessage.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                YqStatusBanner(
+                  kind: YqNetworkStatusKind.error,
+                  message: _errorMessage,
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          key: const Key('device_rename_reset_btn'),
+          onPressed: () => _submit(''),
+          child: const Text('恢复默认主机名'),
+        ),
+        OutlinedButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('device_rename_save_btn'),
+          onPressed: () => _submit(_aliasController.text.trim()),
+          child: const Text('保存备注'),
+        ),
+      ],
+    );
+  }
+}
+
+/// Compact modal dialog to enter a remote access password or verification code
+/// when connecting to a device that requires explicit password verification.
+class YqPasswordConnectDialog extends StatefulWidget {
+  const YqPasswordConnectDialog({
+    super.key,
+    required this.device,
+    required this.onConnect,
+  });
+
+  final YqDeviceItem device;
+  final YqCommandResult Function(String code, String permission) onConnect;
+
+  @override
+  State<YqPasswordConnectDialog> createState() =>
+      _YqPasswordConnectDialogState();
+}
+
+class _YqPasswordConnectDialogState extends State<YqPasswordConnectDialog> {
+  final TextEditingController _codeController = TextEditingController();
+  String _permission = 'control';
+  bool _showCode = false;
+  String _errorMessage = '';
+
+  @override
+  void dispose() {
+    _codeController.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final code = _codeController.text.trim();
+    if (code.isEmpty) {
+      setState(() => _errorMessage = '请输入远端设备的固定访问密码或临时验证码');
+      return;
+    }
+    final res = widget.onConnect(code, _permission);
+    if (res.ok) {
+      Navigator.of(context).pop(res);
+    } else {
+      setState(() {
+        _errorMessage = res.message.isNotEmpty ? res.message : '发起密码连接失败';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = YqTheme.paletteOf(context);
+    final label = widget.device.name.isNotEmpty
+        ? widget.device.name
+        : formatGroupedDeviceId(widget.device.id);
+    return AlertDialog(
+      key: const Key('password_connect_dialog'),
+      insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+      title: Text(
+        '凭密码连接 · $label',
+        style: const TextStyle(fontSize: 16.5, fontWeight: FontWeight.w700),
+      ),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 400),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                '设备 ID：${formatGroupedDeviceId(widget.device.id)}。适用于开启了「同账号连接仍需固定密码」的高敏感受控主机。',
+                style: TextStyle(
+                  color: p.textSecondary,
+                  fontSize: 13,
+                  height: 1.45,
+                ),
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                key: const Key('password_connect_code_field'),
+                controller: _codeController,
+                obscureText: !_showCode,
+                onChanged: (_) {
+                  if (_errorMessage.isNotEmpty) {
+                    setState(() => _errorMessage = '');
+                  }
+                },
+                onSubmitted: (_) => _submit(),
+                decoration: InputDecoration(
+                  labelText: '访问密码 / 验证码',
+                  hintText: '输入远端固定密码或临时验证码',
+                  prefixIcon: const Icon(Icons.password_rounded, size: 19),
+                  suffixIcon: IconButton(
+                    tooltip: _showCode ? '隐藏密码' : '显示密码',
+                    onPressed: () => setState(() => _showCode = !_showCode),
+                    icon: Icon(
+                      _showCode
+                          ? Icons.visibility_off_rounded
+                          : Icons.visibility_rounded,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              YqSegmentedPills<String>(
+                expand: true,
+                value: _permission,
+                onChanged: (v) => setState(() => _permission = v),
+                options: const [
+                  YqPillOption(
+                    value: 'control',
+                    label: '控制桌面',
+                    icon: Icons.mouse_rounded,
+                  ),
+                  YqPillOption(
+                    value: 'view',
+                    label: '仅观看',
+                    icon: Icons.visibility_outlined,
+                  ),
+                ],
+              ),
+              if (_errorMessage.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                YqStatusBanner(
+                  kind: YqNetworkStatusKind.error,
+                  message: _errorMessage,
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        OutlinedButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton.icon(
+          key: const Key('password_connect_submit_btn'),
+          onPressed: _submit,
+          icon: const Icon(Icons.bolt_rounded, size: 17),
+          label: const Text('立即连接'),
         ),
       ],
     );

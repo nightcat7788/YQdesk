@@ -1,7 +1,9 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../bridge/yq_ffi_bridge.dart';
+import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
+import '../widgets/dialogs.dart';
 import 'assist_screen.dart';
 import 'devices_screen.dart';
 import 'settings_screen.dart';
@@ -43,6 +45,17 @@ class _HomeShellState extends State<HomeShell> {
     });
   }
 
+  Future<void> _handleAccountAction() async {
+    if (widget.bridge.state.account.loggedIn) {
+      setState(() => _currentTab = YqNavTab.devices);
+      return;
+    }
+    await showDialog<YqCommandResult>(
+      context: context,
+      builder: (_) => YqAccountAuthDialog(bridge: widget.bridge),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = widget.bridge.state;
@@ -76,9 +89,11 @@ class _HomeShellState extends State<HomeShell> {
             _DesktopSidebar(
               key: const Key('desktop_sidebar'),
               currentTab: _currentTab,
+              account: state.account,
               footerOnline: state.footerOnline,
               footerStatus: state.footerStatus,
               onSelectTab: (tab) => setState(() => _currentTab = tab),
+              onAccountTap: _handleAccountAction,
             ),
             VerticalDivider(width: 1, thickness: 1, color: p.border),
             Expanded(
@@ -131,9 +146,17 @@ class _HomeShellState extends State<HomeShell> {
         ),
         actions: [
           Padding(
-            padding: const EdgeInsets.only(right: 12),
+            padding: const EdgeInsets.only(right: 6),
+            child: _MobileAccountActionButton(
+              key: const Key('account_mobile_action'),
+              account: state.account,
+              onTap: _handleAccountAction,
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.only(right: 10),
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 185),
+              constraints: const BoxConstraints(maxWidth: 126),
               child: _FooterStatusPill(
                 online: state.footerOnline,
                 label: state.footerStatus.isNotEmpty
@@ -170,15 +193,19 @@ class _DesktopSidebar extends StatelessWidget {
   const _DesktopSidebar({
     super.key,
     required this.currentTab,
+    required this.account,
     required this.footerOnline,
     required this.footerStatus,
     required this.onSelectTab,
+    required this.onAccountTap,
   });
 
   final YqNavTab currentTab;
+  final YqAccountState account;
   final bool footerOnline;
   final String footerStatus;
   final ValueChanged<YqNavTab> onSelectTab;
+  final VoidCallback onAccountTap;
 
   @override
   Widget build(BuildContext context) {
@@ -342,6 +369,12 @@ class _DesktopSidebar extends StatelessWidget {
             );
           }),
           const Spacer(),
+          _AccountSidebarCard(
+            key: const Key('account_sidebar_card'),
+            account: account,
+            onTap: onAccountTap,
+          ),
+          const SizedBox(height: 10),
           _FooterStatusPill(
             online: footerOnline,
             label: footerStatus.isNotEmpty
@@ -350,6 +383,240 @@ class _DesktopSidebar extends StatelessWidget {
             fullWidth: true,
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _AccountSidebarCard extends StatelessWidget {
+  const _AccountSidebarCard({
+    super.key,
+    required this.account,
+    required this.onTap,
+  });
+
+  final YqAccountState account;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = YqTheme.paletteOf(context);
+    final initial = account.username.trim().isNotEmpty
+        ? account.username.trim().substring(0, 1).toUpperCase()
+        : 'U';
+
+    return Material(
+      color: account.loggedIn ? p.navActiveBg : p.cardSubtleBg,
+      borderRadius: BorderRadius.circular(11),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(11),
+        onTap: onTap,
+        child: Container(
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(11),
+            border: Border.all(
+              color: account.loggedIn
+                  ? p.navActiveBorder.withAlpha(170)
+                  : p.border,
+              width: 1.2,
+            ),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 32,
+                height: 32,
+                decoration: BoxDecoration(
+                  gradient: account.loggedIn ? YqTheme.uuAccentGradient : null,
+                  color: account.loggedIn ? null : p.cardBg,
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                    color: account.loggedIn
+                        ? p.navActiveBorder
+                        : p.borderStrong,
+                  ),
+                ),
+                alignment: Alignment.center,
+                child: account.loggedIn
+                    ? Text(
+                        initial,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      )
+                    : Icon(
+                        Icons.person_outline_rounded,
+                        size: 18,
+                        color: p.textSecondary,
+                      ),
+              ),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      account.loggedIn ? account.username : '登录 / 注册账号',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: p.textPrimary,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Row(
+                      children: [
+                        if (account.loggedIn) ...[
+                          Container(
+                            width: 7,
+                            height: 7,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: account.thisDeviceBound
+                                  ? const Color(0xFF16A34A)
+                                  : const Color(0xFFF59E0B),
+                            ),
+                          ),
+                          const SizedBox(width: 5),
+                        ],
+                        Expanded(
+                          child: Text(
+                            account.loggedIn
+                                ? (account.thisDeviceBound ? '已绑定' : '未绑定')
+                                : '多设备同步 · 免密直连',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: account.loggedIn
+                                  ? (account.thisDeviceBound
+                                        ? p.okFg
+                                        : p.warnFg)
+                                  : p.textMuted,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              Icon(Icons.chevron_right_rounded, size: 16, color: p.textMuted),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _MobileAccountActionButton extends StatelessWidget {
+  const _MobileAccountActionButton({
+    super.key,
+    required this.account,
+    required this.onTap,
+  });
+
+  final YqAccountState account;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = YqTheme.paletteOf(context);
+    final initial = account.username.trim().isNotEmpty
+        ? account.username.trim().substring(0, 1).toUpperCase()
+        : 'U';
+
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 92),
+      child: Material(
+        color: account.loggedIn ? p.navActiveBg : p.cardSubtleBg,
+        borderRadius: BorderRadius.circular(10),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(10),
+          onTap: onTap,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: account.loggedIn
+                    ? p.navActiveBorder.withAlpha(160)
+                    : p.border,
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (account.loggedIn)
+                  Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      Container(
+                        width: 20,
+                        height: 20,
+                        decoration: const BoxDecoration(
+                          gradient: YqTheme.uuAccentGradient,
+                          shape: BoxShape.circle,
+                        ),
+                        alignment: Alignment.center,
+                        child: Text(
+                          initial,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                      Positioned(
+                        right: -2,
+                        bottom: -1,
+                        child: Container(
+                          width: 7,
+                          height: 7,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: account.thisDeviceBound
+                                ? const Color(0xFF16A34A)
+                                : const Color(0xFFF59E0B),
+                            border: Border.all(color: p.cardBg, width: 1),
+                          ),
+                        ),
+                      ),
+                    ],
+                  )
+                else
+                  Icon(
+                    Icons.person_outline_rounded,
+                    size: 16,
+                    color: p.textSecondary,
+                  ),
+                const SizedBox(width: 5),
+                Flexible(
+                  child: Text(
+                    account.loggedIn ? account.username : '登录',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: account.loggedIn ? p.navActiveFg : p.textPrimary,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }

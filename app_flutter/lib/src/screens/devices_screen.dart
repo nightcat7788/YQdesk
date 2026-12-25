@@ -41,6 +41,114 @@ class _DevicesScreenState extends State<DevicesScreen> {
       ..showSnackBar(SnackBar(content: Text(message)));
   }
 
+  Future<void> _openAccountAuthDialog() async {
+    final res = await showDialog<YqCommandResult>(
+      context: context,
+      builder: (_) => YqAccountAuthDialog(bridge: widget.bridge),
+    );
+    if (res != null && mounted && res.message.isNotEmpty) {
+      _showSnack(res.message);
+    }
+  }
+
+  void _bindLocalDevice() {
+    final res = widget.bridge.accountBindLocal();
+    if (res.message.isNotEmpty) {
+      _showSnack(res.message);
+    }
+  }
+
+  void _unbindLocalDevice() {
+    final res = widget.bridge.accountUnbindLocal();
+    if (res.message.isNotEmpty) {
+      _showSnack(res.message);
+    }
+  }
+
+  void _logoutAccount() {
+    final res = widget.bridge.accountLogout();
+    if (res.message.isNotEmpty) {
+      _showSnack(res.message);
+    }
+  }
+
+  Future<void> _openRenameDialog(YqDeviceItem device) async {
+    final res = await showDialog<YqCommandResult>(
+      context: context,
+      builder: (_) => YqDeviceRenameDialog(
+        device: device,
+        onRename: (alias) =>
+            widget.bridge.accountRenameDevice(device.id, alias),
+      ),
+    );
+    if (res != null && mounted) {
+      _showSnack(res.message.isNotEmpty ? res.message : '已更新设备备注');
+    }
+  }
+
+  Future<void> _openPasswordConnectDialog(YqDeviceItem device) async {
+    final res = await showDialog<YqCommandResult>(
+      context: context,
+      builder: (_) => YqPasswordConnectDialog(
+        device: device,
+        onConnect: (code, permission) => widget.bridge.connect(
+          target: device.id,
+          code: code,
+          permission: permission,
+        ),
+      ),
+    );
+    if (res != null && mounted && res.message.isNotEmpty) {
+      _showSnack(res.message);
+    }
+  }
+
+  Future<void> _confirmUnbindDevice(YqDeviceItem device) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) {
+        final p = YqTheme.paletteOf(ctx);
+        final label = device.name.isNotEmpty
+            ? device.name
+            : formatGroupedDeviceId(device.id);
+        return AlertDialog(
+          key: const Key('device_unbind_confirm_dialog'),
+          title: const Text(
+            '从账号移除设备？',
+            style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+          ),
+          content: Text(
+            '确认将「$label」从当前账号中移除吗？移除后该设备将不再同步至设备列表，并立即撤销同账号免密直连授权。',
+            style: TextStyle(
+              color: p.textSecondary,
+              fontSize: 14,
+              height: 1.45,
+            ),
+          ),
+          actions: [
+            OutlinedButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              key: const Key('device_unbind_confirm_btn'),
+              style: FilledButton.styleFrom(
+                backgroundColor: p.errorBorder,
+                foregroundColor: Colors.white,
+              ),
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('确认移除'),
+            ),
+          ],
+        );
+      },
+    );
+    if (confirmed == true && mounted) {
+      final res = widget.bridge.accountUnbindDevice(device.id);
+      _showSnack(res.message.isNotEmpty ? res.message : '已从账号移除该设备');
+    }
+  }
+
   Future<void> _openWolModal() async {
     final state = widget.bridge.state;
     final res = await showDialog<YqCommandResult>(
@@ -120,13 +228,17 @@ class _DevicesScreenState extends State<DevicesScreen> {
           if (_query.isEmpty) return true;
           final q = _query.toLowerCase();
           return d.name.toLowerCase().contains(q) ||
+              d.alias.toLowerCase().contains(q) ||
+              d.hostname.toLowerCase().contains(q) ||
               d.id.toLowerCase().contains(q) ||
               d.platform.toLowerCase().contains(q);
         })
         .toList(growable: false);
 
+    final isCompact = MediaQuery.sizeOf(context).width < 600;
+
     return SingleChildScrollView(
-      padding: const EdgeInsets.all(24),
+      padding: EdgeInsets.all(isCompact ? 12 : 24),
       child: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 1080),
@@ -134,8 +246,8 @@ class _DevicesScreenState extends State<DevicesScreen> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Wrap(
-                spacing: 12,
-                runSpacing: 12,
+                spacing: 10,
+                runSpacing: 8,
                 alignment: WrapAlignment.spaceBetween,
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
@@ -146,50 +258,81 @@ class _DevicesScreenState extends State<DevicesScreen> {
                         '我的设备',
                         style: TextStyle(
                           color: p.textPrimary,
-                          fontSize: 22,
+                          fontSize: isCompact ? 19 : 22,
                           fontWeight: FontWeight.w800,
                         ),
                       ),
-                      const SizedBox(height: 4),
-                      Text(
-                        '展示目录服务器与局域网发现到的全部受控设备，支持一键发起远控。',
-                        style: TextStyle(
-                          color: p.textSecondary,
-                          fontSize: 13.5,
+                      if (!isCompact) ...[
+                        const SizedBox(height: 4),
+                        Text(
+                          '展示目录服务器与局域网发现到的全部受控设备，支持一键发起远控。',
+                          style: TextStyle(
+                            color: p.textSecondary,
+                            fontSize: 13.5,
+                          ),
                         ),
-                      ),
+                      ],
                     ],
                   ),
                   Wrap(
                     spacing: 8,
-                    runSpacing: 8,
+                    runSpacing: 6,
                     children: [
                       OutlinedButton.icon(
                         key: const Key('devices_wol_button'),
+                        style: isCompact
+                            ? OutlinedButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 6,
+                                ),
+                              )
+                            : null,
                         onPressed: _openWolModal,
                         icon: const Icon(
                           Icons.power_settings_new_rounded,
-                          size: 17,
+                          size: 16,
                         ),
                         label: const Text('远程唤醒 (WOL)'),
                       ),
                       OutlinedButton.icon(
+                        style: isCompact
+                            ? OutlinedButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 6,
+                                ),
+                              )
+                            : null,
                         onPressed: widget.onOpenNetworkSettings,
-                        icon: const Icon(Icons.dns_rounded, size: 17),
+                        icon: const Icon(Icons.dns_rounded, size: 16),
                         label: const Text('目录服务器'),
                       ),
                       OutlinedButton.icon(
+                        style: isCompact
+                            ? OutlinedButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 6,
+                                ),
+                              )
+                            : null,
                         onPressed: widget.bridge.refresh,
-                        icon: const Icon(Icons.refresh_rounded, size: 17),
+                        icon: const Icon(Icons.refresh_rounded, size: 16),
                         label: const Text('刷新'),
                       ),
                     ],
                   ),
                 ],
               ),
+              SizedBox(height: isCompact ? 10 : 16),
+              _buildAccountBanner(context, state.account, compact: isCompact),
               if (state.networkStatusKind == YqNetworkStatusKind.error &&
                   state.networkStatus.isNotEmpty) ...[
-                const SizedBox(height: 16),
+                SizedBox(height: isCompact ? 10 : 16),
                 YqStatusBanner(
                   kind: YqNetworkStatusKind.error,
                   title: '目录服务连接异常',
@@ -200,11 +343,11 @@ class _DevicesScreenState extends State<DevicesScreen> {
                   ),
                 ),
               ],
-              const SizedBox(height: 18),
+              SizedBox(height: isCompact ? 10 : 18),
               if (widget.bridge.isLoading)
                 _buildLoadingState(context)
               else if (remoteDevices.isEmpty)
-                _buildEmptyState(context)
+                _buildEmptyState(context, state.account)
               else ...[
                 Wrap(
                   spacing: 12,
@@ -299,7 +442,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
                     ),
                   ],
                 ),
-                const SizedBox(height: 16),
+                SizedBox(height: isCompact ? 10 : 16),
                 if (filtered.isEmpty)
                   YqSectionCard(
                     child: Padding(
@@ -321,9 +464,8 @@ class _DevicesScreenState extends State<DevicesScreen> {
                   LayoutBuilder(
                     builder: (context, c) {
                       final cols = c.maxWidth >= 720 ? 2 : 1;
-                      const spacing = 14.0;
-                      final cardW =
-                          (c.maxWidth - spacing * (cols - 1)) / cols;
+                      final spacing = isCompact ? 10.0 : 14.0;
+                      final cardW = (c.maxWidth - spacing * (cols - 1)) / cols;
                       return Wrap(
                         key: const Key('devices_grid_view'),
                         spacing: spacing,
@@ -335,6 +477,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
                                 child: _DeviceWallCard(
                                   device: device,
                                   isGrid: true,
+                                  compact: isCompact,
                                   onConnect:
                                       (
                                         permission, {
@@ -347,6 +490,11 @@ class _DevicesScreenState extends State<DevicesScreen> {
                                       ),
                                   onBindMac: () => _openWolBindDialog(device),
                                   onWake: () => _wakeDevice(device),
+                                  onRename: () => _openRenameDialog(device),
+                                  onPasswordConnect: () =>
+                                      _openPasswordConnectDialog(device),
+                                  onUnbindDevice: () =>
+                                      _confirmUnbindDevice(device),
                                 ),
                               ),
                             )
@@ -376,6 +524,11 @@ class _DevicesScreenState extends State<DevicesScreen> {
                                   ),
                               onBindMac: () => _openWolBindDialog(device),
                               onWake: () => _wakeDevice(device),
+                              onRename: () => _openRenameDialog(device),
+                              onPasswordConnect: () =>
+                                  _openPasswordConnectDialog(device),
+                              onUnbindDevice: () =>
+                                  _confirmUnbindDevice(device),
                             ),
                           ),
                         )
@@ -424,8 +577,321 @@ class _DevicesScreenState extends State<DevicesScreen> {
     );
   }
 
-  Widget _buildEmptyState(BuildContext context) {
+  Widget _buildAccountBanner(
+    BuildContext context,
+    YqAccountState account, {
+    bool compact = false,
+  }) {
     final p = YqTheme.paletteOf(context);
+    final initial = account.username.trim().isNotEmpty
+        ? account.username.trim().substring(0, 1).toUpperCase()
+        : 'U';
+
+    if (!account.loggedIn) {
+      return YqSectionCard(
+        key: const Key('devices_account_banner'),
+        padding: compact
+            ? const EdgeInsets.symmetric(horizontal: 12, vertical: 10)
+            : const EdgeInsets.all(18),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Wrap(
+              spacing: 10,
+              runSpacing: 8,
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: compact ? 32 : 42,
+                      height: compact ? 32 : 42,
+                      decoration: BoxDecoration(
+                        gradient: YqTheme.uuAccentGradient,
+                        borderRadius: BorderRadius.circular(compact ? 9 : 12),
+                      ),
+                      child: Icon(
+                        Icons.cloud_sync_rounded,
+                        color: Colors.white,
+                        size: compact ? 18 : 22,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Flexible(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 540),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              compact ? '账号云同步与免密直连' : '登录账号，跨设备云同步与免密直连',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: p.textPrimary,
+                                fontSize: compact ? 13.5 : 15,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            if (!compact) ...[
+                              const SizedBox(height: 3),
+                              Text(
+                                '绑定名下多台电脑或手机后，支持云端设备备注、WOL 网卡同步及同账号公钥免密一键远控。',
+                                style: TextStyle(
+                                  color: p.textSecondary,
+                                  fontSize: 12.5,
+                                  height: 1.4,
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                FilledButton.icon(
+                  key: const Key('devices_login_button'),
+                  style: compact
+                      ? FilledButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 6,
+                          ),
+                        )
+                      : null,
+                  onPressed: account.busy ? null : _openAccountAuthDialog,
+                  icon: const Icon(Icons.login_rounded, size: 16),
+                  label: const Text('登录 / 注册账号'),
+                ),
+              ],
+            ),
+            if (account.busy) ...[
+              const SizedBox(height: 10),
+              const LinearProgressIndicator(
+                key: Key('devices_account_busy_indicator'),
+                minHeight: 3,
+              ),
+            ],
+            if (account.statusMessage.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              YqStatusBanner(
+                key: const Key('devices_account_status_banner'),
+                kind: account.statusKind == YqNetworkStatusKind.none
+                    ? YqNetworkStatusKind.info
+                    : account.statusKind,
+                message: account.statusMessage,
+              ),
+            ],
+          ],
+        ),
+      );
+    }
+
+    return YqSectionCard(
+      key: const Key('devices_account_banner'),
+      padding: compact
+          ? const EdgeInsets.symmetric(horizontal: 12, vertical: 10)
+          : const EdgeInsets.all(18),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Wrap(
+            spacing: 14,
+            runSpacing: 12,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 42,
+                    height: 42,
+                    decoration: const BoxDecoration(
+                      gradient: YqTheme.uuAccentGradient,
+                      shape: BoxShape.circle,
+                    ),
+                    alignment: Alignment.center,
+                    child: Text(
+                      initial,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 17,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Flexible(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Text(
+                              account.username,
+                              style: TextStyle(
+                                color: p.textPrimary,
+                                fontSize: 15.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            _StatusChip(
+                              key: const Key('devices_local_bound_chip'),
+                              label: account.thisDeviceBound
+                                  ? '本机已绑定'
+                                  : '本机未绑定',
+                              bg: account.thisDeviceBound ? p.okBg : p.warnBg,
+                              border: account.thisDeviceBound
+                                  ? p.okBorder
+                                  : p.warnBorder,
+                              fg: account.thisDeviceBound ? p.okFg : p.warnFg,
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '已关联 ${account.peerCount} 台同账号互信对端设备${account.requirePassword ? ' · 本机已启用连接密码二次校验' : ''}',
+                          style: TextStyle(
+                            color: p.textSecondary,
+                            fontSize: 12.5,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  if (!account.thisDeviceBound)
+                    FilledButton.icon(
+                      key: const Key('devices_bind_local_btn'),
+                      onPressed: account.busy ? null : _bindLocalDevice,
+                      icon: const Icon(Icons.link_rounded, size: 17),
+                      label: const Text('一键绑定本机'),
+                    )
+                  else
+                    OutlinedButton.icon(
+                      key: const Key('devices_unbind_local_btn'),
+                      onPressed: account.busy ? null : _unbindLocalDevice,
+                      icon: const Icon(Icons.link_off_rounded, size: 17),
+                      label: const Text('解绑本机'),
+                    ),
+                  OutlinedButton.icon(
+                    key: const Key('devices_logout_btn'),
+                    onPressed: account.busy ? null : _logoutAccount,
+                    icon: const Icon(Icons.logout_rounded, size: 17),
+                    label: const Text('退出登录'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+          if (account.busy) ...[
+            const SizedBox(height: 12),
+            const LinearProgressIndicator(
+              key: Key('devices_account_busy_indicator'),
+              minHeight: 3,
+            ),
+          ],
+          if (account.statusMessage.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            YqStatusBanner(
+              key: const Key('devices_account_status_banner'),
+              kind: account.statusKind == YqNetworkStatusKind.none
+                  ? YqNetworkStatusKind.info
+                  : account.statusKind,
+              message: account.statusMessage,
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildEmptyState(BuildContext context, YqAccountState account) {
+    final p = YqTheme.paletteOf(context);
+    if (account.loggedIn) {
+      return YqSectionCard(
+        padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 38),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 460),
+            child: Column(
+              children: [
+                Container(
+                  width: 60,
+                  height: 60,
+                  decoration: BoxDecoration(
+                    color: p.navActiveBg,
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(color: p.navActiveBorder.withAlpha(110)),
+                  ),
+                  child: Icon(
+                    Icons.devices_other_rounded,
+                    size: 30,
+                    color: p.navActiveFg,
+                  ),
+                ),
+                const SizedBox(height: 16),
+                Text(
+                  '当前账号下暂无其他设备',
+                  style: TextStyle(
+                    color: p.textPrimary,
+                    fontSize: 17,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  '当前账号下暂无其他设备 · 在其他电脑或手机登录同一账号并勾选绑定本机，设备会自动出现在此列表',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: p.textSecondary,
+                    fontSize: 13.5,
+                    height: 1.5,
+                  ),
+                ),
+                const SizedBox(height: 18),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  alignment: WrapAlignment.center,
+                  children: [
+                    if (!account.thisDeviceBound)
+                      FilledButton.icon(
+                        onPressed: account.busy ? null : _bindLocalDevice,
+                        icon: const Icon(Icons.link_rounded, size: 18),
+                        label: const Text('一键绑定本机'),
+                      ),
+                    OutlinedButton.icon(
+                      key: const Key('empty_devices_go_network_button'),
+                      onPressed: widget.onOpenNetworkSettings,
+                      icon: const Icon(
+                        Icons.settings_ethernet_rounded,
+                        size: 18,
+                      ),
+                      label: const Text('前往设置 › 网络'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
     return YqSectionCard(
       padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 38),
       child: Center(
@@ -485,16 +951,37 @@ class _DeviceWallCard extends StatelessWidget {
   const _DeviceWallCard({
     required this.device,
     required this.isGrid,
+    this.compact = false,
     required this.onConnect,
     required this.onBindMac,
     required this.onWake,
+    required this.onRename,
+    required this.onPasswordConnect,
+    required this.onUnbindDevice,
   });
 
   final YqDeviceItem device;
   final bool isGrid;
+  final bool compact;
   final void Function(String permission, {bool headlessTerminal}) onConnect;
   final VoidCallback onBindMac;
   final VoidCallback onWake;
+  final VoidCallback onRename;
+  final VoidCallback onPasswordConnect;
+  final VoidCallback onUnbindDevice;
+
+  static String _formatRelativeLastSeen(int unixMs) {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final diffMs = (nowMs - unixMs).clamp(0, 1 << 52);
+    final diffSec = diffMs ~/ 1000;
+    if (diffSec < 60) return '最后在线 刚刚';
+    final diffMin = diffSec ~/ 60;
+    if (diffMin < 60) return '最后在线 $diffMin 分钟前';
+    final diffHour = diffMin ~/ 60;
+    if (diffHour < 24) return '最后在线 $diffHour 小时前';
+    final diffDay = diffHour ~/ 24;
+    return '最后在线 $diffDay 天前';
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -509,9 +996,7 @@ class _DeviceWallCard extends StatelessWidget {
           width: 46,
           height: 46,
           decoration: BoxDecoration(
-            gradient: device.online
-                ? YqTheme.uuAccentGradient
-                : null,
+            gradient: device.online ? YqTheme.uuAccentGradient : null,
             color: device.online ? null : p.cardSubtleBg,
             borderRadius: BorderRadius.circular(13),
             border: Border.all(
@@ -554,6 +1039,14 @@ class _DeviceWallCard extends StatelessWidget {
                     border: p.infoBorder.withAlpha(140),
                     fg: p.infoFg,
                   ),
+                  if (device.accountBound)
+                    _StatusChip(
+                      key: Key('device_account_badge_${device.id}'),
+                      label: '同账号',
+                      bg: p.navActiveBg,
+                      border: p.navActiveBorder,
+                      fg: p.navActiveFg,
+                    ),
                   if (device.controlled)
                     _StatusChip(
                       label: '远控中',
@@ -579,7 +1072,11 @@ class _DeviceWallCard extends StatelessWidget {
                     ),
                   ),
                   Text(
-                    device.online ? 'QUIC · 低延迟就绪' : '离线待唤醒',
+                    device.online
+                        ? 'QUIC · 低延迟就绪'
+                        : (device.lastSeenUnixMs > 0
+                              ? _formatRelativeLastSeen(device.lastSeenUnixMs)
+                              : '离线待唤醒'),
                     style: TextStyle(
                       color: device.online ? p.okFg : p.textMuted,
                       fontSize: 11.5,
@@ -602,29 +1099,53 @@ class _DeviceWallCard extends StatelessWidget {
       ],
     );
 
+    final outlinedStyle = compact
+        ? OutlinedButton.styleFrom(
+            visualDensity: VisualDensity.compact,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          )
+        : null;
+    final filledStyle = compact
+        ? FilledButton.styleFrom(
+            visualDensity: VisualDensity.compact,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          )
+        : null;
+
     final actionsBlock = Wrap(
-      spacing: 8,
-      runSpacing: 8,
+      spacing: compact ? 6 : 8,
+      runSpacing: compact ? 6 : 8,
       children: [
         OutlinedButton.icon(
           key: Key('device_bind_mac_${device.id}'),
+          style: outlinedStyle,
           onPressed: onBindMac,
           icon: const Icon(Icons.memory_rounded, size: 15),
           label: Text(hasMac ? '编辑 MAC' : '绑定 MAC'),
         ),
         if (device.online) ...[
           OutlinedButton(
+            style: outlinedStyle,
             onPressed: () => onConnect('view'),
             child: const Text('仅观看'),
           ),
           OutlinedButton.icon(
             key: Key('device_terminal_${device.id}'),
+            style: outlinedStyle,
             onPressed: () => onConnect('control', headlessTerminal: true),
             icon: const Icon(Icons.terminal_rounded, size: 16),
             label: const Text('轻量终端'),
           ),
+          OutlinedButton.icon(
+            key: Key('device_pw_connect_${device.id}'),
+            style: outlinedStyle,
+            onPressed: onPasswordConnect,
+            icon: const Icon(Icons.password_rounded, size: 15),
+            label: const Text('凭密码连接'),
+          ),
           FilledButton.icon(
             key: Key('device_desktop_${device.id}'),
+            style: filledStyle,
             onPressed: () => onConnect('control', headlessTerminal: false),
             icon: const Icon(Icons.desktop_windows_rounded, size: 16),
             label: const Text('远程桌面'),
@@ -632,22 +1153,49 @@ class _DeviceWallCard extends StatelessWidget {
         ] else if (hasMac)
           FilledButton.icon(
             key: Key('device_wol_wake_${device.id}'),
+            style: filledStyle,
             onPressed: onWake,
             icon: const Icon(Icons.power_settings_new_rounded, size: 16),
             label: const Text('一键开机 (WOL)'),
           ),
+        if (device.accountBound) ...[
+          OutlinedButton.icon(
+            key: Key('device_rename_${device.id}'),
+            style: outlinedStyle,
+            onPressed: onRename,
+            icon: const Icon(Icons.edit_outlined, size: 15),
+            label: const Text('修改备注'),
+          ),
+          OutlinedButton.icon(
+            key: Key('device_unbind_${device.id}'),
+            onPressed: onUnbindDevice,
+            style: OutlinedButton.styleFrom(
+              visualDensity: compact ? VisualDensity.compact : null,
+              padding: compact
+                  ? const EdgeInsets.symmetric(horizontal: 10, vertical: 6)
+                  : null,
+              foregroundColor: p.errorFg,
+              side: BorderSide(color: p.errorBorder),
+            ),
+            icon: const Icon(Icons.link_off_rounded, size: 15),
+            label: const Text('从账号移除'),
+          ),
+        ],
       ],
     );
 
     return Card(
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 15),
+        padding: EdgeInsets.symmetric(
+          horizontal: compact ? 12 : 18,
+          vertical: compact ? 10 : 15,
+        ),
         child: isGrid
             ? Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   identityBlock,
-                  const Divider(height: 22),
+                  Divider(height: compact ? 14 : 22),
                   actionsBlock,
                 ],
               )
