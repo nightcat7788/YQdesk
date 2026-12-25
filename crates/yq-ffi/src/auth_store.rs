@@ -455,11 +455,12 @@ pub fn save_network(
                 .to_owned(),
         );
     }
+    let trimmed_code = registration_code.trim();
     let _guard = lock_settings_rmw();
     let store = SettingsStore::open(data_dir).map_err(|e| format!("设置存储：{e}"))?;
     let mut loaded = store.load().map_err(|e| format!("设置存储：{e}"))?;
     loaded.server_url = trimmed.to_owned();
-    loaded.registration_code = registration_code.to_owned();
+    loaded.registration_code = trimmed_code.to_owned();
     store.save(&loaded).map_err(|e| format!("设置存储：{e}"))?;
     Ok(())
 }

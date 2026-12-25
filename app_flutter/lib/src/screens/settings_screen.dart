@@ -1039,6 +1039,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 decoration: InputDecoration(
                   labelText: '服务器注册码',
                   hintText: '输入团队或私有部署注册码',
+                  helperText: state.account.loggedIn
+                      ? '已登录账号（${state.account.username}），连接时将优先通过账号会话自动完成目录鉴权'
+                      : null,
                   prefixIcon: const Icon(Icons.key_rounded, size: 20),
                   suffixIcon: IconButton(
                     tooltip: _showRegCode ? '隐藏注册码' : '显示注册码',

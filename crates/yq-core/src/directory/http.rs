@@ -9,6 +9,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -28,6 +29,10 @@ use super::{API_PREFIX, Directory, DirectoryError};
 
 /// Every request times out after ten seconds; the heartbeat retries.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Server challenge TTL (`120 s`), used to derive `server_now_ms` from `expires_unix_ms`.
+const CHALLENGE_TTL_MS: u64 = 120_000;
+/// Clock shift threshold (`10 s`) triggering a one-shot re-sign when a signed request gets `401`.
+const RETRY_CLOCK_SHIFT_MS: u64 = 10_000;
 
 pub struct HttpDirectory {
     base_url: String,
@@ -38,6 +43,9 @@ pub struct HttpDirectory {
     /// Optional account session token (`X-YQ-Account`) sent on `/devices/challenge`,
     /// `/devices`, and account endpoints.
     account_token: Option<String>,
+    /// Observed `server_unix_ms - local_unix_ms` offset so client PCs whose
+    /// OS clock drifted outside `±30 s` still sign valid anti-replay headers.
+    clock_offset_ms: AtomicI64,
 }
 
 impl HttpDirectory {
@@ -49,8 +57,9 @@ impl HttpDirectory {
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             client,
-            registration_code: registration_code.to_string(),
+            registration_code: registration_code.trim().to_string(),
             account_token: None,
+            clock_offset_ms: AtomicI64::new(0),
         })
     }
 
@@ -78,6 +87,35 @@ impl HttpDirectory {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0)
+    }
+
+    /// Server-calibrated timestamp in unix milliseconds used for `X-YQ-Ts`.
+    fn calibrated_unix_ms(&self) -> u64 {
+        let local = Self::unix_ms() as i128;
+        let offset = self.clock_offset_ms.load(Ordering::Relaxed) as i128;
+        (local + offset).clamp(0, u64::MAX as i128) as u64
+    }
+
+    /// Updates `clock_offset_ms` from an authoritative server millisecond timestamp.
+    /// Returns `true` if the offset shifted by at least [`RETRY_CLOCK_SHIFT_MS`].
+    fn observe_server_unix_ms(&self, server_ms: u64, coarse_http_date: bool) -> bool {
+        let local = Self::unix_ms() as i128;
+        let next = (server_ms as i128 - local).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        let prev = self.clock_offset_ms.load(Ordering::Relaxed);
+        if coarse_http_date && prev != 0 && next.abs_diff(prev) < 2_000 {
+            return false;
+        }
+        self.clock_offset_ms.store(next, Ordering::Relaxed);
+        next.abs_diff(prev) >= RETRY_CLOCK_SHIFT_MS
+    }
+
+    /// Extracts the HTTP `Date` response header (if present) to calibrate server clock skew.
+    fn observe_response_date(&self, headers: &reqwest::header::HeaderMap) -> bool {
+        headers
+            .get(reqwest::header::DATE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_imf_fixdate_ms)
+            .is_some_and(|ms| self.observe_server_unix_ms(ms, true))
     }
 
     /// A fresh 16-byte nonce for one request's signature.
@@ -109,9 +147,36 @@ impl HttpDirectory {
         extra_headers: &[(&'static str, &str)],
     ) -> Result<reqwest::Response, DirectoryError> {
         let nonce = Self::fresh_nonce()?;
-        let signed = sign_headers(secret, method, path, &body_bytes, Self::unix_ms(), &nonce);
-        self.send_with_headers_extra(method, path, &signed, body_bytes, extra_headers)
-            .await
+        let signed = sign_headers(
+            secret,
+            method,
+            path,
+            &body_bytes,
+            self.calibrated_unix_ms(),
+            &nonce,
+        );
+        let (response, shifted) = self
+            .send_with_headers_raw(method, path, &signed, body_bytes.clone(), extra_headers)
+            .await?;
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED && shifted {
+            let retry_nonce = Self::fresh_nonce()?;
+            let retry_signed = sign_headers(
+                secret,
+                method,
+                path,
+                &body_bytes,
+                self.calibrated_unix_ms(),
+                &retry_nonce,
+            );
+            return self
+                .send_with_headers_extra(method, path, &retry_signed, body_bytes, extra_headers)
+                .await;
+        }
+        if !status.is_success() {
+            return Err(DirectoryError::Status(status.as_u16()));
+        }
+        Ok(response)
     }
 
     /// Sends `wire` with the given signature headers (`X-YQ-Id`/`-Ts`/
@@ -138,6 +203,24 @@ impl HttpDirectory {
         wire: Vec<u8>,
         extra_headers: &[(&'static str, &str)],
     ) -> Result<reqwest::Response, DirectoryError> {
+        let (response, _) = self
+            .send_with_headers_raw(method, path, signed, wire, extra_headers)
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(DirectoryError::Status(status.as_u16()));
+        }
+        Ok(response)
+    }
+
+    async fn send_with_headers_raw(
+        &self,
+        method: &str,
+        path: &str,
+        signed: &SignedHeaders,
+        wire: Vec<u8>,
+        extra_headers: &[(&'static str, &str)],
+    ) -> Result<(reqwest::Response, bool), DirectoryError> {
         let url = format!("{}{path}", self.base_url);
         let mut request = match method {
             "POST" => self.client.post(&url),
@@ -165,11 +248,8 @@ impl HttpDirectory {
             .send()
             .await
             .map_err(|e| DirectoryError::Http(e.to_string()))?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(DirectoryError::Status(status.as_u16()));
-        }
-        Ok(response)
+        let shifted = self.observe_response_date(response.headers());
+        Ok((response, shifted))
     }
 
     /// POSTs `body` as JSON with optional headers and decodes the JSON reply.
@@ -208,6 +288,7 @@ impl HttpDirectory {
             .send()
             .await
             .map_err(|e| DirectoryError::Http(e.to_string()))?;
+        let _ = self.observe_response_date(response.headers());
         let status = response.status();
         if !status.is_success() {
             return Err(DirectoryError::Status(status.as_u16()));
@@ -230,6 +311,7 @@ impl HttpDirectory {
             .send()
             .await
             .map_err(|e| DirectoryError::Http(e.to_string()))?;
+        let _ = self.observe_response_date(response.headers());
         let status = response.status();
         if !status.is_success() {
             return Err(DirectoryError::Status(status.as_u16()));
@@ -252,6 +334,7 @@ impl HttpDirectory {
             .send()
             .await
             .map_err(|e| DirectoryError::Http(e.to_string()))?;
+        let _ = self.observe_response_date(response.headers());
         let status = response.status();
         if !status.is_success() {
             return Err(DirectoryError::Status(status.as_u16()));
@@ -298,10 +381,10 @@ impl Directory for HttpDirectory {
             let request = ChallengeRequest {
                 public_key: secret.public().to_string(),
             };
-            let code = if registration_code.is_empty() {
-                &self.registration_code
+            let code = if registration_code.trim().is_empty() {
+                self.registration_code.trim()
             } else {
-                &registration_code
+                registration_code.trim()
             };
             let mut headers: Vec<(&'static str, &str)> = Vec::with_capacity(2);
             if !code.is_empty() {
@@ -313,6 +396,10 @@ impl Directory for HttpDirectory {
             let reply: ChallengeReply = self
                 .post_json_headers(&challenge_path, &request, &headers)
                 .await?;
+            if reply.expires_unix_ms >= CHALLENGE_TTL_MS {
+                let _ =
+                    self.observe_server_unix_ms(reply.expires_unix_ms - CHALLENGE_TTL_MS, false);
+            }
             // Step 2 (ruling R-2A-10): the register POST carries the four
             // signed headers like every other call — the signature covers the
             // challenge bytes, the body is the JSON enrolment data.
@@ -326,7 +413,7 @@ impl Directory for HttpDirectory {
                 "POST",
                 &register_path,
                 &challenge,
-                Self::unix_ms(),
+                self.calibrated_unix_ms(),
                 &nonce,
             );
             let request = RegisterRequest {
@@ -432,10 +519,10 @@ impl Directory for HttpDirectory {
         let registration_code = registration_code.to_string();
         Box::pin(async move {
             let path = format!("{API_PREFIX}/account/register");
-            let code = if registration_code.is_empty() {
-                &self.registration_code
+            let code = if registration_code.trim().is_empty() {
+                self.registration_code.trim()
             } else {
-                &registration_code
+                registration_code.trim()
             };
             let body = AccountRegisterRequest { username, password };
             self.post_json_headers(&path, &body, &[(REGISTRATION_CODE_HEADER, code)])
@@ -539,5 +626,286 @@ impl Directory for HttpDirectory {
             self.post_json_headers(&path, &req, &[(ACCOUNT_TOKEN_HEADER, &token)])
                 .await
         })
+    }
+}
+
+/// Parses an RFC 7231 IMF-fixdate string (e.g. `"Fri, 25 Dec 2026 19:25:32 GMT"`)
+/// into Unix epoch milliseconds.
+fn parse_imf_fixdate_ms(raw: &str) -> Option<u64> {
+    let (_, rest) = raw.trim().split_once(',')?;
+    let mut parts = rest.split_whitespace();
+    let day: u32 = parts.next()?.parse().ok()?;
+    let mon_str = parts.next()?;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let hms = parts.next()?;
+    let tz = parts.next()?;
+    if tz != "GMT" && tz != "UTC" {
+        return None;
+    }
+    let month: u32 = match mon_str {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    if !(1..=31).contains(&day) || year < 1970 {
+        return None;
+    }
+    let mut t = hms.split(':');
+    let hh: u64 = t.next()?.parse().ok()?;
+    let mm: u64 = t.next()?.parse().ok()?;
+    let ss: u64 = t.next()?.parse().ok()?;
+    if t.next().is_some() || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = u64::from(if month > 2 { month - 3 } else { month + 9 });
+    let doy = (153 * mp + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    if days < 0 {
+        return None;
+    }
+    let secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(hh * 3600 + mm * 60 + ss.min(59))?;
+    secs.checked_mul(1000)?.checked_add(500)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::directory::proto::{NonceCache, SignedHeaders, verify_headers};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn format_http_date(unix_secs: u64) -> String {
+        // Civil-from-days (Howard Hinnant algorithm) -> RFC 7231 IMF-fixdate.
+        let days = (unix_secs / 86_400) as i64;
+        let sod = unix_secs % 86_400;
+        let hh = sod / 3600;
+        let mm = (sod % 3600) / 60;
+        let ss = sod % 60;
+        let wday = ((days + 4).rem_euclid(7)) as usize;
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = if m <= 2 { y + 1 } else { y };
+        const WDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        format!(
+            "{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
+            WDAYS[wday],
+            d,
+            MONTHS[(m - 1) as usize],
+            year,
+            hh,
+            mm,
+            ss
+        )
+    }
+
+    async fn spawn_skewed_directory_server(skew_ms: i64) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let nonces = Arc::new(NonceCache::new(Duration::from_secs(60)));
+        let challenge_bytes = Arc::new(Mutex::new(vec![0x42u8; 32]));
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let nonces = Arc::clone(&nonces);
+                let challenge_bytes = Arc::clone(&challenge_bytes);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                    };
+                    let head_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                    let mut lines = head_str.split("\r\n");
+                    let req_line = lines.next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+
+                    let mut headers = std::collections::HashMap::new();
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+                        }
+                    }
+                    let content_len: usize = headers
+                        .get("content-length")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    while buf.len() < header_end + 4 + content_len {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = &buf[header_end + 4..header_end + 4 + content_len];
+
+                    let local_ms = HttpDirectory::unix_ms() as i64;
+                    let server_now_ms = (local_ms + skew_ms) as u64;
+                    let date_hdr = format_http_date(server_now_ms / 1000);
+
+                    let (status, resp_body) = if path == "/api/v1/devices/challenge" {
+                        let ch = challenge_bytes.lock().unwrap().clone();
+                        let reply = ChallengeReply {
+                            challenge_b64: STANDARD.encode(&ch),
+                            expires_unix_ms: server_now_ms + 120_000,
+                        };
+                        ("200 OK", serde_json::to_string(&reply).unwrap())
+                    } else {
+                        let signed = SignedHeaders {
+                            id: headers.get("x-yq-id").cloned().unwrap_or_default(),
+                            ts_unix_ms: headers
+                                .get("x-yq-ts")
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(0),
+                            nonce_b64: headers.get("x-yq-nonce").cloned().unwrap_or_default(),
+                            signature_b64: headers.get("x-yq-sig").cloned().unwrap_or_default(),
+                        };
+                        let pk: iroh::PublicKey = signed.id.parse().unwrap();
+                        let signed_payload: Vec<u8> =
+                            if path == "/api/v1/devices" && method == "POST" {
+                                challenge_bytes.lock().unwrap().clone()
+                            } else {
+                                body.to_vec()
+                            };
+                        if verify_headers(
+                            &pk,
+                            &signed,
+                            method,
+                            path,
+                            &signed_payload,
+                            server_now_ms,
+                            &nonces,
+                        )
+                        .is_err()
+                        {
+                            ("401 Unauthorized", "{}".to_owned())
+                        } else if path == "/api/v1/devices" {
+                            (
+                                "200 OK",
+                                serde_json::to_string(&RegisterReply {
+                                    short_id: "730534867".to_owned(),
+                                })
+                                .unwrap(),
+                            )
+                        } else if path == "/api/v1/account/devices/bind" {
+                            (
+                                "200 OK",
+                                serde_json::to_string(&DeviceRow {
+                                    short_id: "730534867".to_owned(),
+                                    name: "YQ-AMD".to_owned(),
+                                    online: true,
+                                    platform: "windows".to_owned(),
+                                    public_key: pk.to_string(),
+                                    alias: String::new(),
+                                    hostname: "YQ-AMD".to_owned(),
+                                    wol_mac: String::new(),
+                                    wol_broadcast: String::new(),
+                                    last_seen_unix_ms: Some(server_now_ms),
+                                    account_bound: true,
+                                })
+                                .unwrap(),
+                            )
+                        } else {
+                            ("204 No Content", String::new())
+                        }
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nDate: {date_hdr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn register_publish_and_bind_succeed_when_client_clock_is_skewed_by_ten_minutes() {
+        let base_url = spawn_skewed_directory_server(600_000).await;
+        let secret = SecretKey::from_bytes(&[7u8; 32]);
+
+        // Case 1: Fresh `HttpDirectory` doing `account_bind_device` BEFORE `register`
+        // calibrates from the server's HTTP `Date` header and retries once cleanly.
+        let bind_dir = HttpDirectory::new(&base_url, "reg-code")
+            .unwrap()
+            .with_account_token("acct-token");
+        let bound = bind_dir
+            .account_bind_device(
+                &secret,
+                "acct-token",
+                &AccountBindDeviceRequest {
+                    alias: None,
+                    wol_mac: None,
+                    wol_broadcast: None,
+                },
+            )
+            .await
+            .expect("bind should auto-calibrate clock skew via HTTP Date header");
+        assert_eq!(bound.short_id, "730534867");
+
+        // Case 2: Fresh `HttpDirectory` doing `register` + `publish` calibrates
+        // immediately from `ChallengeReply.expires_unix_ms` on the first try.
+        let dir = HttpDirectory::new(&base_url, "reg-code")
+            .unwrap()
+            .with_account_token("acct-token");
+        let short_id = dir
+            .register(&secret, "YQ-AMD", "windows", "reg-code")
+            .await
+            .expect("register should calibrate from challenge expires_unix_ms");
+        assert_eq!(short_id, "730534867");
+
+        let addr = EndpointAddr::new(secret.public());
+        dir.publish(&secret, &addr)
+            .await
+            .expect("subsequent publish should reuse calibrated clock offset");
+
+        // Case 3: Negative skew (client clock 10 minutes ahead of server) also calibrates cleanly.
+        let behind_url = spawn_skewed_directory_server(-600_000).await;
+        let behind_dir = HttpDirectory::new(&behind_url, "  reg-code  ").unwrap();
+        let behind_id = behind_dir
+            .register(&secret, "YQ-AMD", "windows", "  reg-code  ")
+            .await
+            .expect("negative clock skew and padded reg-code should succeed");
+        assert_eq!(behind_id, "730534867");
     }
 }

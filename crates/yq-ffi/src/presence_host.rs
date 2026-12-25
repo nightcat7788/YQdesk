@@ -171,7 +171,11 @@ pub(crate) async fn run_presence_supervisor(
 
             if registered.is_some() {
                 let addr = watcher.get();
-                let _ = handle.dir.publish(&handle.secret, &addr).await;
+                if let Err(DirectoryError::Status(401)) =
+                    handle.dir.publish(&handle.secret, &addr).await
+                {
+                    registered = None;
+                }
             }
 
             let effective_local_id = registered.clone().or_else(|| {
