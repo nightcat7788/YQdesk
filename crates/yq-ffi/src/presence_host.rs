@@ -114,7 +114,9 @@ impl LanDiscoveryCache {
 
     pub fn evict_stale(&self, now_instant: Instant, ttl: Duration) {
         let mut guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.retain(|_, entry| now_instant.saturating_duration_since(entry.last_seen_instant) <= ttl);
+        guard.retain(|_, entry| {
+            now_instant.saturating_duration_since(entry.last_seen_instant) <= ttl
+        });
     }
 
     pub fn clear_lan_devices(&self) {
@@ -596,7 +598,14 @@ pub(crate) fn apply_directory_devices(
     local_short_id: Option<&str>,
     rows: Vec<DeviceRow>,
 ) {
-    apply_directory_devices_with_lan(state, controlling_short_id, local_short_id, rows, None, None);
+    apply_directory_devices_with_lan(
+        state,
+        controlling_short_id,
+        local_short_id,
+        rows,
+        None,
+        None,
+    );
 }
 
 pub(crate) fn apply_directory_devices_with_lan(
@@ -933,8 +942,14 @@ pub(crate) async fn run_lan_scanner(
             state.update(|s| s.lan_scanning = true);
             let local_ips: Vec<IpAddr> = watcher.get().ip_addrs().map(|a| a.ip()).collect();
 
-            let udp_fut = probe_lan(&local_ips, BEACON_PORT, LAN_UDP_PROBE_WINDOW, Some(&local_id));
-            let mdns_fut = tokio::task::spawn_blocking(|| discovery::browse(LAN_MDNS_BROWSE_WINDOW));
+            let udp_fut = probe_lan(
+                &local_ips,
+                BEACON_PORT,
+                LAN_UDP_PROBE_WINDOW,
+                Some(&local_id),
+            );
+            let mdns_fut =
+                tokio::task::spawn_blocking(|| discovery::browse(LAN_MDNS_BROWSE_WINDOW));
             let (udp_res, mdns_res) = tokio::join!(udp_fut, mdns_fut);
 
             let still_enabled = state.lock().lan_discovery;
@@ -1086,7 +1101,10 @@ mod tests {
         assert!(merged_a.is_lan);
         assert!(merged_a.online);
         assert_eq!(merged_a.lan_addr, "192.168.31.20:65002");
-        assert_eq!(merged_a.lan_target, format!("lan:{}", discovery::txt_id(&peer_a)));
+        assert_eq!(
+            merged_a.lan_target,
+            format!("lan:{}", discovery::txt_id(&peer_a))
+        );
         assert!(
             snap2
                 .devices

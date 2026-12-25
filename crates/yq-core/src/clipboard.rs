@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, warn};
 
-use crate::platform::{Clipboard, ClipboardContent, ClipboardImage};
+use crate::platform::{Clipboard, ClipboardContent, ClipboardImage, PlatformError};
 use crate::protocol::{
     CLIPBOARD_FILES_MAX_ITEMS, CLIPBOARD_IMAGE_CHUNK_MAX, CLIPBOARD_IMAGE_MAX_DIM,
     CLIPBOARD_IMAGE_MAX_LEN, CLIPBOARD_MAX_LEN, ClipboardFileItem, ClipboardMessage,
@@ -375,19 +375,21 @@ pub fn collect_regular_file_items(paths: &[PathBuf]) -> (Vec<ClipboardFileItem>,
             Ok(md) if md.is_dir() => {
                 saw_dir = true;
             }
-            Ok(md) if md.is_file() => {
-                if !seen.contains(pb) && items.len() < CLIPBOARD_FILES_MAX_ITEMS {
-                    seen.push(pb.clone());
-                    let name = pb
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| pb.to_string_lossy().into_owned());
-                    items.push(ClipboardFileItem {
-                        path: pb.to_string_lossy().into_owned(),
-                        name,
-                        size: md.len(),
-                    });
-                }
+            Ok(md)
+                if md.is_file()
+                    && !seen.contains(pb)
+                    && items.len() < CLIPBOARD_FILES_MAX_ITEMS =>
+            {
+                seen.push(pb.clone());
+                let name = pb
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| pb.to_string_lossy().into_owned());
+                items.push(ClipboardFileItem {
+                    path: pb.to_string_lossy().into_owned(),
+                    name,
+                    size: md.len(),
+                });
             }
             _ => {}
         }
@@ -500,6 +502,16 @@ pub async fn run_rich_clipboard_sync_with<F>(
                 };
 
                 let content = match content_res {
+                    Err(PlatformError::Unsupported(reason)) => {
+                        read_failures = 0;
+                        last_seq = Some(seq);
+                        warn!(reason = %reason, "skipping unsupported/oversized clipboard content");
+                        emit(RichClipboardEvent::ImageError {
+                            direction: RichClipboardDirection::LocalToRemote,
+                            message: reason,
+                        });
+                        continue;
+                    }
                     Err(e) => {
                         read_failures += 1;
                         if read_failures == 1 {
@@ -1031,5 +1043,100 @@ mod tests {
         tokio::time::sleep(poll * 5).await;
         assert!(out_rx.try_recv().is_err());
         assert!(ev_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn unsupported_read_emits_single_image_error_without_250ms_retry_spin() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        struct UnsupportedOnceClipboard {
+            seq: AtomicU64,
+            reads: AtomicUsize,
+            mode: Mutex<Result<Option<ClipboardContent>, String>>,
+        }
+
+        impl Clipboard for UnsupportedOnceClipboard {
+            fn sequence(&self) -> Result<u64, PlatformError> {
+                Ok(self.seq.load(Ordering::Acquire))
+            }
+
+            fn text(&self) -> Result<Option<String>, PlatformError> {
+                Ok(None)
+            }
+
+            fn set_text(&self, _text: &str) -> Result<(), PlatformError> {
+                Ok(())
+            }
+
+            fn read_content(&self) -> Result<Option<ClipboardContent>, PlatformError> {
+                self.reads.fetch_add(1, Ordering::AcqRel);
+                match &*self.mode.lock().unwrap() {
+                    Ok(content) => Ok(content.clone()),
+                    Err(reason) => Err(PlatformError::Unsupported(reason.clone())),
+                }
+            }
+        }
+
+        let clip = Arc::new(UnsupportedOnceClipboard {
+            seq: AtomicU64::new(1),
+            reads: AtomicUsize::new(0),
+            mode: Mutex::new(Err("编码后的 PNG 超过 16 MiB 上限".to_owned())),
+        });
+        let (_en_tx, en_rx) = watch::channel(true);
+        let (out_tx, mut out_rx) = mpsc::channel(16);
+        let (_in_tx, in_rx) = mpsc::channel(16);
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+
+        let poll = Duration::from_millis(15);
+        let task_clip = Arc::clone(&clip);
+        tokio::spawn(async move {
+            run_rich_clipboard_sync_with(
+                Box::new(task_clip),
+                RichClipboardEndpoints {
+                    outgoing: out_tx,
+                    incoming: in_rx,
+                    enabled: en_rx,
+                    local_writes: None,
+                    events: Some(ev_tx),
+                },
+                || true,
+                poll,
+            )
+            .await;
+        });
+        tokio::task::yield_now().await;
+
+        // Simulate user copying an oversized >16 MiB screenshot (`seq` 1 -> 2).
+        clip.seq.store(2, Ordering::Release);
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .expect("ImageError event must arrive")
+            .unwrap();
+        assert_eq!(
+            ev,
+            RichClipboardEvent::ImageError {
+                direction: RichClipboardDirection::LocalToRemote,
+                message: "编码后的 PNG 超过 16 MiB 上限".to_owned(),
+            }
+        );
+
+        // Wait across multiple poll ticks: `read_content` must NOT be called again
+        // for the same sequence number, and no duplicate ImageError may fire.
+        tokio::time::sleep(poll * 6).await;
+        assert_eq!(clip.reads.load(Ordering::Acquire), 1);
+        assert!(ev_rx.try_recv().is_err());
+        assert!(out_rx.try_recv().is_err());
+
+        // Subsequent normal text copy (`seq` 2 -> 3) still syncs cleanly.
+        *clip.mode.lock().unwrap() = Ok(Some(ClipboardContent::Text("recovered".to_owned())));
+        clip.seq.store(3, Ordering::Release);
+        let msg = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("subsequent text copy must flow")
+            .unwrap();
+        assert_eq!(msg, ClipboardMessage::Text("recovered".to_owned()));
+        assert_eq!(clip.reads.load(Ordering::Acquire), 2);
     }
 }

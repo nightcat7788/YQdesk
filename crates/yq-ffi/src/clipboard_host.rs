@@ -19,8 +19,7 @@ use yq_core::clipboard::{
 use yq_core::file::{Direction, FileEngine, FileTransport, TransferState, TransferView};
 use yq_core::protocol::{
     CLIPBOARD_FILES_MAX_ITEMS, CLIPBOARD_MAX_LEN, ClipboardFileItem, ClipboardMessage,
-    ControlMessage, FEATURE_FILE_TRANSFER, FEATURE_RICH_CLIPBOARD, TransferId, encode_clipboard,
-    permission,
+    ControlMessage, FEATURE_RICH_CLIPBOARD, TransferId, encode_clipboard, permission,
 };
 use yq_core::transport::controlled::ControlledSession;
 use yq_core::transport::controller::ControllerSession;
@@ -430,27 +429,14 @@ impl ControllerClipboardCoordinator {
     }
 
     pub fn on_local_files_copied(self: &Arc<Self>, paths: Vec<PathBuf>, bypass_confirm: bool) {
-        let mut regular_files = Vec::new();
-        let mut saw_dir = false;
-        let mut seen = Vec::new();
-        for pb in paths {
-            if pb.as_os_str().is_empty() {
-                continue;
-            }
-            match std::fs::metadata(&pb) {
-                Ok(md) if md.is_dir() => saw_dir = true,
-                Ok(md) if md.is_file() => {
-                    if !seen.contains(&pb) && regular_files.len() < CLIPBOARD_FILES_MAX_ITEMS {
-                        seen.push(pb.clone());
-                        regular_files.push(LocalRegularFile {
-                            path: pb,
-                            size: md.len(),
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
+        let (items, saw_dir) = collect_regular_file_items(&paths);
+        let regular_files: Vec<LocalRegularFile> = items
+            .into_iter()
+            .map(|f| LocalRegularFile {
+                path: PathBuf::from(f.path),
+                size: f.size,
+            })
+            .collect();
 
         if regular_files.is_empty() {
             if saw_dir {
@@ -1264,10 +1250,7 @@ impl ControllerClipboardHost {
                 local_writes: Some(lw_rx),
                 events: Some(ev_tx),
             },
-            move || {
-                let pf = peer_sess.peer_features();
-                pf.has(FEATURE_RICH_CLIPBOARD) && pf.has(FEATURE_FILE_TRANSFER)
-            },
+            move || peer_sess.peer_features().has(FEATURE_RICH_CLIPBOARD),
         )));
         self.tasks.push(tokio::spawn(send_controller_clipboard(
             out_rx,
@@ -1358,21 +1341,17 @@ impl ControlledStageTracker {
         if view.dir != Direction::Recv {
             return;
         }
-        match view.state {
-            TransferState::Done => {
-                if let Some(lp) = &view.local_path
-                    && !self.done_paths.contains_key(&view.id)
+        match (&view.state, &view.local_path) {
+            (TransferState::Done, Some(lp)) if !self.done_paths.contains_key(&view.id) => {
+                if self.done_order.len() >= MAX_REMEMBERED_INBOUND
+                    && let Some(old) = self.done_order.pop_front()
                 {
-                    if self.done_order.len() >= MAX_REMEMBERED_INBOUND
-                        && let Some(old) = self.done_order.pop_front()
-                    {
-                        self.done_paths.remove(&old);
-                    }
-                    self.done_order.push_back(view.id);
-                    self.done_paths.insert(view.id, PathBuf::from(lp));
+                    self.done_paths.remove(&old);
                 }
+                self.done_order.push_back(view.id);
+                self.done_paths.insert(view.id, PathBuf::from(lp));
             }
-            TransferState::Failed => {
+            (TransferState::Failed, _) => {
                 self.failed_errors
                     .entry(view.id)
                     .or_insert_with(|| view.error.clone().unwrap_or_else(|| "文件接收失败".into()));
@@ -1600,16 +1579,16 @@ mod tests {
         _tasks: Vec<tokio::task::JoinHandle<()>>,
     }
 
-    fn spawn_fake_clip_node(
-        tasks: &mut Vec<tokio::task::JoinHandle<()>>,
-    ) -> (
-        Arc<FakeClipboard>,
-        mpsc::Sender<ClipboardMessage>,
-        mpsc::Receiver<ClipboardMessage>,
-        mpsc::Sender<ClipboardMessage>,
-        mpsc::Sender<ClipboardLocalWrite>,
-        mpsc::UnboundedReceiver<RichClipboardEvent>,
-    ) {
+    struct FakeClipNode {
+        clip: Arc<FakeClipboard>,
+        out_tx: mpsc::Sender<ClipboardMessage>,
+        out_rx: mpsc::Receiver<ClipboardMessage>,
+        in_tx: mpsc::Sender<ClipboardMessage>,
+        lw_tx: mpsc::Sender<ClipboardLocalWrite>,
+        ev_rx: mpsc::UnboundedReceiver<RichClipboardEvent>,
+    }
+
+    fn spawn_fake_clip_node(tasks: &mut Vec<tokio::task::JoinHandle<()>>) -> FakeClipNode {
         let clip = Arc::new(FakeClipboard::new(None));
         let (en_tx, en_rx) = watch::channel(true);
         std::mem::forget(en_tx);
@@ -1630,7 +1609,14 @@ mod tests {
             || true,
             Duration::from_millis(15),
         )));
-        (clip, out_clone, out_rx, in_tx, lw_tx, ev_rx)
+        FakeClipNode {
+            clip,
+            out_tx: out_clone,
+            out_rx,
+            in_tx,
+            lw_tx,
+            ev_rx,
+        }
     }
 
     fn make_engine(
@@ -1719,33 +1705,34 @@ mod tests {
             }
         }));
 
-        let (controller_clip, _, ctrl_out_rx, ctrl_in_tx, ctrl_lw_tx, mut ctrl_ev_rx) =
-            spawn_fake_clip_node(&mut tasks);
-        coord.set_local_write_sender(Some(ctrl_lw_tx));
+        let mut ctrl_node = spawn_fake_clip_node(&mut tasks);
+        let controller_clip = ctrl_node.clip;
+        coord.set_local_write_sender(Some(ctrl_node.lw_tx));
         tasks.push(tokio::spawn(send_controller_clipboard(
-            ctrl_out_rx,
+            ctrl_node.out_rx,
             Arc::clone(&controller_sess),
         )));
         tasks.push(tokio::spawn(receive_controller_clipboard(
             Arc::clone(&controller_sess),
-            ctrl_in_tx,
+            ctrl_node.in_tx,
         )));
         let coord_ev = Arc::clone(&coord);
         tasks.push(tokio::spawn(async move {
-            while let Some(ev) = ctrl_ev_rx.recv().await {
+            while let Some(ev) = ctrl_node.ev_rx.recv().await {
                 coord_ev.handle_clipboard_event(ev);
             }
         }));
 
-        let (controlled_clip, rem_out_files, rem_out_rx, rem_in_tx, rem_lw_tx, rem_ev_rx) =
-            spawn_fake_clip_node(&mut tasks);
+        let rem_node = spawn_fake_clip_node(&mut tasks);
+        let (controlled_clip, rem_in_tx, rem_lw_tx) =
+            (rem_node.clip, rem_node.in_tx, rem_node.lw_tx);
         tasks.push(tokio::spawn(send_controlled_clipboard(
-            rem_out_rx,
+            rem_node.out_rx,
             Arc::clone(&controlled_sess),
         )));
         tasks.push(tokio::spawn(pump_controlled_local_files(
-            rem_ev_rx,
-            rem_out_files,
+            rem_node.ev_rx,
+            rem_node.out_tx,
         )));
 
         let rem_tp = Arc::new(Arc::clone(&controlled_sess)) as Arc<dyn FileTransport>;

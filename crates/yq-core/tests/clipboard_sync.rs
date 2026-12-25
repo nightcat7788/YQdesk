@@ -276,7 +276,7 @@ async fn multi_chunk_image_syncs_bidirectionally_without_echo_loop() {
     let b = start(None, true, b_to_a_tx, a_to_b_rx).await;
 
     // 1.2 MiB synthetic PNG (> 2 x 512 KiB chunks, > 1 MiB CLIPBOARD_MAX_LEN).
-    let big_png: Vec<u8> = (0..(1_200_000usize)).map(|i| (i % 253) as u8).collect();
+    let big_png: Vec<u8> = (0..1_200_000usize).map(|i| (i % 253) as u8).collect();
     a.clip.user_copies_image(2560, 1440, big_png.clone());
 
     until(3.0, "B's clipboard to hold the reassembled image", || {

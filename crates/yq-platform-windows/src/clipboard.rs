@@ -311,9 +311,9 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>), PlatformError> {
                 ));
             }
             let rgb_union = r_mask | g_mask | b_mask;
-            let a_mask = if bi_size >= 56 && dib.len() >= 56 {
-                read_u32_le(dib, 52)
-            } else if bi_size == BITMAPINFOHEADER_LEN && dib.len() == 56 + pixel_bytes {
+            let has_explicit_alpha_mask = (bi_size >= 56 && dib.len() >= 56)
+                || (bi_size == BITMAPINFOHEADER_LEN && dib.len() == 56 + pixel_bytes);
+            let a_mask = if has_explicit_alpha_mask {
                 read_u32_le(dib, 52)
             } else if rgb_union != u32::MAX {
                 !rgb_union
@@ -398,8 +398,8 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>), PlatformError> {
 
     // GDI BitBlt screenshots into 32bpp DIBs leave every pixel's alpha byte 0;
     // promote all-zero alpha buffers to opaque 255 so they do not turn invisible.
-    if bi_bit_count == 32 && rgba.chunks_exact(4).all(|px| px[3] == 0) {
-        for px in rgba.chunks_exact_mut(4) {
+    if bi_bit_count == 32 && rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
     }
@@ -432,7 +432,7 @@ pub fn rgba_to_dib_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>
         )));
     }
 
-    let fix_zero_alpha = rgba.chunks_exact(4).all(|px| px[3] == 0);
+    let fix_zero_alpha = rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 0);
     let mut dib = Vec::with_capacity(BITMAPINFOHEADER_LEN + expected);
     dib.extend_from_slice(&(BITMAPINFOHEADER_LEN as u32).to_le_bytes()); // biSize = 40
     dib.extend_from_slice(&(width as i32).to_le_bytes()); // biWidth
@@ -448,7 +448,7 @@ pub fn rgba_to_dib_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>
 
     for y in (0..h_usize).rev() {
         let row = &rgba[y * w_usize * 4..(y + 1) * w_usize * 4];
-        for px in row.chunks_exact(4) {
+        for px in row.as_chunks::<4>().0 {
             let alpha = if fix_zero_alpha { 255 } else { px[3] };
             dib.extend_from_slice(&[px[2], px[1], px[0], alpha]);
         }
@@ -543,7 +543,7 @@ pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), Platf
                 return Err(PlatformError::Other("PNG RGB 输出长度异常".into()));
             }
             let mut out = Vec::with_capacity(pixel_count * 4);
-            for rgb in bytes.chunks_exact(3) {
+            for rgb in bytes.as_chunks::<3>().0 {
                 out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
             }
             out
@@ -555,7 +555,7 @@ pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), Platf
                 ));
             }
             let mut out = Vec::with_capacity(pixel_count * 4);
-            for ga in bytes.chunks_exact(2) {
+            for ga in bytes.as_chunks::<2>().0 {
                 out.extend_from_slice(&[ga[0], ga[0], ga[0], ga[1]]);
             }
             out
@@ -577,8 +577,8 @@ pub fn decode_png_to_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), Platf
         }
     };
 
-    if rgba.chunks_exact(4).all(|px| px[3] == 0) {
-        for px in rgba.chunks_exact_mut(4) {
+    if rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
     }
@@ -634,7 +634,12 @@ fn read_open_dib_rgba() -> Result<(u32, u32, Vec<u8>), PlatformError> {
         } else {
             std::slice::from_raw_parts(pointer.cast::<u8>(), len)
         };
-        let decoded = dib_to_rgba(slice);
+        // Non-transient DIB header/format errors map to `Unsupported` so the
+        // poll loop records the sequence number instead of retrying every 250 ms.
+        let decoded = dib_to_rgba(slice).map_err(|err| match err {
+            PlatformError::Unsupported(msg) => PlatformError::Unsupported(msg),
+            other => PlatformError::Unsupported(other.to_string()),
+        });
         let _ = GlobalUnlock(handle);
         decoded
     }
@@ -705,11 +710,12 @@ impl Clipboard for WinClipboard {
             {
                 return Ok(Some(ClipboardContent::Files(paths)));
             }
+            let has_text = unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32) }.is_ok();
             if unsafe { IsClipboardFormatAvailable(CF_DIB.0 as u32) }.is_ok() {
                 match read_open_dib_rgba() {
                     Ok(rgba_tuple) => Some(rgba_tuple),
-                    Err(PlatformError::Unsupported(reason)) => {
-                        tracing::debug!(reason = %reason, "跳过不受支持的 CF_DIB 格式，尝试回退纯文本");
+                    Err(err) if has_text => {
+                        tracing::debug!(error = %err, "CF_DIB 不可用或格式不受支持，回退读取 CF_UNICODETEXT");
                         None
                     }
                     Err(err) => return Err(err),
@@ -802,9 +808,9 @@ impl Clipboard for WinClipboard {
             }
             // `hdrop_handle` is now owned by the system; attach `Preferred DropEffect = DROPEFFECT_COPY`.
             let effect_fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
-            if effect_fmt == 0 {
-                let _ = GlobalFree(Some(effect_handle));
-            } else if SetClipboardData(effect_fmt, Some(HANDLE(effect_handle.0))).is_err() {
+            if effect_fmt == 0
+                || SetClipboardData(effect_fmt, Some(HANDLE(effect_handle.0))).is_err()
+            {
                 let _ = GlobalFree(Some(effect_handle));
             }
         }

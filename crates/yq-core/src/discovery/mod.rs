@@ -475,11 +475,7 @@ pub fn pick_preferred_addr(addrs: impl IntoIterator<Item = SocketAddr>) -> Optio
 /// Trims control characters and truncates `raw` on a UTF-8 char boundary to at
 /// most `max_bytes` bytes.
 pub(crate) fn sanitize_txt_value(raw: &str, max_bytes: usize) -> String {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect();
+    let cleaned: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
     if cleaned.len() <= max_bytes {
         return cleaned;
     }
