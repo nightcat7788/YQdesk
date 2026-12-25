@@ -8,6 +8,8 @@ class YqPalette extends ThemeExtension<YqPalette> {
     required this.sidebarBg,
     required this.cardBg,
     required this.cardSubtleBg,
+    required this.cardHoverBg,
+    required this.cardShadow,
     required this.border,
     required this.borderStrong,
     required this.textPrimary,
@@ -34,6 +36,8 @@ class YqPalette extends ThemeExtension<YqPalette> {
   final Color sidebarBg;
   final Color cardBg;
   final Color cardSubtleBg;
+  final Color cardHoverBg;
+  final Color cardShadow;
   final Color border;
   final Color borderStrong;
   final Color textPrimary;
@@ -60,6 +64,8 @@ class YqPalette extends ThemeExtension<YqPalette> {
     sidebarBg: Color(0xFFFFFFFF),
     cardBg: Color(0xFFFFFFFF),
     cardSubtleBg: Color(0xFFF8FAFD),
+    cardHoverBg: Color(0xFFF0F5FF),
+    cardShadow: Color(0x120F172A),
     border: Color(0xFFD8E1EE),
     borderStrong: Color(0xFF94A3B8),
     textPrimary: Color(0xFF0F172A),
@@ -87,6 +93,8 @@ class YqPalette extends ThemeExtension<YqPalette> {
     sidebarBg: Color(0xFF111827),
     cardBg: Color(0xFF161F2E),
     cardSubtleBg: Color(0xFF1D283A),
+    cardHoverBg: Color(0xFF213047),
+    cardShadow: Color(0x45000000),
     border: Color(0xFF2B394F),
     borderStrong: Color(0xFF64748B),
     textPrimary: Color(0xFFF8FAFC),
@@ -115,6 +123,8 @@ class YqPalette extends ThemeExtension<YqPalette> {
     Color? sidebarBg,
     Color? cardBg,
     Color? cardSubtleBg,
+    Color? cardHoverBg,
+    Color? cardShadow,
     Color? border,
     Color? borderStrong,
     Color? textPrimary,
@@ -141,6 +151,8 @@ class YqPalette extends ThemeExtension<YqPalette> {
       sidebarBg: sidebarBg ?? this.sidebarBg,
       cardBg: cardBg ?? this.cardBg,
       cardSubtleBg: cardSubtleBg ?? this.cardSubtleBg,
+      cardHoverBg: cardHoverBg ?? this.cardHoverBg,
+      cardShadow: cardShadow ?? this.cardShadow,
       border: border ?? this.border,
       borderStrong: borderStrong ?? this.borderStrong,
       textPrimary: textPrimary ?? this.textPrimary,
@@ -172,6 +184,8 @@ class YqPalette extends ThemeExtension<YqPalette> {
       sidebarBg: Color.lerp(sidebarBg, other.sidebarBg, t)!,
       cardBg: Color.lerp(cardBg, other.cardBg, t)!,
       cardSubtleBg: Color.lerp(cardSubtleBg, other.cardSubtleBg, t)!,
+      cardHoverBg: Color.lerp(cardHoverBg, other.cardHoverBg, t)!,
+      cardShadow: Color.lerp(cardShadow, other.cardShadow, t)!,
       border: Color.lerp(border, other.border, t)!,
       borderStrong: Color.lerp(borderStrong, other.borderStrong, t)!,
       textPrimary: Color.lerp(textPrimary, other.textPrimary, t)!,
@@ -205,6 +219,40 @@ class YqTheme {
   static const Color uuDeepSurface = Color(0xFF0B111B);
   static const Color uuPanelSurface = Color(0xFF111827);
   static const double desktopBreakpoint = 760;
+
+  /// High-clarity CJK + desktop UI font fallback stack.
+  static const List<String> cjkFontFallback = [
+    'Microsoft YaHei UI',
+    'PingFang SC',
+    'Noto Sans CJK SC',
+    'Segoe UI',
+    'sans-serif',
+  ];
+
+  /// Monospace tabular-figures style for device IDs, codes, MACs, and telemetry.
+  static TextStyle monoStyle({
+    required Color color,
+    double fontSize = 14,
+    FontWeight fontWeight = FontWeight.w600,
+    double? letterSpacing,
+    double? height,
+  }) {
+    return TextStyle(
+      color: color,
+      fontFamily: 'Consolas',
+      fontFamilyFallback: const [
+        'JetBrains Mono',
+        'SF Mono',
+        'Menlo',
+        'monospace',
+      ],
+      fontSize: fontSize,
+      fontWeight: fontWeight,
+      letterSpacing: letterSpacing,
+      height: height,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+  }
 
   static const LinearGradient uuAccentGradient = LinearGradient(
     begin: Alignment.topLeft,
@@ -252,6 +300,7 @@ class YqTheme {
     return ThemeData(
       useMaterial3: true,
       brightness: brightness,
+      fontFamilyFallback: cjkFontFallback,
       colorScheme: colorScheme,
       scaffoldBackgroundColor: palette.canvasBg,
       dividerColor: palette.border,
@@ -263,6 +312,37 @@ class YqTheme {
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(14),
           side: BorderSide(color: palette.border, width: 1.2),
+        ),
+      ),
+      popupMenuTheme: PopupMenuThemeData(
+        color: palette.cardBg,
+        surfaceTintColor: Colors.transparent,
+        elevation: isDark ? 10 : 6,
+        shadowColor: palette.cardShadow,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(color: palette.border, width: 1.2),
+        ),
+        textStyle: TextStyle(
+          color: palette.textPrimary,
+          fontSize: 13.5,
+          fontWeight: FontWeight.w500,
+          fontFamilyFallback: cjkFontFallback,
+        ),
+      ),
+      tooltipTheme: TooltipThemeData(
+        decoration: BoxDecoration(
+          color: isDark ? const Color(0xFF1E293B) : const Color(0xFF0F172A),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: isDark ? palette.border : Colors.transparent,
+          ),
+        ),
+        textStyle: const TextStyle(
+          color: Colors.white,
+          fontSize: 12,
+          fontWeight: FontWeight.w500,
+          fontFamilyFallback: cjkFontFallback,
         ),
       ),
       appBarTheme: AppBarTheme(

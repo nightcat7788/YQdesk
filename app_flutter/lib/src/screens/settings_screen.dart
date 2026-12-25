@@ -97,7 +97,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   void _saveSecurity() {
-    _securityDirty = false;
+    setState(() => _securityDirty = false);
     final res = widget.bridge.saveSecurity(
       authCode: _authCode,
       authPrompt: _authPrompt,
@@ -124,7 +124,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         MediaQuery.sizeOf(context).width >= YqTheme.desktopBreakpoint;
 
     return Padding(
-      padding: const EdgeInsets.all(24),
+      padding: EdgeInsets.all(isWide ? 24 : 14),
       child: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 1080),
@@ -252,10 +252,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 const Spacer(),
                 SelectableText(
                   state.formattedDeviceId,
-                  style: TextStyle(
+                  style: YqTheme.monoStyle(
                     color: p.textPrimary,
                     fontSize: 16,
                     fontWeight: FontWeight.w800,
+                    letterSpacing: 0.8,
                   ),
                 ),
               ],
@@ -485,6 +486,42 @@ class _SettingsScreenState extends State<SettingsScreen> {
         YqSectionCard(
           title: '远控认证策略',
           subtitle: '选择本机接受远程协助时的验证方式与临时验证码刷新周期',
+          trailing: _securityDirty
+              ? Container(
+                  key: const Key('security_unsaved_badge'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: p.warnBg,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: p.warnBorder, width: 1.25),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 7,
+                        height: 7,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: p.warnBorder,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        '未保存更改',
+                        style: TextStyle(
+                          color: p.warnFg,
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ],
+                  ),
+                )
+              : null,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -1110,7 +1147,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 }
 
-class _SectionTabButton extends StatelessWidget {
+class _SectionTabButton extends StatefulWidget {
   const _SectionTabButton({
     required this.section,
     required this.selected,
@@ -1124,46 +1161,92 @@ class _SectionTabButton extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
+  State<_SectionTabButton> createState() => _SectionTabButtonState();
+}
+
+class _SectionTabButtonState extends State<_SectionTabButton> {
+  bool _hovered = false;
+
+  @override
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
-    return Material(
-      color: selected ? p.navActiveBg : Colors.transparent,
-      borderRadius: BorderRadius.circular(10),
-      child: InkWell(
-        key: Key('settings_tab_${section.name}'),
-        borderRadius: BorderRadius.circular(10),
-        onTap: onTap,
-        child: Container(
-          width: compact ? null : double.infinity,
-          padding: EdgeInsets.symmetric(
-            horizontal: compact ? 14 : 12,
-            vertical: compact ? 9 : 11,
-          ),
-          decoration: BoxDecoration(
+    final selected = widget.selected;
+    final compact = widget.compact;
+    final bg = selected
+        ? p.navActiveBg
+        : (_hovered ? p.cardHoverBg : Colors.transparent);
+    final borderColor = selected
+        ? p.navActiveBorder
+        : (_hovered ? p.border : Colors.transparent);
+
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 150),
+        curve: Curves.easeOutCubic,
+        width: compact ? null : double.infinity,
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: borderColor, width: selected ? 1.3 : 1.1),
+          boxShadow: selected
+              ? [
+                  BoxShadow(
+                    color: p.navActiveBorder.withAlpha(38),
+                    blurRadius: 10,
+                    offset: const Offset(0, 2),
+                  ),
+                ]
+              : null,
+        ),
+        child: Material(
+          color: Colors.transparent,
+          borderRadius: BorderRadius.circular(10),
+          child: InkWell(
+            key: Key('settings_tab_${widget.section.name}'),
             borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-              color: selected ? p.navActiveBorder : Colors.transparent,
-              width: 1.3,
+            hoverColor: Colors.transparent,
+            onTap: widget.onTap,
+            child: Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: compact ? 14 : 12,
+                vertical: compact ? 9 : 11,
+              ),
+              child: Row(
+                mainAxisSize: compact ? MainAxisSize.min : MainAxisSize.max,
+                children: [
+                  if (!compact)
+                    AnimatedContainer(
+                      duration: const Duration(milliseconds: 150),
+                      width: 3,
+                      height: selected ? 16 : 0,
+                      margin: EdgeInsets.only(right: selected ? 8 : 0),
+                      decoration: BoxDecoration(
+                        color: p.navActiveBorder,
+                        borderRadius: BorderRadius.circular(99),
+                      ),
+                    ),
+                  Icon(
+                    widget.section.icon,
+                    size: 18,
+                    color: selected
+                        ? p.navActiveFg
+                        : (_hovered ? p.textPrimary : p.textSecondary),
+                  ),
+                  const SizedBox(width: 9),
+                  Text(
+                    widget.section.label,
+                    style: TextStyle(
+                      color: selected ? p.navActiveFg : p.textPrimary,
+                      fontSize: 13.5,
+                      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                    ),
+                  ),
+                ],
+              ),
             ),
-          ),
-          child: Row(
-            mainAxisSize: compact ? MainAxisSize.min : MainAxisSize.max,
-            children: [
-              Icon(
-                section.icon,
-                size: 18,
-                color: selected ? p.navActiveFg : p.textSecondary,
-              ),
-              const SizedBox(width: 9),
-              Text(
-                section.label,
-                style: TextStyle(
-                  color: selected ? p.navActiveFg : p.textPrimary,
-                  fontSize: 13.5,
-                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                ),
-              ),
-            ],
           ),
         ),
       ),

@@ -388,7 +388,9 @@ void main() {
       );
       expect(find.text('最后在线 2 小时前'), findsOneWidget);
 
-      // Cloud rename dialog: pre-filled with alias, shows raw hostname, saves new alias.
+      // Cloud rename dialog via top-right more menu: pre-filled with alias, shows raw hostname, saves new alias.
+      await tester.tap(find.byKey(const Key('device_more_menu_619204831')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('device_rename_619204831')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('device_rename_dialog')), findsOneWidget);
@@ -404,7 +406,9 @@ void main() {
       expect(bridge.state.devices.first.alias, '渲染主力机-Pro');
       expect(bridge.state.devices.first.name, '渲染主力机-Pro');
 
-      // Reset alias to default hostname.
+      // Reset alias to default hostname via more menu.
+      await tester.tap(find.byKey(const Key('device_more_menu_619204831')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('device_rename_619204831')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('device_rename_reset_btn')));
@@ -412,7 +416,9 @@ void main() {
       expect(bridge.state.devices.first.alias, '');
       expect(bridge.state.devices.first.name, 'WORKSTATION-WIN11');
 
-      // Password connect dialog connects with entered password.
+      // Password connect dialog via more menu connects with entered password.
+      await tester.tap(find.byKey(const Key('device_more_menu_619204831')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('device_pw_connect_619204831')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('password_connect_dialog')), findsOneWidget);
@@ -431,6 +437,8 @@ void main() {
       await tester.tap(find.byKey(const Key('nav_item_devices')));
       await tester.pumpAndSettle();
 
+      await tester.tap(find.byKey(const Key('device_more_menu_738491205')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('device_unbind_738491205')));
       await tester.pumpAndSettle();
       expect(
@@ -444,6 +452,8 @@ void main() {
       expect(bridge.state.devices.length, 2);
 
       // Confirm removes device from account list.
+      await tester.tap(find.byKey(const Key('device_more_menu_738491205')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('device_unbind_738491205')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('device_unbind_confirm_btn')));
@@ -571,20 +581,23 @@ void main() {
       expect(find.byKey(const Key('devices_account_banner')), findsOneWidget);
       expect(tester.takeException(), isNull);
 
-      // Open rename dialog on narrow screen -> zero overflow.
-      final renameBtn = find.byKey(const Key('device_rename_619204831'));
-      await tester.ensureVisible(renameBtn);
-      await tester.tap(renameBtn);
+      // Open rename dialog via more menu on narrow screen -> zero overflow.
+      final moreMenuBtn = find.byKey(const Key('device_more_menu_619204831'));
+      await tester.ensureVisible(moreMenuBtn);
+      await tester.tap(moreMenuBtn);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('device_rename_619204831')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('device_rename_dialog')), findsOneWidget);
       expect(tester.takeException(), isNull);
       await tester.tap(find.text('取消'));
       await tester.pumpAndSettle();
 
-      // Open password connect dialog on narrow screen -> zero overflow.
-      final pwBtn = find.byKey(const Key('device_pw_connect_619204831'));
-      await tester.ensureVisible(pwBtn);
-      await tester.tap(pwBtn);
+      // Open password connect dialog via more menu on narrow screen -> zero overflow.
+      await tester.ensureVisible(moreMenuBtn);
+      await tester.tap(moreMenuBtn);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('device_pw_connect_619204831')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('password_connect_dialog')), findsOneWidget);
       expect(tester.takeException(), isNull);
@@ -681,9 +694,12 @@ void main() {
         find.byKey(const Key('device_self_badge_310031137')),
         findsOneWidget,
       );
-      // Self device must NOT expose self-connect button, while online peer does.
+      // Self device must NOT expose bottom connect buttons, while online peer exposes desktop & terminal.
       expect(find.byKey(const Key('device_desktop_310031137')), findsNothing);
+      expect(find.byKey(const Key('device_terminal_310031137')), findsNothing);
+      expect(find.byKey(const Key('device_more_menu_310031137')), findsOneWidget);
       expect(find.byKey(const Key('device_desktop_619204831')), findsOneWidget);
+      expect(find.byKey(const Key('device_terminal_619204831')), findsOneWidget);
 
       // Offline filter chip exists and filters strictly to offline devices.
       expect(find.byKey(const Key('devices_filter_offline')), findsOneWidget);

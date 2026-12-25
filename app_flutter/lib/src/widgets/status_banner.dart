@@ -287,6 +287,104 @@ class YqSegmentedPills<T> extends StatelessWidget {
   }
 }
 
+/// Desktop micro-interaction hover container with subtle ambient shadow & border highlight.
+class YqHoverCard extends StatefulWidget {
+  const YqHoverCard({
+    super.key,
+    required this.child,
+    this.onTap,
+    this.padding = const EdgeInsets.all(14),
+    this.borderRadius = 12,
+    this.backgroundColor,
+    this.hoverBackgroundColor,
+    this.borderColor,
+    this.hoverBorderColor,
+    this.elevated = false,
+  });
+
+  final Widget child;
+  final VoidCallback? onTap;
+  final EdgeInsetsGeometry padding;
+  final double borderRadius;
+  final Color? backgroundColor;
+  final Color? hoverBackgroundColor;
+  final Color? borderColor;
+  final Color? hoverBorderColor;
+  final bool elevated;
+
+  @override
+  State<YqHoverCard> createState() => _YqHoverCardState();
+}
+
+class _YqHoverCardState extends State<YqHoverCard> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = YqTheme.paletteOf(context);
+    final baseBg =
+        widget.backgroundColor ?? (widget.elevated ? p.cardBg : p.cardSubtleBg);
+    final hoverBg = widget.hoverBackgroundColor ?? p.cardHoverBg;
+    final baseBorder = widget.borderColor ?? p.border;
+    final hoverBorder =
+        widget.hoverBorderColor ?? p.navActiveBorder.withAlpha(170);
+    final radius = BorderRadius.circular(widget.borderRadius);
+
+    return MouseRegion(
+      cursor: widget.onTap != null
+          ? SystemMouseCursors.click
+          : MouseCursor.defer,
+      onEnter: (_) {
+        if (!_hovered) setState(() => _hovered = true);
+      },
+      onExit: (_) {
+        if (_hovered) setState(() => _hovered = false);
+      },
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
+        curve: Curves.easeOutCubic,
+        decoration: BoxDecoration(
+          color: _hovered ? hoverBg : baseBg,
+          borderRadius: radius,
+          border: Border.all(
+            color: _hovered ? hoverBorder : baseBorder,
+            width: _hovered ? 1.35 : 1.15,
+          ),
+          boxShadow: _hovered
+              ? [
+                  BoxShadow(
+                    color: p.cardShadow,
+                    blurRadius: 16,
+                    offset: const Offset(0, 5),
+                  ),
+                ]
+              : (widget.elevated
+                    ? [
+                        BoxShadow(
+                          color: p.cardShadow,
+                          blurRadius: 10,
+                          offset: const Offset(0, 2),
+                        ),
+                      ]
+                    : null),
+        ),
+        child: Material(
+          color: Colors.transparent,
+          borderRadius: radius,
+          child: widget.onTap != null
+              ? InkWell(
+                  borderRadius: radius,
+                  onTap: widget.onTap,
+                  hoverColor: Colors.transparent,
+                  child: Padding(padding: widget.padding, child: widget.child),
+                )
+              : Padding(padding: widget.padding, child: widget.child),
+        ),
+      ),
+    );
+  }
+}
+
 /// Consistent bordered card container with optional header title & action.
 class YqSectionCard extends StatelessWidget {
   const YqSectionCard({
@@ -296,6 +394,7 @@ class YqSectionCard extends StatelessWidget {
     this.trailing,
     required this.child,
     this.padding = const EdgeInsets.all(20),
+    this.expandChild = false,
   });
 
   final String? title;
@@ -303,56 +402,73 @@ class YqSectionCard extends StatelessWidget {
   final Widget? trailing;
   final Widget child;
   final EdgeInsetsGeometry padding;
+  final bool expandChild;
 
   @override
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
-    return Card(
-      child: Padding(
-        padding: padding,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (title != null) ...[
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          title!,
-                          style: TextStyle(
-                            color: p.textPrimary,
-                            fontSize: 16,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                        if (subtitle != null && subtitle!.isNotEmpty) ...[
-                          const SizedBox(height: 4),
+    return Container(
+      decoration: BoxDecoration(
+        color: p.cardBg,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: p.border, width: 1.2),
+        boxShadow: [
+          BoxShadow(
+            color: p.cardShadow,
+            blurRadius: 14,
+            offset: const Offset(0, 3),
+          ),
+        ],
+      ),
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(14),
+        child: Padding(
+          padding: padding,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: expandChild ? MainAxisSize.max : MainAxisSize.min,
+            children: [
+              if (title != null) ...[
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
                           Text(
-                            subtitle!,
+                            title!,
                             style: TextStyle(
-                              color: p.textSecondary,
-                              fontSize: 13,
+                              color: p.textPrimary,
+                              fontSize: 16,
+                              fontWeight: FontWeight.w700,
                             ),
                           ),
+                          if (subtitle != null && subtitle!.isNotEmpty) ...[
+                            const SizedBox(height: 4),
+                            Text(
+                              subtitle!,
+                              style: TextStyle(
+                                color: p.textSecondary,
+                                fontSize: 13,
+                              ),
+                            ),
+                          ],
                         ],
-                      ],
+                      ),
                     ),
-                  ),
-                  if (trailing != null) ...[
-                    const SizedBox(width: 12),
-                    trailing!,
+                    if (trailing != null) ...[
+                      const SizedBox(width: 12),
+                      trailing!,
+                    ],
                   ],
-                ],
-              ),
-              const SizedBox(height: 16),
+                ),
+                const SizedBox(height: 16),
+              ],
+              if (expandChild) Expanded(child: child) else child,
             ],
-            child,
-          ],
+          ),
         ),
       ),
     );

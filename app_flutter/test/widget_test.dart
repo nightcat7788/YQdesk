@@ -1337,7 +1337,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.textContaining('AA:BB:CC:DD:EE:01'), findsWidgets);
 
-      // Bind MAC on device 619204831 via dialog.
+      // Bind MAC on device 619204831 via top-right more menu & dialog.
+      await tester.tap(find.byKey(const Key('device_more_menu_619204831')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('device_bind_mac_619204831')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('wol_bind_dialog')), findsOneWidget);
@@ -1559,6 +1561,10 @@ void main() {
       bridge.disconnectSession();
       await tester.pumpAndSettle();
       await tester.tap(find.text('我的设备'));
+      await tester.pumpAndSettle();
+      final moreMenu738 = find.byKey(const Key('device_more_menu_738491205'));
+      await tester.ensureVisible(moreMenu738);
+      await tester.tap(moreMenu738);
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('device_bind_mac_738491205')));
       await tester.pumpAndSettle();
@@ -1889,6 +1895,143 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('service_install_btn')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'UI Polish: sidebar & mobile theme toggles cycle modes, Assist dual cards equalize height, and Security shows unsaved badge',
+    (WidgetTester tester) async {
+      final bridge = YqFfiBridge.mock(
+        initialState: const YqState(
+          deviceName: 'STUDIO-MAIN',
+          deviceId: '482910635',
+          deviceCode: 'A7K9M2',
+          allowRemote: true,
+          recentDevices: [
+            YqRecentDevice(
+              id: '619204831',
+              displayId: '619 204 831',
+              name: '渲染主机 A',
+              platform: 'Windows',
+              online: true,
+            ),
+            YqRecentDevice(
+              id: '738491205',
+              displayId: '738 491 205',
+              name: 'Linux 节点 B',
+              platform: 'Linux',
+              online: false,
+            ),
+          ],
+        ),
+      );
+      addTearDown(bridge.dispose);
+
+      // 1. Desktop width (>= 940px): sidebar_theme_toggle cycles system -> light -> dark -> system.
+      tester.view.physicalSize = const Size(1280, 860);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(
+        YqDeskApp(bridge: bridge, initialThemeMode: ThemeMode.system),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+
+      final sidebarToggle = find.byKey(const Key('sidebar_theme_toggle'));
+      expect(sidebarToggle, findsOneWidget);
+      expect(find.text('外观 · 自动'), findsOneWidget);
+
+      // system -> light
+      await tester.tap(sidebarToggle);
+      await tester.pumpAndSettle();
+      expect(find.text('外观 · 浅色'), findsOneWidget);
+      expect(
+        Theme.of(tester.element(sidebarToggle)).brightness,
+        Brightness.light,
+      );
+
+      // light -> dark
+      await tester.tap(sidebarToggle);
+      await tester.pumpAndSettle();
+      expect(find.text('外观 · 深色'), findsOneWidget);
+      expect(
+        Theme.of(tester.element(sidebarToggle)).brightness,
+        Brightness.dark,
+      );
+
+      // dark -> system
+      await tester.tap(sidebarToggle);
+      await tester.pumpAndSettle();
+      expect(find.text('外观 · 自动'), findsOneWidget);
+
+      // 2. AssistScreen dual cards have strictly equal bottom alignment / height on wide desktop.
+      final localCardRect = tester.getRect(
+        find.byKey(const Key('assist_local_device_card')),
+      );
+      final partnerCardRect = tester.getRect(
+        find.byKey(const Key('assist_partner_connect_card')),
+      );
+      expect(localCardRect.height, closeTo(partnerCardRect.height, 0.5));
+      expect(localCardRect.bottom, closeTo(partnerCardRect.bottom, 0.5));
+
+      // Recent devices grid renders cards + quick copy ID button.
+      expect(find.byKey(const Key('recent_devices_grid')), findsOneWidget);
+      expect(
+        find.byKey(const Key('recent_copy_id_619204831')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const Key('recent_copy_id_619204831')));
+      await tester.pumpAndSettle();
+      expect(find.text('已复制设备 ID'), findsOneWidget);
+
+      // 3. Settings > Security shows unsaved changes badge when _securityDirty is true and clears on save.
+      await tester.tap(find.byKey(const Key('nav_item_settings')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings_tab_security')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('security_unsaved_badge')), findsNothing);
+
+      final allowTermTile = find.byKey(
+        const Key('security_allow_terminal_tile'),
+      );
+      await tester.ensureVisible(allowTermTile);
+      await tester.tap(allowTermTile);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('security_unsaved_badge')), findsOneWidget);
+      expect(find.text('未保存更改'), findsOneWidget);
+
+      final saveSecBtn = find.byKey(const Key('save_security_button'));
+      await tester.ensureVisible(saveSecBtn);
+      await tester.tap(saveSecBtn);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('security_unsaved_badge')), findsNothing);
+
+      // 4. Mobile 360x800: mobile_theme_toggle exists & switches Light <-> Dark with zero overflow.
+      tester.view.physicalSize = const Size(360, 800);
+      await tester.pumpWidget(
+        YqDeskApp(
+          key: const ValueKey('mobile_theme_app'),
+          bridge: bridge,
+          initialThemeMode: ThemeMode.light,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+
+      final mobileToggle = find.byKey(const Key('mobile_theme_toggle'));
+      expect(mobileToggle, findsOneWidget);
+      expect(
+        Theme.of(tester.element(mobileToggle)).brightness,
+        Brightness.light,
+      );
+      await tester.tap(mobileToggle);
+      await tester.pumpAndSettle();
+      expect(
+        Theme.of(tester.element(mobileToggle)).brightness,
+        Brightness.dark,
+      );
       expect(tester.takeException(), isNull);
     },
   );
