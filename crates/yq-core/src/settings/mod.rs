@@ -20,9 +20,10 @@ mod stores;
 
 pub use file::write_replaced;
 pub use stores::{
-    AuthStateFile, CodeRefresh, KeymapBinding, KeymapPreset, MAX_RECENT_DEVICES, MacroStep,
-    PasswordFile, PasswordStoreFile, RecentDevice, SavedPortForwardRule, SettingsFile,
-    SettingsStore, ShortcutMacro, TrustedDevices, TrustedEntry, WolBinding, parse_share_text,
+    AccountPeersFile, AccountPeersStore, AccountSessionFile, AccountSessionStore, AuthStateFile,
+    CodeRefresh, KeymapBinding, KeymapPreset, MAX_RECENT_DEVICES, MacroStep, PasswordFile,
+    PasswordStoreFile, RecentDevice, SavedPortForwardRule, SettingsFile, SettingsStore,
+    ShortcutMacro, TrustedDevices, TrustedEntry, WolBinding, parse_share_text,
 };
 
 /// Everything the settings stores can fail with. `Corrupt` carries the path

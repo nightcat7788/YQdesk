@@ -4,6 +4,7 @@
 //! (port 0 for an in-process test or benchmark) — and `main.rs` is only the
 //! CLI shell around it.
 
+mod account_api;
 pub mod api;
 pub mod auth;
 pub mod db;

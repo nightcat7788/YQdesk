@@ -27,6 +27,11 @@ use super::SIGN_DOMAIN;
 /// public key return the same error from the server (ruling R-2A-4).
 pub const REGISTRATION_CODE_HEADER: &str = "X-YQ-Reg";
 
+/// Account session token header (`X-YQ-Account`) sent on account API calls,
+/// `/devices/challenge` (as an alternative to `X-YQ-Reg` for logged-in users),
+/// and `/devices` for account-scoped device lists.
+pub const ACCOUNT_TOKEN_HEADER: &str = "X-YQ-Account";
+
 /// Widest timestamp difference, in milliseconds, [`verify_headers`] still
 /// accepts: ±30 s around the server's now.
 const TIME_WINDOW_MS: u64 = 30_000;
@@ -78,11 +83,27 @@ pub struct LookupReply {
     pub last_seen_unix_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceRow {
     pub short_id: String,
     pub name: String,
     pub online: bool,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub public_key: String,
+    #[serde(default)]
+    pub alias: String,
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub wol_mac: String,
+    #[serde(default)]
+    pub wol_broadcast: String,
+    #[serde(default)]
+    pub last_seen_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub account_bound: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +114,81 @@ pub struct DevicesReply {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelayReply {
     pub relay_url: Option<String>,
+}
+
+/// Request body for `POST /api/v1/account/register`.
+/// Manual `Debug` redacts `password`.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AccountRegisterRequest {
+    pub username: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for AccountRegisterRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountRegisterRequest")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Request body for `POST /api/v1/account/login`.
+/// Manual `Debug` redacts `password`.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AccountLoginRequest {
+    pub username: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for AccountLoginRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountLoginRequest")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Reply for `POST /api/v1/account/register` and `POST /api/v1/account/login`.
+/// Manual `Debug` redacts `session_token`.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AccountAuthReply {
+    pub username: String,
+    pub session_token: String,
+    pub expires_unix_ms: u64,
+}
+
+impl std::fmt::Debug for AccountAuthReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountAuthReply")
+            .field("username", &self.username)
+            .field("session_token", &"<redacted>")
+            .field("expires_unix_ms", &self.expires_unix_ms)
+            .finish()
+    }
+}
+
+/// Optional body for `POST /api/v1/account/devices/bind`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AccountBindDeviceRequest {
+    #[serde(default)]
+    pub alias: Option<String>,
+    #[serde(default)]
+    pub wol_mac: Option<String>,
+    #[serde(default)]
+    pub wol_broadcast: Option<String>,
+}
+
+/// Request body for `POST /api/v1/account/devices/{short_id}/meta`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AccountDeviceMetaRequest {
+    #[serde(default)]
+    pub alias: Option<String>,
+    #[serde(default)]
+    pub wol_mac: Option<String>,
+    #[serde(default)]
+    pub wol_broadcast: Option<String>,
 }
 
 /// The four signature headers as one struct: `X-YQ-Id` (`id`), `X-YQ-Ts`

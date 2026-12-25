@@ -13,7 +13,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use iroh::{EndpointAddr, SecretKey};
 
-use super::proto::{DeviceRow, LookupReply};
+use super::proto::{
+    AccountAuthReply, AccountBindDeviceRequest, AccountDeviceMetaRequest, DeviceRow, LookupReply,
+};
 use super::{Directory, DirectoryError};
 
 /// The first short ID handed out; every next device gets the following
@@ -24,12 +26,23 @@ struct DeviceEntry {
     short_id: String,
     public_key: String,
     name: String,
+    platform: String,
+    alias: String,
+    wol_mac: String,
+    wol_broadcast: String,
+    account_id: Option<u64>,
     online: bool,
     last_seen_unix_ms: Option<u64>,
     addr: Option<EndpointAddr>,
     /// Set by [`FakeDirectory::set_addr_override`]; wins over `addr` in
     /// lookups (the directory-poisoning case).
     addr_override: Option<EndpointAddr>,
+}
+
+struct FakeAccount {
+    id: u64,
+    username: String,
+    password: String,
 }
 
 #[derive(Default)]
@@ -42,6 +55,14 @@ struct FakeState {
     /// server gives; when unset, the code parameter is ignored — each test
     /// case picks its own (ruling R-2A-4).
     registration_code: Option<String>,
+    /// Keyed by lowercase username.
+    accounts: HashMap<String, FakeAccount>,
+    next_account_id: u64,
+    /// `session_token -> account_id`.
+    sessions: HashMap<String, u64>,
+    next_session_seq: u64,
+    /// Optional default account token attached to this handle.
+    account_token: Option<String>,
 }
 
 /// Current wall-clock time in unix milliseconds.
@@ -138,13 +159,16 @@ impl FakeDirectory {
         &self,
         secret: &SecretKey,
         name: &str,
-        // The fake keeps no device record for the platform (the server does,
-        // but no reply ever carries it back).
-        _platform: &str,
+        platform: &str,
         registration_code: &str,
     ) -> Result<String, DirectoryError> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(expected) = &state.registration_code
+        let token_ok = state
+            .account_token
+            .as_ref()
+            .is_some_and(|t| state.sessions.contains_key(t));
+        if !token_ok
+            && let Some(expected) = &state.registration_code
             && expected != registration_code
         {
             // The same error the server gives for a wrong code (R-2A-4):
@@ -163,6 +187,11 @@ impl FakeDirectory {
                 short_id: short_id.clone(),
                 public_key: key,
                 name: name.to_string(),
+                platform: platform.to_string(),
+                alias: String::new(),
+                wol_mac: String::new(),
+                wol_broadcast: String::new(),
+                account_id: None,
                 online: false,
                 last_seen_unix_ms: None,
                 addr: None,
@@ -209,19 +238,235 @@ impl FakeDirectory {
         })
     }
 
-    fn devices_sync(&self) -> Result<Vec<DeviceRow>, DirectoryError> {
+    fn to_device_row(entry: &DeviceEntry) -> DeviceRow {
+        let display_name = if entry.alias.trim().is_empty() {
+            entry.name.clone()
+        } else {
+            entry.alias.clone()
+        };
+        DeviceRow {
+            short_id: entry.short_id.clone(),
+            name: display_name,
+            online: entry.online,
+            platform: entry.platform.clone(),
+            public_key: entry.public_key.clone(),
+            alias: entry.alias.clone(),
+            hostname: entry.name.clone(),
+            wol_mac: entry.wol_mac.clone(),
+            wol_broadcast: entry.wol_broadcast.clone(),
+            last_seen_unix_ms: entry.last_seen_unix_ms,
+            account_bound: entry.account_id.is_some(),
+        }
+    }
+
+    fn devices_sync(&self, secret: &SecretKey) -> Result<Vec<DeviceRow>, DirectoryError> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let caller_key = secret.public().to_string();
+        let token_account = match state.account_token.as_deref() {
+            Some(token) => Some(
+                *state
+                    .sessions
+                    .get(token)
+                    .ok_or(DirectoryError::Status(401))?,
+            ),
+            None => None,
+        };
+        let effective_account =
+            token_account.or_else(|| state.devices.get(&caller_key).and_then(|d| d.account_id));
+        let mut rows: Vec<DeviceRow> = if let Some(acct_id) = effective_account {
+            state
+                .devices
+                .values()
+                .filter(|e| e.account_id == Some(acct_id))
+                .map(Self::to_device_row)
+                .collect()
+        } else if state.accounts.is_empty() {
+            state.devices.values().map(Self::to_device_row).collect()
+        } else {
+            state
+                .devices
+                .get(&caller_key)
+                .map(Self::to_device_row)
+                .into_iter()
+                .collect()
+        };
+        rows.sort_by(|a, b| a.short_id.cmp(&b.short_id));
+        Ok(rows)
+    }
+
+    pub fn set_account_token(&self, token: Option<String>) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .account_token = token.filter(|t| !t.trim().is_empty());
+    }
+
+    fn account_register_sync(
+        &self,
+        username: &str,
+        password: &str,
+        registration_code: &str,
+    ) -> Result<AccountAuthReply, DirectoryError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(expected) = &state.registration_code
+            && expected != registration_code
+        {
+            return Err(DirectoryError::Status(401));
+        }
+        let trimmed = username.trim();
+        let valid_user = (3..=64).contains(&trimmed.len())
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'@'));
+        if !valid_user || !(8..=128).contains(&password.chars().count()) {
+            return Err(DirectoryError::Status(400));
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if state.accounts.contains_key(&key) {
+            return Err(DirectoryError::Status(409));
+        }
+        state.next_account_id += 1;
+        let id = state.next_account_id;
+        state.accounts.insert(
+            key,
+            FakeAccount {
+                id,
+                username: trimmed.to_string(),
+                password: password.to_string(),
+            },
+        );
+        state.next_session_seq += 1;
+        let token = format!("fake-session-{}-{}", id, state.next_session_seq);
+        state.sessions.insert(token.clone(), id);
+        Ok(AccountAuthReply {
+            username: trimmed.to_string(),
+            session_token: token,
+            expires_unix_ms: unix_ms().saturating_add(90 * 24 * 3600 * 1000),
+        })
+    }
+
+    fn account_login_sync(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<AccountAuthReply, DirectoryError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = username.trim().to_ascii_lowercase();
+        let Some(acct) = state.accounts.get(&key) else {
+            return Err(DirectoryError::Status(401));
+        };
+        if acct.password != password {
+            return Err(DirectoryError::Status(401));
+        }
+        let id = acct.id;
+        let stored_name = acct.username.clone();
+        state.next_session_seq += 1;
+        let token = format!("fake-session-{}-{}", id, state.next_session_seq);
+        state.sessions.insert(token.clone(), id);
+        Ok(AccountAuthReply {
+            username: stored_name,
+            session_token: token,
+            expires_unix_ms: unix_ms().saturating_add(90 * 24 * 3600 * 1000),
+        })
+    }
+
+    fn account_logout_sync(&self, token: &str) -> Result<(), DirectoryError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.sessions.remove(token).is_none() {
+            return Err(DirectoryError::Status(401));
+        }
+        Ok(())
+    }
+
+    fn account_devices_sync(&self, token: &str) -> Result<Vec<DeviceRow>, DirectoryError> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(&acct_id) = state.sessions.get(token) else {
+            return Err(DirectoryError::Status(401));
+        };
         let mut rows: Vec<DeviceRow> = state
             .devices
             .values()
-            .map(|entry| DeviceRow {
-                short_id: entry.short_id.clone(),
-                name: entry.name.clone(),
-                online: entry.online,
-            })
+            .filter(|e| e.account_id == Some(acct_id))
+            .map(Self::to_device_row)
             .collect();
         rows.sort_by(|a, b| a.short_id.cmp(&b.short_id));
         Ok(rows)
+    }
+
+    fn account_bind_device_sync(
+        &self,
+        secret: &SecretKey,
+        token: &str,
+        req: &AccountBindDeviceRequest,
+    ) -> Result<DeviceRow, DirectoryError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(&acct_id) = state.sessions.get(token) else {
+            return Err(DirectoryError::Status(401));
+        };
+        let key = secret.public().to_string();
+        let Some(entry) = state.devices.get_mut(&key) else {
+            return Err(DirectoryError::Status(401));
+        };
+        entry.account_id = Some(acct_id);
+        if let Some(alias) = &req.alias {
+            entry.alias = alias.trim().to_string();
+        }
+        if let Some(mac) = &req.wol_mac {
+            entry.wol_mac = mac.trim().to_string();
+        }
+        if let Some(broadcast) = &req.wol_broadcast {
+            entry.wol_broadcast = broadcast.trim().to_string();
+        }
+        Ok(Self::to_device_row(entry))
+    }
+
+    fn account_unbind_device_sync(
+        &self,
+        token: &str,
+        short_id: &str,
+    ) -> Result<(), DirectoryError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(&acct_id) = state.sessions.get(token) else {
+            return Err(DirectoryError::Status(401));
+        };
+        let Some(entry) = state
+            .devices
+            .values_mut()
+            .find(|e| e.short_id == short_id && e.account_id == Some(acct_id))
+        else {
+            return Err(DirectoryError::Status(404));
+        };
+        entry.account_id = None;
+        Ok(())
+    }
+
+    fn account_update_device_meta_sync(
+        &self,
+        token: &str,
+        short_id: &str,
+        req: &AccountDeviceMetaRequest,
+    ) -> Result<DeviceRow, DirectoryError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(&acct_id) = state.sessions.get(token) else {
+            return Err(DirectoryError::Status(401));
+        };
+        let Some(entry) = state
+            .devices
+            .values_mut()
+            .find(|e| e.short_id == short_id && e.account_id == Some(acct_id))
+        else {
+            return Err(DirectoryError::Status(404));
+        };
+        if let Some(alias) = &req.alias {
+            entry.alias = alias.trim().to_string();
+        }
+        if let Some(mac) = &req.wol_mac {
+            entry.wol_mac = mac.trim().to_string();
+        }
+        if let Some(broadcast) = &req.wol_broadcast {
+            entry.wol_broadcast = broadcast.trim().to_string();
+        }
+        Ok(Self::to_device_row(entry))
     }
 
     fn relay_sync(&self) -> Result<Option<String>, DirectoryError> {
@@ -274,9 +519,9 @@ impl Directory for FakeDirectory {
 
     fn devices(
         &self,
-        _secret: &SecretKey,
+        secret: &SecretKey,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<DeviceRow>, DirectoryError>> + Send + '_>> {
-        Box::pin(std::future::ready(self.devices_sync()))
+        Box::pin(std::future::ready(self.devices_sync(secret)))
     }
 
     fn relay(
@@ -284,5 +529,74 @@ impl Directory for FakeDirectory {
         _secret: &SecretKey,
     ) -> Pin<Box<dyn Future<Output = Result<Option<String>, DirectoryError>> + Send + '_>> {
         Box::pin(std::future::ready(self.relay_sync()))
+    }
+
+    fn account_register(
+        &self,
+        username: &str,
+        password: &str,
+        registration_code: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<AccountAuthReply, DirectoryError>> + Send + '_>> {
+        Box::pin(std::future::ready(self.account_register_sync(
+            username,
+            password,
+            registration_code,
+        )))
+    }
+
+    fn account_login(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<AccountAuthReply, DirectoryError>> + Send + '_>> {
+        Box::pin(std::future::ready(
+            self.account_login_sync(username, password),
+        ))
+    }
+
+    fn account_logout(
+        &self,
+        token: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), DirectoryError>> + Send + '_>> {
+        Box::pin(std::future::ready(self.account_logout_sync(token)))
+    }
+
+    fn account_devices(
+        &self,
+        token: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<DeviceRow>, DirectoryError>> + Send + '_>> {
+        Box::pin(std::future::ready(self.account_devices_sync(token)))
+    }
+
+    fn account_bind_device(
+        &self,
+        secret: &SecretKey,
+        token: &str,
+        req: &AccountBindDeviceRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<DeviceRow, DirectoryError>> + Send + '_>> {
+        Box::pin(std::future::ready(
+            self.account_bind_device_sync(secret, token, req),
+        ))
+    }
+
+    fn account_unbind_device(
+        &self,
+        token: &str,
+        short_id: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), DirectoryError>> + Send + '_>> {
+        Box::pin(std::future::ready(
+            self.account_unbind_device_sync(token, short_id),
+        ))
+    }
+
+    fn account_update_device_meta(
+        &self,
+        token: &str,
+        short_id: &str,
+        req: &AccountDeviceMetaRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<DeviceRow, DirectoryError>> + Send + '_>> {
+        Box::pin(std::future::ready(
+            self.account_update_device_meta_sync(token, short_id, req),
+        ))
     }
 }

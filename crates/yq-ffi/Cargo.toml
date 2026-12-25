@@ -25,3 +25,4 @@ windows.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 yq-core = { workspace = true, features = ["testutil"] }
+yq-server.workspace = true

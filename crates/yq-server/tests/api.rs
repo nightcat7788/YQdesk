@@ -13,7 +13,8 @@ use base64::engine::general_purpose::STANDARD;
 use iroh::{EndpointAddr, SecretKey, TransportAddr};
 use reqwest::Client;
 use yq_core::directory::{
-    API_PREFIX, Directory, DirectoryError, HttpDirectory, REGISTRATION_CODE_HEADER, SignedHeaders,
+    ACCOUNT_TOKEN_HEADER, API_PREFIX, AccountBindDeviceRequest, AccountDeviceMetaRequest,
+    Directory, DirectoryError, HttpDirectory, REGISTRATION_CODE_HEADER, SignedHeaders,
     sign_headers,
 };
 use yq_server::{RelayOpts, RunningServer, ServerError, ServerOpts, run_api};
@@ -807,6 +808,340 @@ async fn relay_formats_bare_ipv6_host_with_brackets() {
             reply.relay_url.as_deref(),
             Some(format!("http://[2001:db8::1]:{port}").as_str())
         );
+        server.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_register_login_logout_validation_and_hashed_sessions() {
+    in_timeout(async {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("yq.sqlite");
+        let (server, _printed) = run_api(ServerOpts {
+            http_bind: "127.0.0.1:0".parse().expect("bind address"),
+            db_path: db_path.clone(),
+            registration_code: Some(CODE.to_string()),
+            relay: None,
+            trust_proxy: false,
+        })
+        .await
+        .expect("run_api");
+        let base = format!("http://{}", server.http_addr);
+
+        // Wrong registration code on account register -> 401.
+        let bad_dir = HttpDirectory::new(&base, WRONG_CODE).expect("client");
+        assert!(matches!(
+            bad_dir.account_register("alice", "password123", "").await,
+            Err(DirectoryError::Status(401))
+        ));
+
+        let directory = HttpDirectory::new(&base, CODE).expect("client");
+        // Bad username / short password -> 400.
+        assert!(matches!(
+            directory.account_register("ab", "password123", "").await,
+            Err(DirectoryError::Status(400))
+        ));
+        assert!(matches!(
+            directory
+                .account_register("bad user!", "password123", "")
+                .await,
+            Err(DirectoryError::Status(400))
+        ));
+        assert!(matches!(
+            directory.account_register("alice", "short", "").await,
+            Err(DirectoryError::Status(400))
+        ));
+
+        // Valid register succeeds.
+        let reg = directory
+            .account_register("Alice_01", "strong-pass-123", "")
+            .await
+            .expect("account register");
+        assert_eq!(reg.username, "Alice_01");
+        assert!(!reg.session_token.is_empty());
+        assert!(reg.expires_unix_ms > unix_ms());
+
+        // Duplicate username (case-insensitive) -> 409.
+        assert!(matches!(
+            directory
+                .account_register("alice_01", "another-pass-456", "")
+                .await,
+            Err(DirectoryError::Status(409))
+        ));
+
+        // Plaintext session token and password MUST NOT appear in SQLite file.
+        let db_bytes = std::fs::read(&db_path).expect("read sqlite file");
+        assert!(
+            !db_bytes
+                .windows(reg.session_token.len())
+                .any(|w| w == reg.session_token.as_bytes()),
+            "session token must only be stored as SHA-256 hash"
+        );
+        assert!(
+            !db_bytes
+                .windows("strong-pass-123".len())
+                .any(|w| w == b"strong-pass-123"),
+            "password must only be stored as Argon2id hash"
+        );
+
+        // Constant-401 on unknown username vs wrong password.
+        let client = raw_client();
+        let login_url = format!("{base}{API_PREFIX}/account/login");
+        let unknown_resp = client
+            .post(&login_url)
+            .json(&serde_json::json!({ "username": "nobody", "password": "wrong-password" }))
+            .send()
+            .await
+            .expect("unknown user login");
+        let wrong_pw_resp = client
+            .post(&login_url)
+            .json(&serde_json::json!({ "username": "alice_01", "password": "wrong-password" }))
+            .send()
+            .await
+            .expect("wrong password login");
+        assert_eq!(unknown_resp.status().as_u16(), 401);
+        assert_eq!(wrong_pw_resp.status().as_u16(), 401);
+        assert_eq!(
+            unknown_resp.bytes().await.expect("body"),
+            wrong_pw_resp.bytes().await.expect("body"),
+            "unknown user and wrong password must return identical 401"
+        );
+
+        // Login works case-insensitively and returns canonical stored username.
+        let logged_in = directory
+            .account_login("alice_01", "strong-pass-123")
+            .await
+            .expect("account login");
+        assert_eq!(logged_in.username, "Alice_01");
+        assert_ne!(logged_in.session_token, reg.session_token);
+
+        // Logout destroys only that session token.
+        directory
+            .account_logout(&logged_in.session_token)
+            .await
+            .expect("logout");
+        assert!(matches!(
+            directory.account_devices(&logged_in.session_token).await,
+            Err(DirectoryError::Status(401))
+        ));
+        // Original registration session still works until logged out.
+        let devs = directory
+            .account_devices(&reg.session_token)
+            .await
+            .expect("original session still live");
+        assert!(devs.is_empty());
+
+        server.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_device_enrolment_without_reg_code_binding_meta_and_isolation() {
+    in_timeout(async {
+        let (server, base, _dir) = started(CODE).await;
+        let admin_dir = HttpDirectory::new(&base, CODE).expect("admin client");
+
+        let alice = admin_dir
+            .account_register("alice", "alice-password-1", "")
+            .await
+            .expect("register alice");
+        let bob = admin_dir
+            .account_register("bob", "bob-password-123", "")
+            .await
+            .expect("register bob");
+
+        // New device registers using ONLY X-YQ-Account (empty registration code!).
+        let alice_dir = HttpDirectory::new(&base, "")
+            .expect("alice client")
+            .with_account_token(alice.session_token.clone());
+        let dev_a1 = SecretKey::generate();
+        let id_a1 = alice_dir
+            .register(&dev_a1, "Workstation-A1", "windows", "")
+            .await
+            .expect("register via X-YQ-Account without X-YQ-Reg");
+        alice_dir
+            .publish(&dev_a1, &sample_addr(&dev_a1))
+            .await
+            .expect("publish a1");
+
+        let bound_a1 = alice_dir
+            .account_bind_device(
+                &dev_a1,
+                &alice.session_token,
+                &AccountBindDeviceRequest {
+                    alias: Some("Office Desk".into()),
+                    wol_mac: Some("aa-bb-cc-dd-ee-01".into()),
+                    wol_broadcast: Some("192.168.1.255".into()),
+                },
+            )
+            .await
+            .expect("bind a1");
+        assert_eq!(bound_a1.short_id, id_a1);
+        assert_eq!(bound_a1.name, "Office Desk");
+        assert_eq!(bound_a1.alias, "Office Desk");
+        assert_eq!(bound_a1.hostname, "Workstation-A1");
+        assert_eq!(bound_a1.wol_mac, "AA:BB:CC:DD:EE:01");
+        assert_eq!(bound_a1.wol_broadcast, "192.168.1.255");
+        assert_eq!(bound_a1.public_key, dev_a1.public().to_string());
+        assert!(bound_a1.account_bound);
+        assert!(bound_a1.online);
+
+        // Second device for Alice.
+        let dev_a2 = SecretKey::generate();
+        let id_a2 = alice_dir
+            .register(&dev_a2, "Laptop-A2", "macos", "")
+            .await
+            .expect("register a2");
+        alice_dir
+            .account_bind_device(
+                &dev_a2,
+                &alice.session_token,
+                &AccountBindDeviceRequest::default(),
+            )
+            .await
+            .expect("bind a2");
+
+        // Bob's device.
+        let bob_dir = HttpDirectory::new(&base, "")
+            .expect("bob client")
+            .with_account_token(bob.session_token.clone());
+        let dev_b1 = SecretKey::generate();
+        let id_b1 = bob_dir
+            .register(&dev_b1, "Bob-PC", "linux", "")
+            .await
+            .expect("register b1");
+        bob_dir
+            .account_bind_device(
+                &dev_b1,
+                &bob.session_token,
+                &AccountBindDeviceRequest::default(),
+            )
+            .await
+            .expect("bind b1");
+
+        // Unbound device U1 (registered via reg code, not bound to any account).
+        let dev_u1 = SecretKey::generate();
+        let id_u1 = admin_dir
+            .register(&dev_u1, "Unbound-PC", "windows", "")
+            .await
+            .expect("register u1");
+
+        // Tenant isolation on GET /api/v1/devices:
+        // 1. Alice with X-YQ-Account sees ONLY A1 and A2.
+        let alice_list = alice_dir.devices(&dev_a1).await.expect("alice devices");
+        let alice_ids: Vec<&str> = alice_list.iter().map(|d| d.short_id.as_str()).collect();
+        assert_eq!(alice_ids.len(), 2);
+        assert!(alice_ids.contains(&id_a1.as_str()));
+        assert!(alice_ids.contains(&id_a2.as_str()));
+
+        // 2. Alice's bound device WITHOUT X-YQ-Account (like YQdeskService) also sees ONLY A1 & A2!
+        let headless_dir = HttpDirectory::new(&base, "").expect("no-token client");
+        let service_list = headless_dir
+            .devices(&dev_a1)
+            .await
+            .expect("bound device without token sees own account");
+        assert_eq!(service_list.len(), 2);
+        assert!(service_list.iter().all(|d| d.account_bound));
+
+        // 3. Bob sees ONLY B1.
+        let bob_list = bob_dir.devices(&dev_b1).await.expect("bob devices");
+        assert_eq!(bob_list.len(), 1);
+        assert_eq!(bob_list[0].short_id, id_b1);
+
+        // 4. Unbound device U1 without token sees ONLY itself (zero cross-tenant leakage!).
+        let unbound_list = headless_dir
+            .devices(&dev_u1)
+            .await
+            .expect("unbound device devices");
+        assert_eq!(unbound_list.len(), 1);
+        assert_eq!(unbound_list[0].short_id, id_u1);
+        assert!(!unbound_list[0].account_bound);
+
+        // 5. Invalid X-YQ-Account header on GET /api/v1/devices -> 401.
+        let bad_token_dir = HttpDirectory::new(&base, "")
+            .expect("bad token client")
+            .with_account_token("invalid-token");
+        assert!(matches!(
+            bad_token_dir.devices(&dev_a1).await,
+            Err(DirectoryError::Status(401))
+        ));
+
+        // Cross-account unbind & meta MUST return 404.
+        assert!(matches!(
+            bob_dir
+                .account_unbind_device(&bob.session_token, &id_a1)
+                .await,
+            Err(DirectoryError::Status(404))
+        ));
+        assert!(matches!(
+            bob_dir
+                .account_update_device_meta(
+                    &bob.session_token,
+                    &id_a1,
+                    &AccountDeviceMetaRequest {
+                        alias: Some("Hijacked".into()),
+                        ..Default::default()
+                    },
+                )
+                .await,
+            Err(DirectoryError::Status(404))
+        ));
+
+        // Invalid WOL MAC on meta -> 400.
+        assert!(matches!(
+            alice_dir
+                .account_update_device_meta(
+                    &alice.session_token,
+                    &id_a1,
+                    &AccountDeviceMetaRequest {
+                        wol_mac: Some("not-a-mac".into()),
+                        ..Default::default()
+                    },
+                )
+                .await,
+            Err(DirectoryError::Status(400))
+        ));
+
+        // Clearing alias falls back to hostname while keeping WOL MAC intact.
+        let updated = alice_dir
+            .account_update_device_meta(
+                &alice.session_token,
+                &id_a1,
+                &AccountDeviceMetaRequest {
+                    alias: Some(String::new()),
+                    wol_mac: None,
+                    wol_broadcast: None,
+                },
+            )
+            .await
+            .expect("clear alias");
+        assert_eq!(updated.alias, "");
+        assert_eq!(updated.name, "Workstation-A1");
+        assert_eq!(updated.wol_mac, "AA:BB:CC:DD:EE:01");
+
+        // Unbind A2 -> 204; second unbind -> 404; Alice now has only A1.
+        alice_dir
+            .account_unbind_device(&alice.session_token, &id_a2)
+            .await
+            .expect("unbind a2");
+        assert!(matches!(
+            alice_dir
+                .account_unbind_device(&alice.session_token, &id_a2)
+                .await,
+            Err(DirectoryError::Status(404))
+        ));
+        let remaining = alice_dir
+            .account_devices(&alice.session_token)
+            .await
+            .expect("remaining devices");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].short_id, id_a1);
+
+        // Verify raw X-YQ-Account header constant matches wire protocol.
+        assert_eq!(ACCOUNT_TOKEN_HEADER, "X-YQ-Account");
+
         server.shutdown().await;
     })
     .await;

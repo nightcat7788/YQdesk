@@ -8,6 +8,7 @@
 //! - Heap-allocated UTF-8 NUL-terminated return strings released via
 //!   [`yq_ffi_free_string`].
 
+mod account_host;
 mod auth_store;
 mod controlled_host;
 mod controller_host;
@@ -948,11 +949,13 @@ mod tests {
                     short_id: "111222333".to_owned(),
                     name: "ThisPC".to_owned(),
                     online: true,
+                    ..Default::default()
                 },
                 yq_core::directory::DeviceRow {
                     short_id: "222333444".to_owned(),
                     name: "RemotePC".to_owned(),
                     online: true,
+                    ..Default::default()
                 },
             ],
         );

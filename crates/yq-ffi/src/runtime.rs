@@ -12,6 +12,7 @@ use yq_core::gamepad::{GamepadSnapshot, MAX_GAMEPADS};
 use yq_core::protocol::{ColorMode, QualityTier};
 use yq_core::settings::{AuthStateFile, SettingsStore, parse_share_text};
 
+use crate::account_host::{AccountHost, sync_account_state_from_disk};
 use crate::auth_store::{
     FfiAuthState, SecuritySettings, default_data_dir, generate_fixed_password, generate_temp_code,
     list_trusted_devices, load_or_create_node_key, load_security, recent_device_snapshots,
@@ -46,6 +47,7 @@ struct FfiRuntime {
     controlled: Arc<ControlledBridge>,
     controller: ControllerHost,
     service: Arc<ServiceCoordinator>,
+    account: AccountHost,
 }
 
 static GLOBAL_RUNTIME: Mutex<Option<Arc<FfiRuntime>>> = Mutex::new(None);
@@ -144,11 +146,14 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
             auth_dual: security.dual,
             refresh_mode: refresh_to_mode(security.refresh),
             allow_terminal: security.allow_terminal,
+            account_auto_trust: security.account_auto_trust,
+            account_require_password: security.account_require_password,
             password_status: String::new(),
             trusted_devices: trusted_list,
         };
         s.recent_devices = recent_list;
     });
+    sync_account_state_from_disk(&data_dir, &state);
     wol_host::sync_wol_state(&state, &settings.wol_bindings);
     port_forward_host::sync_port_forwards_from_disk(&data_dir, &state);
     preset_host::sync_presets_and_macros_from_disk(&data_dir, &state);
@@ -191,6 +196,14 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
         delegated_tx,
         initial_delegated,
     );
+    let account = AccountHost::new(
+        rt_handle.clone(),
+        data_dir.clone(),
+        node_key.key.clone(),
+        Arc::clone(&state),
+        Arc::clone(&controlled),
+        Arc::clone(&controlling_short_id),
+    );
     let controller = ControllerHost::new(
         rt_handle,
         data_dir.clone(),
@@ -206,6 +219,7 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
         controlled,
         controller,
         service,
+        account,
     }));
     Ok(())
 }
@@ -281,6 +295,7 @@ enum Command {
     SetOverlayShow {
         show: bool,
     },
+    #[serde(alias = "saveSecurity")]
     SaveSecurity {
         #[serde(rename = "authCode")]
         auth_code: bool,
@@ -292,6 +307,10 @@ enum Command {
         refresh_mode: u8,
         #[serde(rename = "allowTerminal", default)]
         allow_terminal: Option<bool>,
+        #[serde(rename = "accountAutoTrust", default)]
+        account_auto_trust: Option<bool>,
+        #[serde(rename = "accountRequirePassword", default)]
+        account_require_password: Option<bool>,
     },
     GeneratePassword,
     ChangePassword {
@@ -403,6 +422,7 @@ enum Command {
     TerminalClear,
     TerminalClose,
     // Wake-on-LAN
+    #[serde(alias = "wolBind")]
     WolBind {
         id: String,
         #[serde(default)]
@@ -411,6 +431,7 @@ enum Command {
         #[serde(default)]
         broadcast: String,
     },
+    #[serde(alias = "wolUnbind")]
     WolUnbind {
         id: String,
     },
@@ -463,11 +484,72 @@ enum Command {
     ServiceStart,
     ServiceStop,
     ServiceSync,
+    // Account & multi-device binding
+    #[serde(alias = "accountRegister")]
+    AccountRegister {
+        #[serde(rename = "serverUrl")]
+        server_url: String,
+        #[serde(rename = "registrationCode", default)]
+        registration_code: String,
+        username: String,
+        password: String,
+        #[serde(rename = "bindThisDevice", default = "default_bind_this_device")]
+        bind_this_device: bool,
+    },
+    #[serde(alias = "accountLogin")]
+    AccountLogin {
+        #[serde(rename = "serverUrl")]
+        server_url: String,
+        #[serde(rename = "registrationCode", default)]
+        registration_code: String,
+        username: String,
+        password: String,
+        #[serde(rename = "bindThisDevice", default = "default_bind_this_device")]
+        bind_this_device: bool,
+    },
+    #[serde(alias = "accountLogout")]
+    AccountLogout,
+    #[serde(alias = "accountBindLocal")]
+    AccountBindLocal,
+    #[serde(alias = "accountUnbindLocal")]
+    AccountUnbindLocal,
+    #[serde(alias = "accountUnbindDevice")]
+    AccountUnbindDevice {
+        id: String,
+    },
+    #[serde(alias = "accountRenameDevice")]
+    AccountRenameDevice {
+        id: String,
+        alias: String,
+    },
+}
+
+fn default_bind_this_device() -> bool {
+    true
+}
+
+/// Parses a JSON command string, accepting both the canonical `"op"` tag and
+/// the `"cmd"` alias used in spec payloads.
+fn parse_command_json(cmd_str: &str) -> Result<Command, serde_json::Error> {
+    match serde_json::from_str::<Command>(cmd_str) {
+        Ok(cmd) => Ok(cmd),
+        Err(first_err) => {
+            if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(cmd_str)
+                && let Some(obj) = value.as_object_mut()
+                && !obj.contains_key("op")
+                && let Some(cmd_val) = obj.remove("cmd")
+            {
+                obj.insert("op".to_owned(), cmd_val);
+                return serde_json::from_value::<Command>(value);
+            }
+            Err(first_err)
+        }
+    }
 }
 
 /// Executes a JSON command string and returns a JSON response string.
 pub fn dispatch_json(cmd_str: &str) -> String {
-    let cmd: Command = match serde_json::from_str(cmd_str) {
+    let cmd: Command = match parse_command_json(cmd_str) {
         Ok(c) => c,
         Err(err) => return DispatchResponse::err(format!("命令解析失败：{err}")).to_json(),
     };
@@ -621,17 +703,30 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             auth_dual,
             refresh_mode,
             allow_terminal,
+            account_auto_trust,
+            account_require_password,
         } => {
             let refresh = mode_to_refresh(refresh_mode);
             let effective_prompt = auth_prompt || auth_dual;
-            let effective_terminal =
-                allow_terminal.unwrap_or_else(|| rt.state.lock().security.allow_terminal);
+            let (cur_terminal, cur_auto_trust, cur_require_pw) = {
+                let guard = rt.state.lock();
+                (
+                    guard.security.allow_terminal,
+                    guard.security.account_auto_trust,
+                    guard.security.account_require_password,
+                )
+            };
+            let effective_terminal = allow_terminal.unwrap_or(cur_terminal);
+            let effective_auto_trust = account_auto_trust.unwrap_or(cur_auto_trust);
+            let effective_require_pw = account_require_password.unwrap_or(cur_require_pw);
             let sec = SecuritySettings {
                 code: auth_code,
                 prompt: effective_prompt,
                 dual: auth_dual,
                 refresh: refresh.clone(),
                 allow_terminal: effective_terminal,
+                account_auto_trust: effective_auto_trust,
+                account_require_password: effective_require_pw,
             };
             match save_security(&rt.data_dir, &sec) {
                 Ok(()) => {
@@ -643,6 +738,10 @@ pub fn dispatch_json(cmd_str: &str) -> String {
                         s.security.auth_dual = auth_dual;
                         s.security.refresh_mode = refresh_mode.min(2);
                         s.security.allow_terminal = effective_terminal;
+                        s.security.account_auto_trust = effective_auto_trust;
+                        s.security.account_require_password = effective_require_pw;
+                        s.account.auto_trust_peers = effective_auto_trust;
+                        s.account.require_password = effective_require_pw;
                         s.auth_summary = summary;
                     });
                     DispatchResponse::ok().to_json()
@@ -860,11 +959,24 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             mac,
             broadcast,
         } => match wol_host::bind_wol(&rt.data_dir, &rt.state, &id, &name, &mac, &broadcast) {
-            Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
+            Ok(msg) => {
+                if let Ok(parsed_mac) = yq_core::wol::parse_mac(&mac) {
+                    rt.account.sync_wol_meta_best_effort(
+                        id,
+                        yq_core::wol::format_mac(parsed_mac),
+                        broadcast.trim().to_owned(),
+                    );
+                }
+                DispatchResponse::ok_msg(msg).to_json()
+            }
             Err(err) => DispatchResponse::err(err).to_json(),
         },
         Command::WolUnbind { id } => match wol_host::unbind_wol(&rt.data_dir, &rt.state, &id) {
-            Ok(()) => DispatchResponse::ok_msg("已解除 MAC 绑定").to_json(),
+            Ok(()) => {
+                rt.account
+                    .sync_wol_meta_best_effort(id, String::new(), String::new());
+                DispatchResponse::ok_msg("已解除 MAC 绑定").to_json()
+            }
             Err(err) => DispatchResponse::err(err).to_json(),
         },
         Command::WolWake {
@@ -962,6 +1074,58 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             Err(err) => DispatchResponse::err(err).to_json(),
         },
         Command::ServiceSync => match rt.service.dispatch_action(ServiceAction::Sync) {
+            Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::AccountRegister {
+            server_url,
+            registration_code,
+            username,
+            password,
+            bind_this_device,
+        } => match rt.account.register(
+            server_url,
+            registration_code,
+            username,
+            password,
+            bind_this_device,
+        ) {
+            Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::AccountLogin {
+            server_url,
+            registration_code,
+            username,
+            password,
+            bind_this_device,
+        } => match rt.account.login(
+            server_url,
+            registration_code,
+            username,
+            password,
+            bind_this_device,
+        ) {
+            Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::AccountLogout => match rt.account.logout() {
+            Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::AccountBindLocal => match rt.account.bind_local() {
+            Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::AccountUnbindLocal => match rt.account.unbind_local() {
+            Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::AccountUnbindDevice { id } => match rt.account.unbind_device(id) {
+            Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::AccountRenameDevice { id, alias } => match rt.account.rename_device(id, alias) {
             Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
             Err(err) => DispatchResponse::err(err).to_json(),
         },

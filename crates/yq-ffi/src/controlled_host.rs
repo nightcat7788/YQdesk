@@ -418,7 +418,7 @@ async fn run_controlled_host(
         }
     };
     let grace = Arc::new(GraceTrust::new());
-    let trusted_fn = trusted_closure(trusted_devices, Arc::clone(&grace));
+    let trusted_fn = trusted_closure(data_dir.clone(), trusted_devices, Arc::clone(&grace));
     let tokens = TicketTokens::default();
 
     // Presence supervisor task.

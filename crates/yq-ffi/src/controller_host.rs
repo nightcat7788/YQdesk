@@ -439,7 +439,8 @@ async fn run_controller_task(
     let settings = SettingsStore::open(&ctx.data_dir)
         .and_then(|s| s.load())
         .unwrap_or_default();
-    let directory = DirectoryHandle::from_settings(&settings, ctx.secret_key.clone());
+    let directory =
+        DirectoryHandle::from_data_dir(&ctx.data_dir, &settings, ctx.secret_key.clone());
 
     let resolved = match ctx.kind {
         TargetKind::Ticket => match Ticket::decode_from_string(&ctx.target_str) {

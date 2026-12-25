@@ -371,3 +371,188 @@ fn read_only_session_refuses_media_fps_and_gamepad_dispatch_synchronously() {
     stop_srv.store(true, Ordering::Relaxed);
     let _ = rt.block_on(srv);
 }
+
+#[test]
+fn account_c_abi_end_to_end_bind_rename_wol_sync_security_and_logout() {
+    use iroh::{EndpointAddr, SecretKey, TransportAddr};
+    use std::time::{Duration, Instant};
+    use yq_core::directory::{AccountBindDeviceRequest, Directory, HttpDirectory};
+    use yq_core::settings::{AccountPeersStore, AccountSessionStore};
+    use yq_server::{ServerOpts, run_api};
+
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let srv_dir = tempfile::tempdir().unwrap();
+    let (server, base) = rt.block_on(async {
+        let (srv, _) = run_api(ServerOpts {
+            http_bind: "127.0.0.1:0".parse().unwrap(),
+            db_path: srv_dir.path().join("yq.sqlite"),
+            registration_code: Some("ffi-reg-code".into()),
+            relay: None,
+            trust_proxy: false,
+        })
+        .await
+        .expect("start yq-server");
+        let base = format!("http://{}", srv.http_addr);
+        (srv, base)
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_c = CString::new(tmp.path().to_str().unwrap()).unwrap();
+    unsafe {
+        yq_ffi_shutdown();
+        assert_eq!(yq_ffi_init(dir_c.as_ptr()), 0);
+    }
+
+    // 1. Initial schema check for `account` and `security` extensions.
+    let init_state = get_state();
+    assert_eq!(init_state["account"]["loggedIn"], false);
+    assert_eq!(init_state["account"]["username"], "");
+    assert_eq!(init_state["account"]["thisDeviceBound"], false);
+    assert_eq!(init_state["account"]["autoTrustPeers"], true);
+    assert_eq!(init_state["account"]["requirePassword"], false);
+    assert_eq!(init_state["account"]["peerCount"], 0);
+    assert_eq!(init_state["account"]["busy"], false);
+    assert_eq!(init_state["account"]["statusKind"], "none");
+    assert_eq!(init_state["security"]["accountAutoTrust"], true);
+    assert_eq!(init_state["security"]["accountRequirePassword"], false);
+
+    // 2. Register & bind local via canonical `op: account_register`.
+    let reg_resp = dispatch(&json!({
+        "op": "account_register",
+        "serverUrl": base,
+        "registrationCode": "ffi-reg-code",
+        "username": "ffi_alice",
+        "password": "ffi-password-123",
+        "bindThisDevice": true
+    }));
+    assert_eq!(reg_resp["ok"], true, "register dispatch failed: {reg_resp}");
+
+    let start = Instant::now();
+    let mut logged_in_ok = false;
+    while start.elapsed() < Duration::from_secs(10) {
+        let s = get_state();
+        if s["account"]["busy"] == false && s["account"]["loggedIn"] == true {
+            assert_eq!(s["account"]["username"], "ffi_alice");
+            assert_eq!(s["account"]["thisDeviceBound"], true);
+            assert_eq!(s["account"]["statusKind"], "ok");
+            logged_in_ok = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(logged_in_ok, "account_register did not complete in time");
+
+    // 3. Register a second peer device under the same account on the server.
+    let peer_secret = SecretKey::generate();
+    let peer_short_id = rt.block_on(async {
+        let sess = AccountSessionStore::open(tmp.path())
+            .unwrap()
+            .load()
+            .unwrap();
+        let peer_dir = HttpDirectory::new(&base, "")
+            .unwrap()
+            .with_account_token(sess.session_token.clone());
+        let sid = peer_dir
+            .register(&peer_secret, "PeerMacBook", "macos", "")
+            .await
+            .unwrap();
+        let addr = EndpointAddr::from_parts(
+            peer_secret.public(),
+            [TransportAddr::Ip("127.0.0.1:9999".parse().unwrap())],
+        );
+        peer_dir.publish(&peer_secret, &addr).await.unwrap();
+        peer_dir
+            .account_bind_device(
+                &peer_secret,
+                &sess.session_token,
+                &AccountBindDeviceRequest::default(),
+            )
+            .await
+            .unwrap();
+        sid
+    });
+
+    // 4. Rename peer via spec `"cmd": "accountRenameDevice"` alias & verify state + peers sync!
+    let rename_resp = dispatch(&json!({
+        "cmd": "accountRenameDevice",
+        "id": peer_short_id,
+        "alias": "MacBook 工作室"
+    }));
+    assert_eq!(rename_resp["ok"], true, "rename failed: {rename_resp}");
+
+    let start = Instant::now();
+    let mut renamed_ok = false;
+    while start.elapsed() < Duration::from_secs(5) {
+        let s = get_state();
+        if s["account"]["busy"] == false
+            && s["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["id"] == peer_short_id && d["alias"] == "MacBook 工作室")
+        {
+            let dev = s["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["id"] == peer_short_id)
+                .unwrap();
+            assert_eq!(dev["name"], "MacBook 工作室");
+            assert_eq!(dev["hostname"], "PeerMacBook");
+            assert_eq!(dev["accountBound"], true);
+            assert!(dev["lastSeenUnixMs"].as_u64().unwrap_or(0) > 0);
+            assert_eq!(s["account"]["peerCount"], 1);
+            renamed_ok = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(renamed_ok, "accountRenameDevice did not update devices");
+
+    // Verify `account_peers.json` recorded the peer EndpointId.
+    let peers = AccountPeersStore::open(tmp.path()).unwrap().load().unwrap();
+    assert!(peers.contains_peer(&peer_secret.public()));
+
+    // 5. Save security flags and verify snapshot sync.
+    assert_eq!(
+        dispatch(&json!({
+            "op": "save_security",
+            "authCode": true,
+            "authPrompt": true,
+            "authDual": false,
+            "refreshMode": 2,
+            "accountAutoTrust": false,
+            "accountRequirePassword": true
+        }))["ok"],
+        true
+    );
+    let sec_state = get_state();
+    assert_eq!(sec_state["security"]["accountAutoTrust"], false);
+    assert_eq!(sec_state["security"]["accountRequirePassword"], true);
+    assert_eq!(sec_state["account"]["autoTrustPeers"], false);
+    assert_eq!(sec_state["account"]["requirePassword"], true);
+
+    // 6. Logout via `"cmd": "accountLogout"` immediately clears session & peer trust!
+    assert_eq!(dispatch(&json!({ "cmd": "accountLogout" }))["ok"], true);
+    let after_logout = get_state();
+    assert_eq!(after_logout["account"]["loggedIn"], false);
+    assert_eq!(after_logout["account"]["thisDeviceBound"], false);
+    assert_eq!(after_logout["account"]["peerCount"], 0);
+    let peers_after = AccountPeersStore::open(tmp.path()).unwrap().load().unwrap();
+    assert!(!peers_after.contains_peer(&peer_secret.public()));
+    assert!(
+        !AccountSessionStore::open(tmp.path())
+            .unwrap()
+            .load()
+            .unwrap()
+            .is_logged_in()
+    );
+
+    unsafe { yq_ffi_shutdown() };
+    rt.block_on(server.shutdown());
+}

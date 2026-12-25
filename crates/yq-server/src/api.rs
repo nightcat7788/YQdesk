@@ -25,7 +25,10 @@ use yq_core::directory::{
     PublishRequest, RegisterReply, RegisterRequest, RelayReply, verify_headers,
 };
 
-use crate::auth::{self, RegistrationGuard, Signed, WrongCodeLimiter, parse_signed_headers};
+use crate::account_api;
+use crate::auth::{
+    self, ChallengeGuard, Signed, WrongCodeLimiter, parse_signed_headers, resolve_optional_account,
+};
 use crate::db::Db;
 use crate::relay::{RelayHandle, RelayOpts, spawn_relay};
 
@@ -69,6 +72,9 @@ pub struct ApiState {
     /// The registration code's Argon2id PHC hash, cached at startup so
     /// `RegistrationGuard` never contends on the SQLite mutex to read it.
     pub(crate) registration_hash: Arc<str>,
+    /// Pre-computed Argon2id PHC hash used for timing-safe dummy verification
+    /// when `POST /api/v1/account/login` receives an unknown username.
+    pub(crate) dummy_password_hash: Arc<str>,
     /// Bounds concurrent Argon2id verifications across the server.
     pub(crate) argon2_permits: Arc<tokio::sync::Semaphore>,
     /// The relay address handed out as-is; `Some` when a public host is
@@ -180,12 +186,14 @@ pub async fn run_api(opts: ServerOpts) -> Result<(RunningServer, Option<String>)
             }
         },
     };
+    let dummy_password_hash = auth::hash_registration_code("yq-dummy-account-timing-guard")?;
     let state = ApiState {
         db: Arc::new(db),
         nonces: Arc::new(NonceCache::new(NONCE_TTL)),
         challenges: Arc::new(Mutex::new(HashMap::new())),
         wrong_codes: Arc::new(WrongCodeLimiter::new()),
         registration_hash: Arc::from(registration_hash),
+        dummy_password_hash: Arc::from(dummy_password_hash),
         argon2_permits: Arc::new(tokio::sync::Semaphore::new(auth::MAX_CONCURRENT_ARGON2)),
         relay_url,
         relay_port,
@@ -198,6 +206,34 @@ pub async fn run_api(opts: ServerOpts) -> Result<(RunningServer, Option<String>)
         .route(&format!("{API_PREFIX}/addresses"), post(publish))
         .route(&format!("{API_PREFIX}/lookup/{{short_id}}"), get(lookup))
         .route(&format!("{API_PREFIX}/relay"), get(relay))
+        .route(
+            &format!("{API_PREFIX}/account/register"),
+            post(account_api::account_register),
+        )
+        .route(
+            &format!("{API_PREFIX}/account/login"),
+            post(account_api::account_login),
+        )
+        .route(
+            &format!("{API_PREFIX}/account/logout"),
+            post(account_api::account_logout),
+        )
+        .route(
+            &format!("{API_PREFIX}/account/devices"),
+            get(account_api::account_devices),
+        )
+        .route(
+            &format!("{API_PREFIX}/account/devices/bind"),
+            post(account_api::account_bind_device),
+        )
+        .route(
+            &format!("{API_PREFIX}/account/devices/{{short_id}}/unbind"),
+            post(account_api::account_unbind_device),
+        )
+        .route(
+            &format!("{API_PREFIX}/account/devices/{{short_id}}/meta"),
+            post(account_api::account_device_meta),
+        )
         .route("/health", get(health))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(opts.http_bind)
@@ -229,12 +265,12 @@ pub async fn run_api(opts: ServerOpts) -> Result<(RunningServer, Option<String>)
     ))
 }
 
-/// POST /api/v1/devices/challenge — issues the 32-byte challenge after the
-/// registration code checks out; every rejected credential is the constant
-/// 401 (RegistrationGuard).
+/// POST /api/v1/devices/challenge — issues the 32-byte challenge after either
+/// a valid `X-YQ-Account` session token or the `X-YQ-Reg` registration code
+/// checks out; every rejected credential is the constant 401 (`ChallengeGuard`).
 async fn challenge(
     State(state): State<ApiState>,
-    _guard: RegistrationGuard,
+    _guard: ChallengeGuard,
     req: Request,
 ) -> Response {
     let (_, body) = req.into_parts();
@@ -424,11 +460,38 @@ async fn lookup(
     .into_response()
 }
 
-/// GET /api/v1/devices — every registered device with its online state.
-async fn devices(State(state): State<ApiState>, _signed: Signed) -> Response {
+/// GET /api/v1/devices — lists visible devices with strict tenant isolation
+/// once any account exists:
+/// 1. Valid `X-YQ-Account` header -> only devices bound to that account
+///    (invalid/expired `X-YQ-Account` -> 401).
+/// 2. No `X-YQ-Account`, caller device bound to an account -> only devices
+///    bound to `signed.device.account_id`.
+/// 3. No `X-YQ-Account`, caller unbound, `accounts` table is empty -> legacy
+///    single-tenant private server mode (all registered devices).
+/// 4. No `X-YQ-Account`, caller unbound, `accounts` table non-empty -> only
+///    the caller device itself (zero cross-tenant leakage).
+async fn devices(State(state): State<ApiState>, headers: HeaderMap, signed: Signed) -> Response {
+    let token_account = match resolve_optional_account(&headers, &state).await {
+        Ok(acct) => acct,
+        Err(resp) => return resp,
+    };
+    let effective_account_id = token_account.map(|a| a.id).or(signed.device.account_id);
+    let caller_device_id = signed.device.id;
     let db = Arc::clone(&state.db);
     let now = unix_ms();
-    let devices = match tokio::task::spawn_blocking(move || db.devices(now, HEARTBEAT_WINDOW)).await
+    let devices = match tokio::task::spawn_blocking(move || {
+        if let Some(account_id) = effective_account_id {
+            db.devices_for_account(account_id, now, HEARTBEAT_WINDOW)
+        } else if !db.has_any_account()? {
+            db.devices(now, HEARTBEAT_WINDOW)
+        } else {
+            Ok(db
+                .device_row_by_id(caller_device_id, now, HEARTBEAT_WINDOW)?
+                .into_iter()
+                .collect())
+        }
+    })
+    .await
     {
         Ok(Ok(devices)) => devices,
         Ok(Err(_)) | Err(_) => return internal(),
@@ -534,6 +597,11 @@ pub(crate) fn bad_request() -> Response {
 /// An unknown short ID.
 pub(crate) fn not_found() -> Response {
     (StatusCode::NOT_FOUND, "not found").into_response()
+}
+
+/// A duplicate unique resource (such as an already-registered username).
+pub(crate) fn conflict() -> Response {
+    (StatusCode::CONFLICT, "conflict").into_response()
 }
 
 /// A storage or randomness failure: nothing about the request was wrong.

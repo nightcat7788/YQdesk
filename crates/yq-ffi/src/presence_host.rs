@@ -39,7 +39,8 @@ pub(crate) async fn run_presence_supervisor(
             .and_then(|s| s.load())
             .unwrap_or_default();
 
-        let Some(handle) = DirectoryHandle::from_settings(&settings, secret.clone()) else {
+        let Some(handle) = DirectoryHandle::from_data_dir(&data_dir, &settings, secret.clone())
+        else {
             if !*service_delegated.borrow() {
                 state.update(|s| {
                     s.footer_status = "未配置目录服务器".to_owned();
@@ -90,8 +91,8 @@ pub(crate) async fn run_presence_supervisor(
             if *service_delegated.borrow_and_update() {
                 // While YQdeskService is active, NEVER register/publish GUI's
                 // endpoint address so the service remains the sole directory
-                // heartbeat owner. Keep the device list fresh (read-only) for
-                // outgoing controller sessions.
+                // heartbeat owner. Keep the device list & account peer state
+                // fresh (read-only) for outgoing controller sessions.
                 if let Ok(rows) = handle.dir.devices(&handle.secret).await {
                     let local_id = {
                         let cur = state.lock().device_id.clone();
@@ -101,11 +102,14 @@ pub(crate) async fn run_presence_supervisor(
                             Some(cur)
                         }
                     };
-                    apply_directory_devices(
-                        &state,
-                        &controlling_short_id,
+                    let local_pk = handle.secret.public().to_string();
+                    crate::account_host::apply_account_devices_and_peers(
+                        &data_dir,
+                        &local_pk,
                         local_id.as_deref(),
                         rows,
+                        &state,
+                        &controlling_short_id,
                     );
                 }
                 continue;
@@ -171,11 +175,14 @@ pub(crate) async fn run_presence_supervisor(
                 let addr = watcher.get();
                 let _ = handle.dir.publish(&handle.secret, &addr).await;
                 if let Ok(rows) = handle.dir.devices(&handle.secret).await {
-                    apply_directory_devices(
-                        &state,
-                        &controlling_short_id,
+                    let local_pk = handle.secret.public().to_string();
+                    crate::account_host::apply_account_devices_and_peers(
+                        &data_dir,
+                        &local_pk,
                         registered.as_deref(),
                         rows,
+                        &state,
+                        &controlling_short_id,
                     );
                 }
             }
@@ -202,14 +209,28 @@ pub(crate) fn apply_directory_devices(
             continue;
         }
         let controlled = active_target.as_deref() == Some(row.short_id.as_str());
+        let platform = if row.platform.trim().is_empty() {
+            "windows".to_owned()
+        } else {
+            row.platform
+        };
+        let hostname = if row.hostname.trim().is_empty() {
+            row.name.clone()
+        } else {
+            row.hostname
+        };
         list.push(DeviceSnapshot {
             id: row.short_id,
             name: row.name,
-            platform: "windows".to_owned(),
+            alias: row.alias,
+            hostname,
+            platform,
             online: row.online,
             controlled,
-            mac: String::new(),
-            broadcast: String::new(),
+            account_bound: row.account_bound,
+            last_seen_unix_ms: row.last_seen_unix_ms.unwrap_or(0),
+            mac: row.wol_mac,
+            broadcast: row.wol_broadcast,
         });
     }
     state.update(|s| {
@@ -224,10 +245,12 @@ pub(crate) fn apply_directory_devices(
             })
             .collect();
         for dev in &mut list {
-            let key = normalize_short_id(&dev.id);
-            if let Some((mac, broadcast)) = bindings.get(&key) {
-                dev.mac = mac.clone();
-                dev.broadcast = broadcast.clone();
+            if dev.mac.is_empty() {
+                let key = normalize_short_id(&dev.id);
+                if let Some((mac, broadcast)) = bindings.get(&key) {
+                    dev.mac = mac.clone();
+                    dev.broadcast = broadcast.clone();
+                }
             }
         }
         s.devices = list;

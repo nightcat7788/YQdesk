@@ -4,10 +4,12 @@
 //! thousand devices): every method takes the lock, runs its statements and
 //! returns a typed error — nothing here panics on bad rows or wrong shapes.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use iroh::PublicKey;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use yq_core::directory::DeviceRow;
 
@@ -24,6 +26,8 @@ pub enum DbError {
     Random(getrandom::Error),
     #[error("could not allocate a unique short id")]
     ShortIdExhausted,
+    #[error("username already exists")]
+    UsernameTaken,
 }
 
 // `getrandom::Error` implements only `Display`, so the conversion is manual.
@@ -40,6 +44,14 @@ pub struct DeviceRecord {
     pub short_id: String,
     pub public_key: [u8; 32],
     pub name: String,
+    pub account_id: Option<i64>,
+}
+
+/// One registered user account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountRecord {
+    pub id: i64,
+    pub username: String,
 }
 
 /// One lookup answer: the key and name behind a short ID plus its presence.
@@ -59,8 +71,8 @@ pub struct Db {
 }
 
 impl Db {
-    /// Opens (creating if needed) the database and makes sure the three
-    /// tables exist.
+    /// Opens (creating if needed) the database, ensures all tables exist, and
+    /// applies idempotent column/index migrations for the account schema.
     pub fn open(path: &Path) -> Result<Self, DbError> {
         let conn = Connection::open(path)?;
         conn.execute_batch(
@@ -68,6 +80,19 @@ impl Db {
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;
              PRAGMA foreign_keys = ON;
+             CREATE TABLE IF NOT EXISTS accounts (
+               id INTEGER PRIMARY KEY,
+               username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+               password_hash TEXT NOT NULL,
+               created_unix_ms INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS account_sessions (
+               id INTEGER PRIMARY KEY,
+               account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+               token_hash BLOB NOT NULL UNIQUE,
+               created_unix_ms INTEGER NOT NULL,
+               expires_unix_ms INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS idx_account_sessions_account_id
+               ON account_sessions(account_id);
              CREATE TABLE IF NOT EXISTS devices (
                id INTEGER PRIMARY KEY,
                short_id TEXT NOT NULL UNIQUE,
@@ -83,6 +108,7 @@ impl Db {
              CREATE TABLE IF NOT EXISTS server_config (
                key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
+        migrate_devices_table(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -136,7 +162,7 @@ impl Db {
         let conn = self.lock();
         let row = conn
             .query_row(
-                "SELECT id, short_id, public_key, name FROM devices WHERE public_key = ?1",
+                "SELECT id, short_id, public_key, name, account_id FROM devices WHERE public_key = ?1",
                 params![public_key.as_slice()],
                 |row| {
                     Ok((
@@ -144,16 +170,18 @@ impl Db {
                         row.get::<_, String>(1)?,
                         row.get::<_, Vec<u8>>(2)?,
                         row.get::<_, String>(3)?,
+                        row.get::<_, Option<i64>>(4)?,
                     ))
                 },
             )
             .optional()?;
-        row.map(|(id, short_id, blob, name)| {
+        row.map(|(id, short_id, blob, name, account_id)| {
             Ok(DeviceRecord {
                 id,
                 short_id,
                 public_key: key_from_blob(blob)?,
                 name,
+                account_id,
             })
         })
         .transpose()
@@ -189,7 +217,7 @@ impl Db {
         let conn = self.lock();
         let row = conn
             .query_row(
-                "SELECT d.public_key, d.name, p.last_seen_unix_ms, p.addr_json
+                "SELECT d.public_key, d.name, d.alias, p.last_seen_unix_ms, p.addr_json
                  FROM devices d LEFT JOIN presence p ON p.device_id = d.id
                  WHERE d.short_id = ?1",
                 params![short_id],
@@ -197,27 +225,30 @@ impl Db {
                     Ok((
                         row.get::<_, Vec<u8>>(0)?,
                         row.get::<_, String>(1)?,
-                        row.get::<_, Option<i64>>(2)?,
-                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((blob, name, last_seen, addr_json)) = row else {
+        let Some((blob, name, alias, last_seen, addr_json)) = row else {
             return Ok(None);
         };
         let last_seen_unix_ms = last_seen.map(|value| value as u64);
         let online = is_online(last_seen_unix_ms, now_unix_ms, online_window);
+        let effective_name = if alias.trim().is_empty() { name } else { alias };
         Ok(Some(LookupRow {
             public_key: key_from_blob(blob)?,
-            name,
+            name: effective_name,
             online,
             addr_json: if online { addr_json } else { None },
             last_seen_unix_ms,
         }))
     }
 
-    /// Every registered device with its current online state.
+    /// Every registered device with its current online state (legacy single-tenant
+    /// view used only when no accounts exist on the server).
     pub fn devices(
         &self,
         now_unix_ms: u64,
@@ -225,30 +256,286 @@ impl Db {
     ) -> Result<Vec<DeviceRow>, DbError> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT d.short_id, d.name, p.last_seen_unix_ms
-             FROM devices d LEFT JOIN presence p ON p.device_id = d.id",
+            "SELECT d.short_id, d.name, d.platform, d.public_key, d.alias,
+                    d.wol_mac, d.wol_broadcast, d.account_id, p.last_seen_unix_ms
+             FROM devices d LEFT JOIN presence p ON p.device_id = d.id
+             ORDER BY d.short_id ASC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-            ))
-        })?;
+        let rows = stmt.query_map([], read_raw_device_row)?;
         let mut devices = Vec::new();
         for row in rows {
-            let (short_id, name, last_seen) = row?;
-            devices.push(DeviceRow {
-                short_id,
-                name,
-                online: is_online(
-                    last_seen.map(|value| value as u64),
-                    now_unix_ms,
-                    online_window,
-                ),
-            });
+            devices.push(build_device_row(row?, now_unix_ms, online_window)?);
         }
         Ok(devices)
+    }
+
+    /// Lists only the devices bound to `account_id`.
+    pub fn devices_for_account(
+        &self,
+        account_id: i64,
+        now_unix_ms: u64,
+        online_window: Duration,
+    ) -> Result<Vec<DeviceRow>, DbError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT d.short_id, d.name, d.platform, d.public_key, d.alias,
+                    d.wol_mac, d.wol_broadcast, d.account_id, p.last_seen_unix_ms
+             FROM devices d LEFT JOIN presence p ON p.device_id = d.id
+             WHERE d.account_id = ?1
+             ORDER BY d.short_id ASC",
+        )?;
+        let rows = stmt.query_map(params![account_id], read_raw_device_row)?;
+        let mut devices = Vec::new();
+        for row in rows {
+            devices.push(build_device_row(row?, now_unix_ms, online_window)?);
+        }
+        Ok(devices)
+    }
+
+    /// Returns a single device row by database `id` (used when accounts exist
+    /// and an unbound caller without `X-YQ-Account` queries `/devices`).
+    pub fn device_row_by_id(
+        &self,
+        device_id: i64,
+        now_unix_ms: u64,
+        online_window: Duration,
+    ) -> Result<Option<DeviceRow>, DbError> {
+        let conn = self.lock();
+        let raw = conn
+            .query_row(
+                "SELECT d.short_id, d.name, d.platform, d.public_key, d.alias,
+                        d.wol_mac, d.wol_broadcast, d.account_id, p.last_seen_unix_ms
+                 FROM devices d LEFT JOIN presence p ON p.device_id = d.id
+                 WHERE d.id = ?1",
+                params![device_id],
+                read_raw_device_row,
+            )
+            .optional()?;
+        raw.map(|r| build_device_row(r, now_unix_ms, online_window))
+            .transpose()
+    }
+
+    /// `true` once at least one account exists in the `accounts` table.
+    pub fn has_any_account(&self) -> Result<bool, DbError> {
+        let conn = self.lock();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))?;
+        Ok(count > 0)
+    }
+
+    /// Creates a new user account with an Argon2id PHC password hash.
+    pub fn create_account(
+        &self,
+        username: &str,
+        password_hash: &str,
+        now_unix_ms: u64,
+    ) -> Result<AccountRecord, DbError> {
+        let conn = self.lock();
+        let inserted = conn.execute(
+            "INSERT INTO accounts (username, password_hash, created_unix_ms)
+             VALUES (?1, ?2, ?3)",
+            params![username, password_hash, now_unix_ms as i64],
+        );
+        match inserted {
+            Ok(_) => Ok(AccountRecord {
+                id: conn.last_insert_rowid(),
+                username: username.to_string(),
+            }),
+            Err(e) if e.sqlite_error_code() == Some(ErrorCode::ConstraintViolation) => {
+                Err(DbError::UsernameTaken)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Looks up an account by username (`COLLATE NOCASE`), returning the record
+    /// and its stored Argon2id PHC password hash.
+    pub fn account_by_username(
+        &self,
+        username: &str,
+    ) -> Result<Option<(AccountRecord, String)>, DbError> {
+        let conn = self.lock();
+        let row = conn
+            .query_row(
+                "SELECT id, username, password_hash FROM accounts WHERE username = ?1",
+                params![username],
+                |row| {
+                    Ok((
+                        AccountRecord {
+                            id: row.get(0)?,
+                            username: row.get(1)?,
+                        },
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Stores a new account session's SHA-256 token hash (never the raw token)
+    /// and prunes expired sessions.
+    pub fn create_account_session(
+        &self,
+        account_id: i64,
+        token_hash: &[u8; 32],
+        now_unix_ms: u64,
+        expires_unix_ms: u64,
+    ) -> Result<(), DbError> {
+        let conn = self.lock();
+        let _ = conn.execute(
+            "DELETE FROM account_sessions WHERE expires_unix_ms <= ?1",
+            params![now_unix_ms as i64],
+        );
+        conn.execute(
+            "INSERT INTO account_sessions (account_id, token_hash, created_unix_ms, expires_unix_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                account_id,
+                token_hash.as_slice(),
+                now_unix_ms as i64,
+                expires_unix_ms as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Resolves a live (unexpired) session by its SHA-256 token hash.
+    pub fn account_by_session_token_hash(
+        &self,
+        token_hash: &[u8; 32],
+        now_unix_ms: u64,
+    ) -> Result<Option<AccountRecord>, DbError> {
+        let conn = self.lock();
+        let row = conn
+            .query_row(
+                "SELECT a.id, a.username
+                 FROM account_sessions s
+                 JOIN accounts a ON a.id = s.account_id
+                 WHERE s.token_hash = ?1 AND s.expires_unix_ms > ?2",
+                params![token_hash.as_slice(), now_unix_ms as i64],
+                |row| {
+                    Ok(AccountRecord {
+                        id: row.get(0)?,
+                        username: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Destroys a session by its SHA-256 token hash.
+    pub fn delete_account_session(&self, token_hash: &[u8; 32]) -> Result<bool, DbError> {
+        let conn = self.lock();
+        let removed = conn.execute(
+            "DELETE FROM account_sessions WHERE token_hash = ?1",
+            params![token_hash.as_slice()],
+        )?;
+        Ok(removed > 0)
+    }
+
+    /// Binds `device_id` to `account_id`, optionally updating its cloud alias
+    /// and Wake-on-LAN metadata, and returns the updated `DeviceRow`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_device_to_account(
+        &self,
+        device_id: i64,
+        account_id: i64,
+        alias: Option<&str>,
+        wol_mac: Option<&str>,
+        wol_broadcast: Option<&str>,
+        now_unix_ms: u64,
+        online_window: Duration,
+    ) -> Result<Option<DeviceRow>, DbError> {
+        let conn = self.lock();
+        let changed = conn.execute(
+            "UPDATE devices
+             SET account_id = ?1,
+                 bound_unix_ms = ?2,
+                 alias = COALESCE(?3, alias),
+                 wol_mac = COALESCE(?4, wol_mac),
+                 wol_broadcast = COALESCE(?5, wol_broadcast)
+             WHERE id = ?6",
+            params![
+                account_id,
+                now_unix_ms as i64,
+                alias,
+                wol_mac,
+                wol_broadcast,
+                device_id
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let raw = conn
+            .query_row(
+                "SELECT d.short_id, d.name, d.platform, d.public_key, d.alias,
+                        d.wol_mac, d.wol_broadcast, d.account_id, p.last_seen_unix_ms
+                 FROM devices d LEFT JOIN presence p ON p.device_id = d.id
+                 WHERE d.id = ?1",
+                params![device_id],
+                read_raw_device_row,
+            )
+            .optional()?;
+        raw.map(|r| build_device_row(r, now_unix_ms, online_window))
+            .transpose()
+    }
+
+    /// Unbinds `short_id` only if it belongs to `account_id`. Returns `false`
+    /// when not found or owned by another account.
+    pub fn unbind_device_from_account(
+        &self,
+        account_id: i64,
+        short_id: &str,
+    ) -> Result<bool, DbError> {
+        let conn = self.lock();
+        let changed = conn.execute(
+            "UPDATE devices SET account_id = NULL, bound_unix_ms = NULL
+             WHERE short_id = ?1 AND account_id = ?2",
+            params![short_id, account_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Updates cloud metadata (`alias`, `wol_mac`, `wol_broadcast`) for
+    /// `short_id` only if it belongs to `account_id`. Returns `None` when not
+    /// found or owned by another account.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_account_device_meta(
+        &self,
+        account_id: i64,
+        short_id: &str,
+        alias: Option<&str>,
+        wol_mac: Option<&str>,
+        wol_broadcast: Option<&str>,
+        now_unix_ms: u64,
+        online_window: Duration,
+    ) -> Result<Option<DeviceRow>, DbError> {
+        let conn = self.lock();
+        let changed = conn.execute(
+            "UPDATE devices
+             SET alias = COALESCE(?1, alias),
+                 wol_mac = COALESCE(?2, wol_mac),
+                 wol_broadcast = COALESCE(?3, wol_broadcast)
+             WHERE short_id = ?4 AND account_id = ?5",
+            params![alias, wol_mac, wol_broadcast, short_id, account_id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let raw = conn
+            .query_row(
+                "SELECT d.short_id, d.name, d.platform, d.public_key, d.alias,
+                        d.wol_mac, d.wol_broadcast, d.account_id, p.last_seen_unix_ms
+                 FROM devices d LEFT JOIN presence p ON p.device_id = d.id
+                 WHERE d.short_id = ?1 AND d.account_id = ?2",
+                params![short_id, account_id],
+                read_raw_device_row,
+            )
+            .optional()?;
+        raw.map(|r| build_device_row(r, now_unix_ms, online_window))
+            .transpose()
     }
 
     /// Reads one `server_config` value.
@@ -282,6 +569,115 @@ impl Db {
             _ => false,
         }
     }
+}
+
+/// Adds the account & cloud metadata columns and index to an existing
+/// `devices` table idempotently.
+fn migrate_devices_table(conn: &Connection) -> Result<(), DbError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(devices)")?;
+    let cols: HashSet<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<_, _>>()?;
+    drop(stmt);
+
+    let migrations: &[(&str, &str)] = &[
+        (
+            "account_id",
+            "ALTER TABLE devices ADD COLUMN account_id INTEGER REFERENCES accounts(id) ON DELETE SET NULL",
+        ),
+        (
+            "alias",
+            "ALTER TABLE devices ADD COLUMN alias TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "wol_mac",
+            "ALTER TABLE devices ADD COLUMN wol_mac TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "wol_broadcast",
+            "ALTER TABLE devices ADD COLUMN wol_broadcast TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "bound_unix_ms",
+            "ALTER TABLE devices ADD COLUMN bound_unix_ms INTEGER",
+        ),
+    ];
+    for &(col, sql) in migrations {
+        if !cols.contains(col) {
+            conn.execute_batch(sql)?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_devices_account_id ON devices(account_id);",
+    )?;
+    Ok(())
+}
+
+type RawDeviceRow = (
+    String,
+    String,
+    String,
+    Vec<u8>,
+    String,
+    String,
+    String,
+    Option<i64>,
+    Option<i64>,
+);
+
+fn read_raw_device_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawDeviceRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+    ))
+}
+
+fn build_device_row(
+    raw: RawDeviceRow,
+    now_unix_ms: u64,
+    online_window: Duration,
+) -> Result<DeviceRow, DbError> {
+    let (
+        short_id,
+        raw_name,
+        platform,
+        pk_blob,
+        alias,
+        wol_mac,
+        wol_broadcast,
+        account_id,
+        last_seen,
+    ) = raw;
+    let key_bytes = key_from_blob(pk_blob)?;
+    let public_key = PublicKey::from_bytes(&key_bytes)
+        .map_err(|_| DbError::Corrupt("invalid Ed25519 public_key bytes".to_string()))?
+        .to_string();
+    let last_seen_unix_ms = last_seen.map(|v| v as u64);
+    let effective_name = if alias.trim().is_empty() {
+        raw_name.clone()
+    } else {
+        alias.clone()
+    };
+    Ok(DeviceRow {
+        short_id,
+        name: effective_name,
+        online: is_online(last_seen_unix_ms, now_unix_ms, online_window),
+        platform,
+        public_key,
+        alias,
+        hostname: raw_name,
+        wol_mac,
+        wol_broadcast,
+        last_seen_unix_ms,
+        account_bound: account_id.is_some(),
+    })
 }
 
 /// A random short ID in 100000000..=999999999, as text.
@@ -394,5 +790,38 @@ mod tests {
         db.config_set(REGISTRATION_HASH_KEY, &hash).expect("set");
         assert!(db.registration_hash_matches("a-code"));
         assert!(!db.registration_hash_matches("other"));
+    }
+
+    #[test]
+    fn idempotent_migration_upgrades_legacy_devices_table() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().join("legacy.sqlite");
+        {
+            let conn = Connection::open(&path).expect("raw sqlite");
+            conn.execute_batch(
+                "CREATE TABLE devices (
+                   id INTEGER PRIMARY KEY,
+                   short_id TEXT NOT NULL UNIQUE,
+                   public_key BLOB NOT NULL UNIQUE,
+                   name TEXT NOT NULL DEFAULT '',
+                   platform TEXT NOT NULL DEFAULT '',
+                   created_unix_ms INTEGER NOT NULL);
+                 INSERT INTO devices (short_id, public_key, name, platform, created_unix_ms)
+                 VALUES ('111222333', X'0101010101010101010101010101010101010101010101010101010101010101', 'LegacyPC', 'windows', 1000);",
+            )
+            .expect("seed legacy table");
+        }
+        // Opening twice proves idempotency.
+        let _db1 = Db::open(&path).expect("first open migrates");
+        let db2 = Db::open(&path).expect("second open is idempotent");
+        assert!(!db2.has_any_account().expect("has_any_account"));
+        let rows = db2
+            .devices(2_000, Duration::from_secs(90))
+            .expect("list migrated devices");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].short_id, "111222333");
+        assert_eq!(rows[0].name, "LegacyPC");
+        assert_eq!(rows[0].hostname, "LegacyPC");
+        assert!(!rows[0].account_bound);
     }
 }

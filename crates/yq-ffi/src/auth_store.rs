@@ -14,8 +14,8 @@ use yq_core::directory::HttpDirectory;
 use yq_core::overlay::SavedOverlayPos;
 use yq_core::protocol::permission;
 use yq_core::settings::{
-    AuthStateFile, CodeRefresh, MAX_RECENT_DEVICES, PasswordStoreFile, RecentDevice, SettingsError,
-    SettingsFile, SettingsStore, TrustedDevices, WolBinding,
+    AccountSessionStore, AuthStateFile, CodeRefresh, MAX_RECENT_DEVICES, PasswordStoreFile,
+    RecentDevice, SettingsError, SettingsFile, SettingsStore, TrustedDevices, WolBinding,
 };
 use yq_core::transport::controlled::{PasswordAttemptError, PasswordVerifier};
 use yq_core::transport::controller::PasswordInput;
@@ -40,7 +40,7 @@ pub const NO_SERVER_HINT: &str =
 
 static SETTINGS_RMW_LOCK: Mutex<()> = Mutex::new(());
 
-fn lock_settings_rmw() -> MutexGuard<'static, ()> {
+pub(crate) fn lock_settings_rmw() -> MutexGuard<'static, ()> {
     SETTINGS_RMW_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -53,6 +53,8 @@ pub struct SecuritySettings {
     pub dual: bool,
     pub refresh: CodeRefresh,
     pub allow_terminal: bool,
+    pub account_auto_trust: bool,
+    pub account_require_password: bool,
 }
 
 /// In-memory controlled-side authorization state: temporary verification code
@@ -153,16 +155,25 @@ pub fn rotate_temp_code(
 
 #[allow(clippy::type_complexity)]
 pub fn trusted_closure(
+    data_dir: PathBuf,
     trusted: Arc<TrustedDevices>,
     grace: Arc<GraceTrust>,
 ) -> Arc<dyn Fn(&EndpointId) -> Option<u8> + Send + Sync> {
-    Arc::new(move |remote| match trusted.permission_of(remote) {
-        Ok(Some(perm)) => Some(perm),
-        Ok(None) => grace.granted(remote),
-        Err(error) => {
-            tracing::warn!(error = %error, "可信名单读取失败，按不在名单处理");
-            grace.granted(remote)
+    Arc::new(move |remote| {
+        match trusted.permission_of(remote) {
+            Ok(Some(perm)) => return Some(perm),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(error = %error, "可信名单读取失败，按不在名单处理");
+            }
         }
+        if let Some(perm) = grace.granted(remote) {
+            return Some(perm);
+        }
+        if crate::account_host::is_same_account_trusted_peer(&data_dir, remote) {
+            return Some(permission::CONTROL);
+        }
+        None
     })
 }
 
@@ -392,6 +403,8 @@ pub fn load_security(data_dir: &Path) -> SecuritySettings {
         dual: file.auth_dual,
         refresh,
         allow_terminal: file.allow_terminal,
+        account_auto_trust: file.account_auto_trust,
+        account_require_password: file.account_require_password,
     }
 }
 
@@ -403,6 +416,8 @@ pub fn save_security(data_dir: &Path, s: &SecuritySettings) -> Result<(), String
     loaded.auth_prompt = s.prompt || s.dual;
     loaded.auth_dual = s.dual;
     loaded.allow_terminal = s.allow_terminal;
+    loaded.account_auto_trust = s.account_auto_trust;
+    loaded.account_require_password = s.account_require_password;
     settings
         .save(&loaded)
         .map_err(|e| format!("设置存储：{e}"))?;
@@ -627,14 +642,29 @@ pub struct DirectoryHandle {
 }
 
 impl DirectoryHandle {
-    pub fn from_settings(settings: &SettingsFile, secret: SecretKey) -> Option<Self> {
+    /// Builds a [`DirectoryHandle`] from `settings` and injects the persisted
+    /// `account.json` `session_token` whenever `account.server_url` matches
+    /// `settings.server_url` (normalized without trailing slash).
+    pub fn from_data_dir(
+        data_dir: &Path,
+        settings: &SettingsFile,
+        secret: SecretKey,
+    ) -> Option<Self> {
         let url = settings.server_url.trim();
         if url.is_empty() {
             return None;
         }
+        let token = AccountSessionStore::open(data_dir)
+            .and_then(|s| s.load())
+            .ok()
+            .filter(|acct| {
+                acct.is_logged_in()
+                    && acct.server_url.trim().trim_end_matches('/') == url.trim_end_matches('/')
+            })
+            .map(|acct| acct.session_token);
         match HttpDirectory::new(url, &settings.registration_code) {
             Ok(dir) => Some(Self {
-                dir: Arc::new(dir),
+                dir: Arc::new(dir.with_optional_account_token(token)),
                 secret,
             }),
             Err(error) => {

@@ -19,6 +19,8 @@ const SETTINGS_FILE: &str = "settings.json";
 const PASSWORD_FILE: &str = "password.json";
 const TRUSTED_DEVICES_FILE: &str = "trusted_devices.json";
 const AUTH_STATE_FILE: &str = "auth_state.json";
+const ACCOUNT_SESSION_FILE: &str = "account.json";
+const ACCOUNT_PEERS_FILE: &str = "account_peers.json";
 
 /// Most failure entries the persisted authorization state may hold (ruling
 /// R-2A-12): beyond this, expired entries go first, then the oldest.
@@ -208,6 +210,14 @@ pub struct SettingsFile {
     /// Saved TCP-over-QUIC port-forwarding rules.
     #[serde(default)]
     pub port_forwards: Vec<SavedPortForwardRule>,
+    /// Whether bound devices on the same account are automatically trusted for
+    /// passwordless control (default `true`).
+    #[serde(default = "default_true")]
+    pub account_auto_trust: bool,
+    /// Single-machine override: when `true`, even same-account peers must
+    /// authenticate with this machine's access password / code (default `false`).
+    #[serde(default)]
+    pub account_require_password: bool,
 }
 
 impl Default for SettingsFile {
@@ -230,6 +240,8 @@ impl Default for SettingsFile {
             active_keymap_id: String::new(),
             shortcut_macros: Vec::new(),
             port_forwards: Vec::new(),
+            account_auto_trust: true,
+            account_require_password: false,
         }
     }
 }
@@ -800,6 +812,122 @@ impl AuthStateFile {
     }
 }
 
+/// `account.json`: persisted account session on the client or service private
+/// directory. Never derives `Debug` so `session_token` is never logged.
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct AccountSessionFile {
+    #[serde(default)]
+    pub server_url: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub session_token: String,
+    #[serde(default)]
+    pub expires_unix_ms: u64,
+    #[serde(default)]
+    pub device_bound: bool,
+}
+
+impl std::fmt::Debug for AccountSessionFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountSessionFile")
+            .field("server_url", &self.server_url)
+            .field("username", &self.username)
+            .field("session_token", &"<redacted>")
+            .field("expires_unix_ms", &self.expires_unix_ms)
+            .field("device_bound", &self.device_bound)
+            .finish()
+    }
+}
+
+impl AccountSessionFile {
+    pub fn is_logged_in(&self) -> bool {
+        !self.username.trim().is_empty() && !self.session_token.trim().is_empty()
+    }
+}
+
+/// The store over `account.json`.
+pub struct AccountSessionStore {
+    path: PathBuf,
+}
+
+impl AccountSessionStore {
+    pub fn open(dir: &Path) -> Result<Self, SettingsError> {
+        std::fs::create_dir_all(dir)?;
+        Ok(Self {
+            path: dir.join(ACCOUNT_SESSION_FILE),
+        })
+    }
+
+    pub fn load(&self) -> Result<AccountSessionFile, SettingsError> {
+        Ok(read_json(&self.path)?.unwrap_or_default())
+    }
+
+    pub fn save(&self, file: &AccountSessionFile) -> Result<(), SettingsError> {
+        write_replaced(&self.path, &json_bytes(file)?)
+    }
+
+    /// Writes an empty logged-out session file atomically so downstream sync
+    /// (such as `yq-service sync`) overwrites any stale session in `private\`.
+    pub fn clear(&self) -> Result<(), SettingsError> {
+        self.save(&AccountSessionFile::default())
+    }
+}
+
+/// `account_peers.json`: Ed25519 `EndpointId` strings of same-account bound
+/// peers trusted for passwordless control when this device is bound and
+/// auto-trust is enabled.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountPeersFile {
+    #[serde(default)]
+    pub server_url: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub this_device_bound: bool,
+    #[serde(default)]
+    pub updated_unix_ms: u64,
+    #[serde(default)]
+    pub peer_endpoint_ids: Vec<String>,
+}
+
+impl AccountPeersFile {
+    pub fn contains_peer(&self, remote: &EndpointId) -> bool {
+        if !self.this_device_bound {
+            return false;
+        }
+        let target = remote.to_string();
+        self.peer_endpoint_ids.iter().any(|id| id == &target)
+    }
+}
+
+/// The store over `account_peers.json`.
+pub struct AccountPeersStore {
+    path: PathBuf,
+}
+
+impl AccountPeersStore {
+    pub fn open(dir: &Path) -> Result<Self, SettingsError> {
+        std::fs::create_dir_all(dir)?;
+        Ok(Self {
+            path: dir.join(ACCOUNT_PEERS_FILE),
+        })
+    }
+
+    pub fn load(&self) -> Result<AccountPeersFile, SettingsError> {
+        Ok(read_json(&self.path)?.unwrap_or_default())
+    }
+
+    pub fn save(&self, file: &AccountPeersFile) -> Result<(), SettingsError> {
+        write_replaced(&self.path, &json_bytes(file)?)
+    }
+
+    /// Clears all same-account peer trust atomically on disk.
+    pub fn clear(&self) -> Result<(), SettingsError> {
+        self.save(&AccountPeersFile::default())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -904,6 +1032,8 @@ mod tests {
                 remote_port: 8080,
                 enabled: true,
             }],
+            account_auto_trust: false,
+            account_require_password: true,
         };
         settings.save(&file)?;
         assert_eq!(settings.load()?, file);
@@ -1517,6 +1647,44 @@ mod tests {
         assert!(after_unbind.active_keymap_id.is_empty());
         assert!(after_unbind.shortcut_macros.is_empty());
         assert!(after_unbind.port_forwards.is_empty());
+        assert!(loaded.account_auto_trust);
+        assert!(!loaded.account_require_password);
+        Ok(())
+    }
+
+    #[test]
+    fn account_session_and_peers_stores_roundtrip_and_clear() -> Result<(), SettingsError> {
+        let dir = tempdir().unwrap();
+        let sess_store = AccountSessionStore::open(dir.path())?;
+        assert!(!sess_store.load()?.is_logged_in());
+
+        let sess = AccountSessionFile {
+            server_url: "http://127.0.0.1:8710".into(),
+            username: "alice".into(),
+            session_token: "super-secret-token-value".into(),
+            expires_unix_ms: 9_999_999,
+            device_bound: true,
+        };
+        assert!(!format!("{sess:?}").contains("super-secret-token-value"));
+        sess_store.save(&sess)?;
+        assert_eq!(sess_store.load()?, sess);
+        sess_store.clear()?;
+        assert!(!sess_store.load()?.is_logged_in());
+
+        let peer = iroh::SecretKey::generate().public();
+        let peers_store = AccountPeersStore::open(dir.path())?;
+        let peers = AccountPeersFile {
+            server_url: "http://127.0.0.1:8710".into(),
+            username: "alice".into(),
+            this_device_bound: true,
+            updated_unix_ms: 1234,
+            peer_endpoint_ids: vec![peer.to_string()],
+        };
+        peers_store.save(&peers)?;
+        let loaded_peers = peers_store.load()?;
+        assert!(loaded_peers.contains_peer(&peer));
+        peers_store.clear()?;
+        assert!(!peers_store.load()?.contains_peer(&peer));
         Ok(())
     }
 }

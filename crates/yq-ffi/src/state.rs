@@ -32,6 +32,7 @@ pub struct AppStateSnapshot {
     pub alias_status: String,
     pub overlay_show: bool,
     pub security: SecuritySnapshot,
+    pub account: AccountSnapshot,
     pub devices: Vec<DeviceSnapshot>,
     pub recent_devices: Vec<RecentDeviceSnapshot>,
     pub wol_targets: Vec<WolTargetSnapshot>,
@@ -203,6 +204,37 @@ impl Default for ServiceSnapshot {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AccountSnapshot {
+    pub logged_in: bool,
+    pub username: String,
+    pub this_device_bound: bool,
+    pub auto_trust_peers: bool,
+    pub require_password: bool,
+    pub peer_count: usize,
+    pub busy: bool,
+    pub status_message: String,
+    /// `"none" | "info" | "ok" | "error"`.
+    pub status_kind: String,
+}
+
+impl Default for AccountSnapshot {
+    fn default() -> Self {
+        Self {
+            logged_in: false,
+            username: String::new(),
+            this_device_bound: false,
+            auto_trust_peers: true,
+            require_password: false,
+            peer_count: 0,
+            busy: false,
+            status_message: String::new(),
+            status_kind: "none".to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SecuritySnapshot {
     pub auth_code: bool,
     pub auth_prompt: bool,
@@ -210,6 +242,8 @@ pub struct SecuritySnapshot {
     /// `0` = Never, `1` = Daily, `2` = AfterSession.
     pub refresh_mode: u8,
     pub allow_terminal: bool,
+    pub account_auto_trust: bool,
+    pub account_require_password: bool,
     pub password_status: String,
     pub trusted_devices: Vec<TrustedDeviceSnapshot>,
 }
@@ -227,9 +261,13 @@ pub struct TrustedDeviceSnapshot {
 pub struct DeviceSnapshot {
     pub id: String,
     pub name: String,
+    pub alias: String,
+    pub hostname: String,
     pub platform: String,
     pub online: bool,
     pub controlled: bool,
+    pub account_bound: bool,
+    pub last_seen_unix_ms: u64,
     pub mac: String,
     pub broadcast: String,
 }
@@ -460,6 +498,8 @@ impl Default for SecuritySnapshot {
             auth_dual: false,
             refresh_mode: refresh_to_mode(CodeRefresh::default()),
             allow_terminal: true,
+            account_auto_trust: true,
+            account_require_password: false,
             password_status: String::new(),
             trusted_devices: Vec::new(),
         }
@@ -497,6 +537,7 @@ impl Default for AppStateSnapshot {
             alias_status: String::new(),
             overlay_show: true,
             security,
+            account: AccountSnapshot::default(),
             devices: Vec::new(),
             recent_devices: Vec::new(),
             wol_targets: Vec::new(),

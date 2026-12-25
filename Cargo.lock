@@ -8986,6 +8986,7 @@ dependencies = [
  "windows 0.101.0",
  "yq-core",
  "yq-platform-windows",
+ "yq-server",
 ]
 
 [[package]]
@@ -9019,6 +9020,7 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

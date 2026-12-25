@@ -204,9 +204,13 @@ mod tests {
             s.devices.push(DeviceSnapshot {
                 id: "123456789".to_owned(),
                 name: "Workstation".to_owned(),
+                alias: String::new(),
+                hostname: "Workstation".to_owned(),
                 platform: "windows".to_owned(),
                 online: false,
                 controlled: false,
+                account_bound: false,
+                last_seen_unix_ms: 0,
                 mac: String::new(),
                 broadcast: String::new(),
             });

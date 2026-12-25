@@ -15,16 +15,22 @@ use std::time::Instant;
 use argon2::{Algorithm, Argon2, Params, PasswordHasher, PasswordVerifier, Version};
 use axum::extract::Request;
 use axum::extract::{ConnectInfo, FromRequest, FromRequestParts};
+use axum::http::HeaderMap;
 use axum::http::request::Parts;
 use axum::response::Response;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use iroh::PublicKey;
-use yq_core::directory::{REGISTRATION_CODE_HEADER, SignedHeaders, verify_headers};
+use sha2::{Digest, Sha256};
+use yq_core::directory::{
+    ACCOUNT_TOKEN_HEADER, REGISTRATION_CODE_HEADER, SignedHeaders, verify_headers,
+};
 
 use crate::api::{
     ApiState, WRONG_CODE_MAX_FAILURES, WRONG_CODE_WINDOW, internal, read_body, unauthorized,
     unix_ms,
 };
-use crate::db::DeviceRecord;
+use crate::db::{AccountRecord, DeviceRecord};
 
 /// The 31-character table without easily confused characters (the same one
 /// the app's temporary codes use).
@@ -37,8 +43,50 @@ const CODE_LEN: usize = 16;
 /// running Argon2id.
 pub const MAX_REGISTRATION_CODE_LEN: usize = 256;
 
+/// Maximum accepted length of the `X-YQ-Account` header.
+pub const MAX_ACCOUNT_TOKEN_LEN: usize = 128;
+
+/// Account session lifetime: 90 days.
+pub const ACCOUNT_SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(90 * 24 * 3600);
+
 /// Maximum concurrent Argon2id verifications across the server.
 pub const MAX_CONCURRENT_ARGON2: usize = 8;
+
+/// Generates a 32-byte random session token encoded as URL-safe base64 and
+/// returns `(plaintext_token, sha256_hash)`. Only `sha256_hash` is persisted.
+pub fn generate_session_token() -> Result<(String, [u8; 32]), getrandom::Error> {
+    let mut raw = [0u8; 32];
+    getrandom::getrandom(&mut raw)?;
+    let token = URL_SAFE_NO_PAD.encode(raw);
+    let hash = hash_session_token(&token);
+    Ok((token, hash))
+}
+
+/// SHA-256 hash of a session token string.
+pub fn hash_session_token(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
+}
+
+/// Validates a username: 3..=64 ASCII alphanumeric or `_`, `.`, `-`, `@`.
+pub fn validate_username(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if !(3..=64).contains(&trimmed.len()) {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'@'))
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Validates an account password: 8..=128 Unicode scalar characters.
+pub fn validate_password(raw: &str) -> bool {
+    let len = raw.chars().count();
+    (8..=128).contains(&len)
+}
 
 /// Why hashing a registration code can fail.
 #[derive(Debug, thiserror::Error)]
@@ -337,6 +385,101 @@ impl FromRequestParts<ApiState> for RegistrationGuard {
             return Err(unauthorized());
         }
         Ok(Self)
+    }
+}
+
+/// Challenge route guard: accepts either a valid live `X-YQ-Account` session
+/// token (so new devices can register using only server URL + account login)
+/// or a valid `X-YQ-Reg` registration code (rate-limited via `RegistrationGuard`).
+pub struct ChallengeGuard;
+
+impl FromRequestParts<ApiState> for ChallengeGuard {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &ApiState) -> Result<Self, Response> {
+        if let Some(token) = parts
+            .headers
+            .get(ACCOUNT_TOKEN_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .filter(|t| !t.is_empty() && t.len() <= MAX_ACCOUNT_TOKEN_LEN)
+        {
+            let hash = hash_session_token(token);
+            let db = Arc::clone(&state.db);
+            let now = unix_ms();
+            match tokio::task::spawn_blocking(move || db.account_by_session_token_hash(&hash, now))
+                .await
+            {
+                Ok(Ok(Some(_))) => return Ok(Self),
+                Ok(Ok(None)) => {}
+                Ok(Err(_)) | Err(_) => return Err(internal()),
+            }
+        }
+        RegistrationGuard::from_request_parts(parts, state).await?;
+        Ok(Self)
+    }
+}
+
+/// Authenticated account session extracted from `X-YQ-Account`.
+pub struct AccountAuth {
+    pub account: AccountRecord,
+    pub token_hash: [u8; 32],
+}
+
+impl FromRequestParts<ApiState> for AccountAuth {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &ApiState) -> Result<Self, Response> {
+        let Some(token) = parts
+            .headers
+            .get(ACCOUNT_TOKEN_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .filter(|t| !t.is_empty() && t.len() <= MAX_ACCOUNT_TOKEN_LEN)
+        else {
+            return Err(unauthorized());
+        };
+        let token_hash = hash_session_token(token);
+        let db = Arc::clone(&state.db);
+        let now = unix_ms();
+        match tokio::task::spawn_blocking(move || {
+            db.account_by_session_token_hash(&token_hash, now)
+        })
+        .await
+        {
+            Ok(Ok(Some(account))) => Ok(AccountAuth {
+                account,
+                token_hash,
+            }),
+            Ok(Ok(None)) => Err(unauthorized()),
+            Ok(Err(_)) | Err(_) => Err(internal()),
+        }
+    }
+}
+
+/// Resolves an optional `X-YQ-Account` header. Returns:
+/// - `Ok(None)` when the header is absent
+/// - `Ok(Some(account))` when the header carries a valid live session token
+/// - `Err(401)` when the header is present but invalid or expired
+pub(crate) async fn resolve_optional_account(
+    headers: &HeaderMap,
+    state: &ApiState,
+) -> Result<Option<AccountRecord>, Response> {
+    let Some(raw) = headers.get(ACCOUNT_TOKEN_HEADER) else {
+        return Ok(None);
+    };
+    let Some(token) = raw
+        .to_str()
+        .ok()
+        .filter(|t| !t.is_empty() && t.len() <= MAX_ACCOUNT_TOKEN_LEN)
+    else {
+        return Err(unauthorized());
+    };
+    let hash = hash_session_token(token);
+    let db = Arc::clone(&state.db);
+    let now = unix_ms();
+    match tokio::task::spawn_blocking(move || db.account_by_session_token_hash(&hash, now)).await {
+        Ok(Ok(Some(account))) => Ok(Some(account)),
+        Ok(Ok(None)) => Err(unauthorized()),
+        Ok(Err(_)) | Err(_) => Err(internal()),
     }
 }
 

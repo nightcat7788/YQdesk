@@ -421,6 +421,8 @@ mod tests {
             has_fixed_password: true,
             network_status: "online".to_owned(),
             network_status_kind: "success".to_owned(),
+            account_username: String::new(),
+            account_bound: false,
             updated_unix_ms: 100,
         };
         write_service_status(dir.path(), &initial).unwrap();

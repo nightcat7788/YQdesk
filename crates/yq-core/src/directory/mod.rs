@@ -15,9 +15,11 @@ use iroh::{EndpointAddr, SecretKey};
 pub use fake::FakeDirectory;
 pub use http::HttpDirectory;
 pub use proto::{
-    ChallengeReply, ChallengeRequest, DeviceRow, DevicesReply, LookupReply, NonceCache,
-    PublishRequest, REGISTRATION_CODE_HEADER, RegisterReply, RegisterRequest, RelayReply,
-    SignedHeaders, VerifyError, sign_headers, signature_input, verify_headers,
+    ACCOUNT_TOKEN_HEADER, AccountAuthReply, AccountBindDeviceRequest, AccountDeviceMetaRequest,
+    AccountLoginRequest, AccountRegisterRequest, ChallengeReply, ChallengeRequest, DeviceRow,
+    DevicesReply, LookupReply, NonceCache, PublishRequest, REGISTRATION_CODE_HEADER, RegisterReply,
+    RegisterRequest, RelayReply, SignedHeaders, VerifyError, sign_headers, signature_input,
+    verify_headers,
 };
 
 /// Every route sits under this prefix on the server.
@@ -81,4 +83,61 @@ pub trait Directory: Send + Sync {
         &self,
         secret: &SecretKey,
     ) -> Pin<Box<dyn Future<Output = Result<Option<String>, DirectoryError>> + Send + '_>>;
+
+    fn account_register(
+        &self,
+        _username: &str,
+        _password: &str,
+        _registration_code: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<AccountAuthReply, DirectoryError>> + Send + '_>> {
+        Box::pin(std::future::ready(Err(DirectoryError::Status(501))))
+    }
+
+    fn account_login(
+        &self,
+        _username: &str,
+        _password: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<AccountAuthReply, DirectoryError>> + Send + '_>> {
+        Box::pin(std::future::ready(Err(DirectoryError::Status(501))))
+    }
+
+    fn account_logout(
+        &self,
+        _token: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), DirectoryError>> + Send + '_>> {
+        Box::pin(std::future::ready(Err(DirectoryError::Status(501))))
+    }
+
+    fn account_devices(
+        &self,
+        _token: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<DeviceRow>, DirectoryError>> + Send + '_>> {
+        Box::pin(std::future::ready(Err(DirectoryError::Status(501))))
+    }
+
+    fn account_bind_device(
+        &self,
+        _secret: &SecretKey,
+        _token: &str,
+        _req: &AccountBindDeviceRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<DeviceRow, DirectoryError>> + Send + '_>> {
+        Box::pin(std::future::ready(Err(DirectoryError::Status(501))))
+    }
+
+    fn account_unbind_device(
+        &self,
+        _token: &str,
+        _short_id: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), DirectoryError>> + Send + '_>> {
+        Box::pin(std::future::ready(Err(DirectoryError::Status(501))))
+    }
+
+    fn account_update_device_meta(
+        &self,
+        _token: &str,
+        _short_id: &str,
+        _req: &AccountDeviceMetaRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<DeviceRow, DirectoryError>> + Send + '_>> {
+        Box::pin(std::future::ready(Err(DirectoryError::Status(501))))
+    }
 }

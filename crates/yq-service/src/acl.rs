@@ -36,6 +36,8 @@ const SEEDED_CONFIG_FILES: &[&str] = &[
     "trusted_devices.json",
     "pins.json",
     "auth_state.json",
+    "account.json",
+    "account_peers.json",
 ];
 
 /// Validates a Windows SID string (`S-1-...`) and builds the owner-only SDDL
@@ -345,6 +347,16 @@ mod tests {
         std::fs::write(src.path().join("password.json"), b"{\"fixed\":null}").unwrap();
         std::fs::write(src.path().join("trusted_devices.json"), b"{}").unwrap();
         std::fs::write(src.path().join("pins.json"), b"{}").unwrap();
+        std::fs::write(
+            src.path().join("account.json"),
+            b"{\"username\":\"alice\",\"device_bound\":true}",
+        )
+        .unwrap();
+        std::fs::write(
+            src.path().join("account_peers.json"),
+            b"{\"this_device_bound\":true,\"peer_endpoint_ids\":[]}",
+        )
+        .unwrap();
 
         seed_user_data(src.path(), dst.path()).unwrap();
 
@@ -360,5 +372,7 @@ mod tests {
         assert!(dst.path().join("password.json").is_file());
         assert!(dst.path().join("trusted_devices.json").is_file());
         assert!(dst.path().join("pins.json").is_file());
+        assert!(dst.path().join("account.json").is_file());
+        assert!(dst.path().join("account_peers.json").is_file());
     }
 }

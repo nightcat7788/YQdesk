@@ -65,6 +65,10 @@ pub struct ServiceStatusFile {
     pub has_fixed_password: bool,
     pub network_status: String,
     pub network_status_kind: String,
+    #[serde(default)]
+    pub account_username: String,
+    #[serde(default)]
+    pub account_bound: bool,
     pub updated_unix_ms: u64,
 }
 
@@ -795,11 +799,14 @@ pub async fn run_headless_service_agent_async(
             auth_dual: security.dual,
             refresh_mode: refresh_to_mode(security.refresh),
             allow_terminal: security.allow_terminal,
+            account_auto_trust: security.account_auto_trust,
+            account_require_password: security.account_require_password,
             password_status: String::new(),
             trusted_devices: trusted_list,
         };
         s.recent_devices = recent_list;
     });
+    crate::account_host::sync_account_state_from_disk(&private_dir, &state);
 
     let (_never_delegated_tx, never_delegated_rx) = watch::channel(false);
     let controlling_short_id = Arc::new(Mutex::new(None));
@@ -837,6 +844,8 @@ pub async fn run_headless_service_agent_async(
             has_fixed_password: has_fixed_password(&private_dir),
             network_status: snap.network_status,
             network_status_kind: snap.network_status_kind,
+            account_username: snap.account.username,
+            account_bound: snap.account.this_device_bound,
             updated_unix_ms: now_ms,
         };
         if let Err(err) = write_service_status(&root_dir, &status) {
@@ -887,6 +896,8 @@ pub async fn run_headless_service_agent_async(
         has_fixed_password: has_fixed_password(&private_dir),
         network_status: snap.network_status,
         network_status_kind: snap.network_status_kind,
+        account_username: snap.account.username,
+        account_bound: snap.account.this_device_bound,
         updated_unix_ms: unix_ms_now(),
     };
     let _ = write_service_status(&root_dir, &stopped);
@@ -923,6 +934,8 @@ mod tests {
             has_fixed_password: true,
             network_status: "已连接服务器，设备 ID：123456789".to_owned(),
             network_status_kind: "success".to_owned(),
+            account_username: "alice".to_owned(),
+            account_bound: true,
             updated_unix_ms: 100_000,
         };
         write_service_status(dir.path(), &status).unwrap();
@@ -930,7 +943,10 @@ mod tests {
         // Verify camelCase keys and zero secret fields in service_status.json.
         assert!(raw_status.contains("\"consoleSessionId\""));
         assert!(raw_status.contains("\"activeDesktop\""));
+        assert!(raw_status.contains("\"accountUsername\""));
+        assert!(raw_status.contains("\"accountBound\""));
         assert!(!raw_status.contains("tempCode"));
+        assert!(!raw_status.contains("sessionToken"));
 
         let loaded = read_service_status(dir.path()).unwrap();
         assert_eq!(loaded, status);
@@ -1058,6 +1074,8 @@ mod tests {
             has_fixed_password: true,
             network_status: "已连接服务器，设备 ID：987654321".to_owned(),
             network_status_kind: "success".to_owned(),
+            account_username: String::new(),
+            account_bound: false,
             updated_unix_ms: 50_000,
         };
         let owner_code = OwnerCodeFile {
