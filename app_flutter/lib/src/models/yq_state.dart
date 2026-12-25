@@ -1407,6 +1407,146 @@ class YqPinAlert {
   }
 }
 
+class YqClipboardSyncState {
+  const YqClipboardSyncState({
+    this.phase = 'idle',
+    this.direction = 'none',
+    this.kind = 'none',
+    this.batchId = 0,
+    this.fileCount = 0,
+    this.doneCount = 0,
+    this.totalBytes = 0,
+    this.transferredBytes = 0,
+    this.message = '',
+    this.primaryPath = '',
+  });
+
+  /// `'idle' | 'confirm' | 'syncing' | 'ready' | 'error'`
+  final String phase;
+
+  /// `'none' | 'remote_to_local' | 'local_to_remote'`
+  final String direction;
+
+  /// `'none' | 'files' | 'image'`
+  final String kind;
+  final int batchId;
+  final int fileCount;
+  final int doneCount;
+  final int totalBytes;
+  final int transferredBytes;
+  final String message;
+  final String primaryPath;
+
+  bool get isVisible => phase != 'idle';
+  bool get isIdle => phase == 'idle';
+  bool get isConfirm => phase == 'confirm';
+  bool get isSyncing => phase == 'syncing';
+  bool get isReady => phase == 'ready';
+  bool get isError => phase == 'error';
+  bool get isRemoteToLocal => direction == 'remote_to_local';
+  bool get isLocalToRemote => direction == 'local_to_remote';
+
+  double get progress {
+    if (phase == 'ready') return 1.0;
+    if (totalBytes > 0) {
+      return (transferredBytes / totalBytes).clamp(0.0, 1.0);
+    }
+    if (fileCount > 0) {
+      return (doneCount / fileCount).clamp(0.0, 1.0);
+    }
+    return 0.0;
+  }
+
+  factory YqClipboardSyncState.fromJson(Map<String, dynamic> json) {
+    final batchId = _asInt(json['batchId']);
+    final fileCount = _asInt(json['fileCount']);
+    final doneCount = _asInt(json['doneCount']);
+    final totalBytes = _asInt(json['totalBytes']);
+    final transferredBytes = _asInt(json['transferredBytes']);
+    return YqClipboardSyncState(
+      phase: _parseClipboardSyncPhase(json['phase']),
+      direction: _parseClipboardSyncDirection(json['direction']),
+      kind: _parseClipboardSyncKind(json['kind']),
+      batchId: batchId < 0 ? 0 : batchId,
+      fileCount: fileCount < 0 ? 0 : fileCount,
+      doneCount: doneCount < 0 ? 0 : doneCount,
+      totalBytes: totalBytes < 0 ? 0 : totalBytes,
+      transferredBytes: transferredBytes < 0 ? 0 : transferredBytes,
+      message: _asString(json['message']),
+      primaryPath: _asString(json['primaryPath']),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'phase': phase,
+    'direction': direction,
+    'kind': kind,
+    'batchId': batchId,
+    'fileCount': fileCount,
+    'doneCount': doneCount,
+    'totalBytes': totalBytes,
+    'transferredBytes': transferredBytes,
+    'message': message,
+    'primaryPath': primaryPath,
+  };
+
+  YqClipboardSyncState copyWith({
+    String? phase,
+    String? direction,
+    String? kind,
+    int? batchId,
+    int? fileCount,
+    int? doneCount,
+    int? totalBytes,
+    int? transferredBytes,
+    String? message,
+    String? primaryPath,
+  }) {
+    return YqClipboardSyncState(
+      phase: phase ?? this.phase,
+      direction: direction ?? this.direction,
+      kind: kind ?? this.kind,
+      batchId: batchId ?? this.batchId,
+      fileCount: fileCount ?? this.fileCount,
+      doneCount: doneCount ?? this.doneCount,
+      totalBytes: totalBytes ?? this.totalBytes,
+      transferredBytes: transferredBytes ?? this.transferredBytes,
+      message: message ?? this.message,
+      primaryPath: primaryPath ?? this.primaryPath,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is YqClipboardSyncState &&
+        other.phase == phase &&
+        other.direction == direction &&
+        other.kind == kind &&
+        other.batchId == batchId &&
+        other.fileCount == fileCount &&
+        other.doneCount == doneCount &&
+        other.totalBytes == totalBytes &&
+        other.transferredBytes == transferredBytes &&
+        other.message == message &&
+        other.primaryPath == primaryPath;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    phase,
+    direction,
+    kind,
+    batchId,
+    fileCount,
+    doneCount,
+    totalBytes,
+    transferredBytes,
+    message,
+    primaryPath,
+  );
+}
+
 class YqSessionState {
   const YqSessionState({
     this.phase = YqSessionPhase.idle,
@@ -1431,6 +1571,7 @@ class YqSessionState {
     this.fileSupported = false,
     this.fileTransfer = const YqFileTransferState(),
     this.clipboardOn = true,
+    this.clipboardSync = const YqClipboardSyncState(),
     this.audioOn = true,
     this.remoteMuted = false,
     this.relativeMouse = false,
@@ -1473,6 +1614,7 @@ class YqSessionState {
   final bool fileSupported;
   final YqFileTransferState fileTransfer;
   final bool clipboardOn;
+  final YqClipboardSyncState clipboardSync;
   final bool audioOn;
   final bool remoteMuted;
   final bool relativeMouse;
@@ -1520,6 +1662,9 @@ class YqSessionState {
           ? YqFileTransferState.fromJson(_asMap(json['fileTransfer']))
           : const YqFileTransferState(),
       clipboardOn: _asBool(json['clipboardOn'], fallback: true),
+      clipboardSync: json['clipboardSync'] is Map
+          ? YqClipboardSyncState.fromJson(_asMap(json['clipboardSync']))
+          : const YqClipboardSyncState(),
       audioOn: _asBool(json['audioOn'], fallback: true),
       remoteMuted: _asBool(json['remoteMuted']),
       relativeMouse: _asBool(json['relativeMouse']),
@@ -1570,6 +1715,7 @@ class YqSessionState {
     bool? fileSupported,
     YqFileTransferState? fileTransfer,
     bool? clipboardOn,
+    YqClipboardSyncState? clipboardSync,
     bool? audioOn,
     bool? remoteMuted,
     bool? relativeMouse,
@@ -1613,6 +1759,7 @@ class YqSessionState {
       fileSupported: fileSupported ?? this.fileSupported,
       fileTransfer: fileTransfer ?? this.fileTransfer,
       clipboardOn: clipboardOn ?? this.clipboardOn,
+      clipboardSync: clipboardSync ?? this.clipboardSync,
       audioOn: audioOn ?? this.audioOn,
       remoteMuted: remoteMuted ?? this.remoteMuted,
       relativeMouse: relativeMouse ?? this.relativeMouse,
@@ -2098,5 +2245,45 @@ YqSignalLevel _parseSignalLevel(Object? raw) {
       return YqSignalLevel.poor;
     default:
       return YqSignalLevel.none;
+  }
+}
+
+String _parseClipboardSyncPhase(Object? raw) {
+  switch (_asString(raw).toLowerCase().trim()) {
+    case 'confirm':
+      return 'confirm';
+    case 'syncing':
+      return 'syncing';
+    case 'ready':
+      return 'ready';
+    case 'error':
+      return 'error';
+    case 'idle':
+    default:
+      return 'idle';
+  }
+}
+
+String _parseClipboardSyncDirection(Object? raw) {
+  switch (_asString(raw).toLowerCase().trim()) {
+    case 'remote_to_local':
+      return 'remote_to_local';
+    case 'local_to_remote':
+      return 'local_to_remote';
+    case 'none':
+    default:
+      return 'none';
+  }
+}
+
+String _parseClipboardSyncKind(Object? raw) {
+  switch (_asString(raw).toLowerCase().trim()) {
+    case 'files':
+      return 'files';
+    case 'image':
+      return 'image';
+    case 'none':
+    default:
+      return 'none';
   }
 }

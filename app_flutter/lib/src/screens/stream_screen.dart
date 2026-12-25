@@ -134,10 +134,10 @@ class _StreamScreenState extends State<StreamScreen>
       _showToast('远端设备暂不支持文件传输', isWarning: true);
       return;
     }
-    final res = widget.bridge.fileSend(paths);
+    final res = widget.bridge.fileSend(paths, mountClipboard: true);
     if (res.ok) {
       _showToast(
-        '已添加 ${paths.length} 个文件到发送队列',
+        '已添加 ${paths.length} 个文件到发送队列，完成后可在远端直接 Ctrl+V 粘贴',
         isWarning: false,
         offerOpenFiles: true,
       );
@@ -795,6 +795,8 @@ class _StreamScreenState extends State<StreamScreen>
             ),
             if (session.phase == YqSessionPhase.reconnecting)
               _buildReconnectingOverlay(session),
+            if (session.clipboardSync.isVisible)
+              _buildClipboardSyncCapsule(session),
             if (_toastMessage != null) _buildToastBanner(),
           ],
         ),
@@ -987,6 +989,8 @@ class _StreamScreenState extends State<StreamScreen>
               !_isTerminalDrawerOpen &&
               !_isPortForwardDrawerOpen)
             _buildNarrowTouchPill(session),
+          if (session.clipboardSync.isVisible)
+            _buildClipboardSyncCapsule(session),
           if (_isKeybarOpen &&
               !session.readOnly &&
               session.phase == YqSessionPhase.connected)
@@ -1327,6 +1331,438 @@ class _StreamScreenState extends State<StreamScreen>
         ),
       ),
     );
+  }
+
+  Widget _buildClipboardSyncCapsule(YqSessionState session) {
+    final sync = session.clipboardSync;
+    final isError = sync.isError;
+    final isReady = sync.isReady;
+    final isConfirm = sync.isConfirm;
+    final isSyncing = sync.isSyncing;
+
+    final surfaceColor = isError
+        ? const Color(0xF02B1115)
+        : isConfirm
+        ? const Color(0xF01C180E)
+        : const Color(0xF00F172A);
+    final borderColor = isError
+        ? const Color(0xFFEF4444)
+        : isConfirm
+        ? const Color(0xFFF59E0B)
+        : isReady
+        ? const Color(0xFF10B981)
+        : const Color(0xFF3370FF);
+    final accentColor = isError
+        ? const Color(0xFFF87171)
+        : isConfirm
+        ? const Color(0xFFFBBF24)
+        : isReady
+        ? const Color(0xFF34D399)
+        : const Color(0xFF60A5FA);
+
+    final headline = _clipboardSyncHeadline(sync);
+    final subline = _clipboardSyncSubline(sync);
+    final showOpenLoc =
+        isReady &&
+        sync.direction == 'remote_to_local' &&
+        (sync.primaryPath.isNotEmpty || sync.kind == 'files');
+    final confirmLabel = sync.direction == 'remote_to_local'
+        ? '拉取到本地剪贴板'
+        : '同步到远端剪贴板';
+    final hudVisible =
+        !session.headlessTerminal &&
+        (session.phase == YqSessionPhase.connected ||
+            session.phase == YqSessionPhase.reconnecting);
+
+    return SafeArea(
+      bottom: false,
+      child: Align(
+        alignment: Alignment.topCenter,
+        child: Padding(
+          padding: EdgeInsets.only(
+            top: hudVisible ? 58 : 12,
+            left: 12,
+            right: 12,
+          ),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 560),
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final isCompact = constraints.maxWidth < 430.0;
+                final leading = _buildClipboardSyncLeading(
+                  sync: sync,
+                  accentColor: accentColor,
+                );
+                final dismissBtn = (isConfirm || isReady || isError)
+                    ? InkWell(
+                        key: const Key('clipboard_sync_dismiss_btn'),
+                        borderRadius: BorderRadius.circular(8),
+                        onTap: () => widget.bridge.clipboardDismiss(),
+                        child: Padding(
+                          padding: const EdgeInsets.all(4),
+                          child: Icon(
+                            Icons.close_rounded,
+                            size: 16,
+                            color: isError
+                                ? const Color(0xFFFCA5A5)
+                                : const Color(0xFF94A3B8),
+                          ),
+                        ),
+                      )
+                    : null;
+
+                final confirmBtn = isConfirm
+                    ? FilledButton.tonal(
+                        key: const Key('clipboard_sync_confirm_btn'),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: const Color(0x33F59E0B),
+                          foregroundColor: const Color(0xFFFDE68A),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 11,
+                            vertical: 6,
+                          ),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(999),
+                            side: const BorderSide(
+                              color: Color(0x88F59E0B),
+                              width: 1,
+                            ),
+                          ),
+                        ),
+                        onPressed: () => widget.bridge.clipboardConfirmSync(),
+                        child: Text(
+                          confirmLabel,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      )
+                    : null;
+
+                final cancelBtn = isSyncing
+                    ? TextButton(
+                        key: const Key('clipboard_sync_cancel_btn'),
+                        style: TextButton.styleFrom(
+                          foregroundColor: const Color(0xFFCBD5E1),
+                          backgroundColor: const Color(0x2694A3B8),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 5,
+                          ),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                        ),
+                        onPressed: () => widget.bridge.clipboardCancelSync(),
+                        child: const Text(
+                          '取消',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      )
+                    : null;
+
+                final openLocBtn = showOpenLoc
+                    ? TextButton.icon(
+                        key: const Key('clipboard_sync_open_loc_btn'),
+                        style: TextButton.styleFrom(
+                          foregroundColor: const Color(0xFF6EE7B7),
+                          backgroundColor: const Color(0x2210B981),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 5,
+                          ),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(999),
+                            side: const BorderSide(
+                              color: Color(0x6610B981),
+                              width: 1,
+                            ),
+                          ),
+                        ),
+                        onPressed: () => widget.bridge.fileOpenLocation(
+                          sync.primaryPath,
+                        ),
+                        icon: const Icon(Icons.folder_open_rounded, size: 14),
+                        label: const Text(
+                          '打开位置',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      )
+                    : null;
+
+                final textColumn = Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      headline,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: isError
+                            ? const Color(0xFFFECACA)
+                            : Colors.white,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        height: 1.3,
+                      ),
+                    ),
+                    if (subline.isNotEmpty) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        subline,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Color(0xFF94A3B8),
+                          fontSize: 11,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ],
+                  ],
+                );
+
+                final secondaryAction = confirmBtn ?? openLocBtn;
+
+                return Material(
+                  key: const Key('clipboard_sync_capsule'),
+                  color: surfaceColor,
+                  borderRadius: BorderRadius.circular(14),
+                  elevation: 12,
+                  shadowColor: const Color(0xAA020617),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 13,
+                      vertical: 9,
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(
+                        color: borderColor.withValues(alpha: 0.78),
+                        width: 1.15,
+                      ),
+                      gradient: LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [
+                          Colors.white.withValues(alpha: 0.05),
+                          Colors.transparent,
+                        ],
+                      ),
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            leading,
+                            const SizedBox(width: 10),
+                            Expanded(child: textColumn),
+                            if (!isCompact && secondaryAction != null) ...[
+                              const SizedBox(width: 8),
+                              secondaryAction,
+                            ],
+                            if (cancelBtn != null) ...[
+                              const SizedBox(width: 8),
+                              cancelBtn,
+                            ],
+                            if (dismissBtn != null) ...[
+                              const SizedBox(width: 4),
+                              dismissBtn,
+                            ],
+                          ],
+                        ),
+                        if (isCompact && secondaryAction != null) ...[
+                          const SizedBox(height: 8),
+                          Wrap(
+                            alignment: WrapAlignment.end,
+                            spacing: 8,
+                            runSpacing: 6,
+                            children: [secondaryAction],
+                          ),
+                        ],
+                        if (isSyncing) ...[
+                          const SizedBox(height: 7),
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(999),
+                            child: LinearProgressIndicator(
+                              key: const Key('clipboard_sync_progress_bar'),
+                              value: sync.progress.clamp(0.0, 1.0),
+                              minHeight: 3.5,
+                              backgroundColor: const Color(0xFF1E293B),
+                              valueColor: AlwaysStoppedAnimation<Color>(
+                                accentColor,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildClipboardSyncLeading({
+    required YqClipboardSyncState sync,
+    required Color accentColor,
+  }) {
+    if (sync.isSyncing) {
+      final ringValue = sync.progress <= 0.0
+          ? 0.06
+          : sync.progress.clamp(0.06, 1.0);
+      return SizedBox(
+        width: 24,
+        height: 24,
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            CircularProgressIndicator(
+              value: ringValue,
+              strokeWidth: 2.2,
+              backgroundColor: const Color(0x3360A5FA),
+              valueColor: AlwaysStoppedAnimation<Color>(accentColor),
+            ),
+            Icon(
+              sync.kind == 'image'
+                  ? Icons.image_outlined
+                  : Icons.sync_rounded,
+              size: 12.5,
+              color: accentColor,
+            ),
+          ],
+        ),
+      );
+    }
+
+    final iconData = sync.isError
+        ? Icons.error_outline_rounded
+        : sync.isReady
+        ? Icons.check_circle_rounded
+        : Icons.content_paste_go_rounded;
+
+    return Container(
+      width: 26,
+      height: 26,
+      decoration: BoxDecoration(
+        color: accentColor.withValues(alpha: 0.16),
+        shape: BoxShape.circle,
+      ),
+      child: Icon(iconData, size: 15.5, color: accentColor),
+    );
+  }
+
+  String _clipboardSyncHeadline(YqClipboardSyncState sync) {
+    final raw = sync.message.trim();
+    if (sync.isConfirm) {
+      if (raw.isNotEmpty) return raw;
+      final count = sync.fileCount > 0 ? sync.fileCount : 1;
+      final sizeLabel = _formatClipboardBytes(sync.totalBytes);
+      return sync.direction == 'remote_to_local'
+          ? '远端复制了 $count 个大文件（$sizeLabel），确认后拉取'
+          : '本机复制了 $count 个大文件（$sizeLabel），确认后同步';
+    }
+    if (sync.isSyncing) {
+      if (raw.isNotEmpty) return raw;
+      if (sync.kind == 'image') {
+        return sync.direction == 'remote_to_local'
+            ? '正在拉取远端截图到本地剪贴板...'
+            : '正在同步本地截图到远端剪贴板...';
+      }
+      final count = sync.fileCount > 0 ? ' ${sync.fileCount} 个' : '';
+      return sync.direction == 'remote_to_local'
+          ? '正在拉取$count文件到本地剪贴板...'
+          : '正在同步$count文件到远端剪贴板...';
+    }
+    if (sync.isReady) {
+      if (raw.isEmpty) {
+        if (sync.kind == 'image') {
+          return sync.direction == 'remote_to_local'
+              ? '远端截图已同步，可直接按 Ctrl+V 粘贴'
+              : '截图已同步到远端，可在远端直接 Ctrl+V 粘贴';
+        }
+        return sync.direction == 'remote_to_local'
+            ? '文件已同步到本地剪贴板，可直接 Ctrl+V 粘贴'
+            : '文件已同步到远端剪贴板，可在远端直接 Ctrl+V 粘贴';
+      }
+      if (raw.toUpperCase().contains('CTRL+V')) {
+        return raw;
+      }
+      return sync.direction == 'remote_to_local'
+          ? '$raw（可直接 Ctrl+V 粘贴）'
+          : '$raw（可在远端直接 Ctrl+V 粘贴）';
+    }
+    if (sync.isError) {
+      return raw.isNotEmpty ? raw : '剪贴板文件同步失败';
+    }
+    return raw;
+  }
+
+  String _clipboardSyncSubline(YqClipboardSyncState sync) {
+    if (sync.isConfirm) {
+      final parts = <String>[];
+      if (sync.fileCount > 0) {
+        parts.add('${sync.fileCount} 个文件');
+      }
+      if (sync.totalBytes > 0) {
+        parts.add('共 ${_formatClipboardBytes(sync.totalBytes)}');
+      }
+      if (parts.isEmpty) return '';
+      final summary = parts.join(' · ');
+      if (sync.message.contains(_formatClipboardBytes(sync.totalBytes))) {
+        return '';
+      }
+      return summary;
+    }
+    if (sync.isSyncing) {
+      final pct = '${(sync.progress * 100).round()}%';
+      if (sync.fileCount > 0 && sync.totalBytes > 0) {
+        return '${sync.doneCount}/${sync.fileCount} 个文件 · '
+            '${_formatClipboardBytes(sync.transferredBytes)} / '
+            '${_formatClipboardBytes(sync.totalBytes)} ($pct)';
+      }
+      if (sync.totalBytes > 0) {
+        return '${_formatClipboardBytes(sync.transferredBytes)} / '
+            '${_formatClipboardBytes(sync.totalBytes)} ($pct)';
+      }
+      if (sync.fileCount > 0) {
+        return '${sync.doneCount}/${sync.fileCount} 个文件 ($pct)';
+      }
+    }
+    return '';
+  }
+
+  static String _formatClipboardBytes(int bytes) {
+    if (bytes <= 0) return '0 B';
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) {
+      return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    }
+    if (bytes < 1024 * 1024 * 1024) {
+      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+    }
+    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
   }
 
   Widget _buildVideoStage(BuildContext context, YqSessionState session) {

@@ -478,9 +478,12 @@ class YqFfiBridge extends ChangeNotifier {
     mockKeys.clear();
     mockGamepads.clear();
     mockSentTexts.clear();
+    mockDispatchedCommands.clear();
   }
 
   final List<String> mockSentTexts = <String>[];
+  @visibleForTesting
+  final List<Map<String, dynamic>> mockDispatchedCommands = [];
   @visibleForTesting
   String? mockLastConnectTarget;
   @visibleForTesting
@@ -920,8 +923,23 @@ class YqFfiBridge extends ChangeNotifier {
   YqCommandResult fileMkdirRemote(String name) =>
       dispatch({'op': 'file_mkdir_remote', 'name': name});
 
-  YqCommandResult fileSend(List<String> paths) =>
-      dispatch({'op': 'file_send', 'paths': paths});
+  YqCommandResult fileSend(
+    List<String> paths, {
+    bool mountClipboard = false,
+  }) => dispatch({
+    'op': 'file_send',
+    'paths': paths,
+    if (mountClipboard) 'mountClipboard': true,
+  });
+
+  YqCommandResult clipboardConfirmSync() =>
+      dispatch({'op': 'clipboard_confirm_sync'});
+
+  YqCommandResult clipboardCancelSync() =>
+      dispatch({'op': 'clipboard_cancel_sync'});
+
+  YqCommandResult clipboardDismiss() =>
+      dispatch({'op': 'clipboard_dismiss'});
 
   YqCommandResult filePull(List<String> paths) =>
       dispatch({'op': 'file_pull', 'paths': paths});
@@ -1155,6 +1173,7 @@ class YqFfiBridge extends ChangeNotifier {
   }
 
   YqCommandResult _handleMockDispatch(Map<String, dynamic> cmd) {
+    mockDispatchedCommands.add(Map<String, dynamic>.unmodifiable(cmd));
     final op = cmd['op']?.toString() ?? '';
     switch (op) {
       case 'toggle_allow_remote':
@@ -1783,8 +1802,14 @@ class YqFfiBridge extends ChangeNotifier {
         return const YqCommandResult(ok: true);
 
       case 'set_clipboard':
+        final enabled = cmd['enabled'] == true;
         _state = _state.copyWith(
-          session: _state.session.copyWith(clipboardOn: cmd['enabled'] == true),
+          session: _state.session.copyWith(
+            clipboardOn: enabled,
+            clipboardSync: enabled
+                ? _state.session.clipboardSync
+                : const YqClipboardSyncState(),
+          ),
         );
         return const YqCommandResult(ok: true);
 
@@ -2125,9 +2150,28 @@ class YqFfiBridge extends ChangeNotifier {
             ),
           );
         }
+        final mountClipboard = cmd['mountClipboard'] == true;
+        final prevClip = _state.session.clipboardSync;
+        final totalBytes = paths.length * 1024 * 1024;
+        final transferredBytes = paths.length * 512 * 1024;
+        final nextClip = (mountClipboard && _state.session.clipboardOn)
+            ? YqClipboardSyncState(
+                phase: 'syncing',
+                direction: 'local_to_remote',
+                kind: 'files',
+                batchId: prevClip.batchId + 1,
+                fileCount: paths.length,
+                doneCount: 0,
+                totalBytes: totalBytes,
+                transferredBytes: transferredBytes,
+                message: '正在同步 ${paths.length} 个文件到远端剪贴板',
+                primaryPath: paths.first,
+              )
+            : prevClip;
         _state = _state.copyWith(
           session: _state.session.copyWith(
             fileTransfer: ft.copyWith(transfers: [...added, ...ft.transfers]),
+            clipboardSync: nextClip,
           ),
         );
         return const YqCommandResult(ok: true);
@@ -2196,6 +2240,101 @@ class YqFfiBridge extends ChangeNotifier {
         return const YqCommandResult(ok: true);
 
       case 'file_open_location':
+        return const YqCommandResult(ok: true);
+
+      case 'clipboard_confirm_sync':
+        final clip = _state.session.clipboardSync;
+        if (clip.phase != 'confirm') {
+          return const YqCommandResult(
+            ok: false,
+            message: '当前没有待确认的剪贴板同步批次',
+          );
+        }
+        final batchId = clip.batchId > 0 ? clip.batchId : 1;
+        final direction = clip.direction == 'none'
+            ? 'remote_to_local'
+            : clip.direction;
+        final kind = clip.kind == 'none' ? 'files' : clip.kind;
+        final count = clip.fileCount > 0 ? clip.fileCount : 1;
+        final total = clip.totalBytes > 0
+            ? clip.totalBytes
+            : count * 64 * 1024 * 1024;
+        final ft = _state.session.fileTransfer;
+        final mockItem = YqTransferItem(
+          id: 'mock-clip-$batchId',
+          name: clip.primaryPath.isNotEmpty
+              ? clip.primaryPath.split(RegExp(r'[\\/]')).last
+              : 'clipboard-batch-$batchId',
+          direction: direction == 'remote_to_local'
+              ? YqTransferDirection.recv
+              : YqTransferDirection.send,
+          state: YqTransferState.transferring,
+          stateLabel: '剪贴板同步中',
+          size: total,
+          doneBytes: total ~/ 4,
+          progress: 0.25,
+          localPath: clip.primaryPath.isNotEmpty
+              ? clip.primaryPath
+              : ft.receiveDir,
+          canCancel: true,
+        );
+        _state = _state.copyWith(
+          session: _state.session.copyWith(
+            fileTransfer: kind == 'files'
+                ? ft.copyWith(transfers: [mockItem, ...ft.transfers])
+                : ft,
+            clipboardSync: clip.copyWith(
+              phase: 'syncing',
+              direction: direction,
+              kind: kind,
+              batchId: batchId,
+              fileCount: count,
+              doneCount: 0,
+              totalBytes: total,
+              transferredBytes: total ~/ 4,
+              message: direction == 'remote_to_local'
+                  ? '正在拉取 $count 个文件到本地剪贴板'
+                  : '正在同步 $count 个文件到远端剪贴板',
+            ),
+          ),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'clipboard_cancel_sync':
+        final clip = _state.session.clipboardSync;
+        final ft = _state.session.fileTransfer;
+        final updatedTransfers = ft.transfers
+            .map((t) {
+              final isClipBatch =
+                  t.id == 'mock-clip-${clip.batchId}' ||
+                  t.id.startsWith('mock-clip-') ||
+                  (clip.phase == 'syncing' &&
+                      clip.direction == 'local_to_remote' &&
+                      t.isActive &&
+                      t.direction == YqTransferDirection.send);
+              if (!isClipBatch || !t.isActive) return t;
+              return t.copyWith(
+                state: YqTransferState.failed,
+                stateLabel: '已取消',
+                error: '用户已取消剪贴板文件同步',
+                canCancel: false,
+              );
+            })
+            .toList(growable: false);
+        _state = _state.copyWith(
+          session: _state.session.copyWith(
+            fileTransfer: ft.copyWith(transfers: updatedTransfers),
+            clipboardSync: const YqClipboardSyncState(),
+          ),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'clipboard_dismiss':
+        _state = _state.copyWith(
+          session: _state.session.copyWith(
+            clipboardSync: const YqClipboardSyncState(),
+          ),
+        );
         return const YqCommandResult(ok: true);
 
       case 'service_install':
