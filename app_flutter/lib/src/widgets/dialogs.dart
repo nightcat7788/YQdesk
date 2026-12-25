@@ -1112,16 +1112,23 @@ class _YqDeviceRenameDialogState extends State<YqDeviceRenameDialog> {
 }
 
 /// Compact modal dialog to enter a remote access password or verification code
-/// when connecting to a device that requires explicit password verification.
+/// when connecting to a device that requires explicit password verification
+/// (or a LAN-discovered peer via [lanMode]).
 class YqPasswordConnectDialog extends StatefulWidget {
   const YqPasswordConnectDialog({
     super.key,
     required this.device,
     required this.onConnect,
+    this.lanMode = false,
+    this.headlessTerminal = false,
+    this.onDirectConnect,
   });
 
   final YqDeviceItem device;
   final YqCommandResult Function(String code, String permission) onConnect;
+  final bool lanMode;
+  final bool headlessTerminal;
+  final VoidCallback? onDirectConnect;
 
   @override
   State<YqPasswordConnectDialog> createState() =>
@@ -1131,8 +1138,14 @@ class YqPasswordConnectDialog extends StatefulWidget {
 class _YqPasswordConnectDialogState extends State<YqPasswordConnectDialog> {
   final TextEditingController _codeController = TextEditingController();
   String _permission = 'control';
-  bool _showCode = false;
+  late bool _showCode;
   String _errorMessage = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _showCode = widget.lanMode;
+  }
 
   @override
   void dispose() {
@@ -1146,7 +1159,10 @@ class _YqPasswordConnectDialogState extends State<YqPasswordConnectDialog> {
       setState(() => _errorMessage = '请输入远端设备的固定访问密码或临时验证码');
       return;
     }
-    final res = widget.onConnect(code, _permission);
+    final res = widget.onConnect(
+      code,
+      widget.headlessTerminal ? 'control' : _permission,
+    );
     if (res.ok) {
       Navigator.of(context).pop(res);
     } else {
@@ -1156,17 +1172,35 @@ class _YqPasswordConnectDialogState extends State<YqPasswordConnectDialog> {
     }
   }
 
+  void _handleDirectConnect() {
+    final cb = widget.onDirectConnect;
+    if (cb == null) return;
+    Navigator.of(context).pop();
+    cb();
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
     final label = widget.device.name.isNotEmpty
         ? widget.device.name
-        : formatGroupedDeviceId(widget.device.id);
+        : (widget.lanMode && widget.device.lanIp.isNotEmpty
+              ? widget.device.lanIp
+              : formatGroupedDeviceId(widget.device.id));
+    final compactId = widget.device.id.replaceAll(
+      RegExp(r'[\s\u2009\u00A0]+'),
+      '',
+    );
+    final hasShortId = RegExp(r'^\d{9}$').hasMatch(compactId);
+    final lanAddr = widget.device.lanAddr.isNotEmpty
+        ? widget.device.lanAddr
+        : widget.device.effectiveTarget;
+
     return AlertDialog(
       key: const Key('password_connect_dialog'),
       insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
       title: Text(
-        '凭密码连接 · $label',
+        widget.lanMode ? '局域网验证码连接 · $label' : '凭密码连接 · $label',
         style: const TextStyle(fontSize: 16.5, fontWeight: FontWeight.w700),
       ),
       content: ConstrainedBox(
@@ -1177,17 +1211,71 @@ class _YqPasswordConnectDialogState extends State<YqPasswordConnectDialog> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Text(
-                '设备 ID：${formatGroupedDeviceId(widget.device.id)}。适用于开启了「同账号连接仍需固定密码」的高敏感受控主机。',
+                widget.lanMode
+                    ? '局域网直连地址：$lanAddr${hasShortId ? '（设备 ID：${formatGroupedDeviceId(compactId)}）' : ''}。输入对方屏幕上的临时验证码或固定访问密码即可建立内网超低延迟连接。'
+                    : '设备 ID：${formatGroupedDeviceId(widget.device.id)}。适用于开启了「同账号连接仍需固定密码」的高敏感受控主机。',
                 style: TextStyle(
                   color: p.textSecondary,
                   fontSize: 13,
                   height: 1.45,
                 ),
               ),
+              if (widget.headlessTerminal) ...[
+                const SizedBox(height: 10),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 7,
+                  ),
+                  decoration: BoxDecoration(
+                    color: p.infoBg,
+                    borderRadius: BorderRadius.circular(9),
+                    border: Border.all(color: p.infoBorder.withAlpha(130)),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(Icons.terminal_rounded, size: 15, color: p.infoFg),
+                      const SizedBox(width: 7),
+                      Expanded(
+                        child: Text(
+                          '验证通过后将直接进入轻量加密终端会话',
+                          style: TextStyle(
+                            color: p.infoFg,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              if (widget.onDirectConnect != null) ...[
+                const SizedBox(height: 12),
+                OutlinedButton.icon(
+                  key: const Key('password_connect_direct_btn'),
+                  onPressed: _handleDirectConnect,
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: p.okFg,
+                    backgroundColor: p.okBg,
+                    side: BorderSide(color: p.okBorder, width: 1.3),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 11,
+                    ),
+                  ),
+                  icon: const Icon(Icons.verified_user_rounded, size: 17),
+                  label: const Text(
+                    '同账号免密直连',
+                    style: TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                ),
+              ],
               const SizedBox(height: 14),
               TextField(
                 key: const Key('password_connect_code_field'),
                 controller: _codeController,
+                autofocus: widget.lanMode,
                 obscureText: !_showCode,
                 onChanged: (_) {
                   if (_errorMessage.isNotEmpty) {
@@ -1197,7 +1285,9 @@ class _YqPasswordConnectDialogState extends State<YqPasswordConnectDialog> {
                 onSubmitted: (_) => _submit(),
                 decoration: InputDecoration(
                   labelText: '访问密码 / 验证码',
-                  hintText: '输入远端固定密码或临时验证码',
+                  hintText: widget.lanMode
+                      ? '输入 8 位临时验证码或固定访问密码'
+                      : '输入远端固定密码或临时验证码',
                   prefixIcon: const Icon(Icons.password_rounded, size: 19),
                   suffixIcon: IconButton(
                     tooltip: _showCode ? '隐藏密码' : '显示密码',
@@ -1210,24 +1300,26 @@ class _YqPasswordConnectDialogState extends State<YqPasswordConnectDialog> {
                   ),
                 ),
               ),
-              const SizedBox(height: 12),
-              YqSegmentedPills<String>(
-                expand: true,
-                value: _permission,
-                onChanged: (v) => setState(() => _permission = v),
-                options: const [
-                  YqPillOption(
-                    value: 'control',
-                    label: '控制桌面',
-                    icon: Icons.mouse_rounded,
-                  ),
-                  YqPillOption(
-                    value: 'view',
-                    label: '仅观看',
-                    icon: Icons.visibility_outlined,
-                  ),
-                ],
-              ),
+              if (!widget.headlessTerminal) ...[
+                const SizedBox(height: 12),
+                YqSegmentedPills<String>(
+                  expand: true,
+                  value: _permission,
+                  onChanged: (v) => setState(() => _permission = v),
+                  options: const [
+                    YqPillOption(
+                      value: 'control',
+                      label: '控制桌面',
+                      icon: Icons.mouse_rounded,
+                    ),
+                    YqPillOption(
+                      value: 'view',
+                      label: '仅观看',
+                      icon: Icons.visibility_outlined,
+                    ),
+                  ],
+                ),
+              ],
               if (_errorMessage.isNotEmpty) ...[
                 const SizedBox(height: 12),
                 YqStatusBanner(
@@ -1248,7 +1340,7 @@ class _YqPasswordConnectDialogState extends State<YqPasswordConnectDialog> {
           key: const Key('password_connect_submit_btn'),
           onPressed: _submit,
           icon: const Icon(Icons.bolt_rounded, size: 17),
-          label: const Text('立即连接'),
+          label: Text(widget.lanMode ? '验证并登录' : '立即连接'),
         ),
       ],
     );

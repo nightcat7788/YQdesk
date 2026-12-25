@@ -21,7 +21,7 @@ class DevicesScreen extends StatefulWidget {
   State<DevicesScreen> createState() => _DevicesScreenState();
 }
 
-enum _DeviceFilter { all, online, offline, wol }
+enum _DeviceFilter { all, online, offline, wol, lan }
 
 class _DevicesScreenState extends State<DevicesScreen> {
   final TextEditingController _searchController = TextEditingController();
@@ -87,16 +87,36 @@ class _DevicesScreenState extends State<DevicesScreen> {
     }
   }
 
-  Future<void> _openPasswordConnectDialog(YqDeviceItem device) async {
+  Future<void> _openPasswordConnectDialog(
+    YqDeviceItem device, {
+    bool headlessTerminal = false,
+  }) async {
+    final target = device.effectiveTarget;
     final res = await showDialog<YqCommandResult>(
       context: context,
       builder: (_) => YqPasswordConnectDialog(
         device: device,
+        lanMode: device.isLan,
+        headlessTerminal: headlessTerminal,
         onConnect: (code, permission) => widget.bridge.connect(
-          target: device.id,
+          target: target,
           code: code,
           permission: permission,
+          headlessTerminal: headlessTerminal,
         ),
+        onDirectConnect: device.isLan && device.accountBound
+            ? () {
+                final directRes = widget.bridge.connect(
+                  target: target,
+                  code: '',
+                  permission: 'control',
+                  headlessTerminal: headlessTerminal,
+                );
+                if (!directRes.ok && directRes.message.isNotEmpty) {
+                  _showSnack(directRes.message);
+                }
+              }
+            : null,
       ),
     );
     if (res != null && mounted && res.message.isNotEmpty) {
@@ -245,18 +265,21 @@ class _DevicesScreenState extends State<DevicesScreen> {
     final onlineCount = visibleDevices.where((d) => d.online).length;
     final offlineCount = visibleDevices.length - onlineCount;
     final wolCount = visibleDevices.where((d) => d.mac.isNotEmpty).length;
+    final lanCount = visibleDevices.where((d) => d.isLan).length;
 
     final filtered = visibleDevices
         .where((d) {
           if (_filter == _DeviceFilter.online && !d.online) return false;
           if (_filter == _DeviceFilter.offline && d.online) return false;
           if (_filter == _DeviceFilter.wol && d.mac.isEmpty) return false;
+          if (_filter == _DeviceFilter.lan && !d.isLan) return false;
           if (_query.isEmpty) return true;
           final q = _query.toLowerCase();
           return d.name.toLowerCase().contains(q) ||
               d.alias.toLowerCase().contains(q) ||
               d.hostname.toLowerCase().contains(q) ||
               d.id.toLowerCase().contains(q) ||
+              d.lanAddr.toLowerCase().contains(q) ||
               d.platform.toLowerCase().contains(q);
         })
         .toList(growable: false);
@@ -433,6 +456,13 @@ class _DevicesScreenState extends State<DevicesScreen> {
                           onSelected: (_) =>
                               setState(() => _filter = _DeviceFilter.wol),
                         ),
+                        ChoiceChip(
+                          key: const Key('devices_filter_lan'),
+                          label: Text('局域网 ($lanCount)'),
+                          selected: _filter == _DeviceFilter.lan,
+                          onSelected: (_) =>
+                              setState(() => _filter = _DeviceFilter.lan),
+                        ),
                         Container(
                           padding: const EdgeInsets.all(2),
                           decoration: BoxDecoration(
@@ -521,7 +551,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
                                         bool headlessTerminal = false,
                                       }) {
                                         final res = widget.bridge.connect(
-                                          target: device.id,
+                                          target: device.effectiveTarget,
                                           code: '',
                                           permission: permission,
                                           headlessTerminal: headlessTerminal,
@@ -535,6 +565,11 @@ class _DevicesScreenState extends State<DevicesScreen> {
                                   onRename: () => _openRenameDialog(device),
                                   onPasswordConnect: () =>
                                       _openPasswordConnectDialog(device),
+                                  onPasswordTerminalConnect: () =>
+                                      _openPasswordConnectDialog(
+                                        device,
+                                        headlessTerminal: true,
+                                      ),
                                   onCopyId: () => _copyDeviceId(device.id),
                                   onUnbindDevice: isSelfDevice(device)
                                       ? _unbindLocalDevice
@@ -564,7 +599,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
                                     bool headlessTerminal = false,
                                   }) {
                                     final res = widget.bridge.connect(
-                                      target: device.id,
+                                      target: device.effectiveTarget,
                                       code: '',
                                       permission: permission,
                                       headlessTerminal: headlessTerminal,
@@ -578,6 +613,11 @@ class _DevicesScreenState extends State<DevicesScreen> {
                               onRename: () => _openRenameDialog(device),
                               onPasswordConnect: () =>
                                   _openPasswordConnectDialog(device),
+                              onPasswordTerminalConnect: () =>
+                                  _openPasswordConnectDialog(
+                                    device,
+                                    headlessTerminal: true,
+                                  ),
                               onCopyId: () => _copyDeviceId(device.id),
                               onUnbindDevice: isSelfDevice(device)
                                   ? _unbindLocalDevice
@@ -1023,6 +1063,7 @@ class _DeviceWallCard extends StatelessWidget {
     required this.onWake,
     required this.onRename,
     required this.onPasswordConnect,
+    required this.onPasswordTerminalConnect,
     required this.onCopyId,
     required this.onUnbindDevice,
   });
@@ -1036,6 +1077,7 @@ class _DeviceWallCard extends StatelessWidget {
   final VoidCallback onWake;
   final VoidCallback onRename;
   final VoidCallback onPasswordConnect;
+  final VoidCallback onPasswordTerminalConnect;
   final VoidCallback onCopyId;
   final VoidCallback onUnbindDevice;
 
@@ -1103,7 +1145,11 @@ class _DeviceWallCard extends StatelessWidget {
       onSelected: (action) {
         switch (action) {
           case _DeviceCardMenuAction.viewOnly:
-            onConnect('view');
+            if (device.isLan && !device.accountBound) {
+              onPasswordConnect();
+            } else {
+              onConnect('view');
+            }
           case _DeviceCardMenuAction.passwordConnect:
             onPasswordConnect();
           case _DeviceCardMenuAction.bindMac:
@@ -1252,6 +1298,14 @@ class _DeviceWallCard extends StatelessWidget {
                       border: p.border,
                       fg: p.textSecondary,
                     ),
+                  if (device.isLan)
+                    _StatusChip(
+                      key: Key('device_lan_badge_${device.id}'),
+                      label: '局域网',
+                      bg: p.okBg,
+                      border: p.okBorder,
+                      fg: p.okFg,
+                    ),
                   if (device.controlled)
                     _StatusChip(
                       label: '远控中',
@@ -1268,13 +1322,28 @@ class _DeviceWallCard extends StatelessWidget {
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   Text(
-                    formatGroupedDeviceId(device.id),
+                    device.isLan &&
+                            device.id.startsWith('lan:') &&
+                            device.lanIp.isNotEmpty
+                        ? device.lanIp
+                        : formatGroupedDeviceId(device.id),
                     style: YqTheme.monoStyle(
                       color: p.textSecondary,
                       fontSize: 12.5,
                       fontWeight: FontWeight.w600,
                     ),
                   ),
+                  if (device.isLan &&
+                      !device.id.startsWith('lan:') &&
+                      device.lanIp.isNotEmpty)
+                    Text(
+                      device.lanIp,
+                      style: YqTheme.monoStyle(
+                        color: p.okFg,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
                   Text(
                     '· $osLabel ·',
                     style: TextStyle(
@@ -1331,19 +1400,35 @@ class _DeviceWallCard extends StatelessWidget {
 
     Widget? primaryActions;
     if (!isSelf && device.online) {
+      final isPureLan = device.isLan && !device.accountBound;
       final desktopBtn = FilledButton.icon(
         key: Key('device_desktop_${device.id}'),
         style: filledStyle,
-        onPressed: () => onConnect('control', headlessTerminal: false),
-        icon: const Icon(Icons.desktop_windows_rounded, size: 16),
-        label: const Text('远程桌面'),
+        onPressed: isPureLan
+            ? onPasswordConnect
+            : () => onConnect('control', headlessTerminal: false),
+        icon: Icon(
+          isPureLan ? Icons.password_rounded : Icons.desktop_windows_rounded,
+          size: 16,
+        ),
+        label: Text(
+          isPureLan ? '验证码连接' : '远程桌面',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
       );
       final terminalBtn = OutlinedButton.icon(
         key: Key('device_terminal_${device.id}'),
         style: outlinedStyle,
-        onPressed: () => onConnect('control', headlessTerminal: true),
+        onPressed: isPureLan
+            ? onPasswordTerminalConnect
+            : () => onConnect('control', headlessTerminal: true),
         icon: const Icon(Icons.terminal_rounded, size: 16),
-        label: const Text('轻量终端'),
+        label: const Text(
+          '轻量终端',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
       );
       primaryActions = isGrid
           ? Row(

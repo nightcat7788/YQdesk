@@ -1080,6 +1080,105 @@ class YqSecurityState {
   }
 }
 
+class YqLanDeviceItem {
+  const YqLanDeviceItem({
+    required this.id,
+    required this.endpointId,
+    this.shortId = '',
+    required this.name,
+    this.platform = '',
+    this.lanAddr = '',
+    this.ip = '',
+    this.accountBound = false,
+    this.lastSeenUnixMs = 0,
+  });
+
+  final String id;
+  final String endpointId;
+  final String shortId;
+  final String name;
+  final String platform;
+  final String lanAddr;
+  final String ip;
+  final bool accountBound;
+  final int lastSeenUnixMs;
+
+  String get displayIp => ip.isNotEmpty ? ip : _extractHostFromAddr(lanAddr);
+
+  YqDeviceItem toDeviceItem() {
+    return YqDeviceItem(
+      id: shortId.isNotEmpty ? shortId : id,
+      name: name,
+      platform: platform,
+      online: true,
+      controlled: false,
+      accountBound: accountBound,
+      lastSeenUnixMs: lastSeenUnixMs,
+      isLan: true,
+      lanAddr: lanAddr,
+      lanTarget: id,
+    );
+  }
+
+  factory YqLanDeviceItem.fromJson(Map<String, dynamic> json) {
+    final lanAddr = _asString(json['lanAddr']);
+    final rawIp = _asString(json['ip']);
+    return YqLanDeviceItem(
+      id: _asString(json['id']),
+      endpointId: _asString(json['endpointId']),
+      shortId: _asString(json['shortId']),
+      name: _asString(json['name']),
+      platform: _asString(json['platform']),
+      lanAddr: lanAddr,
+      ip: rawIp.isNotEmpty ? rawIp : _extractHostFromAddr(lanAddr),
+      accountBound: _asBool(json['accountBound']),
+      lastSeenUnixMs: _asInt(json['lastSeenUnixMs']),
+    );
+  }
+
+  YqLanDeviceItem copyWith({
+    String? id,
+    String? endpointId,
+    String? shortId,
+    String? name,
+    String? platform,
+    String? lanAddr,
+    String? ip,
+    bool? accountBound,
+    int? lastSeenUnixMs,
+  }) {
+    return YqLanDeviceItem(
+      id: id ?? this.id,
+      endpointId: endpointId ?? this.endpointId,
+      shortId: shortId ?? this.shortId,
+      name: name ?? this.name,
+      platform: platform ?? this.platform,
+      lanAddr: lanAddr ?? this.lanAddr,
+      ip: ip ?? this.ip,
+      accountBound: accountBound ?? this.accountBound,
+      lastSeenUnixMs: lastSeenUnixMs ?? this.lastSeenUnixMs,
+    );
+  }
+}
+
+String _extractHostFromAddr(String addr) {
+  final trimmed = addr.trim();
+  if (trimmed.isEmpty) return '';
+  if (trimmed.startsWith('[')) {
+    final endBracket = trimmed.indexOf(']');
+    if (endBracket > 1) {
+      return trimmed.substring(1, endBracket);
+    }
+    return trimmed;
+  }
+  final firstColon = trimmed.indexOf(':');
+  final lastColon = trimmed.lastIndexOf(':');
+  if (firstColon > 0 && firstColon == lastColon) {
+    return trimmed.substring(0, lastColon);
+  }
+  return trimmed;
+}
+
 class YqDeviceItem {
   const YqDeviceItem({
     required this.id,
@@ -1094,6 +1193,9 @@ class YqDeviceItem {
     this.hostname = '',
     this.accountBound = false,
     this.lastSeenUnixMs = 0,
+    this.isLan = false,
+    this.lanAddr = '',
+    this.lanTarget = '',
   });
 
   final String id;
@@ -1108,6 +1210,12 @@ class YqDeviceItem {
   final String hostname;
   final bool accountBound;
   final int lastSeenUnixMs;
+  final bool isLan;
+  final String lanAddr;
+  final String lanTarget;
+
+  String get effectiveTarget => lanTarget.isNotEmpty ? lanTarget : id;
+  String get lanIp => _extractHostFromAddr(lanAddr);
 
   factory YqDeviceItem.fromJson(Map<String, dynamic> json) {
     return YqDeviceItem(
@@ -1123,6 +1231,9 @@ class YqDeviceItem {
       hostname: _asString(json['hostname']),
       accountBound: _asBool(json['accountBound']),
       lastSeenUnixMs: _asInt(json['lastSeenUnixMs']),
+      isLan: _asBool(json['isLan']),
+      lanAddr: _asString(json['lanAddr']),
+      lanTarget: _asString(json['lanTarget']),
     );
   }
 
@@ -1138,6 +1249,9 @@ class YqDeviceItem {
     String? hostname,
     bool? accountBound,
     int? lastSeenUnixMs,
+    bool? isLan,
+    String? lanAddr,
+    String? lanTarget,
   }) {
     return YqDeviceItem(
       id: id,
@@ -1152,6 +1266,9 @@ class YqDeviceItem {
       hostname: hostname ?? this.hostname,
       accountBound: accountBound ?? this.accountBound,
       lastSeenUnixMs: lastSeenUnixMs ?? this.lastSeenUnixMs,
+      isLan: isLan ?? this.isLan,
+      lanAddr: lanAddr ?? this.lanAddr,
+      lanTarget: lanTarget ?? this.lanTarget,
     );
   }
 }
@@ -1533,6 +1650,8 @@ class YqState {
     this.serverUrl = '',
     this.registrationCode = '',
     this.lanDiscovery = true,
+    this.lanScanning = false,
+    this.lanDevices = const [],
     this.discoveryStatus = '',
     this.networkStatus = '',
     this.networkStatusKind = YqNetworkStatusKind.none,
@@ -1566,6 +1685,8 @@ class YqState {
   final String serverUrl;
   final String registrationCode;
   final bool lanDiscovery;
+  final bool lanScanning;
+  final List<YqLanDeviceItem> lanDevices;
   final String discoveryStatus;
   final String networkStatus;
   final YqNetworkStatusKind networkStatusKind;
@@ -1612,6 +1733,10 @@ class YqState {
       serverUrl: _asString(json['serverUrl']),
       registrationCode: _asString(json['registrationCode']),
       lanDiscovery: _asBool(json['lanDiscovery'], fallback: true),
+      lanScanning: _asBool(json['lanScanning']),
+      lanDevices: _asList(json['lanDevices'])
+          .map((e) => YqLanDeviceItem.fromJson(_asMap(e)))
+          .toList(growable: false),
       discoveryStatus: _asString(json['discoveryStatus']),
       networkStatus: statusText,
       networkStatusKind: parsedKind,
@@ -1661,6 +1786,8 @@ class YqState {
     String? serverUrl,
     String? registrationCode,
     bool? lanDiscovery,
+    bool? lanScanning,
+    List<YqLanDeviceItem>? lanDevices,
     String? discoveryStatus,
     String? networkStatus,
     YqNetworkStatusKind? networkStatusKind,
@@ -1695,6 +1822,8 @@ class YqState {
       serverUrl: serverUrl ?? this.serverUrl,
       registrationCode: registrationCode ?? this.registrationCode,
       lanDiscovery: lanDiscovery ?? this.lanDiscovery,
+      lanScanning: lanScanning ?? this.lanScanning,
+      lanDevices: lanDevices ?? this.lanDevices,
       discoveryStatus: discoveryStatus ?? this.discoveryStatus,
       networkStatus: networkStatus ?? this.networkStatus,
       networkStatusKind: networkStatusKind ?? this.networkStatusKind,

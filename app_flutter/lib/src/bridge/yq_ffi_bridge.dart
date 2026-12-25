@@ -481,6 +481,12 @@ class YqFfiBridge extends ChangeNotifier {
   }
 
   final List<String> mockSentTexts = <String>[];
+  @visibleForTesting
+  String? mockLastConnectTarget;
+  @visibleForTesting
+  String? mockLastConnectCode;
+  @visibleForTesting
+  bool mockLastConnectHeadless = false;
 
   void _syncCursorLockFromState({bool forceUnlock = false}) {
     final session = _state.session;
@@ -644,6 +650,8 @@ class YqFfiBridge extends ChangeNotifier {
 
   YqCommandResult setLanDiscovery(bool enabled) =>
       dispatch({'op': 'set_lan_discovery', 'enabled': enabled});
+
+  YqCommandResult refreshLan() => dispatch({'op': 'refresh_lan'});
 
   YqCommandResult setOverlayShow(bool show) =>
       dispatch({'op': 'set_overlay_show', 'show': show});
@@ -1254,11 +1262,76 @@ class YqFfiBridge extends ChangeNotifier {
 
       case 'set_lan_discovery':
         final enabled = cmd['enabled'] == true;
-        _state = _state.copyWith(
-          lanDiscovery: enabled,
-          discoveryStatus: enabled ? '局域网 mDNS 发现已开启' : '局域网发现已关闭',
-        );
+        if (!enabled) {
+          final cleanedDevices = _state.devices
+              .where((d) => !(d.isLan && d.id.startsWith('lan:')))
+              .map(
+                (d) => d.isLan
+                    ? d.copyWith(isLan: false, lanAddr: '', lanTarget: '')
+                    : d,
+              )
+              .toList(growable: false);
+          _state = _state.copyWith(
+            lanDiscovery: false,
+            lanScanning: false,
+            lanDevices: const [],
+            devices: cleanedDevices,
+            discoveryStatus: '局域网发现已关闭',
+          );
+        } else {
+          _state = _state.copyWith(
+            lanDiscovery: true,
+            discoveryStatus: '局域网 mDNS 发现已开启',
+          );
+        }
         return const YqCommandResult(ok: true);
+
+      case 'refresh_lan':
+        if (!_state.lanDiscovery) {
+          _state = _state.copyWith(
+            lanScanning: false,
+            lanDevices: const [],
+            discoveryStatus: '局域网发现已关闭',
+          );
+          return const YqCommandResult(ok: false, message: '请先开启局域网自动发现');
+        }
+        const mockLan = <YqLanDeviceItem>[
+          YqLanDeviceItem(
+            id: 'lan:bGFuLW1lZXRpbmctNGs',
+            endpointId:
+                'aa11bb22cc33dd44ee55ff6600112233aa11bb22cc33dd44ee55ff6600112233',
+            shortId: '',
+            name: '会议室 4K 大屏',
+            platform: 'Windows',
+            lanAddr: '192.168.31.108:65057',
+            ip: '192.168.31.108',
+            accountBound: false,
+            lastSeenUnixMs: 1766680000000,
+          ),
+          YqLanDeviceItem(
+            id: 'lan:ZGVzaWduLXJlbmRlci1ob3N0',
+            endpointId:
+                '11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff',
+            shortId: '619204831',
+            name: '设计部渲染主机',
+            platform: 'Windows',
+            lanAddr: '192.168.31.93:65057',
+            ip: '192.168.31.93',
+            accountBound: true,
+            lastSeenUnixMs: 1766680001000,
+          ),
+        ];
+        final mergedDevices = _mergeMockLanDevices(_state.devices, mockLan);
+        _state = _state.copyWith(
+          lanScanning: false,
+          lanDevices: mockLan,
+          devices: mergedDevices,
+          discoveryStatus: '已发现 ${mockLan.length} 台局域网设备',
+        );
+        return YqCommandResult(
+          ok: true,
+          message: '已扫描到 ${mockLan.length} 台局域网设备',
+        );
 
       case 'set_overlay_show':
         _state = _state.copyWith(overlayShow: cmd['show'] == true);
@@ -1456,12 +1529,58 @@ class YqFfiBridge extends ChangeNotifier {
 
       case 'connect':
         final target = (cmd['target'] ?? '').toString().trim();
+        final code = (cmd['code'] ?? '').toString().trim();
         final permission = (cmd['permission'] ?? 'control').toString();
         final headlessTerminal = cmd['headlessTerminal'] == true;
         if (target.isEmpty) {
           _state = _state.copyWith(assistHint: '请输入伙伴设备 ID 或分享票据');
           return const YqCommandResult(ok: false, message: '目标不能为空');
         }
+        String peerLabel = target;
+        String sessionNotice = headlessTerminal ? '已进入轻量免桌面终端模式' : '离线演示会话';
+        int rttMs = 14;
+        if (target.startsWith('lan:')) {
+          YqLanDeviceItem? matchedLan;
+          for (final item in _state.lanDevices) {
+            if (item.id == target) {
+              matchedLan = item;
+              break;
+            }
+          }
+          YqDeviceItem? matchedDevice;
+          for (final dev in _state.devices) {
+            if (dev.lanTarget == target || dev.id == target) {
+              matchedDevice = dev;
+              break;
+            }
+          }
+          final accountTrusted =
+              ((matchedLan?.accountBound ?? false) ||
+                  (matchedDevice?.accountBound ?? false)) &&
+              !_state.security.accountRequirePassword;
+          if (code.isEmpty && !accountTrusted) {
+            return const YqCommandResult(
+              ok: false,
+              message: '请输入对方屏幕上的临时验证码或固定访问密码',
+            );
+          }
+          final resolvedName = (matchedLan?.name.isNotEmpty ?? false)
+              ? matchedLan!.name
+              : (matchedDevice?.name ?? '');
+          if (resolvedName.isNotEmpty) {
+            peerLabel = resolvedName;
+          }
+          final addr = (matchedLan?.lanAddr.isNotEmpty ?? false)
+              ? matchedLan!.lanAddr
+              : (matchedDevice?.lanAddr ?? '');
+          sessionNotice = headlessTerminal
+              ? '局域网免桌面终端已直连'
+              : (addr.isNotEmpty ? '局域网直连已建立 ($addr)' : '局域网直连已建立');
+          rttMs = 2;
+        }
+        mockLastConnectTarget = target;
+        mockLastConnectCode = code;
+        mockLastConnectHeadless = headlessTerminal;
         final isReadOnly = permission == 'view';
         final terminalState = headlessTerminal
             ? (isReadOnly
@@ -1486,17 +1605,17 @@ class YqFfiBridge extends ChangeNotifier {
           assistHint: '',
           session: YqSessionState(
             phase: YqSessionPhase.connected,
-            peerLabel: target,
-            notice: headlessTerminal ? '已进入轻量免桌面终端模式' : '离线演示会话',
+            peerLabel: peerLabel,
+            notice: sessionNotice,
             readOnly: isReadOnly,
             signal: YqSignalLevel.good,
             sessionTime: '00:01',
-            hudTelemetry: '60 fps · 14 ms · H.265 DXGI',
+            hudTelemetry: '60 fps · $rttMs ms · H.265 DXGI',
             hudRelay: false,
             width: 1920,
             height: 1080,
             frameSeq: 1,
-            rttMs: 14,
+            rttMs: rttMs,
             fps: 60,
             bitrateKbps: 8000,
             qualityTier: YqQualityTier.hd,
@@ -2634,6 +2753,37 @@ class YqFfiBridge extends ChangeNotifier {
       }
     }
     return const YqCommandResult(ok: false);
+  }
+
+  static List<YqDeviceItem> _mergeMockLanDevices(
+    List<YqDeviceItem> existing,
+    List<YqLanDeviceItem> lanItems,
+  ) {
+    final result = List<YqDeviceItem>.from(existing);
+    for (final lan in lanItems) {
+      final idx = result.indexWhere(
+        (d) =>
+            d.id == lan.id ||
+            (d.lanTarget.isNotEmpty && d.lanTarget == lan.id) ||
+            (lan.shortId.isNotEmpty && d.id == lan.shortId),
+      );
+      if (idx >= 0) {
+        final prev = result[idx];
+        result[idx] = prev.copyWith(
+          online: true,
+          isLan: true,
+          lanAddr: lan.lanAddr,
+          lanTarget: lan.id,
+          accountBound: prev.accountBound || lan.accountBound,
+          lastSeenUnixMs: lan.lastSeenUnixMs > 0
+              ? lan.lastSeenUnixMs
+              : prev.lastSeenUnixMs,
+        );
+      } else {
+        result.add(lan.toDeviceItem());
+      }
+    }
+    return List<YqDeviceItem>.unmodifiable(result);
   }
 
   static String _mockParentDir(String path) {

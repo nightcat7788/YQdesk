@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import '../bridge/yq_ffi_bridge.dart';
 import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
+import '../widgets/dialogs.dart';
 import '../widgets/status_banner.dart';
 
 class AssistScreen extends StatefulWidget {
@@ -118,6 +119,41 @@ class _AssistScreenState extends State<AssistScreen> {
     widget.bridge.connect(target: target, code: code, permission: _permission);
   }
 
+  Future<void> _openLanConnectDialog(YqLanDeviceItem item) async {
+    final device = item.toDeviceItem();
+    final res = await showDialog<YqCommandResult>(
+      context: context,
+      builder: (_) => YqPasswordConnectDialog(
+        device: device,
+        lanMode: true,
+        onConnect: (code, permission) => widget.bridge.connect(
+          target: item.id,
+          code: code,
+          permission: permission,
+        ),
+        onDirectConnect: item.accountBound
+            ? () {
+                final directRes = widget.bridge.connect(
+                  target: item.id,
+                  code: '',
+                  permission: _permission,
+                );
+                if (!directRes.ok && directRes.message.isNotEmpty && mounted) {
+                  ScaffoldMessenger.of(context)
+                    ..hideCurrentSnackBar()
+                    ..showSnackBar(SnackBar(content: Text(directRes.message)));
+                }
+              }
+            : null,
+      ),
+    );
+    if (res != null && mounted && res.message.isNotEmpty) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(res.message)));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = widget.bridge.state;
@@ -225,6 +261,8 @@ class _AssistScreenState extends State<AssistScreen> {
                 const SizedBox(height: 16),
                 _buildPartnerConnectCard(context, state, expandCard: false),
               ],
+              const SizedBox(height: 20),
+              _buildLanDiscoverySection(context, state, isCompact: isCompact),
               const SizedBox(height: 20),
               _buildRecentDevicesSection(context, state),
             ],
@@ -749,6 +787,312 @@ class _AssistScreenState extends State<AssistScreen> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildLanDiscoverySection(
+    BuildContext context,
+    YqState state, {
+    required bool isCompact,
+  }) {
+    final p = YqTheme.paletteOf(context);
+    final rescanStyle = OutlinedButton.styleFrom(
+      visualDensity: VisualDensity.compact,
+      padding: EdgeInsets.symmetric(
+        horizontal: isCompact ? 10 : 12,
+        vertical: isCompact ? 6 : 8,
+      ),
+    );
+
+    final subtitle = !state.lanDiscovery
+        ? '开启后可自动发现同局域网内在线的 YQdesk 设备，无需目录服务器即可直连'
+        : state.lanDevices.isNotEmpty
+        ? '已发现 ${state.lanDevices.length} 台同网段设备，点击卡片输入验证码即可内网直连'
+        : '自动扫描同网段在线的 YQdesk 设备，点击即可输入验证码建立内网超低延迟直连';
+
+    Widget body;
+    if (!state.lanDiscovery) {
+      body = Container(
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+        decoration: BoxDecoration(
+          color: p.cardSubtleBg,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: p.border),
+        ),
+        child: Wrap(
+          spacing: 12,
+          runSpacing: 10,
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.wifi_off_rounded, color: p.textMuted, size: 20),
+                const SizedBox(width: 10),
+                Flexible(
+                  child: Text(
+                    '局域网自动发现已关闭，开启后可自动发现同网段内的受控设备。',
+                    style: TextStyle(color: p.textSecondary, fontSize: 13),
+                  ),
+                ),
+              ],
+            ),
+            FilledButton.icon(
+              key: const Key('assist_lan_enable_btn'),
+              style: FilledButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 9,
+                ),
+              ),
+              onPressed: () {
+                widget.bridge.setLanDiscovery(true);
+              },
+              icon: const Icon(Icons.radar_rounded, size: 16),
+              label: const Text('一键开启'),
+            ),
+          ],
+        ),
+      );
+    } else if (state.lanScanning && state.lanDevices.isEmpty) {
+      body = Padding(
+        padding: const EdgeInsets.symmetric(vertical: 16),
+        child: Row(
+          children: [
+            const SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(strokeWidth: 2.2),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                '正在扫描同网段局域网设备，请稍候…',
+                style: TextStyle(color: p.textSecondary, fontSize: 13.5),
+              ),
+            ),
+          ],
+        ),
+      );
+    } else if (state.lanDevices.isEmpty) {
+      body = Padding(
+        padding: const EdgeInsets.symmetric(vertical: 16),
+        child: Row(
+          children: [
+            Icon(Icons.radar_rounded, color: p.textMuted, size: 22),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                '暂未发现同局域网内的其他 YQdesk 设备，请确认对方已开启 YQdesk 并允许远程协助，或点击右上角「重新扫描」。',
+                style: TextStyle(color: p.textSecondary, fontSize: 13.5),
+              ),
+            ),
+          ],
+        ),
+      );
+    } else {
+      body = LayoutBuilder(
+        builder: (context, c) {
+          final cols = c.maxWidth >= 820 ? 3 : (c.maxWidth >= 500 ? 2 : 1);
+          const spacing = 12.0;
+          final cardW = (c.maxWidth - spacing * (cols - 1)) / cols;
+          return Wrap(
+            key: const Key('assist_lan_grid'),
+            spacing: spacing,
+            runSpacing: spacing,
+            children: state.lanDevices
+                .map(
+                  (item) => SizedBox(
+                    width: cardW,
+                    child: YqHoverCard(
+                      key: Key('assist_lan_card_${item.endpointId}'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 13,
+                        vertical: 12,
+                      ),
+                      onTap: () => _openLanConnectDialog(item),
+                      child: Row(
+                        children: [
+                          Stack(
+                            clipBehavior: Clip.none,
+                            children: [
+                              Container(
+                                width: 40,
+                                height: 40,
+                                decoration: BoxDecoration(
+                                  color: p.navActiveBg,
+                                  borderRadius: BorderRadius.circular(10),
+                                  border: Border.all(
+                                    color: p.navActiveBorder.withAlpha(110),
+                                  ),
+                                ),
+                                child: Icon(
+                                  _platformIcon(item.platform),
+                                  color: p.navActiveFg,
+                                  size: 20,
+                                ),
+                              ),
+                              Positioned(
+                                right: -2,
+                                bottom: -2,
+                                child: Container(
+                                  width: 11,
+                                  height: 11,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: const Color(0xFF16A34A),
+                                    border: Border.all(
+                                      color: p.cardBg,
+                                      width: 1.8,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(width: 11),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  item.name.isNotEmpty
+                                      ? item.name
+                                      : item.displayIp,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: p.textPrimary,
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                const SizedBox(height: 4),
+                                Wrap(
+                                  spacing: 5,
+                                  runSpacing: 3,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  children: [
+                                    _buildLanBadge(
+                                      label: '局域网',
+                                      bg: p.okBg,
+                                      border: p.okBorder,
+                                      fg: p.okFg,
+                                    ),
+                                    if (item.accountBound)
+                                      _buildLanBadge(
+                                        label: '同账号',
+                                        bg: p.infoBg,
+                                        border: p.infoBorder,
+                                        fg: p.infoFg,
+                                      ),
+                                    Text(
+                                      item.displayIp.isNotEmpty
+                                          ? item.displayIp
+                                          : item.lanAddr,
+                                      style: YqTheme.monoStyle(
+                                        color: p.textSecondary,
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 9,
+                              vertical: 5,
+                            ),
+                            decoration: BoxDecoration(
+                              color: p.navActiveBg,
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(
+                                color: p.navActiveBorder.withAlpha(140),
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  '连接',
+                                  style: TextStyle(
+                                    color: p.navActiveFg,
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                const SizedBox(width: 2),
+                                Icon(
+                                  Icons.chevron_right_rounded,
+                                  size: 15,
+                                  color: p.navActiveFg,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                )
+                .toList(growable: false),
+          );
+        },
+      );
+    }
+
+    return YqSectionCard(
+      key: const Key('assist_lan_section'),
+      padding: EdgeInsets.all(isCompact ? 14 : 20),
+      title: '局域网发现',
+      subtitle: subtitle,
+      trailing: OutlinedButton.icon(
+        key: const Key('assist_lan_rescan_btn'),
+        style: rescanStyle,
+        onPressed: state.lanDiscovery && !state.lanScanning
+            ? () => widget.bridge.refreshLan()
+            : null,
+        icon: state.lanScanning
+            ? const SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            : const Icon(Icons.refresh_rounded, size: 16),
+        label: const Text('重新扫描'),
+      ),
+      child: body,
+    );
+  }
+
+  Widget _buildLanBadge({
+    required String label,
+    required Color bg,
+    required Color border,
+    required Color fg,
+  }) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: border),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          color: fg,
+          fontSize: 10.5,
+          fontWeight: FontWeight.w700,
+        ),
       ),
     );
   }
