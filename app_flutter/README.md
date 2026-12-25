@@ -13,29 +13,30 @@ app_flutter/
 │   └── src/
 │       ├── bridge/yq_ffi_bridge.dart     # dart:ffi 动态库绑定、状态轮询、refreshLan 探测、富剪贴板同步指令与无 DLL Mock 模式
 │       ├── input/scancode_map.dart       # Flutter PhysicalKeyboardKey -> PC AT Set-1 硬件扫描码映射
-│       ├── models/yq_state.dart          # 不可变状态模型（设备、局域网设备、安全、会话遥测、画质、隐私屏、文件传输、富剪贴板同步）
+│       ├── models/yq_state.dart          # 不可变状态模型（设备、局域网设备、安全、会话遥测、光标形态、画质、隐私屏、文件传输、富剪贴板同步）
 │       ├── theme/yq_theme.dart           # 高对比浅色/深色双主题 Token、中文字体回退栈与等宽样式助手
 │       ├── screens/
 │       │   ├── home_shell.dart           # 响应式主框架（桌面侧边栏/移动端底栏 + 一键三态主题切换）
 │       │   ├── assist_screen.dart        # 远程协助页（宽屏双主卡等高对齐、智能粘贴拆分、四态局域网发现与最近连接网格）
 │       │   ├── devices_screen.dart       # 我的设备页（全量在线/离线设备墙、局域网筛选合并、双高频按钮 +「⋯」更多菜单）
 │       │   ├── settings_screen.dart      # 二级设置页（本机信息 / 常规 / 安全未保存提示 / 网络注册反馈 / 关于）
-│       │   └── stream_screen.dart        # 远控串流画布（零拷贝 Texture、原生中文 IME、键鼠捕获、拖拽挂载剪贴板与顶部四态同步胶囊）
+│       │   └── stream_screen.dart        # 远控串流画布（零拷贝 Texture、原生中文 IME、键鼠捕获、远端锁鼠提示、拖拽挂载剪贴板与顶部四态同步胶囊）
 │       └── widgets/
 │           ├── stream_hud.dart           # UU 风格磁吸悬浮球 + 5 胶囊筛选与四大语义分区（音画/常用/外设/运维）控制中心
-│           ├── touch_trackpad_layer.dart # 虚拟触控板指针模式 + 双指捏合缩放直点模式双擎交互层
+│           ├── touch_trackpad_layer.dart # 0ms 14 态本地硬件光标映射、黑边防误触钳制、虚拟触控板指针 + 双指捏合缩放直点双擎交互层
 │           ├── virtual_keybar.dart       # 底部可折叠锁定态修饰键条（Ctrl/Alt/Shift/Win/F1-F12/Mac映射/中文键盘）
 │           ├── terminal_panel.dart       # 双形态复用加密终端（免桌面全屏模式 + 会话内深色毛玻璃侧滑抽屉）
 │           ├── file_transfer_drawer.dart # 响应式侧滑双向文件管理器（本机/远端四态目录浏览 + 传输队列）
 │           ├── dialogs.dart              # 账号登录注册、被控授权、公钥告警、备注/密码与局域网验证码直连、WOL 唤醒弹窗
 │           └── status_banner.dart        # 高对比状态横条、分段胶囊、桌面微光悬停容器 YqHoverCard 与卡片底座
 ├── windows/runner/
-│   ├── flutter_window.{h,cpp}            # 顶层全屏切换、WM_DROPFILES 原生文件拖放、失焦自动释放 ClipCursor
-│   └── yq_video_texture.{h,cpp}          # D3D11 DXGI 共享句柄外部纹理注册器、后台 STA IFileOpenDialog 选文件
+│   ├── flutter_window.{h,cpp}            # 顶层全屏切换、WM_INPUT 零跳原始相对鼠标与 ShowCursor 配对、WM_DROPFILES 拖放、OnDestroy 优雅关停 FFI
+│   └── yq_video_texture.{h,cpp}          # 4 槽 D3D11 DXGI 共享句柄外部纹理桥接、C++ 直调 yq_ffi_input_mouse_rel/yq_ffi_shutdown、后台 STA IFileOpenDialog
 └── test/
     ├── widget_test.dart                  # 响应式布局、主题、智能粘贴、磁吸 HUD、窄屏零溢出、文件四态与游标解锁测试
     ├── lan_discovery_test.dart           # 局域网四态发现、Mock 合并、验证码/同账号直连及 360x800 窄屏测试
-    └── rich_clipboard_sync_test.dart     # 三合一富剪贴板同步模型、顶部四态胶囊交互、拖拽挂载剪贴板及 360x800 窄屏测试
+    ├── rich_clipboard_sync_test.dart     # 三合一富剪贴板同步模型、顶部四态胶囊交互、拖拽挂载剪贴板及 360x800 窄屏测试
+    └── phase1_cursor_input_test.dart     # 0ms 14 态硬件光标映射、黑边防误触与拖出释放防卡键、WM_INPUT 去重/回退及退出解锁测试
 ```
 
 ---
@@ -60,15 +61,28 @@ app_flutter/
 
 ---
 
+## 0ms 本地硬件光标、WM_INPUT 原始相对鼠标与 4 槽防撕裂渲染
+
+对标专业串流客户端体验，实现光标与视频帧解耦、原生原始输入零跳直通、比例黑边防误触以及窗口退出的全链路状态自愈：
+
+- **0ms 本地硬件光标形状实时同步（`FEATURE_CURSOR_SHAPE = 1 << 13`）**：被控端抓屏统一剔除画面内嵌光标（`DxgiCapture` 原生不含光标，`WgcCapture` 显式调用 `SetIsCursorCaptureEnabled(false)` 消除本地与远端双光标重影），并以 ~30 Hz 轮询 `GetCursorInfo` + `GetClipCursor`，仅在 `(shape, locked)` 状态变化时推送 `ControlMessage::CursorState`（静止零带宽）；主控端 `YqTouchTrackpadLayer` 在 `videoRect` 内将 14 种状态（`default`/`text`/`pointer`/`wait`/`progress`/`crosshair`/`nwse`/`nesw`/`ew`/`ns`/`move`/`not_allowed`/`help`/`hidden`）0ms 映射至本地系统硬件光标（`relativeMouse` 或 `hidden` 为 `SystemMouseCursors.none`），并在检测到 `remoteCursorLocked`（远端 3D 游戏/应用锁定光标）且尚未开启相对鼠标时轻提示用户可开启游戏鼠标锁定。
+- **Win32 `WM_INPUT` 零跳原始相对鼠标**：Windows 主控端开启相对鼠标（`setCursorLocked(true)`）时注册原生鼠标 `RAWINPUTDEVICE (0x01/0x02)`、以布尔位 `cursor_hidden_` 严格配对 `ShowCursor(FALSE/TRUE)` 并裁剪居中系统光标；收到 `WM_INPUT`（过滤 `MOUSE_MOVE_ABSOLUTE`）后在 C++ Runner 层零跳直调 `yq_ffi_input_mouse_rel(dx, dy)` 并重置光标回客户区中心，实现 360° 无限视角转动不撞边，同时 Dart 层通过 `nativeRawMouseActive` 自动抑制 `PointerMoveEvent.delta` 避免双重累加（保留非 Windows 平台及 Widget 测试回退）。在外部 `WM_KILLFOCUS`、`WM_ACTIVATEAPP(FALSE)`、`WM_ACTIVATE(WA_INACTIVE)`、`Ctrl+Alt+M` 紧急热键、会话掉线或 `OnDestroy` 时全路径幂等注销 `RIDEV_REMOVE` 并恢复光标。
+- **比例黑边点击防误触与拖拽防卡键**：非相对鼠标模式下，鼠标移入 `videoRect` 外的比例黑边区时自动恢复 `SystemMouseCursors.basic`，并拦截黑边区内的 `PointerDown`（仅请求窗口焦点，不向远端误发画面边缘点击）、`PointerHover` 与 `PointerScroll`；若在画面内按下鼠标后拖入黑边，`PointerMove` 与 `PointerUp` 仍按 `[0.0, 1.0]` 边界钳制继续发送（`PointerCancel` 兜底 `onReleaseAll`），保证跨边界框选顺滑且绝不卡死远端鼠标按键。
+- **4 槽 DXGI 共享纹理防撕裂环形队列**：Rust `FlutterSurfacePool` 升级为 **4 槽（`[TextureSlot; 4]`）** 并结合单调 `slot_id` + `acquired_keeps` 引用计数保活 `ID3D11Texture2D`，确保高刷双缓冲光栅线程并发持有 2 槽 + 1 槽 `latest_ready` 待采样时，解码线程仍可直接命中第 4 空闲槽（Pass 1 `ReuseIdle`），彻底消除纹理覆盖撕裂与槽位争用抖动。
+- **`OnDestroy` 优雅退出与扬声器静音引用计数自愈**：`FlutterWindow::OnDestroy()` 按「解绑外部纹理与通道回调 → 销毁 `flutter_controller_` 停止 Engine/Isolate → 幂等调用 `yq_ffi_shutdown()`」顺序优雅关停，确保直接点窗口 `X` / `Alt+F4` 关闭也能可靠发送断连帧且无尾帧野指针；被控端将“远端静音”与“隐私屏自动静音”统一收敛至引用计数 RAII `SpeakerMuteCoordinator`，首次静音前原子落盘 `<data_dir>/mute_recovery.json`，在全部静音原因清零或会话退出等待耗时管线 `join` **之前**（含 `Drop` 兜底）立即恢复原音量并删文件，且 `yq_ffi_init` 启动时自动执行 `recover_stale_mute` 崩溃自愈。
+
+---
+
 ## 原生通道契约（`com.yqdesk/video_texture`）
 
 为保持 `pubspec.yaml` 零冗余第三方原生插件依赖，桌面原生能力统一收敛于 `com.yqdesk/video_texture` `MethodChannel`：
 
-- `ensureTexture() -> int?`：向 Flutter 引擎注册 GPU 外部纹理并返回 `textureId`。
+- `ensureTexture() -> int?`：向 Flutter 引擎注册 GPU 外部纹理（对接 4 槽 DXGI 共享句柄池）并返回 `textureId`。
 - `disposeTexture()`：注销外部纹理并解绑 Rust 帧就绪回调。
 - `setFullscreen({enabled: bool}) -> bool`：切换无边框独占显示器全屏。
 - `pickFiles() -> List<String>`：在独立 STA 线程弹出系统原生多文件选择框（`IFileOpenDialog`），不阻塞 UI 线程。
-- `setCursorLocked({locked: bool}) -> bool`：游戏相对鼠标模式下将系统光标限制在客户区内，失焦或掉线时自动释放。
+- `setCursorLocked({locked: bool}) -> bool`：游戏相对鼠标模式下注册 Win32 `RAWINPUTDEVICE`（`WM_INPUT` C++ 层零跳直调 `yq_ffi_input_mouse_rel`）、配对隐藏系统光标并居中限制在客户区内，失焦/失活/掉线/`OnDestroy` 时自动幂等释放。
+- `onCursorUnlocked()`（Native → Dart 回调）：窗口失焦或失活自动解除原生光标锁定时同步通知 Dart 层复位相对鼠标锁定态。
 - `onFilesDropped(List<String> paths)`（Native → Dart 回调）：捕获系统文件拖放并自动触发带 `mountClipboard: true` 的会话文件上传（落盘后自动挂载至远端系统剪贴板）。
 
 ---
