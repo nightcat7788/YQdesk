@@ -112,7 +112,7 @@ class _YqConnectTransitionOverlayState
 
     return ColoredBox(
       key: const Key('connect_transition_overlay'),
-      color: const Color(0xDF050914),
+      color: const Color(0xE6050914),
       child: SafeArea(
         child: Center(
           child: SingleChildScrollView(
@@ -125,53 +125,103 @@ class _YqConnectTransitionOverlayState
                   gradient: const LinearGradient(
                     begin: Alignment.topLeft,
                     end: Alignment.bottomRight,
-                    colors: [Color(0xFF10192D), Color(0xFF0A101E)],
+                    colors: [
+                      Color(0xFF131F38),
+                      Color(0xFF0C1426),
+                      Color(0xFF080E1C),
+                    ],
                   ),
-                  borderRadius: BorderRadius.circular(20),
+                  borderRadius: BorderRadius.circular(22),
                   border: Border.all(
-                    color: const Color(0xFF2D4B8E),
+                    color: const Color(0xFF33569E),
                     width: 1.3,
                   ),
                   boxShadow: const [
                     BoxShadow(
                       color: Color(0x553370FF),
-                      blurRadius: 28,
+                      blurRadius: 34,
                       spreadRadius: -4,
+                    ),
+                    BoxShadow(
+                      color: Color(0x88000000),
+                      blurRadius: 24,
+                      offset: Offset(0, 12),
                     ),
                   ],
                 ),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(0x263370FF),
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(color: const Color(0x665B93FF)),
+                          ),
+                          child: Text(
+                            '通道建立中 · 步骤 ${_activeStage + 1}/${_stages.length}',
+                            style: const TextStyle(
+                              color: Color(0xFF93C5FD),
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              fontFeatures: [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 16),
                     TweenAnimationBuilder<double>(
                       key: ValueKey<int>(_activeStage),
-                      tween: Tween<double>(begin: 0.86, end: 1.0),
-                      duration: const Duration(milliseconds: 360),
+                      tween: Tween<double>(begin: 0.88, end: 1.0),
+                      duration: const Duration(milliseconds: 340),
                       curve: Curves.easeOutBack,
                       builder: (context, scale, child) {
                         return Transform.scale(scale: scale, child: child);
                       },
                       child: Container(
-                        width: 72,
-                        height: 72,
+                        width: 78,
+                        height: 78,
+                        padding: const EdgeInsets.all(6),
                         decoration: BoxDecoration(
                           shape: BoxShape.circle,
-                          color: const Color(0x283370FF),
+                          color: const Color(0x183370FF),
                           border: Border.all(
-                            color: const Color(0xFF5B93FF),
-                            width: 2,
+                            color: const Color(0x555B93FF),
+                            width: 1.2,
                           ),
-                          boxShadow: const [
-                            BoxShadow(
-                              color: Color(0x443370FF),
-                              blurRadius: 18,
-                            ),
-                          ],
                         ),
-                        child: Icon(
-                          stage.icon,
-                          size: 32,
-                          color: const Color(0xFF93C5FD),
+                        child: Container(
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            gradient: const LinearGradient(
+                              begin: Alignment.topLeft,
+                              end: Alignment.bottomRight,
+                              colors: [Color(0x443B82F6), Color(0x221D4ED8)],
+                            ),
+                            border: Border.all(
+                              color: const Color(0xFF60A5FA),
+                              width: 1.8,
+                            ),
+                            boxShadow: const [
+                              BoxShadow(
+                                color: Color(0x553370FF),
+                                blurRadius: 18,
+                              ),
+                            ],
+                          ),
+                          child: Icon(
+                            stage.icon,
+                            size: 30,
+                            color: const Color(0xFFBAE6FD),
+                          ),
                         ),
                       ),
                     ),
@@ -183,8 +233,9 @@ class _YqConnectTransitionOverlayState
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
                         color: Colors.white,
-                        fontSize: 17,
+                        fontSize: 17.5,
                         fontWeight: FontWeight.w800,
+                        letterSpacing: 0.2,
                       ),
                     ),
                     const SizedBox(height: 6),
@@ -196,24 +247,31 @@ class _YqConnectTransitionOverlayState
                       style: const TextStyle(
                         color: Color(0xFF94A3B8),
                         fontSize: 13,
-                        height: 1.4,
+                        height: 1.45,
                       ),
                     ),
-                    const SizedBox(height: 20),
+                    const SizedBox(height: 18),
                     _StageProgressTrack(activeStage: _activeStage),
-                    const SizedBox(height: 20),
+                    const SizedBox(height: 18),
                     SizedBox(
                       width: double.infinity,
                       child: OutlinedButton.icon(
                         key: const Key('connect_cancel_button'),
                         style: OutlinedButton.styleFrom(
-                          foregroundColor: Colors.white,
+                          foregroundColor: const Color(0xFFE2E8F0),
+                          backgroundColor: const Color(0x221E293B),
                           side: const BorderSide(color: Color(0xFF475569)),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(11),
+                          ),
                           padding: const EdgeInsets.symmetric(vertical: 12),
                         ),
                         onPressed: widget.onCancel,
                         icon: const Icon(Icons.close_rounded, size: 17),
-                        label: const Text('取消连接'),
+                        label: const Text(
+                          '取消连接',
+                          style: TextStyle(fontWeight: FontWeight.w700),
+                        ),
                       ),
                     ),
                   ],
@@ -241,36 +299,83 @@ class _StageProgressTrack extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final progress = ((activeStage + 1) / _labels.length).clamp(0.0, 1.0);
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: const Color(0xFF0C1425),
+        color: const Color(0xFF0A1120),
         borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: const Color(0xFF1F2F4D)),
+        border: Border.all(color: const Color(0xFF213252)),
       ),
       child: Column(
         children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(999),
+            child: LinearProgressIndicator(
+              minHeight: 4,
+              value: progress,
+              backgroundColor: const Color(0xFF172238),
+              valueColor: const AlwaysStoppedAnimation<Color>(
+                Color(0xFF3B82F6),
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
           for (var i = 0; i < _labels.length; i++)
-            Padding(
-              padding: EdgeInsets.only(bottom: i == _labels.length - 1 ? 0 : 8),
+            AnimatedContainer(
+              duration: const Duration(milliseconds: 200),
+              margin: EdgeInsets.only(bottom: i == _labels.length - 1 ? 0 : 6),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+              decoration: BoxDecoration(
+                color: i == activeStage
+                    ? const Color(0x1E3370FF)
+                    : Colors.transparent,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: i == activeStage
+                      ? const Color(0x555B93FF)
+                      : Colors.transparent,
+                ),
+              ),
               child: Row(
                 children: [
                   AnimatedContainer(
                     duration: const Duration(milliseconds: 220),
-                    width: 20,
-                    height: 20,
+                    width: 22,
+                    height: 22,
                     decoration: BoxDecoration(
                       shape: BoxShape.circle,
-                      color: i < activeStage
-                          ? const Color(0xFF16A34A)
+                      gradient: i < activeStage
+                          ? const LinearGradient(
+                              colors: [Color(0xFF22C55E), Color(0xFF15803D)],
+                            )
                           : (i == activeStage
-                                ? const Color(0xFF3370FF)
-                                : const Color(0xFF1E293B)),
+                                ? const LinearGradient(
+                                    colors: [
+                                      Color(0xFF60A5FA),
+                                      Color(0xFF2563EB),
+                                    ],
+                                  )
+                                : null),
+                      color: i > activeStage ? const Color(0xFF1A253B) : null,
                       border: Border.all(
-                        color: i <= activeStage
-                            ? const Color(0xFF60A5FA)
-                            : const Color(0xFF334155),
+                        color: i < activeStage
+                            ? const Color(0xFF4ADE80)
+                            : (i == activeStage
+                                  ? const Color(0xFF93C5FD)
+                                  : const Color(0xFF334155)),
                       ),
+                      boxShadow: i <= activeStage
+                          ? [
+                              BoxShadow(
+                                color: (i < activeStage
+                                        ? const Color(0xFF22C55E)
+                                        : const Color(0xFF3B82F6))
+                                    .withAlpha(110),
+                                blurRadius: 8,
+                              ),
+                            ]
+                          : null,
                     ),
                     child: Icon(
                       i < activeStage
@@ -279,7 +384,9 @@ class _StageProgressTrack extends StatelessWidget {
                                 ? Icons.sync_rounded
                                 : Icons.circle),
                       size: i < activeStage ? 13 : (i == activeStage ? 12 : 6),
-                      color: Colors.white,
+                      color: i <= activeStage
+                          ? Colors.white
+                          : const Color(0xFF64748B),
                     ),
                   ),
                   const SizedBox(width: 10),
@@ -297,18 +404,32 @@ class _StageProgressTrack extends StatelessWidget {
                       ),
                     ),
                   ),
-                  Text(
-                    i < activeStage
-                        ? '已完成'
-                        : (i == activeStage ? '进行中' : '待执行'),
-                    style: TextStyle(
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 7,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
                       color: i < activeStage
-                          ? const Color(0xFF4ADE80)
+                          ? const Color(0x2216A34A)
                           : (i == activeStage
-                                ? const Color(0xFF60A5FA)
-                                : const Color(0xFF475569)),
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600,
+                                ? const Color(0x283370FF)
+                                : Colors.transparent),
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      i < activeStage
+                          ? '已完成'
+                          : (i == activeStage ? '进行中' : '待执行'),
+                      style: TextStyle(
+                        color: i < activeStage
+                            ? const Color(0xFF4ADE80)
+                            : (i == activeStage
+                                  ? const Color(0xFF93C5FD)
+                                  : const Color(0xFF475569)),
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
                 ],

@@ -643,4 +643,105 @@ void main() {
       expect(bridge.mockKeys.any((k) => k.scancode == 0x30 && k.down), isTrue);
     },
   );
+
+  testWidgets(
+    'HUD semantic category filter pills (all/common/av/input/ops) switch sections cleanly with zero overflow at 360x800 and 1280x760',
+    (WidgetTester tester) async {
+      final bridge = YqFfiBridge.mock();
+      addTearDown(bridge.dispose);
+
+      tester.view.physicalSize = const Size(360, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      bridge.connect(target: '619204831', code: '', permission: 'control');
+      await tester.pumpWidget(YqDeskApp(bridge: bridge));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('hud_floating_ball')));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+
+      final panelFinder = find.byKey(const Key('hud_control_center'));
+      expect(panelFinder, findsOneWidget);
+      final narrowRect = tester.getRect(panelFinder);
+      expect(narrowRect.left, greaterThanOrEqualTo(0.0));
+      expect(narrowRect.top, greaterThanOrEqualTo(0.0));
+      expect(narrowRect.right, lessThanOrEqualTo(360.0));
+      expect(narrowRect.bottom, lessThanOrEqualTo(800.0));
+
+      // Default "全部" (hud_tab_all) renders all 4 semantic sections & all 17 action keys.
+      expect(find.byKey(const Key('hud_tab_all')), findsOneWidget);
+      expect(find.byKey(const Key('hud_tab_common')), findsOneWidget);
+      expect(find.byKey(const Key('hud_tab_av')), findsOneWidget);
+      expect(find.byKey(const Key('hud_tab_input')), findsOneWidget);
+      expect(find.byKey(const Key('hud_tab_ops')), findsOneWidget);
+      expect(find.text('音画设置'), findsOneWidget);
+      expect(find.text('常用快捷'), findsOneWidget);
+      expect(find.text('键鼠与外设'), findsOneWidget);
+      expect(find.text('运维工具'), findsOneWidget);
+      expect(find.byKey(const Key('hud_action_audio')), findsOneWidget);
+      expect(find.byKey(const Key('hud_action_remote_mute')), findsOneWidget);
+      expect(find.byKey(const Key('hud_action_files')), findsOneWidget);
+      expect(find.byKey(const Key('hud_action_game_mouse')), findsOneWidget);
+      expect(find.byKey(const Key('hud_action_wol')), findsOneWidget);
+
+      // Focus "常用" (hud_tab_common).
+      await tester.tap(find.byKey(const Key('hud_tab_common')));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const Key('hud_action_files')), findsOneWidget);
+      expect(find.byKey(const Key('hud_action_privacy')), findsOneWidget);
+      expect(find.byKey(const Key('hud_action_clipboard')), findsOneWidget);
+      expect(find.byKey(const Key('hud_action_send_text')), findsOneWidget);
+      expect(find.byKey(const Key('hud_action_audio')), findsNothing);
+      expect(find.byKey(const Key('hud_action_game_mouse')), findsNothing);
+      expect(find.byKey(const Key('hud_action_wol')), findsNothing);
+
+      // Focus "运维" (hud_tab_ops).
+      await tester.tap(find.byKey(const Key('hud_tab_ops')));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const Key('hud_action_terminal')), findsOneWidget);
+      expect(find.byKey(const Key('hud_action_port_forward')), findsOneWidget);
+      expect(find.byKey(const Key('hud_action_wol')), findsOneWidget);
+      expect(find.byKey(const Key('hud_action_files')), findsNothing);
+      expect(find.byKey(const Key('hud_action_audio')), findsNothing);
+      expect(find.byKey(const Key('hud_action_keymap')), findsNothing);
+
+      // Focus "音画" (hud_tab_av) & "外设" (hud_tab_input).
+      await tester.tap(find.byKey(const Key('hud_tab_av')));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const Key('hud_quality_switcher')), findsOneWidget);
+      expect(find.byKey(const Key('hud_action_audio')), findsOneWidget);
+      expect(find.byKey(const Key('hud_action_remote_mute')), findsOneWidget);
+      expect(find.byKey(const Key('hud_action_files')), findsNothing);
+
+      await tester.tap(find.byKey(const Key('hud_tab_input')));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const Key('hud_action_shortcuts')), findsOneWidget);
+      expect(find.byKey(const Key('hud_action_macro')), findsOneWidget);
+      expect(find.byKey(const Key('hud_action_wol')), findsNothing);
+
+      // Restore "全部" (hud_tab_all) and verify both 360x800 and 1280x760.
+      await tester.tap(find.byKey(const Key('hud_tab_all')));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const Key('hud_action_audio')), findsOneWidget);
+      expect(find.byKey(const Key('hud_action_files')), findsOneWidget);
+      expect(find.byKey(const Key('hud_action_macro')), findsOneWidget);
+      expect(find.byKey(const Key('hud_action_wol')), findsOneWidget);
+
+      tester.view.physicalSize = const Size(1280, 760);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      final wideRect = tester.getRect(panelFinder);
+      expect(wideRect.left, greaterThanOrEqualTo(0.0));
+      expect(wideRect.top, greaterThanOrEqualTo(0.0));
+      expect(wideRect.right, lessThanOrEqualTo(1280.0));
+      expect(wideRect.bottom, lessThanOrEqualTo(760.0));
+    },
+  );
 }

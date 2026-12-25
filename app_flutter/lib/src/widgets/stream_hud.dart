@@ -83,6 +83,18 @@ class YqStreamHud extends StatefulWidget {
   State<YqStreamHud> createState() => _YqStreamHudState();
 }
 
+enum _HudCategoryTab {
+  all('全部', 'hud_tab_all'),
+  common('常用', 'hud_tab_common'),
+  av('音画', 'hud_tab_av'),
+  input('外设', 'hud_tab_input'),
+  ops('运维', 'hud_tab_ops');
+
+  const _HudCategoryTab(this.label, this.keyName);
+  final String label;
+  final String keyName;
+}
+
 class _YqStreamHudState extends State<YqStreamHud> {
   static const double _edgeMargin = 12.0;
   static const double _ballHeight = 38.0;
@@ -91,6 +103,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
   bool _showNetworkDetails = false;
   bool _showTextBar = false;
   bool _showShortcutsBar = false;
+  _HudCategoryTab _selectedTab = _HudCategoryTab.all;
 
   Offset? _ballPos;
   bool _isDragging = false;
@@ -131,13 +144,6 @@ class _YqStreamHudState extends State<YqStreamHud> {
       if (!mounted || _expanded || _isDragging || _isHovered) return;
       setState(() => _idleFaded = true);
     });
-  }
-
-  void _wakeUp() {
-    _idleTimer?.cancel();
-    if (_idleFaded) {
-      setState(() => _idleFaded = false);
-    }
   }
 
   double _estimatedBallWidth(YqSessionState session) {
@@ -241,7 +247,13 @@ class _YqStreamHudState extends State<YqStreamHud> {
 
           final maxAllowedW = math.max(0.0, viewport.width - _edgeMargin * 2);
           final panelW = math.min(540.0, maxAllowedW);
-          final basePanelH = panelW < 420.0 ? 640.0 : 520.0;
+          final basePanelH = switch (_selectedTab) {
+            _HudCategoryTab.all => panelW < 420.0 ? 680.0 : 530.0,
+            _HudCategoryTab.av => 260.0,
+            _HudCategoryTab.common => 200.0,
+            _HudCategoryTab.input => 260.0,
+            _HudCategoryTab.ops => 190.0,
+          };
           final estimatedPanelH =
               basePanelH +
               (_showTextBar ? 56.0 : 0.0) +
@@ -325,16 +337,21 @@ class _YqStreamHudState extends State<YqStreamHud> {
         ? '${session.rttMs}ms'
         : session.sessionTime;
 
+    final signalColor = _signalColor(session.signal);
+
     return MouseRegion(
       cursor: _isDragging
           ? SystemMouseCursors.grabbing
           : SystemMouseCursors.grab,
       onEnter: (_) {
-        _isHovered = true;
-        _wakeUp();
+        _idleTimer?.cancel();
+        setState(() {
+          _isHovered = true;
+          _idleFaded = false;
+        });
       },
       onExit: (_) {
-        _isHovered = false;
+        setState(() => _isHovered = false);
         _scheduleIdleFade();
       },
       child: GestureDetector(
@@ -377,33 +394,55 @@ class _YqStreamHudState extends State<YqStreamHud> {
           key: const Key('hud_floating_ball_opacity'),
           opacity: _idleFaded ? 0.55 : 1.0,
           duration: const Duration(milliseconds: 220),
-          child: Material(
-            color: const Color(0xE60D1526),
-            borderRadius: BorderRadius.circular(999),
-            elevation: 10,
-            child: Container(
-              height: _ballHeight,
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(
-                  color: session.privacyMode
-                      ? const Color(0xAA8B5CF6)
-                      : const Color(0x6664748B),
-                  width: 1.2,
-                ),
-                boxShadow: const [
-                  BoxShadow(
-                    color: Color(0x55000000),
-                    blurRadius: 12,
-                    offset: Offset(0, 4),
+          child: AnimatedScale(
+            scale: _isHovered && !_isDragging ? 1.03 : 1.0,
+            duration: const Duration(milliseconds: 140),
+            curve: Curves.easeOutCubic,
+            child: Material(
+              color: Colors.transparent,
+              borderRadius: BorderRadius.circular(999),
+              elevation: _isHovered ? 14 : 10,
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 160),
+                height: _ballHeight,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(999),
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: _isHovered
+                        ? const [Color(0xF2192744), Color(0xEE0D1528)]
+                        : const [Color(0xEB121C32), Color(0xEB09101E)],
                   ),
-                ],
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  _SignalDot(color: _signalColor(session.signal)),
+                  border: Border.all(
+                    color: session.privacyMode
+                        ? const Color(0xCC9D74F7)
+                        : (_isHovered
+                              ? const Color(0xCC60A5FA)
+                              : const Color(0x884B628A)),
+                    width: 1.25,
+                  ),
+                  boxShadow: [
+                    const BoxShadow(
+                      color: Color(0x66000000),
+                      blurRadius: 14,
+                      offset: Offset(0, 4),
+                    ),
+                    BoxShadow(
+                      color: (session.privacyMode
+                              ? const Color(0xFF8B5CF6)
+                              : signalColor)
+                          .withAlpha(_isHovered ? 72 : 34),
+                      blurRadius: _isHovered ? 16 : 10,
+                      spreadRadius: -2,
+                    ),
+                  ],
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _SignalDot(color: signalColor),
                   const SizedBox(width: 7),
                   Text(
                     metricText,
@@ -511,10 +550,12 @@ class _YqStreamHudState extends State<YqStreamHud> {
                     ),
                   ],
                   const SizedBox(width: 4),
-                  const Icon(
+                  Icon(
                     Icons.tune_rounded,
                     size: 14,
-                    color: Color(0xFF94A3B8),
+                    color: _isHovered
+                        ? const Color(0xFFCBD5E1)
+                        : const Color(0xFF94A3B8),
                   ),
                 ],
               ),
@@ -522,6 +563,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
           ),
         ),
       ),
+    ),
     );
   }
 
@@ -536,21 +578,44 @@ class _YqStreamHudState extends State<YqStreamHud> {
                     ? '关闭被控端隐私屏'
                     : '开启防窥隐私屏（被控端按 Ctrl+Alt+P 可秒退）'));
 
+    final showAv =
+        _selectedTab == _HudCategoryTab.all ||
+        _selectedTab == _HudCategoryTab.av;
+    final showCommon =
+        _selectedTab == _HudCategoryTab.all ||
+        _selectedTab == _HudCategoryTab.common;
+    final showInput =
+        _selectedTab == _HudCategoryTab.all ||
+        _selectedTab == _HudCategoryTab.input;
+    final showOps =
+        _selectedTab == _HudCategoryTab.all ||
+        _selectedTab == _HudCategoryTab.ops;
+
     return Material(
       key: const Key('hud_control_center'),
-      color: const Color(0xF00D1526),
-      borderRadius: BorderRadius.circular(16),
-      elevation: 16,
+      color: Colors.transparent,
+      borderRadius: BorderRadius.circular(18),
+      elevation: 18,
       child: Container(
-        padding: const EdgeInsets.all(12),
+        padding: const EdgeInsets.all(10),
         decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: const Color(0xFF2D3E5B), width: 1.2),
+          borderRadius: BorderRadius.circular(18),
+          gradient: const LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [Color(0xF5121C32), Color(0xF50A1120)],
+          ),
+          border: Border.all(color: const Color(0xFF33476B), width: 1.2),
           boxShadow: const [
             BoxShadow(
-              color: Color(0x66000000),
-              blurRadius: 18,
-              offset: Offset(0, 8),
+              color: Color(0x77000000),
+              blurRadius: 22,
+              offset: Offset(0, 10),
+            ),
+            BoxShadow(
+              color: Color(0x223370FF),
+              blurRadius: 24,
+              spreadRadius: -6,
             ),
           ],
         ),
@@ -559,25 +624,108 @@ class _YqStreamHudState extends State<YqStreamHud> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             _buildTopBar(session),
-            const SizedBox(height: 10),
-            _buildDirectStrip(session),
-            const SizedBox(height: 10),
-            _buildActionGrid(
-              session: session,
-              activeTransfers: activeTransfers,
-              privacyCanToggle: privacyCanToggle,
-              privacyTooltip: privacyTooltip,
-            ),
+            const SizedBox(height: 8),
+            _buildCategoryFilterBar(),
+            if (showAv) ...[
+              const SizedBox(height: 8),
+              const _HudSectionHeader(
+                icon: Icons.high_quality_rounded,
+                title: '音画设置',
+              ),
+              const SizedBox(height: 4),
+              _buildAvSection(session),
+            ],
+            if (showCommon) ...[
+              const SizedBox(height: 8),
+              const _HudSectionHeader(
+                icon: Icons.flash_on_rounded,
+                title: '常用快捷',
+              ),
+              const SizedBox(height: 4),
+              _buildCommonSection(
+                session: session,
+                activeTransfers: activeTransfers,
+                privacyCanToggle: privacyCanToggle,
+                privacyTooltip: privacyTooltip,
+              ),
+            ],
+            if (showInput) ...[
+              const SizedBox(height: 8),
+              const _HudSectionHeader(
+                icon: Icons.keyboard_alt_outlined,
+                title: '键鼠与外设',
+              ),
+              const SizedBox(height: 4),
+              _buildInputSection(session),
+            ],
+            if (showOps) ...[
+              const SizedBox(height: 8),
+              const _HudSectionHeader(
+                icon: Icons.build_circle_outlined,
+                title: '运维工具',
+              ),
+              const SizedBox(height: 4),
+              _buildOpsSection(session),
+            ],
             if (_showShortcutsBar && !session.readOnly) ...[
-              const SizedBox(height: 10),
+              const SizedBox(height: 8),
               _buildShortcutsStrip(),
             ],
             if (_showTextBar && !session.readOnly) ...[
-              const SizedBox(height: 10),
+              const SizedBox(height: 8),
               _buildSendTextStrip(),
             ],
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _buildCategoryFilterBar() {
+    return Container(
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: const Color(0xFF0A111E),
+        borderRadius: BorderRadius.circular(11),
+        border: Border.all(color: const Color(0xFF22334F)),
+      ),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          if (constraints.maxWidth >= 260.0) {
+            return Row(
+              children: [
+                for (var i = 0; i < _HudCategoryTab.values.length; i++) ...[
+                  if (i > 0) const SizedBox(width: 3),
+                  Expanded(
+                    child: _FilterTabPill(
+                      key: Key(_HudCategoryTab.values[i].keyName),
+                      label: _HudCategoryTab.values[i].label,
+                      selected: _selectedTab == _HudCategoryTab.values[i],
+                      onTap: () => setState(
+                        () => _selectedTab = _HudCategoryTab.values[i],
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            );
+          }
+
+          return Wrap(
+            spacing: 4,
+            runSpacing: 4,
+            children: _HudCategoryTab.values
+                .map(
+                  (tab) => _FilterTabPill(
+                    key: Key(tab.keyName),
+                    label: tab.label,
+                    selected: _selectedTab == tab,
+                    onTap: () => setState(() => _selectedTab = tab),
+                  ),
+                )
+                .toList(growable: false),
+          );
+        },
       ),
     );
   }
@@ -741,7 +889,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
     );
   }
 
-  Widget _buildDirectStrip(YqSessionState session) {
+  Widget _buildAvSection(YqSessionState session) {
     final hasMultiDisplay = session.displays.length > 1;
     final resLabel = (session.width > 0 && session.height > 0)
         ? '${session.width}×${session.height}'
@@ -752,194 +900,254 @@ class _YqStreamHudState extends State<YqStreamHud> {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       decoration: BoxDecoration(
-        color: const Color(0xFF141E33),
+        gradient: const LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Color(0xFF162138), Color(0xFF10192B)],
+        ),
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFF23334E)),
+        border: Border.all(color: const Color(0xFF263857)),
       ),
-      child: Wrap(
-        spacing: 10,
-        runSpacing: 8,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        alignment: WrapAlignment.spaceBetween,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
         children: [
-          // Multi-display segmented switcher OR resolution badge.
-          if (hasMultiDisplay)
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Icon(
-                  Icons.monitor_rounded,
-                  size: 14,
-                  color: Color(0xFF94A3B8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            alignment: WrapAlignment.spaceBetween,
+            children: [
+              // Multi-display segmented switcher OR resolution badge.
+              if (hasMultiDisplay)
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.monitor_rounded,
+                      size: 14,
+                      color: Color(0xFF94A3B8),
+                    ),
+                    const SizedBox(width: 6),
+                    Container(
+                      padding: const EdgeInsets.all(2),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF0B1220),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: const Color(0xFF26354F)),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          for (var i = 0; i < session.displays.length; i++)
+                            _DisplaySegmentChip(
+                              key: Key(
+                                'hud_display_${session.displays[i].idLabel}',
+                              ),
+                              label: '屏${i + 1}',
+                              tooltip:
+                                  '${session.displays[i].name} (${session.displays[i].width}×${session.displays[i].height})',
+                              selected: session.displays[i].active,
+                              onTap: () => widget.onSelectDisplay(
+                                session.displays[i].rawId,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
+                )
+              else
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.desktop_windows_rounded,
+                      size: 14,
+                      color: Color(0xFF94A3B8),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      resLabel,
+                      style: const TextStyle(
+                        color: Color(0xFFE2E8F0),
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        fontFeatures: [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      session.sessionTime,
+                      style: const TextStyle(
+                        color: Color(0xFF94A3B8),
+                        fontSize: 11.5,
+                        fontFeatures: [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
                 ),
-                const SizedBox(width: 6),
-                Container(
+
+              // Inline 3-tier quality segmented capsule.
+              Tooltip(
+                message: session.qualitySupported
+                    ? '实时切换画面质量档位'
+                    : '远端暂不支持画质切换',
+                child: Container(
+                  key: const Key('hud_quality_switcher'),
                   padding: const EdgeInsets.all(2),
                   decoration: BoxDecoration(
-                    color: const Color(0xFF0C1322),
-                    borderRadius: BorderRadius.circular(8),
+                    color: const Color(0xFF0B1220),
+                    borderRadius: BorderRadius.circular(999),
                     border: Border.all(color: const Color(0xFF26354F)),
                   ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
-                    children: [
-                      for (var i = 0; i < session.displays.length; i++)
-                        _DisplaySegmentChip(
-                          key: Key(
-                            'hud_display_${session.displays[i].idLabel}',
+                    children: YqQualityTier.values
+                        .map(
+                          (tier) => _QualityTierPill(
+                            key: Key('hud_quality_${tier.wireValue}'),
+                            label: tier.label,
+                            selected: session.qualityTier == tier,
+                            enabled: session.qualitySupported,
+                            onTap: () => widget.onSelectQualityTier(tier),
                           ),
-                          label: '屏${i + 1}',
-                          tooltip:
-                              '${session.displays[i].name} (${session.displays[i].width}×${session.displays[i].height})',
-                          selected: session.displays[i].active,
-                          onTap: () =>
-                              widget.onSelectDisplay(session.displays[i].rawId),
-                        ),
-                    ],
+                        )
+                        .toList(growable: false),
                   ),
                 ),
-              ],
-            )
-          else
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Icon(
-                  Icons.desktop_windows_rounded,
-                  size: 14,
-                  color: Color(0xFF94A3B8),
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  resLabel,
-                  style: const TextStyle(
-                    color: Color(0xFFE2E8F0),
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    fontFeatures: [FontFeature.tabularFigures()],
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Text(
-                  session.sessionTime,
-                  style: const TextStyle(
-                    color: Color(0xFF94A3B8),
-                    fontSize: 11.5,
-                    fontFeatures: [FontFeature.tabularFigures()],
-                  ),
-                ),
-              ],
-            ),
+              ),
 
-          // Inline 3-tier quality segmented capsule.
-          Tooltip(
-            message: session.qualitySupported ? '实时切换画面质量档位' : '远端暂不支持画质切换',
-            child: Container(
-              key: const Key('hud_quality_switcher'),
-              padding: const EdgeInsets.all(2),
-              decoration: BoxDecoration(
-                color: const Color(0xFF0C1322),
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(color: const Color(0xFF26354F)),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: YqQualityTier.values
-                    .map(
-                      (tier) => _QualityTierPill(
-                        key: Key('hud_quality_${tier.wireValue}'),
-                        label: tier.label,
-                        selected: session.qualityTier == tier,
-                        enabled: session.qualitySupported,
-                        onTap: () => widget.onSelectQualityTier(tier),
-                      ),
-                    )
-                    .toList(growable: false),
-              ),
-            ),
+              // Stage 4A Color Mode (4:2:0 / 4:4:4真彩) & Target FPS (60/120/144 Hz)
+              if (widget.onSelectColorMode != null)
+                Tooltip(
+                  message: session.readOnly
+                      ? '仅观看模式下不可切换色彩采样'
+                      : (session.colorSupported
+                            ? '切换 YUV 4:2:0 与 4:4:4 真彩无损文字模式'
+                            : '远端暂不支持 4:4:4 真彩模式'),
+                  child: Container(
+                    key: const Key('hud_color_mode_switcher'),
+                    padding: const EdgeInsets.all(2),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF0B1220),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(color: const Color(0xFF26354F)),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: YqColorMode.values
+                          .map(
+                            (mode) => _QualityTierPill(
+                              key: Key('hud_color_${mode.wireValue}'),
+                              label: mode.label,
+                              selected: session.colorMode == mode,
+                              enabled:
+                                  !session.readOnly && session.colorSupported,
+                              onTap: () => widget.onSelectColorMode!(mode),
+                            ),
+                          )
+                          .toList(growable: false),
+                    ),
+                  ),
+                ),
+
+              if (widget.onSelectTargetFps != null)
+                Tooltip(
+                  message: session.readOnly
+                      ? '仅观看模式下不可切换目标帧率'
+                      : (session.highFpsSupported
+                            ? '设置远控目标刷新率档位'
+                            : '远端暂不支持高刷帧率档位'),
+                  child: Container(
+                    key: const Key('hud_fps_switcher'),
+                    padding: const EdgeInsets.all(2),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF0B1220),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(color: const Color(0xFF26354F)),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [60, 120, 144]
+                          .map(
+                            (fps) => _QualityTierPill(
+                              key: Key('hud_fps_$fps'),
+                              label: '${fps}Hz',
+                              selected:
+                                  session.targetFps == fps ||
+                                  (session.targetFps == 0 && fps == 60),
+                              enabled:
+                                  !session.readOnly && session.highFpsSupported,
+                              onTap: () => widget.onSelectTargetFps!(fps),
+                            ),
+                          )
+                          .toList(growable: false),
+                    ),
+                  ),
+                ),
+            ],
           ),
-
-          // Stage 4A Color Mode (4:2:0 / 4:4:4真彩) & Target FPS (60/120/144 Hz)
-          if (widget.onSelectColorMode != null)
-            Tooltip(
-              message: session.readOnly
-                  ? '仅观看模式下不可切换色彩采样'
-                  : (session.colorSupported
-                        ? '切换 YUV 4:2:0 与 4:4:4 真彩无损文字模式'
-                        : '远端暂不支持 4:4:4 真彩模式'),
-              child: Container(
-                key: const Key('hud_color_mode_switcher'),
-                padding: const EdgeInsets.all(2),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF0C1322),
-                  borderRadius: BorderRadius.circular(999),
-                  border: Border.all(color: const Color(0xFF26354F)),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: YqColorMode.values
-                      .map(
-                        (mode) => _QualityTierPill(
-                          key: Key('hud_color_${mode.wireValue}'),
-                          label: mode.label,
-                          selected: session.colorMode == mode,
-                          enabled:
-                              !session.readOnly && session.colorSupported,
-                          onTap: () => widget.onSelectColorMode!(mode),
-                        ),
-                      )
-                      .toList(growable: false),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: _ActionTile(
+                  key: const Key('hud_action_audio'),
+                  icon: session.audioOn
+                      ? Icons.volume_up_rounded
+                      : Icons.volume_off_rounded,
+                  label: '远程声音',
+                  active: session.audioOn,
+                  compactHorizontal: true,
+                  tooltip: session.audioOn ? '关闭远端声音回传' : '开启远端声音回传',
+                  onTap: () => widget.onToggleAudio(!session.audioOn),
                 ),
               ),
-            ),
-
-          if (widget.onSelectTargetFps != null)
-            Tooltip(
-              message: session.readOnly
-                  ? '仅观看模式下不可切换目标帧率'
-                  : (session.highFpsSupported
-                        ? '设置远控目标刷新率档位'
-                        : '远端暂不支持高刷帧率档位'),
-              child: Container(
-                key: const Key('hud_fps_switcher'),
-                padding: const EdgeInsets.all(2),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF0C1322),
-                  borderRadius: BorderRadius.circular(999),
-                  border: Border.all(color: const Color(0xFF26354F)),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [60, 120, 144]
-                      .map(
-                        (fps) => _QualityTierPill(
-                          key: Key('hud_fps_$fps'),
-                          label: '${fps}Hz',
-                          selected:
-                              session.targetFps == fps ||
-                              (session.targetFps == 0 && fps == 60),
-                          enabled:
-                              !session.readOnly && session.highFpsSupported,
-                          onTap: () => widget.onSelectTargetFps!(fps),
-                        ),
-                      )
-                      .toList(growable: false),
+              const SizedBox(width: 8),
+              Expanded(
+                child: _ActionTile(
+                  key: const Key('hud_action_remote_mute'),
+                  icon: session.remoteMuted
+                      ? Icons.music_off_rounded
+                      : Icons.surround_sound_rounded,
+                  label: '被控静音',
+                  active: session.remoteMuted,
+                  compactHorizontal: true,
+                  tooltip: session.readOnly
+                      ? '仅观看模式下不可控制被控端静音'
+                      : (session.remoteMuted ? '取消被控端扬声器静音' : '静音被控端物理扬声器'),
+                  onTap: session.readOnly
+                      ? null
+                      : () => widget.onToggleRemoteMute(!session.remoteMuted),
                 ),
               ),
-            ),
+            ],
+          ),
         ],
       ),
     );
   }
 
-  Widget _buildActionGrid({
+  Widget _buildCommonSection({
     required YqSessionState session,
     required int activeTransfers,
     required bool privacyCanToggle,
     required String privacyTooltip,
   }) {
-    final tiles = <Widget>[
-      _ActionTile(
+    final tiles = <Widget Function(bool compact)>[
+      (compact) => _ActionTile(
+        key: const Key('hud_action_files'),
+        icon: Icons.folder_copy_outlined,
+        label: '文件传输',
+        active: widget.isFileDrawerOpen,
+        badgeCount: activeTransfers,
+        badgeKey: const Key('hud_action_files_badge'),
+        compactHorizontal: compact,
+        tooltip: '打开双向文件管理器与传输队列',
+        onTap: widget.onToggleFileDrawer,
+      ),
+      (compact) => _ActionTile(
         key: const Key('hud_action_privacy'),
         icon: session.privacyMode
             ? Icons.visibility_off_rounded
@@ -947,70 +1155,27 @@ class _YqStreamHudState extends State<YqStreamHud> {
         label: '隐私屏',
         active: session.privacyMode,
         activeAccent: const Color(0xFF8B5CF6),
+        compactHorizontal: compact,
         tooltip: privacyTooltip,
         onTap: privacyCanToggle
             ? () => widget.onTogglePrivacyMode(!session.privacyMode)
             : null,
       ),
-      _ActionTile(
-        key: const Key('hud_action_files'),
-        icon: Icons.folder_copy_outlined,
-        label: '文件传输',
-        active: widget.isFileDrawerOpen,
-        badgeCount: activeTransfers,
-        tooltip: '打开双向文件管理器与传输队列',
-        onTap: widget.onToggleFileDrawer,
-      ),
-      _ActionTile(
-        key: const Key('hud_action_audio'),
-        icon: session.audioOn
-            ? Icons.volume_up_rounded
-            : Icons.volume_off_rounded,
-        label: '远程声音',
-        active: session.audioOn,
-        tooltip: session.audioOn ? '关闭远端声音回传' : '开启远端声音回传',
-        onTap: () => widget.onToggleAudio(!session.audioOn),
-      ),
-      _ActionTile(
-        key: const Key('hud_action_remote_mute'),
-        icon: session.remoteMuted
-            ? Icons.music_off_rounded
-            : Icons.surround_sound_rounded,
-        label: '被控静音',
-        active: session.remoteMuted,
-        tooltip: session.readOnly
-            ? '仅观看模式下不可控制被控端静音'
-            : (session.remoteMuted ? '取消被控端扬声器静音' : '静音被控端物理扬声器'),
-        onTap: session.readOnly
-            ? null
-            : () => widget.onToggleRemoteMute(!session.remoteMuted),
-      ),
-      _ActionTile(
-        key: const Key('hud_action_game_mouse'),
-        icon: Icons.sports_esports_rounded,
-        label: '游戏鼠标',
-        active: session.relativeMouse,
-        activeAccent: const Color(0xFFF59E0B),
-        tooltip: session.readOnly
-            ? '仅观看模式下不可启用游戏鼠标'
-            : '相对位移鼠标锁定（按 Ctrl+Alt+M 秒速解锁）',
-        onTap: session.readOnly
-            ? null
-            : () => widget.onToggleRelativeMouse(!session.relativeMouse),
-      ),
-      _ActionTile(
+      (compact) => _ActionTile(
         key: const Key('hud_action_clipboard'),
         icon: Icons.content_paste_rounded,
         label: '剪贴板',
         active: session.clipboardOn,
+        compactHorizontal: compact,
         tooltip: session.clipboardOn ? '关闭剪贴板同步' : '开启剪贴板同步',
         onTap: () => widget.onToggleClipboard(!session.clipboardOn),
       ),
-      _ActionTile(
+      (compact) => _ActionTile(
         key: const Key('hud_action_send_text'),
         icon: Icons.text_fields_rounded,
         label: '发送文本',
         active: _showTextBar,
+        compactHorizontal: compact,
         tooltip: session.readOnly ? '仅观看模式下不可发送文本' : '直接向远端输入中文或密码文本',
         onTap: session.readOnly
             ? null
@@ -1021,33 +1186,41 @@ class _YqStreamHudState extends State<YqStreamHud> {
                 }
               }),
       ),
-      _ActionTile(
+    ];
+
+    return _buildUniformTileGrid(
+      wideCols: 4,
+      narrowCols: 2,
+      builders: tiles,
+    );
+  }
+
+  Widget _buildInputSection(YqSessionState session) {
+    final tiles = <Widget Function(bool compact)>[
+      (compact) => _ActionTile(
         key: const Key('hud_action_shortcuts'),
         icon: Icons.keyboard_command_key_rounded,
         label: '系统热键',
         active: _showShortcutsBar,
+        compactHorizontal: compact,
         tooltip: session.readOnly ? '仅观看模式下不可发送系统热键' : '一键发送系统组合键',
         onTap: session.readOnly
             ? null
             : () => setState(() => _showShortcutsBar = !_showShortcutsBar),
       ),
-      _ActionTile(
-        key: const Key('hud_action_terminal'),
-        icon: Icons.terminal_rounded,
-        label: '远程终端',
-        active: widget.isTerminalDrawerOpen,
-        activeAccent: const Color(0xFF38BDF8),
-        tooltip: session.readOnly
-            ? '仅观看模式下不可打开远程终端'
-            : (!session.terminalSupported ? '远端设备暂不支持远程终端' : '呼出加密远程终端侧滑抽屉'),
-        onTap:
-            (session.readOnly ||
-                !session.terminalSupported ||
-                widget.onToggleTerminalDrawer == null)
+      (compact) => _ActionTile(
+        key: const Key('hud_action_virtual_keybar'),
+        icon: Icons.keyboard_alt_outlined,
+        label: '虚拟按键',
+        active: widget.isKeybarOpen,
+        activeAccent: const Color(0xFF60A5FA),
+        compactHorizontal: compact,
+        tooltip: session.readOnly ? '仅观看模式下不可使用虚拟按键条' : '展开/收起底部悬浮修饰键与功能键条',
+        onTap: (session.readOnly || widget.onToggleVirtualKeybar == null)
             ? null
-            : widget.onToggleTerminalDrawer,
+            : widget.onToggleVirtualKeybar,
       ),
-      _ActionTile(
+      (compact) => _ActionTile(
         key: const Key('hud_action_touch_mode'),
         icon: session.touchMode == YqTouchMode.pointer
             ? Icons.mouse_rounded
@@ -1055,6 +1228,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
         label: session.touchMode == YqTouchMode.pointer ? '触控: 指针' : '触控: 直点',
         active: session.touchMode == YqTouchMode.direct,
         activeAccent: const Color(0xFF10B981),
+        compactHorizontal: compact,
         tooltip: '在指针虚拟触控板与触屏直点缩放模式之间秒切',
         onTap: widget.onToggleTouchMode == null
             ? null
@@ -1064,23 +1238,13 @@ class _YqStreamHudState extends State<YqStreamHud> {
                     : YqTouchMode.pointer,
               ),
       ),
-      _ActionTile(
-        key: const Key('hud_action_virtual_keybar'),
-        icon: Icons.keyboard_alt_outlined,
-        label: '虚拟按键',
-        active: widget.isKeybarOpen,
-        activeAccent: const Color(0xFF60A5FA),
-        tooltip: session.readOnly ? '仅观看模式下不可使用虚拟按键条' : '展开/收起底部悬浮修饰键与功能键条',
-        onTap: (session.readOnly || widget.onToggleVirtualKeybar == null)
-            ? null
-            : widget.onToggleVirtualKeybar,
-      ),
-      _ActionTile(
+      (compact) => _ActionTile(
         key: const Key('hud_action_mac_swap'),
         icon: Icons.swap_horiz_rounded,
         label: 'Mac 键位',
         active: session.macKeySwap,
         activeAccent: const Color(0xFF8B5CF6),
+        compactHorizontal: compact,
         tooltip: session.readOnly
             ? '仅观看模式下不可切换键位映射'
             : '跨系统键位映射：互换 Ctrl 与 Win/Cmd',
@@ -1088,12 +1252,27 @@ class _YqStreamHudState extends State<YqStreamHud> {
             ? null
             : () => widget.onToggleMacKeySwap!(!session.macKeySwap),
       ),
-      _ActionTile(
+      (compact) => _ActionTile(
+        key: const Key('hud_action_game_mouse'),
+        icon: Icons.sports_esports_rounded,
+        label: '游戏鼠标',
+        active: session.relativeMouse,
+        activeAccent: const Color(0xFFF59E0B),
+        compactHorizontal: compact,
+        tooltip: session.readOnly
+            ? '仅观看模式下不可启用游戏鼠标'
+            : '相对位移鼠标锁定（按 Ctrl+Alt+M 秒速解锁）',
+        onTap: session.readOnly
+            ? null
+            : () => widget.onToggleRelativeMouse(!session.relativeMouse),
+      ),
+      (compact) => _ActionTile(
         key: const Key('hud_action_gamepad'),
         icon: Icons.gamepad_rounded,
         label: 'XInput 手柄',
         active: widget.isGamepadOpen || session.gamepadEnabled,
         activeAccent: const Color(0xFF22C55E),
+        compactHorizontal: compact,
         tooltip: session.readOnly
             ? '仅观看模式下不可使用手柄透传'
             : (!session.gamepadSupported ? '远端暂不支持 XInput 手柄' : '打开虚拟 Xbox 手柄浮层与透传控制'),
@@ -1104,12 +1283,13 @@ class _YqStreamHudState extends State<YqStreamHud> {
             ? null
             : widget.onToggleGamepadOverlay,
       ),
-      _ActionTile(
+      (compact) => _ActionTile(
         key: const Key('hud_action_keymap'),
         icon: Icons.grid_view_rounded,
         label: '云键位',
         active: widget.isKeymapOpen,
         activeAccent: const Color(0xFF38BDF8),
+        compactHorizontal: compact,
         tooltip: session.readOnly
             ? '仅观看模式下不可使用云键位映射'
             : '开启 FPS / MOBA / 办公云端键位映射浮层',
@@ -1117,12 +1297,13 @@ class _YqStreamHudState extends State<YqStreamHud> {
             ? null
             : widget.onToggleKeymapOverlay,
       ),
-      _ActionTile(
+      (compact) => _ActionTile(
         key: const Key('hud_action_macro'),
         icon: Icons.fiber_smart_record_rounded,
         label: '快捷键录制',
         active: false,
         activeAccent: const Color(0xFFF43F5E),
+        compactHorizontal: compact,
         tooltip: session.readOnly
             ? '仅观看模式下不可录制或执行快捷键宏'
             : '录制、管理并一键回放多键组合宏',
@@ -1130,13 +1311,42 @@ class _YqStreamHudState extends State<YqStreamHud> {
             ? null
             : widget.onOpenMacroRecorder,
       ),
-      _ActionTile(
+    ];
+
+    return _buildUniformTileGrid(
+      wideCols: 4,
+      narrowCols: 2,
+      builders: tiles,
+    );
+  }
+
+  Widget _buildOpsSection(YqSessionState session) {
+    final tiles = <Widget Function(bool compact)>[
+      (compact) => _ActionTile(
+        key: const Key('hud_action_terminal'),
+        icon: Icons.terminal_rounded,
+        label: '远程终端',
+        active: widget.isTerminalDrawerOpen,
+        activeAccent: const Color(0xFF38BDF8),
+        compactHorizontal: compact,
+        tooltip: session.readOnly
+            ? '仅观看模式下不可打开远程终端'
+            : (!session.terminalSupported ? '远端设备暂不支持远程终端' : '呼出加密远程终端侧滑抽屉'),
+        onTap:
+            (session.readOnly ||
+                !session.terminalSupported ||
+                widget.onToggleTerminalDrawer == null)
+            ? null
+            : widget.onToggleTerminalDrawer,
+      ),
+      (compact) => _ActionTile(
         key: const Key('hud_action_port_forward'),
         icon: Icons.lan_rounded,
         label: '端口映射',
         active: widget.isPortForwardDrawerOpen,
         activeAccent: const Color(0xFF0EA5E9),
         badgeCount: widget.activePortForwardCount,
+        compactHorizontal: compact,
         tooltip: session.readOnly
             ? '仅观看模式下不可管理端口映射隧道'
             : (!session.portForwardSupported
@@ -1149,12 +1359,13 @@ class _YqStreamHudState extends State<YqStreamHud> {
             ? null
             : widget.onTogglePortForwardDrawer,
       ),
-      _ActionTile(
+      (compact) => _ActionTile(
         key: const Key('hud_action_wol'),
         icon: Icons.power_settings_new_rounded,
         label: '远程唤醒',
         active: false,
         activeAccent: const Color(0xFF10B981),
+        compactHorizontal: compact,
         tooltip: session.readOnly
             ? '仅观看模式下不可通过远端节点代发唤醒包'
             : '借由当前活跃远控会话节点代发局域网 WOL 魔术包',
@@ -1164,16 +1375,32 @@ class _YqStreamHudState extends State<YqStreamHud> {
       ),
     ];
 
+    return _buildUniformTileGrid(
+      wideCols: 3,
+      narrowCols: 3,
+      compactOnNarrow: false,
+      builders: tiles,
+    );
+  }
+
+  Widget _buildUniformTileGrid({
+    required int wideCols,
+    required int narrowCols,
+    required List<Widget Function(bool compact)> builders,
+    bool compactOnNarrow = true,
+  }) {
     return LayoutBuilder(
       builder: (context, c) {
-        final cols = c.maxWidth >= 380 ? 4 : 3;
-        final spacing = 8.0;
+        final isNarrow = c.maxWidth < 380;
+        final cols = isNarrow ? narrowCols : wideCols;
+        final spacing = isNarrow ? 6.0 : 8.0;
         final tileW = (c.maxWidth - spacing * (cols - 1)) / cols;
+        final compact = isNarrow && compactOnNarrow;
         return Wrap(
           spacing: spacing,
           runSpacing: spacing,
-          children: tiles
-              .map((t) => SizedBox(width: tileW, child: t))
+          children: builders
+              .map((build) => SizedBox(width: tileW, child: build(compact)))
               .toList(growable: false),
         );
       },
@@ -1415,12 +1642,126 @@ class _SignalDot extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Container(
-      width: 9,
-      height: 9,
+      width: 10,
+      height: 10,
       decoration: BoxDecoration(
         color: color,
         shape: BoxShape.circle,
-        boxShadow: [BoxShadow(color: color.withAlpha(150), blurRadius: 6)],
+        border: Border.all(color: Colors.white.withAlpha(110), width: 1),
+        boxShadow: [
+          BoxShadow(color: color.withAlpha(190), blurRadius: 8, spreadRadius: 1),
+          BoxShadow(color: color.withAlpha(90), blurRadius: 14, spreadRadius: 2),
+        ],
+      ),
+    );
+  }
+}
+
+class _HudSectionHeader extends StatelessWidget {
+  const _HudSectionHeader({required this.icon, required this.title});
+
+  final IconData icon;
+  final String title;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        Icon(icon, size: 12.5, color: const Color(0xFF7DD3FC)),
+        const SizedBox(width: 5),
+        Text(
+          title,
+          style: const TextStyle(
+            color: Color(0xFF94A3B8),
+            fontSize: 11,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 0.4,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _FilterTabPill extends StatefulWidget {
+  const _FilterTabPill({
+    super.key,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  State<_FilterTabPill> createState() => _FilterTabPillState();
+}
+
+class _FilterTabPillState extends State<_FilterTabPill> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(8),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(8),
+          onTap: widget.onTap,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 140),
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(8),
+              gradient: widget.selected
+                  ? const LinearGradient(
+                      colors: [Color(0xFF3B82F6), Color(0xFF2563EB)],
+                    )
+                  : null,
+              color: !widget.selected && _hovered
+                  ? const Color(0xFF172338)
+                  : null,
+              border: Border.all(
+                color: widget.selected
+                    ? const Color(0x8893C5FD)
+                    : (_hovered
+                          ? const Color(0xFF2F4366)
+                          : Colors.transparent),
+              ),
+              boxShadow: widget.selected
+                  ? const [
+                      BoxShadow(
+                        color: Color(0x442563EB),
+                        blurRadius: 8,
+                        offset: Offset(0, 2),
+                      ),
+                    ]
+                  : null,
+            ),
+            child: Center(
+              child: Text(
+                widget.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: widget.selected
+                      ? Colors.white
+                      : (_hovered
+                            ? const Color(0xFFE2E8F0)
+                            : const Color(0xFF94A3B8)),
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -1548,7 +1889,7 @@ class _TopIconBtn extends StatelessWidget {
   }
 }
 
-class _DisplaySegmentChip extends StatelessWidget {
+class _DisplaySegmentChip extends StatefulWidget {
   const _DisplaySegmentChip({
     super.key,
     required this.label,
@@ -1563,23 +1904,56 @@ class _DisplaySegmentChip extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
+  State<_DisplaySegmentChip> createState() => _DisplaySegmentChipState();
+}
+
+class _DisplaySegmentChipState extends State<_DisplaySegmentChip> {
+  bool _hovered = false;
+
+  @override
   Widget build(BuildContext context) {
     return Tooltip(
-      message: tooltip,
-      child: Material(
-        color: selected ? const Color(0xFF3370FF) : Colors.transparent,
-        borderRadius: BorderRadius.circular(6),
-        child: InkWell(
+      message: widget.tooltip,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: Material(
+          color: Colors.transparent,
           borderRadius: BorderRadius.circular(6),
-          onTap: onTap,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-            child: Text(
-              label,
-              style: TextStyle(
-                color: selected ? Colors.white : const Color(0xFF94A3B8),
-                fontSize: 11.5,
-                fontWeight: FontWeight.w700,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(6),
+            onTap: widget.onTap,
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 130),
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(6),
+                gradient: widget.selected
+                    ? const LinearGradient(
+                        colors: [Color(0xFF3B82F6), Color(0xFF2563EB)],
+                      )
+                    : null,
+                color: !widget.selected && _hovered
+                    ? const Color(0xFF1A2840)
+                    : null,
+                boxShadow: widget.selected
+                    ? const [
+                        BoxShadow(color: Color(0x442563EB), blurRadius: 6),
+                      ]
+                    : null,
+              ),
+              child: Text(
+                widget.label,
+                style: TextStyle(
+                  color: widget.selected
+                      ? Colors.white
+                      : (_hovered
+                            ? const Color(0xFFE2E8F0)
+                            : const Color(0xFF94A3B8)),
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                ),
               ),
             ),
           ),
@@ -1589,7 +1963,7 @@ class _DisplaySegmentChip extends StatelessWidget {
   }
 }
 
-class _QualityTierPill extends StatelessWidget {
+class _QualityTierPill extends StatefulWidget {
   const _QualityTierPill({
     super.key,
     required this.label,
@@ -1604,25 +1978,59 @@ class _QualityTierPill extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
+  State<_QualityTierPill> createState() => _QualityTierPillState();
+}
+
+class _QualityTierPillState extends State<_QualityTierPill> {
+  bool _hovered = false;
+
+  @override
   Widget build(BuildContext context) {
-    return Material(
-      color: selected
-          ? (enabled ? const Color(0xFF3370FF) : const Color(0xFF334155))
-          : Colors.transparent,
-      borderRadius: BorderRadius.circular(999),
-      child: InkWell(
+    final activeHover = widget.enabled && !widget.selected && _hovered;
+    return MouseRegion(
+      cursor: widget.enabled
+          ? SystemMouseCursors.click
+          : SystemMouseCursors.basic,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: Material(
+        color: Colors.transparent,
         borderRadius: BorderRadius.circular(999),
-        onTap: enabled ? onTap : null,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4),
-          child: Text(
-            label,
-            style: TextStyle(
-              color: enabled
-                  ? (selected ? Colors.white : const Color(0xFFCBD5E1))
-                  : const Color(0xFF64748B),
-              fontSize: 11.5,
-              fontWeight: FontWeight.w700,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(999),
+          onTap: widget.enabled ? widget.onTap : null,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 130),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(999),
+              gradient: widget.selected && widget.enabled
+                  ? const LinearGradient(
+                      colors: [Color(0xFF3B82F6), Color(0xFF2563EB)],
+                    )
+                  : null,
+              color: widget.selected && !widget.enabled
+                  ? const Color(0xFF334155)
+                  : (activeHover ? const Color(0xFF1A2842) : null),
+              boxShadow: widget.selected && widget.enabled
+                  ? const [
+                      BoxShadow(color: Color(0x442563EB), blurRadius: 7),
+                    ]
+                  : null,
+            ),
+            child: Text(
+              widget.label,
+              style: TextStyle(
+                color: widget.enabled
+                    ? (widget.selected
+                          ? Colors.white
+                          : (activeHover
+                                ? Colors.white
+                                : const Color(0xFFCBD5E1)))
+                    : const Color(0xFF64748B),
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+              ),
             ),
           ),
         ),
@@ -1631,7 +2039,7 @@ class _QualityTierPill extends StatelessWidget {
   }
 }
 
-class _ActionTile extends StatelessWidget {
+class _ActionTile extends StatefulWidget {
   const _ActionTile({
     super.key,
     required this.icon,
@@ -1641,6 +2049,8 @@ class _ActionTile extends StatelessWidget {
     required this.onTap,
     this.activeAccent = const Color(0xFF3370FF),
     this.badgeCount = 0,
+    this.badgeKey,
+    this.compactHorizontal = false,
   });
 
   final IconData icon;
@@ -1650,87 +2060,142 @@ class _ActionTile extends StatelessWidget {
   final VoidCallback? onTap;
   final Color activeAccent;
   final int badgeCount;
+  final Key? badgeKey;
+  final bool compactHorizontal;
+
+  @override
+  State<_ActionTile> createState() => _ActionTileState();
+}
+
+class _ActionTileState extends State<_ActionTile> {
+  bool _hovered = false;
 
   @override
   Widget build(BuildContext context) {
-    final enabled = onTap != null;
+    final enabled = widget.onTap != null;
+    final hovered = enabled && _hovered;
     final bg = !enabled
-        ? const Color(0xFF101827)
-        : (active ? activeAccent.withAlpha(56) : const Color(0xFF152036));
+        ? const Color(0xFF0E1624)
+        : (widget.active
+              ? widget.activeAccent.withAlpha(hovered ? 76 : 56)
+              : (hovered ? const Color(0xFF1C2B47) : const Color(0xFF141F35)));
     final border = !enabled
-        ? const Color(0xFF1E293B)
-        : (active ? activeAccent : const Color(0xFF253552));
+        ? const Color(0xFF1C283C)
+        : (widget.active
+              ? widget.activeAccent
+              : (hovered ? const Color(0xFF476391) : const Color(0xFF253552)));
     final fg = !enabled
         ? const Color(0xFF475569)
-        : (active ? Colors.white : const Color(0xFFE2E8F0));
+        : (widget.active || hovered ? Colors.white : const Color(0xFFE2E8F0));
+    final iconColor = !enabled
+        ? const Color(0xFF475569)
+        : (widget.active
+              ? widget.activeAccent
+              : (hovered ? Colors.white : const Color(0xFFCBD5E1)));
 
     return Tooltip(
-      message: tooltip,
-      child: Material(
-        color: bg,
-        borderRadius: BorderRadius.circular(11),
-        child: InkWell(
+      message: widget.tooltip,
+      child: MouseRegion(
+        cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: Material(
+          color: Colors.transparent,
           borderRadius: BorderRadius.circular(11),
-          onTap: onTap,
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 9),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(11),
-              border: Border.all(color: border, width: active ? 1.3 : 1.0),
-            ),
-            child: Stack(
-              clipBehavior: Clip.none,
-              children: [
-                Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        icon,
-                        size: 18,
-                        color: !enabled
-                            ? const Color(0xFF475569)
-                            : (active ? activeAccent : const Color(0xFFCBD5E1)),
-                      ),
-                      const SizedBox(height: 4),
-                      Text(
-                        label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: fg,
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ],
-                  ),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(11),
+            onTap: widget.onTap,
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 130),
+              padding: widget.compactHorizontal
+                  ? const EdgeInsets.symmetric(horizontal: 10, vertical: 8)
+                  : const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
+              decoration: BoxDecoration(
+                color: bg,
+                borderRadius: BorderRadius.circular(11),
+                border: Border.all(
+                  color: border,
+                  width: widget.active ? 1.3 : 1.0,
                 ),
-                if (badgeCount > 0)
-                  Positioned(
-                    right: -2,
-                    top: -4,
-                    child: Container(
-                      key: const Key('hud_action_files_badge'),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 5,
-                        vertical: 1,
+                boxShadow: widget.active
+                    ? [
+                        BoxShadow(
+                          color: widget.activeAccent.withAlpha(48),
+                          blurRadius: 10,
+                          spreadRadius: -2,
+                        ),
+                      ]
+                    : null,
+              ),
+              child: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  if (widget.compactHorizontal)
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(widget.icon, size: 16, color: iconColor),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: Text(
+                            widget.label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: fg,
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    )
+                  else
+                    Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(widget.icon, size: 17, color: iconColor),
+                          const SizedBox(height: 3),
+                          Text(
+                            widget.label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: fg,
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
                       ),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF2563EB),
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: Text(
-                        '$badgeCount',
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 10,
-                          fontWeight: FontWeight.w800,
+                    ),
+                  if (widget.badgeCount > 0)
+                    Positioned(
+                      right: widget.compactHorizontal ? 0 : -2,
+                      top: widget.compactHorizontal ? -4 : -4,
+                      child: Container(
+                        key: widget.badgeKey,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 5,
+                          vertical: 1,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF2563EB),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          '${widget.badgeCount}',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 10,
+                            fontWeight: FontWeight.w800,
+                          ),
                         ),
                       ),
                     ),
-                  ),
-              ],
+                ],
+              ),
             ),
           ),
         ),

@@ -186,18 +186,23 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
       color: const Color(0xF60B1120),
       elevation: 18,
       borderRadius: isDesktop
-          ? const BorderRadius.horizontal(left: Radius.circular(16))
+          ? const BorderRadius.horizontal(left: Radius.circular(18))
           : const BorderRadius.vertical(top: Radius.circular(18)),
       clipBehavior: Clip.antiAlias,
       child: Container(
         decoration: BoxDecoration(
+          gradient: const LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Color(0xFF0F172A), Color(0xFF080D1A)],
+          ),
           border: Border(
             left: isDesktop
-                ? const BorderSide(color: Color(0xFF283752), width: 1)
+                ? const BorderSide(color: Color(0xFF2D4061), width: 1.1)
                 : BorderSide.none,
             top: isDesktop
                 ? BorderSide.none
-                : const BorderSide(color: Color(0xFF283752), width: 1),
+                : const BorderSide(color: Color(0xFF2D4061), width: 1.1),
           ),
         ),
         child: content,
@@ -242,7 +247,13 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
   Widget _buildTopBar(YqSessionState session, YqTerminalState term) {
     final shellLabel = term.shell.isNotEmpty ? term.shell : 'Remote Shell';
     return Container(
-      color: const Color(0xFF0F172A),
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Color(0xFF15213B), Color(0xFF0E1629)],
+        ),
+      ),
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
       child: Wrap(
         spacing: 10,
@@ -255,10 +266,19 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
             runSpacing: 4,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              const Icon(
-                Icons.terminal_rounded,
-                size: 18,
-                color: Color(0xFF38BDF8),
+              Container(
+                width: 28,
+                height: 28,
+                decoration: BoxDecoration(
+                  color: const Color(0x2238BDF8),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: const Color(0x5538BDF8)),
+                ),
+                child: const Icon(
+                  Icons.terminal_rounded,
+                  size: 16,
+                  color: Color(0xFF7DD3FC),
+                ),
               ),
               ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 160),
@@ -274,11 +294,11 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
                 ),
               ),
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                 decoration: BoxDecoration(
-                  color: const Color(0xFF1E293B),
+                  color: const Color(0xFF17253E),
                   borderRadius: BorderRadius.circular(999),
-                  border: Border.all(color: const Color(0xFF334155)),
+                  border: Border.all(color: const Color(0x5538BDF8)),
                 ),
                 child: Text(
                   shellLabel,
@@ -290,12 +310,24 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
                 ),
               ),
               if (session.rttMs > 0)
-                Text(
-                  '${session.rttMs} ms',
-                  style: const TextStyle(
-                    color: Color(0xFF94A3B8),
-                    fontSize: 11.5,
-                    fontFeatures: [FontFeature.tabularFigures()],
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF131D30),
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: const Color(0xFF263652)),
+                  ),
+                  child: Text(
+                    '${session.rttMs} ms',
+                    style: const TextStyle(
+                      color: Color(0xFF94A3B8),
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    ),
                   ),
                 ),
             ],
@@ -542,21 +574,35 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
 
   Widget _buildConsoleToolbar() {
     return Container(
-      color: const Color(0xFF0E1629),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      decoration: const BoxDecoration(
+        color: Color(0xFF0C1426),
+        border: Border(bottom: BorderSide(color: Color(0xFF1B2942))),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
       child: Wrap(
         spacing: 8,
         runSpacing: 6,
         alignment: WrapAlignment.spaceBetween,
         crossAxisAlignment: WrapCrossAlignment.center,
         children: [
-          const Text(
-            '端到端加密通道 · UTF-8',
-            style: TextStyle(
-              color: Color(0xFF64748B),
-              fontSize: 11,
-              fontWeight: FontWeight.w600,
-            ),
+          const Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.lock_outline_rounded,
+                size: 12,
+                color: Color(0xFF38BDF8),
+              ),
+              SizedBox(width: 5),
+              Text(
+                '端到端加密通道 · UTF-8',
+                style: TextStyle(
+                  color: Color(0xFF94A3B8),
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
           ),
           Wrap(
             spacing: 6,
@@ -601,7 +647,7 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
 
   Widget _buildOutputView(YqTerminalState term) {
     return Container(
-      color: const Color(0xFF0B1120),
+      color: const Color(0xFF070C17),
       width: double.infinity,
       padding: const EdgeInsets.all(12),
       child: SingleChildScrollView(
@@ -614,7 +660,7 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
             fontFamily: 'Consolas',
             fontFamilyFallback: ['Menlo', 'Monaco', 'Courier New', 'monospace'],
             fontSize: 12.5,
-            height: 1.45,
+            height: 1.5,
           ),
         ),
       ),

@@ -127,21 +127,26 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
     final ft = widget.session.fileTransfer;
 
     final panel = Material(
-      color: const Color(0xF50D1424),
+      color: const Color(0xF60B1222),
       elevation: 18,
       borderRadius: isDesktop
-          ? const BorderRadius.horizontal(left: Radius.circular(16))
+          ? const BorderRadius.horizontal(left: Radius.circular(18))
           : const BorderRadius.vertical(top: Radius.circular(18)),
       clipBehavior: Clip.antiAlias,
       child: Container(
         decoration: BoxDecoration(
+          gradient: const LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Color(0xFF10192D), Color(0xFF0A101E)],
+          ),
           border: Border(
             left: isDesktop
-                ? const BorderSide(color: Color(0xFF283752), width: 1)
+                ? const BorderSide(color: Color(0xFF2D4061), width: 1.1)
                 : BorderSide.none,
             top: isDesktop
                 ? BorderSide.none
-                : const BorderSide(color: Color(0xFF283752), width: 1),
+                : const BorderSide(color: Color(0xFF2D4061), width: 1.1),
           ),
         ),
         child: Column(
@@ -187,23 +192,37 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
     final activeCount = ft.activeTransferCount;
     return Container(
       padding: const EdgeInsets.fromLTRB(16, 14, 12, 12),
-      color: const Color(0xFF111A2E),
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Color(0xFF16223C), Color(0xFF0F182B)],
+        ),
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
               Container(
-                width: 30,
-                height: 30,
+                width: 32,
+                height: 32,
                 decoration: BoxDecoration(
-                  color: const Color(0xFF1E3A8A),
-                  borderRadius: BorderRadius.circular(8),
+                  gradient: const LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [Color(0xFF2563EB), Color(0xFF1E3A8A)],
+                  ),
+                  borderRadius: BorderRadius.circular(9),
+                  border: Border.all(color: const Color(0x6660A5FA)),
+                  boxShadow: const [
+                    BoxShadow(color: Color(0x333370FF), blurRadius: 10),
+                  ],
                 ),
                 child: const Icon(
                   Icons.swap_horiz_rounded,
                   size: 18,
-                  color: Color(0xFF93C5FD),
+                  color: Color(0xFFDBEAFE),
                 ),
               ),
               const SizedBox(width: 10),
@@ -370,9 +389,9 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
           Container(
             padding: const EdgeInsets.all(3),
             decoration: BoxDecoration(
-              color: const Color(0xFF162033),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: const Color(0xFF283752)),
+              color: const Color(0xFF0B1220),
+              borderRadius: BorderRadius.circular(11),
+              border: Border.all(color: const Color(0xFF253552)),
             ),
             child: Row(
               children: [
@@ -657,8 +676,14 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
 
   Widget _buildTransferQueue(YqFileTransferState ft) {
     return Container(
-      color: const Color(0xFF0A101D),
-      padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [Color(0xFF0D1526), Color(0xFF080D18)],
+        ),
+      ),
+      padding: const EdgeInsets.fromLTRB(12, 9, 12, 8),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -750,13 +775,31 @@ class _SegmentTab extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Material(
-      color: selected ? const Color(0xFF3370FF) : Colors.transparent,
-      borderRadius: BorderRadius.circular(7),
+      color: Colors.transparent,
+      borderRadius: BorderRadius.circular(8),
       child: InkWell(
-        borderRadius: BorderRadius.circular(7),
+        borderRadius: BorderRadius.circular(8),
         onTap: onTap,
-        child: Padding(
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 140),
           padding: const EdgeInsets.symmetric(vertical: 6),
+          decoration: BoxDecoration(
+            gradient: selected
+                ? const LinearGradient(
+                    colors: [Color(0xFF3B82F6), Color(0xFF2563EB)],
+                  )
+                : null,
+            borderRadius: BorderRadius.circular(8),
+            boxShadow: selected
+                ? const [
+                    BoxShadow(
+                      color: Color(0x442563EB),
+                      blurRadius: 8,
+                      offset: Offset(0, 2),
+                    ),
+                  ]
+                : null,
+          ),
           child: Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
@@ -850,27 +893,42 @@ class _FileEntryTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Material(
-      color: const Color(0xFF131D30),
-      borderRadius: BorderRadius.circular(10),
+      color: const Color(0xFF131D32),
+      borderRadius: BorderRadius.circular(11),
       child: InkWell(
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(11),
         onTap: entry.isDir ? onOpenDir : null,
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: const Color(0xFF213049)),
+            borderRadius: BorderRadius.circular(11),
+            border: Border.all(color: const Color(0xFF23334F)),
           ),
           child: Row(
             children: [
-              Icon(
-                entry.isDir
-                    ? Icons.folder_rounded
-                    : Icons.insert_drive_file_outlined,
-                size: 20,
-                color: entry.isDir
-                    ? const Color(0xFFF59E0B)
-                    : const Color(0xFF60A5FA),
+              Container(
+                width: 32,
+                height: 32,
+                decoration: BoxDecoration(
+                  color: entry.isDir
+                      ? const Color(0x22F59E0B)
+                      : const Color(0x223B82F6),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: entry.isDir
+                        ? const Color(0x44F59E0B)
+                        : const Color(0x443B82F6),
+                  ),
+                ),
+                child: Icon(
+                  entry.isDir
+                      ? Icons.folder_rounded
+                      : Icons.insert_drive_file_outlined,
+                  size: 18,
+                  color: entry.isDir
+                      ? const Color(0xFFFBBF24)
+                      : const Color(0xFF60A5FA),
+                ),
               ),
               const SizedBox(width: 10),
               Expanded(
@@ -973,12 +1031,16 @@ class _TransferItemCard extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       decoration: BoxDecoration(
-        color: const Color(0xFF131D30),
-        borderRadius: BorderRadius.circular(10),
+        gradient: const LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Color(0xFF152137), Color(0xFF10192B)],
+        ),
+        borderRadius: BorderRadius.circular(11),
         border: Border.all(
           color: item.state == YqTransferState.failed
               ? const Color(0x88F87171)
-              : const Color(0xFF23324B),
+              : const Color(0xFF263754),
         ),
       ),
       child: Column(
