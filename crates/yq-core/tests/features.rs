@@ -52,9 +52,32 @@ fn the_product_announces_all_the_bits_we_speak() {
         our_features() & FEATURE_FEC != 0,
         "FEC works end to end; the bit must be on"
     );
+    assert!(
+        our_features() & FEATURE_QUALITY_TIER != 0,
+        "quality tier switching works end to end; the bit must be on"
+    );
+    assert!(
+        our_features() & FEATURE_PRIVACY_MODE != 0,
+        "privacy curtain mode works end to end; the bit must be on"
+    );
+    assert!(
+        our_features() & FEATURE_TERMINAL != 0,
+        "remote terminal works end to end; the bit must be on"
+    );
+    assert!(
+        our_features() & FEATURE_WOL_RELAY != 0,
+        "WOL relay works end to end; the bit must be on"
+    );
     assert_eq!(
         our_features(),
-        FEATURE_FILE_TRANSFER | FEATURE_AUDIO | FEATURE_MULTI_DISPLAY | FEATURE_FEC,
+        FEATURE_FILE_TRANSFER
+            | FEATURE_AUDIO
+            | FEATURE_MULTI_DISPLAY
+            | FEATURE_FEC
+            | FEATURE_QUALITY_TIER
+            | FEATURE_PRIVACY_MODE
+            | FEATURE_TERMINAL
+            | FEATURE_WOL_RELAY,
         "no other feature's plan has turned its bit on yet"
     );
 }
@@ -155,6 +178,10 @@ async fn the_product_announcement_reads_back_on_both_ends() {
         assert!(peer.has(FEATURE_AUDIO));
         assert!(peer.has(FEATURE_MULTI_DISPLAY));
         assert!(peer.has(FEATURE_FEC));
+        assert!(peer.has(FEATURE_QUALITY_TIER));
+        assert!(peer.has(FEATURE_PRIVACY_MODE));
+        assert!(peer.has(FEATURE_TERMINAL));
+        assert!(peer.has(FEATURE_WOL_RELAY));
         assert!(!peer.is_empty());
     }
     remote.close().await;
