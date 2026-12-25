@@ -69,6 +69,27 @@ typedef _YqKeyDart = void Function(int scancode, bool extended, bool down);
 typedef _YqReleaseAllNative = ffi.Void Function();
 typedef _YqReleaseAllDart = void Function();
 
+typedef _YqGamepadNative = ffi.Void Function(
+  ffi.Uint8 padIndex,
+  ffi.Uint16 buttons,
+  ffi.Uint8 leftTrigger,
+  ffi.Uint8 rightTrigger,
+  ffi.Int16 thumbLx,
+  ffi.Int16 thumbLy,
+  ffi.Int16 thumbRx,
+  ffi.Int16 thumbRy,
+);
+typedef _YqGamepadDart = void Function(
+  int padIndex,
+  int buttons,
+  int leftTrigger,
+  int rightTrigger,
+  int thumbLx,
+  int thumbLy,
+  int thumbRx,
+  int thumbRy,
+);
+
 class _YqNativeBindings {
   _YqNativeBindings(ffi.DynamicLibrary lib)
     : init = lib.lookupFunction<_YqInitNative, _YqInitDart>('yq_ffi_init'),
@@ -100,7 +121,18 @@ class _YqNativeBindings {
       key = lib.lookupFunction<_YqKeyNative, _YqKeyDart>('yq_ffi_input_key'),
       releaseAll = lib.lookupFunction<_YqReleaseAllNative, _YqReleaseAllDart>(
         'yq_ffi_input_release_all',
+      ),
+      gamepad = _tryLookupGamepad(lib);
+
+  static _YqGamepadDart? _tryLookupGamepad(ffi.DynamicLibrary lib) {
+    try {
+      return lib.lookupFunction<_YqGamepadNative, _YqGamepadDart>(
+        'yq_ffi_input_gamepad',
       );
+    } catch (_) {
+      return null;
+    }
+  }
 
   final _YqInitDart init;
   final _YqShutdownDart shutdown;
@@ -113,6 +145,7 @@ class _YqNativeBindings {
   final _YqWheelDart wheel;
   final _YqKeyDart key;
   final _YqReleaseAllDart releaseAll;
+  final _YqGamepadDart? gamepad;
 
   static ffi.DynamicLibrary? tryOpenLibrary() {
     if (kIsWeb) return null;
@@ -381,7 +414,31 @@ class YqFfiBridge extends ChangeNotifier {
   bool _isLoading;
   bool _disposed = false;
   bool _cursorLockedSynced = false;
+  bool _appliedDefaultsForSession = false;
   int _mockReleaseAllCount = 0;
+  YqColorMode _defaultColorMode = YqColorMode.yuv420;
+  int _defaultTargetFps = 60;
+  bool _defaultGamepadAutoEnable = false;
+
+  YqColorMode get defaultColorMode => _defaultColorMode;
+  int get defaultTargetFps => _defaultTargetFps;
+  bool get defaultGamepadAutoEnable => _defaultGamepadAutoEnable;
+
+  void setDefaultStreamPreferences({
+    YqColorMode? colorMode,
+    int? targetFps,
+    bool? gamepadAutoEnable,
+  }) {
+    if (colorMode != null) _defaultColorMode = colorMode;
+    if (targetFps != null &&
+        (targetFps == 60 || targetFps == 120 || targetFps == 144)) {
+      _defaultTargetFps = targetFps;
+    }
+    if (gamepadAutoEnable != null) {
+      _defaultGamepadAutoEnable = gamepadAutoEnable;
+    }
+    notifyListeners();
+  }
 
   @visibleForTesting
   final List<({double nx, double ny})> mockMouseMoves = [];
@@ -392,6 +449,20 @@ class YqFfiBridge extends ChangeNotifier {
   final List<({int dx120, int dy120, double nx, double ny})> mockWheels = [];
   @visibleForTesting
   final List<({int scancode, bool extended, bool down})> mockKeys = [];
+  @visibleForTesting
+  final List<
+    ({
+      int padIndex,
+      int buttons,
+      int leftTrigger,
+      int rightTrigger,
+      int thumbLx,
+      int thumbLy,
+      int thumbRx,
+      int thumbRy,
+    })
+  >
+  mockGamepads = [];
 
   YqState get state => _state;
   bool get isNative => _native != null;
@@ -405,6 +476,7 @@ class YqFfiBridge extends ChangeNotifier {
     mockMouseButtons.clear();
     mockWheels.clear();
     mockKeys.clear();
+    mockGamepads.clear();
   }
 
   void _syncCursorLockFromState({bool forceUnlock = false}) {
@@ -425,11 +497,13 @@ class YqFfiBridge extends ChangeNotifier {
   }
 
   void setMockState(YqState next, {bool? isLoading}) {
+    final prevPhase = _state.session.phase;
     _state = next;
     if (isLoading != null) {
       _isLoading = isLoading;
     }
     _syncCursorLockFromState();
+    _applyDefaultStreamPreferencesIfConnected(prevPhase);
     notifyListeners();
   }
 
@@ -456,12 +530,45 @@ class YqFfiBridge extends ChangeNotifier {
 
     if (jsonText.isEmpty) return;
     try {
+      final prevPhase = _state.session.phase;
       _state = YqState.fromJsonString(jsonText);
       _isLoading = false;
       _syncCursorLockFromState();
+      _applyDefaultStreamPreferencesIfConnected(prevPhase);
       notifyListeners();
     } catch (_) {
       // Keep last known good state on malformed snapshot.
+    }
+  }
+
+  void _applyDefaultStreamPreferencesIfConnected(YqSessionPhase prevPhase) {
+    final session = _state.session;
+    if (!session.isActive) {
+      _appliedDefaultsForSession = false;
+      return;
+    }
+    if (session.phase != YqSessionPhase.connected ||
+        prevPhase == YqSessionPhase.connected ||
+        _appliedDefaultsForSession) {
+      return;
+    }
+    _appliedDefaultsForSession = true;
+    if (session.readOnly) return;
+
+    if (_defaultColorMode != YqColorMode.yuv420 &&
+        session.colorSupported &&
+        session.colorMode != _defaultColorMode) {
+      setColorMode(_defaultColorMode);
+    }
+    if (_defaultTargetFps != 60 &&
+        session.highFpsSupported &&
+        session.targetFps != _defaultTargetFps) {
+      setTargetFps(_defaultTargetFps);
+    }
+    if (_defaultGamepadAutoEnable &&
+        session.gamepadSupported &&
+        !session.gamepadEnabled) {
+      setGamepadEnabled(true);
     }
   }
 
@@ -690,6 +797,54 @@ class YqFfiBridge extends ChangeNotifier {
   YqCommandResult sendText(String text) =>
       dispatch({'op': 'send_text', 'text': text});
 
+  // ---- Stage 4A True-Color & High-FPS + R2 UU Feature commands ----
+
+  YqCommandResult setColorMode(YqColorMode mode) =>
+      dispatch({'op': 'set_color_mode', 'mode': mode.wireValue});
+
+  YqCommandResult setTargetFps(int fps) =>
+      dispatch({'op': 'set_target_fps', 'fps': fps});
+
+  YqCommandResult setGamepadEnabled(bool enabled) =>
+      dispatch({'op': 'set_gamepad_enabled', 'enabled': enabled});
+
+  YqCommandResult portForwardAdd({
+    String name = '',
+    required int localPort,
+    String remoteHost = '127.0.0.1',
+    required int remotePort,
+  }) => dispatch({
+    'op': 'port_forward_add',
+    'name': name,
+    'localPort': localPort,
+    'remoteHost': remoteHost,
+    'remotePort': remotePort,
+  });
+
+  YqCommandResult portForwardRemove(String id) =>
+      dispatch({'op': 'port_forward_remove', 'id': id});
+
+  YqCommandResult portForwardToggle(String id, bool enabled) =>
+      dispatch({'op': 'port_forward_toggle', 'id': id, 'enabled': enabled});
+
+  YqCommandResult keymapSelect(String id) =>
+      dispatch({'op': 'keymap_select', 'id': id});
+
+  YqCommandResult keymapSave(YqKeymapPreset preset) =>
+      dispatch({'op': 'keymap_save', 'preset': preset.toJson()});
+
+  YqCommandResult keymapDelete(String id) =>
+      dispatch({'op': 'keymap_delete', 'id': id});
+
+  YqCommandResult macroSave(YqShortcutMacro macro) =>
+      dispatch({'op': 'macro_save', 'macro': macro.toJson()});
+
+  YqCommandResult macroDelete(String id) =>
+      dispatch({'op': 'macro_delete', 'id': id});
+
+  YqCommandResult macroReplay(String id) =>
+      dispatch({'op': 'macro_replay', 'id': id});
+
   // ---- Bidirectional File Transfer commands ----
 
   YqCommandResult fileBrowseLocal(String path) =>
@@ -800,6 +955,41 @@ class YqFfiBridge extends ChangeNotifier {
     }
   }
 
+  void sendGamepad({
+    int padIndex = 0,
+    int buttons = 0,
+    int leftTrigger = 0,
+    int rightTrigger = 0,
+    int thumbLx = 0,
+    int thumbLy = 0,
+    int thumbRx = 0,
+    int thumbRy = 0,
+  }) {
+    if (padIndex < 0 || padIndex >= 4) return;
+    final lt = leftTrigger.clamp(0, 255);
+    final rt = rightTrigger.clamp(0, 255);
+    final lx = thumbLx.clamp(-32768, 32767);
+    final ly = thumbLy.clamp(-32768, 32767);
+    final rx = thumbRx.clamp(-32768, 32767);
+    final ry = thumbRy.clamp(-32768, 32767);
+    final btn = buttons & 0xFFFF;
+    if (_native != null) {
+      _native.gamepad?.call(padIndex, btn, lt, rt, lx, ly, rx, ry);
+    } else {
+      if (_state.session.readOnly) return;
+      mockGamepads.add((
+        padIndex: padIndex,
+        buttons: btn,
+        leftTrigger: lt,
+        rightTrigger: rt,
+        thumbLx: lx,
+        thumbLy: ly,
+        thumbRx: rx,
+        thumbRy: ry,
+      ));
+    }
+  }
+
   @override
   void dispose() {
     if (_disposed) return;
@@ -817,7 +1007,7 @@ class YqFfiBridge extends ChangeNotifier {
   // ---- Deterministic Offline / Mock implementation ----
 
   static YqState _defaultMockState() {
-    return const YqState(
+    return YqState(
       deviceName: 'YQ-WORKSTATION',
       deviceId: '482910635',
       deviceCode: 'A7K9M2',
@@ -837,7 +1027,7 @@ class YqFfiBridge extends ChangeNotifier {
       machineAlias: 'YQ-WORKSTATION',
       aliasStatus: '',
       overlayShow: true,
-      security: YqSecurityState(
+      security: const YqSecurityState(
         authCode: true,
         authPrompt: true,
         authDual: false,
@@ -851,7 +1041,7 @@ class YqFfiBridge extends ChangeNotifier {
           ),
         ],
       ),
-      service: YqServiceState(
+      service: const YqServiceState(
         supported: true,
         installed: false,
         running: false,
@@ -863,7 +1053,7 @@ class YqFfiBridge extends ChangeNotifier {
         statusMessage: '',
         statusKind: YqNetworkStatusKind.none,
       ),
-      devices: [
+      devices: const [
         YqDeviceItem(
           id: '619204831',
           name: '设计部渲染主机',
@@ -881,7 +1071,7 @@ class YqFfiBridge extends ChangeNotifier {
           broadcast: '255.255.255.255',
         ),
       ],
-      recentDevices: [
+      recentDevices: const [
         YqRecentDevice(
           id: '619204831',
           displayId: '619 204 831',
@@ -890,7 +1080,7 @@ class YqFfiBridge extends ChangeNotifier {
           online: true,
         ),
       ],
-      wolTargets: [
+      wolTargets: const [
         YqWolTarget(
           id: '738491205',
           name: 'CI 构建节点 Ubuntu',
@@ -899,6 +1089,8 @@ class YqFfiBridge extends ChangeNotifier {
           online: false,
         ),
       ],
+      keymapPresets: YqKeymapPreset.builtinDefaults(),
+      activeKeymapId: 'builtin-fps',
     );
   }
 
@@ -1139,6 +1331,14 @@ class YqFfiBridge extends ChangeNotifier {
             macKeySwap: false,
             terminalSupported: !isReadOnly,
             terminal: terminalState,
+            colorMode: _defaultColorMode,
+            colorSupported: true,
+            targetFps: _defaultTargetFps,
+            highFpsSupported: true,
+            gamepadEnabled: !isReadOnly && _defaultGamepadAutoEnable,
+            gamepadSupported: !isReadOnly,
+            gamepadBackend: isReadOnly ? '' : 'fallback',
+            portForwardSupported: !isReadOnly,
             fileTransfer: const YqFileTransferState(
               receiveDir: r'C:\Users\Demo\Downloads\YQdesk',
               localPath: r'C:\Users\Demo\Desktop',
@@ -1198,7 +1398,14 @@ class YqFfiBridge extends ChangeNotifier {
         return const YqCommandResult(ok: true);
 
       case 'disconnect_session':
-        _state = _state.copyWith(session: const YqSessionState());
+        _appliedDefaultsForSession = false;
+        final resetRules = _state.portForwards
+            .map((r) => r.copyWith(boundPort: 0, activeConns: 0))
+            .toList(growable: false);
+        _state = _state.copyWith(
+          portForwards: resetRules,
+          session: const YqSessionState(),
+        );
         return const YqCommandResult(ok: true);
 
       case 'pin_answer':
@@ -1704,6 +1911,243 @@ class YqFfiBridge extends ChangeNotifier {
       case 'send_shortcut':
       case 'send_text':
         return const YqCommandResult(ok: true);
+
+      case 'set_color_mode':
+        if (_state.session.readOnly) {
+          return const YqCommandResult(ok: false, message: '仅观看模式下不可切换色彩模式');
+        }
+        if (!_state.session.colorSupported) {
+          return const YqCommandResult(ok: false, message: '远端暂不支持 4:4:4 真彩模式');
+        }
+        final mode = YqColorMode.fromWire(cmd['mode']);
+        _state = _state.copyWith(
+          session: _state.session.copyWith(
+            colorMode: mode,
+            notice: mode == YqColorMode.yuv444
+                ? '已切换至 YUV 4:4:4 真彩无损文字模式'
+                : '已切换至 YUV 4:2:0 均衡模式',
+          ),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'set_target_fps':
+        if (_state.session.readOnly) {
+          return const YqCommandResult(ok: false, message: '仅观看模式下不可调整目标帧率');
+        }
+        if (!_state.session.highFpsSupported) {
+          return const YqCommandResult(ok: false, message: '远端暂不支持高帧率档位');
+        }
+        final fps = (cmd['fps'] is num) ? (cmd['fps'] as num).toInt() : 60;
+        if (fps != 0 && fps != 60 && fps != 120 && fps != 144) {
+          return const YqCommandResult(ok: false, message: '不支持的目标帧率档位');
+        }
+        _state = _state.copyWith(
+          session: _state.session.copyWith(
+            targetFps: fps,
+            fps: fps == 0 ? 60 : fps,
+            notice: fps == 0 ? '已切换至自动帧率' : '已切换至 $fps Hz 高刷档位',
+          ),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'set_gamepad_enabled':
+        final enabled = cmd['enabled'] == true;
+        if (_state.session.readOnly || !_state.session.gamepadSupported) {
+          return const YqCommandResult(ok: false, message: '当前会话不支持手柄透传');
+        }
+        _state = _state.copyWith(
+          session: _state.session.copyWith(
+            gamepadEnabled: enabled,
+            gamepadBackend: _state.session.gamepadBackend.isNotEmpty
+                ? _state.session.gamepadBackend
+                : 'fallback',
+          ),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'port_forward_add':
+        if (_state.session.isActive &&
+            (_state.session.readOnly || !_state.session.portForwardSupported)) {
+          return const YqCommandResult(ok: false, message: '当前会话不支持端口映射');
+        }
+        final localPort = (cmd['localPort'] is num)
+            ? (cmd['localPort'] as num).toInt()
+            : 0;
+        final remotePort = (cmd['remotePort'] is num)
+            ? (cmd['remotePort'] as num).toInt()
+            : 0;
+        if (localPort < 1 ||
+            localPort > 65535 ||
+            remotePort < 1 ||
+            remotePort > 65535) {
+          return const YqCommandResult(
+            ok: false,
+            message: '端口号必须在 1 到 65535 之间',
+          );
+        }
+        final remoteHost = (cmd['remoteHost'] ?? '127.0.0.1').toString().trim();
+        final name = (cmd['name'] ?? '').toString().trim();
+        final id = 'pf-${DateTime.now().microsecondsSinceEpoch}';
+        final active =
+            _state.session.phase == YqSessionPhase.connected &&
+            !_state.session.readOnly;
+        final rule = YqPortForwardRule(
+          id: id,
+          name: name.isNotEmpty ? name : '映射 :$localPort -> :$remotePort',
+          localPort: localPort,
+          boundPort: active ? localPort : 0,
+          remoteHost: remoteHost.isNotEmpty ? remoteHost : '127.0.0.1',
+          remotePort: remotePort,
+          enabled: true,
+          activeConns: 0,
+        );
+        _state = _state.copyWith(
+          portForwards: [..._state.portForwards, rule],
+        );
+        return const YqCommandResult(ok: true, message: '已添加端口映射规则');
+
+      case 'port_forward_remove':
+        final id = (cmd['id'] ?? '').toString();
+        _state = _state.copyWith(
+          portForwards: _state.portForwards
+              .where((r) => r.id != id)
+              .toList(growable: false),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'port_forward_toggle':
+        if (_state.session.isActive &&
+            (_state.session.readOnly || !_state.session.portForwardSupported)) {
+          return const YqCommandResult(ok: false, message: '当前会话不支持端口映射');
+        }
+        final id = (cmd['id'] ?? '').toString();
+        final enabled = cmd['enabled'] == true;
+        final active =
+            enabled &&
+            _state.session.phase == YqSessionPhase.connected &&
+            !_state.session.readOnly;
+        _state = _state.copyWith(
+          portForwards: _state.portForwards
+              .map(
+                (r) => r.id == id
+                    ? r.copyWith(
+                        enabled: enabled,
+                        boundPort: active ? r.localPort : 0,
+                        activeConns: active ? r.activeConns : 0,
+                      )
+                    : r,
+              )
+              .toList(growable: false),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'keymap_select':
+        final id = (cmd['id'] ?? '').toString();
+        _state = _state.copyWith(activeKeymapId: id);
+        return const YqCommandResult(ok: true);
+
+      case 'keymap_save':
+        final raw = cmd['preset'];
+        if (raw is! Map) {
+          return const YqCommandResult(ok: false, message: '键位配置格式无效');
+        }
+        final preset = YqKeymapPreset.fromJson(
+          raw.map((k, v) => MapEntry(k.toString(), v)),
+        );
+        final presetId = preset.id.isNotEmpty
+            ? preset.id
+            : 'km-${DateTime.now().microsecondsSinceEpoch}';
+        final saved = YqKeymapPreset(
+          id: presetId,
+          name: preset.name.isNotEmpty ? preset.name : '自定义方案',
+          category: preset.category,
+          builtin: preset.builtin,
+          bindings: preset.bindings,
+        );
+        final existingIdx = _state.keymapPresets.indexWhere(
+          (p) => p.id == presetId,
+        );
+        final nextPresets = [..._state.keymapPresets];
+        if (existingIdx >= 0) {
+          nextPresets[existingIdx] = saved;
+        } else {
+          nextPresets.add(saved);
+        }
+        _state = _state.copyWith(
+          keymapPresets: nextPresets,
+          activeKeymapId: saved.id,
+        );
+        return const YqCommandResult(ok: true, message: '已保存云键位方案');
+
+      case 'keymap_delete':
+        final id = (cmd['id'] ?? '').toString();
+        final next = _state.keymapPresets
+            .where((p) => p.id != id || p.builtin)
+            .toList(growable: false);
+        final nextActive = _state.activeKeymapId == id
+            ? (next.isNotEmpty ? next.first.id : '')
+            : _state.activeKeymapId;
+        _state = _state.copyWith(
+          keymapPresets: next,
+          activeKeymapId: nextActive,
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'macro_save':
+        final raw = cmd['macro'];
+        if (raw is! Map) {
+          return const YqCommandResult(ok: false, message: '快捷键宏格式无效');
+        }
+        final macro = YqShortcutMacro.fromJson(
+          raw.map((k, v) => MapEntry(k.toString(), v)),
+        );
+        final macroId = macro.id.isNotEmpty
+            ? macro.id
+            : 'macro-${DateTime.now().microsecondsSinceEpoch}';
+        final saved = YqShortcutMacro(
+          id: macroId,
+          name: macro.name.isNotEmpty ? macro.name : '快捷键宏',
+          steps: macro.steps,
+        );
+        final existingIdx = _state.shortcutMacros.indexWhere(
+          (m) => m.id == macroId,
+        );
+        final nextMacros = [..._state.shortcutMacros];
+        if (existingIdx >= 0) {
+          nextMacros[existingIdx] = saved;
+        } else {
+          nextMacros.add(saved);
+        }
+        _state = _state.copyWith(shortcutMacros: nextMacros);
+        return const YqCommandResult(ok: true, message: '已保存快捷键宏');
+
+      case 'macro_delete':
+        final id = (cmd['id'] ?? '').toString();
+        _state = _state.copyWith(
+          shortcutMacros: _state.shortcutMacros
+              .where((m) => m.id != id)
+              .toList(growable: false),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'macro_replay':
+        if (_state.session.readOnly) {
+          return const YqCommandResult(ok: false, message: '仅观看模式下不可回放快捷键宏');
+        }
+        final id = (cmd['id'] ?? '').toString();
+        final found = _state.shortcutMacros
+            .where((m) => m.id == id)
+            .firstOrNull;
+        if (found == null) {
+          return const YqCommandResult(ok: false, message: '未找到指定快捷键宏');
+        }
+        for (final step in found.steps) {
+          sendKey(step.scancode, step.extended, step.down);
+        }
+        return YqCommandResult(
+          ok: true,
+          message: '已回放快捷键宏「${found.name}」',
+        );
 
       default:
         return YqCommandResult(ok: false, message: '未知指令：$op');

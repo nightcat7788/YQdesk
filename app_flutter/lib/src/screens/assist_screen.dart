@@ -123,6 +123,7 @@ class _AssistScreenState extends State<AssistScreen> {
     final state = widget.bridge.state;
     final p = YqTheme.paletteOf(context);
     final isWide = MediaQuery.sizeOf(context).width >= 940;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return SingleChildScrollView(
       padding: const EdgeInsets.all(24),
@@ -132,18 +133,67 @@ class _AssistScreenState extends State<AssistScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(
-                '远程协助',
-                style: TextStyle(
-                  color: p.textPrimary,
-                  fontSize: 22,
-                  fontWeight: FontWeight.w800,
-                ),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                '分享本机设备 ID 与临时验证码以接受协助，或输入伙伴 ID 建立零拷贝低延迟远控。',
-                style: TextStyle(color: p.textSecondary, fontSize: 13.5),
+              Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '远程协助',
+                        style: TextStyle(
+                          color: p.textPrimary,
+                          fontSize: 22,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        '分享本机设备 ID 与临时验证码以接受协助，或输入伙伴 ID 建立零拷贝低延迟远控。',
+                        style: TextStyle(color: p.textSecondary, fontSize: 13.5),
+                      ),
+                    ],
+                  ),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      gradient: YqTheme.uuHeroGradient(isDark),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: p.navActiveBorder.withAlpha(140),
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.bolt_rounded,
+                          size: 15,
+                          color: p.navActiveFg,
+                        ),
+                        const SizedBox(width: 5),
+                        Flexible(
+                          child: Text(
+                            'QUIC · 4:4:4 真彩 · 144Hz 就绪',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: p.navActiveFg,
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
               ),
               const SizedBox(height: 20),
               if (isWide)
@@ -251,9 +301,14 @@ class _AssistScreenState extends State<AssistScreen> {
                   width: double.infinity,
                   padding: const EdgeInsets.all(16),
                   decoration: BoxDecoration(
-                    color: p.cardSubtleBg,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: p.border, width: 1.2),
+                    gradient: YqTheme.uuHeroGradient(
+                      Theme.of(context).brightness == Brightness.dark,
+                    ),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: allow ? p.navActiveBorder.withAlpha(150) : p.border,
+                      width: 1.3,
+                    ),
                   ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -298,9 +353,10 @@ class _AssistScreenState extends State<AssistScreen> {
                               state.formattedDeviceId,
                               style: TextStyle(
                                 color: p.textPrimary,
+                                fontFamily: 'Consolas',
                                 fontSize: 28,
                                 fontWeight: FontWeight.w800,
-                                letterSpacing: 1.2,
+                                letterSpacing: 1.4,
                                 fontFeatures: const [
                                   FontFeature.tabularFigures(),
                                 ],
@@ -372,14 +428,26 @@ class _AssistScreenState extends State<AssistScreen> {
                                     ),
                                   ),
                                   const SizedBox(height: 4),
-                                  Text(
-                                    displayCode,
-                                    key: const Key('local_device_code_text'),
-                                    style: TextStyle(
-                                      color: p.textPrimary,
-                                      fontSize: 20,
-                                      fontWeight: FontWeight.w700,
-                                      letterSpacing: 2.0,
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 4,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: p.cardBg,
+                                      borderRadius: BorderRadius.circular(999),
+                                      border: Border.all(color: p.border),
+                                    ),
+                                    child: Text(
+                                      displayCode,
+                                      key: const Key('local_device_code_text'),
+                                      style: TextStyle(
+                                        color: p.textPrimary,
+                                        fontFamily: 'Consolas',
+                                        fontSize: 19,
+                                        fontWeight: FontWeight.w700,
+                                        letterSpacing: 2.2,
+                                      ),
                                     ),
                                   ),
                                 ],
@@ -674,13 +742,49 @@ class _AssistScreenState extends State<AssistScreen> {
                                           ),
                                         ],
                                       ),
-                                      const SizedBox(height: 3),
-                                      Text(
-                                        '${item.displayId} · ${item.platform.isNotEmpty ? item.platform : "桌面"}',
-                                        style: TextStyle(
-                                          color: p.textSecondary,
-                                          fontSize: 12,
-                                        ),
+                                      const SizedBox(height: 5),
+                                      Wrap(
+                                        spacing: 6,
+                                        runSpacing: 4,
+                                        crossAxisAlignment:
+                                            WrapCrossAlignment.center,
+                                        children: [
+                                          Text(
+                                            item.displayId,
+                                            style: TextStyle(
+                                              color: p.textSecondary,
+                                              fontFamily: 'Consolas',
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                          Container(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 6,
+                                              vertical: 1,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              color: p.infoBg,
+                                              borderRadius:
+                                                  BorderRadius.circular(6),
+                                              border: Border.all(
+                                                color: p.infoBorder.withAlpha(
+                                                  120,
+                                                ),
+                                              ),
+                                            ),
+                                            child: Text(
+                                              item.platform.isNotEmpty
+                                                  ? item.platform
+                                                  : '桌面',
+                                              style: TextStyle(
+                                                color: p.infoFg,
+                                                fontSize: 10.5,
+                                                fontWeight: FontWeight.w700,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
                                       ),
                                     ],
                                   ),

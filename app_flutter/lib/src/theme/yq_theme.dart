@@ -201,7 +201,24 @@ class YqTheme {
 
   static const Color primary = Color(0xFF3370FF);
   static const Color primaryDark = Color(0xFF5B93FF);
+  static const Color uuIndigo = Color(0xFF2B6CB0);
+  static const Color uuDeepSurface = Color(0xFF0B111B);
+  static const Color uuPanelSurface = Color(0xFF111827);
   static const double desktopBreakpoint = 760;
+
+  static const LinearGradient uuAccentGradient = LinearGradient(
+    begin: Alignment.topLeft,
+    end: Alignment.bottomRight,
+    colors: [Color(0xFF3370FF), Color(0xFF2B6CB0)],
+  );
+
+  static LinearGradient uuHeroGradient(bool isDark) => LinearGradient(
+    begin: Alignment.topLeft,
+    end: Alignment.bottomRight,
+    colors: isDark
+        ? const [Color(0xFF132240), Color(0xFF111827)]
+        : const [Color(0xFFEEF4FF), Color(0xFFFFFFFF)],
+  );
 
   static YqPalette paletteOf(BuildContext context) {
     return Theme.of(context).extension<YqPalette>() ??

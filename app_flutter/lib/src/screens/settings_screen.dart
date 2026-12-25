@@ -330,6 +330,86 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
         const SizedBox(height: 16),
         YqSectionCard(
+          key: const Key('settings_stream_prefs_card'),
+          title: '默认串流与手柄偏好',
+          subtitle: '配置发起远控会话时的默认色彩采样、刷新率档位与 XInput 手柄透传',
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '默认色彩采样模式',
+                style: TextStyle(
+                  color: p.textSecondary,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 8),
+              YqSegmentedPills<YqColorMode>(
+                key: const Key('settings_default_color_switcher'),
+                value: widget.bridge.defaultColorMode,
+                onChanged: (mode) =>
+                    widget.bridge.setDefaultStreamPreferences(colorMode: mode),
+                options: const [
+                  YqPillOption(
+                    value: YqColorMode.yuv420,
+                    label: 'YUV 4:2:0 均衡',
+                    icon: Icons.speed_rounded,
+                  ),
+                  YqPillOption(
+                    value: YqColorMode.yuv444,
+                    label: 'YUV 4:4:4 真彩无损',
+                    icon: Icons.auto_awesome_rounded,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              Text(
+                '默认目标帧率',
+                style: TextStyle(
+                  color: p.textSecondary,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 8),
+              YqSegmentedPills<int>(
+                key: const Key('settings_default_fps_switcher'),
+                value: widget.bridge.defaultTargetFps,
+                onChanged: (fps) =>
+                    widget.bridge.setDefaultStreamPreferences(targetFps: fps),
+                options: const [
+                  YqPillOption(value: 60, label: '60 Hz'),
+                  YqPillOption(value: 120, label: '120 Hz'),
+                  YqPillOption(value: 144, label: '144 Hz'),
+                ],
+              ),
+              const SizedBox(height: 10),
+              SwitchListTile(
+                key: const Key('settings_default_gamepad_switch'),
+                contentPadding: EdgeInsets.zero,
+                title: Text(
+                  '连接后自动开启 XInput 手柄透传',
+                  style: TextStyle(
+                    color: p.textPrimary,
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                subtitle: Text(
+                  '自动将本机连接的 Xbox / XInput 手柄或虚拟手柄映射透传至被控端',
+                  style: TextStyle(color: p.textSecondary, fontSize: 12.5),
+                ),
+                value: widget.bridge.defaultGamepadAutoEnable,
+                onChanged: (v) => widget.bridge.setDefaultStreamPreferences(
+                  gamepadAutoEnable: v,
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        YqSectionCard(
           title: '被控端显示',
           subtitle: '控制本机被远端接入时的桌面顶部安全提示条',
           child: SwitchListTile(

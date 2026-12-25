@@ -103,8 +103,15 @@ class _HomeShellState extends State<HomeShell> {
               width: 28,
               height: 28,
               decoration: BoxDecoration(
-                color: YqTheme.primary,
+                gradient: YqTheme.uuAccentGradient,
                 borderRadius: BorderRadius.circular(8),
+                boxShadow: const [
+                  BoxShadow(
+                    color: Color(0x443370FF),
+                    blurRadius: 8,
+                    offset: Offset(0, 2),
+                  ),
+                ],
               ),
               child: const Icon(
                 Icons.desktop_windows_rounded,
@@ -186,11 +193,18 @@ class _DesktopSidebar extends StatelessWidget {
           Row(
             children: [
               Container(
-                width: 36,
-                height: 36,
+                width: 38,
+                height: 38,
                 decoration: BoxDecoration(
-                  color: YqTheme.primary,
-                  borderRadius: BorderRadius.circular(10),
+                  gradient: YqTheme.uuAccentGradient,
+                  borderRadius: BorderRadius.circular(11),
+                  boxShadow: const [
+                    BoxShadow(
+                      color: Color(0x553370FF),
+                      blurRadius: 12,
+                      offset: Offset(0, 3),
+                    ),
+                  ],
                 ),
                 child: const Icon(
                   Icons.desktop_windows_rounded,
@@ -199,23 +213,57 @@ class _DesktopSidebar extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 10),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'YQdesk',
-                    style: TextStyle(
-                      color: p.textPrimary,
-                      fontSize: 17,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: 0.3,
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            'YQdesk',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: p.textPrimary,
+                              fontSize: 17,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: 0.3,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 5,
+                            vertical: 1,
+                          ),
+                          decoration: BoxDecoration(
+                            color: p.navActiveBg,
+                            borderRadius: BorderRadius.circular(5),
+                            border: Border.all(
+                              color: p.navActiveBorder.withAlpha(140),
+                            ),
+                          ),
+                          child: Text(
+                            'PRO',
+                            style: TextStyle(
+                              color: p.navActiveFg,
+                              fontSize: 9.5,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
-                  ),
-                  Text(
-                    '极速安全远控',
-                    style: TextStyle(color: p.textMuted, fontSize: 11.5),
-                  ),
-                ],
+                    Text(
+                      '4:4:4 · 144Hz',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: p.textMuted, fontSize: 11),
+                    ),
+                  ],
+                ),
               ),
             ],
           ),
@@ -244,23 +292,46 @@ class _DesktopSidebar extends StatelessWidget {
                             : Colors.transparent,
                         width: 1.4,
                       ),
+                      boxShadow: selected
+                          ? [
+                              BoxShadow(
+                                color: p.navActiveBorder.withAlpha(45),
+                                blurRadius: 12,
+                                offset: const Offset(0, 2),
+                              ),
+                            ]
+                          : null,
                     ),
                     child: Row(
                       children: [
+                        AnimatedContainer(
+                          duration: const Duration(milliseconds: 160),
+                          width: 3,
+                          height: selected ? 18 : 0,
+                          margin: EdgeInsets.only(right: selected ? 9 : 0),
+                          decoration: BoxDecoration(
+                            color: p.navActiveBorder,
+                            borderRadius: BorderRadius.circular(99),
+                          ),
+                        ),
                         Icon(
                           tab.icon,
                           size: 20,
                           color: selected ? p.navActiveFg : p.textSecondary,
                         ),
                         const SizedBox(width: 11),
-                        Text(
-                          tab.label,
-                          style: TextStyle(
-                            color: selected ? p.navActiveFg : p.textPrimary,
-                            fontSize: 14,
-                            fontWeight: selected
-                                ? FontWeight.w700
-                                : FontWeight.w500,
+                        Expanded(
+                          child: Text(
+                            tab.label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: selected ? p.navActiveFg : p.textPrimary,
+                              fontSize: 14,
+                              fontWeight: selected
+                                  ? FontWeight.w700
+                                  : FontWeight.w500,
+                            ),
                           ),
                         ),
                       ],

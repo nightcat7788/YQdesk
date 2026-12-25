@@ -75,9 +75,6 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
 
   @override
   void dispose() {
-    if (_mkdirFocusNode.hasFocus) {
-      widget.onTextInputFocusChanged(false);
-    }
     _mkdirFocusNode.removeListener(_onMkdirFocusChanged);
     _mkdirFocusNode.dispose();
     _mkdirController.dispose();

@@ -47,6 +47,376 @@ enum YqTouchMode {
   }
 }
 
+enum YqColorMode {
+  yuv420('yuv420', '4:2:0'),
+  yuv444('yuv444', '4:4:4真彩');
+
+  const YqColorMode(this.wireValue, this.label);
+  final String wireValue;
+  final String label;
+
+  static YqColorMode fromWire(Object? raw) {
+    switch (_asString(raw).toLowerCase().trim()) {
+      case 'yuv444':
+      case '444':
+        return YqColorMode.yuv444;
+      case 'yuv420':
+      case '420':
+      default:
+        return YqColorMode.yuv420;
+    }
+  }
+}
+
+class YqXInputButtons {
+  YqXInputButtons._();
+
+  static const int dpadUp = 0x0001;
+  static const int dpadDown = 0x0002;
+  static const int dpadLeft = 0x0004;
+  static const int dpadRight = 0x0008;
+  static const int start = 0x0010;
+  static const int back = 0x0020;
+  static const int leftThumb = 0x0040;
+  static const int rightThumb = 0x0080;
+  static const int leftShoulder = 0x0100;
+  static const int rightShoulder = 0x0200;
+  static const int a = 0x1000;
+  static const int b = 0x2000;
+  static const int x = 0x4000;
+  static const int y = 0x8000;
+}
+
+class YqPortForwardRule {
+  const YqPortForwardRule({
+    required this.id,
+    this.name = '',
+    required this.localPort,
+    this.boundPort = 0,
+    this.remoteHost = '127.0.0.1',
+    required this.remotePort,
+    this.enabled = true,
+    this.activeConns = 0,
+    this.txBytes = 0,
+    this.rxBytes = 0,
+    this.error = '',
+  });
+
+  final String id;
+  final String name;
+  final int localPort;
+  final int boundPort;
+  final String remoteHost;
+  final int remotePort;
+  final bool enabled;
+  final int activeConns;
+  final int txBytes;
+  final int rxBytes;
+  final String error;
+
+  factory YqPortForwardRule.fromJson(Map<String, dynamic> json) {
+    final host = _asString(json['remoteHost'], fallback: '127.0.0.1').trim();
+    return YqPortForwardRule(
+      id: _asString(json['id']),
+      name: _asString(json['name']),
+      localPort: _asInt(json['localPort']),
+      boundPort: _asInt(json['boundPort']),
+      remoteHost: host.isNotEmpty ? host : '127.0.0.1',
+      remotePort: _asInt(json['remotePort']),
+      enabled: _asBool(json['enabled'], fallback: true),
+      activeConns: _asInt(json['activeConns']),
+      txBytes: _asInt(json['txBytes']),
+      rxBytes: _asInt(json['rxBytes']),
+      error: _asString(json['error']),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'name': name,
+    'localPort': localPort,
+    'boundPort': boundPort,
+    'remoteHost': remoteHost,
+    'remotePort': remotePort,
+    'enabled': enabled,
+    'activeConns': activeConns,
+    'txBytes': txBytes,
+    'rxBytes': rxBytes,
+    'error': error,
+  };
+
+  YqPortForwardRule copyWith({
+    String? name,
+    int? localPort,
+    int? boundPort,
+    String? remoteHost,
+    int? remotePort,
+    bool? enabled,
+    int? activeConns,
+    int? txBytes,
+    int? rxBytes,
+    String? error,
+  }) {
+    return YqPortForwardRule(
+      id: id,
+      name: name ?? this.name,
+      localPort: localPort ?? this.localPort,
+      boundPort: boundPort ?? this.boundPort,
+      remoteHost: remoteHost ?? this.remoteHost,
+      remotePort: remotePort ?? this.remotePort,
+      enabled: enabled ?? this.enabled,
+      activeConns: activeConns ?? this.activeConns,
+      txBytes: txBytes ?? this.txBytes,
+      rxBytes: rxBytes ?? this.rxBytes,
+      error: error ?? this.error,
+    );
+  }
+}
+
+class YqKeymapBinding {
+  const YqKeymapBinding({
+    required this.id,
+    required this.label,
+    this.kind = 'key',
+    this.scancode = 0,
+    this.extended = false,
+    this.mouseButton = 0,
+    this.x = 0.5,
+    this.y = 0.5,
+    this.size = 52.0,
+  });
+
+  final String id;
+  final String label;
+
+  /// `'key' | 'mouse' | 'dpad'`
+  final String kind;
+  final int scancode;
+  final bool extended;
+  final int mouseButton;
+  final double x;
+  final double y;
+  final double size;
+
+  factory YqKeymapBinding.fromJson(Map<String, dynamic> json) {
+    return YqKeymapBinding(
+      id: _asString(json['id'], fallback: _asString(json['label'])),
+      label: _asString(json['label']),
+      kind: _asString(json['kind'], fallback: 'key'),
+      scancode: _asInt(json['scancode']),
+      extended: _asBool(json['extended']),
+      mouseButton: _asInt(json['mouseButton']),
+      x: _asDouble(json['x'], fallback: 0.5).clamp(0.05, 0.95),
+      y: _asDouble(json['y'], fallback: 0.5).clamp(0.08, 0.92),
+      size: _asDouble(json['size'], fallback: 52.0).clamp(36.0, 120.0),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'label': label,
+    'kind': kind,
+    'scancode': scancode,
+    'extended': extended,
+    'mouseButton': mouseButton,
+    'x': x,
+    'y': y,
+    'size': size,
+  };
+
+  YqKeymapBinding copyWith({
+    String? label,
+    String? kind,
+    int? scancode,
+    bool? extended,
+    int? mouseButton,
+    double? x,
+    double? y,
+    double? size,
+  }) {
+    return YqKeymapBinding(
+      id: id,
+      label: label ?? this.label,
+      kind: kind ?? this.kind,
+      scancode: scancode ?? this.scancode,
+      extended: extended ?? this.extended,
+      mouseButton: mouseButton ?? this.mouseButton,
+      x: x ?? this.x,
+      y: y ?? this.y,
+      size: size ?? this.size,
+    );
+  }
+}
+
+class YqKeymapPreset {
+  const YqKeymapPreset({
+    required this.id,
+    required this.name,
+    this.category = '自定义',
+    this.builtin = false,
+    this.bindings = const [],
+  });
+
+  final String id;
+  final String name;
+  final String category;
+  final bool builtin;
+  final List<YqKeymapBinding> bindings;
+
+  factory YqKeymapPreset.fromJson(Map<String, dynamic> json) {
+    final rawBindings = _asList(json['bindings']).isNotEmpty
+        ? _asList(json['bindings'])
+        : _asList(json['items']);
+    return YqKeymapPreset(
+      id: _asString(json['id']),
+      name: _asString(json['name']),
+      category: _asString(json['category'], fallback: '自定义'),
+      builtin: _asBool(json['builtin'] ?? json['isBuiltin']),
+      bindings: rawBindings
+          .map((e) => YqKeymapBinding.fromJson(_asMap(e)))
+          .toList(growable: false),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'name': name,
+    'category': category,
+    'builtin': builtin,
+    'bindings': bindings.map((b) => b.toJson()).toList(growable: false),
+  };
+
+  YqKeymapPreset copyWith({
+    String? name,
+    String? category,
+    bool? builtin,
+    List<YqKeymapBinding>? bindings,
+  }) {
+    return YqKeymapPreset(
+      id: id,
+      name: name ?? this.name,
+      category: category ?? this.category,
+      builtin: builtin ?? this.builtin,
+      bindings: bindings ?? this.bindings,
+    );
+  }
+
+  static List<YqKeymapPreset> builtinDefaults() => const [
+    YqKeymapPreset(
+      id: 'builtin-fps',
+      name: 'FPS 射击',
+      category: '射击',
+      builtin: true,
+      bindings: [
+        YqKeymapBinding(id: 'fps-wasd', label: 'WASD', kind: 'dpad', x: 0.16, y: 0.68, size: 108),
+        YqKeymapBinding(id: 'fps-shift', label: 'Shift 冲刺', scancode: 0x2A, x: 0.14, y: 0.42),
+        YqKeymapBinding(id: 'fps-r', label: 'R 换弹', scancode: 0x13, x: 0.72, y: 0.46),
+        YqKeymapBinding(id: 'fps-space', label: '空格 跳跃', scancode: 0x39, x: 0.84, y: 0.74),
+        YqKeymapBinding(id: 'fps-fire', label: '左键 开火', kind: 'mouse', mouseButton: 1, x: 0.84, y: 0.56, size: 64),
+        YqKeymapBinding(id: 'fps-aim', label: '右键 开镜', kind: 'mouse', mouseButton: 2, x: 0.72, y: 0.64),
+      ],
+    ),
+    YqKeymapPreset(
+      id: 'builtin-moba',
+      name: 'MOBA 轮盘',
+      category: 'MOBA',
+      builtin: true,
+      bindings: [
+        YqKeymapBinding(id: 'moba-wasd', label: '移动', kind: 'dpad', x: 0.16, y: 0.70, size: 108),
+        YqKeymapBinding(id: 'moba-q', label: 'Q 技能', scancode: 0x10, x: 0.66, y: 0.72),
+        YqKeymapBinding(id: 'moba-w', label: 'W 技能', scancode: 0x11, x: 0.74, y: 0.58),
+        YqKeymapBinding(id: 'moba-e', label: 'E 技能', scancode: 0x12, x: 0.85, y: 0.50),
+        YqKeymapBinding(id: 'moba-r', label: 'R 大招', scancode: 0x13, x: 0.86, y: 0.70, size: 60),
+        YqKeymapBinding(id: 'moba-b', label: 'B 回城', scancode: 0x30, x: 0.55, y: 0.78),
+      ],
+    ),
+    YqKeymapPreset(
+      id: 'builtin-office',
+      name: '办公效率',
+      category: '效率',
+      builtin: true,
+      bindings: [
+        YqKeymapBinding(id: 'off-esc', label: 'Esc', scancode: 0x01, x: 0.14, y: 0.28),
+        YqKeymapBinding(id: 'off-tab', label: 'Tab', scancode: 0x0F, x: 0.14, y: 0.44),
+        YqKeymapBinding(id: 'off-ctrl', label: 'Ctrl', scancode: 0x1D, x: 0.14, y: 0.60),
+        YqKeymapBinding(id: 'off-enter', label: 'Enter', scancode: 0x1C, x: 0.85, y: 0.62),
+        YqKeymapBinding(id: 'off-pgup', label: 'PgUp', scancode: 0x49, extended: true, x: 0.85, y: 0.34),
+        YqKeymapBinding(id: 'off-pgdn', label: 'PgDn', scancode: 0x51, extended: true, x: 0.85, y: 0.48),
+      ],
+    ),
+  ];
+}
+
+class YqMacroStep {
+  const YqMacroStep({
+    required this.scancode,
+    this.extended = false,
+    required this.down,
+    this.delayMs = 20,
+    this.label = '',
+  });
+
+  final int scancode;
+  final bool extended;
+  final bool down;
+  final int delayMs;
+  final String label;
+
+  factory YqMacroStep.fromJson(Map<String, dynamic> json) {
+    return YqMacroStep(
+      scancode: _asInt(json['scancode']),
+      extended: _asBool(json['extended']),
+      down: _asBool(json['down'], fallback: true),
+      delayMs: _asInt(json['delayMs'], fallback: 20),
+      label: _asString(json['label']),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'scancode': scancode,
+    'extended': extended,
+    'down': down,
+    'delayMs': delayMs,
+    'label': label,
+  };
+}
+
+class YqShortcutMacro {
+  const YqShortcutMacro({
+    required this.id,
+    required this.name,
+    this.steps = const [],
+  });
+
+  final String id;
+  final String name;
+  final List<YqMacroStep> steps;
+
+  factory YqShortcutMacro.fromJson(Map<String, dynamic> json) {
+    return YqShortcutMacro(
+      id: _asString(json['id']),
+      name: _asString(json['name']),
+      steps: _asList(json['steps'])
+          .map((e) => YqMacroStep.fromJson(_asMap(e)))
+          .toList(growable: false),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'name': name,
+    'steps': steps.map((s) => s.toJson()).toList(growable: false),
+  };
+
+  YqShortcutMacro copyWith({String? name, List<YqMacroStep>? steps}) {
+    return YqShortcutMacro(
+      id: id,
+      name: name ?? this.name,
+      steps: steps ?? this.steps,
+    );
+  }
+}
+
 enum YqTerminalPhase { closed, opening, open, exited, error }
 
 enum YqServicePhase {
@@ -736,6 +1106,14 @@ class YqSessionState {
     this.terminal = const YqTerminalState(),
     this.displays = const [],
     this.pinAlert,
+    this.colorMode = YqColorMode.yuv420,
+    this.colorSupported = false,
+    this.targetFps = 0,
+    this.highFpsSupported = false,
+    this.gamepadEnabled = false,
+    this.gamepadSupported = false,
+    this.gamepadBackend = '',
+    this.portForwardSupported = false,
   });
 
   final YqSessionPhase phase;
@@ -770,6 +1148,14 @@ class YqSessionState {
   final YqTerminalState terminal;
   final List<YqDisplayInfo> displays;
   final YqPinAlert? pinAlert;
+  final YqColorMode colorMode;
+  final bool colorSupported;
+  final int targetFps;
+  final bool highFpsSupported;
+  final bool gamepadEnabled;
+  final bool gamepadSupported;
+  final String gamepadBackend;
+  final bool portForwardSupported;
 
   bool get isActive => phase != YqSessionPhase.idle;
 
@@ -815,6 +1201,14 @@ class YqSessionState {
       pinAlert: json['pinAlert'] is Map<String, dynamic>
           ? YqPinAlert.fromJson(json['pinAlert'] as Map<String, dynamic>)
           : null,
+      colorMode: YqColorMode.fromWire(json['colorMode']),
+      colorSupported: _asBool(json['colorSupported']),
+      targetFps: _asInt(json['targetFps']),
+      highFpsSupported: _asBool(json['highFpsSupported']),
+      gamepadEnabled: _asBool(json['gamepadEnabled']),
+      gamepadSupported: _asBool(json['gamepadSupported']),
+      gamepadBackend: _asString(json['gamepadBackend']),
+      portForwardSupported: _asBool(json['portForwardSupported']),
     );
   }
 
@@ -852,6 +1246,14 @@ class YqSessionState {
     List<YqDisplayInfo>? displays,
     YqPinAlert? pinAlert,
     bool clearPinAlert = false,
+    YqColorMode? colorMode,
+    bool? colorSupported,
+    int? targetFps,
+    bool? highFpsSupported,
+    bool? gamepadEnabled,
+    bool? gamepadSupported,
+    String? gamepadBackend,
+    bool? portForwardSupported,
   }) {
     return YqSessionState(
       phase: phase ?? this.phase,
@@ -886,6 +1288,14 @@ class YqSessionState {
       terminal: terminal ?? this.terminal,
       displays: displays ?? this.displays,
       pinAlert: clearPinAlert ? null : (pinAlert ?? this.pinAlert),
+      colorMode: colorMode ?? this.colorMode,
+      colorSupported: colorSupported ?? this.colorSupported,
+      targetFps: targetFps ?? this.targetFps,
+      highFpsSupported: highFpsSupported ?? this.highFpsSupported,
+      gamepadEnabled: gamepadEnabled ?? this.gamepadEnabled,
+      gamepadSupported: gamepadSupported ?? this.gamepadSupported,
+      gamepadBackend: gamepadBackend ?? this.gamepadBackend,
+      portForwardSupported: portForwardSupported ?? this.portForwardSupported,
     );
   }
 }
@@ -918,6 +1328,10 @@ class YqState {
     this.wolTargets = const [],
     this.prompt,
     this.session = const YqSessionState(),
+    this.portForwards = const [],
+    this.keymapPresets = const [],
+    this.activeKeymapId = '',
+    this.shortcutMacros = const [],
   });
 
   final String deviceName;
@@ -946,6 +1360,10 @@ class YqState {
   final List<YqWolTarget> wolTargets;
   final YqPromptRequest? prompt;
   final YqSessionState session;
+  final List<YqPortForwardRule> portForwards;
+  final List<YqKeymapPreset> keymapPresets;
+  final String activeKeymapId;
+  final List<YqShortcutMacro> shortcutMacros;
 
   String get formattedDeviceId => formatGroupedDeviceId(deviceId);
 
@@ -995,6 +1413,16 @@ class YqState {
           ? YqPromptRequest.fromJson(json['prompt'] as Map<String, dynamic>)
           : null,
       session: YqSessionState.fromJson(_asMap(json['session'])),
+      portForwards: _asList(json['portForwards'])
+          .map((e) => YqPortForwardRule.fromJson(_asMap(e)))
+          .toList(growable: false),
+      keymapPresets: _asList(json['keymapPresets'])
+          .map((e) => YqKeymapPreset.fromJson(_asMap(e)))
+          .toList(growable: false),
+      activeKeymapId: _asString(json['activeKeymapId']),
+      shortcutMacros: _asList(json['shortcutMacros'])
+          .map((e) => YqShortcutMacro.fromJson(_asMap(e)))
+          .toList(growable: false),
     );
   }
 
@@ -1026,6 +1454,10 @@ class YqState {
     YqPromptRequest? prompt,
     bool clearPrompt = false,
     YqSessionState? session,
+    List<YqPortForwardRule>? portForwards,
+    List<YqKeymapPreset>? keymapPresets,
+    String? activeKeymapId,
+    List<YqShortcutMacro>? shortcutMacros,
   }) {
     return YqState(
       deviceName: deviceName ?? this.deviceName,
@@ -1054,6 +1486,10 @@ class YqState {
       wolTargets: wolTargets ?? this.wolTargets,
       prompt: clearPrompt ? null : (prompt ?? this.prompt),
       session: session ?? this.session,
+      portForwards: portForwards ?? this.portForwards,
+      keymapPresets: keymapPresets ?? this.keymapPresets,
+      activeKeymapId: activeKeymapId ?? this.activeKeymapId,
+      shortcutMacros: shortcutMacros ?? this.shortcutMacros,
     );
   }
 }

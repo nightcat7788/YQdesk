@@ -96,9 +96,6 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
   @override
   void dispose() {
     _copiedTimer?.cancel();
-    if (_inputFocusNode.hasFocus) {
-      widget.onTextInputFocusChanged?.call(false);
-    }
     _inputFocusNode.removeListener(_handleFocusChange);
     _inputFocusNode.dispose();
     _inputController.dispose();

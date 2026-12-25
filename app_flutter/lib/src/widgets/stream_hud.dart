@@ -15,14 +15,24 @@ class YqStreamHud extends StatefulWidget {
     required this.isFileDrawerOpen,
     this.isTerminalDrawerOpen = false,
     this.isKeybarOpen = false,
+    this.isGamepadOpen = false,
+    this.isKeymapOpen = false,
+    this.isPortForwardDrawerOpen = false,
+    this.activePortForwardCount = 0,
     required this.onSelectDisplay,
     required this.onSelectQualityTier,
+    this.onSelectColorMode,
+    this.onSelectTargetFps,
     required this.onTogglePrivacyMode,
     required this.onToggleFileDrawer,
     this.onToggleTerminalDrawer,
     this.onToggleTouchMode,
     this.onToggleVirtualKeybar,
     this.onToggleMacKeySwap,
+    this.onToggleGamepadOverlay,
+    this.onToggleKeymapOverlay,
+    this.onOpenMacroRecorder,
+    this.onTogglePortForwardDrawer,
     this.onOpenWolModal,
     required this.onToggleAudio,
     required this.onToggleRemoteMute,
@@ -40,14 +50,24 @@ class YqStreamHud extends StatefulWidget {
   final bool isFileDrawerOpen;
   final bool isTerminalDrawerOpen;
   final bool isKeybarOpen;
+  final bool isGamepadOpen;
+  final bool isKeymapOpen;
+  final bool isPortForwardDrawerOpen;
+  final int activePortForwardCount;
   final ValueChanged<Object> onSelectDisplay;
   final ValueChanged<YqQualityTier> onSelectQualityTier;
+  final ValueChanged<YqColorMode>? onSelectColorMode;
+  final ValueChanged<int>? onSelectTargetFps;
   final ValueChanged<bool> onTogglePrivacyMode;
   final VoidCallback onToggleFileDrawer;
   final VoidCallback? onToggleTerminalDrawer;
   final ValueChanged<YqTouchMode>? onToggleTouchMode;
   final VoidCallback? onToggleVirtualKeybar;
   final ValueChanged<bool>? onToggleMacKeySwap;
+  final VoidCallback? onToggleGamepadOverlay;
+  final VoidCallback? onToggleKeymapOverlay;
+  final VoidCallback? onOpenMacroRecorder;
+  final VoidCallback? onTogglePortForwardDrawer;
   final VoidCallback? onOpenWolModal;
   final ValueChanged<bool> onToggleAudio;
   final ValueChanged<bool> onToggleRemoteMute;
@@ -96,9 +116,6 @@ class _YqStreamHudState extends State<YqStreamHud> {
   @override
   void dispose() {
     _idleTimer?.cancel();
-    if (_textFocusNode.hasFocus) {
-      widget.onTextInputFocusChanged(false);
-    }
     _textFocusNode.removeListener(_handleTextFocus);
     _textFocusNode.dispose();
     _textController.dispose();
@@ -125,9 +142,12 @@ class _YqStreamHudState extends State<YqStreamHud> {
 
   double _estimatedBallWidth(YqSessionState session) {
     var w = 104.0;
+    if (session.colorMode == YqColorMode.yuv444) w += 38.0;
+    if (session.targetFps >= 120) w += 36.0;
     if (session.privacyMode) w += 22.0;
     if (session.fileTransfer.activeTransferCount > 0) w += 26.0;
     if (session.relativeMouse) w += 20.0;
+    if (session.gamepadEnabled) w += 20.0;
     return w;
   }
 
@@ -221,18 +241,22 @@ class _YqStreamHudState extends State<YqStreamHud> {
 
           final maxAllowedW = math.max(0.0, viewport.width - _edgeMargin * 2);
           final panelW = math.min(540.0, maxAllowedW);
-          final basePanelH = panelW < 420.0 ? 550.0 : 440.0;
+          final basePanelH = panelW < 420.0 ? 640.0 : 520.0;
           final estimatedPanelH =
               basePanelH +
               (_showTextBar ? 56.0 : 0.0) +
               (_showShortcutsBar ? 54.0 : 0.0);
+          final clampedEstH = math.min(
+            estimatedPanelH,
+            math.max(120.0, viewport.height - _edgeMargin * 2),
+          );
           final maxPanelLeft = math.max(
             _edgeMargin,
             viewport.width - panelW - _edgeMargin,
           );
           final maxPanelTop = math.max(
             _edgeMargin,
-            viewport.height - estimatedPanelH - _edgeMargin,
+            viewport.height - clampedEstH - _edgeMargin,
           );
           final panelLeft = (currentBall.dx + ballW / 2.0 - panelW / 2.0).clamp(
             _edgeMargin,
@@ -390,6 +414,58 @@ class _YqStreamHudState extends State<YqStreamHud> {
                       fontFeatures: [FontFeature.tabularFigures()],
                     ),
                   ),
+                  if (session.colorMode == YqColorMode.yuv444) ...[
+                    const SizedBox(width: 6),
+                    Container(
+                      key: const Key('hud_ball_color_badge'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 5,
+                        vertical: 1,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0x3338BDF8),
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
+                          color: const Color(0xAA38BDF8),
+                          width: 0.9,
+                        ),
+                      ),
+                      child: const Text(
+                        '4:4:4',
+                        style: TextStyle(
+                          color: Color(0xFFBAE6FD),
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                  ],
+                  if (session.targetFps >= 120) ...[
+                    const SizedBox(width: 5),
+                    Container(
+                      key: const Key('hud_ball_fps_badge'),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 5,
+                        vertical: 1,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0x3322C55E),
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(
+                          color: const Color(0xAA22C55E),
+                          width: 0.9,
+                        ),
+                      ),
+                      child: Text(
+                        '${session.targetFps}Hz',
+                        style: const TextStyle(
+                          color: Color(0xFF86EFAC),
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                  ],
                   if (session.privacyMode) ...[
                     const SizedBox(width: 6),
                     const Tooltip(
@@ -782,6 +858,75 @@ class _YqStreamHudState extends State<YqStreamHud> {
               ),
             ),
           ),
+
+          // Stage 4A Color Mode (4:2:0 / 4:4:4真彩) & Target FPS (60/120/144 Hz)
+          if (widget.onSelectColorMode != null)
+            Tooltip(
+              message: session.readOnly
+                  ? '仅观看模式下不可切换色彩采样'
+                  : (session.colorSupported
+                        ? '切换 YUV 4:2:0 与 4:4:4 真彩无损文字模式'
+                        : '远端暂不支持 4:4:4 真彩模式'),
+              child: Container(
+                key: const Key('hud_color_mode_switcher'),
+                padding: const EdgeInsets.all(2),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF0C1322),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: const Color(0xFF26354F)),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: YqColorMode.values
+                      .map(
+                        (mode) => _QualityTierPill(
+                          key: Key('hud_color_${mode.wireValue}'),
+                          label: mode.label,
+                          selected: session.colorMode == mode,
+                          enabled:
+                              !session.readOnly && session.colorSupported,
+                          onTap: () => widget.onSelectColorMode!(mode),
+                        ),
+                      )
+                      .toList(growable: false),
+                ),
+              ),
+            ),
+
+          if (widget.onSelectTargetFps != null)
+            Tooltip(
+              message: session.readOnly
+                  ? '仅观看模式下不可切换目标帧率'
+                  : (session.highFpsSupported
+                        ? '设置远控目标刷新率档位'
+                        : '远端暂不支持高刷帧率档位'),
+              child: Container(
+                key: const Key('hud_fps_switcher'),
+                padding: const EdgeInsets.all(2),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF0C1322),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: const Color(0xFF26354F)),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [60, 120, 144]
+                      .map(
+                        (fps) => _QualityTierPill(
+                          key: Key('hud_fps_$fps'),
+                          label: '${fps}Hz',
+                          selected:
+                              session.targetFps == fps ||
+                              (session.targetFps == 0 && fps == 60),
+                          enabled:
+                              !session.readOnly && session.highFpsSupported,
+                          onTap: () => widget.onSelectTargetFps!(fps),
+                        ),
+                      )
+                      .toList(growable: false),
+                ),
+              ),
+            ),
         ],
       ),
     );
@@ -942,6 +1087,67 @@ class _YqStreamHudState extends State<YqStreamHud> {
         onTap: (session.readOnly || widget.onToggleMacKeySwap == null)
             ? null
             : () => widget.onToggleMacKeySwap!(!session.macKeySwap),
+      ),
+      _ActionTile(
+        key: const Key('hud_action_gamepad'),
+        icon: Icons.gamepad_rounded,
+        label: 'XInput 手柄',
+        active: widget.isGamepadOpen || session.gamepadEnabled,
+        activeAccent: const Color(0xFF22C55E),
+        tooltip: session.readOnly
+            ? '仅观看模式下不可使用手柄透传'
+            : (!session.gamepadSupported ? '远端暂不支持 XInput 手柄' : '打开虚拟 Xbox 手柄浮层与透传控制'),
+        onTap:
+            (session.readOnly ||
+                !session.gamepadSupported ||
+                widget.onToggleGamepadOverlay == null)
+            ? null
+            : widget.onToggleGamepadOverlay,
+      ),
+      _ActionTile(
+        key: const Key('hud_action_keymap'),
+        icon: Icons.grid_view_rounded,
+        label: '云键位',
+        active: widget.isKeymapOpen,
+        activeAccent: const Color(0xFF38BDF8),
+        tooltip: session.readOnly
+            ? '仅观看模式下不可使用云键位映射'
+            : '开启 FPS / MOBA / 办公云端键位映射浮层',
+        onTap: (session.readOnly || widget.onToggleKeymapOverlay == null)
+            ? null
+            : widget.onToggleKeymapOverlay,
+      ),
+      _ActionTile(
+        key: const Key('hud_action_macro'),
+        icon: Icons.fiber_smart_record_rounded,
+        label: '快捷键录制',
+        active: false,
+        activeAccent: const Color(0xFFF43F5E),
+        tooltip: session.readOnly
+            ? '仅观看模式下不可录制或执行快捷键宏'
+            : '录制、管理并一键回放多键组合宏',
+        onTap: (session.readOnly || widget.onOpenMacroRecorder == null)
+            ? null
+            : widget.onOpenMacroRecorder,
+      ),
+      _ActionTile(
+        key: const Key('hud_action_port_forward'),
+        icon: Icons.lan_rounded,
+        label: '端口映射',
+        active: widget.isPortForwardDrawerOpen,
+        activeAccent: const Color(0xFF0EA5E9),
+        badgeCount: widget.activePortForwardCount,
+        tooltip: session.readOnly
+            ? '仅观看模式下不可管理端口映射隧道'
+            : (!session.portForwardSupported
+                  ? '远端暂不支持端口映射协议'
+                  : '打开 TCP-over-QUIC 端口映射抽屉'),
+        onTap:
+            (session.readOnly ||
+                !session.portForwardSupported ||
+                widget.onTogglePortForwardDrawer == null)
+            ? null
+            : widget.onTogglePortForwardDrawer,
       ),
       _ActionTile(
         key: const Key('hud_action_wol'),
@@ -1146,6 +1352,11 @@ class _NetworkDetailsCard extends StatelessWidget {
                   value: session.rttMs > 0 ? '${session.rttMs} ms' : '--',
                 ),
                 _MetricPair(label: '画质', value: session.qualityTier.label),
+                _MetricPair(label: '色彩', value: session.colorMode.label),
+                _MetricPair(
+                  label: '目标帧率',
+                  value: '${session.targetFps > 0 ? session.targetFps : 60} Hz',
+                ),
                 _MetricPair(label: '分辨率', value: res),
               ],
             ),
