@@ -551,6 +551,8 @@ class YqFfiBridge extends ChangeNotifier {
   String? mockLastConnectCode;
   @visibleForTesting
   bool mockLastConnectHeadless = false;
+  @visibleForTesting
+  bool mockLastConnectHeadlessFiles = false;
 
   Future<void> unlockCursor() {
     _cursorLockedSynced = false;
@@ -582,6 +584,8 @@ class YqFfiBridge extends ChangeNotifier {
         session.isActive &&
         session.phase == YqSessionPhase.connected &&
         session.relativeMouse &&
+        !session.headlessTerminal &&
+        !session.headlessFiles &&
         !session.readOnly;
     if (!shouldLock && (_cursorLockedSynced || forceUnlock)) {
       _cursorLockedSynced = false;
@@ -843,12 +847,14 @@ class YqFfiBridge extends ChangeNotifier {
     required String code,
     required String permission,
     bool headlessTerminal = false,
+    bool headlessFiles = false,
   }) => dispatch({
     'op': 'connect',
     'target': target,
     'code': code,
-    'permission': permission,
+    'permission': (headlessTerminal || headlessFiles) ? 'control' : permission,
     'headlessTerminal': headlessTerminal,
+    'headlessFiles': headlessFiles,
   });
 
   YqCommandResult setVideoPaused(bool paused) =>
@@ -1639,14 +1645,21 @@ class YqFfiBridge extends ChangeNotifier {
       case 'connect':
         final target = (cmd['target'] ?? '').toString().trim();
         final code = (cmd['code'] ?? '').toString().trim();
-        final permission = (cmd['permission'] ?? 'control').toString();
         final headlessTerminal = cmd['headlessTerminal'] == true;
+        final headlessFiles = cmd['headlessFiles'] == true && !headlessTerminal;
+        final permission = (headlessTerminal || headlessFiles)
+            ? 'control'
+            : (cmd['permission'] ?? 'control').toString();
         if (target.isEmpty) {
           _state = _state.copyWith(assistHint: '请输入伙伴设备 ID 或分享票据');
           return const YqCommandResult(ok: false, message: '目标不能为空');
         }
         String peerLabel = target;
-        String sessionNotice = headlessTerminal ? '已进入轻量免桌面终端模式' : '离线演示会话';
+        String sessionNotice = headlessTerminal
+            ? '已进入轻量免桌面终端模式'
+            : headlessFiles
+            ? '已进入免画面后台文件管理模式'
+            : '离线演示会话';
         int rttMs = 14;
         if (target.startsWith('lan:')) {
           YqLanDeviceItem? matchedLan;
@@ -1684,12 +1697,15 @@ class YqFfiBridge extends ChangeNotifier {
               : (matchedDevice?.lanAddr ?? '');
           sessionNotice = headlessTerminal
               ? '局域网免桌面终端已直连'
+              : headlessFiles
+              ? '局域网免画面后台文件已直连'
               : (addr.isNotEmpty ? '局域网直连已建立 ($addr)' : '局域网直连已建立');
           rttMs = 2;
         }
         mockLastConnectTarget = target;
         mockLastConnectCode = code;
         mockLastConnectHeadless = headlessTerminal;
+        mockLastConnectHeadlessFiles = headlessFiles;
         final isReadOnly = permission == 'view';
         final terminalState = headlessTerminal
             ? (isReadOnly
@@ -1733,6 +1749,7 @@ class YqFfiBridge extends ChangeNotifier {
             privacySupported: !isReadOnly,
             fileSupported: !isReadOnly,
             headlessTerminal: headlessTerminal,
+            headlessFiles: headlessFiles,
             touchMode: YqTouchMode.pointer,
             macKeySwap: false,
             terminalSupported: !isReadOnly,
@@ -1905,10 +1922,17 @@ class YqFfiBridge extends ChangeNotifier {
 
       case 'set_video_paused':
         final paused = cmd['paused'] == true;
+        final keepHeadlessFiles = paused && _state.session.headlessFiles;
+        final nextHeadlessTerminal = paused && !keepHeadlessFiles;
         _state = _state.copyWith(
           session: _state.session.copyWith(
-            headlessTerminal: paused,
-            notice: paused ? '已暂停视频流（免桌面终端）' : '已开启远程桌面视频流',
+            headlessTerminal: nextHeadlessTerminal,
+            headlessFiles: keepHeadlessFiles,
+            notice: paused
+                ? (keepHeadlessFiles
+                      ? '已暂停视频流（免画面后台文件）'
+                      : '已暂停视频流（免桌面终端）')
+                : '已开启远程桌面视频流',
           ),
         );
         return const YqCommandResult(ok: true);
@@ -2224,20 +2248,36 @@ class YqFfiBridge extends ChangeNotifier {
         final added = <YqTransferItem>[];
         for (var i = 0; i < paths.length; i++) {
           final p = paths[i];
-          final name = p.split(RegExp(r'[\\/]')).last;
+          final trimmed = p.replaceAll(RegExp(r'[\\/]+$'), '');
+          final name = trimmed.split(RegExp(r'[\\/]')).last;
+          final isFolder = _isMockFolderPath(p, ft);
           added.add(
-            YqTransferItem(
-              id: 'mock-send-${ft.transfers.length + i + 1}',
-              name: name.isNotEmpty ? name : p,
-              direction: YqTransferDirection.send,
-              state: YqTransferState.transferring,
-              stateLabel: '传输中',
-              size: 1024 * 1024,
-              doneBytes: 512 * 1024,
-              progress: 0.5,
-              localPath: p,
-              canCancel: true,
-            ),
+            isFolder
+                ? YqTransferItem(
+                    id: 'mock-send-${ft.transfers.length + i + 1}',
+                    name: name.isNotEmpty ? name : p,
+                    direction: YqTransferDirection.send,
+                    state: YqTransferState.done,
+                    stateLabel: '文件夹已发送',
+                    size: 4096 * 1024,
+                    doneBytes: 4096 * 1024,
+                    progress: 1.0,
+                    localPath: p,
+                    canCancel: false,
+                    canOpenFolder: true,
+                  )
+                : YqTransferItem(
+                    id: 'mock-send-${ft.transfers.length + i + 1}',
+                    name: name.isNotEmpty ? name : p,
+                    direction: YqTransferDirection.send,
+                    state: YqTransferState.transferring,
+                    stateLabel: '传输中',
+                    size: 1024 * 1024,
+                    doneBytes: 512 * 1024,
+                    progress: 0.5,
+                    localPath: p,
+                    canCancel: true,
+                  ),
           );
         }
         final mountClipboard = cmd['mountClipboard'] == true;
@@ -2284,20 +2324,38 @@ class YqFfiBridge extends ChangeNotifier {
         final added = <YqTransferItem>[];
         for (var i = 0; i < paths.length; i++) {
           final p = paths[i];
-          final name = p.split(RegExp(r'[\\/]')).last;
+          final trimmed = p.replaceAll(RegExp(r'[\\/]+$'), '');
+          final name = trimmed.split(RegExp(r'[\\/]')).last;
+          final isFolder = _isMockFolderPath(p, ft);
           added.add(
-            YqTransferItem(
-              id: 'mock-recv-${ft.transfers.length + i + 1}',
-              name: name.isNotEmpty ? name : p,
-              direction: YqTransferDirection.recv,
-              state: YqTransferState.transferring,
-              stateLabel: '传输中',
-              size: 2048 * 1024,
-              doneBytes: 512 * 1024,
-              progress: 0.25,
-              localPath: ft.receiveDir,
-              canCancel: true,
-            ),
+            isFolder
+                ? YqTransferItem(
+                    id: 'mock-recv-${ft.transfers.length + i + 1}',
+                    name: name.isNotEmpty ? name : p,
+                    direction: YqTransferDirection.recv,
+                    state: YqTransferState.done,
+                    stateLabel: '文件夹已接收',
+                    size: 4096 * 1024,
+                    doneBytes: 4096 * 1024,
+                    progress: 1.0,
+                    localPath: ft.receiveDir.isNotEmpty && name.isNotEmpty
+                        ? '${ft.receiveDir}\\$name'
+                        : ft.receiveDir,
+                    canCancel: false,
+                    canOpenFolder: true,
+                  )
+                : YqTransferItem(
+                    id: 'mock-recv-${ft.transfers.length + i + 1}',
+                    name: name.isNotEmpty ? name : p,
+                    direction: YqTransferDirection.recv,
+                    state: YqTransferState.transferring,
+                    stateLabel: '传输中',
+                    size: 2048 * 1024,
+                    doneBytes: 512 * 1024,
+                    progress: 0.25,
+                    localPath: ft.receiveDir,
+                    canCancel: true,
+                  ),
           );
         }
         _state = _state.copyWith(
@@ -3013,6 +3071,21 @@ class YqFfiBridge extends ChangeNotifier {
       }
     }
     return List<YqDeviceItem>.unmodifiable(result);
+  }
+
+  static bool _isMockFolderPath(String p, YqFileTransferState ft) {
+    final trimmed = p.replaceAll(RegExp(r'[\\/]+$'), '');
+    if (ft.localEntries.any((e) => e.path == trimmed && e.isDir) ||
+        ft.remoteEntries.any((e) => e.path == trimmed && e.isDir)) {
+      return true;
+    }
+    if (ft.localEntries.any((e) => e.path == trimmed && !e.isDir) ||
+        ft.remoteEntries.any((e) => e.path == trimmed && !e.isDir)) {
+      return false;
+    }
+    if (p.endsWith(r'\') || p.endsWith('/')) return true;
+    final name = trimmed.split(RegExp(r'[\\/]')).last;
+    return name.isNotEmpty && !name.contains('.');
   }
 
   static String _mockParentDir(String path) {

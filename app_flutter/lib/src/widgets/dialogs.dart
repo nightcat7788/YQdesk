@@ -1121,6 +1121,7 @@ class YqPasswordConnectDialog extends StatefulWidget {
     required this.onConnect,
     this.lanMode = false,
     this.headlessTerminal = false,
+    this.headlessFiles = false,
     this.onDirectConnect,
   });
 
@@ -1128,6 +1129,7 @@ class YqPasswordConnectDialog extends StatefulWidget {
   final YqCommandResult Function(String code, String permission) onConnect;
   final bool lanMode;
   final bool headlessTerminal;
+  final bool headlessFiles;
   final VoidCallback? onDirectConnect;
 
   @override
@@ -1159,9 +1161,10 @@ class _YqPasswordConnectDialogState extends State<YqPasswordConnectDialog> {
       setState(() => _errorMessage = '请输入远端设备的固定访问密码或临时验证码');
       return;
     }
+    final forceControl = widget.headlessTerminal || widget.headlessFiles;
     final res = widget.onConnect(
       code,
-      widget.headlessTerminal ? 'control' : _permission,
+      forceControl ? 'control' : _permission,
     );
     if (res.ok) {
       Navigator.of(context).pop(res);
@@ -1250,6 +1253,41 @@ class _YqPasswordConnectDialogState extends State<YqPasswordConnectDialog> {
                   ),
                 ),
               ],
+              if (widget.headlessFiles) ...[
+                const SizedBox(height: 10),
+                Container(
+                  key: const Key('password_connect_headless_files_hint'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 7,
+                  ),
+                  decoration: BoxDecoration(
+                    color: p.infoBg,
+                    borderRadius: BorderRadius.circular(9),
+                    border: Border.all(color: p.infoBorder.withAlpha(130)),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.folder_copy_outlined,
+                        size: 15,
+                        color: p.infoFg,
+                      ),
+                      const SizedBox(width: 7),
+                      Expanded(
+                        child: Text(
+                          '验证后直接进入免画面后台文件管理（不采集远端屏幕）',
+                          style: TextStyle(
+                            color: p.infoFg,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
               if (widget.onDirectConnect != null) ...[
                 const SizedBox(height: 12),
                 OutlinedButton.icon(
@@ -1300,7 +1338,7 @@ class _YqPasswordConnectDialogState extends State<YqPasswordConnectDialog> {
                   ),
                 ),
               ),
-              if (!widget.headlessTerminal) ...[
+              if (!widget.headlessTerminal && !widget.headlessFiles) ...[
                 const SizedBox(height: 12),
                 YqSegmentedPills<String>(
                   expand: true,

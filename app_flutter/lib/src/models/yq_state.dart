@@ -1708,6 +1708,7 @@ class YqSessionState {
     this.remoteMuted = false,
     this.relativeMouse = false,
     this.headlessTerminal = false,
+    this.headlessFiles = false,
     this.touchMode = YqTouchMode.pointer,
     this.macKeySwap = false,
     this.terminalSupported = false,
@@ -1753,6 +1754,7 @@ class YqSessionState {
   final bool remoteMuted;
   final bool relativeMouse;
   final bool headlessTerminal;
+  final bool headlessFiles;
   final YqTouchMode touchMode;
   final bool macKeySwap;
   final bool terminalSupported;
@@ -1805,6 +1807,7 @@ class YqSessionState {
       remoteMuted: _asBool(json['remoteMuted']),
       relativeMouse: _asBool(json['relativeMouse']),
       headlessTerminal: _asBool(json['headlessTerminal']),
+      headlessFiles: _asBool(json['headlessFiles']),
       touchMode: YqTouchMode.fromWire(json['touchMode']),
       macKeySwap: _asBool(json['macKeySwap']),
       terminalSupported: _asBool(json['terminalSupported']),
@@ -1858,6 +1861,7 @@ class YqSessionState {
     bool? remoteMuted,
     bool? relativeMouse,
     bool? headlessTerminal,
+    bool? headlessFiles,
     YqTouchMode? touchMode,
     bool? macKeySwap,
     bool? terminalSupported,
@@ -1904,6 +1908,7 @@ class YqSessionState {
       remoteMuted: remoteMuted ?? this.remoteMuted,
       relativeMouse: relativeMouse ?? this.relativeMouse,
       headlessTerminal: headlessTerminal ?? this.headlessTerminal,
+      headlessFiles: headlessFiles ?? this.headlessFiles,
       touchMode: touchMode ?? this.touchMode,
       macKeySwap: macKeySwap ?? this.macKeySwap,
       terminalSupported: terminalSupported ?? this.terminalSupported,
@@ -1954,6 +1959,7 @@ class YqSessionState {
         other.remoteMuted == remoteMuted &&
         other.relativeMouse == relativeMouse &&
         other.headlessTerminal == headlessTerminal &&
+        other.headlessFiles == headlessFiles &&
         other.touchMode == touchMode &&
         other.macKeySwap == macKeySwap &&
         other.terminalSupported == terminalSupported &&
@@ -2001,6 +2007,7 @@ class YqSessionState {
     remoteMuted,
     relativeMouse,
     headlessTerminal,
+    headlessFiles,
     touchMode,
     macKeySwap,
     terminalSupported,

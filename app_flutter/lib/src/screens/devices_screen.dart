@@ -90,6 +90,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
   Future<void> _openPasswordConnectDialog(
     YqDeviceItem device, {
     bool headlessTerminal = false,
+    bool headlessFiles = false,
   }) async {
     final target = device.effectiveTarget;
     final res = await showDialog<YqCommandResult>(
@@ -98,19 +99,25 @@ class _DevicesScreenState extends State<DevicesScreen> {
         device: device,
         lanMode: device.isLan,
         headlessTerminal: headlessTerminal,
+        headlessFiles: headlessFiles,
         onConnect: (code, permission) => widget.bridge.connect(
           target: target,
           code: code,
           permission: permission,
           headlessTerminal: headlessTerminal,
+          headlessFiles: headlessFiles,
         ),
-        onDirectConnect: device.isLan && device.accountBound
+        onDirectConnect:
+            device.isLan &&
+                device.accountBound &&
+                !widget.bridge.state.security.accountRequirePassword
             ? () {
                 final directRes = widget.bridge.connect(
                   target: target,
                   code: '',
                   permission: 'control',
                   headlessTerminal: headlessTerminal,
+                  headlessFiles: headlessFiles,
                 );
                 if (!directRes.ok && directRes.message.isNotEmpty) {
                   _showSnack(directRes.message);
@@ -545,16 +552,21 @@ class _DevicesScreenState extends State<DevicesScreen> {
                                   isSelf: isSelfDevice(device),
                                   isGrid: true,
                                   compact: isCompact,
+                                  requirePassword:
+                                      state.account.requirePassword ||
+                                      state.security.accountRequirePassword,
                                   onConnect:
                                       (
                                         permission, {
                                         bool headlessTerminal = false,
+                                        bool headlessFiles = false,
                                       }) {
                                         final res = widget.bridge.connect(
                                           target: device.effectiveTarget,
                                           code: '',
                                           permission: permission,
                                           headlessTerminal: headlessTerminal,
+                                          headlessFiles: headlessFiles,
                                         );
                                         if (!res.ok && res.message.isNotEmpty) {
                                           _showSnack(res.message);
@@ -569,6 +581,11 @@ class _DevicesScreenState extends State<DevicesScreen> {
                                       _openPasswordConnectDialog(
                                         device,
                                         headlessTerminal: true,
+                                      ),
+                                  onPasswordFilesConnect: () =>
+                                      _openPasswordConnectDialog(
+                                        device,
+                                        headlessFiles: true,
                                       ),
                                   onCopyId: () => _copyDeviceId(device.id),
                                   onUnbindDevice: isSelfDevice(device)
@@ -593,16 +610,21 @@ class _DevicesScreenState extends State<DevicesScreen> {
                               isSelf: isSelfDevice(device),
                               isGrid: false,
                               compact: isCompact,
+                              requirePassword:
+                                  state.account.requirePassword ||
+                                  state.security.accountRequirePassword,
                               onConnect:
                                   (
                                     permission, {
                                     bool headlessTerminal = false,
+                                    bool headlessFiles = false,
                                   }) {
                                     final res = widget.bridge.connect(
                                       target: device.effectiveTarget,
                                       code: '',
                                       permission: permission,
                                       headlessTerminal: headlessTerminal,
+                                      headlessFiles: headlessFiles,
                                     );
                                     if (!res.ok && res.message.isNotEmpty) {
                                       _showSnack(res.message);
@@ -617,6 +639,11 @@ class _DevicesScreenState extends State<DevicesScreen> {
                                   _openPasswordConnectDialog(
                                     device,
                                     headlessTerminal: true,
+                                  ),
+                              onPasswordFilesConnect: () =>
+                                  _openPasswordConnectDialog(
+                                    device,
+                                    headlessFiles: true,
                                   ),
                               onCopyId: () => _copyDeviceId(device.id),
                               onUnbindDevice: isSelfDevice(device)
@@ -1044,6 +1071,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
 }
 
 enum _DeviceCardMenuAction {
+  headlessFiles,
   viewOnly,
   passwordConnect,
   bindMac,
@@ -1058,12 +1086,14 @@ class _DeviceWallCard extends StatelessWidget {
     this.isSelf = false,
     required this.isGrid,
     this.compact = false,
+    this.requirePassword = false,
     required this.onConnect,
     required this.onBindMac,
     required this.onWake,
     required this.onRename,
     required this.onPasswordConnect,
     required this.onPasswordTerminalConnect,
+    required this.onPasswordFilesConnect,
     required this.onCopyId,
     required this.onUnbindDevice,
   });
@@ -1072,12 +1102,19 @@ class _DeviceWallCard extends StatelessWidget {
   final bool isSelf;
   final bool isGrid;
   final bool compact;
-  final void Function(String permission, {bool headlessTerminal}) onConnect;
+  final bool requirePassword;
+  final void Function(
+    String permission, {
+    bool headlessTerminal,
+    bool headlessFiles,
+  })
+  onConnect;
   final VoidCallback onBindMac;
   final VoidCallback onWake;
   final VoidCallback onRename;
   final VoidCallback onPasswordConnect;
   final VoidCallback onPasswordTerminalConnect;
+  final VoidCallback onPasswordFilesConnect;
   final VoidCallback onCopyId;
   final VoidCallback onUnbindDevice;
 
@@ -1144,6 +1181,12 @@ class _DeviceWallCard extends StatelessWidget {
       ),
       onSelected: (action) {
         switch (action) {
+          case _DeviceCardMenuAction.headlessFiles:
+            if ((device.isLan && !device.accountBound) || requirePassword) {
+              onPasswordFilesConnect();
+            } else {
+              onConnect('control', headlessFiles: true);
+            }
           case _DeviceCardMenuAction.viewOnly:
             if (device.isLan && !device.accountBound) {
               onPasswordConnect();
@@ -1164,6 +1207,15 @@ class _DeviceWallCard extends StatelessWidget {
       },
       itemBuilder: (context) => [
         if (!isSelf && device.online) ...[
+          PopupMenuItem<_DeviceCardMenuAction>(
+            key: Key('device_menu_headless_files_${device.id}'),
+            value: _DeviceCardMenuAction.headlessFiles,
+            child: _buildMenuRow(
+              Icons.folder_copy_outlined,
+              '后台文件',
+              p.textPrimary,
+            ),
+          ),
           PopupMenuItem<_DeviceCardMenuAction>(
             value: _DeviceCardMenuAction.viewOnly,
             child: _buildMenuRow(

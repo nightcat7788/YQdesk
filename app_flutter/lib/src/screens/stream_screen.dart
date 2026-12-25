@@ -174,7 +174,7 @@ class _StreamScreenState extends State<StreamScreen>
       _showToast(
         '已添加 ${paths.length} 个文件到发送队列，完成后可在远端直接 Ctrl+V 粘贴',
         isWarning: false,
-        offerOpenFiles: true,
+        offerOpenFiles: !session.headlessFiles,
       );
     } else {
       _showToast(
@@ -319,6 +319,7 @@ class _StreamScreenState extends State<StreamScreen>
     return session.phase == YqSessionPhase.connected &&
         !session.readOnly &&
         !session.headlessTerminal &&
+        !session.headlessFiles &&
         !session.relativeMouse &&
         !_hudTextFocused &&
         !_hasAnyTextOverlayOpen;
@@ -839,6 +840,49 @@ class _StreamScreenState extends State<StreamScreen>
               onOpenWolModal: session.readOnly
                   ? null
                   : () => unawaited(_openSessionWolModal()),
+              onSwitchToDesktop: () {
+                final res = widget.bridge.setVideoPaused(false);
+                if (!res.ok && res.message.isNotEmpty) {
+                  _showToast(res.message, isWarning: true);
+                } else {
+                  unawaited(_ensureTexture());
+                }
+              },
+              onRequestDisconnect: _confirmDisconnect,
+            ),
+            if (session.phase == YqSessionPhase.reconnecting)
+              _buildReconnectingOverlay(session),
+            if (session.clipboardSync.isVisible)
+              _buildClipboardSyncCapsule(session),
+            if (_toastMessage != null) _buildToastBanner(),
+          ],
+        ),
+      );
+    }
+
+    if (session.headlessFiles &&
+        (session.phase == YqSessionPhase.connected ||
+            session.phase == YqSessionPhase.reconnecting)) {
+      return Scaffold(
+        backgroundColor: const Color(0xFF070C18),
+        body: Stack(
+          fit: StackFit.expand,
+          children: [
+            YqFileTransferDrawer(
+              fullScreen: true,
+              session: session,
+              onClose: () {},
+              onPickAndSendFiles: () => unawaited(_pickAndSendFiles()),
+              onOpenLocation: widget.bridge.fileOpenLocation,
+              onBrowseLocal: widget.bridge.fileBrowseLocal,
+              onBackLocal: widget.bridge.fileBackLocal,
+              onBrowseRemote: widget.bridge.fileBrowseRemote,
+              onBackRemote: widget.bridge.fileBackRemote,
+              onMkdirRemote: widget.bridge.fileMkdirRemote,
+              onSendFiles: widget.bridge.fileSend,
+              onPullFiles: widget.bridge.filePull,
+              onCancelTransfer: widget.bridge.fileCancel,
+              onTextInputFocusChanged: _handleTextInputFocusChanged,
               onSwitchToDesktop: () {
                 final res = widget.bridge.setVideoPaused(false);
                 if (!res.ok && res.message.isNotEmpty) {
@@ -1425,8 +1469,8 @@ class _StreamScreenState extends State<StreamScreen>
     final confirmLabel = sync.direction == 'remote_to_local'
         ? '拉取到本地剪贴板'
         : '同步到远端剪贴板';
-    final hudVisible =
-        !session.headlessTerminal &&
+    final hasTopWorkbenchOrHud =
+        (!session.headlessTerminal || session.headlessFiles) &&
         (session.phase == YqSessionPhase.connected ||
             session.phase == YqSessionPhase.reconnecting);
 
@@ -1436,7 +1480,7 @@ class _StreamScreenState extends State<StreamScreen>
         alignment: Alignment.topCenter,
         child: Padding(
           padding: EdgeInsets.only(
-            top: hudVisible ? 58 : 12,
+            top: hasTopWorkbenchOrHud ? 58 : 12,
             left: 12,
             right: 12,
           ),

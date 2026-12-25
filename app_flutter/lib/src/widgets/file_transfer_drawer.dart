@@ -4,14 +4,17 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/yq_state.dart';
 
-/// Responsive slide-over bidirectional file manager & transfer queue drawer.
-///
-/// Renders as a 460px right-hand drawer on desktop (`>= 600px`) and as a
-/// bottom sheet on narrow viewports (`< 600px`). Covers Loading, Empty, Error,
-/// and Normal directory states plus real-time transfer queue controls.
+/// Responsive bidirectional file manager & transfer queue component reused across
+/// BOTH modes:
+/// - `fullScreen: false`: 460px right-hand drawer on desktop (`>= 600px`) and
+///   bottom sheet on narrow viewports (`< 600px`).
+/// - `fullScreen: true`: standalone headless background file workbench
+///   (`session.headlessFiles`) with side-by-side dual panes on wide viewports
+///   (`>= 820px`) and compact single-pane tabs on narrow viewports (`< 820px`).
 class YqFileTransferDrawer extends StatefulWidget {
   const YqFileTransferDrawer({
     super.key,
+    this.fullScreen = false,
     required this.session,
     required this.onClose,
     required this.onPickAndSendFiles,
@@ -25,8 +28,11 @@ class YqFileTransferDrawer extends StatefulWidget {
     required this.onPullFiles,
     required this.onCancelTransfer,
     required this.onTextInputFocusChanged,
+    this.onSwitchToDesktop,
+    this.onRequestDisconnect,
   });
 
+  final bool fullScreen;
   final YqSessionState session;
   final VoidCallback onClose;
   final VoidCallback onPickAndSendFiles;
@@ -40,6 +46,8 @@ class YqFileTransferDrawer extends StatefulWidget {
   final ValueChanged<List<String>> onPullFiles;
   final ValueChanged<String> onCancelTransfer;
   final ValueChanged<bool> onTextInputFocusChanged;
+  final VoidCallback? onSwitchToDesktop;
+  final VoidCallback? onRequestDisconnect;
 
   @override
   State<YqFileTransferDrawer> createState() => _YqFileTransferDrawerState();
@@ -61,12 +69,39 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       final ft = widget.session.fileTransfer;
-      if (ft.localPath.isEmpty &&
+      if (widget.fullScreen) {
+        widget.onBrowseLocal('');
+        if (_canTransfer && !ft.remoteLoading) {
+          widget.onBrowseRemote('');
+        }
+      } else if (ft.localPath.isEmpty &&
           ft.localEntries.isEmpty &&
           ft.localError.isEmpty) {
         widget.onBrowseLocal('');
       }
     });
+  }
+
+  @override
+  void didUpdateWidget(covariant YqFileTransferDrawer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.fullScreen) {
+      final becameFullScreen = !oldWidget.fullScreen;
+      final becameTransferable =
+          !(oldWidget.session.fileSupported && !oldWidget.session.readOnly) &&
+          _canTransfer;
+      if (becameFullScreen || becameTransferable) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          if (becameFullScreen) {
+            widget.onBrowseLocal('');
+          }
+          if (_canTransfer && !widget.session.fileTransfer.remoteLoading) {
+            widget.onBrowseRemote('');
+          }
+        });
+      }
+    }
   }
 
   void _onMkdirFocusChanged() {
@@ -122,9 +157,13 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
 
   @override
   Widget build(BuildContext context) {
+    final ft = widget.session.fileTransfer;
+    if (widget.fullScreen) {
+      return _buildFullScreenWorkbench(context, ft);
+    }
+
     final screenSize = MediaQuery.sizeOf(context);
     final isDesktop = screenSize.width >= 600;
-    final ft = widget.session.fileTransfer;
 
     final panel = Material(
       color: const Color(0xF60B1222),
@@ -184,6 +223,454 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
         width: double.infinity,
         height: math.min(screenSize.height * 0.84, 640.0),
         child: panel,
+      ),
+    );
+  }
+
+  Widget _buildFullScreenWorkbench(
+    BuildContext context,
+    YqFileTransferState ft,
+  ) {
+    return ColoredBox(
+      key: const Key('headless_files_workbench'),
+      color: const Color(0xFF070C18),
+      child: SafeArea(
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final isDualPane = constraints.maxWidth >= 820.0;
+            final queueHeight = isDualPane
+                ? math.min(195.0, constraints.maxHeight * 0.28)
+                : math.min(165.0, constraints.maxHeight * 0.25);
+
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _buildFullScreenHeader(ft),
+                if (!_canTransfer) _buildCapabilityBanner(),
+                const Divider(
+                  height: 1,
+                  thickness: 1,
+                  color: Color(0xFF1F2D45),
+                ),
+                if (isDualPane)
+                  Expanded(
+                    child: Row(
+                      key: const Key('headless_files_dual_pane'),
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Expanded(
+                          child: _buildDualPaneColumn(
+                            ft: ft,
+                            isRemote: false,
+                          ),
+                        ),
+                        const VerticalDivider(
+                          width: 1,
+                          thickness: 1,
+                          color: Color(0xFF1F2D45),
+                        ),
+                        Expanded(
+                          child: _buildDualPaneColumn(
+                            ft: ft,
+                            isRemote: true,
+                          ),
+                        ),
+                      ],
+                    ),
+                  )
+                else ...[
+                  _buildTabAndToolbar(ft),
+                  if (_isRemoteTab && _showMkdirBar && _canTransfer)
+                    _buildMkdirBar(),
+                  const Divider(
+                    height: 1,
+                    thickness: 1,
+                    color: Color(0xFF1F2D45),
+                  ),
+                  Expanded(child: _buildDirectoryBrowser(ft)),
+                ],
+                const Divider(
+                  height: 1,
+                  thickness: 1,
+                  color: Color(0xFF24344E),
+                ),
+                SizedBox(
+                  height: queueHeight,
+                  child: _buildTransferQueue(ft),
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFullScreenHeader(YqFileTransferState ft) {
+    final session = widget.session;
+    final activeCount = ft.activeTransferCount;
+    final peerTitle = session.peerLabel.isNotEmpty
+        ? session.peerLabel
+        : '远程后台文件';
+
+    return Container(
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Color(0xFF15213B), Color(0xFF0E1629)],
+        ),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      child: Wrap(
+        spacing: 10,
+        runSpacing: 8,
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 5,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Container(
+                width: 30,
+                height: 30,
+                decoration: BoxDecoration(
+                  gradient: const LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [Color(0xFF2563EB), Color(0xFF1E3A8A)],
+                  ),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: const Color(0x6660A5FA)),
+                ),
+                child: const Icon(
+                  Icons.folder_copy_rounded,
+                  size: 16,
+                  color: Color(0xFFDBEAFE),
+                ),
+              ),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 185),
+                child: Text(
+                  peerTitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              Container(
+                key: const Key('headless_files_mode_badge'),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF132A24),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: const Color(0x6634D399)),
+                ),
+                child: const Text(
+                  '免画面后台文件',
+                  style: TextStyle(
+                    color: Color(0xFF6EE7B7),
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              if (session.rttMs > 0)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF131D30),
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: const Color(0xFF263652)),
+                  ),
+                  child: Text(
+                    '${session.rttMs} ms',
+                    style: const TextStyle(
+                      color: Color(0xFF94A3B8),
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+              if (activeCount > 0)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF2563EB),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Text(
+                    '$activeCount 进行中',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              OutlinedButton.icon(
+                key: const Key('file_drawer_pick_upload_btn'),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: const Color(0xFFBFDBFE),
+                  side: const BorderSide(color: Color(0xFF3B82F6)),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 7,
+                  ),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: _canTransfer ? widget.onPickAndSendFiles : null,
+                icon: const Icon(Icons.upload_file_rounded, size: 15),
+                label: const Text(
+                  '选择文件上传',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                ),
+              ),
+              OutlinedButton.icon(
+                key: const Key('file_drawer_open_recv_btn'),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: const Color(0xFFE2E8F0),
+                  side: const BorderSide(color: Color(0xFF334155)),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 7,
+                  ),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: () => widget.onOpenLocation(''),
+                icon: const Icon(Icons.folder_open_rounded, size: 15),
+                label: const Text(
+                  '打开接收目录',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                ),
+              ),
+              if (widget.onSwitchToDesktop != null)
+                FilledButton.icon(
+                  key: const Key('headless_files_switch_desktop_btn'),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFF3370FF),
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 7,
+                    ),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: widget.onSwitchToDesktop,
+                  icon: const Icon(Icons.desktop_windows_rounded, size: 15),
+                  label: const Text(
+                    '切换到远程桌面',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              if (widget.onRequestDisconnect != null)
+                FilledButton.icon(
+                  key: const Key('headless_files_disconnect_btn'),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFFDC2626),
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 7,
+                    ),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: widget.onRequestDisconnect,
+                  icon: const Icon(Icons.call_end_rounded, size: 14),
+                  label: const Text(
+                    '断开连接',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDualPaneColumn({
+    required YqFileTransferState ft,
+    required bool isRemote,
+  }) {
+    final canBack = isRemote ? ft.remoteCanBack : ft.localCanBack;
+    final currentPath = isRemote ? ft.remotePath : ft.localPath;
+    final paneKey = isRemote
+        ? const Key('headless_files_remote_pane')
+        : const Key('headless_files_local_pane');
+
+    return ColoredBox(
+      key: paneKey,
+      color: isRemote ? const Color(0xFF0A101E) : const Color(0xFF0B1222),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Container(
+            padding: const EdgeInsets.fromLTRB(12, 9, 12, 9),
+            color: const Color(0xFF0E1729),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      isRemote
+                          ? Icons.cloud_queue_rounded
+                          : Icons.laptop_windows_rounded,
+                      size: 15,
+                      color: isRemote
+                          ? const Color(0xFF38BDF8)
+                          : const Color(0xFF60A5FA),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      isRemote ? '远端目录' : '本机目录',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        !isRemote && ft.receiveDir.isNotEmpty
+                            ? '接收目录：${ft.receiveDir}'
+                            : (isRemote ? '点击文件夹进入 · 右侧按钮整夹拉取' : '点击文件夹进入 · 右侧按钮整夹发送'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.right,
+                        style: const TextStyle(
+                          color: Color(0xFF64748B),
+                          fontSize: 11,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 7),
+                Row(
+                  children: [
+                    _MiniIconButton(
+                      key: Key(
+                        isRemote
+                            ? 'file_remote_back_btn'
+                            : 'file_local_back_btn',
+                      ),
+                      icon: Icons.arrow_upward_rounded,
+                      tooltip: '返回上级目录',
+                      onPressed: canBack
+                          ? (isRemote
+                                ? widget.onBackRemote
+                                : widget.onBackLocal)
+                          : null,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Container(
+                        height: 32,
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        alignment: Alignment.centerLeft,
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF141E30),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: const Color(0xFF25344D)),
+                        ),
+                        child: Text(
+                          currentPath.isNotEmpty ? currentPath : '根目录',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Color(0xFFCBD5E1),
+                            fontSize: 12,
+                            fontFamily: 'Consolas',
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    _MiniIconButton(
+                      key: Key(
+                        isRemote
+                            ? 'file_remote_refresh_btn'
+                            : 'file_local_refresh_btn',
+                      ),
+                      icon: Icons.refresh_rounded,
+                      tooltip: '刷新目录',
+                      onPressed: () {
+                        if (isRemote) {
+                          widget.onBrowseRemote(ft.remotePath);
+                        } else {
+                          widget.onBrowseLocal(ft.localPath);
+                        }
+                      },
+                    ),
+                    if (isRemote) ...[
+                      const SizedBox(width: 4),
+                      _MiniIconButton(
+                        key: const Key('file_remote_mkdir_btn'),
+                        icon: Icons.create_new_folder_outlined,
+                        tooltip: _canTransfer ? '在远端新建文件夹' : '当前会话不可新建文件夹',
+                        active: _showMkdirBar,
+                        onPressed: _canTransfer
+                            ? () => setState(() {
+                                _showMkdirBar = !_showMkdirBar;
+                                if (!_showMkdirBar) {
+                                  _mkdirFocusNode.unfocus();
+                                }
+                              })
+                            : null,
+                      ),
+                    ],
+                  ],
+                ),
+              ],
+            ),
+          ),
+          if (isRemote && _showMkdirBar && _canTransfer)
+            ColoredBox(
+              color: const Color(0xFF0E1729),
+              child: _buildMkdirBar(),
+            ),
+          const Divider(height: 1, thickness: 1, color: Color(0xFF1F2D45)),
+          Expanded(
+            child: _buildPaneDirectoryBrowser(
+              ft,
+              isRemote: isRemote,
+              dualPane: true,
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -533,20 +1020,34 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
   }
 
   Widget _buildDirectoryBrowser(YqFileTransferState ft) {
+    return _buildPaneDirectoryBrowser(
+      ft,
+      isRemote: _isRemoteTab,
+      dualPane: false,
+    );
+  }
+
+  Widget _buildPaneDirectoryBrowser(
+    YqFileTransferState ft, {
+    required bool isRemote,
+    required bool dualPane,
+  }) {
     final isLocalInitialLoading =
-        !_isRemoteTab &&
+        !isRemote &&
         ft.localPath.isEmpty &&
         ft.localEntries.isEmpty &&
         ft.localError.isEmpty;
-    final isLoading =
-        (_isRemoteTab && ft.remoteLoading) || isLocalInitialLoading;
-    final error = _isRemoteTab ? ft.remoteError : ft.localError;
-    final entries = _isRemoteTab ? ft.remoteEntries : ft.localEntries;
+    final isLoading = (isRemote && ft.remoteLoading) || isLocalInitialLoading;
+    final error = isRemote ? ft.remoteError : ft.localError;
+    final entries = isRemote ? ft.remoteEntries : ft.localEntries;
+    final keyPrefix = dualPane
+        ? (isRemote ? 'file_remote_browser' : 'file_local_browser')
+        : 'file_browser';
 
     // 1. Loading state
     if (isLoading) {
       return Center(
-        key: const Key('file_browser_loading'),
+        key: Key('${keyPrefix}_loading'),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -560,7 +1061,7 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
             ),
             const SizedBox(height: 12),
             Text(
-              _isRemoteTab ? '正在加载远端目录...' : '正在加载本机目录...',
+              isRemote ? '正在加载远端目录...' : '正在加载本机目录...',
               style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12.5),
             ),
           ],
@@ -571,7 +1072,7 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
     // 2. Error state
     if (error.isNotEmpty) {
       return Center(
-        key: const Key('file_browser_error'),
+        key: Key('${keyPrefix}_error'),
         child: Padding(
           padding: const EdgeInsets.all(20),
           child: Container(
@@ -601,12 +1102,18 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
                 ),
                 const SizedBox(height: 12),
                 OutlinedButton.icon(
-                  key: const Key('file_browser_retry_btn'),
+                  key: Key('${keyPrefix}_retry_btn'),
                   style: OutlinedButton.styleFrom(
                     foregroundColor: Colors.white,
                     side: const BorderSide(color: Color(0xFFF87171)),
                   ),
-                  onPressed: _refreshCurrentDir,
+                  onPressed: () {
+                    if (isRemote) {
+                      widget.onBrowseRemote(ft.remotePath);
+                    } else {
+                      widget.onBrowseLocal(ft.localPath);
+                    }
+                  },
                   icon: const Icon(Icons.refresh_rounded, size: 15),
                   label: const Text('重试'),
                 ),
@@ -620,7 +1127,7 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
     // 3. Empty state
     if (entries.isEmpty) {
       return Center(
-        key: const Key('file_browser_empty'),
+        key: Key('${keyPrefix}_empty'),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -631,7 +1138,7 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
             ),
             const SizedBox(height: 8),
             Text(
-              _isRemoteTab ? '远端当前目录为空' : '本机当前目录为空',
+              isRemote ? '远端当前目录为空' : '本机当前目录为空',
               style: const TextStyle(
                 color: Color(0xFF94A3B8),
                 fontSize: 13,
@@ -645,7 +1152,7 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
 
     // 4. Normal state
     return ListView.separated(
-      key: const Key('file_browser_list'),
+      key: Key('${keyPrefix}_list'),
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
       itemCount: entries.length,
       separatorBuilder: (_, _) => const SizedBox(height: 4),
@@ -653,17 +1160,17 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
         final entry = entries[index];
         return _FileEntryTile(
           entry: entry,
-          isRemote: _isRemoteTab,
+          isRemote: isRemote,
           canTransfer: _canTransfer,
           onOpenDir: () {
-            if (_isRemoteTab) {
+            if (isRemote) {
               widget.onBrowseRemote(entry.path);
             } else {
               widget.onBrowseLocal(entry.path);
             }
           },
           onTransferFile: () {
-            if (_isRemoteTab) {
+            if (isRemote) {
               widget.onPullFiles([entry.path]);
             } else {
               widget.onSendFiles([entry.path]);
@@ -958,14 +1465,24 @@ class _FileEntryTile extends StatelessWidget {
                   ],
                 ),
               ),
-              if (entry.isDir)
+              if (entry.isDir) ...[
+                _MiniIconButton(
+                  key: Key('file_entry_transfer_${entry.name}'),
+                  icon: isRemote
+                      ? Icons.download_rounded
+                      : Icons.upload_rounded,
+                  tooltip: isRemote ? '下载整个文件夹' : '发送整个文件夹',
+                  onPressed: canTransfer ? onTransferFile : null,
+                ),
+                const SizedBox(width: 4),
                 const Icon(
                   Icons.chevron_right_rounded,
                   size: 18,
                   color: Color(0xFF64748B),
-                )
-              else
+                ),
+              ] else
                 FilledButton.tonalIcon(
+                  key: Key('file_entry_transfer_${entry.name}'),
                   style: FilledButton.styleFrom(
                     backgroundColor: const Color(0xFF1E3A8A),
                     foregroundColor: const Color(0xFFBFDBFE),
