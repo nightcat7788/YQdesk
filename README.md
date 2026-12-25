@@ -38,6 +38,7 @@
 | `crates/yq-ffi` | 五端共用 C-ABI 动态/静态库（`yq_ffi`）：封装主控与被控后台运行时、高频零 JSON 键鼠通道、D3D11 三缓冲纹理交换及双向文件传输宿主。 |
 | `app_flutter` | 五端自适应 Flutter 客户端（Windows / Linux / macOS / Android / iOS）：浅色/深色高对比主题、磁吸悬浮球 + 扁平一级控制中心、三档画质切换、侧滑文件管理器、Win32 原生拖拽上传与选文件桥。 |
 | `crates/yq-app-desktop` | Windows Slint 桌面客户端（支持零参数双击启动被控 GUI 及命令行子模式）。 |
+| `crates/yq-service` | Windows `SYSTEM` 无人值守系统服务与控制台会话守护代理（`yq-service.exe`）：Session 0 监控控制台会话切换、动态跟随 `Default ↔ Winlogon` 穿透 UAC 提权弹窗与 Windows 锁屏登录、机器级 DPAPI 无损继承 9 位设备 ID。 |
 | `crates/yq-server` | Linux / Windows 单二进制自托管服务端：目录注册、9 位设备短 ID、在线状态与内嵌 `iroh-relay` 中继服务（支持 `systemd` 与 Docker 部署）。 |
 | `crates/yq-bench` | 端到端延迟、首帧、弱网损伤链路（丢包/限速/抖动）、FEC 与拥塞控制基准测试工具。 |
 
@@ -52,6 +53,7 @@
 - **安全防窥隐私屏**：一键将物理被控屏幕置为全屏防窥黑屏并自动静音扬声器；严格校验 `WDA_EXCLUDEFROMCAPTURE`（主控端画面不受遮挡，`SendInput` 100% 穿透），支持被控端本地按 `Ctrl+Alt+P` 秒退与断线/退出 100% 自动恢复。
 - **移动与触控双擎套件**：内置**指针模式（虚拟触控板 + 远程虚拟光标）**与**触屏模式（`1x–4x` 双指捏合缩放 + 直点映射）**一键切换，搭配底部可折叠锁定态修饰键条（`Ctrl/Alt/Shift/Win`、`Esc/Tab/方向键/F1-F12`）与 **Windows ↔ macOS (`Ctrl ↔ Cmd`)** 智能键位互换。
 - **免桌面加密远程终端与 WOL 远程开机**：支持从设备卡片免拉起视频流直连加密 PowerShell / Bash 终端（可一键无缝升级至远程桌面画面）或会话内呼出终端抽屉（受「设置 › 安全 › 允许远程终端」与完全控制权限双重保护，断线自动清理子进程树）；支持局域网 UDP 魔术包与活跃远控节点跨网段代发 WOL 远程唤醒。
+- **Windows `SYSTEM` 无人值守服务（穿透 UAC 与锁屏）**：支持在「设置 › 安全」一键 UAC 提权安装/同步/启停/卸载 `YQdeskService`（未安装时保持免安装便携运行）；服务态自动跟随 `Default ↔ Winlogon` 安全桌面、穿透 UIPI 操控 UAC 弹窗与重启后锁屏界面，并在服务运行时自动挂起 GUI 本地被控监听避免 ID 冲突（心跳失活 `>5s` 自动无感回退便携待机）。
 
 ---
 
@@ -64,17 +66,17 @@
 
 ### 2. 编译与运行五端 Flutter 客户端（推荐主线）
 ```powershell
-# 1) 编译跨平台 Rust FFI 核心动态库
-cargo build --release -p yq-ffi
+# 1) 编译跨平台 Rust FFI 核心动态库与 Windows 无人值守服务组件
+cargo build --release -p yq-ffi -p yq-service
 
 # 2) 代码静态检查与组件/模型测试
 Set-Location app_flutter
 & "C:\tools\flutter\bin\flutter.bat" analyze
 & "C:\tools\flutter\bin\flutter.bat" test
 
-# 3) 构建 Windows Release 客户端并将 yq_ffi.dll 放入同目录运行
+# 3) 构建 Windows Release 客户端并将 yq_ffi.dll 与 yq-service.exe 放入同目录运行
 & "C:\tools\flutter\bin\flutter.bat" build windows --release
-Copy-Item ..\target\release\yq_ffi.dll build\windows\x64\runner\Release\ -Force
+Copy-Item ..\target\release\yq_ffi.dll, ..\target\release\yq-service.exe build\windows\x64\runner\Release\ -Force
 .\build\windows\x64\runner\Release\yqdesk_flutter.exe
 ```
 

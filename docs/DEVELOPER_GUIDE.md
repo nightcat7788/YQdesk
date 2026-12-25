@@ -57,7 +57,7 @@
 
 ### 2.2 支持的 `yq_ffi_dispatch_json` 命令（`op`）
 - **连接与被控授权**：`toggle_allow_remote`、`new_ticket`、`disconnect_all`、`prompt_answer`、`parse_share_text`、`connect`、`disconnect_session`、`pin_answer`
-- **系统设置与安全**：`save_alias`、`save_network`、`set_lan_discovery`、`set_overlay_show`、`save_security`、`generate_password`、`change_password`、`untrust_device`
+- **系统设置与安全**：`save_alias`、`save_network`、`set_lan_discovery`、`set_overlay_show`、`save_security`、`generate_password`、`change_password`、`untrust_device`、`service_install`、`service_uninstall`、`service_start`、`service_stop`、`service_sync`
 - **会话实时控制**：`select_display`、`set_quality_tier` (`"smooth"|"hd"|"original"`)、`set_privacy_mode`、`set_relative_mouse`、`set_video_paused`、`set_touch_mode` (`"pointer"|"direct"`)、`set_mac_key_swap`、`set_audio`、`set_remote_mute`、`set_clipboard`、`send_shortcut`、`send_text`
 - **加密远程终端与 WOL 唤醒**：`terminal_open`、`terminal_input`、`terminal_clear`、`terminal_close`、`wol_bind`、`wol_unbind`、`wol_wake`
 - **双向文件传输**：`file_browse_local`、`file_back_local`、`file_browse_remote`、`file_back_remote`、`file_mkdir_remote`、`file_send`、`file_pull`、`file_cancel`、`file_open_location`
