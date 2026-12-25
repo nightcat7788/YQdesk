@@ -267,3 +267,66 @@ async fn a_failed_startup_baseline_suppresses_the_old_content() {
     );
     assert_eq!(done.available_permits(), 0);
 }
+
+#[tokio::test]
+async fn multi_chunk_image_syncs_bidirectionally_without_echo_loop() {
+    let (a_to_b_tx, a_to_b_rx) = mpsc::channel(64);
+    let (b_to_a_tx, b_to_a_rx) = mpsc::channel(64);
+    let a = start(None, true, a_to_b_tx, b_to_a_rx).await;
+    let b = start(None, true, b_to_a_tx, a_to_b_rx).await;
+
+    // 1.2 MiB synthetic PNG (> 2 x 512 KiB chunks, > 1 MiB CLIPBOARD_MAX_LEN).
+    let big_png: Vec<u8> = (0..(1_200_000usize)).map(|i| (i % 253) as u8).collect();
+    a.clip.user_copies_image(2560, 1440, big_png.clone());
+
+    until(3.0, "B's clipboard to hold the reassembled image", || {
+        b.clip
+            .image()
+            .is_some_and(|img| img.width == 2560 && img.height == 1440 && img.png == big_png)
+    })
+    .await;
+
+    // Zero echo loop: B never echoes the image back to A.
+    tokio::time::sleep(POLL * 10).await;
+    assert_eq!(b.clip.set_count(), 1);
+    assert_eq!(a.clip.set_count(), 0);
+}
+
+#[tokio::test]
+async fn peer_without_rich_clipboard_feature_falls_back_to_plain_text() {
+    use yq_core::clipboard::{RichClipboardEndpoints, run_rich_clipboard_sync_with};
+
+    let clip = Arc::new(FakeClipboard::new(None));
+    let (_en_tx, en_rx) = watch::channel(true);
+    let (out_tx, mut out_rx) = mpsc::channel(16);
+    let (_in_tx, in_rx) = mpsc::channel(16);
+    let task_clip = Arc::clone(&clip);
+    tokio::spawn(async move {
+        run_rich_clipboard_sync_with(
+            Box::new(task_clip),
+            RichClipboardEndpoints {
+                outgoing: out_tx,
+                incoming: in_rx,
+                enabled: en_rx,
+                local_writes: None,
+                events: None,
+            },
+            || false,
+            POLL,
+        )
+        .await;
+    });
+    tokio::task::yield_now().await;
+
+    // Image copy is suppressed when peer lacks FEATURE_RICH_CLIPBOARD.
+    clip.user_copies_image(100, 100, vec![1, 2, 3, 4]);
+    tokio::time::sleep(POLL * 4).await;
+    assert!(is_empty(&mut out_rx));
+
+    // Plain text still syncs normally.
+    clip.user_copies("plain fallback");
+    assert_eq!(
+        next(&mut out_rx).await,
+        ClipboardMessage::Text("plain fallback".into())
+    );
+}

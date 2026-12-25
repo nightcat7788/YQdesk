@@ -4,6 +4,7 @@
 //! tests reach it through the crate's own `testutil` dev-dependency.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -11,8 +12,8 @@ use std::time::{Duration, Instant};
 use crate::clock::monotonic_ns;
 use crate::input::{InputError, InputStats, run_input};
 use crate::platform::{
-    Capture, CapturedFrame, Clipboard, CodedFrame, Decoder, EncodedBytes, Encoder, InputInjector,
-    PlatformError, Presenter, VideoTexture,
+    Capture, CapturedFrame, Clipboard, ClipboardContent, ClipboardImage, CodedFrame, Decoder,
+    EncodedBytes, Encoder, InputInjector, PlatformError, Presenter, VideoTexture,
 };
 #[cfg(feature = "testutil")]
 use crate::protocol::ALPN;
@@ -696,7 +697,7 @@ pub struct FakeClipboard {
 }
 
 struct FakeClipboardState {
-    text: Option<String>,
+    content: Option<ClipboardContent>,
     sequence: u64,
     set_count: u64,
     fail_next_read: bool,
@@ -708,7 +709,7 @@ impl FakeClipboard {
     pub fn new(text: Option<&str>) -> Self {
         Self {
             state: Mutex::new(FakeClipboardState {
-                text: text.map(str::to_string),
+                content: text.map(|s| ClipboardContent::Text(s.to_string())),
                 sequence: 0,
                 set_count: 0,
                 fail_next_read: false,
@@ -722,35 +723,75 @@ impl FakeClipboard {
     /// [`set_count`](Self::set_count)。
     pub fn user_copies(&self, text: &str) {
         let mut state = self.lock();
-        state.text = Some(text.to_string());
+        state.content = Some(ClipboardContent::Text(text.to_string()));
+        state.sequence += 1;
+    }
+
+    /// 模拟用户复制图片（PNG 字节 + 尺寸），序列号加一，不计入 `set_count`。
+    pub fn user_copies_image(&self, width: u32, height: u32, png: Vec<u8>) {
+        let mut state = self.lock();
+        state.content = Some(ClipboardContent::Image(ClipboardImage {
+            width,
+            height,
+            png,
+        }));
+        state.sequence += 1;
+    }
+
+    /// 模拟用户复制文件列表，序列号加一，不计入 `set_count`。
+    pub fn user_copies_files(&self, paths: Vec<PathBuf>) {
+        let mut state = self.lock();
+        state.content = Some(ClipboardContent::Files(paths));
         state.sequence += 1;
     }
 
     /// 当前文字；读失败开关对它无效——那是 [`Clipboard::text`] 的路径。
     pub fn text(&self) -> Option<String> {
-        self.lock().text.clone()
+        match &self.lock().content {
+            Some(ClipboardContent::Text(s)) => Some(s.clone()),
+            _ => None,
+        }
     }
 
-    /// [`Clipboard::set_text`] 被调用的次数。
+    /// 当前图片（不受读失败开关影响）。
+    pub fn image(&self) -> Option<ClipboardImage> {
+        match &self.lock().content {
+            Some(ClipboardContent::Image(img)) => Some(img.clone()),
+            _ => None,
+        }
+    }
+
+    /// 当前文件列表（不受读失败开关影响）。
+    pub fn files(&self) -> Option<Vec<PathBuf>> {
+        match &self.lock().content {
+            Some(ClipboardContent::Files(paths)) => Some(paths.clone()),
+            _ => None,
+        }
+    }
+
+    /// 当前完整剪贴板内容（不受读失败开关影响）。
+    pub fn content(&self) -> Option<ClipboardContent> {
+        self.lock().content.clone()
+    }
+
+    /// `set_text` / `set_image` / `set_files` 被调用的总次数。
     pub fn set_count(&self) -> u64 {
         self.lock().set_count
     }
 
-    /// 让下一次 [`Clipboard::text`] 读取失败一次：剪贴板被别的程序占着的
-    /// 那一轮。`sequence` 和 `set_text` 不受影响。
+    /// 让下一次 [`Clipboard::text`] / [`Clipboard::read_content`] 读取失败一次：
+    /// 剪贴板被别的程序占着的那一轮。`sequence` 和 `set_*` 不受影响。
     pub fn fail_next_read(&self) {
         self.lock().fail_next_read = true;
     }
 
-    /// 让每一次 [`Clipboard::text`] 读取都失败：剪贴板被别的程序一直占着
-    /// 的那种情况。`sequence` 和 `set_text` 不受影响；与
-    /// [`fail_next_read`](Self::fail_next_read) 叠加时先消耗那一次。
+    /// 让每一次读取都失败：剪贴板被别的程序一直占着的那种情况。
     pub fn fail_all_reads(&self) {
         self.lock().fail_reads = true;
     }
 
     /// 让每一次 [`Clipboard::sequence`] 读取都失败：启动基线读不到的那种
-    /// 平台。`text`、`set_text` 和内部序列号不受影响。
+    /// 平台。`text`、`set_*` 和内部序列号不受影响。
     pub fn fail_all_sequence_reads(&self) {
         self.lock().fail_sequence = true;
     }
@@ -795,12 +836,47 @@ impl Clipboard for FakeClipboard {
                 "the fake clipboard's reads all fail".into(),
             ));
         }
-        Ok(state.text.clone())
+        Ok(match &state.content {
+            Some(ClipboardContent::Text(s)) => Some(s.clone()),
+            _ => None,
+        })
     }
 
     fn set_text(&self, text: &str) -> Result<(), PlatformError> {
         let mut state = self.lock();
-        state.text = Some(text.to_string());
+        state.content = Some(ClipboardContent::Text(text.to_string()));
+        state.sequence += 1;
+        state.set_count += 1;
+        Ok(())
+    }
+
+    fn read_content(&self) -> Result<Option<ClipboardContent>, PlatformError> {
+        let mut state = self.lock();
+        if state.fail_next_read {
+            state.fail_next_read = false;
+            return Err(PlatformError::Other(
+                "the fake clipboard's next read fails".into(),
+            ));
+        }
+        if state.fail_reads {
+            return Err(PlatformError::Other(
+                "the fake clipboard's reads all fail".into(),
+            ));
+        }
+        Ok(state.content.clone())
+    }
+
+    fn set_image(&self, image: &ClipboardImage) -> Result<(), PlatformError> {
+        let mut state = self.lock();
+        state.content = Some(ClipboardContent::Image(image.clone()));
+        state.sequence += 1;
+        state.set_count += 1;
+        Ok(())
+    }
+
+    fn set_files(&self, paths: &[PathBuf]) -> Result<(), PlatformError> {
+        let mut state = self.lock();
+        state.content = Some(ClipboardContent::Files(paths.to_vec()));
         state.sequence += 1;
         state.set_count += 1;
         Ok(())

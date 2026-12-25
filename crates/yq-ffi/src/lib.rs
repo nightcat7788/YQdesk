@@ -10,6 +10,7 @@
 
 mod account_host;
 mod auth_store;
+mod clipboard_host;
 mod controlled_host;
 mod controller_host;
 mod file_host;
@@ -1267,6 +1268,40 @@ mod tests {
         assert_eq!(
             state::classify_target("lan:not-a-valid-key"),
             state::TargetKind::Invalid
+        );
+
+        // Rich clipboard sync contract: exact camelCase schema & FFI dispatch commands.
+        let clip_sync = &reloaded["session"]["clipboardSync"];
+        assert_eq!(clip_sync["phase"], "idle");
+        assert_eq!(clip_sync["direction"], "none");
+        assert_eq!(clip_sync["kind"], "none");
+        assert_eq!(clip_sync["batchId"], 0);
+        assert_eq!(clip_sync["fileCount"], 0);
+        assert_eq!(clip_sync["doneCount"], 0);
+        assert_eq!(clip_sync["totalBytes"], 0);
+        assert_eq!(clip_sync["transferredBytes"], 0);
+        assert_eq!(clip_sync["message"], "");
+        assert_eq!(clip_sync["primaryPath"], "");
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "clipboard_dismiss" }))["ok"],
+            true
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "clipboard_cancel_sync" }))["ok"],
+            true
+        );
+        // Without an active session, confirm_sync and file_send(mountClipboard:true) parse cleanly and report no active session.
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "clipboard_confirm_sync" }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({
+                "op": "file_send",
+                "paths": ["nonexistent.txt"],
+                "mountClipboard": true
+            }))["ok"],
+            false
         );
 
         unsafe { yq_ffi_shutdown() };

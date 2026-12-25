@@ -477,6 +477,8 @@ enum Command {
     },
     FileSend {
         paths: Vec<String>,
+        #[serde(rename = "mountClipboard", alias = "mount_clipboard", default)]
+        mount_clipboard: bool,
     },
     FilePull {
         paths: Vec<String>,
@@ -488,6 +490,12 @@ enum Command {
         #[serde(default)]
         path: String,
     },
+    #[serde(alias = "clipboardConfirmSync")]
+    ClipboardConfirmSync,
+    #[serde(alias = "clipboardCancelSync")]
+    ClipboardCancelSync,
+    #[serde(alias = "clipboardDismiss")]
+    ClipboardDismiss,
     // Windows unattended SYSTEM service management
     ServiceInstall,
     ServiceUninstall,
@@ -707,11 +715,8 @@ pub fn dispatch_json(cmd_str: &str) -> String {
                         s.lan_discovery = false;
                         s.lan_scanning = false;
                     });
-                    rt.lan_cache.sync_to_state(
-                        &rt.data_dir,
-                        &rt.state,
-                        &rt.controlling_short_id,
-                    );
+                    rt.lan_cache
+                        .sync_to_state(&rt.data_dir, &rt.state, &rt.controlling_short_id);
                 }
                 rt.lan_cache.trigger_refresh();
                 rt.controlled.reload_presence();
@@ -1079,12 +1084,16 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             Ok(()) => DispatchResponse::ok().to_json(),
             Err(err) => DispatchResponse::err(err).to_json(),
         },
-        Command::FileSend { paths } => {
-            match rt.controller.dispatch_file(FileHostCmd::Send { paths }) {
-                Ok(()) => DispatchResponse::ok().to_json(),
-                Err(err) => DispatchResponse::err(err).to_json(),
-            }
-        }
+        Command::FileSend {
+            paths,
+            mount_clipboard,
+        } => match rt.controller.dispatch_file(FileHostCmd::Send {
+            paths,
+            mount_clipboard,
+        }) {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
         Command::FilePull { paths } => {
             match rt.controller.dispatch_file(FileHostCmd::Pull { paths }) {
                 Ok(()) => DispatchResponse::ok().to_json(),
@@ -1098,6 +1107,18 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             }
         }
         Command::FileOpenLocation { path } => match file_host::open_location(&path) {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::ClipboardConfirmSync => match rt.controller.clipboard_confirm_sync() {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::ClipboardCancelSync => match rt.controller.clipboard_cancel_sync() {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::ClipboardDismiss => match rt.controller.clipboard_dismiss() {
             Ok(()) => DispatchResponse::ok().to_json(),
             Err(err) => DispatchResponse::err(err).to_json(),
         },

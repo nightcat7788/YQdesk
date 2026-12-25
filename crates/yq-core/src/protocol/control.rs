@@ -423,6 +423,20 @@ pub enum ControlMessage {
         backend: String,
         reason: String,
     },
+    /// Controller → controlled: associate a batch of outgoing file transfers so
+    /// the controlled side mounts them into its system file clipboard (`CF_HDROP`)
+    /// once all transfers in `transfer_ids` reach `Done`.
+    ClipboardStageFiles {
+        batch_id: u64,
+        transfer_ids: Vec<TransferId>,
+    },
+    /// Controlled → controller: reports whether a staged file batch finished
+    /// mounting into the controlled side's system clipboard.
+    ClipboardFilesMounted {
+        batch_id: u64,
+        ok: bool,
+        message: String,
+    },
 }
 
 /// Hand-written `Debug`: the derived one prints `Hello`'s 32-byte token — a
@@ -700,6 +714,24 @@ impl std::fmt::Debug for ControlMessage {
                 .field("enabled", enabled)
                 .field("backend", backend)
                 .field("reason", reason)
+                .finish(),
+            Self::ClipboardStageFiles {
+                batch_id,
+                transfer_ids,
+            } => f
+                .debug_struct("ClipboardStageFiles")
+                .field("batch_id", batch_id)
+                .field("transfer_ids", transfer_ids)
+                .finish(),
+            Self::ClipboardFilesMounted {
+                batch_id,
+                ok,
+                message,
+            } => f
+                .debug_struct("ClipboardFilesMounted")
+                .field("batch_id", batch_id)
+                .field("ok", ok)
+                .field("message", message)
                 .finish(),
         }
     }

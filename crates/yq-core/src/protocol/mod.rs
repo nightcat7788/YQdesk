@@ -25,7 +25,8 @@ pub use control::{
 pub use features::{
     FEATURE_AUDIO, FEATURE_FEC, FEATURE_FILE_TRANSFER, FEATURE_GAMEPAD, FEATURE_HIGH_FPS,
     FEATURE_MULTI_DISPLAY, FEATURE_PORT_FORWARD, FEATURE_PRIVACY_MODE, FEATURE_QUALITY_TIER,
-    FEATURE_TERMINAL, FEATURE_TRUE_COLOR_444, FEATURE_WOL_RELAY, PeerFeatures, our_features,
+    FEATURE_RICH_CLIPBOARD, FEATURE_TERMINAL, FEATURE_TRUE_COLOR_444, FEATURE_WOL_RELAY,
+    PeerFeatures, our_features,
 };
 pub use file::{
     ChunkHeaderError, FILE_CHUNK_HEADER_LEN, FILE_CHUNK_LEN, FILE_CHUNK_MAX_LEN,
@@ -34,10 +35,12 @@ pub use file::{
 };
 pub use frame::{FLAG_KEYFRAME, FRAME_HEADER_LEN, FrameHeader};
 pub use input::{
-    CLIPBOARD_MAX_LEN, ClipboardMessage, FrameError, INPUT_BODY_READ_BOUND, INPUT_MAX_LEN,
-    InputEvent, InputKind, MOVE_DATAGRAM_LEN, MOVE_MARKER, MouseButton, MoveDatagram,
-    decode_clipboard, decode_input, decode_move_datagram, encode_clipboard, encode_input,
-    encode_move_datagram, read_clipboard, read_input, write_clipboard, write_input,
+    CLIPBOARD_FILES_MAX_ITEMS, CLIPBOARD_IMAGE_CHUNK_MAX, CLIPBOARD_IMAGE_MAX_DIM,
+    CLIPBOARD_IMAGE_MAX_LEN, CLIPBOARD_MAX_LEN, ClipboardFileItem, ClipboardMessage, FrameError,
+    INPUT_BODY_READ_BOUND, INPUT_MAX_LEN, InputEvent, InputKind, MOVE_DATAGRAM_LEN, MOVE_MARKER,
+    MouseButton, MoveDatagram, decode_clipboard, decode_input, decode_move_datagram,
+    encode_clipboard, encode_input, encode_move_datagram, read_clipboard, read_input,
+    write_clipboard, write_input,
 };
 pub use shard::{
     FEC_RATIO_DEN, FramePlan, MAX_DATA_SHARDS, MAX_TOTAL_SHARDS, SHARD_HEADER_LEN,

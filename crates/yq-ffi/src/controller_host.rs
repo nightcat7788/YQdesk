@@ -32,6 +32,7 @@ use yq_core::transport::pin_alert::{PinAnswer, connect_trusting_new_key};
 use yq_core::transport::{ConnectionInfo, PathKind, RelayOpt};
 
 use crate::auth_store::{DirectoryHandle, NO_SERVER_HINT, record_recent_device};
+use crate::clipboard_host::{ClipboardHostCmd, ControllerClipboardHost};
 use crate::file_host::{ControllerFileHost, FileHostCmd};
 use crate::gamepad_host::ControllerGamepadHost;
 pub use crate::input_sink::LiveInputSink;
@@ -55,10 +56,6 @@ use yq_core::audio::opus::OpusCodec;
 #[cfg(windows)]
 use yq_core::audio::recv::{AudioReceiverHandle, run_audio_receiver};
 #[cfg(windows)]
-use yq_core::clipboard::{
-    receive_controller_clipboard, run_clipboard_sync, send_controller_clipboard,
-};
-#[cfg(windows)]
 use yq_core::media::recv::{ReceiverConfig, ReceiverHandle, ReceiverSnapshot, run_receiver};
 #[cfg(windows)]
 use yq_core::platform::{CodedFrame, Decoder, PlatformError, VideoTexture};
@@ -66,8 +63,6 @@ use yq_core::platform::{CodedFrame, Decoder, PlatformError, VideoTexture};
 use yq_core::protocol::AudioFormat;
 #[cfg(windows)]
 use yq_platform_windows::audio_playback::WasapiSink;
-#[cfg(windows)]
-use yq_platform_windows::clipboard::WinClipboard;
 #[cfg(windows)]
 use yq_platform_windows::flutter_present::FlutterDxgiPresenter;
 #[cfg(windows)]
@@ -93,7 +88,6 @@ enum SessionControlCmd {
     SelectDisplay(u8),
     SetAudio(bool),
     SetRemoteMute(bool),
-    SetClipboard(bool),
     SetRelativeMouse(bool),
     SetQualityTier(QualityTier),
     SetColorMode(ColorMode),
@@ -114,6 +108,7 @@ enum SessionControlCmd {
         reply: std::sync::mpsc::Sender<Result<String, String>>,
     },
     File(FileHostCmd),
+    Clipboard(ClipboardHostCmd),
     Disconnect,
 }
 
@@ -311,7 +306,9 @@ impl ControllerHost {
     }
 
     pub fn set_clipboard(&self, enabled: bool) -> Result<(), String> {
-        self.send_cmd(SessionControlCmd::SetClipboard(enabled))
+        self.send_cmd(SessionControlCmd::Clipboard(ClipboardHostCmd::SetEnabled(
+            enabled,
+        )))
     }
 
     pub fn set_relative_mouse(&self, enabled: bool) -> Result<(), String> {
@@ -374,6 +371,32 @@ impl ControllerHost {
 
     pub fn dispatch_file(&self, cmd: FileHostCmd) -> Result<(), String> {
         self.send_cmd(SessionControlCmd::File(cmd))
+    }
+
+    pub fn clipboard_confirm_sync(&self) -> Result<(), String> {
+        self.send_cmd(SessionControlCmd::Clipboard(ClipboardHostCmd::ConfirmSync))
+    }
+
+    pub fn clipboard_cancel_sync(&self) -> Result<(), String> {
+        if self
+            .send_cmd(SessionControlCmd::Clipboard(ClipboardHostCmd::CancelSync))
+            .is_err()
+        {
+            self.state
+                .update(|s| s.session.clipboard_sync = Default::default());
+        }
+        Ok(())
+    }
+
+    pub fn clipboard_dismiss(&self) -> Result<(), String> {
+        if self
+            .send_cmd(SessionControlCmd::Clipboard(ClipboardHostCmd::Dismiss))
+            .is_err()
+        {
+            self.state
+                .update(|s| s.session.clipboard_sync = Default::default());
+        }
+        Ok(())
     }
 
     fn send_cmd(&self, cmd: SessionControlCmd) -> Result<(), String> {
@@ -502,7 +525,10 @@ async fn run_controller_task(
                 .unwrap_or("")
                 .trim();
             let Some(device) = ctx.lan_cache.get_by_id_b64(id_b64) else {
-                set_session_error(&ctx.state, "未找到该局域网设备，请刷新局域网列表后重试".to_owned());
+                set_session_error(
+                    &ctx.state,
+                    "未找到该局域网设备，请刷新局域网列表后重试".to_owned(),
+                );
                 return;
             };
             let active_id = if !device.short_id.trim().is_empty() {
@@ -666,15 +692,12 @@ async fn run_controller_task(
     let mut connected_at_ns: u64 = 0;
     let mut term_state = ControllerTerminalState::default();
     let mut pending_wol_reply: Option<std::sync::mpsc::Sender<Result<String, String>>> = None;
+    let mut clip_host = ControllerClipboardHost::new(Arc::clone(&ctx.state));
 
     #[cfg(windows)]
     let mut receiver: Option<ReceiverHandle> = None;
     #[cfg(windows)]
     let mut snapshot_rx: Option<watch::Receiver<ReceiverSnapshot>> = None;
-    #[cfg(windows)]
-    let mut clipboard_tx: Option<watch::Sender<bool>> = None;
-    #[cfg(windows)]
-    let mut clipboard_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     #[cfg(windows)]
     let mut audio_handle: Option<(AudioReceiverHandle, watch::Sender<bool>)> = None;
     #[cfg(windows)]
@@ -697,14 +720,10 @@ async fn run_controller_task(
                     if let Some(mut fh) = file_host.take() {
                         fh.teardown();
                     }
+                    clip_host.teardown_session();
                     #[cfg(windows)]
                     {
-                        teardown_windows_session(
-                            &mut receiver,
-                            &mut clipboard_tasks,
-                            &mut audio_handle,
-                        ).await;
-                        clipboard_tx = None;
+                        teardown_windows_session(&mut receiver, &mut audio_handle).await;
                         audio_lat_tx = None;
                     }
 
@@ -744,27 +763,7 @@ async fn run_controller_task(
                             }
                         }
                         if can_control {
-                            let (cb_tx, cb_rx) = watch::channel(true);
-                            let (out_tx, out_rx) = mpsc::channel(16);
-                            let (in_tx, in_rx) = mpsc::channel(16);
-                            let _ = session
-                                .send_control(ControlMessage::SetClipboardSync { enabled: true })
-                                .await;
-                            clipboard_tasks.push(tokio::spawn(run_clipboard_sync(
-                                Box::new(WinClipboard::new()),
-                                out_tx,
-                                in_rx,
-                                cb_rx,
-                            )));
-                            clipboard_tasks.push(tokio::spawn(send_controller_clipboard(
-                                out_rx,
-                                Arc::clone(&session),
-                            )));
-                            clipboard_tasks.push(tokio::spawn(receive_controller_clipboard(
-                                Arc::clone(&session),
-                                in_tx,
-                            )));
-                            clipboard_tx = Some(cb_tx);
+                            clip_host.start_windows_session(&session).await;
                         }
                     }
 
@@ -818,6 +817,7 @@ async fn run_controller_task(
                         s.session.gamepad_supported = gamepad_supported;
                         s.session.gamepad_backend.clear();
                         s.session.port_forward_supported = port_forward_supported;
+                        s.session.clipboard_sync = Default::default();
                     });
                     if can_control {
                         gamepad_host = Some(ControllerGamepadHost::start(
@@ -853,7 +853,10 @@ async fn run_controller_task(
                         }
                     }
 
-                    let mut fh = ControllerFileHost::new(Arc::clone(&ctx.state));
+                    let mut fh = ControllerFileHost::new_with_clipboard(
+                        Arc::clone(&ctx.state),
+                        Some(Arc::clone(clip_host.coordinator())),
+                    );
                     fh.attach_if_ready(&session);
                     file_host = Some(fh);
 
@@ -908,15 +911,11 @@ async fn run_controller_task(
                     if let Some(mut fh) = file_host.take() {
                         fh.teardown();
                     }
+                    clip_host.teardown_session();
                     #[cfg(windows)]
                     {
-                        teardown_windows_session(
-                            &mut receiver,
-                            &mut clipboard_tasks,
-                            &mut audio_handle,
-                        ).await;
+                        teardown_windows_session(&mut receiver, &mut audio_handle).await;
                         snapshot_rx = None;
-                        clipboard_tx = None;
                         audio_lat_tx = None;
                     }
                     ctx.state.update(|s| {
@@ -1120,6 +1119,15 @@ async fn run_controller_task(
                         let _ = tx.send(if ok { Ok(message) } else { Err(message) });
                     }
                 }
+                Some(ControlMessage::ClipboardFilesMounted {
+                    batch_id,
+                    ok,
+                    message,
+                }) => {
+                    clip_host
+                        .coordinator()
+                        .on_remote_files_mounted(batch_id, ok, message);
+                }
                 _ => {}
             },
             cmd = cmd_rx.recv() => match cmd {
@@ -1134,19 +1142,8 @@ async fn run_controller_task(
                             .await;
                     }
                 }
-                Some(SessionControlCmd::SetClipboard(enabled)) => {
-                    if let Some(session) = current_session.as_ref()
-                        && session.permission() == permission::CONTROL
-                    {
-                        let _ = session
-                            .send_control(ControlMessage::SetClipboardSync { enabled })
-                            .await;
-                        #[cfg(windows)]
-                        if let Some(tx) = clipboard_tx.as_ref() {
-                            let _ = tx.send(enabled);
-                        }
-                        ctx.state.update(|s| s.session.clipboard_on = enabled);
-                    }
+                Some(SessionControlCmd::Clipboard(cb_cmd)) => {
+                    clip_host.handle_cmd(cb_cmd, current_session.as_ref()).await;
                 }
                 Some(SessionControlCmd::SetRemoteMute(muted)) => {
                     if let Some(session) = current_session.as_ref()
@@ -1447,8 +1444,9 @@ async fn run_controller_task(
     if let Some(mut fh) = file_host.take() {
         fh.teardown();
     }
+    clip_host.teardown_session();
     #[cfg(windows)]
-    teardown_windows_session(&mut receiver, &mut clipboard_tasks, &mut audio_handle).await;
+    teardown_windows_session(&mut receiver, &mut audio_handle).await;
     let _ = tokio::time::timeout(TEARDOWN_BOUND, node.endpoint.close()).await;
 
     if let Some(tx) = pending_wol_reply.take() {
@@ -1818,12 +1816,8 @@ fn build_windows_receiver(
 #[cfg(windows)]
 async fn teardown_windows_session(
     receiver: &mut Option<ReceiverHandle>,
-    clipboard_tasks: &mut Vec<tokio::task::JoinHandle<()>>,
     audio_handle: &mut Option<(AudioReceiverHandle, watch::Sender<bool>)>,
 ) {
-    for task in clipboard_tasks.drain(..) {
-        task.abort();
-    }
     if let Some((handle, _tx)) = audio_handle.take() {
         handle.stop();
         let _ = tokio::time::timeout(TEARDOWN_BOUND, handle.join()).await;

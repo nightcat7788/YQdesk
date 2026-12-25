@@ -208,6 +208,15 @@ fn control_frames_take_broken_and_lying_input() {
             backend: "fallback".into(),
             reason: "ViGEmBus absent".into(),
         },
+        ControlMessage::ClipboardStageFiles {
+            batch_id: 99,
+            transfer_ids: vec![[0x11; 16], [0x22; 16]],
+        },
+        ControlMessage::ClipboardFilesMounted {
+            batch_id: 99,
+            ok: true,
+            message: "mounted".into(),
+        },
     ];
     let honest: Vec<Vec<u8>> = messages
         .iter()
@@ -366,6 +375,22 @@ fn clipboard_frames_take_broken_and_lying_input() {
         ClipboardMessage::Text(String::new()),
         ClipboardMessage::Text("来自被控端".into()),
         ClipboardMessage::Text("x".repeat(2000)),
+        ClipboardMessage::ImageChunk {
+            image_id: 1,
+            width: 64,
+            height: 64,
+            total_len: 16,
+            offset: 0,
+            data: vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4],
+        },
+        ClipboardMessage::Files {
+            batch_id: 2,
+            files: vec![yq_core::protocol::ClipboardFileItem {
+                path: r"C:\Users\Alice\doc.pdf".into(),
+                name: "doc.pdf".into(),
+                size: 4096,
+            }],
+        },
     ];
     let honest: Vec<Vec<u8>> = messages
         .iter()

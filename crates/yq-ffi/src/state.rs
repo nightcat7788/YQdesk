@@ -370,6 +370,42 @@ pub struct SessionSnapshot {
     /// `"" | "vigem" | "fallback"`.
     pub gamepad_backend: String,
     pub port_forward_supported: bool,
+    pub clipboard_sync: ClipboardSyncSnapshot,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardSyncSnapshot {
+    /// `"idle" | "confirm" | "syncing" | "ready" | "error"`.
+    pub phase: String,
+    /// `"none" | "remote_to_local" | "local_to_remote"`.
+    pub direction: String,
+    /// `"none" | "files" | "image"`.
+    pub kind: String,
+    pub batch_id: u64,
+    pub file_count: u32,
+    pub done_count: u32,
+    pub total_bytes: u64,
+    pub transferred_bytes: u64,
+    pub message: String,
+    pub primary_path: String,
+}
+
+impl Default for ClipboardSyncSnapshot {
+    fn default() -> Self {
+        Self {
+            phase: "idle".to_owned(),
+            direction: "none".to_owned(),
+            kind: "none".to_owned(),
+            batch_id: 0,
+            file_count: 0,
+            done_count: 0,
+            total_bytes: 0,
+            transferred_bytes: 0,
+            message: String::new(),
+            primary_path: String::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -506,6 +542,7 @@ impl Default for SessionSnapshot {
             gamepad_supported: false,
             gamepad_backend: String::new(),
             port_forward_supported: false,
+            clipboard_sync: ClipboardSyncSnapshot::default(),
         }
     }
 }

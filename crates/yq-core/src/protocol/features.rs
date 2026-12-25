@@ -33,6 +33,8 @@ pub const FEATURE_PORT_FORWARD: u64 = 1 << 9;
 pub const FEATURE_TRUE_COLOR_444: u64 = 1 << 10;
 /// This build supports 60 / 120 / 144 Hz target frame-rate negotiation.
 pub const FEATURE_HIGH_FPS: u64 = 1 << 11;
+/// This build supports bidirectional rich clipboard sync (PNG image chunks + file lists).
+pub const FEATURE_RICH_CLIPBOARD: u64 = 1 << 12;
 
 /// The features this build speaks. Every bit stays off until its own feature
 /// plan turns it on — and a plan does so only once its feature works end to
@@ -62,6 +64,7 @@ pub fn our_features() -> u64 {
         | FEATURE_PORT_FORWARD
         | FEATURE_TRUE_COLOR_444
         | FEATURE_HIGH_FPS
+        | FEATURE_RICH_CLIPBOARD
 }
 
 /// Read-only view of the flags a peer announced in its `Features` message;

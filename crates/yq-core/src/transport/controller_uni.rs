@@ -39,7 +39,7 @@ pub(super) async fn uni_dispatcher(
 
 /// Max concurrent background clipboard body readers so slow or malicious
 /// clipboard streams cannot accumulate unbounded tasks.
-const MAX_INFLIGHT_CLIPBOARDS: usize = 16;
+const MAX_INFLIGHT_CLIPBOARDS: usize = 64;
 
 /// [`uni_dispatcher`] with both read bounds injectable (tests use short
 /// ones), in the file's `_within` style.

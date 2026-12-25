@@ -638,7 +638,9 @@ fn every_control_message_variant_encodes_within_the_bound() {
             | ControlMessage::SetTargetFps { .. }
             | ControlMessage::TargetFpsApplied { .. }
             | ControlMessage::SetGamepadEnabled { .. }
-            | ControlMessage::GamepadBackendState { .. } => encode_control(msg),
+            | ControlMessage::GamepadBackendState { .. }
+            | ControlMessage::ClipboardStageFiles { .. }
+            | ControlMessage::ClipboardFilesMounted { .. } => encode_control(msg),
         }
     }
     let samples = [
@@ -828,6 +830,15 @@ fn every_control_message_variant_encodes_within_the_bound() {
             backend: "vigem".into(),
             reason: String::new(),
         },
+        ControlMessage::ClipboardStageFiles {
+            batch_id: 7,
+            transfer_ids: vec![[0xAA; 16]],
+        },
+        ControlMessage::ClipboardFilesMounted {
+            batch_id: 7,
+            ok: true,
+            message: String::new(),
+        },
     ];
     for msg in &samples {
         let frame = encode_by_match(msg).expect("every ControlMessage variant must encode");
@@ -1007,6 +1018,15 @@ fn true_color_fps_and_gamepad_variants_append_after_wol_and_round_trip() {
             enabled: true,
             backend: "vigem".into(),
             reason: String::new(),
+        },
+        ControlMessage::ClipboardStageFiles {
+            batch_id: 7,
+            transfer_ids: vec![[0xAA; 16]],
+        },
+        ControlMessage::ClipboardFilesMounted {
+            batch_id: 7,
+            ok: true,
+            message: String::new(),
         },
     ];
     for (idx, message) in messages.iter().enumerate() {

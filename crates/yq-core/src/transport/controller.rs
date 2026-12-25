@@ -128,7 +128,7 @@ const FRAME_QUEUE: usize = 64;
 /// Queue capacity for clipboard messages between the uni dispatcher and
 /// [`ControllerSession::next_clipboard`]. A message that arrives into a full
 /// queue is dropped: the clipboard must never hold up video.
-const CLIPBOARD_QUEUE: usize = 16;
+const CLIPBOARD_QUEUE: usize = 64;
 
 /// Queue capacity for file streams between the uni dispatcher and
 /// [`ControllerSession::next_file_stream`]. A stream that arrives into a full

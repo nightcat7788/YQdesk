@@ -21,6 +21,18 @@ pub const INPUT_MAX_LEN: usize = 4096;
 /// Upper bound for one clipboard frame's body. Checked before any allocation.
 pub const CLIPBOARD_MAX_LEN: usize = 1024 * 1024;
 
+/// Maximum PNG payload bytes carried in a single [`ClipboardMessage::ImageChunk`].
+pub const CLIPBOARD_IMAGE_CHUNK_MAX: usize = 512 * 1024;
+
+/// Maximum total encoded PNG size synced over the clipboard (`16 MiB`).
+pub const CLIPBOARD_IMAGE_MAX_LEN: usize = 16 * 1024 * 1024;
+
+/// Maximum width or height (in pixels) accepted for a synced clipboard image.
+pub const CLIPBOARD_IMAGE_MAX_DIM: u32 = 8192;
+
+/// Maximum number of regular files carried in a single [`ClipboardMessage::Files`] batch.
+pub const CLIPBOARD_FILES_MAX_ITEMS: usize = 128;
+
 /// First byte of every mouse-move datagram; any other first byte means the
 /// datagram is dropped.
 pub const MOVE_MARKER: u8 = 1;
@@ -96,10 +108,33 @@ pub struct InputEvent {
     pub kind: InputKind,
 }
 
+/// Metadata for one regular file copied into the remote clipboard (`CF_HDROP`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardFileItem {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+}
+
 /// Append-only: never renumber, only add at the end.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClipboardMessage {
     Text(String),
+    /// One slice (`<= 512 KiB`) of an encoded PNG clipboard image (`<= 16 MiB`, `<= 8192x8192`).
+    ImageChunk {
+        image_id: u64,
+        width: u32,
+        height: u32,
+        total_len: u32,
+        offset: u32,
+        data: Vec<u8>,
+    },
+    /// Regular file metadata copied on the sender (`<= 128` items); actual bytes
+    /// travel through [`crate::file::FileEngine`] over low-priority file streams.
+    Files {
+        batch_id: u64,
+        files: Vec<ClipboardFileItem>,
+    },
 }
 
 /// Everything that can go wrong while reading one input or clipboard frame.

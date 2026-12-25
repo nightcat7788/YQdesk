@@ -8995,7 +8995,9 @@ version = "0.1.0"
 dependencies = [
  "i-slint-renderer-femtovg",
  "iroh",
+ "png",
  "pollster",
+ "sha2",
  "slint",
  "tempfile",
  "tokio",

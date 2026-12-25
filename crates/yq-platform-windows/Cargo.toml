@@ -31,6 +31,8 @@ slint.workspace = true
 # Only for `wgpu::set_present_mode` (the vendored copy Slint renders with).
 i-slint-renderer-femtovg.workspace = true
 pollster.workspace = true
+png.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 

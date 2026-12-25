@@ -46,7 +46,7 @@ use yq_core::audio::opus::OpusCodec;
 #[cfg(windows)]
 use yq_core::audio::sender::{AudioSenderHandle, run_audio_sender};
 #[cfg(windows)]
-use yq_core::clipboard::{read_clipboard_stream, run_clipboard_sync, send_controlled_clipboard};
+use yq_core::clipboard::read_clipboard_stream;
 #[cfg(windows)]
 use yq_core::input::run_input_with_gamepad;
 #[cfg(windows)]
@@ -66,8 +66,6 @@ use yq_platform_windows::audio_capture::LoopbackCapture;
 use yq_platform_windows::audio_mute::EndpointMute;
 #[cfg(windows)]
 use yq_platform_windows::capture_dxgi::DxgiCapture;
-#[cfg(windows)]
-use yq_platform_windows::clipboard::WinClipboard;
 #[cfg(windows)]
 use yq_platform_windows::gpu::{Gpu, pick_render_gpu};
 #[cfg(windows)]
@@ -1576,43 +1574,28 @@ async fn wait_sender_stopped_opt(snapshot: &mut Option<watch::Receiver<SenderSna
 #[cfg(windows)]
 async fn incoming_loop_windows(
     session: Arc<ControlledSession>,
-    mut control: tokio::sync::broadcast::Receiver<ControlMessage>,
+    control: tokio::sync::broadcast::Receiver<ControlMessage>,
     display_map: DisplayMap,
     overlay: Option<Arc<OverlayHandle>>,
     gamepad_bridge: Arc<ControlledGamepadBridge>,
 ) {
-    let incoming_tx = if session.granted() == permission::CONTROL {
-        let (sync_tx, sync_rx) = watch::channel(false);
-        let (out_tx, out_rx) = mpsc::channel(16);
-        let (in_tx, in_rx) = mpsc::channel(16);
-        tokio::spawn(run_clipboard_sync(
-            Box::new(WinClipboard::new()),
-            out_tx,
-            in_rx,
-            sync_rx,
-        ));
-        tokio::spawn(send_controlled_clipboard(out_rx, Arc::clone(&session)));
-        tokio::spawn(async move {
-            loop {
-                match control.recv().await {
-                    Ok(ControlMessage::SetClipboardSync { enabled }) => {
-                        let _ = sync_tx.send(enabled);
-                    }
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        });
-        Some(in_tx)
+    let (incoming_tx, stage_coord) = if session.granted() == permission::CONTROL {
+        let (in_tx, coord) = crate::clipboard_host::spawn_controlled_rich_clipboard_windows(
+            Arc::clone(&session),
+            control,
+        );
+        (Some(in_tx), Some(coord))
     } else {
         drop(control);
-        None
+        (None, None)
     };
 
     let (file_streams_tx, file_streams_rx) = mpsc::channel(FILE_STREAM_HANDOFF_CAP);
-    let file_task =
-        crate::file_host::spawn_controlled_file_task(Arc::clone(&session), file_streams_rx);
+    let file_task = crate::file_host::spawn_controlled_file_task_with_clipboard(
+        Arc::clone(&session),
+        file_streams_rx,
+        stage_coord,
+    );
 
     loop {
         match session.next_incoming().await {

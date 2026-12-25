@@ -17,10 +17,14 @@ use yq_core::file::browse::list_dir;
 use yq_core::file::{
     Direction, FileEngine, FileEngineConfig, FileEvent, FileTransport, TransferState, TransferView,
 };
-use yq_core::protocol::{FEATURE_FILE_TRANSFER, FileEntry, FileListing, TransferId, permission};
+use yq_core::protocol::{
+    ControlMessage, FEATURE_FILE_TRANSFER, FEATURE_RICH_CLIPBOARD, FileEntry, FileListing,
+    TransferId, permission,
+};
 use yq_core::transport::controlled::ControlledSession;
 use yq_core::transport::controller::ControllerSession;
 
+use crate::clipboard_host::{ControlledClipboardStageCoordinator, ControllerClipboardCoordinator};
 use crate::state::{AppState, FileEntrySnapshot, TransferItemSnapshot};
 
 /// Notice message recorded in `transfers` when the user attempts to drop or
@@ -36,14 +40,27 @@ const FILE_EVENTS_QUEUE: usize = 64;
 /// session's file host.
 #[derive(Debug)]
 pub enum FileHostCmd {
-    BrowseLocal { path: String },
+    BrowseLocal {
+        path: String,
+    },
     BackLocal,
-    BrowseRemote { path: String },
+    BrowseRemote {
+        path: String,
+    },
     BackRemote,
-    MkdirRemote { name: String },
-    Send { paths: Vec<String> },
-    Pull { paths: Vec<String> },
-    Cancel { id: String },
+    MkdirRemote {
+        name: String,
+    },
+    Send {
+        paths: Vec<String>,
+        mount_clipboard: bool,
+    },
+    Pull {
+        paths: Vec<String>,
+    },
+    Cancel {
+        id: String,
+    },
 }
 
 /// Pure receive-directory resolution: `override_dir` (`YQDESK_DOWNLOAD_DIR`)
@@ -244,6 +261,7 @@ struct FileHostShared {
 /// Controller-side file-transfer host bound to one active remote session.
 pub struct ControllerFileHost {
     state: Arc<AppState>,
+    clipboard: Option<Arc<ControllerClipboardCoordinator>>,
     shared: Arc<Mutex<FileHostShared>>,
     notice_seq: Arc<AtomicU64>,
     local_browse_gen: Arc<AtomicU64>,
@@ -255,7 +273,16 @@ pub struct ControllerFileHost {
 impl ControllerFileHost {
     /// Creates a new controller file host, populates `receiveDir`, and starts
     /// listing the local home directory asynchronously.
+    #[cfg(test)]
     pub fn new(state: Arc<AppState>) -> Self {
+        Self::new_with_clipboard(state, None)
+    }
+
+    /// Creates a new controller file host linked to the rich-clipboard coordinator.
+    pub fn new_with_clipboard(
+        state: Arc<AppState>,
+        clipboard: Option<Arc<ControllerClipboardCoordinator>>,
+    ) -> Self {
         let recv_dir_str = receive_dir()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
@@ -269,6 +296,7 @@ impl ControllerFileHost {
 
         let host = Self {
             state,
+            clipboard,
             shared: Arc::new(Mutex::new(FileHostShared::default())),
             notice_seq: Arc::new(AtomicU64::new(1)),
             local_browse_gen: Arc::new(AtomicU64::new(0)),
@@ -329,6 +357,15 @@ impl ControllerFileHost {
             s.session.file_transfer.remote_error.clear();
         });
 
+        if let Some(cb) = &self.clipboard {
+            let peer_sess = Arc::clone(session);
+            cb.attach_transport_and_engine(
+                Arc::new(Arc::clone(session)) as Arc<dyn FileTransport>,
+                Arc::clone(&engine),
+                Arc::new(move || peer_sess.peer_features().has(FEATURE_RICH_CLIPBOARD)),
+            );
+        }
+
         // Pump 1: control broadcast -> engine.on_control
         {
             let engine = Arc::clone(&engine);
@@ -364,6 +401,7 @@ impl ControllerFileHost {
             let shared = Arc::clone(&self.shared);
             let notice_seq = Arc::clone(&self.notice_seq);
             let pending_mkdir = Arc::clone(&self.pending_mkdir_refresh);
+            let clipboard = self.clipboard.clone();
             self.pumps.push(tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(SNAPSHOT_POLL);
                 loop {
@@ -374,6 +412,9 @@ impl ControllerFileHost {
                         },
                         _ = ticker.tick() => {
                             reconcile_transfers(&state, &shared, Some(&engine));
+                            if let Some(cb) = &clipboard {
+                                cb.reconcile_with_engine(&engine);
+                            }
                             continue;
                         }
                     };
@@ -383,7 +424,11 @@ impl ControllerFileHost {
                             apply_remote_listing(&state, &shared, &notice_seq, &listing);
                         }
                         FileEvent::OpResult { error, .. } => {
+                            let was_mkdir = pending_mkdir.swap(false, Ordering::AcqRel);
                             if !error.is_empty() {
+                                if !was_mkdir && let Some(cb) = &clipboard {
+                                    cb.on_pull_op_error(&error, &engine);
+                                }
                                 push_notice(
                                     &state,
                                     &shared,
@@ -392,7 +437,7 @@ impl ControllerFileHost {
                                     format!("远端操作失败：{error}"),
                                     error,
                                 );
-                            } else if pending_mkdir.swap(false, Ordering::AcqRel) {
+                            } else if was_mkdir {
                                 let cur = lock_shared(&shared).remote_path.clone();
                                 let engine_ref = Arc::clone(&engine);
                                 tokio::spawn(async move {
@@ -412,6 +457,9 @@ impl ControllerFileHost {
                         }
                     }
                     reconcile_transfers(&state, &shared, Some(&engine));
+                    if let Some(cb) = &clipboard {
+                        cb.reconcile_with_engine(&engine);
+                    }
                 }
             }));
         }
@@ -567,8 +615,11 @@ impl ControllerFileHost {
                     );
                 }
             }
-            FileHostCmd::Send { paths } => {
-                self.handle_send_paths(&paths);
+            FileHostCmd::Send {
+                paths,
+                mount_clipboard,
+            } => {
+                self.handle_send_paths(&paths, mount_clipboard);
             }
             FileHostCmd::Pull { paths } => {
                 let Some(engine) = self.engine.as_ref().map(Arc::clone) else {
@@ -614,16 +665,18 @@ impl ControllerFileHost {
                     reconcile_transfers(&self.state, &self.shared, self.engine.as_deref());
                     return;
                 }
-                if let (Some(engine), Some(tid)) = (self.engine.as_deref(), decode_transfer_id(&id))
-                {
+                if let (Some(engine), Some(tid)) = (self.engine.as_ref(), decode_transfer_id(&id)) {
                     engine.cancel(tid);
                     reconcile_transfers(&self.state, &self.shared, Some(engine));
+                    if let Some(cb) = &self.clipboard {
+                        cb.reconcile_with_engine(engine);
+                    }
                 }
             }
         }
     }
 
-    fn handle_send_paths(&self, paths: &[String]) {
+    fn handle_send_paths(&self, paths: &[String], mount_clipboard: bool) {
         let mut seen_files: Vec<PathBuf> = Vec::new();
         let mut dir_notice_recorded = false;
 
@@ -671,6 +724,21 @@ impl ControllerFileHost {
         }
 
         if seen_files.is_empty() {
+            if mount_clipboard
+                && dir_notice_recorded
+                && self.state.lock().session.clipboard_on
+                && let Some(cb) = &self.clipboard
+            {
+                cb.report_local_dir_only_error();
+            }
+            return;
+        }
+        if mount_clipboard
+            && self.state.lock().session.clipboard_on
+            && let Some(cb) = &self.clipboard
+            && cb.peer_supports_rich()
+        {
+            cb.on_local_files_copied(seen_files, true);
             return;
         }
         let Some(engine) = self.engine.as_ref().map(Arc::clone) else {
@@ -864,11 +932,13 @@ fn reconcile_transfers(
 }
 
 /// Spawns the controlled-side file-engine task: waits boundedly for
-/// `FEATURE_FILE_TRANSFER`, enforces `permission::CONTROL`, and pumps
-/// control messages and `Incoming::File` streams into [`FileEngine`].
-pub fn spawn_controlled_file_task(
+/// `FEATURE_FILE_TRANSFER`, enforces `permission::CONTROL`, pumps control
+/// messages and `Incoming::File` streams into [`FileEngine`], and coordinates
+/// optional rich-clipboard staged-file mounting.
+pub fn spawn_controlled_file_task_with_clipboard(
     session: Arc<ControlledSession>,
     mut stream_rx: mpsc::Receiver<RecvStream>,
+    stage_coord: Option<Arc<ControlledClipboardStageCoordinator>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         if session.granted() != permission::CONTROL {
@@ -921,11 +991,15 @@ pub fn spawn_controlled_file_task(
             }
         };
 
+        let stage_for_events = stage_coord.clone();
         tokio::spawn(async move {
             while let Some(event) = events_rx.recv().await {
                 match event {
                     FileEvent::Update(view) => {
                         tracing::debug!(name = %view.name, state = ?view.state, "被控端文件传输更新");
+                        if let Some(sc) = &stage_for_events {
+                            sc.on_transfer_update(&view).await;
+                        }
                     }
                     FileEvent::Listing(_) => tracing::debug!("被控端目录列表已答复"),
                     FileEvent::OpResult { .. } => tracing::debug!("被控端文件操作已答复"),
@@ -942,7 +1016,14 @@ pub fn spawn_controlled_file_task(
         loop {
             tokio::select! {
                 msg = control.recv() => match msg {
-                    Ok(msg) => engine.on_control(&msg),
+                    Ok(msg) => {
+                        engine.on_control(&msg);
+                        if let ControlMessage::ClipboardStageFiles { batch_id, transfer_ids } = msg
+                            && let Some(sc) = &stage_coord
+                        {
+                            sc.on_stage_files(batch_id, transfer_ids, &engine).await;
+                        }
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(skipped, "被控端文件控制订阅落后");
                     }
@@ -1031,6 +1112,7 @@ mod tests {
         let mut host = ControllerFileHost::new(Arc::clone(&state));
         host.handle_cmd(FileHostCmd::Send {
             paths: vec![sub_dir.to_string_lossy().into_owned()],
+            mount_clipboard: false,
         })
         .await;
 

@@ -4,8 +4,11 @@
 //! platform crate implements these traits on top of the actual media hardware.
 
 use std::any::Any;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+
+use sha2::{Digest, Sha256};
 
 use crate::protocol::{AudioFormat, Codec, DisplayInfo, FrameHeader, InputKind};
 
@@ -221,12 +224,39 @@ impl<T: InputInjector + ?Sized> InputInjector for Box<T> {
     }
 }
 
-/// Reads and writes the machine's text clipboard. The methods take `&self`
-/// so one implementation can be shared: the clipboard sync polls it through
-/// its own handle while its owner keeps reading through another. The
-/// platform's change counter ([`Clipboard::sequence`]) advances on every
-/// write — including the sync's own [`Clipboard::set_text`] — which is how
-/// the sync tells its own writes from the user's copies.
+/// An image carried through the platform clipboard, encoded as PNG bytes with
+/// verified pixel dimensions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardImage {
+    pub width: u32,
+    pub height: u32,
+    pub png: Vec<u8>,
+}
+
+/// Computes the default SHA-256 fingerprint over `(width, height, png)`.
+pub fn default_image_fingerprint(image: &ClipboardImage) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(image.width.to_le_bytes());
+    hasher.update(image.height.to_le_bytes());
+    hasher.update(&image.png);
+    hasher.finalize().into()
+}
+
+/// The highest-priority item currently in the machine's clipboard
+/// (`Files` -> `Image` -> `Text`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardContent {
+    Text(String),
+    Image(ClipboardImage),
+    Files(Vec<PathBuf>),
+}
+
+/// Reads and writes the machine's clipboard (text, images, and file lists).
+/// The methods take `&self` so one implementation can be shared: the clipboard
+/// sync polls it through its own handle while its owner keeps reading through
+/// another. The platform's change counter ([`Clipboard::sequence`]) advances
+/// on every write — including the sync's own writes — which, together with
+/// content fingerprints, lets the sync tell its own writes from user copies.
 pub trait Clipboard: Send {
     /// The clipboard's change counter; it advances on every write, whoever
     /// made it.
@@ -236,6 +266,33 @@ pub trait Clipboard: Send {
     /// Replaces the clipboard's text; advances the sequence counter like
     /// any user-made copy.
     fn set_text(&self, text: &str) -> Result<(), PlatformError>;
+
+    /// Reads the current clipboard item by priority (`Files` -> `Image` -> `Text`),
+    /// or `None` when none of the supported formats is present.
+    fn read_content(&self) -> Result<Option<ClipboardContent>, PlatformError> {
+        Ok(self.text()?.map(ClipboardContent::Text))
+    }
+
+    /// Replaces the clipboard with an image; advances [`Clipboard::sequence`].
+    fn set_image(&self, _image: &ClipboardImage) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported(
+            "this clipboard does not support images".into(),
+        ))
+    }
+
+    /// Replaces the clipboard with a file list; advances [`Clipboard::sequence`].
+    fn set_files(&self, _paths: &[PathBuf]) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported(
+            "this clipboard does not support file lists".into(),
+        ))
+    }
+
+    /// Returns a 32-byte fingerprint for echo-loop suppression of `image`.
+    /// Platform implementations that decode PNG <-> DIB may hash canonical
+    /// pixel data so different PNG compression settings still match.
+    fn image_fingerprint(&self, image: &ClipboardImage) -> [u8; 32] {
+        default_image_fingerprint(image)
+    }
 }
 
 /// An `Arc` around a clipboard is still a clipboard: the methods take
@@ -255,6 +312,22 @@ impl<T: Clipboard + Sync + ?Sized> Clipboard for Arc<T> {
     fn set_text(&self, text: &str) -> Result<(), PlatformError> {
         (**self).set_text(text)
     }
+
+    fn read_content(&self) -> Result<Option<ClipboardContent>, PlatformError> {
+        (**self).read_content()
+    }
+
+    fn set_image(&self, image: &ClipboardImage) -> Result<(), PlatformError> {
+        (**self).set_image(image)
+    }
+
+    fn set_files(&self, paths: &[PathBuf]) -> Result<(), PlatformError> {
+        (**self).set_files(paths)
+    }
+
+    fn image_fingerprint(&self, image: &ClipboardImage) -> [u8; 32] {
+        (**self).image_fingerprint(image)
+    }
 }
 
 /// A boxed clipboard is still a clipboard. Same pattern as [`Capture`].
@@ -269,6 +342,22 @@ impl<T: Clipboard + ?Sized> Clipboard for Box<T> {
 
     fn set_text(&self, text: &str) -> Result<(), PlatformError> {
         (**self).set_text(text)
+    }
+
+    fn read_content(&self) -> Result<Option<ClipboardContent>, PlatformError> {
+        (**self).read_content()
+    }
+
+    fn set_image(&self, image: &ClipboardImage) -> Result<(), PlatformError> {
+        (**self).set_image(image)
+    }
+
+    fn set_files(&self, paths: &[PathBuf]) -> Result<(), PlatformError> {
+        (**self).set_files(paths)
+    }
+
+    fn image_fingerprint(&self, image: &ClipboardImage) -> [u8; 32] {
+        (**self).image_fingerprint(image)
     }
 }
 
