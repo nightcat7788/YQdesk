@@ -214,6 +214,9 @@ mod tests {
                 last_seen_unix_ms: 0,
                 mac: String::new(),
                 broadcast: String::new(),
+                is_lan: false,
+                lan_addr: String::new(),
+                lan_target: String::new(),
             });
         });
 

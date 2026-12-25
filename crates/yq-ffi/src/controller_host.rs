@@ -38,6 +38,7 @@ pub use crate::input_sink::LiveInputSink;
 #[cfg(test)]
 pub(crate) use crate::input_sink::{map_mouse_button, norm_coord, remap_mac_key};
 use crate::port_forward_host::PortForwardCoordinator;
+use crate::presence_host::LanDiscoveryCache;
 use crate::preset_host::MacroReplayCoordinator;
 use crate::state::{
     AppState, DisplaySnapshot, PinAlertSnapshot, SessionSnapshot, TargetKind, classify_target,
@@ -128,6 +129,7 @@ pub struct ControllerHost {
     secret_key: SecretKey,
     state: Arc<AppState>,
     controlling_short_id: Arc<Mutex<Option<String>>>,
+    lan_cache: Arc<LanDiscoveryCache>,
     flight: Arc<AtomicBool>,
     active: Arc<Mutex<Option<ActiveControllerHandle>>>,
     pub input: Arc<LiveInputSink>,
@@ -136,12 +138,13 @@ pub struct ControllerHost {
 }
 
 impl ControllerHost {
-    pub fn new(
+    pub(crate) fn new(
         runtime: tokio::runtime::Handle,
         data_dir: PathBuf,
         secret_key: SecretKey,
         state: Arc<AppState>,
         controlling_short_id: Arc<Mutex<Option<String>>>,
+        lan_cache: Arc<LanDiscoveryCache>,
     ) -> Self {
         let port_forward = Arc::new(PortForwardCoordinator::new(
             runtime.clone(),
@@ -155,6 +158,7 @@ impl ControllerHost {
             secret_key,
             state,
             controlling_short_id,
+            lan_cache,
             flight: Arc::new(AtomicBool::new(false)),
             active: Arc::new(Mutex::new(None)),
             input: Arc::new(LiveInputSink::default()),
@@ -218,6 +222,18 @@ impl ControllerHost {
             normalize_short_id(&target_str)
         } else if kind == TargetKind::Ticket {
             "票据连接".to_owned()
+        } else if kind == TargetKind::LanDirect {
+            let id_b64 = target_str.trim().strip_prefix("lan:").unwrap_or("").trim();
+            self.lan_cache
+                .get_by_id_b64(id_b64)
+                .map(|d| {
+                    if !d.name.trim().is_empty() {
+                        d.name
+                    } else {
+                        d.addr.ip().to_string()
+                    }
+                })
+                .unwrap_or_else(|| target_str.clone())
         } else {
             target_str.clone()
         };
@@ -243,6 +259,7 @@ impl ControllerHost {
             secret_key: self.secret_key.clone(),
             state: Arc::clone(&self.state),
             controlling_short_id: Arc::clone(&self.controlling_short_id),
+            lan_cache: Arc::clone(&self.lan_cache),
             flight: Arc::clone(&self.flight),
             active: Arc::clone(&self.active),
             input: Arc::clone(&self.input),
@@ -377,6 +394,7 @@ struct SessionTaskCtx {
     secret_key: SecretKey,
     state: Arc<AppState>,
     controlling_short_id: Arc<Mutex<Option<String>>>,
+    lan_cache: Arc<LanDiscoveryCache>,
     flight: Arc<AtomicBool>,
     active: Arc<Mutex<Option<ActiveControllerHandle>>>,
     input: Arc<LiveInputSink>,
@@ -476,19 +494,47 @@ async fn run_controller_task(
                 }
             }
         }
+        TargetKind::LanDirect => {
+            let id_b64 = ctx
+                .target_str
+                .trim()
+                .strip_prefix("lan:")
+                .unwrap_or("")
+                .trim();
+            let Some(device) = ctx.lan_cache.get_by_id_b64(id_b64) else {
+                set_session_error(&ctx.state, "未找到该局域网设备，请刷新局域网列表后重试".to_owned());
+                return;
+            };
+            let active_id = if !device.short_id.trim().is_empty() {
+                device.short_id.trim().to_owned()
+            } else {
+                ctx.target_str.clone()
+            };
+            *ctx.controlling_short_id
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(active_id);
+            ResolvedTarget::Lan {
+                device,
+                code: ctx.code.clone(),
+            }
+        }
         TargetKind::LanAddress => {
             let input = ctx.target_str.clone();
-            let browsed =
-                tokio::task::spawn_blocking(move || discovery::browse(LAN_BROWSE_WINDOW)).await;
-            let found = match browsed {
-                Ok(Ok(list)) => discovery::resolve_input(&input, &list),
-                Ok(Err(err)) => {
-                    set_session_error(&ctx.state, format!("局域网发现失败：{err}"));
-                    return;
-                }
-                Err(err) => {
-                    set_session_error(&ctx.state, format!("局域网发现任务失败：{err}"));
-                    return;
+            let found = if let Some(cached) = ctx.lan_cache.resolve_input(&input) {
+                Some(cached)
+            } else {
+                let browsed =
+                    tokio::task::spawn_blocking(move || discovery::browse(LAN_BROWSE_WINDOW)).await;
+                match browsed {
+                    Ok(Ok(list)) => discovery::resolve_input(&input, &list),
+                    Ok(Err(err)) => {
+                        set_session_error(&ctx.state, format!("局域网发现失败：{err}"));
+                        return;
+                    }
+                    Err(err) => {
+                        set_session_error(&ctx.state, format!("局域网发现任务失败：{err}"));
+                        return;
+                    }
                 }
             };
             let Some(device) = found else {
@@ -813,17 +859,26 @@ async fn run_controller_task(
 
                     if !recorded_recent {
                         recorded_recent = true;
-                        let rec_id = match &resolved {
-                            ResolvedTarget::Directory { short_id, .. } => Some(short_id.clone()),
-                            ResolvedTarget::Lan { device, .. } => Some(device.addr.ip().to_string()),
-                            ResolvedTarget::Ticket(_) => None,
+                        let (rec_id, rec_platform) = match &resolved {
+                            ResolvedTarget::Directory { short_id, .. } => {
+                                (Some(short_id.clone()), "windows".to_owned())
+                            }
+                            ResolvedTarget::Lan { device, .. } => {
+                                let plat = if device.platform.trim().is_empty() {
+                                    "windows".to_owned()
+                                } else {
+                                    device.platform.clone()
+                                };
+                                (Some(device.addr.ip().to_string()), plat)
+                            }
+                            ResolvedTarget::Ticket(_) => (None, "windows".to_owned()),
                         };
                         if let Some(id) = rec_id
                             && let Some(recent) = record_recent_device(
                                 &ctx.data_dir,
                                 id,
                                 peer_name,
-                                "windows".to_owned(),
+                                rec_platform,
                                 unix_ms_now(),
                             )
                         {

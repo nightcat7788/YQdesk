@@ -11,8 +11,10 @@
 //! round trip, `resolve_input`, `lan_endpoint_addr`); the real round trip is
 //! the `#[ignore]`d test at the bottom, never run by the suites.
 
+pub mod beacon;
+
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -20,6 +22,11 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use iroh::{EndpointAddr, EndpointId, TransportAddr};
 use mdns_sd::{ResolvedService, ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
+
+pub use beacon::{
+    BEACON_PORT, BeaconIdentity, bind_beacon_responder, build_probe_targets, probe_lan,
+    probe_targets,
+};
 
 /// The service type both sides agree on: the controlled machine announces it,
 /// the controller browses it.
@@ -32,6 +39,17 @@ pub const SERVICE_PORT_FALLBACK: u16 = 0;
 
 /// The TXT record's key carrying the node id: `id=<EndpointId base64>`.
 pub const TXT_KEY_ID: &str = "id";
+/// The TXT record's optional key carrying the advertised device display name.
+pub const TXT_KEY_NAME: &str = "name";
+/// The TXT record's optional key carrying the peer platform (`windows`, etc.).
+pub const TXT_KEY_PLATFORM: &str = "plat";
+/// The TXT record's optional key carrying the 9-digit directory short id.
+pub const TXT_KEY_SHORT_ID: &str = "sid";
+
+/// Maximum UTF-8 byte lengths stored in mDNS TXT metadata fields.
+const TXT_MAX_NAME_BYTES: usize = 64;
+const TXT_MAX_PLATFORM_BYTES: usize = 16;
+const TXT_MAX_SHORT_ID_BYTES: usize = 16;
 
 /// The id's prefix in the mDNS host record, in hex characters (the same short
 /// form the app falls back to when it has no directory short id).
@@ -41,13 +59,27 @@ const ID_PREFIX_LEN: usize = 6;
 /// giving up on the answer; the command itself was already sent and acted on.
 const UNREGISTER_WAIT: Duration = Duration::from_millis(500);
 
-/// A device seen on the LAN: its node id in the announced base64 form and the
-/// socket (direct address + port) to dial. `resolve_input`'s cache entries and
-/// `browse`'s output are this shape.
+/// Optional human-readable metadata advertised alongside the node id in mDNS
+/// TXT records (`name`, `plat`, `sid`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LanMetadata {
+    pub name: String,
+    pub platform: String,
+    pub short_id: String,
+}
+
+/// A device seen on the LAN: its node id in the announced base64 form, the
+/// preferred primary socket (`addr`) for UI display, all known reachable
+/// sockets (`addrs`) for multi-NIC QUIC dialing, and optional metadata
+/// (`name`, `platform`, `short_id`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LanDevice {
     pub id_b64: String,
     pub addr: SocketAddr,
+    pub addrs: Vec<SocketAddr>,
+    pub name: String,
+    pub platform: String,
+    pub short_id: String,
 }
 
 /// The announce handle: dropping it unregisters the service (best effort), and
@@ -68,15 +100,29 @@ impl std::fmt::Debug for Announcer {
 }
 
 /// The exact `ServiceInfo` the announcer registers: host from the id
-/// ([`host_record`]), the TXT record carrying the id ([`txt_id`]), addresses
-/// auto (`enable_addr_auto`). Pure — no daemon, no sockets — so the pure test
-/// pins the registered form against the daemon's own validation (R-T12-1).
-fn announced_info(
+/// ([`host_record`]), the TXT record carrying the id ([`txt_id`]) and optional
+/// metadata (`name`, `plat`, `sid`), addresses auto (`enable_addr_auto`). Pure
+/// — no daemon, no sockets — so the pure test pins the registered form against
+/// the daemon's own validation (R-T12-1).
+fn announced_info_with_meta(
     instance: &str,
     id: &EndpointId,
     addr: SocketAddr,
+    meta: &LanMetadata,
 ) -> Result<ServiceInfo, DiscoveryError> {
-    let properties = HashMap::from([(TXT_KEY_ID.to_string(), txt_id(id))]);
+    let mut properties = HashMap::from([(TXT_KEY_ID.to_string(), txt_id(id))]);
+    let name = sanitize_txt_value(&meta.name, TXT_MAX_NAME_BYTES);
+    if !name.is_empty() {
+        properties.insert(TXT_KEY_NAME.to_string(), name);
+    }
+    let platform = sanitize_txt_value(&meta.platform, TXT_MAX_PLATFORM_BYTES);
+    if !platform.is_empty() {
+        properties.insert(TXT_KEY_PLATFORM.to_string(), platform);
+    }
+    let short_id = sanitize_txt_value(&meta.short_id, TXT_MAX_SHORT_ID_BYTES);
+    if !short_id.is_empty() {
+        properties.insert(TXT_KEY_SHORT_ID.to_string(), short_id);
+    }
     Ok(ServiceInfo::new(
         SERVICE_TYPE,
         instance,
@@ -87,6 +133,15 @@ fn announced_info(
     )
     .map_err(DiscoveryError::config)?
     .enable_addr_auto())
+}
+
+#[cfg(test)]
+fn announced_info(
+    instance: &str,
+    id: &EndpointId,
+    addr: SocketAddr,
+) -> Result<ServiceInfo, DiscoveryError> {
+    announced_info_with_meta(instance, id, addr, &LanMetadata::default())
 }
 
 impl Announcer {
@@ -105,6 +160,17 @@ impl Announcer {
         id: &EndpointId,
         addr: SocketAddr,
     ) -> Result<Announcer, DiscoveryError> {
+        Self::announce_meta(instance, id, addr, &LanMetadata::default())
+    }
+
+    /// Announces `instance` on [`SERVICE_TYPE`] with optional display metadata
+    /// (`name`, `plat`, `sid`) attached to the TXT record.
+    pub fn announce_meta(
+        instance: &str,
+        id: &EndpointId,
+        addr: SocketAddr,
+        meta: &LanMetadata,
+    ) -> Result<Announcer, DiscoveryError> {
         // N-T12-2: the no-port contract is enforced here, not only documented
         // — port 0 is never a registered SRV port.
         if addr.port() == SERVICE_PORT_FALLBACK {
@@ -113,7 +179,7 @@ impl Announcer {
             )));
         }
         let daemon = daemon()?;
-        let info = announced_info(instance, id, addr)?;
+        let info = announced_info_with_meta(instance, id, addr, meta)?;
         let fullname = info.get_fullname().to_string();
         daemon.register(info).map_err(DiscoveryError::mdns)?;
         Ok(Announcer {
@@ -167,18 +233,11 @@ pub fn browse(window: Duration) -> Result<Vec<LanDevice>, DiscoveryError> {
     while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
         match receiver.recv_timeout(remaining) {
             Ok(ServiceEvent::ServiceResolved(info)) => {
-                let Some(id_b64) = info.get_properties().get_property_val_str(TXT_KEY_ID) else {
+                let Some(device) = device_from_resolved(&info) else {
                     continue;
                 };
-                let Some(addr) = resolved_addr(&info) else {
-                    continue;
-                };
-                let device = LanDevice {
-                    id_b64: id_b64.to_string(),
-                    addr,
-                };
-                if let Some(existing) = devices.iter_mut().find(|device| device.id_b64 == id_b64) {
-                    existing.addr = device.addr;
+                if let Some(existing) = devices.iter_mut().find(|d| d.id_b64 == device.id_b64) {
+                    merge_lan_device_in_place(existing, device);
                 } else {
                     devices.push(device);
                 }
@@ -229,14 +288,27 @@ fn bracketed_address(input: &str) -> Option<IpAddr> {
 pub fn resolve_input(input: &str, known: &[LanDevice]) -> Option<LanDevice> {
     let input = input.trim();
     if let Ok(ip) = input.parse::<IpAddr>() {
-        return known.iter().find(|device| device.addr.ip() == ip).cloned();
+        return known
+            .iter()
+            .find(|device| {
+                device.addr.ip() == ip || device.addrs.iter().any(|addr| addr.ip() == ip)
+            })
+            .cloned();
     }
     if let Ok(socket) = input.parse::<SocketAddr>() {
-        return known.iter().find(|device| device.addr == socket).cloned();
+        return known
+            .iter()
+            .find(|device| device.addr == socket || device.addrs.contains(&socket))
+            .cloned();
     }
     // A bracketed literal without a port matches by its address.
     if let Some(ip) = bracketed_address(input) {
-        return known.iter().find(|device| device.addr.ip() == ip).cloned();
+        return known
+            .iter()
+            .find(|device| {
+                device.addr.ip() == ip || device.addrs.iter().any(|addr| addr.ip() == ip)
+            })
+            .cloned();
     }
     let name = input.strip_suffix('.').unwrap_or(input);
     known
@@ -252,11 +324,14 @@ pub fn resolve_input(input: &str, known: &[LanDevice]) -> Option<LanDevice> {
 }
 
 /// Everything the discovery module can fail with: `Mdns` carries the daemon's
-/// complaint, `Config` a malformed announce target or cache entry.
+/// complaint, `Beacon` a UDP beacon socket/protocol failure, `Config` a
+/// malformed announce target or cache entry.
 #[derive(Debug, thiserror::Error)]
 pub enum DiscoveryError {
     #[error("mdns: {0}")]
     Mdns(String),
+    #[error("beacon: {0}")]
+    Beacon(String),
     #[error("config: {0}")]
     Config(String),
 }
@@ -271,11 +346,10 @@ impl DiscoveryError {
     }
 }
 
-/// Assembles the dial target for a cache entry:
-/// `EndpointAddr::from_parts(id, [TransportAddr::Ip(addr)])` — the constructor
-/// path, because both types are `#[non_exhaustive]` and field construction
-/// from outside the crate does not compile (E0639). The variant is `Ip`, not
-/// `ip`.
+/// Assembles the dial target for a cache entry: injects all unique
+/// non-loopback `SocketAddr`s from `device.addr` and `device.addrs` (falling
+/// back to `[device.addr]` when only loopback sockets are present, such as in
+/// local loopback unit tests).
 pub fn lan_endpoint_addr(device: &LanDevice) -> Result<EndpointAddr, DiscoveryError> {
     let id = id_from_txt(&device.id_b64).ok_or_else(|| {
         DiscoveryError::Config(format!(
@@ -283,9 +357,26 @@ pub fn lan_endpoint_addr(device: &LanDevice) -> Result<EndpointAddr, DiscoveryEr
             device.id_b64
         ))
     })?;
+    let mut non_loopback: Vec<SocketAddr> = Vec::new();
+    for addr in std::iter::once(device.addr).chain(device.addrs.iter().copied()) {
+        if addr.port() == SERVICE_PORT_FALLBACK
+            || addr.ip().is_loopback()
+            || addr.ip().is_unspecified()
+        {
+            continue;
+        }
+        if !non_loopback.contains(&addr) {
+            non_loopback.push(addr);
+        }
+    }
+    if non_loopback.is_empty() {
+        non_loopback.push(device.addr);
+    } else {
+        non_loopback.sort_by_key(|a| addr_priority(a.ip()));
+    }
     Ok(EndpointAddr::from_parts(
         id,
-        [TransportAddr::Ip(device.addr)],
+        non_loopback.into_iter().map(TransportAddr::Ip),
     ))
 }
 
@@ -325,18 +416,167 @@ fn announced_host(device: &LanDevice) -> Option<String> {
     id_from_txt(&device.id_b64).map(|id| host_record(&id))
 }
 
-/// The daemon's resolved service as one dial target: the SRV port with the
-/// first resolved address (IPv4 preferred for a deterministic pick).
-fn resolved_addr(info: &ResolvedService) -> Option<SocketAddr> {
+/// Whether `v4` falls in RFC 2544 `198.18.0.0/15`, commonly allocated by proxy
+/// TUN virtual adapters (Clash/Sing-box) and not reachable across a physical LAN.
+pub(crate) fn is_benchmark_v4(v4: Ipv4Addr) -> bool {
+    let [a, b, _, _] = v4.octets();
+    a == 198 && (b == 18 || b == 19)
+}
+
+fn is_ipv6_link_local(v6: Ipv6Addr) -> bool {
+    (v6.segments()[0] & 0xffc0) == 0xfe80
+}
+
+/// Deterministic priority key for picking a primary LAN address (smaller wins):
+/// physical RFC 1918 LAN IPv4 (`192.168.x.x` > `10.x.x.x` > `172.16-31.x.x`)
+/// ahead of other IPv4, IPv6, virtual TUN (`198.18.x.x`) / link-local
+/// (`169.254.x.x`), and loopback/unspecified last.
+pub fn addr_priority(ip: IpAddr) -> u8 {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_loopback() || v4.is_unspecified() {
+                7
+            } else if v4.is_link_local() || is_benchmark_v4(v4) {
+                6
+            } else {
+                let [a, b, _, _] = v4.octets();
+                if a == 192 && b == 168 {
+                    0
+                } else if a == 10 {
+                    1
+                } else if a == 172 && (16..=31).contains(&b) {
+                    2
+                } else {
+                    3
+                }
+            }
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() {
+                7
+            } else if is_ipv6_link_local(v6) {
+                5
+            } else {
+                4
+            }
+        }
+    }
+}
+
+/// Picks the best dialable socket address from an iterator of candidates,
+/// ignoring port 0 (`SERVICE_PORT_FALLBACK`) and preferring physical LAN IPv4.
+pub fn pick_preferred_addr(addrs: impl IntoIterator<Item = SocketAddr>) -> Option<SocketAddr> {
+    addrs
+        .into_iter()
+        .filter(|a| a.port() != SERVICE_PORT_FALLBACK && !a.ip().is_unspecified())
+        .min_by_key(|a| addr_priority(a.ip()))
+}
+
+/// Trims control characters and truncates `raw` on a UTF-8 char boundary to at
+/// most `max_bytes` bytes.
+pub(crate) fn sanitize_txt_value(raw: &str, max_bytes: usize) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    if cleaned.len() <= max_bytes {
+        return cleaned;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !cleaned.is_char_boundary(end) {
+        end -= 1;
+    }
+    cleaned[..end].to_owned()
+}
+
+/// Merges `incoming` into `existing` (same `id_b64`): unions all non-zero
+/// `SocketAddr`s, re-selects the preferred primary `addr`, and fills/updates
+/// metadata whenever `incoming` provides non-empty values.
+pub fn merge_lan_device_in_place(existing: &mut LanDevice, incoming: LanDevice) {
+    let mut all: Vec<SocketAddr> = Vec::new();
+    for addr in std::iter::once(existing.addr)
+        .chain(existing.addrs.iter().copied())
+        .chain(std::iter::once(incoming.addr))
+        .chain(incoming.addrs.iter().copied())
+    {
+        if addr.port() == SERVICE_PORT_FALLBACK || addr.ip().is_unspecified() {
+            continue;
+        }
+        if !all.contains(&addr) {
+            all.push(addr);
+        }
+    }
+    let has_non_loopback = all.iter().any(|a| !a.ip().is_loopback());
+    if has_non_loopback {
+        all.retain(|a| !a.ip().is_loopback());
+    }
+    all.sort_by_key(|a| addr_priority(a.ip()));
+    if let Some(&best) = all.first() {
+        existing.addr = best;
+    }
+    existing.addrs = all;
+    if !incoming.name.trim().is_empty() {
+        existing.name = incoming.name;
+    }
+    if !incoming.platform.trim().is_empty() {
+        existing.platform = incoming.platform;
+    }
+    if !incoming.short_id.trim().is_empty() {
+        existing.short_id = incoming.short_id;
+    }
+}
+
+/// Converts a resolved mDNS service into a [`LanDevice`], collecting all
+/// non-loopback interface addresses and gracefully parsing optional TXT
+/// metadata (`name`, `plat`, `sid`) while staying compatible with legacy
+/// `id`-only records.
+fn device_from_resolved(info: &ResolvedService) -> Option<LanDevice> {
+    let id_b64 = info.get_properties().get_property_val_str(TXT_KEY_ID)?;
+    id_from_txt(id_b64)?;
     let port = info.get_port();
-    info.get_addresses()
-        .iter()
-        .map(ScopedIp::to_ip_addr)
-        .min_by_key(|ip| match ip {
-            IpAddr::V4(_) => 0,
-            IpAddr::V6(_) => 1,
-        })
-        .map(|ip| SocketAddr::new(ip, port))
+    if port == SERVICE_PORT_FALLBACK {
+        return None;
+    }
+    let mut addrs: Vec<SocketAddr> = Vec::new();
+    for ip in info.get_addresses().iter().map(ScopedIp::to_ip_addr) {
+        if ip.is_unspecified() {
+            continue;
+        }
+        let sock = SocketAddr::new(ip, port);
+        if !addrs.contains(&sock) {
+            addrs.push(sock);
+        }
+    }
+    if addrs.is_empty() {
+        return None;
+    }
+    if addrs.iter().any(|a| !a.ip().is_loopback()) {
+        addrs.retain(|a| !a.ip().is_loopback());
+    }
+    addrs.sort_by_key(|a| addr_priority(a.ip()));
+    let primary = addrs[0];
+    let props = info.get_properties();
+    let name = props
+        .get_property_val_str(TXT_KEY_NAME)
+        .map(|v| sanitize_txt_value(v, TXT_MAX_NAME_BYTES))
+        .unwrap_or_default();
+    let platform = props
+        .get_property_val_str(TXT_KEY_PLATFORM)
+        .map(|v| sanitize_txt_value(v, TXT_MAX_PLATFORM_BYTES))
+        .unwrap_or_default();
+    let short_id = props
+        .get_property_val_str(TXT_KEY_SHORT_ID)
+        .map(|v| sanitize_txt_value(v, TXT_MAX_SHORT_ID_BYTES))
+        .unwrap_or_default();
+    Some(LanDevice {
+        id_b64: id_b64.to_string(),
+        addr: primary,
+        addrs,
+        name,
+        platform,
+        short_id,
+    })
 }
 
 /// The process's one daemon (`ServiceDaemon::new` spawns its own thread and
@@ -360,9 +600,14 @@ mod tests {
     /// derived host name in the assertions is deterministic.
     fn device_for(byte: u8, addr: &str) -> LanDevice {
         let id = iroh::SecretKey::from([byte; 32]).public();
+        let sock: SocketAddr = addr.parse().unwrap();
         LanDevice {
             id_b64: txt_id(&id),
-            addr: addr.parse().unwrap(),
+            addr: sock,
+            addrs: vec![sock],
+            name: String::new(),
+            platform: String::new(),
+            short_id: String::new(),
         }
     }
 
@@ -381,9 +626,14 @@ mod tests {
     #[test]
     fn resolve_input_matches_ip_and_ignores_case_of_host() {
         let id = iroh::SecretKey::from([3u8; 32]).public();
+        let sock: SocketAddr = "192.168.1.20:48123".parse().unwrap();
         let device = LanDevice {
             id_b64: txt_id(&id),
-            addr: "192.168.1.20:48123".parse().unwrap(),
+            addr: sock,
+            addrs: vec![sock, "10.0.0.20:48123".parse().unwrap()],
+            name: "DevBox".into(),
+            platform: "windows".into(),
+            short_id: "123456789".into(),
         };
         let known = vec![device.clone()];
         // The IP matches exactly (whitespace the paste leaves behind is trimmed).
@@ -392,6 +642,8 @@ mod tests {
             resolve_input(" 192.168.1.20 ", &known),
             Some(device.clone())
         );
+        // Secondary NIC IP in `addrs` also matches.
+        assert_eq!(resolve_input("10.0.0.20", &known), Some(device.clone()));
         // The announced host name matches ASCII-case-insensitively, with or
         // without its trailing dot. Built through `host_record` (the one
         // derivation the announcer and the matcher share) — N-T12-1.
@@ -420,9 +672,14 @@ mod tests {
     #[test]
     fn resolve_input_matches_ipv6_literals_bare_and_bracketed() {
         let id = iroh::SecretKey::from([6u8; 32]).public();
+        let sock: SocketAddr = "[fe80::1]:48123".parse().unwrap();
         let device = LanDevice {
             id_b64: txt_id(&id),
-            addr: "[fe80::1]:48123".parse().unwrap(),
+            addr: sock,
+            addrs: vec![sock],
+            name: String::new(),
+            platform: String::new(),
+            short_id: String::new(),
         };
         let known = vec![device.clone()];
         // The bare literal matches by address, like any IP literal.
@@ -464,11 +721,76 @@ mod tests {
         let broken = LanDevice {
             id_b64: "not-the-announced-form!".into(),
             addr: device.addr,
+            addrs: vec![device.addr],
+            name: String::new(),
+            platform: String::new(),
+            short_id: String::new(),
         };
         assert!(matches!(
             lan_endpoint_addr(&broken),
             Err(DiscoveryError::Config(_))
         ));
+    }
+
+    #[test]
+    fn lan_endpoint_addr_injects_all_non_loopback_and_prefers_physical_private_ipv4() {
+        let id = iroh::SecretKey::from([8u8; 32]).public();
+        let lan_192: SocketAddr = "192.168.31.93:65057".parse().unwrap();
+        let lan_10: SocketAddr = "10.0.5.12:65057".parse().unwrap();
+        let tun_198: SocketAddr = "198.18.0.1:65057".parse().unwrap();
+        let apipa: SocketAddr = "169.254.1.2:65057".parse().unwrap();
+        let loopback: SocketAddr = "127.0.0.1:65057".parse().unwrap();
+
+        assert_eq!(
+            pick_preferred_addr([loopback, apipa, tun_198, lan_10, lan_192]),
+            Some(lan_192)
+        );
+        assert_eq!(
+            pick_preferred_addr([loopback, apipa, tun_198, lan_10]),
+            Some(lan_10)
+        );
+
+        let device = LanDevice {
+            id_b64: txt_id(&id),
+            addr: tun_198,
+            addrs: vec![loopback, tun_198, lan_10, lan_192],
+            name: "MultiNic".into(),
+            platform: "windows".into(),
+            short_id: String::new(),
+        };
+        let ep = lan_endpoint_addr(&device).unwrap();
+        let ips: Vec<SocketAddr> = ep.ip_addrs().copied().collect();
+        assert!(!ips.contains(&loopback), "loopback must be excluded");
+        assert!(ips.contains(&lan_192));
+        assert!(ips.contains(&lan_10));
+        assert!(ips.contains(&tun_198));
+        assert_eq!(ips.len(), 3);
+    }
+
+    #[test]
+    fn announce_meta_populates_txt_and_tolerates_legacy_id_only() {
+        let id = iroh::SecretKey::from([10u8; 32]).public();
+        let addr: SocketAddr = "192.168.1.20:48123".parse().unwrap();
+        let meta = LanMetadata {
+            name: "办公电脑".into(),
+            platform: "windows".into(),
+            short_id: "123456789".into(),
+        };
+        let info = announced_info_with_meta("YQdesk-123456789", &id, addr, &meta)
+            .expect("ServiceInfo with metadata must build");
+        assert_eq!(info.get_property_val_str(TXT_KEY_NAME), Some("办公电脑"));
+        assert_eq!(info.get_property_val_str(TXT_KEY_PLATFORM), Some("windows"));
+        assert_eq!(
+            info.get_property_val_str(TXT_KEY_SHORT_ID),
+            Some("123456789")
+        );
+
+        // Legacy id-only ServiceInfo has no name/plat/sid properties.
+        let legacy = announced_info("YQdesk-a1b2c3", &id, addr).unwrap();
+        assert!(legacy.get_property_val_str(TXT_KEY_ID).is_some());
+        assert_eq!(legacy.get_property_val_str(TXT_KEY_NAME), None);
+        assert_eq!(legacy.get_property_val_str(TXT_KEY_PLATFORM), None);
+        assert_eq!(legacy.get_property_val_str(TXT_KEY_SHORT_ID), None);
     }
 
     /// R-T12-1: the `ServiceInfo` the announcer registers must be one the

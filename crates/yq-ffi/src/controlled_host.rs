@@ -32,7 +32,9 @@ use crate::auth_store::{
 };
 #[cfg(test)]
 pub(crate) use crate::presence_host::apply_directory_devices;
-use crate::presence_host::{run_lan_announcer, run_presence_supervisor};
+use crate::presence_host::{
+    LanDiscoveryCache, run_lan_announcer, run_lan_scanner, run_presence_supervisor,
+};
 use crate::state::{AppState, PromptSnapshot, short_id, unix_ms_now};
 use crate::terminal_host::ControlledTerminalHost;
 use crate::wol_host;
@@ -270,6 +272,29 @@ pub fn spawn_controlled_host_with_options(
     controlling_short_id: Arc<Mutex<Option<String>>>,
     options: ControlledHostOptions,
 ) -> ControlledBridge {
+    spawn_controlled_host_full(
+        runtime,
+        data_dir,
+        secret_key,
+        auth_state,
+        state,
+        controlling_short_id,
+        options,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_controlled_host_full(
+    runtime: &tokio::runtime::Handle,
+    data_dir: PathBuf,
+    secret_key: SecretKey,
+    auth_state: Arc<FfiAuthState>,
+    state: Arc<AppState>,
+    controlling_short_id: Arc<Mutex<Option<String>>>,
+    options: ControlledHostOptions,
+    lan_cache: Option<Arc<LanDiscoveryCache>>,
+) -> ControlledBridge {
     let (allow_tx, allow_rx) = watch::channel(options.initial_allow_remote);
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (prompt_tx, prompt_rx) = mpsc::channel(1);
@@ -324,6 +349,7 @@ pub fn spawn_controlled_host_with_options(
         auth_state,
         state,
         controlling_short_id,
+        lan_cache,
         allow_rx,
         cmd_rx,
         Arc::new(tokio::sync::Mutex::new(prompt_rx)),
@@ -355,6 +381,7 @@ async fn run_controlled_host(
     auth: Arc<FfiAuthState>,
     state: Arc<AppState>,
     controlling_short_id: Arc<Mutex<Option<String>>>,
+    lan_cache: Option<Arc<LanDiscoveryCache>>,
     mut allow_rx: watch::Receiver<bool>,
     mut cmd_rx: mpsc::UnboundedReceiver<ControlledCommand>,
     prompt_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<PromptAnswer>>>,
@@ -428,20 +455,37 @@ async fn run_controlled_host(
         node.endpoint.clone(),
         Arc::clone(&state),
         Arc::clone(&controlling_short_id),
+        lan_cache.clone(),
         shutdown_rx.clone(),
-        presence_reload_rx,
+        presence_reload_rx.clone(),
         service_delegated_rx.clone(),
     ));
 
-    // LAN mDNS announcer task.
+    // Controlled-side dual-stack LAN announcer (mDNS TXT + Ed25519 UDP 48710 responder).
     let lan_task = tokio::spawn(run_lan_announcer(
         node.endpoint.clone(),
-        node.addr.id,
+        secret_key.clone(),
         data_dir.clone(),
         Arc::clone(&state),
         shutdown_rx.clone(),
         service_delegated_rx.clone(),
+        allow_rx.clone(),
+        presence_reload_rx,
     ));
+
+    // Controller-side active LAN scanner (runs whenever lan_discovery == true,
+    // independent of service_delegated or directory server configuration).
+    let lan_scanner_task = lan_cache.map(|cache| {
+        tokio::spawn(run_lan_scanner(
+            node.endpoint.clone(),
+            node.addr.id,
+            data_dir.clone(),
+            Arc::clone(&state),
+            Arc::clone(&controlling_short_id),
+            cache,
+            shutdown_rx.clone(),
+        ))
+    });
 
     let offer = VideoOffer {
         display: DisplayInfo {
@@ -612,6 +656,9 @@ async fn run_controlled_host(
 
     presence_task.abort();
     lan_task.abort();
+    if let Some(task) = lan_scanner_task {
+        task.abort();
+    }
     let _ = tokio::time::timeout(PIPELINE_JOIN_BOUND, node.endpoint.close()).await;
 }
 

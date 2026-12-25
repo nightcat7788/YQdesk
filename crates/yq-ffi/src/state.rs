@@ -25,6 +25,8 @@ pub struct AppStateSnapshot {
     pub server_url: String,
     pub registration_code: String,
     pub lan_discovery: bool,
+    pub lan_scanning: bool,
+    pub lan_devices: Vec<LanDeviceSnapshot>,
     pub discovery_status: String,
     pub network_status: String,
     pub network_status_kind: String,
@@ -256,6 +258,20 @@ pub struct TrustedDeviceSnapshot {
     pub permission: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanDeviceSnapshot {
+    pub id: String,
+    pub endpoint_id: String,
+    pub short_id: String,
+    pub name: String,
+    pub platform: String,
+    pub lan_addr: String,
+    pub ip: String,
+    pub account_bound: bool,
+    pub last_seen_unix_ms: u64,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceSnapshot {
@@ -271,6 +287,9 @@ pub struct DeviceSnapshot {
     pub last_seen_unix_ms: u64,
     pub mac: String,
     pub broadcast: String,
+    pub is_lan: bool,
+    pub lan_addr: String,
+    pub lan_target: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -531,6 +550,8 @@ impl Default for AppStateSnapshot {
             server_url: String::new(),
             registration_code: String::new(),
             lan_discovery: true,
+            lan_scanning: false,
+            lan_devices: Vec::new(),
             discovery_status: String::new(),
             network_status: String::new(),
             network_status_kind: "info".to_owned(),
@@ -766,6 +787,7 @@ pub fn unix_ms_now() -> u64 {
 pub enum TargetKind {
     Ticket,
     ShortId,
+    LanDirect,
     LanAddress,
     Invalid,
 }
@@ -774,6 +796,12 @@ pub fn classify_target(partner_id: &str) -> TargetKind {
     let trimmed = partner_id.trim();
     if trimmed.starts_with("YQ1.") {
         TargetKind::Ticket
+    } else if let Some(rest) = trimmed.strip_prefix("lan:") {
+        if discovery::id_from_txt(rest.trim()).is_some() {
+            TargetKind::LanDirect
+        } else {
+            TargetKind::Invalid
+        }
     } else {
         let normalized = normalize_short_id(trimmed);
         if normalized.len() == 9 && normalized.bytes().all(|b| b.is_ascii_digit()) {

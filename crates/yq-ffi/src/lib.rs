@@ -1250,6 +1250,25 @@ mod tests {
             dispatch_val(&serde_json::json!({ "op": "macro_delete", "id": "m-test" }))["ok"],
             true
         );
+
+        // LAN discovery contract: camelCase fields, refresh_lan command, and lan:<id_b64> target.
+        assert!(state["lanScanning"].is_boolean());
+        assert!(state["lanDevices"].is_array());
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "refresh_lan" }))["ok"],
+            true
+        );
+        let sample_id = iroh::SecretKey::from([77u8; 32]).public();
+        let lan_target = format!("lan:{}", yq_core::discovery::txt_id(&sample_id));
+        assert_eq!(
+            state::classify_target(&lan_target),
+            state::TargetKind::LanDirect
+        );
+        assert_eq!(
+            state::classify_target("lan:not-a-valid-key"),
+            state::TargetKind::Invalid
+        );
+
         unsafe { yq_ffi_shutdown() };
     }
 }

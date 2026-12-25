@@ -1814,9 +1814,14 @@ mod tests {
     #[test]
     fn a_lan_target_dials_the_handed_over_device_without_browsing() {
         let id = iroh::SecretKey::generate().public();
+        let sock: std::net::SocketAddr = "192.0.2.10:48120".parse().expect("测试：文档地址");
         let device = discovery::LanDevice {
             id_b64: discovery::txt_id(&id),
-            addr: "192.0.2.10:48120".parse().expect("测试：文档地址"),
+            addr: sock,
+            addrs: vec![sock],
+            name: String::new(),
+            platform: String::new(),
+            short_id: String::new(),
         };
         let (relay, dial) = lan_dial(&device, Some(" 6 6 6 6 ")).expect("测试：LAN 拨号决策");
         assert_eq!(

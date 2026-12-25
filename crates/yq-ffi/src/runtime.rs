@@ -20,11 +20,12 @@ use crate::auth_store::{
     set_fixed_password, untrust,
 };
 use crate::controlled_host::{
-    ControlledBridge, ControlledHostOptions, PromptAnswer, spawn_controlled_host_with_options,
+    ControlledBridge, ControlledHostOptions, PromptAnswer, spawn_controlled_host_full,
 };
 use crate::controller_host::ControllerHost;
 use crate::file_host::{self, FileHostCmd};
 use crate::port_forward_host;
+use crate::presence_host::LanDiscoveryCache;
 use crate::preset_host;
 use crate::service_host::{
     ServiceAction, ServiceCoordinator, is_status_fresh, program_data_root,
@@ -44,6 +45,8 @@ struct FfiRuntime {
     data_dir: PathBuf,
     runtime: Option<tokio::runtime::Runtime>,
     state: Arc<AppState>,
+    controlling_short_id: Arc<Mutex<Option<String>>>,
+    lan_cache: Arc<LanDiscoveryCache>,
     controlled: Arc<ControlledBridge>,
     controller: ControllerHost,
     service: Arc<ServiceCoordinator>,
@@ -173,7 +176,8 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
     let (delegated_tx, delegated_rx) = tokio::sync::watch::channel(initial_delegated);
 
     let controlling_short_id = Arc::new(Mutex::new(None));
-    let controlled = Arc::new(spawn_controlled_host_with_options(
+    let lan_cache = Arc::new(LanDiscoveryCache::new());
+    let controlled = Arc::new(spawn_controlled_host_full(
         &rt_handle,
         data_dir.clone(),
         node_key.key.clone(),
@@ -185,6 +189,7 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
             spawn_overlay: true,
             service_delegated_rx: delegated_rx,
         },
+        Some(Arc::clone(&lan_cache)),
     ));
     let service = ServiceCoordinator::spawn(
         &rt_handle,
@@ -203,19 +208,23 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
         Arc::clone(&state),
         Arc::clone(&controlled),
         Arc::clone(&controlling_short_id),
+        Arc::clone(&lan_cache),
     );
     let controller = ControllerHost::new(
         rt_handle,
         data_dir.clone(),
         node_key.key,
         Arc::clone(&state),
-        controlling_short_id,
+        Arc::clone(&controlling_short_id),
+        Arc::clone(&lan_cache),
     );
 
     *slot = Some(Arc::new(FfiRuntime {
         data_dir,
         runtime: Some(rt),
         state,
+        controlling_short_id,
+        lan_cache,
         controlled,
         controller,
         service,
@@ -292,6 +301,7 @@ enum Command {
     SetLanDiscovery {
         enabled: bool,
     },
+    RefreshLan,
     SetOverlayShow {
         show: bool,
     },
@@ -686,11 +696,39 @@ pub fn dispatch_json(cmd_str: &str) -> String {
         },
         Command::SetLanDiscovery { enabled } => match save_lan_discovery(&rt.data_dir, enabled) {
             Ok(()) => {
-                rt.state.update(|s| s.lan_discovery = enabled);
+                if enabled {
+                    rt.state.update(|s| {
+                        s.lan_discovery = true;
+                        s.lan_scanning = true;
+                    });
+                } else {
+                    rt.lan_cache.clear_lan_devices();
+                    rt.state.update(|s| {
+                        s.lan_discovery = false;
+                        s.lan_scanning = false;
+                    });
+                    rt.lan_cache.sync_to_state(
+                        &rt.data_dir,
+                        &rt.state,
+                        &rt.controlling_short_id,
+                    );
+                }
+                rt.lan_cache.trigger_refresh();
+                rt.controlled.reload_presence();
                 DispatchResponse::ok().to_json()
             }
             Err(err) => DispatchResponse::err(format!("保存局域网发现开关失败：{err}")).to_json(),
         },
+        Command::RefreshLan => {
+            if rt.state.lock().lan_discovery {
+                rt.state.update(|s| s.lan_scanning = true);
+                rt.lan_cache.trigger_refresh();
+                DispatchResponse::ok_msg("正在扫描局域网设备…").to_json()
+            } else {
+                rt.state.update(|s| s.lan_scanning = false);
+                DispatchResponse::ok_msg("局域网发现已关闭").to_json()
+            }
+        }
         Command::SetOverlayShow { show } => {
             if let Err(reason) = rt.controlled.set_overlay_show(show) {
                 return DispatchResponse::err(reason).to_json();
@@ -1119,10 +1157,16 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
             Err(err) => DispatchResponse::err(err).to_json(),
         },
-        Command::RefreshDevices => match rt.account.refresh_devices() {
-            Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
-            Err(err) => DispatchResponse::err(err).to_json(),
-        },
+        Command::RefreshDevices => {
+            if rt.state.lock().lan_discovery {
+                rt.state.update(|s| s.lan_scanning = true);
+                rt.lan_cache.trigger_refresh();
+            }
+            match rt.account.refresh_devices() {
+                Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
+                Err(err) => DispatchResponse::err(err).to_json(),
+            }
+        }
         Command::AccountBindLocal => match rt.account.bind_local() {
             Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
             Err(err) => DispatchResponse::err(err).to_json(),

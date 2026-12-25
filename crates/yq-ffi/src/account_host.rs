@@ -17,7 +17,7 @@ use yq_core::settings::{
 
 use crate::auth_store::{save_network, save_short_id};
 use crate::controlled_host::ControlledBridge;
-use crate::presence_host::apply_directory_devices;
+use crate::presence_host::{LanDiscoveryCache, apply_directory_devices_with_lan};
 use crate::state::{AppState, current_platform, local_host_name, normalize_short_id, unix_ms_now};
 use crate::wol_host;
 
@@ -152,6 +152,7 @@ pub fn is_same_account_trusted_peer(data_dir: &Path, remote: &EndpointId) -> boo
 /// (immediately clearing it whenever this device is no longer bound), syncs
 /// `account.json`'s `device_bound` flag, and merges cloud WOL bindings into
 /// `settings.json`.
+#[cfg(test)]
 pub fn apply_account_devices_and_peers(
     data_dir: &Path,
     local_public_key: &str,
@@ -159,6 +160,26 @@ pub fn apply_account_devices_and_peers(
     rows: Vec<DeviceRow>,
     state: &Arc<AppState>,
     controlling_short_id: &Arc<Mutex<Option<String>>>,
+) {
+    apply_account_devices_and_peers_with_lan(
+        data_dir,
+        local_public_key,
+        local_short_id,
+        rows,
+        state,
+        controlling_short_id,
+        None,
+    );
+}
+
+pub(crate) fn apply_account_devices_and_peers_with_lan(
+    data_dir: &Path,
+    local_public_key: &str,
+    local_short_id: Option<&str>,
+    rows: Vec<DeviceRow>,
+    state: &Arc<AppState>,
+    controlling_short_id: &Arc<Mutex<Option<String>>>,
+    lan_cache: Option<&LanDiscoveryCache>,
 ) {
     let (this_device_bound, self_short_id) = match rows.iter().find(|r| {
         (!r.public_key.is_empty() && r.public_key == local_public_key)
@@ -267,7 +288,14 @@ pub fn apply_account_devices_and_peers(
 
     // Also update local device_id if the server returned our own row.
     let resolved_local_id = self_short_id.as_deref().or(local_short_id);
-    apply_directory_devices(state, controlling_short_id, resolved_local_id, rows);
+    apply_directory_devices_with_lan(
+        state,
+        controlling_short_id,
+        resolved_local_id,
+        rows,
+        lan_cache,
+        Some(data_dir),
+    );
 
     state.update(|s| {
         s.account.this_device_bound = this_device_bound;
@@ -283,6 +311,7 @@ pub struct AccountHost {
     state: Arc<AppState>,
     controlled: Arc<ControlledBridge>,
     controlling_short_id: Arc<Mutex<Option<String>>>,
+    lan_cache: Arc<LanDiscoveryCache>,
     busy: Arc<AtomicBool>,
 }
 
@@ -299,13 +328,14 @@ impl Drop for BusyGuard {
 }
 
 impl AccountHost {
-    pub fn new(
+    pub(crate) fn new(
         runtime: tokio::runtime::Handle,
         data_dir: PathBuf,
         secret_key: SecretKey,
         state: Arc<AppState>,
         controlled: Arc<ControlledBridge>,
         controlling_short_id: Arc<Mutex<Option<String>>>,
+        lan_cache: Arc<LanDiscoveryCache>,
     ) -> Self {
         Self {
             runtime,
@@ -314,6 +344,7 @@ impl AccountHost {
             state,
             controlled,
             controlling_short_id,
+            lan_cache,
             busy: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -417,6 +448,7 @@ impl AccountHost {
         let state = Arc::clone(&self.state);
         let controlled = Arc::clone(&self.controlled);
         let controlling_short_id = Arc::clone(&self.controlling_short_id);
+        let lan_cache = Arc::clone(&self.lan_cache);
 
         self.runtime.spawn(async move {
             let _guard = guard;
@@ -516,13 +548,14 @@ impl AccountHost {
             if let Ok(rows) = auth_dir.account_devices(&reply.session_token).await {
                 let local_pk = secret_key.public().to_string();
                 let local_id = resolve_local_short_id(&data_dir, &state);
-                apply_account_devices_and_peers(
+                apply_account_devices_and_peers_with_lan(
                     &data_dir,
                     &local_pk,
                     local_id.as_deref(),
                     rows,
                     &state,
                     &controlling_short_id,
+                    Some(&lan_cache),
                 );
             }
 
@@ -562,6 +595,7 @@ impl AccountHost {
             let secret_key = self.secret_key.clone();
             let state = Arc::clone(&self.state);
             let controlling_short_id = Arc::clone(&self.controlling_short_id);
+            let lan_cache = Arc::clone(&self.lan_cache);
             self.runtime.spawn(async move {
                 let settings = SettingsStore::open(&data_dir)
                     .and_then(|s| s.load())
@@ -579,13 +613,14 @@ impl AccountHost {
                 {
                     let local_pk = secret_key.public().to_string();
                     let local_id = resolve_local_short_id(&data_dir, &state);
-                    apply_account_devices_and_peers(
+                    apply_account_devices_and_peers_with_lan(
                         &data_dir,
                         &local_pk,
                         local_id.as_deref(),
                         rows,
                         &state,
                         &controlling_short_id,
+                        Some(&lan_cache),
                     );
                 }
             });
@@ -617,8 +652,10 @@ impl AccountHost {
             s.account.busy = false;
             s.account.status_message = "已退出登录".to_owned();
             s.account.status_kind = "ok".to_owned();
-            s.devices.clear();
         });
+        self.lan_cache.clear_directory_base();
+        self.lan_cache
+            .sync_to_state(&self.data_dir, &self.state, &self.controlling_short_id);
         self.controlled.reload_presence();
 
         if prev.is_logged_in() && !prev.server_url.trim().is_empty() {
@@ -647,6 +684,7 @@ impl AccountHost {
         let state = Arc::clone(&self.state);
         let controlled = Arc::clone(&self.controlled);
         let controlling_short_id = Arc::clone(&self.controlling_short_id);
+        let lan_cache = Arc::clone(&self.lan_cache);
 
         self.runtime.spawn(async move {
             let _guard = guard;
@@ -691,13 +729,14 @@ impl AccountHost {
             if let Ok(rows) = dir.account_devices(&session.session_token).await {
                 let local_pk = secret_key.public().to_string();
                 let local_id = resolve_local_short_id(&data_dir, &state);
-                apply_account_devices_and_peers(
+                apply_account_devices_and_peers_with_lan(
                     &data_dir,
                     &local_pk,
                     local_id.as_deref(),
                     rows,
                     &state,
                     &controlling_short_id,
+                    Some(&lan_cache),
                 );
             }
             controlled.reload_presence();
@@ -725,6 +764,7 @@ impl AccountHost {
         let state = Arc::clone(&self.state);
         let controlled = Arc::clone(&self.controlled);
         let controlling_short_id = Arc::clone(&self.controlling_short_id);
+        let lan_cache = Arc::clone(&self.lan_cache);
 
         self.runtime.spawn(async move {
             let _guard = guard;
@@ -766,13 +806,14 @@ impl AccountHost {
                 Ok(()) | Err(DirectoryError::Status(404)) => {
                     revoke_local_binding(&data_dir, &state);
                     if let Ok(rows) = dir.account_devices(&session.session_token).await {
-                        apply_account_devices_and_peers(
+                        apply_account_devices_and_peers_with_lan(
                             &data_dir,
                             &local_pk,
                             Some(&short_id),
                             rows,
                             &state,
                             &controlling_short_id,
+                            Some(&lan_cache),
                         );
                     }
                     controlled.reload_presence();
@@ -810,6 +851,7 @@ impl AccountHost {
         let state = Arc::clone(&self.state);
         let controlled = Arc::clone(&self.controlled);
         let controlling_short_id = Arc::clone(&self.controlling_short_id);
+        let lan_cache = Arc::clone(&self.lan_cache);
 
         self.runtime.spawn(async move {
             let _guard = guard;
@@ -842,13 +884,14 @@ impl AccountHost {
 
             if let Ok(rows) = dir.account_devices(&session.session_token).await {
                 let local_pk = secret_key.public().to_string();
-                apply_account_devices_and_peers(
+                apply_account_devices_and_peers_with_lan(
                     &data_dir,
                     &local_pk,
                     local_id.as_deref(),
                     rows,
                     &state,
                     &controlling_short_id,
+                    Some(&lan_cache),
                 );
             }
             controlled.reload_presence();
@@ -882,6 +925,7 @@ impl AccountHost {
         let secret_key = self.secret_key.clone();
         let state = Arc::clone(&self.state);
         let controlling_short_id = Arc::clone(&self.controlling_short_id);
+        let lan_cache = Arc::clone(&self.lan_cache);
 
         self.runtime.spawn(async move {
             let _guard = guard;
@@ -915,13 +959,14 @@ impl AccountHost {
             if let Ok(rows) = dir.account_devices(&session.session_token).await {
                 let local_pk = secret_key.public().to_string();
                 let local_id = resolve_local_short_id(&data_dir, &state);
-                apply_account_devices_and_peers(
+                apply_account_devices_and_peers_with_lan(
                     &data_dir,
                     &local_pk,
                     local_id.as_deref(),
                     rows,
                     &state,
                     &controlling_short_id,
+                    Some(&lan_cache),
                 );
             }
             state.update(|s| {
