@@ -17,6 +17,7 @@
 | **阶段 3C：Windows `SYSTEM` 无人值守服务化** | ✅ 已完成 | `crates/yq-service` Session 0 守护进程、`Default ↔ Winlogon` 安全桌面抓屏/注入动态切换 + `SendSAS` 锁屏唤醒、机器级 DPAPI 无损继承 9 位设备 ID、SDDL 最小权限分层存储、GUI 被控自动避让与 5s 心跳失活回退、「设置 › 安全」一键 UAC 安装/同步/启停/卸载。 |
 | **UU 高保真 UI 复刻与电竞/开发特色套件** | ✅ 已完成 | UU 电光蓝视觉体系、响应式设备墙（网格/列表切换与筛选）、多阶段动画连接遮罩、XInput 手柄透传与虚拟手柄图层、云键位映射（FPS/MOBA/办公）与快捷键宏录制回放、TCP-over-QUIC 加密端口映射抽屉。 |
 | **阶段 4A：YUV 4:4:4 真彩与 120/144Hz 高刷** | ✅ 已完成 | 可逆整数 YCoCg-R + `64×64` 脏块 RLE 无损 4:4:4 真彩编解码管线（`1080p` 单像素红蓝文字 `max_abs_err=0`）+ `FlutterDxgiPresenter` `BGRA8` 直通快径 + `60/120/144Hz` `FramePacer` 实时切换。 |
+| **账号体系与多设备绑定（跨端闭环）** | ✅ 已完成 | 自托管 `/api/v1/account/*` 注册/登录/绑定/解绑/云端元数据同步（`accounts`、`account_sessions` SHA-256 90 天会话与 `devices` 幂等迁移 + 多租户隔离）、同账号 Ed25519 互信与单机密码覆盖、云端 WOL/别名同步、`YQdeskService` 账号会话与 `account_peers.json` 无损继承。 |
 
 ---
 

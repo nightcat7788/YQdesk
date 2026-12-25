@@ -60,6 +60,7 @@
 - **系统设置与安全**：`save_alias`、`save_network`、`set_lan_discovery`、`set_overlay_show`、`save_security`、`generate_password`、`change_password`、`untrust_device`、`service_install`、`service_uninstall`、`service_start`、`service_stop`、`service_sync`
 - **会话实时控制**：`select_display`、`set_quality_tier` (`"smooth"|"hd"|"original"`)、`set_privacy_mode`、`set_relative_mouse`、`set_video_paused`、`set_touch_mode` (`"pointer"|"direct"`)、`set_mac_key_swap`、`set_audio`、`set_remote_mute`、`set_clipboard`、`send_shortcut`、`send_text`
 - **加密远程终端与 WOL 唤醒**：`terminal_open`、`terminal_input`、`terminal_clear`、`terminal_close`、`wol_bind`、`wol_unbind`、`wol_wake`
+- **账号与多设备绑定**：`account_register`、`account_login`、`account_logout`、`account_bind_local`、`account_unbind_local`、`account_unbind_device`、`account_rename_device`（同时兼容 `"cmd"` + camelCase 别名；`save_security` 扩展 `accountAutoTrust` / `accountRequirePassword`）
 - **双向文件传输**：`file_browse_local`、`file_back_local`、`file_browse_remote`、`file_back_remote`、`file_mkdir_remote`、`file_send`、`file_pull`、`file_cancel`、`file_open_location`
 
 ---
@@ -80,7 +81,22 @@
 
 ---
 
-## 4. 代码体量与提交流程检查清单
+## 4. 账号体系、多设备绑定与服务继承（`yq-server` / `yq-ffi` / `yq-service`）
+
+1. **服务端账号路由与 SQLite Schema（`crates/yq-server/src/{db,auth,api,account_api}.rs`）**：
+   - **SQLite 表与幂等迁移**：`accounts`（`username COLLATE NOCASE UNIQUE` + Argon2id `password_hash`）、`account_sessions`（仅存储 32B 随机 90 天令牌的 SHA-256 `token_hash` + `idx_account_sessions_account_id`），以及 `devices` 幂等 `ALTER TABLE` 增量列（`account_id`、`alias`、`wol_mac`、`wol_broadcast`、`bound_unix_ms` + `idx_devices_account_id`）。
+   - **HTTP 路由（`/api/v1/account/*`）**：`POST /register`（`RegistrationGuard` + `argon2_permits`）、`POST /login`（`WrongCodeLimiter` + `argon2_permits`，未知用户名执行伪 Argon2id 返回常量 `401`）、`POST /logout`、`GET /devices`、`POST /devices/bind`、`POST /devices/{short_id}/unbind`、`POST /devices/{short_id}/meta`。
+   - **多租户隔离**：`POST /api/v1/devices/challenge`（`ChallengeGuard`）支持凭有效 `X-YQ-Account` 或 `X-YQ-Reg` 注册新设备；一旦 `accounts` 非空，`GET /api/v1/devices` 严格按 `X-YQ-Account` 或 `signed.device.account_id` 隔离设备列表（零账号时保留旧单租户兼容）。
+2. **同账号 Ed25519 互信、单机密码覆盖与云端同步（`crates/yq-ffi/src/account_host.rs`）**：
+   - 仅当 `this_device_bound && account_auto_trust && !account_require_password && !auth_dual` 时，向 `account_peers.json` 中的同账号 Ed25519 `EndpointId` 授予 `permission::CONTROL` 免密互信；开启单机 `account_require_password` 或 `auth_dual` 时强制走密码挑战，退出登录、本地解绑或心跳检测到云端解绑时立即清空 `account_peers.json` 吊销权限。
+   - `wol_bind` / `wol_unbind` / `account_rename_device` 同步云端 `alias`、`wol_mac` 与 `wol_broadcast`（`name` 优先取 `alias`，保留原始 `hostname`），心跳监督器将云端绑定变更回写本地 `settings.json`。
+3. **`YQdeskService` 账号继承与防覆盖不变量（`crates/yq-service/src/acl.rs` / `crates/yq-ffi/src/{account_host,service_host}.rs`）**：
+   - `SEEDED_CONFIG_FILES` 已纳入 `account.json` 与 `account_peers.json`，`service_install` / `service_sync` 自动将账号会话与互信对端同步至系统服务目录；`service_status.json` 仅暴露脱敏的 `accountUsername` 与 `accountBound` 字段。
+   - GUI 登录或绑定本机**严禁调用 `publish`**，避免覆盖 `YQdeskService` 的 QUIC `EndpointAddr`；服务进程共用机器 `node.key` 并通过心跳独立同步 `account_peers.json`。
+
+---
+
+## 5. 代码体量与提交流程检查清单
 
 每次提交前请逐项确认：
 1. **单文件行数检查**：
