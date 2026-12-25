@@ -1,0 +1,364 @@
+//! Two-tier `%ProgramData%\YQdesk` security layout, explicit SDDL DACL
+//! hardening, and user-to-machine DPAPI key inheritance.
+//!
+//! Layout:
+//! - `private\` (`D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`): machine-DPAPI
+//!   `node.key`, `settings.json`, `password.json`, `trusted_devices.json`,
+//!   `pins.json`, `auth_state.json`. Only `SYSTEM` and `Administrators` have
+//!   access; standard users cannot read or tamper with service secrets.
+//! - `owner_code.json` (`D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;<OwnerSID>)`):
+//!   temporary verification code readable only by `SYSTEM`, `Administrators`,
+//!   and the installing user's SID.
+//! - `service_status.json` (`D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;AU)`):
+//!   zero-secret runtime status readable by all authenticated users so GUI can
+//!   coordinate seamlessly without elevation.
+
+use std::path::Path;
+
+use yq_ffi::{
+    OwnerCodeFile, ServiceStatusFile, owner_code_path, service_private_dir, service_status_path,
+    write_owner_code, write_service_status,
+};
+
+/// Only `SYSTEM` (`SY`) and built-in `Administrators` (`BA`), protected with
+/// object/container inheritance (`OICI`) and no inherited ACEs (`D:P`).
+pub const PRIVATE_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+/// `SYSTEM` and `Administrators` full control; `Authenticated Users` (`AU`)
+/// read-only. Must only be applied to zero-secret `service_status.json`.
+pub const STATUS_FILE_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;AU)";
+
+/// Configuration files copied from the user's portable data directory into
+/// `%ProgramData%\YQdesk\private\` during `install` and `sync`.
+const SEEDED_CONFIG_FILES: &[&str] = &[
+    "settings.json",
+    "password.json",
+    "trusted_devices.json",
+    "pins.json",
+    "auth_state.json",
+];
+
+/// Validates a Windows SID string (`S-1-...`) and builds the owner-only SDDL
+/// for `owner_code.json`.
+pub fn owner_code_sddl(owner_sid: &str) -> Result<String, String> {
+    let trimmed = owner_sid.trim();
+    if !trimmed.starts_with("S-1-")
+        || trimmed.len() < 7
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'S' || b == b'-')
+    {
+        return Err(format!("无效的 Windows SID：{trimmed}"));
+    }
+    Ok(format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{trimmed})"))
+}
+
+#[cfg(windows)]
+fn to_wide_nul(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// Resolves the calling process token's user SID string (e.g.
+/// `S-1-5-21-...-1001`) via `OpenProcessToken` + `GetTokenInformation(TokenUser)`
+/// + `ConvertSidToStringSidW`.
+#[cfg(windows)]
+pub fn current_user_sid_string() -> Result<String, String> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::core::PWSTR;
+
+    let mut token = HANDLE::default();
+    // SAFETY: queries current process token with `TOKEN_QUERY`; closed before return.
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+        .map_err(|e| format!("OpenProcessToken 失败：{e}"))?;
+
+    let mut needed = 0u32;
+    // First call probes required buffer length (expected ERROR_INSUFFICIENT_BUFFER).
+    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+    if needed == 0 {
+        unsafe {
+            let _ = CloseHandle(token);
+        }
+        return Err("GetTokenInformation(TokenUser) 返回长度为 0".to_owned());
+    }
+
+    let mut buf = vec![0u8; needed as usize];
+    let info_res = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )
+    };
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+    info_res.map_err(|e| format!("GetTokenInformation(TokenUser) 失败：{e}"))?;
+
+    // SAFETY: `buf` was populated with a valid `TOKEN_USER` struct.
+    let token_user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+    let mut sid_wide = PWSTR::null();
+    // SAFETY: `token_user.User.Sid` lives inside `buf`; `sid_wide` is freed via `LocalFree`.
+    unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_wide) }
+        .map_err(|e| format!("ConvertSidToStringSidW 失败：{e}"))?;
+
+    let sid = unsafe {
+        let s = sid_wide
+            .to_string()
+            .map_err(|e| format!("SID UTF-16 转换失败：{e}"));
+        let _ = LocalFree(Some(HLOCAL(sid_wide.0.cast())));
+        s
+    }?;
+    Ok(sid)
+}
+
+#[cfg(not(windows))]
+pub fn current_user_sid_string() -> Result<String, String> {
+    Err("仅支持 Windows 平台".to_owned())
+}
+
+/// Parses `sddl` via `ConvertStringSecurityDescriptorToSecurityDescriptorW` and
+/// applies its protected DACL onto `path` via `SetNamedSecurityInfoW`.
+#[cfg(windows)]
+pub fn apply_sddl_to_path(path: &Path, sddl: &str) -> Result<(), String> {
+    use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
+        SetNamedSecurityInfoW,
+    };
+    use windows::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    };
+    use windows::core::{BOOL, PCWSTR, PWSTR};
+
+    let sddl_wide = to_wide_nul(sddl);
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+
+    // SAFETY: `sddl_wide` is NUL-terminated UTF-16; `sd` is freed via `LocalFree`.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl_wide.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+    }
+    .map_err(|e| format!("解析 SDDL `{sddl}` 失败：{e}"))?;
+
+    let mut dacl_present = BOOL(0);
+    let mut dacl_ptr: *mut ACL = std::ptr::null_mut();
+    let mut dacl_defaulted = BOOL(0);
+    let dacl_res = unsafe {
+        GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl_ptr, &mut dacl_defaulted)
+    };
+    if let Err(err) = dacl_res {
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+        }
+        return Err(format!("提取安全描述符 DACL 失败：{err}"));
+    }
+    if !dacl_present.as_bool() || dacl_ptr.is_null() {
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+        }
+        return Err(format!("SDDL `{sddl}` 未包含有效 DACL"));
+    }
+
+    let path_str = path.to_string_lossy();
+    let mut path_wide = to_wide_nul(&path_str);
+    // SAFETY: `path_wide` is mutable NUL-terminated UTF-16 and `dacl_ptr` lives
+    // inside `sd` until `LocalFree` below.
+    let status = unsafe {
+        SetNamedSecurityInfoW(
+            PWSTR(path_wide.as_mut_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(dacl_ptr),
+            None,
+        )
+    };
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+    }
+
+    if status != ERROR_SUCCESS {
+        return Err(format!(
+            "为 {} 应用 DACL 失败（错误码 {}）",
+            path.display(),
+            status.0
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn apply_sddl_to_path(_path: &Path, _sddl: &str) -> Result<(), String> {
+    Ok(())
+}
+
+/// Creates `%ProgramData%\YQdesk`, `private\`, `service_status.json`, and
+/// `owner_code.json`, and applies the two-tier least-privilege DACLs.
+pub fn setup_program_data_layout(
+    root: &Path,
+    owner_sid_override: Option<&str>,
+) -> Result<(), String> {
+    let private_dir = service_private_dir(root);
+    std::fs::create_dir_all(&private_dir)
+        .map_err(|e| format!("无法创建 {}：{e}", private_dir.display()))?;
+    apply_sddl_to_path(&private_dir, PRIVATE_DIR_SDDL)?;
+
+    let status_file = service_status_path(root);
+    if !status_file.exists() {
+        write_service_status(root, &ServiceStatusFile::default())?;
+    }
+    apply_sddl_to_path(&status_file, STATUS_FILE_SDDL)?;
+
+    let owner_sid = match owner_sid_override {
+        Some(sid) if !sid.trim().is_empty() => sid.trim().to_owned(),
+        _ => current_user_sid_string()?,
+    };
+    let owner_sddl = owner_code_sddl(&owner_sid)?;
+    let owner_file = owner_code_path(root);
+    if !owner_file.exists() {
+        write_owner_code(root, &OwnerCodeFile::default())?;
+    }
+    apply_sddl_to_path(&owner_file, &owner_sddl)?;
+
+    Ok(())
+}
+
+/// Copies user configuration files and re-wraps the user-DPAPI `node.key` into
+/// machine-DPAPI inside `private_dir` so the 9-digit Device ID, fixed password,
+/// trusted devices, and pins are inherited 100% intact.
+pub fn seed_user_data(seed_dir: &Path, private_dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(private_dir)
+        .map_err(|e| format!("无法创建服务私有目录 {}：{e}", private_dir.display()))?;
+
+    let src_key_path = seed_dir.join("node.key");
+    if src_key_path.is_file() {
+        rewrap_node_key_to_machine(&src_key_path, &private_dir.join("node.key"))?;
+    }
+
+    for name in SEEDED_CONFIG_FILES {
+        let src = seed_dir.join(name);
+        if src.is_file() {
+            let dst = private_dir.join(name);
+            let bytes =
+                std::fs::read(&src).map_err(|e| format!("读取 {} 失败：{e}", src.display()))?;
+            yq_core::settings::write_replaced(&dst, &bytes)
+                .map_err(|e| format!("写入 {} 失败：{e}", dst.display()))?;
+        }
+    }
+
+    Ok(())
+}
+
+fn rewrap_node_key_to_machine(src_path: &Path, dst_path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use yq_core::transport::keys::SecretStore;
+        use yq_platform_windows::dpapi::DpapiFileStore;
+
+        let src_store = DpapiFileStore::new(src_path.to_path_buf());
+        let Some(secret_key) = src_store
+            .load()
+            .map_err(|e| format!("解封用户态 node.key 失败：{e}"))?
+        else {
+            return Ok(());
+        };
+        let dst_store = DpapiFileStore::new_machine(dst_path.to_path_buf());
+        dst_store
+            .save(&secret_key)
+            .map_err(|e| format!("写入机器级 DPAPI node.key 失败：{e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let bytes = std::fs::read(src_path)
+            .map_err(|e| format!("读取 {} 失败：{e}", src_path.display()))?;
+        yq_core::settings::write_replaced(dst_path, &bytes)
+            .map_err(|e| format!("写入 {} 失败：{e}", dst_path.display()))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owner_code_sddl_validates_sid_and_formats_protected_dacl() {
+        let sddl = owner_code_sddl("S-1-5-21-100-200-300-1001").unwrap();
+        assert_eq!(
+            sddl,
+            "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;S-1-5-21-100-200-300-1001)"
+        );
+        assert!(owner_code_sddl("invalid").is_err());
+        assert!(owner_code_sddl("S-1-5-21;inject").is_err());
+        assert!(owner_code_sddl("").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn current_user_sid_and_apply_sddl_work_in_tempdir() {
+        let sid = current_user_sid_string().unwrap();
+        assert!(sid.starts_with("S-1-"), "unexpected SID: {sid}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("owner_test.json");
+        std::fs::write(&file, b"{}").unwrap();
+        // Grant current user full access in the temp test so TempDir cleanup
+        // succeeds even when `cargo test` runs unelevated.
+        let test_sddl = format!("D:P(A;;FA;;;{sid})");
+        apply_sddl_to_path(&file, &test_sddl).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn seed_user_data_inherits_node_key_and_config_files_in_tempdir() {
+        use yq_core::transport::keys::SecretStore;
+        use yq_platform_windows::dpapi::DpapiFileStore;
+
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+
+        let original = iroh::SecretKey::generate();
+        DpapiFileStore::new(src.path().join("node.key"))
+            .save(&original)
+            .unwrap();
+        std::fs::write(
+            src.path().join("settings.json"),
+            b"{\"shortId\":\"123456789\"}",
+        )
+        .unwrap();
+        std::fs::write(src.path().join("password.json"), b"{\"fixed\":null}").unwrap();
+        std::fs::write(src.path().join("trusted_devices.json"), b"{}").unwrap();
+        std::fs::write(src.path().join("pins.json"), b"{}").unwrap();
+
+        seed_user_data(src.path(), dst.path()).unwrap();
+
+        let loaded = DpapiFileStore::new_machine(dst.path().join("node.key"))
+            .load()
+            .unwrap()
+            .expect("machine node.key must exist");
+        assert_eq!(loaded.public(), original.public());
+        assert_eq!(
+            std::fs::read_to_string(dst.path().join("settings.json")).unwrap(),
+            "{\"shortId\":\"123456789\"}"
+        );
+        assert!(dst.path().join("password.json").is_file());
+        assert!(dst.path().join("trusted_devices.json").is_file());
+        assert!(dst.path().join("pins.json").is_file());
+    }
+}

@@ -11,7 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use iroh::SecretKey;
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::{
-    CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+    CRYPT_INTEGER_BLOB, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
+    CryptUnprotectData,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -25,14 +26,32 @@ const KEY_LEN: usize = 32;
 /// The description DPAPI stores with the blob (not a secret).
 const DESCRIPTION: PCWSTR = w!("YQdesk node key");
 
-/// A node key in one file, protected for the current Windows user with DPAPI.
+/// A node key in one file, protected with DPAPI (either per-user by default or
+/// machine-scoped for `LocalSystem` service inheritance).
 pub struct DpapiFileStore {
     path: PathBuf,
+    machine_scope: bool,
 }
 
 impl DpapiFileStore {
+    /// Creates a per-user DPAPI key store (`CRYPTPROTECT_UI_FORBIDDEN`).
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            machine_scope: false,
+        }
+    }
+
+    /// Creates a machine-scoped DPAPI key store
+    /// (`CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE`), readable by
+    /// the `LocalSystem` Windows service inside its ACL-restricted `private\`
+    /// directory so the 9-digit Device ID stays identical across GUI and
+    /// service modes.
+    pub fn new_machine(path: PathBuf) -> Self {
+        Self {
+            path,
+            machine_scope: true,
+        }
     }
 }
 
@@ -81,7 +100,7 @@ impl SecretStore for DpapiFileStore {
 
     fn save(&self, key: &SecretKey) -> Result<(), KeyStoreError> {
         let mut raw = key.to_bytes();
-        let blob = protect(&raw);
+        let blob = protect(&raw, self.machine_scope);
         zeroize_bytes(&mut raw);
         let blob = blob?;
         let mut bytes = Vec::with_capacity(MAGIC.len() + blob.len());
@@ -101,28 +120,24 @@ fn zeroize_bytes(bytes: &mut [u8]) {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Wraps `plain` for the current user; the blob is bound to this Windows
-/// account on this machine.
-fn protect(plain: &[u8]) -> Result<Vec<u8>, KeyStoreError> {
+/// Wraps `plain` with DPAPI. When `machine_scope` is false, the blob is bound
+/// to the current Windows user; when true, `CRYPTPROTECT_LOCAL_MACHINE` binds
+/// it to this machine so the `LocalSystem` service can unwrap it.
+fn protect(plain: &[u8], machine_scope: bool) -> Result<Vec<u8>, KeyStoreError> {
     let input = as_blob(plain)?;
     let mut output = CRYPT_INTEGER_BLOB {
         cbData: 0,
         pbData: std::ptr::null_mut(),
     };
+    let flags = if machine_scope {
+        CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE
+    } else {
+        CRYPTPROTECT_UI_FORBIDDEN
+    };
     // SAFETY: `input` points at `plain` for the call; `output` is a valid
     // out-pointer whose buffer is released in `take_blob`.
-    unsafe {
-        CryptProtectData(
-            &input,
-            DESCRIPTION,
-            None,
-            None,
-            None,
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut output,
-        )
-    }
-    .map_err(|e| KeyStoreError(format!("DPAPI 保护失败：{e}")))?;
+    unsafe { CryptProtectData(&input, DESCRIPTION, None, None, None, flags, &mut output) }
+        .map_err(|e| KeyStoreError(format!("DPAPI 保护失败：{e}")))?;
     take_blob(output)
 }
 
@@ -371,5 +386,35 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         let store = DpapiFileStore::new(path);
         assert!(store.load().is_err());
+    }
+
+    #[test]
+    fn machine_scope_key_survives_save_load_and_rewrap_from_user_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_path = dir.path().join("user.key");
+        let machine_path = dir.path().join("machine.key");
+
+        let user_store = DpapiFileStore::new(user_path);
+        let machine_store = DpapiFileStore::new_machine(machine_path.clone());
+
+        let original = SecretKey::generate();
+        user_store.save(&original).unwrap();
+        let unwrapped = user_store.load().unwrap().expect("user key should unwrap");
+        machine_store.save(&unwrapped).unwrap();
+
+        let bytes = std::fs::read(&machine_path).unwrap();
+        assert!(bytes.starts_with(MAGIC));
+        assert!(
+            !bytes
+                .windows(KEY_LEN)
+                .any(|window| window == original.to_bytes()),
+            "machine-DPAPI key file must not contain plaintext key bytes"
+        );
+
+        let reloaded = machine_store
+            .load()
+            .unwrap()
+            .expect("machine key should load");
+        assert_eq!(reloaded.public(), original.public());
     }
 }

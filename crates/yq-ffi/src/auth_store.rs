@@ -289,6 +289,33 @@ pub fn load_or_create_node_key(data_dir: &Path) -> Result<NodeKey, String> {
     }
 }
 
+/// Loads or creates the persistent node key in `data_dir/node.key` using
+/// machine-scoped DPAPI (`CRYPTPROTECT_LOCAL_MACHINE`) on Windows so the
+/// `LocalSystem` unattended service can unwrap it inside its ACL-protected
+/// `private\` directory.
+pub fn load_or_create_machine_node_key(data_dir: &Path) -> Result<NodeKey, String> {
+    let key_path = data_dir.join("node.key");
+    #[cfg(windows)]
+    {
+        let store = DpapiFileStore::new_machine(key_path);
+        load_or_create(&store).map_err(|e| format!("服务节点密钥：{e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        let store = PlainFileSecretStore { path: key_path };
+        load_or_create(&store).map_err(|e| format!("服务节点密钥：{e}"))
+    }
+}
+
+/// Returns `true` when a fixed unattended access password is configured.
+pub fn has_fixed_password(data_dir: &Path) -> bool {
+    PasswordStoreFile::open(data_dir)
+        .and_then(|s| s.load())
+        .ok()
+        .and_then(|p| p.fixed)
+        .is_some()
+}
+
 #[cfg(not(windows))]
 struct PlainFileSecretStore {
     path: PathBuf,

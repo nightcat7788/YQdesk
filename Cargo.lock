@@ -8983,6 +8983,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows 0.101.0",
  "yq-core",
  "yq-platform-windows",
 ]
@@ -9022,6 +9023,23 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "yq-core",
+]
+
+[[package]]
+name = "yq-service"
+version = "0.1.0"
+dependencies = [
+ "iroh",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "windows 0.101.0",
+ "yq-core",
+ "yq-ffi",
+ "yq-platform-windows",
 ]
 
 [[package]]

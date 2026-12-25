@@ -7,6 +7,7 @@ default-members = [
     "crates/yq-bench",
     "crates/yq-app-desktop",
     "crates/yq-ffi",
+    "crates/yq-service",
 ]
 resolver = "3"
 
@@ -54,6 +55,7 @@ tempfile = "3"
 yq-core = { path = "crates/yq-core" }
 yq-platform-windows = { path = "crates/yq-platform-windows" }
 yq-server = { path = "crates/yq-server" }
+yq-ffi = { path = "crates/yq-ffi" }
 slint = { version = "~1.19", default-features = false, features = [
     "std",
     "backend-default",
@@ -92,7 +94,13 @@ windows = { version = "0.101.0", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Threading",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
+    "Win32_System_Services",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Environment",
+    "Win32_System_Registry",
 ] }
 windows-d3d12 = { package = "windows", version = "0.62", features = [
     "Win32_Foundation",

@@ -208,15 +208,24 @@ impl ControlledBridge {
     }
 }
 
-pub fn spawn_controlled_host(
+/// Options customizing controlled host startup (GUI portable mode vs headless
+/// `LocalSystem` service agent mode).
+pub struct ControlledHostOptions {
+    pub initial_allow_remote: bool,
+    pub spawn_overlay: bool,
+    pub service_delegated_rx: watch::Receiver<bool>,
+}
+
+pub fn spawn_controlled_host_with_options(
     runtime: &tokio::runtime::Handle,
     data_dir: PathBuf,
     secret_key: SecretKey,
     auth_state: Arc<FfiAuthState>,
     state: Arc<AppState>,
     controlling_short_id: Arc<Mutex<Option<String>>>,
+    options: ControlledHostOptions,
 ) -> ControlledBridge {
-    let (allow_tx, allow_rx) = watch::channel(true);
+    let (allow_tx, allow_rx) = watch::channel(options.initial_allow_remote);
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (prompt_tx, prompt_rx) = mpsc::channel(1);
     let prompt_trust = Arc::new(AtomicBool::new(false));
@@ -224,7 +233,7 @@ pub fn spawn_controlled_host(
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     #[cfg(windows)]
-    let overlay = {
+    let overlay = if options.spawn_overlay {
         let settings = SettingsStore::open(&data_dir)
             .and_then(|s| s.load())
             .unwrap_or_default();
@@ -260,6 +269,8 @@ pub fn spawn_controlled_host(
             });
         }
         handle
+    } else {
+        None
     };
 
     let host_task = runtime.spawn(run_controlled_host(
@@ -273,6 +284,7 @@ pub fn spawn_controlled_host(
         Arc::new(tokio::sync::Mutex::new(prompt_rx)),
         Arc::clone(&prompt_trust),
         presence_reload_rx,
+        options.service_delegated_rx,
         shutdown_rx,
         #[cfg(windows)]
         overlay.clone(),
@@ -303,6 +315,7 @@ async fn run_controlled_host(
     prompt_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<PromptAnswer>>>,
     prompt_trust: Arc<AtomicBool>,
     presence_reload_rx: watch::Receiver<u64>,
+    service_delegated_rx: watch::Receiver<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
     #[cfg(windows)] overlay: Option<Arc<OverlayHandle>>,
 ) {
@@ -372,6 +385,7 @@ async fn run_controlled_host(
         Arc::clone(&controlling_short_id),
         shutdown_rx.clone(),
         presence_reload_rx,
+        service_delegated_rx.clone(),
     ));
 
     // LAN mDNS announcer task.
@@ -381,6 +395,7 @@ async fn run_controlled_host(
         data_dir.clone(),
         Arc::clone(&state),
         shutdown_rx.clone(),
+        service_delegated_rx.clone(),
     ));
 
     let offer = VideoOffer {
@@ -416,7 +431,9 @@ async fn run_controlled_host(
         let allow = *allow_rx.borrow_and_update();
         if !allow {
             grace.clear();
-            state.update(|s| s.being_controlled = false);
+            if !*service_delegated_rx.borrow() {
+                state.update(|s| s.being_controlled = false);
+            }
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
                 _ = allow_rx.changed() => continue,
@@ -1445,6 +1462,7 @@ async fn run_presence_supervisor(
     controlling_short_id: Arc<Mutex<Option<String>>>,
     mut shutdown: watch::Receiver<bool>,
     mut reload: watch::Receiver<u64>,
+    mut service_delegated: watch::Receiver<bool>,
 ) {
     loop {
         if *shutdown.borrow_and_update() {
@@ -1455,15 +1473,18 @@ async fn run_presence_supervisor(
             .unwrap_or_default();
 
         let Some(handle) = DirectoryHandle::from_settings(&settings, secret.clone()) else {
-            state.update(|s| {
-                s.footer_status = "未配置目录服务器".to_owned();
-                s.footer_online = false;
-                if s.assist_hint.is_empty() {
-                    s.assist_hint = NO_SERVER_HINT.to_owned();
-                }
-            });
+            if !*service_delegated.borrow() {
+                state.update(|s| {
+                    s.footer_status = "未配置目录服务器".to_owned();
+                    s.footer_online = false;
+                    if s.assist_hint.is_empty() {
+                        s.assist_hint = NO_SERVER_HINT.to_owned();
+                    }
+                });
+            }
             tokio::select! {
                 _ = shutdown.changed() => break,
+                _ = service_delegated.changed() => continue,
                 res = reload.changed() => {
                     if res.is_err() {
                         break;
@@ -1484,6 +1505,9 @@ async fn run_presence_supervisor(
                 res = reload.changed() => {
                     if res.is_err() { 0 } else { 1 }
                 }
+                res = service_delegated.changed() => {
+                    if res.is_err() { 0 } else { 1 }
+                }
                 _ = ticker.tick() => 2,
                 changed = watcher.updated() => {
                     if changed.is_ok() { 2 } else { 0 }
@@ -1494,6 +1518,30 @@ async fn run_presence_supervisor(
             }
             if step == 1 {
                 break;
+            }
+
+            if *service_delegated.borrow_and_update() {
+                // While YQdeskService is active, NEVER register/publish GUI's
+                // endpoint address so the service remains the sole directory
+                // heartbeat owner. Keep the device list fresh (read-only) for
+                // outgoing controller sessions.
+                if let Ok(rows) = handle.dir.devices(&handle.secret).await {
+                    let local_id = {
+                        let cur = state.lock().device_id.clone();
+                        if cur.is_empty() {
+                            settings.short_id.clone()
+                        } else {
+                            Some(cur)
+                        }
+                    };
+                    apply_directory_devices(
+                        &state,
+                        &controlling_short_id,
+                        local_id.as_deref(),
+                        rows,
+                    );
+                }
+                continue;
             }
 
             if registered.is_none() {
@@ -1636,6 +1684,7 @@ async fn run_lan_announcer(
     data_dir: PathBuf,
     state: Arc<AppState>,
     mut shutdown: watch::Receiver<bool>,
+    mut service_delegated: watch::Receiver<bool>,
 ) {
     let mut watcher = endpoint.watch_addr();
     let mut announcer: Option<yq_core::discovery::Announcer> = None;
@@ -1651,7 +1700,21 @@ async fn run_lan_announcer(
                     break;
                 }
             }
+            _ = service_delegated.changed() => {}
             _ = shutdown.changed() => break,
+        }
+        if *service_delegated.borrow_and_update() {
+            if let Some(old) = announcer.take() {
+                let _ = tokio::task::spawn_blocking(move || old.stop()).await;
+            }
+            announced = None;
+            let msg = "局域网发现已交由系统服务托管";
+            state.update(|s| {
+                if s.discovery_status != msg {
+                    s.discovery_status = msg.to_owned();
+                }
+            });
+            continue;
         }
         let loaded = SettingsStore::open(&data_dir).and_then(|s| s.load());
         let enabled = loaded.as_ref().map(|f| f.lan_discovery).unwrap_or(false);

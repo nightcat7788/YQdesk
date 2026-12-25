@@ -1,4 +1,4 @@
-# check.ps1 - one-command quality gate for the product crates.
+﻿# check.ps1 - one-command quality gate for the product crates.
 #
 # Runs, in order; the first failing step aborts with a non-zero exit and
 # names the step that failed:
@@ -63,7 +63,7 @@ function Invoke-Step {
 }
 
 Invoke-Step "cargo fmt --all -- --check" { cargo fmt --all -- --check }
-Invoke-Step "cargo clippy -p yq-core -p yq-server -p yq-platform-windows -p yq-bench -p yq-app-desktop -p yq-ffi --all-targets -- -D warnings" { cargo clippy -p yq-core -p yq-server -p yq-platform-windows -p yq-bench -p yq-app-desktop -p yq-ffi --all-targets -- -D warnings }
+Invoke-Step "cargo clippy -p yq-core -p yq-server -p yq-platform-windows -p yq-bench -p yq-app-desktop -p yq-ffi -p yq-service --all-targets -- -D warnings" { cargo clippy -p yq-core -p yq-server -p yq-platform-windows -p yq-bench -p yq-app-desktop -p yq-ffi -p yq-service --all-targets -- -D warnings }
 Invoke-Step "cargo clippy -p yq-core -p yq-server --all-targets --features testutil -- -D warnings" { cargo clippy -p yq-core -p yq-server --all-targets --features testutil -- -D warnings }
 Invoke-Step "cargo clippy -p yq-core --all-targets --features opus -- -D warnings" { cargo clippy -p yq-core --all-targets --features opus -- -D warnings }
 Invoke-Step "cargo test --workspace" { cargo test --workspace }

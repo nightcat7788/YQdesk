@@ -17,9 +17,15 @@ use crate::auth_store::{
     save_alias, save_lan_discovery, save_network, save_overlay_show, save_security,
     set_fixed_password, untrust,
 };
-use crate::controlled_host::{ControlledBridge, PromptAnswer, spawn_controlled_host};
+use crate::controlled_host::{
+    ControlledBridge, ControlledHostOptions, PromptAnswer, spawn_controlled_host_with_options,
+};
 use crate::controller_host::ControllerHost;
 use crate::file_host::{self, FileHostCmd};
+use crate::service_host::{
+    ServiceAction, ServiceCoordinator, is_status_fresh, program_data_root,
+    query_scm_service_status, read_service_status,
+};
 use crate::state::{
     AppState, AppStateSnapshot, DispatchResponse, GeneratePasswordResponse, SecuritySnapshot,
     ShareTextResponse, format_auth_summary, local_host_name, mode_to_refresh,
@@ -34,8 +40,9 @@ struct FfiRuntime {
     data_dir: PathBuf,
     runtime: Option<tokio::runtime::Runtime>,
     state: Arc<AppState>,
-    controlled: ControlledBridge,
+    controlled: Arc<ControlledBridge>,
     controller: ControllerHost,
+    service: Arc<ServiceCoordinator>,
 }
 
 static GLOBAL_RUNTIME: Mutex<Option<Arc<FfiRuntime>>> = Mutex::new(None);
@@ -148,14 +155,36 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
         .map_err(|e| format!("创建后台 Tokio 运行时失败：{e}"))?;
     let rt_handle = rt.handle().clone();
 
+    let status_root = program_data_root();
+    let initial_scm = query_scm_service_status();
+    let initial_delegated = initial_scm.supported
+        && initial_scm.running
+        && read_service_status(&status_root).is_some_and(|st| is_status_fresh(&st, unix_ms_now()));
+    let (delegated_tx, delegated_rx) = tokio::sync::watch::channel(initial_delegated);
+
     let controlling_short_id = Arc::new(Mutex::new(None));
-    let controlled = spawn_controlled_host(
+    let controlled = Arc::new(spawn_controlled_host_with_options(
         &rt_handle,
         data_dir.clone(),
         node_key.key.clone(),
         Arc::clone(&auth_state),
         Arc::clone(&state),
         Arc::clone(&controlling_short_id),
+        ControlledHostOptions {
+            initial_allow_remote: !initial_delegated,
+            spawn_overlay: true,
+            service_delegated_rx: delegated_rx,
+        },
+    ));
+    let service = ServiceCoordinator::spawn(
+        &rt_handle,
+        data_dir.clone(),
+        status_root,
+        Arc::clone(&state),
+        Arc::clone(&controlled),
+        Arc::clone(&auth_state),
+        delegated_tx,
+        initial_delegated,
     );
     let controller = ControllerHost::new(
         rt_handle,
@@ -171,6 +200,7 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
         state,
         controlled,
         controller,
+        service,
     }));
     Ok(())
 }
@@ -183,6 +213,7 @@ pub fn shutdown() {
     let Some(rt_arc) = taken else {
         return;
     };
+    rt_arc.service.shutdown();
     rt_arc.controller.disconnect();
     rt_arc.controlled.request_disconnect();
     rt_arc.controlled.shutdown();
@@ -376,6 +407,12 @@ enum Command {
         #[serde(default)]
         path: String,
     },
+    // Windows unattended SYSTEM service management
+    ServiceInstall,
+    ServiceUninstall,
+    ServiceStart,
+    ServiceStop,
+    ServiceSync,
 }
 
 /// Executes a JSON command string and returns a JSON response string.
@@ -435,8 +472,7 @@ pub fn dispatch_json(cmd_str: &str) -> String {
         Command::ParseShareText { .. } | Command::GeneratePassword => unreachable!(),
         Command::ToggleAllowRemote { enabled } => {
             let next = enabled.unwrap_or_else(|| !rt.state.lock().allow_remote);
-            rt.state.update(|s| s.allow_remote = next);
-            rt.controlled.set_allow_remote(next);
+            rt.service.set_user_allow_remote(next);
             DispatchResponse::ok().to_json()
         }
         Command::NewTicket => {
@@ -760,6 +796,26 @@ pub fn dispatch_json(cmd_str: &str) -> String {
         }
         Command::FileOpenLocation { path } => match file_host::open_location(&path) {
             Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::ServiceInstall => match rt.service.dispatch_action(ServiceAction::Install) {
+            Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::ServiceUninstall => match rt.service.dispatch_action(ServiceAction::Uninstall) {
+            Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::ServiceStart => match rt.service.dispatch_action(ServiceAction::Start) {
+            Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::ServiceStop => match rt.service.dispatch_action(ServiceAction::Stop) {
+            Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::ServiceSync => match rt.service.dispatch_action(ServiceAction::Sync) {
+            Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
             Err(err) => DispatchResponse::err(err).to_json(),
         },
     }

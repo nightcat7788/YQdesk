@@ -95,6 +95,7 @@
 
 use std::mem::size_of;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -129,6 +130,11 @@ const FILTER_SUBCLASS_ID: usize = 0x5951_0002;
 
 /// Events per `SendInput` call.
 const SEND_CHUNK: usize = 32;
+
+/// Minimum interval between routine `OpenInputDesktop` / `SetThreadDesktop`
+/// checks on the input path; a `SendInput == 0` failure triggers an immediate
+/// sync + single retry regardless of this throttle.
+const DESKTOP_SYNC_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The eight modifier keys `release_all` lifts whether or not it remembers
 /// them as down: (scan code, extended).
@@ -732,6 +738,8 @@ pub struct SendInputInjector {
     /// The absolute-coordinate mapping; empty = today's primary-monitor
     /// behavior, byte for byte.
     display: DisplayMap,
+    /// Timestamp of the last routine input-desktop sync.
+    last_desktop_sync: Option<Instant>,
 }
 
 impl Default for SendInputInjector {
@@ -740,11 +748,23 @@ impl Default for SendInputInjector {
     }
 }
 
+/// Returns true when `event` presses Delete (`0x53`) while at least one Ctrl
+/// (`0x1D`) and one Alt (`0x38`) key are currently held in `pressed`.
+fn is_ctrl_alt_del_trigger(pressed: &Pressed, event: &InputKind) -> bool {
+    let InputKind::KeyDown { scan: 0x53, .. } = event else {
+        return false;
+    };
+    let has_ctrl = pressed.keys.iter().any(|(scan, _)| *scan == 0x1D);
+    let has_alt = pressed.keys.iter().any(|(scan, _)| *scan == 0x38);
+    has_ctrl && has_alt
+}
+
 impl SendInputInjector {
     pub fn new() -> Self {
         Self {
             pressed: Pressed::default(),
             display: DisplayMap::default(),
+            last_desktop_sync: None,
         }
     }
 
@@ -756,6 +776,18 @@ impl SendInputInjector {
         Self {
             pressed: Pressed::default(),
             display,
+            last_desktop_sync: None,
+        }
+    }
+
+    fn sync_desktop_if_due(&mut self, force: bool) {
+        let due = force
+            || self
+                .last_desktop_sync
+                .is_none_or(|at| at.elapsed() >= DESKTOP_SYNC_INTERVAL);
+        if due {
+            let _ = crate::desktop_switch::sync_thread_to_input_desktop();
+            self.last_desktop_sync = Some(Instant::now());
         }
     }
 
@@ -764,9 +796,26 @@ impl SendInputInjector {
     /// what was not inserted stays held — and is still reported as an
     /// error.
     fn apply(&mut self, planned: Vec<(INPUT, Applied)>) -> Result<(), PlatformError> {
+        if planned.is_empty() {
+            return Ok(());
+        }
+        self.sync_desktop_if_due(false);
         let events: Vec<INPUT> = planned.iter().map(|(input, _)| *input).collect();
         let inserted = match send_all(&events) {
             Ok(inserted) => inserted,
+            Err((0, _)) => {
+                // `SendInput` inserted zero events: the input desktop may have
+                // just switched to UAC/Winlogon inside the 100 ms throttle
+                // window. Force an immediate desktop sync and retry once.
+                self.sync_desktop_if_due(true);
+                match send_all(&events) {
+                    Ok(inserted) => inserted,
+                    Err((inserted, error)) => {
+                        self.pressed = held_after(&self.pressed, &planned, inserted);
+                        return Err(error);
+                    }
+                }
+            }
             Err((inserted, error)) => {
                 self.pressed = held_after(&self.pressed, &planned, inserted);
                 return Err(error);
@@ -782,6 +831,12 @@ impl InputInjector for SendInputInjector {
         // 开关本身不注入任何东西：注入器先记下模式，再照常规划。
         if let InputKind::PointerMode { relative } = event {
             self.pressed.relative = *relative;
+        }
+        // `SendInput` cannot synthesize Secure Attention Sequence (`Ctrl+Alt+Del`);
+        // invoke `sas.dll!SendSAS(FALSE)` when running in SYSTEM service mode.
+        if is_ctrl_alt_del_trigger(&self.pressed, event) {
+            let invoked = crate::desktop_switch::try_send_sas();
+            tracing::debug!(invoked, "Ctrl+Alt+Del detected; attempted SendSAS(FALSE)");
         }
         // 相对模式下指针不落绝对坐标。
         if self.pressed.relative
@@ -1561,5 +1616,30 @@ mod tests {
                 YQ_INJECT_TAG
             )
         );
+    }
+
+    #[test]
+    fn ctrl_alt_del_trigger_requires_ctrl_alt_and_delete_keydown() {
+        let mut held = Pressed::default();
+        let del_down = InputKind::KeyDown {
+            scan: 0x53,
+            extended: true,
+        };
+        assert!(!is_ctrl_alt_del_trigger(&held, &del_down));
+
+        held.keys.push((0x1D, false)); // Left Ctrl
+        assert!(!is_ctrl_alt_del_trigger(&held, &del_down));
+
+        held.keys.push((0x38, false)); // Left Alt
+        assert!(is_ctrl_alt_del_trigger(&held, &del_down));
+
+        // KeyUp of Delete must not re-trigger SAS.
+        assert!(!is_ctrl_alt_del_trigger(
+            &held,
+            &InputKind::KeyUp {
+                scan: 0x53,
+                extended: true,
+            }
+        ));
     }
 }

@@ -286,6 +286,10 @@ impl DxgiCapture {
 /// after `DXGI_ERROR_ACCESS_LOST` needs to run again. Fails immediately
 /// when the display is not available (locked or secure desktop).
 fn open_session(gpu: &Gpu, display_id: u8) -> Result<DxgiSession, PlatformError> {
+    // Synchronize the capture thread to the active input desktop (Default or
+    // Winlogon) before calling `DuplicateOutput` so SYSTEM-service capture can
+    // follow UAC prompts and lock screens seamlessly.
+    let _ = crate::desktop_switch::sync_thread_to_input_desktop();
     unsafe {
         let dxgi_device: IDXGIDevice = gpu
             .device
@@ -366,6 +370,9 @@ impl Capture for DxgiCapture {
         ) {
             AcquireOutcome::Frame(result) => result,
             AcquireOutcome::Dead(why) => {
+                // Immediately refresh thread desktop binding when DXGI reports
+                // access loss (often caused by switching to UAC / Winlogon).
+                let _ = crate::desktop_switch::sync_thread_to_input_desktop();
                 warn!(
                     display_id = self.display_id,
                     reason = %why,

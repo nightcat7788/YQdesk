@@ -20,6 +20,7 @@ getrandom.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 yq-platform-windows.workspace = true
+windows.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

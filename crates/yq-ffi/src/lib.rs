@@ -13,6 +13,7 @@ mod controlled_host;
 mod controller_host;
 mod file_host;
 mod runtime;
+pub mod service_host;
 mod state;
 mod terminal_host;
 mod video_surface;
@@ -21,6 +22,13 @@ mod wol_host;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+pub use service_host::{
+    OwnerCodeFile, SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_NAME, STATUS_FRESHNESS_MS,
+    ScmQueryResult, ServiceStatusFile, is_status_fresh, owner_code_path, program_data_root,
+    query_scm_service_status, quote_windows_arg, read_owner_code, read_service_status,
+    run_headless_service_agent, run_headless_service_agent_async, service_private_dir,
+    service_status_path, write_owner_code, write_preserving_dacl, write_service_status,
+};
 pub use video_surface::{YqDxgiSurface, YqFrameReadyCallback};
 
 use crate::state::DispatchResponse;
@@ -969,5 +977,37 @@ mod tests {
             QualityTier::Hd,
             QualityTier::Original
         ));
+    }
+
+    #[test]
+    fn state_json_exposes_frozen_service_object_contract() {
+        let state_str = take_c_string(unsafe { yq_ffi_get_state_json() });
+        let parsed: serde_json::Value = serde_json::from_str(&state_str).unwrap();
+        let svc = parsed
+            .get("service")
+            .and_then(|v| v.as_object())
+            .expect("top-level `service` object must exist in state JSON");
+
+        for key in [
+            "supported",
+            "installed",
+            "running",
+            "busy",
+            "state",
+            "activeDesktop",
+            "consoleSessionId",
+            "binaryFound",
+            "statusMessage",
+            "statusKind",
+        ] {
+            assert!(
+                svc.contains_key(key),
+                "missing frozen service JSON field `{key}`"
+            );
+        }
+        #[cfg(windows)]
+        assert_eq!(svc["supported"], true);
+        #[cfg(not(windows))]
+        assert_eq!(svc["supported"], false);
     }
 }

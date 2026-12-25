@@ -37,6 +37,45 @@ pub struct AppStateSnapshot {
     pub wol_targets: Vec<WolTargetSnapshot>,
     pub prompt: Option<PromptSnapshot>,
     pub session: SessionSnapshot,
+    pub service: ServiceSnapshot,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceSnapshot {
+    pub supported: bool,
+    pub installed: bool,
+    pub running: bool,
+    pub busy: bool,
+    /// `"not_installed" | "stopped" | "starting" | "running" | "stopping" | "unsupported"`.
+    pub state: String,
+    pub active_desktop: String,
+    pub console_session_id: u32,
+    pub binary_found: bool,
+    pub status_message: String,
+    /// `"none" | "info" | "ok" | "error"`.
+    pub status_kind: String,
+}
+
+impl Default for ServiceSnapshot {
+    fn default() -> Self {
+        #[cfg(windows)]
+        let (supported, state) = (true, "not_installed".to_owned());
+        #[cfg(not(windows))]
+        let (supported, state) = (false, "unsupported".to_owned());
+        Self {
+            supported,
+            installed: false,
+            running: false,
+            busy: false,
+            state,
+            active_desktop: String::new(),
+            console_session_id: 0,
+            binary_found: false,
+            status_message: String::new(),
+            status_kind: "none".to_owned(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -321,6 +360,7 @@ impl Default for AppStateSnapshot {
             wol_targets: Vec::new(),
             prompt: None,
             session: SessionSnapshot::default(),
+            service: ServiceSnapshot::default(),
         }
     }
 }

@@ -20,6 +20,8 @@ pub mod color;
 #[cfg(windows)]
 pub mod decoder;
 #[cfg(windows)]
+pub mod desktop_switch;
+#[cfg(windows)]
 pub mod dpapi;
 #[cfg(windows)]
 pub mod dpi;
