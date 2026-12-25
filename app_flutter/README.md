@@ -23,8 +23,11 @@ app_flutter/
 │       │   └── stream_screen.dart        # 远控串流画布（零拷贝 Texture、键鼠/相对鼠标捕获、拖拽传文件）
 │       └── widgets/
 │           ├── stream_hud.dart           # UU 风格自由拖拽磁吸悬浮球 + 扁平一级控制中心 + 网络详情浮层
+│           ├── touch_trackpad_layer.dart # 虚拟触控板指针模式 + 双指捏合缩放直点模式双擎交互层
+│           ├── virtual_keybar.dart       # 底部可折叠锁定态修饰键条（Ctrl/Alt/Shift/Win/F1-F12/Mac映射）
+│           ├── terminal_panel.dart       # 双形态复用加密终端（免桌面全屏模式 + 会话内侧滑抽屉）
 │           ├── file_transfer_drawer.dart # 响应式侧滑双向文件管理器（本机/远端四态目录浏览 + 传输队列）
-│           ├── dialogs.dart              # 被控授权弹窗、公钥指纹变更 Pin 强告警弹窗、断开二次确认框
+│           ├── dialogs.dart              # 被控授权弹窗、公钥指纹变更告警、断开确认与 WOL 绑定/唤醒弹窗
 │           └── status_banner.dart        # 绿/红/蓝高对比状态反馈横条
 ├── windows/runner/
 │   ├── flutter_window.{h,cpp}            # 顶层全屏切换、WM_DROPFILES 原生文件拖放、失焦自动释放 ClipCursor

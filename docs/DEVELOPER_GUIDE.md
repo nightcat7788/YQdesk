@@ -25,6 +25,8 @@
 - `FEATURE_FEC = 1 << 3`：Reed-Solomon 视频分片前向纠错
 - `FEATURE_QUALITY_TIER = 1 << 4`：流畅 / 高清 / 原画三档实时切换
 - `FEATURE_PRIVACY_MODE = 1 << 5`：被控端防采集安全隐私屏与状态同步
+- `FEATURE_TERMINAL = 1 << 6`：加密远程命令行终端（PowerShell / CMD / Bash）与免桌面视频启停（`SetVideoPaused`）
+- `FEATURE_WOL_RELAY = 1 << 7`：借由在线被控节点跨网段代发局域网 WOL 唤醒魔术包
 
 > **协议演进铁律**：`ControlMessage` 枚举（`crates/yq-core/src/protocol/control.rs`）严格执行 **Append-Only（仅尾部追加）**。新增变体后必须同步更新手写 `Debug` 实现、`crates/yq-core/tests/protocol_compat.rs` 穷尽匹配表与 `parse_fuzz.rs`，且严禁改动 `crates/yq-core/tests/snapshots/*.bin` 既有快照文件。
 
@@ -56,7 +58,8 @@
 ### 2.2 支持的 `yq_ffi_dispatch_json` 命令（`op`）
 - **连接与被控授权**：`toggle_allow_remote`、`new_ticket`、`disconnect_all`、`prompt_answer`、`parse_share_text`、`connect`、`disconnect_session`、`pin_answer`
 - **系统设置与安全**：`save_alias`、`save_network`、`set_lan_discovery`、`set_overlay_show`、`save_security`、`generate_password`、`change_password`、`untrust_device`
-- **会话实时控制**：`select_display`、`set_quality_tier` (`"smooth"|"hd"|"original"`)、`set_privacy_mode`、`set_relative_mouse`、`set_audio`、`set_remote_mute`、`set_clipboard`、`send_shortcut`、`send_text`
+- **会话实时控制**：`select_display`、`set_quality_tier` (`"smooth"|"hd"|"original"`)、`set_privacy_mode`、`set_relative_mouse`、`set_video_paused`、`set_touch_mode` (`"pointer"|"direct"`)、`set_mac_key_swap`、`set_audio`、`set_remote_mute`、`set_clipboard`、`send_shortcut`、`send_text`
+- **加密远程终端与 WOL 唤醒**：`terminal_open`、`terminal_input`、`terminal_clear`、`terminal_close`、`wol_bind`、`wol_unbind`、`wol_wake`
 - **双向文件传输**：`file_browse_local`、`file_back_local`、`file_browse_remote`、`file_back_remote`、`file_mkdir_remote`、`file_send`、`file_pull`、`file_cancel`、`file_open_location`
 
 ---
