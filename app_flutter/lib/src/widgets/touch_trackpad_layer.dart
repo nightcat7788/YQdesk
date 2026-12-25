@@ -16,6 +16,8 @@ class YqTouchTrackpadLayer extends StatefulWidget {
     required this.readOnly,
     required this.connected,
     required this.relativeMouse,
+    this.cursorShape = 'default',
+    this.nativeRawMouseActive = false,
     required this.videoRect,
     required this.canvasSize,
     required this.onRequestCanvasFocus,
@@ -32,6 +34,8 @@ class YqTouchTrackpadLayer extends StatefulWidget {
   final bool readOnly;
   final bool connected;
   final bool relativeMouse;
+  final String cursorShape;
+  final bool nativeRawMouseActive;
   final Rect videoRect;
   final Size canvasSize;
   final VoidCallback onRequestCanvasFocus;
@@ -43,6 +47,44 @@ class YqTouchTrackpadLayer extends StatefulWidget {
   final VoidCallback onReleaseAll;
   final ValueChanged<Offset>? onLocalPointerUpdate;
   final Widget child;
+
+  /// Maps the 14 protocol `CursorShape` wire names to zero-latency local
+  /// OS hardware cursors.
+  static MouseCursor mapCursorShape(String shape) {
+    switch (shape.trim().toLowerCase()) {
+      case 'hidden':
+        return SystemMouseCursors.none;
+      case 'text':
+        return SystemMouseCursors.text;
+      case 'pointer':
+        return SystemMouseCursors.click;
+      case 'wait':
+        return SystemMouseCursors.wait;
+      case 'progress':
+        return SystemMouseCursors.progress;
+      case 'crosshair':
+        return SystemMouseCursors.precise;
+      case 'nwse':
+        return SystemMouseCursors.resizeUpLeftDownRight;
+      case 'nesw':
+        return SystemMouseCursors.resizeUpRightDownLeft;
+      case 'ew':
+        return SystemMouseCursors.resizeLeftRight;
+      case 'ns':
+        return SystemMouseCursors.resizeUpDown;
+      case 'move':
+        return SystemMouseCursors.move;
+      case 'not_allowed':
+      case 'not-allowed':
+      case 'notallowed':
+        return SystemMouseCursors.forbidden;
+      case 'help':
+        return SystemMouseCursors.help;
+      case 'default':
+      default:
+        return SystemMouseCursors.basic;
+    }
+  }
 
   @override
   State<YqTouchTrackpadLayer> createState() => _YqTouchTrackpadLayerState();
@@ -64,8 +106,12 @@ class _TouchPoint {
 }
 
 class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
-  // Desktop physical mouse button state.
+  static const double _kVideoRectEpsilon = 0.5;
+
+  // Desktop physical mouse button state (only buttons actually sent down).
   int _mouseButtonsMask = 0;
+  bool _pointerInsideVideoRect = true;
+  Offset? _lastMouseCanvasPos;
 
   // Virtual cursor normalized position in [0.0, 1.0].
   double _cursorNx = 0.5;
@@ -111,11 +157,17 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
     if (oldWidget.readOnly != widget.readOnly ||
         oldWidget.connected != widget.connected) {
       if (!_canSendInput) {
+        _mouseButtonsMask = 0;
         _cancelTouchGestures(releaseHeldDrag: true);
       }
     }
     if (oldWidget.canvasSize != widget.canvasSize && _zoomScale > 1.001) {
       _clampAndApplyTransform(_zoomScale, _panX, _panY);
+    }
+    if ((oldWidget.videoRect != widget.videoRect ||
+            oldWidget.canvasSize != widget.canvasSize) &&
+        _lastMouseCanvasPos != null) {
+      _pointerInsideVideoRect = _isPointInVideoRect(_lastMouseCanvasPos!);
     }
   }
 
@@ -132,6 +184,51 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
         kind == PointerDeviceKind.invertedStylus;
   }
 
+  Offset _toCanvasPoint(Offset localPos) {
+    if (_zoomScale <= 1.0001 && _panX == 0.0 && _panY == 0.0) {
+      return localPos;
+    }
+    return Offset(
+      (localPos.dx - _panX) / _zoomScale,
+      (localPos.dy - _panY) / _zoomScale,
+    );
+  }
+
+  bool _isPointInVideoRect(Offset canvasPos) {
+    final rect = widget.videoRect;
+    if (rect.width <= 0 || rect.height <= 0) {
+      return false;
+    }
+    return canvasPos.dx >= rect.left - _kVideoRectEpsilon &&
+        canvasPos.dx <= rect.right + _kVideoRectEpsilon &&
+        canvasPos.dy >= rect.top - _kVideoRectEpsilon &&
+        canvasPos.dy <= rect.bottom + _kVideoRectEpsilon;
+  }
+
+  void _updatePointerInsideVideoRect(Offset localPos) {
+    final canvasPos = _toCanvasPoint(localPos);
+    _lastMouseCanvasPos = canvasPos;
+    final inside = _isPointInVideoRect(canvasPos);
+    if (_pointerInsideVideoRect != inside) {
+      setState(() {
+        _pointerInsideVideoRect = inside;
+      });
+    }
+  }
+
+  MouseCursor _resolveDesktopCursor() {
+    if (widget.readOnly) {
+      return SystemMouseCursors.basic;
+    }
+    if (widget.relativeMouse) {
+      return SystemMouseCursors.none;
+    }
+    if (!_pointerInsideVideoRect) {
+      return SystemMouseCursors.basic;
+    }
+    return YqTouchTrackpadLayer.mapCursorShape(widget.cursorShape);
+  }
+
   (double, double) _normalizeCanvasPoint(Offset canvasPos) {
     final rect = widget.videoRect;
     if (rect.width <= 0 || rect.height <= 0) {
@@ -143,11 +240,7 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
   }
 
   (double, double) _screenToVideoNorm(Offset localPos) {
-    final unzoomed = Offset(
-      (localPos.dx - _panX) / _zoomScale,
-      (localPos.dy - _panY) / _zoomScale,
-    );
-    return _normalizeCanvasPoint(unzoomed);
+    return _normalizeCanvasPoint(_toCanvasPoint(localPos));
   }
 
   void _clampAndApplyTransform(double scale, double tx, double ty) {
@@ -198,12 +291,16 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
     _prevPinchMid = null;
   }
 
-  // ---- Native desktop mouse handlers (100% preserved) ----
+  // ---- Native desktop mouse handlers (hardware cursor & black-bar clamp) ----
 
   void _handleMouseHoverOrMove(PointerEvent event) {
     widget.onLocalPointerUpdate?.call(event.localPosition);
+    _updatePointerInsideVideoRect(event.localPosition);
     if (!_canSendInput) return;
     if (widget.relativeMouse) {
+      if (widget.nativeRawMouseActive) {
+        return;
+      }
       final dx = event.delta.dx.round();
       final dy = event.delta.dy.round();
       if (dx != 0 || dy != 0) {
@@ -211,36 +308,61 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
       }
       return;
     }
-    final (nx, ny) = _normalizeCanvasPoint(event.localPosition);
+    final canvasPos = _toCanvasPoint(event.localPosition);
+    if (_mouseButtonsMask == 0 && !_isPointInVideoRect(canvasPos)) {
+      return;
+    }
+    final (nx, ny) = _normalizeCanvasPoint(canvasPos);
     widget.onMouseMove(nx, ny);
   }
 
   void _handleMouseDown(PointerDownEvent event) {
     widget.onLocalPointerUpdate?.call(event.localPosition);
+    _updatePointerInsideVideoRect(event.localPosition);
     widget.onRequestCanvasFocus();
     if (!_canSendInput) return;
-    final (nx, ny) = _normalizeCanvasPoint(event.localPosition);
+    final canvasPos = _toCanvasPoint(event.localPosition);
+    if (!widget.relativeMouse && !_isPointInVideoRect(canvasPos)) {
+      return;
+    }
+    final (nx, ny) = _normalizeCanvasPoint(canvasPos);
     final added = event.buttons & ~_mouseButtonsMask;
-    _mouseButtonsMask = event.buttons;
-    for (final button in _decodeButtons(added == 0 ? event.buttons : added)) {
+    final buttonsToPress = added == 0 ? event.buttons : added;
+    _mouseButtonsMask |= buttonsToPress;
+    for (final button in _decodeButtons(buttonsToPress)) {
       widget.onMouseButton(button, true, nx, ny);
     }
   }
 
   void _handleMouseUp(PointerUpEvent event) {
-    if (!_canSendInput) return;
-    final (nx, ny) = _normalizeCanvasPoint(event.localPosition);
+    _updatePointerInsideVideoRect(event.localPosition);
+    if (!_canSendInput) {
+      _mouseButtonsMask = 0;
+      return;
+    }
+    if (_mouseButtonsMask == 0) {
+      return;
+    }
+    final canvasPos = _toCanvasPoint(event.localPosition);
+    final (nx, ny) = _normalizeCanvasPoint(canvasPos);
     final released = _mouseButtonsMask & ~event.buttons;
-    _mouseButtonsMask = event.buttons;
+    _mouseButtonsMask &= event.buttons;
     for (final button in _decodeButtons(released)) {
       widget.onMouseButton(button, false, nx, ny);
     }
   }
 
   void _handlePointerSignal(PointerSignalEvent event) {
-    if (!_canSendInput) return;
     if (event is PointerScrollEvent) {
-      final (nx, ny) = _normalizeCanvasPoint(event.localPosition);
+      if (!_isTouchKind(event.kind)) {
+        _updatePointerInsideVideoRect(event.localPosition);
+      }
+      if (!_canSendInput) return;
+      final canvasPos = _toCanvasPoint(event.localPosition);
+      if (!widget.relativeMouse && !_isPointInVideoRect(canvasPos)) {
+        return;
+      }
+      final (nx, ny) = _normalizeCanvasPoint(canvasPos);
       final dx120 = (event.scrollDelta.dx * 3).round();
       final dy120 = (-event.scrollDelta.dy * 3).round();
       if (dx120 != 0 || dy120 != 0) {
@@ -544,9 +666,22 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
     final cursorY = widget.videoRect.top + _cursorNy * widget.videoRect.height;
 
     return MouseRegion(
-      cursor: widget.readOnly
-          ? SystemMouseCursors.basic
-          : SystemMouseCursors.precise,
+      cursor: _resolveDesktopCursor(),
+      onEnter: (e) {
+        if (!_isTouchKind(e.kind)) {
+          _updatePointerInsideVideoRect(e.localPosition);
+        }
+      },
+      onExit: (e) {
+        if (!_isTouchKind(e.kind)) {
+          _lastMouseCanvasPos = null;
+          if (_pointerInsideVideoRect) {
+            setState(() {
+              _pointerInsideVideoRect = false;
+            });
+          }
+        }
+      },
       onHover: (e) {
         if (!_isTouchKind(e.kind)) {
           _handleMouseHoverOrMove(e);

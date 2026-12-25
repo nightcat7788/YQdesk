@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
@@ -53,6 +54,7 @@ class _StreamScreenState extends State<StreamScreen>
   DateTime? _lastHardwareEnterAt;
 
   StreamSubscription<List<String>>? _dropSub;
+  AppLifecycleListener? _appLifecycleListener;
   Timer? _toastTimer;
   int? _textureId;
   bool _isFullscreen = false;
@@ -69,14 +71,23 @@ class _StreamScreenState extends State<StreamScreen>
   bool _toastIsWarning = false;
   bool _toastOfferOpenFiles = false;
   String _lastSeenNotice = '';
+  bool _lastRemoteCursorLocked = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _appLifecycleListener = AppLifecycleListener(
+      onExitRequested: _handleExitRequested,
+    );
+    widget.bridge.addListener(_handleBridgeChanged);
     HardwareKeyboard.instance.addHandler(_handleGlobalKeyEvent);
     _canvasFocusNode.addListener(_handleCanvasFocusChanged);
-    _lastSeenNotice = widget.bridge.state.session.notice;
+    final initialSession = widget.bridge.state.session;
+    _lastSeenNotice = initialSession.notice;
+    _lastRemoteCursorLocked =
+        initialSession.phase == YqSessionPhase.connected &&
+        initialSession.remoteCursorLocked;
     _dropSub = widget.bridge.onFilesDropped.listen(_handleFilesDropped);
     unawaited(_ensureTexture());
     WidgetsBinding.instance.addPostFrameCallback((_) => _syncImeConnection());
@@ -85,6 +96,21 @@ class _StreamScreenState extends State<StreamScreen>
   @override
   void didUpdateWidget(covariant StreamScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.bridge != widget.bridge) {
+      oldWidget.bridge.removeListener(_handleBridgeChanged);
+      widget.bridge.addListener(_handleBridgeChanged);
+    }
+    _syncOverlayVisibilityWithSession();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _syncImeConnection());
+  }
+
+  void _handleBridgeChanged() {
+    if (!mounted) return;
+    setState(_syncOverlayVisibilityWithSession);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _syncImeConnection());
+  }
+
+  void _syncOverlayVisibilityWithSession() {
     final session = widget.bridge.state.session;
     if (session.phase != YqSessionPhase.connected || session.readOnly) {
       _isKeymapOpen = false;
@@ -93,7 +119,16 @@ class _StreamScreenState extends State<StreamScreen>
       _isKeybarOpen = false;
       _hudTextFocused = false;
     }
-    WidgetsBinding.instance.addPostFrameCallback((_) => _syncImeConnection());
+  }
+
+  Future<AppExitResponse> _handleExitRequested() async {
+    _keybarController.releaseAllModifiers();
+    widget.bridge.releaseAllInput();
+    if (widget.bridge.state.session.relativeMouse) {
+      widget.bridge.setRelativeMouse(false);
+    }
+    await widget.bridge.unlockCursor();
+    return AppExitResponse.exit;
   }
 
   Future<void> _ensureTexture() async {
@@ -173,7 +208,7 @@ class _StreamScreenState extends State<StreamScreen>
       if (widget.bridge.state.session.relativeMouse) {
         widget.bridge.setRelativeMouse(false);
       } else {
-        unawaited(widget.bridge.videoTexture.setCursorLocked(false));
+        unawaited(widget.bridge.unlockCursor());
       }
     }
   }
@@ -183,12 +218,15 @@ class _StreamScreenState extends State<StreamScreen>
     _detachImeConnection();
     _canvasFocusNode.removeListener(_handleCanvasFocusChanged);
     HardwareKeyboard.instance.removeHandler(_handleGlobalKeyEvent);
+    widget.bridge.removeListener(_handleBridgeChanged);
+    _appLifecycleListener?.dispose();
+    _appLifecycleListener = null;
     WidgetsBinding.instance.removeObserver(this);
     _dropSub?.cancel();
     _toastTimer?.cancel();
     _keybarController.releaseAllModifiers();
     widget.bridge.releaseAllInput();
-    unawaited(widget.bridge.videoTexture.setCursorLocked(false));
+    unawaited(widget.bridge.unlockCursor());
     if (_isFullscreen) {
       unawaited(widget.bridge.videoTexture.setFullscreen(false));
     }
@@ -244,7 +282,7 @@ class _StreamScreenState extends State<StreamScreen>
     if (widget.bridge.state.session.relativeMouse) {
       widget.bridge.setRelativeMouse(false);
     }
-    unawaited(widget.bridge.videoTexture.setCursorLocked(false));
+    unawaited(widget.bridge.unlockCursor());
   }
 
   bool _handleGlobalKeyEvent(KeyEvent event) {
@@ -259,7 +297,7 @@ class _StreamScreenState extends State<StreamScreen>
       _keybarController.releaseAllModifiers();
       widget.bridge.releaseAllInput();
       widget.bridge.setRelativeMouse(false);
-      unawaited(widget.bridge.videoTexture.setCursorLocked(false));
+      unawaited(widget.bridge.unlockCursor());
       if (mounted) {
         _showToast('已退出游戏鼠标锁定 (Ctrl+Alt+M)');
       }
@@ -571,6 +609,23 @@ class _StreamScreenState extends State<StreamScreen>
     }
   }
 
+  void _syncRemoteCursorLockHint(YqSessionState session) {
+    if (session.phase != YqSessionPhase.connected) {
+      _lastRemoteCursorLocked = false;
+      return;
+    }
+    final becameLocked =
+        !_lastRemoteCursorLocked && session.remoteCursorLocked;
+    _lastRemoteCursorLocked = session.remoteCursorLocked;
+    if (becameLocked && !session.relativeMouse && !session.readOnly) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _showToast('检测到远端 3D/游戏窗口捕获鼠标，可在悬浮球开启游戏鼠标锁定');
+        }
+      });
+    }
+  }
+
   bool get _hasAnyTextOverlayOpen =>
       _isMacroRecorderOpen ||
       _isPortForwardDrawerOpen ||
@@ -763,6 +818,7 @@ class _StreamScreenState extends State<StreamScreen>
   Widget build(BuildContext context) {
     final session = widget.bridge.state.session;
     _syncNoticeToast(session);
+    _syncRemoteCursorLockHint(session);
     final isNarrow = MediaQuery.sizeOf(context).width < 760.0;
 
     if (session.headlessTerminal &&
@@ -1790,6 +1846,8 @@ class _StreamScreenState extends State<StreamScreen>
             readOnly: session.readOnly,
             connected: session.phase == YqSessionPhase.connected,
             relativeMouse: session.relativeMouse,
+            cursorShape: session.cursorShape,
+            nativeRawMouseActive: widget.bridge.nativeRawMouseActive,
             videoRect: videoRect,
             canvasSize: canvasSize,
             onRequestCanvasFocus: () {

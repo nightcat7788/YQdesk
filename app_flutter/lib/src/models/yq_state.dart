@@ -663,6 +663,30 @@ class YqTerminalState {
       error: error ?? this.error,
     );
   }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is YqTerminalState &&
+        other.phase == phase &&
+        other.termId == termId &&
+        other.shell == shell &&
+        other.output == output &&
+        other.outputSeq == outputSeq &&
+        other.exitCode == exitCode &&
+        other.error == error;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    phase,
+    termId,
+    shell,
+    output,
+    outputSeq,
+    exitCode,
+    error,
+  );
 }
 
 class YqWolTarget {
@@ -734,6 +758,20 @@ class YqFileEntry {
       modifiedMs: _asInt(json['modifiedMs']),
     );
   }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is YqFileEntry &&
+        other.name == name &&
+        other.path == path &&
+        other.isDir == isDir &&
+        other.size == size &&
+        other.modifiedMs == modifiedMs;
+  }
+
+  @override
+  int get hashCode => Object.hash(name, path, isDir, size, modifiedMs);
 }
 
 class YqTransferItem {
@@ -847,6 +885,40 @@ class YqTransferItem {
       canOpenFolder: canOpenFolder ?? this.canOpenFolder,
     );
   }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is YqTransferItem &&
+        other.id == id &&
+        other.name == name &&
+        other.direction == direction &&
+        other.state == state &&
+        other.stateLabel == stateLabel &&
+        other.size == size &&
+        other.doneBytes == doneBytes &&
+        other.progress == progress &&
+        other.localPath == localPath &&
+        other.error == error &&
+        other.canCancel == canCancel &&
+        other.canOpenFolder == canOpenFolder;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    id,
+    name,
+    direction,
+    state,
+    stateLabel,
+    size,
+    doneBytes,
+    progress,
+    localPath,
+    error,
+    canCancel,
+    canOpenFolder,
+  );
 }
 
 class YqFileTransferState {
@@ -927,6 +999,38 @@ class YqFileTransferState {
       transfers: transfers ?? this.transfers,
     );
   }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is YqFileTransferState &&
+        other.receiveDir == receiveDir &&
+        other.localPath == localPath &&
+        other.localCanBack == localCanBack &&
+        other.localError == localError &&
+        _listEquals(other.localEntries, localEntries) &&
+        other.remotePath == remotePath &&
+        other.remoteCanBack == remoteCanBack &&
+        other.remoteError == remoteError &&
+        other.remoteLoading == remoteLoading &&
+        _listEquals(other.remoteEntries, remoteEntries) &&
+        _listEquals(other.transfers, transfers);
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    receiveDir,
+    localPath,
+    localCanBack,
+    localError,
+    Object.hashAll(localEntries),
+    remotePath,
+    remoteCanBack,
+    remoteError,
+    remoteLoading,
+    Object.hashAll(remoteEntries),
+    Object.hashAll(transfers),
+  );
 }
 
 class YqTrustedDevice {
@@ -1385,6 +1489,22 @@ class YqDisplayInfo {
       active: active ?? this.active,
     );
   }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is YqDisplayInfo &&
+        other.rawId == rawId &&
+        other.name == name &&
+        other.width == width &&
+        other.height == height &&
+        other.primary == primary &&
+        other.active == active;
+  }
+
+  @override
+  int get hashCode =>
+      Object.hash(rawId, name, width, height, primary, active);
 }
 
 class YqPinAlert {
@@ -1405,6 +1525,18 @@ class YqPinAlert {
       actualKey: _asString(json['actualKey']),
     );
   }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is YqPinAlert &&
+        other.peerId == peerId &&
+        other.expectedKey == expectedKey &&
+        other.actualKey == actualKey;
+  }
+
+  @override
+  int get hashCode => Object.hash(peerId, expectedKey, actualKey);
 }
 
 class YqClipboardSyncState {
@@ -1590,6 +1722,8 @@ class YqSessionState {
     this.gamepadSupported = false,
     this.gamepadBackend = '',
     this.portForwardSupported = false,
+    this.cursorShape = 'default',
+    this.remoteCursorLocked = false,
   });
 
   final YqSessionPhase phase;
@@ -1633,6 +1767,8 @@ class YqSessionState {
   final bool gamepadSupported;
   final String gamepadBackend;
   final bool portForwardSupported;
+  final String cursorShape;
+  final bool remoteCursorLocked;
 
   bool get isActive => phase != YqSessionPhase.idle;
 
@@ -1689,6 +1825,8 @@ class YqSessionState {
       gamepadSupported: _asBool(json['gamepadSupported']),
       gamepadBackend: _asString(json['gamepadBackend']),
       portForwardSupported: _asBool(json['portForwardSupported']),
+      cursorShape: _parseCursorShape(json['cursorShape']),
+      remoteCursorLocked: _asBool(json['remoteCursorLocked']),
     );
   }
 
@@ -1735,6 +1873,8 @@ class YqSessionState {
     bool? gamepadSupported,
     String? gamepadBackend,
     bool? portForwardSupported,
+    String? cursorShape,
+    bool? remoteCursorLocked,
   }) {
     return YqSessionState(
       phase: phase ?? this.phase,
@@ -1778,8 +1918,106 @@ class YqSessionState {
       gamepadSupported: gamepadSupported ?? this.gamepadSupported,
       gamepadBackend: gamepadBackend ?? this.gamepadBackend,
       portForwardSupported: portForwardSupported ?? this.portForwardSupported,
+      cursorShape: cursorShape ?? this.cursorShape,
+      remoteCursorLocked: remoteCursorLocked ?? this.remoteCursorLocked,
     );
   }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is YqSessionState &&
+        other.phase == phase &&
+        other.peerLabel == peerLabel &&
+        other.notice == notice &&
+        other.error == error &&
+        other.readOnly == readOnly &&
+        other.signal == signal &&
+        other.sessionTime == sessionTime &&
+        other.hudTelemetry == hudTelemetry &&
+        other.hudRelay == hudRelay &&
+        other.width == width &&
+        other.height == height &&
+        other.frameSeq == frameSeq &&
+        other.rttMs == rttMs &&
+        other.fps == fps &&
+        other.bitrateKbps == bitrateKbps &&
+        other.qualityTier == qualityTier &&
+        other.qualitySupported == qualitySupported &&
+        other.privacyMode == privacyMode &&
+        other.privacySupported == privacySupported &&
+        other.fileSupported == fileSupported &&
+        other.fileTransfer == fileTransfer &&
+        other.clipboardOn == clipboardOn &&
+        other.clipboardSync == clipboardSync &&
+        other.audioOn == audioOn &&
+        other.remoteMuted == remoteMuted &&
+        other.relativeMouse == relativeMouse &&
+        other.headlessTerminal == headlessTerminal &&
+        other.touchMode == touchMode &&
+        other.macKeySwap == macKeySwap &&
+        other.terminalSupported == terminalSupported &&
+        other.terminal == terminal &&
+        _listEquals(other.displays, displays) &&
+        other.pinAlert == pinAlert &&
+        other.colorMode == colorMode &&
+        other.colorSupported == colorSupported &&
+        other.targetFps == targetFps &&
+        other.highFpsSupported == highFpsSupported &&
+        other.gamepadEnabled == gamepadEnabled &&
+        other.gamepadSupported == gamepadSupported &&
+        other.gamepadBackend == gamepadBackend &&
+        other.portForwardSupported == portForwardSupported &&
+        other.cursorShape == cursorShape &&
+        other.remoteCursorLocked == remoteCursorLocked;
+  }
+
+  @override
+  int get hashCode => Object.hashAll([
+    phase,
+    peerLabel,
+    notice,
+    error,
+    readOnly,
+    signal,
+    sessionTime,
+    hudTelemetry,
+    hudRelay,
+    width,
+    height,
+    frameSeq,
+    rttMs,
+    fps,
+    bitrateKbps,
+    qualityTier,
+    qualitySupported,
+    privacyMode,
+    privacySupported,
+    fileSupported,
+    fileTransfer,
+    clipboardOn,
+    clipboardSync,
+    audioOn,
+    remoteMuted,
+    relativeMouse,
+    headlessTerminal,
+    touchMode,
+    macKeySwap,
+    terminalSupported,
+    terminal,
+    Object.hashAll(displays),
+    pinAlert,
+    colorMode,
+    colorSupported,
+    targetFps,
+    highFpsSupported,
+    gamepadEnabled,
+    gamepadSupported,
+    gamepadBackend,
+    portForwardSupported,
+    cursorShape,
+    remoteCursorLocked,
+  ]);
 }
 
 class YqState {
@@ -2286,4 +2524,24 @@ String _parseClipboardSyncKind(Object? raw) {
     default:
       return 'none';
   }
+}
+
+String _parseCursorShape(Object? raw) {
+  final normalized = _asString(raw, fallback: 'default').trim().toLowerCase();
+  if (normalized.isEmpty) {
+    return 'default';
+  }
+  if (normalized == 'not-allowed' || normalized == 'notallowed') {
+    return 'not_allowed';
+  }
+  return normalized;
+}
+
+bool _listEquals<T>(List<T> a, List<T> b) {
+  if (identical(a, b)) return true;
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
 }

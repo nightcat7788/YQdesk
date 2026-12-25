@@ -252,6 +252,51 @@ void YqVideoTextureBridge::NotifyFilesDropped(
       std::make_unique<flutter::EncodableValue>(std::move(list)));
 }
 
+void YqVideoTextureBridge::NotifyCursorUnlocked() {
+  if (disposed_ || !channel_) {
+    return;
+  }
+  channel_->InvokeMethod("onCursorUnlocked", nullptr);
+}
+
+bool YqVideoTextureBridge::SendMouseRel(int32_t dx, int32_t dy) {
+  if (disposed_ || (dx == 0 && dy == 0)) {
+    return false;
+  }
+  if (input_mouse_rel_fn_ == nullptr && !EnsureLibraryLoaded()) {
+    return false;
+  }
+  if (input_mouse_rel_fn_ == nullptr) {
+    return false;
+  }
+  input_mouse_rel_fn_(dx, dy);
+  return true;
+}
+
+void YqVideoTextureBridge::ShutdownFfi() {
+  if (ffi_shutdown_called_) {
+    return;
+  }
+  ffi_shutdown_called_ = true;
+
+  YqShutdownFn fn = shutdown_fn_;
+  shutdown_fn_ = nullptr;
+  if (fn == nullptr) {
+    HMODULE mod = ffi_module_;
+    if (mod == nullptr) {
+      mod = ::GetModuleHandleW(kYqFfiDllName);
+    }
+    if (mod != nullptr) {
+      fn = reinterpret_cast<YqShutdownFn>(
+          ::GetProcAddress(mod, "yq_ffi_shutdown"));
+    }
+  }
+  ffi_module_ = nullptr;
+  if (fn != nullptr) {
+    fn();
+  }
+}
+
 void YqVideoTextureBridge::CompletePickFiles(
     uint64_t request_id,
     const std::vector<std::string>& paths) {
@@ -306,13 +351,13 @@ void YqVideoTextureBridge::Dispose() {
 
   DisposeTexture();
 
-  // Keep `yq_ffi.dll` loaded while Dart may still call `yq_ffi_shutdown` or
-  // hold function pointers; Windows reclaims module handles on process exit.
-  ffi_module_ = nullptr;
+  // Keep `ffi_module_` and `shutdown_fn_` available so `FlutterWindow::OnDestroy`
+  // can invoke `ShutdownFfi()` cleanly after `flutter_controller_` is destroyed.
   owns_module_ = false;
   set_frame_callback_ = nullptr;
   acquire_surface_ = nullptr;
   release_surface_ = nullptr;
+  input_mouse_rel_fn_ = nullptr;
   texture_registrar_ = nullptr;
   window_handle_ = nullptr;
   engine_ = nullptr;
@@ -416,7 +461,8 @@ void YqVideoTextureBridge::StartPickFilesAsync(
 
 bool YqVideoTextureBridge::EnsureLibraryLoaded() {
   if (set_frame_callback_ != nullptr && acquire_surface_ != nullptr &&
-      release_surface_ != nullptr) {
+      release_surface_ != nullptr && shutdown_fn_ != nullptr &&
+      input_mouse_rel_fn_ != nullptr) {
     return true;
   }
 
@@ -432,8 +478,13 @@ bool YqVideoTextureBridge::EnsureLibraryLoaded() {
       ::GetProcAddress(mod, "yq_ffi_acquire_dxgi_surface"));
   auto release_fn = reinterpret_cast<YqReleaseDxgiSurfaceFn>(
       ::GetProcAddress(mod, "yq_ffi_release_dxgi_surface"));
+  auto shutdown_fn = reinterpret_cast<YqShutdownFn>(
+      ::GetProcAddress(mod, "yq_ffi_shutdown"));
+  auto mouse_rel_fn = reinterpret_cast<YqInputMouseRelFn>(
+      ::GetProcAddress(mod, "yq_ffi_input_mouse_rel"));
 
-  if (set_cb == nullptr || acquire_fn == nullptr || release_fn == nullptr) {
+  if (set_cb == nullptr || acquire_fn == nullptr || release_fn == nullptr ||
+      shutdown_fn == nullptr || mouse_rel_fn == nullptr) {
     if (owns) {
       ::FreeLibrary(mod);
     }
@@ -445,6 +496,8 @@ bool YqVideoTextureBridge::EnsureLibraryLoaded() {
   set_frame_callback_ = set_cb;
   acquire_surface_ = acquire_fn;
   release_surface_ = release_fn;
+  shutdown_fn_ = shutdown_fn;
+  input_mouse_rel_fn_ = mouse_rel_fn;
   return true;
 }
 

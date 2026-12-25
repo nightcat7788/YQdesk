@@ -26,8 +26,13 @@ class FlutterWindow : public Win32Window {
  private:
   bool SetFullscreen(bool enabled);
   bool SetCursorLocked(bool locked);
+  bool RegisterRawMouseInput(HWND hwnd);
+  void UnregisterRawMouseInput();
+  void SetSystemCursorHidden(bool hidden);
+  void CenterCursorInClient();
   void UpdateCursorClip();
   void ReleaseCursorClip();
+  void HandleRawMouseInput(HRAWINPUT raw_input_handle);
   void HandleDropFiles(HDROP hdrop);
 
   // The project to run.
@@ -41,6 +46,8 @@ class FlutterWindow : public Win32Window {
 
   bool is_fullscreen_ = false;
   bool cursor_locked_ = false;
+  bool cursor_hidden_ = false;
+  bool raw_input_registered_ = false;
   LONG saved_style_ = 0;
   LONG saved_ex_style_ = 0;
   RECT saved_rect_{};

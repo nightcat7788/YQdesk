@@ -40,6 +40,8 @@ using YqFrameReadyCallback = void (*)(void* user_data);
 using YqSetFrameCallbackFn = void (*)(YqFrameReadyCallback cb, void* user_data);
 using YqAcquireDxgiSurfaceFn = bool (*)(YqDxgiSurface* out);
 using YqReleaseDxgiSurfaceFn = void (*)(uint32_t slot_id, uint64_t submitted_ns);
+using YqShutdownFn = void (*)();
+using YqInputMouseRelFn = void (*)(int32_t dx, int32_t dy);
 }
 
 // Bridges zero-copy DXGI shared textures exported by `yq_ffi.dll` into Flutter's
@@ -62,6 +64,15 @@ class YqVideoTextureBridge {
 
   // Pushes UTF-8 file paths dropped onto the top-level window to Dart.
   void NotifyFilesDropped(const std::vector<std::string>& paths);
+
+  // Notifies Dart that Win32 cursor lock was automatically released by focus loss.
+  void NotifyCursorUnlocked();
+
+  // Forwards raw Win32 WM_INPUT relative mouse deltas directly to yq_ffi.dll.
+  bool SendMouseRel(int32_t dx, int32_t dy);
+
+  // Invokes yq_ffi_shutdown() idempotently if yq_ffi.dll is loaded in-process.
+  void ShutdownFfi();
 
   // Completes an async `pickFiles` call on the UI thread.
   void CompletePickFiles(uint64_t request_id,
@@ -110,6 +121,9 @@ class YqVideoTextureBridge {
   YqSetFrameCallbackFn set_frame_callback_ = nullptr;
   YqAcquireDxgiSurfaceFn acquire_surface_ = nullptr;
   YqReleaseDxgiSurfaceFn release_surface_ = nullptr;
+  YqShutdownFn shutdown_fn_ = nullptr;
+  YqInputMouseRelFn input_mouse_rel_fn_ = nullptr;
+  bool ffi_shutdown_called_ = false;
 
   int64_t texture_id_ = -1;
   bool disposed_ = false;

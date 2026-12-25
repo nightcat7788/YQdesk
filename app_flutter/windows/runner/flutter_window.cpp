@@ -11,6 +11,10 @@
 
 namespace {
 
+constexpr USHORT kHidUsagePageGeneric = 0x01;
+constexpr USHORT kHidUsageGenericMouse = 0x02;
+constexpr const wchar_t kYqFfiDllName[] = L"yq_ffi.dll";
+
 std::string WideToUtf8(const std::wstring& wide) {
   if (wide.empty()) {
     return "";
@@ -82,13 +86,31 @@ void FlutterWindow::OnDestroy() {
     ::DragAcceptFiles(hwnd, FALSE);
   }
 
+  // Unregister external GPU textures and detach MethodChannel callbacks while
+  // `flutter_controller_` and its engine are still valid.
   if (video_texture_bridge_) {
     video_texture_bridge_->Dispose();
-    video_texture_bridge_.reset();
   }
 
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
+  }
+
+  // Explicitly invoke `yq_ffi_shutdown()` after the Flutter engine and Dart
+  // isolate have stopped so window close (`X` / `Alt+F4`) always flushes peer
+  // disconnect frames and restores controlled-host speaker mute state.
+  if (video_texture_bridge_) {
+    video_texture_bridge_->ShutdownFfi();
+    video_texture_bridge_.reset();
+  } else {
+    HMODULE mod = ::GetModuleHandleW(kYqFfiDllName);
+    if (mod != nullptr) {
+      auto shutdown_fn = reinterpret_cast<YqShutdownFn>(
+          ::GetProcAddress(mod, "yq_ffi_shutdown"));
+      if (shutdown_fn != nullptr) {
+        shutdown_fn();
+      }
+    }
   }
 
   Win32Window::OnDestroy();
@@ -136,6 +158,7 @@ bool FlutterWindow::SetFullscreen(bool enabled) {
   }
   if (cursor_locked_) {
     UpdateCursorClip();
+    CenterCursorInClient();
   }
   return is_fullscreen_;
 }
@@ -145,9 +168,88 @@ bool FlutterWindow::SetCursorLocked(bool locked) {
     ReleaseCursorClip();
     return false;
   }
+  HWND hwnd = GetHandle();
+  if (hwnd == nullptr || !::IsWindowVisible(hwnd) || ::IsIconic(hwnd) ||
+      ::GetActiveWindow() != hwnd) {
+    ReleaseCursorClip();
+    return false;
+  }
+  if (!RegisterRawMouseInput(hwnd)) {
+    ReleaseCursorClip();
+    return false;
+  }
   cursor_locked_ = true;
   UpdateCursorClip();
+  CenterCursorInClient();
+  SetSystemCursorHidden(true);
   return cursor_locked_;
+}
+
+bool FlutterWindow::RegisterRawMouseInput(HWND hwnd) {
+  if (hwnd == nullptr || !::IsWindow(hwnd)) {
+    return false;
+  }
+  if (raw_input_registered_) {
+    return true;
+  }
+  RAWINPUTDEVICE rid{};
+  rid.usUsagePage = kHidUsagePageGeneric;
+  rid.usUsage = kHidUsageGenericMouse;
+  rid.dwFlags = 0;
+  rid.hwndTarget = hwnd;
+  if (::RegisterRawInputDevices(&rid, 1, sizeof(rid)) == FALSE) {
+    return false;
+  }
+  raw_input_registered_ = true;
+  return true;
+}
+
+void FlutterWindow::UnregisterRawMouseInput() {
+  if (!raw_input_registered_) {
+    return;
+  }
+  RAWINPUTDEVICE rid{};
+  rid.usUsagePage = kHidUsagePageGeneric;
+  rid.usUsage = kHidUsageGenericMouse;
+  rid.dwFlags = RIDEV_REMOVE;
+  rid.hwndTarget = nullptr;
+  ::RegisterRawInputDevices(&rid, 1, sizeof(rid));
+  raw_input_registered_ = false;
+}
+
+void FlutterWindow::SetSystemCursorHidden(bool hidden) {
+  if (hidden) {
+    if (!cursor_hidden_) {
+      ::ShowCursor(FALSE);
+      cursor_hidden_ = true;
+    }
+  } else {
+    if (cursor_hidden_) {
+      ::ShowCursor(TRUE);
+      cursor_hidden_ = false;
+    }
+  }
+}
+
+void FlutterWindow::CenterCursorInClient() {
+  HWND hwnd = GetHandle();
+  if (!cursor_locked_ || hwnd == nullptr || !::IsWindowVisible(hwnd) ||
+      ::IsIconic(hwnd)) {
+    return;
+  }
+  RECT client_rect{};
+  if (!::GetClientRect(hwnd, &client_rect)) {
+    return;
+  }
+  const LONG width = client_rect.right - client_rect.left;
+  const LONG height = client_rect.bottom - client_rect.top;
+  if (width <= 0 || height <= 0) {
+    return;
+  }
+  POINT center{client_rect.left + width / 2, client_rect.top + height / 2};
+  if (::ClientToScreen(hwnd, &center)) {
+    ::SetCursorPos(center.x, center.y);
+  }
 }
 
 void FlutterWindow::UpdateCursorClip() {
@@ -176,7 +278,53 @@ void FlutterWindow::UpdateCursorClip() {
 
 void FlutterWindow::ReleaseCursorClip() {
   cursor_locked_ = false;
+  UnregisterRawMouseInput();
+  SetSystemCursorHidden(false);
   ::ClipCursor(nullptr);
+}
+
+void FlutterWindow::HandleRawMouseInput(HRAWINPUT raw_input_handle) {
+  if (!cursor_locked_ || raw_input_handle == nullptr ||
+      !video_texture_bridge_) {
+    return;
+  }
+
+  UINT data_size = 0;
+  if (::GetRawInputData(raw_input_handle, RID_INPUT, nullptr, &data_size,
+                        sizeof(RAWINPUTHEADER)) != 0 ||
+      data_size == 0) {
+    return;
+  }
+
+  alignas(RAWINPUT) BYTE stack_buffer[sizeof(RAWINPUT) + 64]{};
+  std::vector<BYTE> heap_buffer;
+  BYTE* buffer = stack_buffer;
+  if (data_size > sizeof(stack_buffer)) {
+    heap_buffer.resize(data_size);
+    buffer = heap_buffer.data();
+  }
+
+  const UINT copied = ::GetRawInputData(
+      raw_input_handle, RID_INPUT, buffer, &data_size,
+      sizeof(RAWINPUTHEADER));
+  if (copied == static_cast<UINT>(-1) || copied < sizeof(RAWINPUTHEADER)) {
+    return;
+  }
+
+  const auto* raw = reinterpret_cast<const RAWINPUT*>(buffer);
+  if (raw->header.dwType != RIM_TYPEMOUSE) {
+    return;
+  }
+  if ((raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) != 0) {
+    return;
+  }
+
+  const int32_t dx = static_cast<int32_t>(raw->data.mouse.lLastX);
+  const int32_t dy = static_cast<int32_t>(raw->data.mouse.lLastY);
+  if (dx != 0 || dy != 0) {
+    video_texture_bridge_->SendMouseRel(dx, dy);
+    CenterCursorInClient();
+  }
 }
 
 void FlutterWindow::HandleDropFiles(HDROP hdrop) {
@@ -228,11 +376,23 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     return 0;
   }
 
-  if (message == WM_KILLFOCUS ||
+  if (message == WM_INPUT) {
+    if (cursor_locked_) {
+      HandleRawMouseInput(reinterpret_cast<HRAWINPUT>(lparam));
+      return ::DefWindowProc(hwnd, message, wparam, lparam);
+    }
+  }
+
+  const bool lost_focus_outside =
+      message == WM_KILLFOCUS &&
+      (wparam == 0 || !::IsChild(hwnd, reinterpret_cast<HWND>(wparam)));
+  if (lost_focus_outside ||
       (message == WM_ACTIVATEAPP && wparam == FALSE) ||
       (message == WM_ACTIVATE && LOWORD(wparam) == WA_INACTIVE)) {
-    if (cursor_locked_) {
-      ReleaseCursorClip();
+    const bool was_locked = cursor_locked_;
+    ReleaseCursorClip();
+    if (was_locked && video_texture_bridge_) {
+      video_texture_bridge_->NotifyCursorUnlocked();
     }
   }
 
@@ -255,6 +415,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       LRESULT res = Win32Window::MessageHandler(hwnd, message, wparam, lparam);
       if (cursor_locked_) {
         UpdateCursorClip();
+        CenterCursorInClient();
       }
       return res;
     }

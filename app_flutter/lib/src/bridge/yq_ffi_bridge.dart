@@ -229,16 +229,35 @@ class YqVideoTextureChannel {
   final MethodChannel _channel;
   final StreamController<List<String>> _droppedFilesController =
       StreamController<List<String>>.broadcast();
+  final StreamController<void> _cursorUnlockedController =
+      StreamController<void>.broadcast();
+  bool _nativeRawMouseActive = false;
   bool _disposed = false;
+
+  /// Whether native Win32 `WM_INPUT` raw mouse capture is currently forwarding
+  /// relative deltas directly to `yq_ffi.dll` on the C++ runner thread.
+  bool get nativeRawMouseActive => _nativeRawMouseActive;
 
   /// Emits lists of UTF-8 file paths dropped onto the native top-level window.
   Stream<List<String>> get onFilesDropped => _droppedFilesController.stream;
+
+  /// Emits when Win32 focus loss automatically unlocks `ClipCursor`/`WM_INPUT`.
+  Stream<void> get onCursorUnlocked => _cursorUnlockedController.stream;
 
   /// Test helper allowing widget tests to simulate native OS file drops.
   @visibleForTesting
   void emitDroppedFilesForTest(List<String> paths) {
     if (!_disposed && paths.isNotEmpty) {
       _droppedFilesController.add(List<String>.unmodifiable(paths));
+    }
+  }
+
+  /// Test helper simulating a native Win32 focus-loss cursor unlock callback.
+  @visibleForTesting
+  void emitCursorUnlockedForTest() {
+    _nativeRawMouseActive = false;
+    if (!_disposed) {
+      _cursorUnlockedController.add(null);
     }
   }
 
@@ -253,6 +272,13 @@ class YqVideoTextureChannel {
         if (paths.isNotEmpty && !_disposed) {
           _droppedFilesController.add(paths);
         }
+      }
+      return true;
+    }
+    if (call.method == 'onCursorUnlocked') {
+      _nativeRawMouseActive = false;
+      if (!_disposed) {
+        _cursorUnlockedController.add(null);
       }
       return true;
     }
@@ -315,15 +341,31 @@ class YqVideoTextureChannel {
   }
 
   Future<bool> setCursorLocked(bool locked) async {
+    if (!locked) {
+      _nativeRawMouseActive = false;
+    }
     try {
       final result = await _channel.invokeMethod<dynamic>(
         'setCursorLocked',
         <String, dynamic>{'locked': locked},
       );
-      return result == true;
+      if (!locked) {
+        _nativeRawMouseActive = false;
+        return false;
+      }
+      if (result is Map) {
+        final ok = result['locked'] == true;
+        _nativeRawMouseActive = ok && result['rawInput'] != false;
+        return ok;
+      }
+      final ok = result == true;
+      _nativeRawMouseActive = ok;
+      return ok;
     } on MissingPluginException {
+      _nativeRawMouseActive = false;
       return locked;
     } on PlatformException {
+      _nativeRawMouseActive = false;
       return locked;
     }
   }
@@ -331,8 +373,10 @@ class YqVideoTextureChannel {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _nativeRawMouseActive = false;
     _channel.setMethodCallHandler(null);
     unawaited(_droppedFilesController.close());
+    unawaited(_cursorUnlockedController.close());
   }
 }
 
@@ -345,6 +389,16 @@ class YqFfiBridge extends ChangeNotifier {
     this._isLoading, {
     YqVideoTextureChannel? videoTextureChannel,
   }) : videoTexture = videoTextureChannel ?? YqVideoTextureChannel() {
+    _cursorUnlockedSub = videoTexture.onCursorUnlocked.listen((_) {
+      if (_disposed) return;
+      _cursorLockedSynced = false;
+      _nativeRawMouseActive = false;
+      if (_state.session.relativeMouse) {
+        setRelativeMouse(false);
+      } else {
+        notifyListeners();
+      }
+    });
     if (_native != null) {
       _refreshFromNative();
       _pollTimer = Timer.periodic(
@@ -408,12 +462,15 @@ class YqFfiBridge extends ChangeNotifier {
 
   final _YqNativeBindings? _native;
   final YqVideoTextureChannel videoTexture;
+  StreamSubscription<void>? _cursorUnlockedSub;
   Timer? _pollTimer;
   Timer? _mockSessionTimer;
   YqState _state;
   bool _isLoading;
   bool _disposed = false;
   bool _cursorLockedSynced = false;
+  bool _nativeRawMouseActive = false;
+  int _cursorLockSeq = 0;
   bool _appliedDefaultsForSession = false;
   int _mockReleaseAllCount = 0;
   YqColorMode _defaultColorMode = YqColorMode.yuv420;
@@ -443,6 +500,8 @@ class YqFfiBridge extends ChangeNotifier {
   @visibleForTesting
   final List<({double nx, double ny})> mockMouseMoves = [];
   @visibleForTesting
+  final List<({int dx, int dy})> mockMouseRels = [];
+  @visibleForTesting
   final List<({int button, bool down, double nx, double ny})> mockMouseButtons =
       [];
   @visibleForTesting
@@ -467,12 +526,14 @@ class YqFfiBridge extends ChangeNotifier {
   YqState get state => _state;
   bool get isNative => _native != null;
   bool get isLoading => _isLoading;
+  bool get nativeRawMouseActive => _nativeRawMouseActive;
   int get mockReleaseAllCount => _mockReleaseAllCount;
   Stream<List<String>> get onFilesDropped => videoTexture.onFilesDropped;
 
   @visibleForTesting
   void clearMockInputLogs() {
     mockMouseMoves.clear();
+    mockMouseRels.clear();
     mockMouseButtons.clear();
     mockWheels.clear();
     mockKeys.clear();
@@ -491,6 +552,29 @@ class YqFfiBridge extends ChangeNotifier {
   @visibleForTesting
   bool mockLastConnectHeadless = false;
 
+  Future<void> unlockCursor() {
+    _cursorLockedSynced = false;
+    return _applyNativeCursorLock(false);
+  }
+
+  Future<void> _applyNativeCursorLock(bool shouldLock) async {
+    final seq = ++_cursorLockSeq;
+    if (!shouldLock && _nativeRawMouseActive) {
+      _nativeRawMouseActive = false;
+      if (!_disposed) {
+        notifyListeners();
+      }
+    }
+    await videoTexture.setCursorLocked(shouldLock);
+    if (_disposed || seq != _cursorLockSeq) return;
+    final nextActive =
+        shouldLock && _cursorLockedSynced && videoTexture.nativeRawMouseActive;
+    if (_nativeRawMouseActive != nextActive) {
+      _nativeRawMouseActive = nextActive;
+      notifyListeners();
+    }
+  }
+
   void _syncCursorLockFromState({bool forceUnlock = false}) {
     final session = _state.session;
     final shouldLock =
@@ -501,10 +585,10 @@ class YqFfiBridge extends ChangeNotifier {
         !session.readOnly;
     if (!shouldLock && (_cursorLockedSynced || forceUnlock)) {
       _cursorLockedSynced = false;
-      unawaited(videoTexture.setCursorLocked(false));
+      unawaited(_applyNativeCursorLock(false));
     } else if (shouldLock && !_cursorLockedSynced) {
       _cursorLockedSynced = true;
-      unawaited(videoTexture.setCursorLocked(true));
+      unawaited(_applyNativeCursorLock(true));
     }
   }
 
@@ -817,7 +901,7 @@ class YqFfiBridge extends ChangeNotifier {
 
   YqCommandResult disconnectSession() {
     _cursorLockedSynced = false;
-    unawaited(videoTexture.setCursorLocked(false));
+    unawaited(_applyNativeCursorLock(false));
     return dispatch({'op': 'disconnect_session'});
   }
 
@@ -841,7 +925,7 @@ class YqFfiBridge extends ChangeNotifier {
         _state.session.phase == YqSessionPhase.connected &&
         !_state.session.readOnly;
     _cursorLockedSynced = shouldLock;
-    unawaited(videoTexture.setCursorLocked(shouldLock));
+    unawaited(_applyNativeCursorLock(shouldLock));
     return res;
   }
 
@@ -971,7 +1055,11 @@ class YqFfiBridge extends ChangeNotifier {
   }
 
   void sendMouseRel(int dx, int dy) {
-    _native?.mouseRel(dx, dy);
+    if (_native != null) {
+      _native.mouseRel(dx, dy);
+    } else {
+      mockMouseRels.add((dx: dx, dy: dy));
+    }
   }
 
   void sendMouseButton(int button, bool down, double nx, double ny) {
@@ -1072,6 +1160,8 @@ class YqFfiBridge extends ChangeNotifier {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _nativeRawMouseActive = false;
+    _cursorUnlockedSub?.cancel();
     _pollTimer?.cancel();
     _mockSessionTimer?.cancel();
     releaseAllInput();
