@@ -14,7 +14,9 @@ mod controller_host;
 mod file_host;
 mod runtime;
 mod state;
+mod terminal_host;
 mod video_surface;
+mod wol_host;
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -700,6 +702,91 @@ mod tests {
             false
         );
 
+        // Stage 2B/3A/3B: allowTerminal, touchMode, macKeySwap, terminal, and WOL commands.
+        assert_eq!(updated["security"]["allowTerminal"], true);
+        assert_eq!(
+            dispatch_val(&serde_json::json!({
+                "op": "save_security",
+                "authCode": true,
+                "authPrompt": false,
+                "authDual": true,
+                "refreshMode": 1,
+                "allowTerminal": false
+            }))["ok"],
+            true
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "set_touch_mode", "mode": "direct" }))["ok"],
+            true
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "set_touch_mode", "mode": "bad" }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "set_mac_key_swap", "enabled": true }))["ok"],
+            true
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "set_video_paused", "paused": true }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "terminal_open", "cols": 120, "rows": 32 }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "terminal_input", "data": "ls\n" }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "terminal_clear" }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "terminal_close" }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({
+                "op": "wol_bind",
+                "id": "222 333 444",
+                "name": "Lab-PC",
+                "mac": "aa-bb-cc-dd-ee-ff",
+                "broadcast": "192.168.1.255"
+            }))["ok"],
+            true
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({
+                "op": "wol_bind",
+                "id": "222333444",
+                "mac": "not-a-mac"
+            }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({
+                "op": "wol_wake",
+                "id": "222333444",
+                "viaActiveSession": true
+            }))["ok"],
+            false
+        );
+
+        let stage2_str = take_c_string(unsafe { yq_ffi_get_state_json() });
+        let stage2: serde_json::Value = serde_json::from_str(&stage2_str).unwrap();
+        assert_eq!(stage2["security"]["allowTerminal"], false);
+        assert_eq!(stage2["session"]["touchMode"], "direct");
+        assert_eq!(stage2["session"]["macKeySwap"], true);
+        assert_eq!(stage2["session"]["headlessTerminal"], false);
+        assert_eq!(stage2["session"]["terminalSupported"], false);
+        assert_eq!(stage2["session"]["terminal"]["phase"], "closed");
+        assert_eq!(stage2["wolTargets"].as_array().unwrap().len(), 1);
+        assert_eq!(stage2["wolTargets"][0]["id"], "222333444");
+        assert_eq!(stage2["wolTargets"][0]["mac"], "AA:BB:CC:DD:EE:FF");
+        assert_eq!(stage2["wolTargets"][0]["broadcast"], "192.168.1.255");
+
         // Shutdown and re-initialize on the same data directory to verify persisted reload.
         unsafe {
             yq_ffi_shutdown();
@@ -714,8 +801,54 @@ mod tests {
         assert_eq!(reloaded["overlayShow"], false);
         assert_eq!(reloaded["security"]["authDual"], true);
         assert_eq!(reloaded["security"]["refreshMode"], 1);
+        assert_eq!(reloaded["security"]["allowTerminal"], false);
+        assert_eq!(reloaded["wolTargets"].as_array().unwrap().len(), 1);
+        assert_eq!(reloaded["wolTargets"][0]["mac"], "AA:BB:CC:DD:EE:FF");
+
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "wol_unbind", "id": "222333444" }))["ok"],
+            true
+        );
+        let after_unbind_str = take_c_string(unsafe { yq_ffi_get_state_json() });
+        let after_unbind: serde_json::Value = serde_json::from_str(&after_unbind_str).unwrap();
+        assert!(after_unbind["wolTargets"].as_array().unwrap().is_empty());
 
         unsafe { yq_ffi_shutdown() };
+    }
+
+    #[test]
+    fn mac_key_swap_remaps_ctrl_and_win_symmetrically() {
+        // Off: identity.
+        assert_eq!(
+            controller_host::remap_mac_key(0x1D, false, false),
+            (0x1D, false)
+        );
+        assert_eq!(
+            controller_host::remap_mac_key(0x5B, true, false),
+            (0x5B, true)
+        );
+        // On: Left/Right Ctrl <-> Left/Right Win(Cmd).
+        assert_eq!(
+            controller_host::remap_mac_key(0x1D, false, true),
+            (0x5B, true)
+        );
+        assert_eq!(
+            controller_host::remap_mac_key(0x1D, true, true),
+            (0x5C, true)
+        );
+        assert_eq!(
+            controller_host::remap_mac_key(0x5B, true, true),
+            (0x1D, false)
+        );
+        assert_eq!(
+            controller_host::remap_mac_key(0x5C, true, true),
+            (0x1D, true)
+        );
+        // Unrelated keys unchanged.
+        assert_eq!(
+            controller_host::remap_mac_key(0x1E, false, true),
+            (0x1E, false)
+        );
     }
 
     #[test]

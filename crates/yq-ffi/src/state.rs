@@ -34,6 +34,7 @@ pub struct AppStateSnapshot {
     pub security: SecuritySnapshot,
     pub devices: Vec<DeviceSnapshot>,
     pub recent_devices: Vec<RecentDeviceSnapshot>,
+    pub wol_targets: Vec<WolTargetSnapshot>,
     pub prompt: Option<PromptSnapshot>,
     pub session: SessionSnapshot,
 }
@@ -46,6 +47,7 @@ pub struct SecuritySnapshot {
     pub auth_dual: bool,
     /// `0` = Never, `1` = Daily, `2` = AfterSession.
     pub refresh_mode: u8,
+    pub allow_terminal: bool,
     pub password_status: String,
     pub trusted_devices: Vec<TrustedDeviceSnapshot>,
 }
@@ -66,6 +68,8 @@ pub struct DeviceSnapshot {
     pub platform: String,
     pub online: bool,
     pub controlled: bool,
+    pub mac: String,
+    pub broadcast: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -75,6 +79,18 @@ pub struct RecentDeviceSnapshot {
     pub display_id: String,
     pub name: String,
     pub platform: String,
+    pub online: bool,
+    pub mac: String,
+    pub broadcast: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WolTargetSnapshot {
+    pub id: String,
+    pub name: String,
+    pub mac: String,
+    pub broadcast: String,
     pub online: bool,
 }
 
@@ -115,8 +131,41 @@ pub struct SessionSnapshot {
     pub privacy_supported: bool,
     pub file_supported: bool,
     pub file_transfer: FileTransferSnapshot,
+    pub headless_terminal: bool,
+    /// `"pointer" | "direct"`.
+    pub touch_mode: String,
+    pub mac_key_swap: bool,
+    pub terminal_supported: bool,
+    pub terminal: TerminalSnapshot,
     pub displays: Vec<DisplaySnapshot>,
     pub pin_alert: Option<PinAlertSnapshot>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalSnapshot {
+    /// `"closed" | "opening" | "open" | "exited" | "error"`.
+    pub phase: String,
+    pub term_id: u32,
+    pub shell: String,
+    pub output: String,
+    pub output_seq: u64,
+    pub exit_code: i32,
+    pub error: String,
+}
+
+impl Default for TerminalSnapshot {
+    fn default() -> Self {
+        Self {
+            phase: "closed".to_owned(),
+            term_id: 0,
+            shell: String::new(),
+            output: String::new(),
+            output_seq: 0,
+            exit_code: 0,
+            error: String::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -211,6 +260,11 @@ impl Default for SessionSnapshot {
             privacy_supported: false,
             file_supported: false,
             file_transfer: FileTransferSnapshot::default(),
+            headless_terminal: false,
+            touch_mode: "pointer".to_owned(),
+            mac_key_swap: false,
+            terminal_supported: false,
+            terminal: TerminalSnapshot::default(),
             displays: Vec::new(),
             pin_alert: None,
         }
@@ -224,6 +278,7 @@ impl Default for SecuritySnapshot {
             auth_prompt: true,
             auth_dual: false,
             refresh_mode: refresh_to_mode(CodeRefresh::default()),
+            allow_terminal: true,
             password_status: String::new(),
             trusted_devices: Vec::new(),
         }
@@ -263,6 +318,7 @@ impl Default for AppStateSnapshot {
             security,
             devices: Vec::new(),
             recent_devices: Vec::new(),
+            wol_targets: Vec::new(),
             prompt: None,
             session: SessionSnapshot::default(),
         }

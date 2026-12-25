@@ -55,6 +55,16 @@ pub struct RecentDevice {
     pub last_connected_unix_ms: u64,
 }
 
+/// One Wake-on-LAN binding persisted in `settings.json`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct WolBinding {
+    pub mac: String,
+    #[serde(default)]
+    pub broadcast: String,
+    #[serde(default)]
+    pub name: String,
+}
+
 /// serde 默认的布尔 `true` 开关（如 `overlay_show`）。
 fn default_true() -> bool {
     true
@@ -103,6 +113,13 @@ pub struct SettingsFile {
     /// Last user-dragged position of the controlled-side overlay bar.
     #[serde(default)]
     pub overlay_pos: Option<crate::overlay::SavedOverlayPos>,
+    /// Whether incoming controllers with `permission::CONTROL` may open a
+    /// remote terminal session.
+    #[serde(default = "default_true")]
+    pub allow_terminal: bool,
+    /// Saved Wake-on-LAN MAC bindings keyed by normalized device id.
+    #[serde(default)]
+    pub wol_bindings: BTreeMap<String, WolBinding>,
 }
 
 impl Default for SettingsFile {
@@ -119,6 +136,8 @@ impl Default for SettingsFile {
             recent_devices: Vec::new(),
             overlay_show: true,
             overlay_pos: None,
+            allow_terminal: true,
+            wol_bindings: BTreeMap::new(),
         }
     }
 }
@@ -457,6 +476,38 @@ impl SettingsStore {
     pub fn save(&self, s: &SettingsFile) -> Result<(), SettingsError> {
         write_replaced(&self.path, &json_bytes(s)?)
     }
+
+    /// Updates `allow_terminal` atomically on disk.
+    pub fn set_allow_terminal(&self, allow: bool) -> Result<(), SettingsError> {
+        let mut s = self.load()?;
+        s.allow_terminal = allow;
+        self.save(&s)
+    }
+
+    /// Inserts or updates a Wake-on-LAN binding keyed by normalized `id`.
+    pub fn upsert_wol_binding(
+        &self,
+        id: &str,
+        binding: WolBinding,
+    ) -> Result<SettingsFile, SettingsError> {
+        let mut s = self.load()?;
+        let key = normalize_device_id(id);
+        if !key.is_empty() {
+            s.wol_bindings.insert(key, binding);
+            self.save(&s)?;
+        }
+        Ok(s)
+    }
+
+    /// Removes a Wake-on-LAN binding keyed by normalized `id`.
+    pub fn remove_wol_binding(&self, id: &str) -> Result<SettingsFile, SettingsError> {
+        let mut s = self.load()?;
+        let key = normalize_device_id(id);
+        if s.wol_bindings.remove(&key).is_some() || s.wol_bindings.remove(id.trim()).is_some() {
+            self.save(&s)?;
+        }
+        Ok(s)
+    }
 }
 
 /// `password.json`: only the fixed access password's Argon2id record and
@@ -715,6 +766,15 @@ mod tests {
                     height: 1040,
                 },
             }),
+            allow_terminal: false,
+            wol_bindings: BTreeMap::from([(
+                "123456789".to_string(),
+                WolBinding {
+                    mac: "AA:BB:CC:DD:EE:FF".to_string(),
+                    broadcast: "192.168.1.255".to_string(),
+                    name: "studio-pc".to_string(),
+                },
+            )]),
         };
         settings.save(&file)?;
         assert_eq!(settings.load()?, file);
@@ -1292,6 +1352,38 @@ mod tests {
             !loaded.contains_key("short-0000"),
             "shortest lockout must be evicted first"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_and_wol_settings_helpers_and_legacy_defaults() -> Result<(), SettingsError> {
+        let dir = tempdir().unwrap();
+        // Legacy JSON lacking allow_terminal and wol_bindings defaults safely.
+        std::fs::write(
+            dir.path().join(SETTINGS_FILE),
+            r#"{"server_url":"","registration_code":"","device_alias":"","short_id":null,"lan_discovery":true}"#,
+        )?;
+        let store = SettingsStore::open(dir.path())?;
+        let loaded = store.load()?;
+        assert!(loaded.allow_terminal);
+        assert!(loaded.wol_bindings.is_empty());
+
+        store.set_allow_terminal(false)?;
+        assert!(!store.load()?.allow_terminal);
+
+        let after_bind = store.upsert_wol_binding(
+            "123 456 789",
+            WolBinding {
+                mac: "AA:BB:CC:DD:EE:FF".into(),
+                broadcast: "192.168.1.255".into(),
+                name: "Desk".into(),
+            },
+        )?;
+        assert_eq!(after_bind.wol_bindings.len(), 1);
+        assert!(after_bind.wol_bindings.contains_key("123456789"));
+
+        let after_unbind = store.remove_wol_binding("123-456-789")?;
+        assert!(after_unbind.wol_bindings.is_empty());
         Ok(())
     }
 }

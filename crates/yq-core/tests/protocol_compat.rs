@@ -618,7 +618,17 @@ fn every_control_message_variant_encodes_within_the_bound() {
             | ControlMessage::SetQualityTier { .. }
             | ControlMessage::QualityTierApplied { .. }
             | ControlMessage::SetPrivacyMode { .. }
-            | ControlMessage::PrivacyModeState { .. } => encode_control(msg),
+            | ControlMessage::PrivacyModeState { .. }
+            | ControlMessage::SetVideoPaused { .. }
+            | ControlMessage::TerminalOpen { .. }
+            | ControlMessage::TerminalOpened { .. }
+            | ControlMessage::TerminalRefused { .. }
+            | ControlMessage::TerminalData { .. }
+            | ControlMessage::TerminalResize { .. }
+            | ControlMessage::TerminalClose { .. }
+            | ControlMessage::TerminalExited { .. }
+            | ControlMessage::WolRelayRequest { .. }
+            | ControlMessage::WolRelayResult { .. } => encode_control(msg),
         }
     }
     let samples = [
@@ -757,6 +767,42 @@ fn every_control_message_variant_encodes_within_the_bound() {
             enabled: false,
             reason: "被控端按 Ctrl+Alt+P 退出了隐私屏".into(),
         },
+        ControlMessage::SetVideoPaused { paused: true },
+        ControlMessage::TerminalOpen {
+            term_id: 1,
+            cols: 120,
+            rows: 32,
+        },
+        ControlMessage::TerminalOpened {
+            term_id: 1,
+            shell: "powershell".into(),
+        },
+        ControlMessage::TerminalRefused {
+            term_id: 1,
+            reason: "只读观摩模式不允许打开远程终端".into(),
+        },
+        ControlMessage::TerminalData {
+            term_id: 1,
+            data: b"echo hello\n".to_vec(),
+        },
+        ControlMessage::TerminalResize {
+            term_id: 1,
+            cols: 100,
+            rows: 40,
+        },
+        ControlMessage::TerminalClose { term_id: 1 },
+        ControlMessage::TerminalExited {
+            term_id: 1,
+            exit_code: 0,
+        },
+        ControlMessage::WolRelayRequest {
+            mac: [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF],
+            broadcast: "192.168.1.255".into(),
+        },
+        ControlMessage::WolRelayResult {
+            ok: true,
+            message: "已发送魔术包".into(),
+        },
     ];
     for msg in &samples {
         let frame = encode_by_match(msg).expect("every ControlMessage variant must encode");
@@ -829,6 +875,75 @@ fn quality_tier_and_privacy_variants_append_after_stream_report_and_round_trip()
             ),
             "pre-3A decoder must skip variant {}",
             32 + idx
+        );
+        assert_eq!(decode_control(&frame).unwrap(), *message);
+    }
+}
+
+#[test]
+fn terminal_and_wol_variants_append_after_privacy_mode_and_round_trip() {
+    assert_eq!(FEATURE_TERMINAL, 1 << 6);
+    assert_eq!(FEATURE_WOL_RELAY, 1 << 7);
+    assert_ne!(our_features() & FEATURE_TERMINAL, 0);
+    assert_ne!(our_features() & FEATURE_WOL_RELAY, 0);
+
+    let messages = [
+        ControlMessage::SetVideoPaused { paused: true },
+        ControlMessage::TerminalOpen {
+            term_id: 7,
+            cols: 120,
+            rows: 32,
+        },
+        ControlMessage::TerminalOpened {
+            term_id: 7,
+            shell: "powershell".into(),
+        },
+        ControlMessage::TerminalRefused {
+            term_id: 7,
+            reason: "被控端已在安全设置中关闭远程终端权限".into(),
+        },
+        ControlMessage::TerminalData {
+            term_id: 7,
+            data: "你好 terminal\r\n".as_bytes().to_vec(),
+        },
+        ControlMessage::TerminalResize {
+            term_id: 7,
+            cols: 132,
+            rows: 40,
+        },
+        ControlMessage::TerminalClose { term_id: 7 },
+        ControlMessage::TerminalExited {
+            term_id: 7,
+            exit_code: 0,
+        },
+        ControlMessage::WolRelayRequest {
+            mac: [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC],
+            broadcast: "192.168.1.255".into(),
+        },
+        ControlMessage::WolRelayResult {
+            ok: true,
+            message: "已向 12:34:56:78:9A:BC 发送 WOL 魔术包".into(),
+        },
+    ];
+    for (idx, message) in messages.iter().enumerate() {
+        let frame = encode_control(message).unwrap();
+        // Strictly after PrivacyModeState (variant 35): wire indices 36..=45.
+        assert_eq!(&frame[4..8], &((36 + idx) as u32).to_le_bytes());
+        assert!(
+            matches!(
+                prefix_decode_control(&frame),
+                Err(ControlReadError::Unknown)
+            ),
+            "prefix-only decoder must skip variant {}",
+            36 + idx
+        );
+        assert!(
+            matches!(
+                pre_stream_report_decode_control(&frame),
+                Err(ControlReadError::Unknown)
+            ),
+            "pre-3A decoder must skip variant {}",
+            36 + idx
         );
         assert_eq!(decode_control(&frame).unwrap(), *message);
     }

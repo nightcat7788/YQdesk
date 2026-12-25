@@ -21,6 +21,10 @@ pub const FEATURE_FEC: u64 = 1 << 3;
 pub const FEATURE_QUALITY_TIER: u64 = 1 << 4;
 /// This build supports controlled-side privacy curtain mode.
 pub const FEATURE_PRIVACY_MODE: u64 = 1 << 5;
+/// This build supports encrypted remote terminal sessions.
+pub const FEATURE_TERMINAL: u64 = 1 << 6;
+/// This build can relay Wake-on-LAN magic packets on its local subnet.
+pub const FEATURE_WOL_RELAY: u64 = 1 << 7;
 
 /// The features this build speaks. Every bit stays off until its own feature
 /// plan turns it on — and a plan does so only once its feature works end to
@@ -44,6 +48,8 @@ pub fn our_features() -> u64 {
         | FEATURE_FEC
         | FEATURE_QUALITY_TIER
         | FEATURE_PRIVACY_MODE
+        | FEATURE_TERMINAL
+        | FEATURE_WOL_RELAY
 }
 
 /// Read-only view of the flags a peer announced in its `Features` message;

@@ -20,3 +20,4 @@ pub mod stats;
 pub mod testutil;
 pub mod ticket;
 pub mod transport;
+pub mod wol;

@@ -17,8 +17,8 @@ use yq_core::panel::{PanelNumbers, format_hud_telemetry, shortcut_by_id};
 use yq_core::pin::PinStore;
 use yq_core::protocol::{
     Capabilities, Codec, ControlMessage, DisplayEntry, FEATURE_AUDIO, FEATURE_FILE_TRANSFER,
-    FEATURE_PRIVACY_MODE, FEATURE_QUALITY_TIER, InputEvent, InputKind, MouseButton, QualityTier,
-    our_features, permission,
+    FEATURE_PRIVACY_MODE, FEATURE_QUALITY_TIER, FEATURE_TERMINAL, FEATURE_WOL_RELAY, InputEvent,
+    InputKind, MouseButton, QualityTier, our_features, permission,
 };
 use yq_core::settings::{SettingsStore, parse_share_text};
 use yq_core::ticket::Ticket;
@@ -36,6 +36,9 @@ use crate::state::{
     AppState, DisplaySnapshot, PinAlertSnapshot, SessionSnapshot, TargetKind, classify_target,
     format_elapsed, normalize_share_whitespace, normalize_short_id, short_id, signal_for,
     unix_ms_now,
+};
+use crate::terminal_host::{
+    ControllerTerminalState, REFUSE_READ_ONLY, TERMINAL_CHUNK_MAX, split_utf8_chunks,
 };
 use crate::video_surface::VideoSurfaceBridge;
 
@@ -74,6 +77,7 @@ const KEYFRAME_WAIT_NOTICE: &str = "画面中断，等待恢复…";
 pub struct LiveInputSink {
     sender: Mutex<Option<InputSender>>,
     seq: AtomicU32,
+    mac_key_swap: AtomicBool,
 }
 
 impl Default for LiveInputSink {
@@ -81,7 +85,23 @@ impl Default for LiveInputSink {
         Self {
             sender: Mutex::new(None),
             seq: AtomicU32::new(1),
+            mac_key_swap: AtomicBool::new(false),
         }
+    }
+}
+
+/// Remaps PC AT Set-1 Ctrl (`0x1D`, `extended: false|true`) <-> Win/Cmd
+/// (`0x5B`/`0x5C`, `extended: true`) when Mac key swap is enabled.
+pub(crate) fn remap_mac_key(scancode: u16, extended: bool, swap: bool) -> (u16, bool) {
+    if !swap {
+        return (scancode, extended);
+    }
+    match (scancode, extended) {
+        (0x1D, false) => (0x5B, true),
+        (0x1D, true) => (0x5C, true),
+        (0x5B, true) => (0x1D, false),
+        (0x5C, true) => (0x1D, true),
+        other => other,
     }
 }
 
@@ -138,7 +158,14 @@ impl LiveInputSink {
         });
     }
 
-    pub fn key(&self, scancode: u16, extended: bool, down: bool) {
+    pub fn set_mac_key_swap(&self, enabled: bool) {
+        let prev = self.mac_key_swap.swap(enabled, Ordering::AcqRel);
+        if prev != enabled {
+            self.release_all();
+        }
+    }
+
+    fn send_raw_key(&self, scancode: u16, extended: bool, down: bool) {
         if down {
             self.send_kind(InputKind::KeyDown {
                 scan: scancode,
@@ -150,6 +177,15 @@ impl LiveInputSink {
                 extended,
             });
         }
+    }
+
+    pub fn key(&self, scancode: u16, extended: bool, down: bool) {
+        let (scan, ext) = remap_mac_key(
+            scancode,
+            extended,
+            self.mac_key_swap.load(Ordering::Acquire),
+        );
+        self.send_raw_key(scan, ext, down);
     }
 
     pub fn release_all(&self) {
@@ -183,10 +219,10 @@ impl LiveInputSink {
         let keys =
             resolve_shortcut_keys(combo).ok_or_else(|| format!("未知的系统快捷键组合：{combo}"))?;
         for &(scan, extended) in keys {
-            self.key(scan, extended, true);
+            self.send_raw_key(scan, extended, true);
         }
         for &(scan, extended) in keys.iter().rev() {
-            self.key(scan, extended, false);
+            self.send_raw_key(scan, extended, false);
         }
         Ok(())
     }
@@ -235,6 +271,19 @@ enum SessionControlCmd {
     SetRelativeMouse(bool),
     SetQualityTier(QualityTier),
     SetPrivacyMode(bool),
+    SetVideoPaused(bool),
+    TerminalOpen {
+        cols: u16,
+        rows: u16,
+    },
+    TerminalInput(String),
+    TerminalClear,
+    TerminalClose,
+    WolRelay {
+        mac: [u8; 6],
+        broadcast: String,
+        reply: std::sync::mpsc::Sender<Result<String, String>>,
+    },
     File(FileHostCmd),
     Disconnect,
 }
@@ -281,6 +330,7 @@ impl ControllerHost {
         raw_target: &str,
         raw_code: Option<String>,
         perm_str: Option<&str>,
+        headless_terminal: bool,
     ) -> Result<(), String> {
         // Support pasting full share text (including thin/non-breaking spaces) directly.
         let normalized_raw = normalize_share_whitespace(raw_target);
@@ -312,9 +362,13 @@ impl ControllerHost {
             return Err(msg);
         }
 
-        let requested_perm = match perm_str {
-            Some("view") => permission::VIEW,
-            _ => permission::CONTROL,
+        let requested_perm = if headless_terminal {
+            permission::CONTROL
+        } else {
+            match perm_str {
+                Some("view") => permission::VIEW,
+                _ => permission::CONTROL,
+            }
         };
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -331,11 +385,16 @@ impl ControllerHost {
         };
 
         self.state.update(|s| {
+            let touch_mode = s.session.touch_mode.clone();
+            let mac_key_swap = s.session.mac_key_swap;
             s.assist_hint.clear();
             s.session = SessionSnapshot {
                 phase: "connecting".to_owned(),
                 peer_label: peer_label.clone(),
                 notice: "正在连接…".to_owned(),
+                headless_terminal,
+                touch_mode,
+                mac_key_swap,
                 ..SessionSnapshot::default()
             };
         });
@@ -353,6 +412,7 @@ impl ControllerHost {
             code,
             requested_perm,
             peer_label,
+            headless_terminal,
         };
         self.runtime.spawn(run_controller_task(ctx, cmd_rx, pin_rx));
         Ok(())
@@ -406,6 +466,37 @@ impl ControllerHost {
         self.send_cmd(SessionControlCmd::SetPrivacyMode(enabled))
     }
 
+    pub fn set_video_paused(&self, paused: bool) -> Result<(), String> {
+        self.send_cmd(SessionControlCmd::SetVideoPaused(paused))
+    }
+
+    pub fn terminal_open(&self, cols: u16, rows: u16) -> Result<(), String> {
+        self.send_cmd(SessionControlCmd::TerminalOpen { cols, rows })
+    }
+
+    pub fn terminal_input(&self, data: String) -> Result<(), String> {
+        self.send_cmd(SessionControlCmd::TerminalInput(data))
+    }
+
+    pub fn terminal_clear(&self) -> Result<(), String> {
+        self.send_cmd(SessionControlCmd::TerminalClear)
+    }
+
+    pub fn terminal_close(&self) -> Result<(), String> {
+        self.send_cmd(SessionControlCmd::TerminalClose)
+    }
+
+    pub fn wol_relay(&self, mac: [u8; 6], broadcast: String) -> Result<String, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.send_cmd(SessionControlCmd::WolRelay {
+            mac,
+            broadcast,
+            reply: tx,
+        })?;
+        rx.recv_timeout(Duration::from_secs(4))
+            .map_err(|_| "等待远控节点代发 WOL 响应超时".to_owned())?
+    }
+
     pub fn dispatch_file(&self, cmd: FileHostCmd) -> Result<(), String> {
         self.send_cmd(SessionControlCmd::File(cmd))
     }
@@ -435,6 +526,7 @@ struct SessionTaskCtx {
     code: Option<String>,
     requested_perm: u8,
     peer_label: String,
+    headless_terminal: bool,
 }
 
 struct FlightResetGuard {
@@ -657,6 +749,11 @@ async fn run_controller_task(
     let mut recorded_recent = false;
     let mut stats_ticker = tokio::time::interval(STATS_INTERVAL);
     let mut file_host: Option<ControllerFileHost> = None;
+    let mut headless_terminal = ctx.headless_terminal;
+    let mut pending_headless_open = false;
+    let mut connected_at_ns: u64 = 0;
+    let mut term_state = ControllerTerminalState::default();
+    let mut pending_wol_reply: Option<std::sync::mpsc::Sender<Result<String, String>>> = None;
 
     #[cfg(windows)]
     let mut receiver: Option<ReceiverHandle> = None;
@@ -756,11 +853,15 @@ async fn run_controller_task(
                     let quality_supported = peer.has(FEATURE_QUALITY_TIER);
                     let privacy_supported = peer.has(FEATURE_PRIVACY_MODE) && can_control;
                     let file_supported = peer.has(FEATURE_FILE_TRANSFER) && can_control;
+                    let terminal_supported = peer.has(FEATURE_TERMINAL) && can_control;
                     let peer_name = if !ctx.peer_label.is_empty() {
                         ctx.peer_label.clone()
                     } else {
                         short_id(&session.remote_id())
                     };
+                    term_state.reset();
+                    pending_headless_open = false;
+                    connected_at_ns = monotonic_ns();
                     ctx.state.update(|s| {
                         s.session.phase = "connected".to_owned();
                         s.session.peer_label = peer_name.clone();
@@ -779,10 +880,37 @@ async fn run_controller_task(
                         s.session.privacy_mode = false;
                         s.session.privacy_supported = privacy_supported;
                         s.session.file_supported = file_supported;
+                        s.session.headless_terminal = headless_terminal;
+                        s.session.terminal_supported = terminal_supported;
+                        s.session.terminal = term_state.snapshot();
                         s.session.width = u32::from(welcome.width);
                         s.session.height = u32::from(welcome.height);
                         s.session.pin_alert = None;
                     });
+
+                    if headless_terminal {
+                        let _ = session
+                            .send_control(ControlMessage::SetVideoPaused { paused: true })
+                            .await;
+                        if !can_control {
+                            term_state.set_error(REFUSE_READ_ONLY.to_owned());
+                            term_state.sync_to_state(&ctx.state);
+                        } else if terminal_supported {
+                            let tid = term_state.begin_open();
+                            term_state.sync_to_state(&ctx.state);
+                            let _ = session
+                                .send_control(ControlMessage::TerminalOpen {
+                                    term_id: tid,
+                                    cols: 120,
+                                    rows: 32,
+                                })
+                                .await;
+                        } else {
+                            let _ = term_state.begin_open();
+                            term_state.sync_to_state(&ctx.state);
+                            pending_headless_open = true;
+                        }
+                    }
 
                     let mut fh = ControllerFileHost::new(Arc::clone(&ctx.state));
                     fh.attach_if_ready(&session);
@@ -813,6 +941,12 @@ async fn run_controller_task(
                     current_session = None;
                     current_control_rx = None;
                     applied_tier = QualityTier::Hd;
+                    pending_headless_open = false;
+                    if let Some(tx) = pending_wol_reply.take() {
+                        let _ = tx.send(Err("远控连接中断，WOL 代发失败".to_owned()));
+                    }
+                    term_state.close();
+                    term_state.sync_to_state(&ctx.state);
                     if let Some(mut fh) = file_host.take() {
                         fh.teardown();
                     }
@@ -842,6 +976,24 @@ async fn run_controller_task(
                 Some(ControlMessage::Features { .. }) => {
                     if let Some(session) = current_session.as_ref() {
                         sync_peer_capabilities(session, &ctx.state, &mut file_host);
+                        if pending_headless_open {
+                            pending_headless_open = false;
+                            if session.permission() == permission::CONTROL
+                                && session.peer_features().has(FEATURE_TERMINAL)
+                            {
+                                let tid = term_state.snapshot().term_id;
+                                let _ = session
+                                    .send_control(ControlMessage::TerminalOpen {
+                                        term_id: tid,
+                                        cols: 120,
+                                        rows: 32,
+                                    })
+                                    .await;
+                            } else {
+                                term_state.set_error("对端版本暂不支持远程终端".to_owned());
+                                term_state.sync_to_state(&ctx.state);
+                            }
+                        }
                     }
                 }
                 Some(ControlMessage::DisplayList { displays }) => {
@@ -903,6 +1055,27 @@ async fn run_controller_task(
                             s.session.notice.clear();
                         }
                     });
+                }
+                Some(ControlMessage::TerminalOpened { term_id, shell }) => {
+                    term_state.on_opened(term_id, shell);
+                    term_state.sync_to_state(&ctx.state);
+                }
+                Some(ControlMessage::TerminalRefused { term_id, reason }) => {
+                    term_state.on_refused(term_id, reason);
+                    term_state.sync_to_state(&ctx.state);
+                }
+                Some(ControlMessage::TerminalData { term_id, data }) => {
+                    term_state.on_data(term_id, &data);
+                    term_state.sync_to_state(&ctx.state);
+                }
+                Some(ControlMessage::TerminalExited { term_id, exit_code }) => {
+                    term_state.on_exited(term_id, exit_code);
+                    term_state.sync_to_state(&ctx.state);
+                }
+                Some(ControlMessage::WolRelayResult { ok, message }) => {
+                    if let Some(tx) = pending_wol_reply.take() {
+                        let _ = tx.send(if ok { Ok(message) } else { Err(message) });
+                    }
                 }
                 _ => {}
             },
@@ -984,6 +1157,93 @@ async fn run_controller_task(
                         }
                     }
                 }
+                Some(SessionControlCmd::SetVideoPaused(paused)) => {
+                    if !paused {
+                        headless_terminal = false;
+                        ctx.state.update(|s| s.session.headless_terminal = false);
+                    }
+                    if let Some(session) = current_session.as_ref() {
+                        let _ = session
+                            .send_control(ControlMessage::SetVideoPaused { paused })
+                            .await;
+                    }
+                }
+                Some(SessionControlCmd::TerminalOpen { cols, rows }) => {
+                    if let Some(session) = current_session.as_ref() {
+                        if session.permission() != permission::CONTROL {
+                            term_state.set_error(REFUSE_READ_ONLY.to_owned());
+                            term_state.sync_to_state(&ctx.state);
+                        } else if !session.peer_features().has(FEATURE_TERMINAL) {
+                            term_state.set_error("对端版本暂不支持远程终端".to_owned());
+                            term_state.sync_to_state(&ctx.state);
+                        } else {
+                            let tid = term_state.begin_open();
+                            term_state.sync_to_state(&ctx.state);
+                            let _ = session
+                                .send_control(ControlMessage::TerminalOpen {
+                                    term_id: tid,
+                                    cols: cols.clamp(20, 500),
+                                    rows: rows.clamp(5, 200),
+                                })
+                                .await;
+                        }
+                    }
+                }
+                Some(SessionControlCmd::TerminalInput(data)) => {
+                    if let Some(session) = current_session.as_ref()
+                        && let Some(tid) = term_state.active_term_id()
+                    {
+                        for chunk in split_utf8_chunks(data.as_bytes(), TERMINAL_CHUNK_MAX) {
+                            let _ = session
+                                .send_control(ControlMessage::TerminalData {
+                                    term_id: tid,
+                                    data: chunk.to_vec(),
+                                })
+                                .await;
+                        }
+                    }
+                }
+                Some(SessionControlCmd::TerminalClear) => {
+                    term_state.clear();
+                    term_state.sync_to_state(&ctx.state);
+                }
+                Some(SessionControlCmd::TerminalClose) => {
+                    if let Some(tid) = term_state.close()
+                        && let Some(session) = current_session.as_ref()
+                    {
+                        let _ = session
+                            .send_control(ControlMessage::TerminalClose { term_id: tid })
+                            .await;
+                    }
+                    term_state.sync_to_state(&ctx.state);
+                }
+                Some(SessionControlCmd::WolRelay {
+                    mac,
+                    broadcast,
+                    reply,
+                }) => {
+                    let Some(session) = current_session.as_ref() else {
+                        let _ = reply.send(Err("当前没有活跃的远控会话".to_owned()));
+                        continue;
+                    };
+                    if session.permission() != permission::CONTROL {
+                        let _ = reply.send(Err("只读观摩模式不允许代发 WOL 唤醒包".to_owned()));
+                        continue;
+                    }
+                    if !session.peer_features().has(FEATURE_WOL_RELAY) {
+                        let _ = reply.send(Err("对端版本暂不支持 WOL 局域网代发".to_owned()));
+                        continue;
+                    }
+                    pending_wol_reply = Some(reply);
+                    if session
+                        .send_control(ControlMessage::WolRelayRequest { mac, broadcast })
+                        .await
+                        .is_err()
+                        && let Some(tx) = pending_wol_reply.take()
+                    {
+                        let _ = tx.send(Err("发送 WOL 代发请求失败".to_owned()));
+                    }
+                }
                 Some(SessionControlCmd::File(file_cmd)) => {
                     if let Some(fh) = file_host.as_mut() {
                         fh.handle_cmd(file_cmd).await;
@@ -1047,6 +1307,13 @@ async fn run_controller_task(
                     let bitrate_kbps = ((panel.decoded_bytes_per_sec.saturating_mul(8)) / 1000)
                         .min(u64::from(u32::MAX)) as u32;
                     sync_peer_capabilities(session, &ctx.state, &mut file_host);
+                    if pending_headless_open
+                        && monotonic_ns().saturating_sub(connected_at_ns) >= 2_000_000_000
+                    {
+                        pending_headless_open = false;
+                        term_state.set_error("对端版本暂不支持远程终端".to_owned());
+                        term_state.sync_to_state(&ctx.state);
+                    }
                     ctx.state.update(|s| {
                         s.session.signal = sig;
                         s.session.session_time = elapsed;
@@ -1059,7 +1326,7 @@ async fn run_controller_task(
                         s.session.height = h;
                         s.session.frame_seq = seq;
                         if s.session.phase == "connected" {
-                            if awaiting_kf {
+                            if awaiting_kf && !headless_terminal {
                                 s.session.notice = KEYFRAME_WAIT_NOTICE.to_owned();
                             } else if s.session.notice == KEYFRAME_WAIT_NOTICE {
                                 s.session.notice.clear();
@@ -1081,12 +1348,31 @@ async fn run_controller_task(
     teardown_windows_session(&mut receiver, &mut clipboard_tasks, &mut audio_handle).await;
     let _ = tokio::time::timeout(TEARDOWN_BOUND, node.endpoint.close()).await;
 
+    if let Some(tx) = pending_wol_reply.take() {
+        let _ = tx.send(Err("远控会话已断开".to_owned()));
+    }
     if user_disconnected {
-        ctx.state.update(|s| s.session = SessionSnapshot::default());
+        ctx.state.update(|s| {
+            let touch_mode = s.session.touch_mode.clone();
+            let mac_key_swap = s.session.mac_key_swap;
+            s.session = SessionSnapshot {
+                touch_mode,
+                mac_key_swap,
+                ..SessionSnapshot::default()
+            };
+        });
     } else if let Some(err) = terminal_error {
         set_session_error(&ctx.state, err);
     } else {
-        ctx.state.update(|s| s.session = SessionSnapshot::default());
+        ctx.state.update(|s| {
+            let touch_mode = s.session.touch_mode.clone();
+            let mac_key_swap = s.session.mac_key_swap;
+            s.session = SessionSnapshot {
+                touch_mode,
+                mac_key_swap,
+                ..SessionSnapshot::default()
+            };
+        });
     }
 }
 
@@ -1247,10 +1533,12 @@ fn sync_peer_capabilities(
     let quality_supported = peer.has(FEATURE_QUALITY_TIER);
     let privacy_supported = peer.has(FEATURE_PRIVACY_MODE) && can_control;
     let file_supported = peer.has(FEATURE_FILE_TRANSFER) && can_control;
+    let terminal_supported = peer.has(FEATURE_TERMINAL) && can_control;
     state.update(|s| {
         s.session.quality_supported = quality_supported;
         s.session.privacy_supported = privacy_supported;
         s.session.file_supported = file_supported;
+        s.session.terminal_supported = terminal_supported;
     });
     if file_supported && let Some(fh) = file_host.as_mut() {
         fh.attach_if_ready(session);

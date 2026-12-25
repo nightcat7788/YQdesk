@@ -26,6 +26,7 @@ use crate::state::{
     normalize_share_whitespace, refresh_to_mode, unix_ms_now,
 };
 use crate::video_surface::VideoSurfaceBridge;
+use crate::wol_host;
 
 const RUNTIME_SHUTDOWN_BOUND: Duration = Duration::from_secs(3);
 
@@ -132,11 +133,13 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
             auth_prompt: security.prompt,
             auth_dual: security.dual,
             refresh_mode: refresh_to_mode(security.refresh),
+            allow_terminal: security.allow_terminal,
             password_status: String::new(),
             trusted_devices: trusted_list,
         };
         s.recent_devices = recent_list;
     });
+    wol_host::sync_wol_state(&state, &settings.wol_bindings);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -251,6 +254,8 @@ enum Command {
         auth_dual: bool,
         #[serde(rename = "refreshMode")]
         refresh_mode: u8,
+        #[serde(rename = "allowTerminal", default)]
+        allow_terminal: Option<bool>,
     },
     GeneratePassword,
     ChangePassword {
@@ -267,6 +272,8 @@ enum Command {
         code: Option<String>,
         #[serde(default)]
         permission: Option<String>,
+        #[serde(rename = "headlessTerminal", default)]
+        headless_terminal: bool,
     },
     DisconnectSession,
     PinAnswer {
@@ -292,6 +299,49 @@ enum Command {
     },
     SetPrivacyMode {
         enabled: bool,
+    },
+    SetVideoPaused {
+        paused: bool,
+    },
+    SetTouchMode {
+        mode: String,
+    },
+    SetMacKeySwap {
+        enabled: bool,
+    },
+    // Remote terminal
+    TerminalOpen {
+        #[serde(default = "default_terminal_cols")]
+        cols: u16,
+        #[serde(default = "default_terminal_rows")]
+        rows: u16,
+    },
+    TerminalInput {
+        data: String,
+    },
+    TerminalClear,
+    TerminalClose,
+    // Wake-on-LAN
+    WolBind {
+        id: String,
+        #[serde(default)]
+        name: String,
+        mac: String,
+        #[serde(default)]
+        broadcast: String,
+    },
+    WolUnbind {
+        id: String,
+    },
+    WolWake {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        mac: String,
+        #[serde(default)]
+        broadcast: String,
+        #[serde(rename = "viaActiveSession", default)]
+        via_active_session: bool,
     },
     SendShortcut {
         combo: String,
@@ -484,14 +534,18 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             auth_prompt,
             auth_dual,
             refresh_mode,
+            allow_terminal,
         } => {
             let refresh = mode_to_refresh(refresh_mode);
             let effective_prompt = auth_prompt || auth_dual;
+            let effective_terminal =
+                allow_terminal.unwrap_or_else(|| rt.state.lock().security.allow_terminal);
             let sec = SecuritySettings {
                 code: auth_code,
                 prompt: effective_prompt,
                 dual: auth_dual,
                 refresh: refresh.clone(),
+                allow_terminal: effective_terminal,
             };
             match save_security(&rt.data_dir, &sec) {
                 Ok(()) => {
@@ -502,6 +556,7 @@ pub fn dispatch_json(cmd_str: &str) -> String {
                         s.security.auth_prompt = effective_prompt;
                         s.security.auth_dual = auth_dual;
                         s.security.refresh_mode = refresh_mode.min(2);
+                        s.security.allow_terminal = effective_terminal;
                         s.auth_summary = summary;
                     });
                     DispatchResponse::ok().to_json()
@@ -536,7 +591,11 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             target,
             code,
             permission,
-        } => match rt.controller.connect(&target, code, permission.as_deref()) {
+            headless_terminal,
+        } => match rt
+            .controller
+            .connect(&target, code, permission.as_deref(), headless_terminal)
+        {
             Ok(()) => DispatchResponse::ok().to_json(),
             Err(err) => DispatchResponse::err(err).to_json(),
         },
@@ -577,6 +636,71 @@ pub fn dispatch_json(cmd_str: &str) -> String {
         },
         Command::SetPrivacyMode { enabled } => match rt.controller.set_privacy_mode(enabled) {
             Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::SetVideoPaused { paused } => match rt.controller.set_video_paused(paused) {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::SetTouchMode { mode } => match mode.trim() {
+            "pointer" | "direct" => {
+                let normalized = mode.trim().to_owned();
+                rt.state.update(|s| s.session.touch_mode = normalized);
+                DispatchResponse::ok().to_json()
+            }
+            other => DispatchResponse::err(format!("未知触控模式：{other}")).to_json(),
+        },
+        Command::SetMacKeySwap { enabled } => {
+            rt.controller.input.set_mac_key_swap(enabled);
+            rt.state.update(|s| s.session.mac_key_swap = enabled);
+            DispatchResponse::ok().to_json()
+        }
+        Command::TerminalOpen { cols, rows } => match rt.controller.terminal_open(cols, rows) {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::TerminalInput { data } => match rt.controller.terminal_input(data) {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::TerminalClear => match rt.controller.terminal_clear() {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::TerminalClose => match rt.controller.terminal_close() {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::WolBind {
+            id,
+            name,
+            mac,
+            broadcast,
+        } => match wol_host::bind_wol(&rt.data_dir, &rt.state, &id, &name, &mac, &broadcast) {
+            Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::WolUnbind { id } => match wol_host::unbind_wol(&rt.data_dir, &rt.state, &id) {
+            Ok(()) => DispatchResponse::ok_msg("已解除 MAC 绑定").to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::WolWake {
+            id,
+            mac,
+            broadcast,
+            via_active_session,
+        } => match wol_host::resolve_wol_target(&rt.data_dir, &id, &mac, &broadcast) {
+            Ok((mac_bytes, _, eff_broadcast)) => {
+                let res = if via_active_session {
+                    rt.controller.wol_relay(mac_bytes, eff_broadcast)
+                } else {
+                    wol_host::send_local_wol(mac_bytes, &eff_broadcast)
+                };
+                match res {
+                    Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
+                    Err(err) => DispatchResponse::err(err).to_json(),
+                }
+            }
             Err(err) => DispatchResponse::err(err).to_json(),
         },
         Command::SendShortcut { combo } => match rt.controller.input.send_shortcut(&combo) {
@@ -639,6 +763,14 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             Err(err) => DispatchResponse::err(err).to_json(),
         },
     }
+}
+
+fn default_terminal_cols() -> u16 {
+    120
+}
+
+fn default_terminal_rows() -> u16 {
+    32
 }
 
 pub fn input_mouse_move(nx: f32, ny: f32) {

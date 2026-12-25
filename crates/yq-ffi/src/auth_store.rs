@@ -15,7 +15,7 @@ use yq_core::overlay::SavedOverlayPos;
 use yq_core::protocol::permission;
 use yq_core::settings::{
     AuthStateFile, CodeRefresh, MAX_RECENT_DEVICES, PasswordStoreFile, RecentDevice, SettingsError,
-    SettingsFile, SettingsStore, TrustedDevices,
+    SettingsFile, SettingsStore, TrustedDevices, WolBinding,
 };
 use yq_core::transport::controlled::{PasswordAttemptError, PasswordVerifier};
 use yq_core::transport::controller::PasswordInput;
@@ -52,6 +52,7 @@ pub struct SecuritySettings {
     pub prompt: bool,
     pub dual: bool,
     pub refresh: CodeRefresh,
+    pub allow_terminal: bool,
 }
 
 /// In-memory controlled-side authorization state: temporary verification code
@@ -363,6 +364,7 @@ pub fn load_security(data_dir: &Path) -> SecuritySettings {
         prompt: file.auth_prompt,
         dual: file.auth_dual,
         refresh,
+        allow_terminal: file.allow_terminal,
     }
 }
 
@@ -373,6 +375,7 @@ pub fn save_security(data_dir: &Path, s: &SecuritySettings) -> Result<(), String
     loaded.auth_code = s.code;
     loaded.auth_prompt = s.prompt || s.dual;
     loaded.auth_dual = s.dual;
+    loaded.allow_terminal = s.allow_terminal;
     settings
         .save(&loaded)
         .map_err(|e| format!("设置存储：{e}"))?;
@@ -451,6 +454,24 @@ pub fn save_short_id(data_dir: &Path, short_id: &str) -> Result<(), SettingsErro
     store.save(&loaded)
 }
 
+pub fn save_wol_binding(
+    data_dir: &Path,
+    id: &str,
+    binding: WolBinding,
+) -> Result<SettingsFile, String> {
+    let _guard = lock_settings_rmw();
+    SettingsStore::open(data_dir)
+        .and_then(|s| s.upsert_wol_binding(id, binding))
+        .map_err(|e| format!("保存 WOL 绑定失败：{e}"))
+}
+
+pub fn remove_wol_binding(data_dir: &Path, id: &str) -> Result<SettingsFile, String> {
+    let _guard = lock_settings_rmw();
+    SettingsStore::open(data_dir)
+        .and_then(|s| s.remove_wol_binding(id))
+        .map_err(|e| format!("删除 WOL 绑定失败：{e}"))
+}
+
 pub fn set_fixed_password(data_dir: &Path, password: &str, confirm: &str) -> Result<(), String> {
     if password.is_empty() {
         return Err("先输入新密码".to_owned());
@@ -527,12 +548,19 @@ pub fn recent_device_snapshots(settings: &SettingsFile) -> Vec<RecentDeviceSnaps
             } else {
                 entry.name.clone()
             };
+            let (mac, broadcast) = settings
+                .wol_bindings
+                .get(&entry.id)
+                .map(|b| (b.mac.clone(), b.broadcast.clone()))
+                .unwrap_or_default();
             RecentDeviceSnapshot {
                 id: entry.id.clone(),
                 display_id,
                 name,
                 platform: entry.platform.clone(),
                 online: false,
+                mac,
+                broadcast,
             }
         })
         .collect()

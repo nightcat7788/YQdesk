@@ -24,7 +24,7 @@ pub use control::{
 };
 pub use features::{
     FEATURE_AUDIO, FEATURE_FEC, FEATURE_FILE_TRANSFER, FEATURE_MULTI_DISPLAY, FEATURE_PRIVACY_MODE,
-    FEATURE_QUALITY_TIER, PeerFeatures, our_features,
+    FEATURE_QUALITY_TIER, FEATURE_TERMINAL, FEATURE_WOL_RELAY, PeerFeatures, our_features,
 };
 pub use file::{
     ChunkHeaderError, FILE_CHUNK_HEADER_LEN, FILE_CHUNK_LEN, FILE_CHUNK_MAX_LEN,

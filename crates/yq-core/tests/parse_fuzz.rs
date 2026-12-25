@@ -157,6 +157,42 @@ fn control_frames_take_broken_and_lying_input() {
             enabled: false,
             reason: "被控端按 Ctrl+Alt+P 退出了隐私屏".into(),
         },
+        ControlMessage::SetVideoPaused { paused: true },
+        ControlMessage::TerminalOpen {
+            term_id: 1,
+            cols: 120,
+            rows: 32,
+        },
+        ControlMessage::TerminalOpened {
+            term_id: 1,
+            shell: "powershell".into(),
+        },
+        ControlMessage::TerminalRefused {
+            term_id: 1,
+            reason: "只读观摩模式不允许打开远程终端".into(),
+        },
+        ControlMessage::TerminalData {
+            term_id: 1,
+            data: b"echo ok\n".to_vec(),
+        },
+        ControlMessage::TerminalResize {
+            term_id: 1,
+            cols: 80,
+            rows: 24,
+        },
+        ControlMessage::TerminalClose { term_id: 1 },
+        ControlMessage::TerminalExited {
+            term_id: 1,
+            exit_code: 0,
+        },
+        ControlMessage::WolRelayRequest {
+            mac: [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF],
+            broadcast: "192.168.1.255".into(),
+        },
+        ControlMessage::WolRelayResult {
+            ok: true,
+            message: "ok".into(),
+        },
     ];
     let honest: Vec<Vec<u8>> = messages
         .iter()

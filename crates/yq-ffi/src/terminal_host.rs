@@ -1,0 +1,854 @@
+//! Remote terminal host for both controlled and controller sides.
+//!
+//! - Controlled side ([`ControlledTerminalHost`]): enforces `permission::CONTROL`
+//!   and live `SettingsStore::allow_terminal`, spawns a hidden UTF-8 shell
+//!   (Windows PowerShell with `CREATE_NO_WINDOW`, fallback `cmd.exe /Q /K chcp
+//!   65001 >nul`; Unix `bash`/`sh`), chunks stdout/stderr `≤ 16 KiB`, and kills
+//!   the entire process tree on close or `Drop` so zero orphan child processes
+//!   survive.
+//! - Controller side ([`ControllerTerminalState`]): maintains the 128 KiB
+//!   UTF-8-boundary-safe output ring buffer and monotonic `output_seq`.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc as std_mpsc};
+use std::thread;
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+use yq_core::protocol::{ControlMessage, permission};
+use yq_core::settings::SettingsStore;
+use yq_core::transport::controlled::ControlledSession;
+
+use crate::state::{AppState, TerminalSnapshot};
+
+/// Maximum payload per `ControlMessage::TerminalData` frame (16 KiB).
+pub const TERMINAL_CHUNK_MAX: usize = 16 * 1024;
+
+/// Maximum retained UTF-8 output bytes in the controller snapshot (128 KiB).
+pub const TERMINAL_BUFFER_MAX_BYTES: usize = 128 * 1024;
+
+/// Exact refusal reason when the session only holds `permission::VIEW`.
+pub const REFUSE_READ_ONLY: &str = "只读观摩模式不允许打开远程终端";
+
+/// Exact refusal reason when `settings.allow_terminal == false`.
+pub const REFUSE_DISABLED: &str = "被控端已在安全设置中关闭远程终端权限";
+
+/// Internal read buffer size per reader thread (`≤ TERMINAL_CHUNK_MAX`).
+const READ_BUF_LEN: usize = 8 * 1024;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Asynchronous events emitted by the controlled-side shell threads.
+#[derive(Debug)]
+pub enum TerminalEvent {
+    Data { term_id: u32, data: Vec<u8> },
+    Exited { term_id: u32, exit_code: i32 },
+}
+
+/// Validates controlled-side terminal open permissions against both the
+/// session grant and live persisted `settings.json`.
+pub fn check_open_allowed(data_dir: &Path, granted: u8) -> Result<(), &'static str> {
+    if granted != permission::CONTROL {
+        return Err(REFUSE_READ_ONLY);
+    }
+    let allow = SettingsStore::open(data_dir)
+        .and_then(|store| store.load())
+        .map(|file| file.allow_terminal)
+        .unwrap_or(true);
+    if !allow {
+        return Err(REFUSE_DISABLED);
+    }
+    Ok(())
+}
+
+/// Kills a process and its entire descendant tree on Windows without flashing a
+/// console window.
+#[cfg(windows)]
+pub fn kill_process_tree(pid: u32) {
+    use std::os::windows::process::CommandExt;
+
+    let _ = Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Interrupts running child processes spawned by the shell PID (used for
+/// `Ctrl+C` / `0x03` over piped stdin where console `CTRL_C_EVENT` is absent).
+#[cfg(windows)]
+fn interrupt_shell_children(parent_pid: u32) {
+    use std::os::windows::process::CommandExt;
+
+    let script = format!(
+        "Get-CimInstance Win32_Process -Filter \"ParentProcessId={parent_pid}\" | \
+         ForEach-Object {{ taskkill /F /T /PID $_.ProcessId 2>$null | Out-Null }}"
+    );
+    let _ = Command::new("powershell.exe")
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &script,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(windows))]
+pub fn kill_process_tree(_pid: u32) {}
+
+struct ActiveShell {
+    term_id: u32,
+    pid: u32,
+    stdin_tx: Option<std_mpsc::SyncSender<Vec<u8>>>,
+    closed_by_us: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<Child>>>,
+}
+
+impl ActiveShell {
+    fn terminate(&mut self) {
+        self.closed_by_us.store(true, Ordering::Release);
+        // Drop stdin channel first so the writer thread closes stdin and exits.
+        self.stdin_tx.take();
+        kill_process_tree(self.pid);
+        let mut guard = self.child.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ActiveShell {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+/// Controlled-side single-active-shell host tied to one `ControlledSession`.
+/// Dropping this host unconditionally terminates the active shell process tree.
+pub struct ControlledTerminalHost {
+    data_dir: PathBuf,
+    event_tx: mpsc::UnboundedSender<TerminalEvent>,
+    active: Option<ActiveShell>,
+}
+
+impl ControlledTerminalHost {
+    pub fn new(data_dir: PathBuf) -> (Self, mpsc::UnboundedReceiver<TerminalEvent>) {
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        (
+            Self {
+                data_dir,
+                event_tx,
+                active: None,
+            },
+            event_rx,
+        )
+    }
+
+    /// Returns the OS PID of the currently active shell, if any (used in tests).
+    #[cfg(test)]
+    pub fn active_pid(&self) -> Option<u32> {
+        self.active.as_ref().map(|s| s.pid)
+    }
+
+    /// Opens a fresh shell for `term_id`, closing any previously active shell.
+    pub fn open(
+        &mut self,
+        granted: u8,
+        term_id: u32,
+        _cols: u16,
+        _rows: u16,
+    ) -> Result<String, String> {
+        check_open_allowed(&self.data_dir, granted).map_err(str::to_owned)?;
+        self.close_all();
+
+        let (mut child, shell_name, is_cmd, init_script) = spawn_platform_shell()?;
+        let pid = child.id();
+        let child_stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "无法接管远程终端标准输入".to_owned())?;
+        let child_stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "无法接管远程终端标准输出".to_owned())?;
+        let child_stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| "无法接管远程终端标准错误".to_owned())?;
+
+        let (stdin_tx, stdin_rx) = std_mpsc::sync_channel::<Vec<u8>>(128);
+        if let Some(init) = init_script {
+            let _ = stdin_tx.try_send(init.into_bytes());
+        }
+
+        let closed_by_us = Arc::new(AtomicBool::new(false));
+        let child_arc = Arc::new(Mutex::new(Some(child)));
+
+        // Stdin writer thread.
+        let writer_event_tx = self.event_tx.clone();
+        thread::Builder::new()
+            .name(format!("yq-term-in-{term_id}"))
+            .spawn(move || {
+                let mut stdin = child_stdin;
+                while let Ok(bytes) = stdin_rx.recv() {
+                    if bytes == [0x03] {
+                        #[cfg(windows)]
+                        {
+                            let _ = writer_event_tx.send(TerminalEvent::Data {
+                                term_id,
+                                data: b"^C\r\n".to_vec(),
+                            });
+                            thread::spawn(move || interrupt_shell_children(pid));
+                            continue;
+                        }
+                    }
+                    let payload = if is_cmd {
+                        normalize_crlf(&bytes)
+                    } else {
+                        bytes
+                    };
+                    if stdin.write_all(&payload).is_err() || stdin.flush().is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| format!("启动终端输入线程失败：{e}"))?;
+
+        // Stdout & stderr reader threads (UTF-8-boundary-aware, ≤ 16 KiB).
+        spawn_pipe_reader(
+            format!("yq-term-out-{term_id}"),
+            child_stdout,
+            term_id,
+            self.event_tx.clone(),
+        )?;
+        spawn_pipe_reader(
+            format!("yq-term-err-{term_id}"),
+            child_stderr,
+            term_id,
+            self.event_tx.clone(),
+        )?;
+
+        // Exit monitor thread.
+        let exit_child = Arc::clone(&child_arc);
+        let exit_closed = Arc::clone(&closed_by_us);
+        let exit_tx = self.event_tx.clone();
+        thread::Builder::new()
+            .name(format!("yq-term-wait-{term_id}"))
+            .spawn(move || {
+                loop {
+                    if exit_closed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let status = {
+                        let mut guard = exit_child.lock().unwrap_or_else(PoisonError::into_inner);
+                        match guard.as_mut() {
+                            Some(c) => match c.try_wait() {
+                                Ok(Some(st)) => {
+                                    guard.take();
+                                    Some(st.code().unwrap_or(-1))
+                                }
+                                Ok(None) => None,
+                                Err(_) => {
+                                    guard.take();
+                                    Some(-1)
+                                }
+                            },
+                            None => break,
+                        }
+                    };
+                    if let Some(exit_code) = status {
+                        if !exit_closed.load(Ordering::Acquire) {
+                            let _ = exit_tx.send(TerminalEvent::Exited { term_id, exit_code });
+                        }
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(40));
+                }
+            })
+            .map_err(|e| format!("启动终端监控线程失败：{e}"))?;
+
+        self.active = Some(ActiveShell {
+            term_id,
+            pid,
+            stdin_tx: Some(stdin_tx),
+            closed_by_us,
+            child: child_arc,
+        });
+        Ok(shell_name)
+    }
+
+    pub fn write_input(&self, term_id: u32, data: Vec<u8>) {
+        if let Some(active) = self.active.as_ref()
+            && active.term_id == term_id
+            && let Some(tx) = active.stdin_tx.as_ref()
+        {
+            let _ = tx.try_send(data);
+        }
+    }
+
+    pub fn close(&mut self, term_id: u32) {
+        if self.active.as_ref().is_some_and(|a| a.term_id == term_id) {
+            self.active.take();
+        }
+    }
+
+    pub fn close_all(&mut self) {
+        self.active.take();
+    }
+
+    /// Handles incoming controlled-side terminal control frames.
+    /// Returns `true` if `msg` was a terminal message handled here.
+    pub async fn handle_control_message(
+        &mut self,
+        session: &Arc<ControlledSession>,
+        msg: ControlMessage,
+    ) -> bool {
+        match msg {
+            ControlMessage::TerminalOpen {
+                term_id,
+                cols,
+                rows,
+            } => {
+                match self.open(session.granted(), term_id, cols, rows) {
+                    Ok(shell) => {
+                        let _ = session
+                            .send_control(ControlMessage::TerminalOpened { term_id, shell })
+                            .await;
+                    }
+                    Err(reason) => {
+                        let _ = session
+                            .send_control(ControlMessage::TerminalRefused { term_id, reason })
+                            .await;
+                    }
+                }
+                true
+            }
+            ControlMessage::TerminalData { term_id, data } => {
+                self.write_input(term_id, data);
+                true
+            }
+            ControlMessage::TerminalResize { .. } => true,
+            ControlMessage::TerminalClose { term_id } => {
+                self.close(term_id);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Forwards one [`TerminalEvent`] to the controller over the control stream.
+    pub async fn forward_event(&mut self, session: &Arc<ControlledSession>, event: TerminalEvent) {
+        match event {
+            TerminalEvent::Data { term_id, data } => {
+                for chunk in split_utf8_chunks(&data, TERMINAL_CHUNK_MAX) {
+                    let _ = session
+                        .send_control(ControlMessage::TerminalData {
+                            term_id,
+                            data: chunk.to_vec(),
+                        })
+                        .await;
+                }
+            }
+            TerminalEvent::Exited { term_id, exit_code } => {
+                if self.active.as_ref().is_some_and(|a| a.term_id == term_id) {
+                    self.active.take();
+                }
+                let _ = session
+                    .send_control(ControlMessage::TerminalExited { term_id, exit_code })
+                    .await;
+            }
+        }
+    }
+}
+
+impl Drop for ControlledTerminalHost {
+    fn drop(&mut self) {
+        self.close_all();
+    }
+}
+
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    name: String,
+    mut reader: R,
+    term_id: u32,
+    tx: mpsc::UnboundedSender<TerminalEvent>,
+) -> Result<(), String> {
+    thread::Builder::new()
+        .name(name)
+        .spawn(move || {
+            let mut buf = [0u8; READ_BUF_LEN];
+            let mut pending: Vec<u8> = Vec::with_capacity(4);
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => {
+                        if !pending.is_empty() {
+                            let text = String::from_utf8_lossy(&pending).into_owned();
+                            let _ = tx.send(TerminalEvent::Data {
+                                term_id,
+                                data: text.into_bytes(),
+                            });
+                            pending.clear();
+                        }
+                        break;
+                    }
+                    Ok(n) => {
+                        let mut combined = Vec::with_capacity(pending.len() + n);
+                        combined.extend_from_slice(&pending);
+                        combined.extend_from_slice(&buf[..n]);
+                        pending.clear();
+
+                        let valid_prefix = split_valid_utf8_prefix(&combined, &mut pending);
+                        if !valid_prefix.is_empty() {
+                            let _ = tx.send(TerminalEvent::Data {
+                                term_id,
+                                data: valid_prefix,
+                            });
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .map(|_| ())
+        .map_err(|e| format!("启动终端输出读取线程失败：{e}"))
+}
+
+/// Splits `bytes` into slices each at most `max_bytes` bytes long without
+/// slicing inside a multi-byte UTF-8 codepoint.
+pub fn split_utf8_chunks(bytes: &[u8], max_bytes: usize) -> Vec<&[u8]> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    let limit = max_bytes.max(4);
+    let mut chunks = Vec::with_capacity(bytes.len().div_ceil(limit));
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        if rest.len() <= limit {
+            chunks.push(rest);
+            break;
+        }
+        let mut cut = limit;
+        // Back up over any UTF-8 continuation bytes (`0b10xxxxxx`) so the next
+        // slice begins on a UTF-8 codepoint boundary.
+        while cut > 0 && limit - cut < 4 && (rest[cut] & 0xC0) == 0x80 {
+            cut -= 1;
+        }
+        if cut == 0 || (rest[cut] & 0xC0) == 0x80 {
+            cut = limit;
+        }
+        chunks.push(&rest[..cut]);
+        rest = &rest[cut..];
+    }
+    chunks
+}
+
+/// Converts `bytes` into valid UTF-8 chunks, holding back up to 3 trailing
+/// bytes of an incomplete multi-byte UTF-8 sequence in `remainder`.
+fn split_valid_utf8_prefix(bytes: &[u8], remainder: &mut Vec<u8>) -> Vec<u8> {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes.to_vec(),
+        Err(err) => {
+            if err.error_len().is_none() {
+                // Incomplete trailing UTF-8 sequence at the end of the buffer.
+                let valid_up_to = err.valid_up_to();
+                remainder.extend_from_slice(&bytes[valid_up_to..]);
+                bytes[..valid_up_to].to_vec()
+            } else {
+                // Genuine invalid UTF-8 byte(s) (e.g. legacy non-UTF8 tool):
+                // lossily convert while preserving any incomplete tail.
+                let mut out = String::with_capacity(bytes.len());
+                let mut rest = bytes;
+                while !rest.is_empty() {
+                    match std::str::from_utf8(rest) {
+                        Ok(s) => {
+                            out.push_str(s);
+                            break;
+                        }
+                        Err(e) => {
+                            let valid = e.valid_up_to();
+                            if valid > 0 {
+                                out.push_str(
+                                    std::str::from_utf8(&rest[..valid]).unwrap_or_default(),
+                                );
+                            }
+                            if let Some(bad_len) = e.error_len() {
+                                out.push('\u{FFFD}');
+                                rest = &rest[valid + bad_len..];
+                            } else {
+                                remainder.extend_from_slice(&rest[valid..]);
+                                break;
+                            }
+                        }
+                    }
+                }
+                out.into_bytes()
+            }
+        }
+    }
+}
+
+fn normalize_crlf(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() + 4);
+    let mut prev_cr = false;
+    for &b in bytes {
+        if b == b'\n' && !prev_cr {
+            out.push(b'\r');
+        }
+        out.push(b);
+        prev_cr = b == b'\r';
+    }
+    out
+}
+
+#[cfg(windows)]
+fn spawn_platform_shell() -> Result<(Child, String, bool, Option<String>), String> {
+    use std::os::windows::process::CommandExt;
+
+    // Set UTF-8 encodings BEFORE reading lines from raw stdin via StreamReader;
+    // `-Command -` would otherwise capture the host ANSI/GBK code page for its
+    // stdin reader before any user script line can update `[Console]::InputEncoding`.
+    const PS_UTF8_LOOP: &str = "$utf8=[System.Text.UTF8Encoding]::new($false); \
+        try { [Console]::InputEncoding=$utf8 } catch {}; \
+        try { [Console]::OutputEncoding=$utf8 } catch {}; \
+        $OutputEncoding=$utf8; \
+        $r=[System.IO.StreamReader]::new([Console]::OpenStandardInput(),$utf8); \
+        while(($l=$r.ReadLine()) -ne $null){ \
+            if($l.Trim().Length -eq 0){ continue }; \
+            try { Invoke-Expression $l | Out-Default } catch { [Console]::Error.WriteLine($_.ToString()) } \
+        }";
+
+    let ps = Command::new("powershell.exe")
+        .args(["-NoLogo", "-NoProfile", "-Command", PS_UTF8_LOOP])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    if let Ok(child) = ps {
+        return Ok((child, "powershell".to_owned(), false, None));
+    }
+
+    let cmd = Command::new("cmd.exe")
+        .args(["/Q", "/K", "chcp 65001 >nul"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("启动远程终端失败（PowerShell 与 cmd 均不可用）：{e}"))?;
+    Ok((cmd, "cmd".to_owned(), true, None))
+}
+
+#[cfg(not(windows))]
+fn spawn_platform_shell() -> Result<(Child, String, bool, Option<String>), String> {
+    if let Ok(child) = Command::new("bash")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        return Ok((child, "bash".to_owned(), false, None));
+    }
+    let child = Command::new("sh")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("启动远程终端失败（bash 与 sh 均不可用）：{e}"))?;
+    Ok((child, "sh".to_owned(), false, None))
+}
+
+// ===========================================================================
+// Controller-side terminal state (128 KiB UTF-8 ring buffer + output_seq)
+// ===========================================================================
+
+/// Appends `chunk` to `buf`, truncating from the front on a valid UTF-8 char
+/// boundary so `buf.len() <= max_bytes`.
+pub fn append_terminal_output(buf: &mut String, chunk: &str, max_bytes: usize) {
+    if chunk.is_empty() {
+        return;
+    }
+    buf.push_str(chunk);
+    if buf.len() > max_bytes {
+        let mut drop_len = buf.len() - max_bytes;
+        while drop_len < buf.len() && !buf.is_char_boundary(drop_len) {
+            drop_len += 1;
+        }
+        buf.drain(..drop_len);
+    }
+}
+
+/// Controller-side terminal view state synchronized into `AppState`.
+#[derive(Debug, Clone)]
+pub struct ControllerTerminalState {
+    next_term_id: u32,
+    snap: TerminalSnapshot,
+}
+
+impl Default for ControllerTerminalState {
+    fn default() -> Self {
+        Self {
+            next_term_id: 1,
+            snap: TerminalSnapshot::default(),
+        }
+    }
+}
+
+impl ControllerTerminalState {
+    pub fn begin_open(&mut self) -> u32 {
+        let id = self.next_term_id;
+        self.next_term_id = self.next_term_id.wrapping_add(1).max(1);
+        self.snap.phase = "opening".to_owned();
+        self.snap.term_id = id;
+        self.snap.shell.clear();
+        self.snap.output.clear();
+        self.snap.output_seq = self.snap.output_seq.wrapping_add(1);
+        self.snap.exit_code = 0;
+        self.snap.error.clear();
+        id
+    }
+
+    pub fn active_term_id(&self) -> Option<u32> {
+        if matches!(self.snap.phase.as_str(), "opening" | "open") && self.snap.term_id > 0 {
+            Some(self.snap.term_id)
+        } else {
+            None
+        }
+    }
+
+    pub fn on_opened(&mut self, term_id: u32, shell: String) {
+        if self.snap.term_id != term_id {
+            return;
+        }
+        self.snap.phase = "open".to_owned();
+        self.snap.shell = shell;
+        self.snap.error.clear();
+    }
+
+    pub fn on_refused(&mut self, term_id: u32, reason: String) {
+        if self.snap.term_id != term_id {
+            return;
+        }
+        self.snap.phase = "error".to_owned();
+        self.snap.error = reason;
+    }
+
+    pub fn on_data(&mut self, term_id: u32, data: &[u8]) {
+        if self.snap.term_id != term_id || data.is_empty() {
+            return;
+        }
+        let text = String::from_utf8_lossy(data);
+        append_terminal_output(&mut self.snap.output, &text, TERMINAL_BUFFER_MAX_BYTES);
+        self.snap.output_seq = self.snap.output_seq.wrapping_add(1);
+    }
+
+    pub fn on_exited(&mut self, term_id: u32, exit_code: i32) {
+        if self.snap.term_id != term_id {
+            return;
+        }
+        self.snap.phase = "exited".to_owned();
+        self.snap.exit_code = exit_code;
+    }
+
+    pub fn clear(&mut self) {
+        self.snap.output.clear();
+        self.snap.output_seq = self.snap.output_seq.wrapping_add(1);
+    }
+
+    pub fn close(&mut self) -> Option<u32> {
+        let active = self.active_term_id();
+        self.snap.phase = "closed".to_owned();
+        self.snap.error.clear();
+        active
+    }
+
+    pub fn set_error(&mut self, msg: String) {
+        self.snap.phase = "error".to_owned();
+        self.snap.error = msg;
+    }
+
+    pub fn reset(&mut self) {
+        let seq = self.snap.output_seq.wrapping_add(1);
+        self.snap = TerminalSnapshot {
+            output_seq: seq,
+            ..TerminalSnapshot::default()
+        };
+    }
+
+    pub fn snapshot(&self) -> TerminalSnapshot {
+        self.snap.clone()
+    }
+
+    pub fn sync_to_state(&self, state: &Arc<AppState>) {
+        let snap = self.snap.clone();
+        state.update(|s| s.session.terminal = snap);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_permission_checks_enforce_control_and_live_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        // Default allow_terminal is true.
+        assert_eq!(
+            check_open_allowed(dir.path(), permission::VIEW),
+            Err(REFUSE_READ_ONLY)
+        );
+        assert_eq!(check_open_allowed(dir.path(), permission::CONTROL), Ok(()));
+
+        // Disabling in settings.json takes effect immediately without restart.
+        SettingsStore::open(dir.path())
+            .unwrap()
+            .set_allow_terminal(false)
+            .unwrap();
+        assert_eq!(
+            check_open_allowed(dir.path(), permission::CONTROL),
+            Err(REFUSE_DISABLED)
+        );
+        // Read-only refusal still takes precedence.
+        assert_eq!(
+            check_open_allowed(dir.path(), permission::VIEW),
+            Err(REFUSE_READ_ONLY)
+        );
+    }
+
+    #[test]
+    fn controller_terminal_buffer_truncates_on_utf8_char_boundary() {
+        let mut state = ControllerTerminalState::default();
+        let tid = state.begin_open();
+        state.on_opened(tid, "powershell".to_owned());
+        assert_eq!(state.snapshot().phase, "open");
+
+        let seq_before = state.snapshot().output_seq;
+        // Fill > 128 KiB with 3-byte Chinese + 4-byte emoji characters.
+        let chunk = "你好世界🚀终端输出测试\n".repeat(400);
+        for _ in 0..20 {
+            state.on_data(tid, chunk.as_bytes());
+        }
+        let snap = state.snapshot();
+        assert!(snap.output.len() <= TERMINAL_BUFFER_MAX_BYTES);
+        assert!(snap.output.len() > TERMINAL_BUFFER_MAX_BYTES - 64);
+        assert!(snap.output_seq >= seq_before + 20);
+        assert!(snap.output.ends_with("终端输出测试\n"));
+
+        let seq_clear = snap.output_seq;
+        state.clear();
+        assert!(state.snapshot().output.is_empty());
+        assert_eq!(state.snapshot().output_seq, seq_clear + 1);
+    }
+
+    #[test]
+    fn split_valid_utf8_prefix_holds_incomplete_multibyte_tail() {
+        let full = "测试🎉完成".as_bytes();
+        // Split right inside the 4-byte emoji.
+        let cut = "测试".len() + 2;
+        let mut rem = Vec::new();
+        let first = split_valid_utf8_prefix(&full[..cut], &mut rem);
+        assert_eq!(std::str::from_utf8(&first).unwrap(), "测试");
+        assert_eq!(rem.len(), 2);
+
+        let mut second_in = rem.clone();
+        rem.clear();
+        second_in.extend_from_slice(&full[cut..]);
+        let second = split_valid_utf8_prefix(&second_in, &mut rem);
+        assert!(rem.is_empty());
+        assert_eq!(std::str::from_utf8(&second).unwrap(), "🎉完成");
+    }
+
+    #[test]
+    fn split_utf8_chunks_preserves_multibyte_chinese_and_emoji_past_16kib() {
+        // 3-byte Chinese + 4-byte Emoji repeated well past 2 * 16 KiB (> 36 KiB).
+        let unit = "中文终端测试🚀边界校验";
+        let payload = unit.repeat(1200);
+        assert!(payload.len() > TERMINAL_CHUNK_MAX * 2);
+
+        let chunks = split_utf8_chunks(payload.as_bytes(), TERMINAL_CHUNK_MAX);
+        assert!(chunks.len() >= 3);
+
+        let mut term = ControllerTerminalState::default();
+        let tid = term.begin_open();
+        term.on_opened(tid, "powershell".to_owned());
+
+        for chunk in &chunks {
+            assert!(!chunk.is_empty());
+            assert!(chunk.len() <= TERMINAL_CHUNK_MAX);
+            assert!(
+                std::str::from_utf8(chunk).is_ok(),
+                "every chunk must be valid UTF-8 without splitting a codepoint"
+            );
+            term.on_data(tid, chunk);
+        }
+
+        let snap = term.snapshot();
+        assert!(!snap.output.contains('\u{FFFD}'));
+        assert_eq!(snap.output, payload);
+    }
+
+    #[tokio::test]
+    async fn controlled_terminal_executes_utf8_and_kills_process_tree_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, mut rx) = ControlledTerminalHost::new(dir.path().to_path_buf());
+        let shell = host.open(permission::CONTROL, 1, 120, 32).unwrap();
+        assert!(!shell.is_empty());
+        let pid = host.active_pid().expect("active shell must have PID");
+
+        #[cfg(windows)]
+        let echo_cmd = if shell == "powershell" {
+            "Write-Output 'YQ_UTF8_你好_OK'\r\n"
+        } else {
+            "echo YQ_UTF8_你好_OK\r\n"
+        };
+        #[cfg(not(windows))]
+        let echo_cmd = "echo YQ_UTF8_你好_OK\n";
+
+        host.write_input(1, echo_cmd.as_bytes().to_vec());
+
+        let mut collected = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while !collected.contains("YQ_UTF8_你好_OK") && tokio::time::Instant::now() < deadline {
+            if let Ok(Some(TerminalEvent::Data { data, .. })) =
+                tokio::time::timeout(Duration::from_secs(2), rx.recv()).await
+            {
+                collected.push_str(&String::from_utf8_lossy(&data));
+            }
+        }
+        assert!(
+            collected.contains("YQ_UTF8_你好_OK"),
+            "expected UTF-8 output, got: {collected:?}"
+        );
+
+        // Drop host and verify process is terminated with zero orphans.
+        drop(host);
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let out = Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                !text.contains(&pid.to_string()),
+                "shell PID {pid} must not survive drop: {text}"
+            );
+        }
+    }
+}

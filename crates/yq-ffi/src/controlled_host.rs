@@ -31,9 +31,11 @@ use crate::auth_store::{
     trust_current, trusted_closure,
 };
 use crate::state::{
-    AppState, DeviceSnapshot, PromptSnapshot, current_platform, local_host_name, short_id,
-    unix_ms_now,
+    AppState, DeviceSnapshot, PromptSnapshot, current_platform, local_host_name,
+    normalize_short_id, short_id, unix_ms_now,
 };
+use crate::terminal_host::ControlledTerminalHost;
+use crate::wol_host;
 
 #[cfg(windows)]
 use yq_core::audio::opus::OpusCodec;
@@ -501,6 +503,7 @@ async fn run_controlled_host(
 
                 let lost = run_controlled_session(
                     Arc::clone(&session),
+                    data_dir.clone(),
                     &grace,
                     &mut cmd_rx,
                     &mut shutdown_rx,
@@ -658,6 +661,7 @@ async fn accept_round(
 /// Returns `true` if the peer dropped unexpectedly (so grace reconnect applies).
 async fn run_controlled_session(
     session: Arc<ControlledSession>,
+    data_dir: PathBuf,
     grace: &GraceTrust,
     cmd_rx: &mut mpsc::UnboundedReceiver<ControlledCommand>,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -665,25 +669,46 @@ async fn run_controlled_session(
 ) -> bool {
     #[cfg(windows)]
     {
-        run_controlled_session_windows(session, grace, cmd_rx, shutdown_rx, overlay).await
+        run_controlled_session_windows(session, data_dir, grace, cmd_rx, shutdown_rx, overlay).await
     }
     #[cfg(not(windows))]
     {
-        let lost = tokio::select! {
-            _ = shutdown_rx.changed() => {
-                grace.clear();
-                false
-            }
-            _ = session.wait_closed() => {
-                grace.remember(&session.remote_id(), session.granted(), RESUME_GRACE);
-                true
-            }
-            cmd = cmd_rx.recv() => {
-                let _ = cmd;
-                grace.clear();
-                false
+        let mut control = session.subscribe_control();
+        let (mut term_host, mut term_rx) = ControlledTerminalHost::new(data_dir);
+        let lost = loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    grace.clear();
+                    break false;
+                }
+                _ = session.wait_closed() => {
+                    grace.remember(&session.remote_id(), session.granted(), RESUME_GRACE);
+                    break true;
+                }
+                cmd = cmd_rx.recv() => {
+                    let _ = cmd;
+                    grace.clear();
+                    break false;
+                }
+                Some(ev) = term_rx.recv() => {
+                    term_host.forward_event(&session, ev).await;
+                }
+                msg = control.recv() => match msg {
+                    Ok(ControlMessage::WolRelayRequest { mac, broadcast }) => {
+                        let s = Arc::clone(&session);
+                        tokio::spawn(async move {
+                            wol_host::handle_wol_relay_request(&s, mac, broadcast).await;
+                        });
+                    }
+                    Ok(other) => {
+                        let _ = term_host.handle_control_message(&session, other).await;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break false,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                }
             }
         };
+        term_host.close_all();
         let _ = tokio::time::timeout(PIPELINE_JOIN_BOUND, session.close()).await;
         lost
     }
@@ -772,6 +797,7 @@ impl Drop for PrivacyCurtainGuard {
 #[cfg(windows)]
 async fn run_controlled_session_windows(
     session: Arc<ControlledSession>,
+    data_dir: PathBuf,
     grace: &GraceTrust,
     cmd_rx: &mut mpsc::UnboundedReceiver<ControlledCommand>,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -829,7 +855,8 @@ async fn run_controlled_session_windows(
             return false;
         }
     };
-    let mut snapshot = sender_handle.snapshot.clone();
+    let mut snapshot: Option<watch::Receiver<SenderSnapshot>> =
+        Some(sender_handle.snapshot.clone());
     let mut sender: Option<SenderHandle> = Some(sender_handle);
 
     let control = session.subscribe_control();
@@ -867,6 +894,7 @@ async fn run_controlled_session_windows(
 
     let (curtain_ev_tx, mut curtain_ev_rx) = mpsc::unbounded_channel::<PrivacyCurtainEvent>();
     let mut privacy_guard = PrivacyCurtainGuard::new();
+    let (mut term_host, mut term_rx) = ControlledTerminalHost::new(data_dir);
 
     let lost = loop {
         tokio::select! {
@@ -884,7 +912,10 @@ async fn run_controlled_session_windows(
                     break false;
                 }
             },
-            _ = wait_sender_stopped(&mut snapshot) => break false,
+            _ = wait_sender_stopped_opt(&mut snapshot) => break false,
+            Some(ev) = term_rx.recv() => {
+                term_host.forward_event(&session, ev).await;
+            }
             ev = curtain_ev_rx.recv() => match ev {
                 Some(PrivacyCurtainEvent::LocalExitHotkey) => {
                     privacy_guard.deactivate();
@@ -923,7 +954,7 @@ async fn run_controlled_session_windows(
                     )
                     .await
                     {
-                        snapshot = new_sender.snapshot.clone();
+                        snapshot = Some(new_sender.snapshot.clone());
                         sender = Some(new_sender);
                         current_display = display_id;
                         current_dims = (w, h);
@@ -954,6 +985,16 @@ async fn run_controlled_session_windows(
                             .await;
                         continue;
                     }
+                    if sender.is_none() {
+                        current_tier = tier;
+                        let _ = session
+                            .send_control(ControlMessage::QualityTierApplied {
+                                tier,
+                                target_bitrate_kbps: bitrate_kbps,
+                            })
+                            .await;
+                        continue;
+                    }
                     let (w, h) = current_dims;
                     if let Some(new_sender) = rebuild_sender_pipeline(
                         &session,
@@ -967,7 +1008,7 @@ async fn run_controlled_session_windows(
                     )
                     .await
                     {
-                        snapshot = new_sender.snapshot.clone();
+                        snapshot = Some(new_sender.snapshot.clone());
                         sender = Some(new_sender);
                         current_tier = tier;
                         let _ = session
@@ -1027,12 +1068,57 @@ async fn run_controlled_session_windows(
                             .await;
                     }
                 }
+                Ok(ControlMessage::SetVideoPaused { paused }) => {
+                    if paused {
+                        snapshot = None;
+                        if let Some(old) = sender.take() {
+                            old.stop();
+                            let _ = tokio::time::timeout(PIPELINE_JOIN_BOUND, old.join()).await;
+                        }
+                    } else if sender.is_none() {
+                        let (w, h) = current_dims;
+                        let (bitrate_kbps, adapt, max_fps) =
+                            quality_tier_params(current_tier, session.path_kind());
+                        if let Some(new_sender) = rebuild_sender_pipeline(
+                            &session,
+                            &mut sender,
+                            current_display,
+                            w,
+                            h,
+                            bitrate_kbps,
+                            adapt,
+                            max_fps,
+                        )
+                        .await
+                        {
+                            snapshot = Some(new_sender.snapshot.clone());
+                            sender = Some(new_sender);
+                            let _ = session
+                                .send_control(ControlMessage::DisplaySwitched {
+                                    display_id: current_display,
+                                    width: w,
+                                    height: h,
+                                })
+                                .await;
+                        }
+                    }
+                }
+                Ok(ControlMessage::WolRelayRequest { mac, broadcast }) => {
+                    let s = Arc::clone(&session);
+                    tokio::spawn(async move {
+                        wol_host::handle_wol_relay_request(&s, mac, broadcast).await;
+                    });
+                }
+                Ok(other) => {
+                    let _ = term_host.handle_control_message(&session, other).await;
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break false,
-                _ => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
             }
         }
     };
 
+    term_host.close_all();
     // Always tear down privacy curtain and restore pre-privacy mute BEFORE
     // audio_task finishes its own session-level mute restoration.
     privacy_guard.deactivate();
@@ -1120,12 +1206,15 @@ async fn rebuild_sender_pipeline(
 }
 
 #[cfg(windows)]
-async fn wait_sender_stopped(snapshot: &mut watch::Receiver<SenderSnapshot>) {
+async fn wait_sender_stopped_opt(snapshot: &mut Option<watch::Receiver<SenderSnapshot>>) {
+    let Some(rx) = snapshot.as_mut() else {
+        return std::future::pending().await;
+    };
     loop {
-        if !snapshot.borrow_and_update().running {
+        if !rx.borrow_and_update().running {
             return;
         }
-        if snapshot.changed().await.is_err() {
+        if rx.changed().await.is_err() {
             return;
         }
     }
@@ -1504,13 +1593,38 @@ pub(crate) fn apply_directory_devices(
             platform: "windows".to_owned(),
             online: row.online,
             controlled,
+            mac: String::new(),
+            broadcast: String::new(),
         });
     }
     state.update(|s| {
+        let bindings: std::collections::HashMap<String, (String, String)> = s
+            .wol_targets
+            .iter()
+            .map(|t| {
+                (
+                    normalize_short_id(&t.id),
+                    (t.mac.clone(), t.broadcast.clone()),
+                )
+            })
+            .collect();
+        for dev in &mut list {
+            let key = normalize_short_id(&dev.id);
+            if let Some((mac, broadcast)) = bindings.get(&key) {
+                dev.mac = mac.clone();
+                dev.broadcast = broadcast.clone();
+            }
+        }
         s.devices = list;
         for rec in &mut s.recent_devices {
             if let Some(&online) = online_map.get(&rec.id) {
                 rec.online = online;
+            }
+        }
+        for target in &mut s.wol_targets {
+            let key = normalize_short_id(&target.id);
+            if let Some(&online) = online_map.get(&key) {
+                target.online = online;
             }
         }
     });

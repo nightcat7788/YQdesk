@@ -317,6 +317,57 @@ pub enum ControlMessage {
         enabled: bool,
         reason: String,
     },
+    /// Controller → controlled: pause (`true`) or resume (`false`) video
+    /// capture and encoding (e.g. for headless terminal-only mode).
+    SetVideoPaused {
+        paused: bool,
+    },
+    /// Controller → controlled: open a remote terminal session.
+    TerminalOpen {
+        term_id: u32,
+        cols: u16,
+        rows: u16,
+    },
+    /// Controlled → controller: remote terminal started successfully.
+    TerminalOpened {
+        term_id: u32,
+        shell: String,
+    },
+    /// Controlled → controller: remote terminal request was refused.
+    TerminalRefused {
+        term_id: u32,
+        reason: String,
+    },
+    /// Bidirectional: UTF-8 terminal input or output bytes (`≤ 16 KiB` per frame).
+    TerminalData {
+        term_id: u32,
+        data: Vec<u8>,
+    },
+    /// Controller → controlled: terminal viewport size hint.
+    TerminalResize {
+        term_id: u32,
+        cols: u16,
+        rows: u16,
+    },
+    /// Controller → controlled: terminate the active remote terminal session.
+    TerminalClose {
+        term_id: u32,
+    },
+    /// Controlled → controller: remote terminal process exited.
+    TerminalExited {
+        term_id: u32,
+        exit_code: i32,
+    },
+    /// Controller → controlled: request LAN Wake-on-LAN relay broadcast.
+    WolRelayRequest {
+        mac: [u8; 6],
+        broadcast: String,
+    },
+    /// Controlled → controller: result of a LAN Wake-on-LAN relay broadcast.
+    WolRelayResult {
+        ok: bool,
+        message: String,
+    },
 }
 
 /// Hand-written `Debug`: the derived one prints `Hello`'s 32-byte token — a
@@ -509,6 +560,64 @@ impl std::fmt::Debug for ControlMessage {
                 .debug_struct("PrivacyModeState")
                 .field("enabled", enabled)
                 .field("reason", reason)
+                .finish(),
+            Self::SetVideoPaused { paused } => f
+                .debug_struct("SetVideoPaused")
+                .field("paused", paused)
+                .finish(),
+            Self::TerminalOpen {
+                term_id,
+                cols,
+                rows,
+            } => f
+                .debug_struct("TerminalOpen")
+                .field("term_id", term_id)
+                .field("cols", cols)
+                .field("rows", rows)
+                .finish(),
+            Self::TerminalOpened { term_id, shell } => f
+                .debug_struct("TerminalOpened")
+                .field("term_id", term_id)
+                .field("shell", shell)
+                .finish(),
+            Self::TerminalRefused { term_id, reason } => f
+                .debug_struct("TerminalRefused")
+                .field("term_id", term_id)
+                .field("reason", reason)
+                .finish(),
+            Self::TerminalData { term_id, data } => f
+                .debug_struct("TerminalData")
+                .field("term_id", term_id)
+                .field("data_len", &data.len())
+                .finish(),
+            Self::TerminalResize {
+                term_id,
+                cols,
+                rows,
+            } => f
+                .debug_struct("TerminalResize")
+                .field("term_id", term_id)
+                .field("cols", cols)
+                .field("rows", rows)
+                .finish(),
+            Self::TerminalClose { term_id } => f
+                .debug_struct("TerminalClose")
+                .field("term_id", term_id)
+                .finish(),
+            Self::TerminalExited { term_id, exit_code } => f
+                .debug_struct("TerminalExited")
+                .field("term_id", term_id)
+                .field("exit_code", exit_code)
+                .finish(),
+            Self::WolRelayRequest { mac, broadcast } => f
+                .debug_struct("WolRelayRequest")
+                .field("mac", mac)
+                .field("broadcast", broadcast)
+                .finish(),
+            Self::WolRelayResult { ok, message } => f
+                .debug_struct("WolRelayResult")
+                .field("ok", ok)
+                .field("message", message)
                 .finish(),
         }
     }
