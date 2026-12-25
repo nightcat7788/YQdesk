@@ -52,6 +52,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late bool _authPrompt;
   late bool _authDual;
   late int _refreshMode;
+  late bool _allowTerminal;
 
   @override
   void initState() {
@@ -78,6 +79,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _authPrompt = sec.authPrompt;
     _authDual = sec.authDual;
     _refreshMode = sec.refreshMode;
+    _allowTerminal = sec.allowTerminal;
   }
 
   @override
@@ -97,11 +99,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
       authPrompt: _authPrompt,
       authDual: _authDual,
       refreshMode: _refreshMode,
+      allowTerminal: _allowTerminal,
     );
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(res.message.isNotEmpty ? res.message : '安全策略已保存')),
-    );
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(res.message.isNotEmpty ? res.message : '安全策略已保存'),
+        ),
+      );
   }
 
   @override
@@ -386,6 +393,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   _authDual = v;
                 }),
               ),
+              const SizedBox(height: 10),
+              YqCheckTile(
+                key: const Key('security_allow_terminal_tile'),
+                value: _allowTerminal,
+                title: '允许远程终端（PowerShell / Bash）',
+                subtitle: '开启后允许具备完全控制权限的主控端打开加密远程终端；仅观看会话始终禁止访问终端',
+                onChanged: (v) => setState(() {
+                  _securityDirty = true;
+                  _allowTerminal = v;
+                }),
+              ),
               const SizedBox(height: 16),
               Text(
                 '临时验证码刷新策略',
@@ -410,6 +428,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
               const SizedBox(height: 16),
               FilledButton.icon(
+                key: const Key('save_security_button'),
                 onPressed: _saveSecurity,
                 icon: const Icon(Icons.shield_rounded, size: 17),
                 label: const Text('保存安全策略'),

@@ -28,6 +28,120 @@ enum YqQualityTier {
   }
 }
 
+enum YqTouchMode {
+  pointer('pointer', '指针模式'),
+  direct('direct', '触屏模式');
+
+  const YqTouchMode(this.wireValue, this.label);
+  final String wireValue;
+  final String label;
+
+  static YqTouchMode fromWire(Object? raw) {
+    switch (_asString(raw).toLowerCase().trim()) {
+      case 'direct':
+        return YqTouchMode.direct;
+      case 'pointer':
+      default:
+        return YqTouchMode.pointer;
+    }
+  }
+}
+
+enum YqTerminalPhase { closed, opening, open, exited, error }
+
+class YqTerminalState {
+  const YqTerminalState({
+    this.phase = YqTerminalPhase.closed,
+    this.termId = 0,
+    this.shell = '',
+    this.output = '',
+    this.outputSeq = 0,
+    this.exitCode = 0,
+    this.error = '',
+  });
+
+  final YqTerminalPhase phase;
+  final int termId;
+  final String shell;
+  final String output;
+  final int outputSeq;
+  final int exitCode;
+  final String error;
+
+  factory YqTerminalState.fromJson(Map<String, dynamic> json) {
+    return YqTerminalState(
+      phase: _parseTerminalPhase(json['phase']),
+      termId: _asInt(json['termId']),
+      shell: _asString(json['shell']),
+      output: _asString(json['output']),
+      outputSeq: _asInt(json['outputSeq']),
+      exitCode: _asInt(json['exitCode']),
+      error: _asString(json['error']),
+    );
+  }
+
+  YqTerminalState copyWith({
+    YqTerminalPhase? phase,
+    int? termId,
+    String? shell,
+    String? output,
+    int? outputSeq,
+    int? exitCode,
+    String? error,
+  }) {
+    return YqTerminalState(
+      phase: phase ?? this.phase,
+      termId: termId ?? this.termId,
+      shell: shell ?? this.shell,
+      output: output ?? this.output,
+      outputSeq: outputSeq ?? this.outputSeq,
+      exitCode: exitCode ?? this.exitCode,
+      error: error ?? this.error,
+    );
+  }
+}
+
+class YqWolTarget {
+  const YqWolTarget({
+    required this.id,
+    required this.name,
+    required this.mac,
+    this.broadcast = '',
+    this.online = false,
+  });
+
+  final String id;
+  final String name;
+  final String mac;
+  final String broadcast;
+  final bool online;
+
+  factory YqWolTarget.fromJson(Map<String, dynamic> json) {
+    return YqWolTarget(
+      id: _asString(json['id']),
+      name: _asString(json['name']),
+      mac: _asString(json['mac']),
+      broadcast: _asString(json['broadcast']),
+      online: _asBool(json['online']),
+    );
+  }
+
+  YqWolTarget copyWith({
+    String? name,
+    String? mac,
+    String? broadcast,
+    bool? online,
+  }) {
+    return YqWolTarget(
+      id: id,
+      name: name ?? this.name,
+      mac: mac ?? this.mac,
+      broadcast: broadcast ?? this.broadcast,
+      online: online ?? this.online,
+    );
+  }
+}
+
 enum YqTransferDirection { send, recv }
 
 enum YqTransferState { waiting, transferring, paused, done, failed }
@@ -277,6 +391,7 @@ class YqSecurityState {
     this.authPrompt = true,
     this.authDual = false,
     this.refreshMode = 0,
+    this.allowTerminal = true,
     this.passwordStatus = '',
     this.trustedDevices = const [],
   });
@@ -285,6 +400,7 @@ class YqSecurityState {
   final bool authPrompt;
   final bool authDual;
   final int refreshMode;
+  final bool allowTerminal;
   final String passwordStatus;
   final List<YqTrustedDevice> trustedDevices;
 
@@ -294,6 +410,7 @@ class YqSecurityState {
       authPrompt: _asBool(json['authPrompt'], fallback: true),
       authDual: _asBool(json['authDual'], fallback: false),
       refreshMode: _asInt(json['refreshMode']).clamp(0, 2),
+      allowTerminal: _asBool(json['allowTerminal'], fallback: true),
       passwordStatus: _asString(json['passwordStatus']),
       trustedDevices: _asList(json['trustedDevices'])
           .map((e) => YqTrustedDevice.fromJson(_asMap(e)))
@@ -306,6 +423,7 @@ class YqSecurityState {
     bool? authPrompt,
     bool? authDual,
     int? refreshMode,
+    bool? allowTerminal,
     String? passwordStatus,
     List<YqTrustedDevice>? trustedDevices,
   }) {
@@ -314,6 +432,7 @@ class YqSecurityState {
       authPrompt: authPrompt ?? this.authPrompt,
       authDual: authDual ?? this.authDual,
       refreshMode: refreshMode ?? this.refreshMode,
+      allowTerminal: allowTerminal ?? this.allowTerminal,
       passwordStatus: passwordStatus ?? this.passwordStatus,
       trustedDevices: trustedDevices ?? this.trustedDevices,
     );
@@ -327,6 +446,8 @@ class YqDeviceItem {
     required this.platform,
     required this.online,
     required this.controlled,
+    this.mac = '',
+    this.broadcast = '',
   });
 
   final String id;
@@ -334,6 +455,8 @@ class YqDeviceItem {
   final String platform;
   final bool online;
   final bool controlled;
+  final String mac;
+  final String broadcast;
 
   factory YqDeviceItem.fromJson(Map<String, dynamic> json) {
     return YqDeviceItem(
@@ -342,6 +465,27 @@ class YqDeviceItem {
       platform: _asString(json['platform']),
       online: _asBool(json['online']),
       controlled: _asBool(json['controlled']),
+      mac: _asString(json['mac']),
+      broadcast: _asString(json['broadcast']),
+    );
+  }
+
+  YqDeviceItem copyWith({
+    String? name,
+    String? platform,
+    bool? online,
+    bool? controlled,
+    String? mac,
+    String? broadcast,
+  }) {
+    return YqDeviceItem(
+      id: id,
+      name: name ?? this.name,
+      platform: platform ?? this.platform,
+      online: online ?? this.online,
+      controlled: controlled ?? this.controlled,
+      mac: mac ?? this.mac,
+      broadcast: broadcast ?? this.broadcast,
     );
   }
 }
@@ -353,6 +497,8 @@ class YqRecentDevice {
     required this.name,
     required this.platform,
     required this.online,
+    this.mac = '',
+    this.broadcast = '',
   });
 
   final String id;
@@ -360,6 +506,8 @@ class YqRecentDevice {
   final String name;
   final String platform;
   final bool online;
+  final String mac;
+  final String broadcast;
 
   factory YqRecentDevice.fromJson(Map<String, dynamic> json) {
     final id = _asString(json['id']);
@@ -370,6 +518,26 @@ class YqRecentDevice {
       name: _asString(json['name']),
       platform: _asString(json['platform']),
       online: _asBool(json['online']),
+      mac: _asString(json['mac']),
+      broadcast: _asString(json['broadcast']),
+    );
+  }
+
+  YqRecentDevice copyWith({
+    String? name,
+    String? platform,
+    bool? online,
+    String? mac,
+    String? broadcast,
+  }) {
+    return YqRecentDevice(
+      id: id,
+      displayId: displayId,
+      name: name ?? this.name,
+      platform: platform ?? this.platform,
+      online: online ?? this.online,
+      mac: mac ?? this.mac,
+      broadcast: broadcast ?? this.broadcast,
     );
   }
 }
@@ -483,6 +651,11 @@ class YqSessionState {
     this.audioOn = true,
     this.remoteMuted = false,
     this.relativeMouse = false,
+    this.headlessTerminal = false,
+    this.touchMode = YqTouchMode.pointer,
+    this.macKeySwap = false,
+    this.terminalSupported = false,
+    this.terminal = const YqTerminalState(),
     this.displays = const [],
     this.pinAlert,
   });
@@ -512,6 +685,11 @@ class YqSessionState {
   final bool audioOn;
   final bool remoteMuted;
   final bool relativeMouse;
+  final bool headlessTerminal;
+  final YqTouchMode touchMode;
+  final bool macKeySwap;
+  final bool terminalSupported;
+  final YqTerminalState terminal;
   final List<YqDisplayInfo> displays;
   final YqPinAlert? pinAlert;
 
@@ -546,6 +724,13 @@ class YqSessionState {
       audioOn: _asBool(json['audioOn'], fallback: true),
       remoteMuted: _asBool(json['remoteMuted']),
       relativeMouse: _asBool(json['relativeMouse']),
+      headlessTerminal: _asBool(json['headlessTerminal']),
+      touchMode: YqTouchMode.fromWire(json['touchMode']),
+      macKeySwap: _asBool(json['macKeySwap']),
+      terminalSupported: _asBool(json['terminalSupported']),
+      terminal: json['terminal'] is Map
+          ? YqTerminalState.fromJson(_asMap(json['terminal']))
+          : const YqTerminalState(),
       displays: _asList(json['displays'])
           .map((e) => YqDisplayInfo.fromJson(_asMap(e)))
           .toList(growable: false),
@@ -581,6 +766,11 @@ class YqSessionState {
     bool? audioOn,
     bool? remoteMuted,
     bool? relativeMouse,
+    bool? headlessTerminal,
+    YqTouchMode? touchMode,
+    bool? macKeySwap,
+    bool? terminalSupported,
+    YqTerminalState? terminal,
     List<YqDisplayInfo>? displays,
     YqPinAlert? pinAlert,
     bool clearPinAlert = false,
@@ -611,6 +801,11 @@ class YqSessionState {
       audioOn: audioOn ?? this.audioOn,
       remoteMuted: remoteMuted ?? this.remoteMuted,
       relativeMouse: relativeMouse ?? this.relativeMouse,
+      headlessTerminal: headlessTerminal ?? this.headlessTerminal,
+      touchMode: touchMode ?? this.touchMode,
+      macKeySwap: macKeySwap ?? this.macKeySwap,
+      terminalSupported: terminalSupported ?? this.terminalSupported,
+      terminal: terminal ?? this.terminal,
       displays: displays ?? this.displays,
       pinAlert: clearPinAlert ? null : (pinAlert ?? this.pinAlert),
     );
@@ -641,6 +836,7 @@ class YqState {
     this.security = const YqSecurityState(),
     this.devices = const [],
     this.recentDevices = const [],
+    this.wolTargets = const [],
     this.prompt,
     this.session = const YqSessionState(),
   });
@@ -667,6 +863,7 @@ class YqState {
   final YqSecurityState security;
   final List<YqDeviceItem> devices;
   final List<YqRecentDevice> recentDevices;
+  final List<YqWolTarget> wolTargets;
   final YqPromptRequest? prompt;
   final YqSessionState session;
 
@@ -710,6 +907,9 @@ class YqState {
       recentDevices: _asList(json['recentDevices'])
           .map((e) => YqRecentDevice.fromJson(_asMap(e)))
           .toList(growable: false),
+      wolTargets: _asList(json['wolTargets'])
+          .map((e) => YqWolTarget.fromJson(_asMap(e)))
+          .toList(growable: false),
       prompt: json['prompt'] is Map<String, dynamic>
           ? YqPromptRequest.fromJson(json['prompt'] as Map<String, dynamic>)
           : null,
@@ -740,6 +940,7 @@ class YqState {
     YqSecurityState? security,
     List<YqDeviceItem>? devices,
     List<YqRecentDevice>? recentDevices,
+    List<YqWolTarget>? wolTargets,
     YqPromptRequest? prompt,
     bool clearPrompt = false,
     YqSessionState? session,
@@ -767,6 +968,7 @@ class YqState {
       security: security ?? this.security,
       devices: devices ?? this.devices,
       recentDevices: recentDevices ?? this.recentDevices,
+      wolTargets: wolTargets ?? this.wolTargets,
       prompt: clearPrompt ? null : (prompt ?? this.prompt),
       session: session ?? this.session,
     );
@@ -943,6 +1145,22 @@ YqNetworkStatusKind _parseNetworkKind(Object? raw, String text) {
       return text.isNotEmpty
           ? YqNetworkStatusKind.info
           : YqNetworkStatusKind.none;
+  }
+}
+
+YqTerminalPhase _parseTerminalPhase(Object? raw) {
+  switch (_asString(raw).toLowerCase().trim()) {
+    case 'opening':
+      return YqTerminalPhase.opening;
+    case 'open':
+      return YqTerminalPhase.open;
+    case 'exited':
+      return YqTerminalPhase.exited;
+    case 'error':
+      return YqTerminalPhase.error;
+    case 'closed':
+    default:
+      return YqTerminalPhase.closed;
   }
 }
 

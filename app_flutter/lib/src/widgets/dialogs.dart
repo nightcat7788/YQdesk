@@ -243,3 +243,353 @@ class YqDisconnectConfirmDialog extends StatelessWidget {
     );
   }
 }
+
+/// Modal dialog for sending a Wake-on-LAN (WOL) magic packet either over local
+/// LAN UDP broadcast or relayed via an active remote session node.
+class YqWolModalDialog extends StatefulWidget {
+  const YqWolModalDialog({
+    super.key,
+    required this.wolTargets,
+    required this.hasActiveSession,
+    required this.onWake,
+    this.initialViaActiveSession = false,
+  });
+
+  final List<YqWolTarget> wolTargets;
+  final bool hasActiveSession;
+  final bool initialViaActiveSession;
+  final YqCommandResult Function({
+    required String id,
+    required String mac,
+    required String broadcast,
+    required bool viaActiveSession,
+  })
+  onWake;
+
+  @override
+  State<YqWolModalDialog> createState() => _YqWolModalDialogState();
+}
+
+class _YqWolModalDialogState extends State<YqWolModalDialog> {
+  final TextEditingController _macController = TextEditingController();
+  final TextEditingController _broadcastController = TextEditingController();
+  String _selectedTargetId = '';
+  late bool _viaActiveSession;
+  String _errorMessage = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _viaActiveSession =
+        widget.hasActiveSession && widget.initialViaActiveSession;
+  }
+
+  @override
+  void dispose() {
+    _macController.dispose();
+    _broadcastController.dispose();
+    super.dispose();
+  }
+
+  void _selectTarget(YqWolTarget target) {
+    setState(() {
+      _selectedTargetId = target.id;
+      _macController.text = target.mac;
+      _broadcastController.text = target.broadcast;
+      _errorMessage = '';
+    });
+  }
+
+  void _submit() {
+    final mac = _macController.text.trim();
+    if (mac.isEmpty) {
+      setState(() => _errorMessage = '请输入目标设备的网卡 MAC 地址');
+      return;
+    }
+    final res = widget.onWake(
+      id: _selectedTargetId,
+      mac: mac,
+      broadcast: _broadcastController.text.trim(),
+      viaActiveSession: widget.hasActiveSession && _viaActiveSession,
+    );
+    if (res.ok) {
+      Navigator.of(context).pop(res);
+    } else {
+      setState(() {
+        _errorMessage = res.message.isNotEmpty ? res.message : '发送 WOL 唤醒包失败';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = YqTheme.paletteOf(context);
+    return AlertDialog(
+      key: const Key('wol_modal_dialog'),
+      title: Row(
+        children: [
+          Container(
+            width: 34,
+            height: 34,
+            decoration: BoxDecoration(
+              color: p.infoBg,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: p.infoBorder),
+            ),
+            child: Icon(
+              Icons.power_settings_new_rounded,
+              color: p.infoBorder,
+              size: 19,
+            ),
+          ),
+          const SizedBox(width: 10),
+          const Expanded(
+            child: Text(
+              '远程唤醒 (Wake-on-LAN)',
+              style: TextStyle(fontSize: 16.5, fontWeight: FontWeight.w700),
+            ),
+          ),
+        ],
+      ),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 440),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                '向目标网卡发送标准 102 字节 WOL 魔术包以远程开机。支持冒号、横杠、点号或 12 位纯十六进制格式。',
+                style: TextStyle(
+                  color: p.textSecondary,
+                  fontSize: 13,
+                  height: 1.45,
+                ),
+              ),
+              if (widget.wolTargets.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Text(
+                  '快捷选择已绑定设备',
+                  style: TextStyle(
+                    color: p.textSecondary,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: widget.wolTargets
+                      .map(
+                        (t) => ActionChip(
+                          label: Text(
+                            '${t.name.isNotEmpty ? t.name : t.id} (${t.mac})',
+                            style: const TextStyle(fontSize: 11.5),
+                          ),
+                          onPressed: () => _selectTarget(t),
+                        ),
+                      )
+                      .toList(growable: false),
+                ),
+              ],
+              const SizedBox(height: 14),
+              TextField(
+                key: const Key('wol_mac_field'),
+                controller: _macController,
+                onChanged: (_) {
+                  if (_errorMessage.isNotEmpty) {
+                    setState(() => _errorMessage = '');
+                  }
+                },
+                decoration: const InputDecoration(
+                  labelText: '目标网卡 MAC 地址',
+                  hintText: '例如 AA:BB:CC:DD:EE:FF',
+                  prefixIcon: Icon(Icons.memory_rounded, size: 19),
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                key: const Key('wol_broadcast_field'),
+                controller: _broadcastController,
+                decoration: const InputDecoration(
+                  labelText: '广播地址（可选）',
+                  hintText: '默认 255.255.255.255，例如 192.168.1.255',
+                  prefixIcon: Icon(Icons.router_rounded, size: 19),
+                ),
+              ),
+              if (widget.hasActiveSession) ...[
+                const SizedBox(height: 12),
+                YqCheckTile(
+                  key: const Key('wol_via_session_check'),
+                  value: _viaActiveSession,
+                  title: '通过当前活跃远控会话节点代发',
+                  subtitle: '借由远端所在局域网的在线远控节点代发唤醒魔术包（适用于跨网段开机）',
+                  onChanged: (v) => setState(() => _viaActiveSession = v),
+                ),
+              ],
+              if (_errorMessage.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                YqStatusBanner(
+                  kind: YqNetworkStatusKind.error,
+                  message: _errorMessage,
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        OutlinedButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton.icon(
+          key: const Key('wol_send_btn'),
+          onPressed: _submit,
+          icon: const Icon(Icons.bolt_rounded, size: 17),
+          label: const Text('发送唤醒包'),
+        ),
+      ],
+    );
+  }
+}
+
+/// Modal dialog for binding or editing a device's WOL MAC address & broadcast IP.
+class YqWolBindDialog extends StatefulWidget {
+  const YqWolBindDialog({
+    super.key,
+    required this.device,
+    required this.onBind,
+    required this.onUnbind,
+  });
+
+  final YqDeviceItem device;
+  final YqCommandResult Function(String mac, String broadcast) onBind;
+  final YqCommandResult Function() onUnbind;
+
+  @override
+  State<YqWolBindDialog> createState() => _YqWolBindDialogState();
+}
+
+class _YqWolBindDialogState extends State<YqWolBindDialog> {
+  late final TextEditingController _macController;
+  late final TextEditingController _broadcastController;
+  String _errorMessage = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _macController = TextEditingController(text: widget.device.mac);
+    _broadcastController = TextEditingController(text: widget.device.broadcast);
+  }
+
+  @override
+  void dispose() {
+    _macController.dispose();
+    _broadcastController.dispose();
+    super.dispose();
+  }
+
+  void _save() {
+    final res = widget.onBind(
+      _macController.text.trim(),
+      _broadcastController.text.trim(),
+    );
+    if (res.ok) {
+      Navigator.of(context).pop(res);
+    } else {
+      setState(() {
+        _errorMessage = res.message.isNotEmpty ? res.message : '绑定 MAC 地址失败';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = YqTheme.paletteOf(context);
+    final devName = widget.device.name.isNotEmpty
+        ? widget.device.name
+        : widget.device.id;
+
+    return AlertDialog(
+      key: const Key('wol_bind_dialog'),
+      title: Text(
+        '绑定网卡 MAC · $devName',
+        style: const TextStyle(fontSize: 16.5, fontWeight: FontWeight.w700),
+      ),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 420),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                '绑定后，当设备处于离线状态时可在列表中直接点击「一键开机 (WOL)」唤醒。',
+                style: TextStyle(
+                  color: p.textSecondary,
+                  fontSize: 13,
+                  height: 1.45,
+                ),
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                key: const Key('wol_bind_mac_field'),
+                controller: _macController,
+                onChanged: (_) {
+                  if (_errorMessage.isNotEmpty) {
+                    setState(() => _errorMessage = '');
+                  }
+                },
+                decoration: const InputDecoration(
+                  labelText: 'MAC 地址',
+                  hintText: 'AA:BB:CC:DD:EE:FF',
+                  prefixIcon: Icon(Icons.memory_rounded, size: 19),
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                key: const Key('wol_bind_broadcast_field'),
+                controller: _broadcastController,
+                decoration: const InputDecoration(
+                  labelText: '子网广播地址（可选）',
+                  hintText: '留空默认 255.255.255.255',
+                  prefixIcon: Icon(Icons.router_rounded, size: 19),
+                ),
+              ),
+              if (_errorMessage.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                YqStatusBanner(
+                  kind: YqNetworkStatusKind.error,
+                  message: _errorMessage,
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        if (widget.device.mac.isNotEmpty)
+          TextButton(
+            key: const Key('wol_unbind_btn'),
+            style: TextButton.styleFrom(foregroundColor: p.errorBorder),
+            onPressed: () {
+              final res = widget.onUnbind();
+              Navigator.of(context).pop(res);
+            },
+            child: const Text('解除绑定'),
+          ),
+        OutlinedButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('wol_bind_save_btn'),
+          onPressed: _save,
+          child: const Text('保存绑定'),
+        ),
+      ],
+    );
+  }
+}

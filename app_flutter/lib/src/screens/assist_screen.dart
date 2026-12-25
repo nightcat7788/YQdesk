@@ -505,9 +505,11 @@ class _AssistScreenState extends State<AssistScreen> {
                 children: [
                   Icon(Icons.history_rounded, color: p.textMuted, size: 22),
                   const SizedBox(width: 10),
-                  Text(
-                    '暂无最近连接记录，成功发起一次远程协助后会自动展示在这里。',
-                    style: TextStyle(color: p.textSecondary, fontSize: 13.5),
+                  Expanded(
+                    child: Text(
+                      '暂无最近连接记录，成功发起一次远程协助后会自动展示在这里。',
+                      style: TextStyle(color: p.textSecondary, fontSize: 13.5),
+                    ),
                   ),
                 ],
               ),

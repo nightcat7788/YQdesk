@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../bridge/yq_ffi_bridge.dart';
 import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
+import '../widgets/dialogs.dart';
 import '../widgets/status_banner.dart';
 
 class DevicesScreen extends StatefulWidget {
@@ -27,6 +28,72 @@ class _DevicesScreenState extends State<DevicesScreen> {
   void dispose() {
     _searchController.dispose();
     super.dispose();
+  }
+
+  void _showSnack(String message) {
+    if (!mounted || message.isEmpty) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<void> _openWolModal() async {
+    final state = widget.bridge.state;
+    final res = await showDialog<YqCommandResult>(
+      context: context,
+      builder: (_) => YqWolModalDialog(
+        wolTargets: state.wolTargets,
+        hasActiveSession: state.session.isActive,
+        onWake:
+            ({
+              required String id,
+              required String mac,
+              required String broadcast,
+              required bool viaActiveSession,
+            }) => widget.bridge.wolWake(
+              id: id,
+              mac: mac,
+              broadcast: broadcast,
+              viaActiveSession: viaActiveSession,
+            ),
+      ),
+    );
+    if (res != null && mounted) {
+      _showSnack(res.message.isNotEmpty ? res.message : '已发送 WOL 唤醒魔术包');
+    }
+  }
+
+  Future<void> _openWolBindDialog(YqDeviceItem device) async {
+    final res = await showDialog<YqCommandResult>(
+      context: context,
+      builder: (_) => YqWolBindDialog(
+        device: device,
+        onBind: (mac, broadcast) => widget.bridge.wolBind(
+          id: device.id,
+          name: device.name,
+          mac: mac,
+          broadcast: broadcast,
+        ),
+        onUnbind: () => widget.bridge.wolUnbind(device.id),
+      ),
+    );
+    if (res != null && mounted) {
+      _showSnack(res.message.isNotEmpty ? res.message : '已更新 MAC 绑定');
+    }
+  }
+
+  void _wakeDevice(YqDeviceItem device) {
+    final res = widget.bridge.wolWake(
+      id: device.id,
+      mac: device.mac,
+      broadcast: device.broadcast,
+      viaActiveSession: widget.bridge.state.session.isActive,
+    );
+    _showSnack(
+      res.message.isNotEmpty
+          ? res.message
+          : (res.ok ? '已发送开机魔术包 (${device.mac})' : '唤醒失败'),
+    );
   }
 
   @override
@@ -87,15 +154,24 @@ class _DevicesScreenState extends State<DevicesScreen> {
                       ),
                     ],
                   ),
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
                     children: [
+                      OutlinedButton.icon(
+                        key: const Key('devices_wol_button'),
+                        onPressed: _openWolModal,
+                        icon: const Icon(
+                          Icons.power_settings_new_rounded,
+                          size: 17,
+                        ),
+                        label: const Text('远程唤醒 (WOL)'),
+                      ),
                       OutlinedButton.icon(
                         onPressed: widget.onOpenNetworkSettings,
                         icon: const Icon(Icons.dns_rounded, size: 17),
                         label: const Text('目录服务器'),
                       ),
-                      const SizedBox(width: 8),
                       OutlinedButton.icon(
                         onPressed: widget.bridge.refresh,
                         icon: const Icon(Icons.refresh_rounded, size: 17),
@@ -159,11 +235,18 @@ class _DevicesScreenState extends State<DevicesScreen> {
                             padding: const EdgeInsets.only(bottom: 12),
                             child: _DeviceRowCard(
                               device: device,
-                              onConnect: (permission) => widget.bridge.connect(
-                                target: device.id,
-                                code: '',
-                                permission: permission,
-                              ),
+                              onConnect:
+                                  (
+                                    permission, {
+                                    bool headlessTerminal = false,
+                                  }) => widget.bridge.connect(
+                                    target: device.id,
+                                    code: '',
+                                    permission: permission,
+                                    headlessTerminal: headlessTerminal,
+                                  ),
+                              onBindMac: () => _openWolBindDialog(device),
+                              onWake: () => _wakeDevice(device),
                             ),
                           ),
                         )
@@ -270,14 +353,22 @@ class _DevicesScreenState extends State<DevicesScreen> {
 }
 
 class _DeviceRowCard extends StatelessWidget {
-  const _DeviceRowCard({required this.device, required this.onConnect});
+  const _DeviceRowCard({
+    required this.device,
+    required this.onConnect,
+    required this.onBindMac,
+    required this.onWake,
+  });
 
   final YqDeviceItem device;
-  final ValueChanged<String> onConnect;
+  final void Function(String permission, {bool headlessTerminal}) onConnect;
+  final VoidCallback onBindMac;
+  final VoidCallback onWake;
 
   @override
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
+    final hasMac = device.mac.isNotEmpty;
     return Card(
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
@@ -307,60 +398,98 @@ class _DeviceRowCard extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: 14),
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          device.name.isNotEmpty ? device.name : device.id,
-                          style: TextStyle(
-                            color: p.textPrimary,
-                            fontSize: 15,
-                            fontWeight: FontWeight.w700,
+                Flexible(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text(
+                            device.name.isNotEmpty ? device.name : device.id,
+                            style: TextStyle(
+                              color: p.textPrimary,
+                              fontSize: 15,
+                              fontWeight: FontWeight.w700,
+                            ),
                           ),
-                        ),
-                        const SizedBox(width: 8),
-                        _StatusChip(
-                          label: device.online ? '在线' : '离线',
-                          bg: device.online ? p.okBg : p.cardSubtleBg,
-                          border: device.online ? p.okBorder : p.borderStrong,
-                          fg: device.online ? p.okFg : p.textMuted,
-                        ),
-                        if (device.controlled) ...[
-                          const SizedBox(width: 6),
                           _StatusChip(
-                            label: '远控中',
-                            bg: p.warnBg,
-                            border: p.warnBorder,
-                            fg: p.warnFg,
+                            label: device.online ? '在线' : '离线',
+                            bg: device.online ? p.okBg : p.cardSubtleBg,
+                            border: device.online ? p.okBorder : p.borderStrong,
+                            fg: device.online ? p.okFg : p.textMuted,
                           ),
+                          if (device.controlled)
+                            _StatusChip(
+                              label: '远控中',
+                              bg: p.warnBg,
+                              border: p.warnBorder,
+                              fg: p.warnFg,
+                            ),
+                          if (hasMac)
+                            _StatusChip(
+                              key: Key('device_mac_badge_${device.id}'),
+                              label: 'MAC ${device.mac}',
+                              bg: p.infoBg,
+                              border: p.infoBorder,
+                              fg: p.infoFg,
+                            ),
                         ],
-                      ],
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      '${formatGroupedDeviceId(device.id)} · ${device.platform.isNotEmpty ? device.platform : "桌面设备"}',
-                      style: TextStyle(color: p.textSecondary, fontSize: 12.5),
-                    ),
-                  ],
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        '${formatGroupedDeviceId(device.id)} · ${device.platform.isNotEmpty ? device.platform : "桌面设备"}',
+                        style: TextStyle(
+                          color: p.textSecondary,
+                          fontSize: 12.5,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ],
             ),
-            Row(
-              mainAxisSize: MainAxisSize.min,
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
               children: [
-                OutlinedButton(
-                  onPressed: device.online ? () => onConnect('view') : null,
-                  child: const Text('仅观看'),
+                OutlinedButton.icon(
+                  key: Key('device_bind_mac_${device.id}'),
+                  onPressed: onBindMac,
+                  icon: const Icon(Icons.memory_rounded, size: 15),
+                  label: Text(hasMac ? '编辑 MAC' : '绑定 MAC'),
                 ),
-                const SizedBox(width: 8),
-                FilledButton.icon(
-                  onPressed: device.online ? () => onConnect('control') : null,
-                  icon: const Icon(Icons.desktop_windows_rounded, size: 16),
-                  label: const Text('远程控制'),
-                ),
+                if (device.online) ...[
+                  OutlinedButton(
+                    onPressed: () => onConnect('view'),
+                    child: const Text('仅观看'),
+                  ),
+                  OutlinedButton.icon(
+                    key: Key('device_terminal_${device.id}'),
+                    onPressed: () =>
+                        onConnect('control', headlessTerminal: true),
+                    icon: const Icon(Icons.terminal_rounded, size: 16),
+                    label: const Text('轻量终端'),
+                  ),
+                  FilledButton.icon(
+                    key: Key('device_desktop_${device.id}'),
+                    onPressed: () =>
+                        onConnect('control', headlessTerminal: false),
+                    icon: const Icon(Icons.desktop_windows_rounded, size: 16),
+                    label: const Text('远程桌面'),
+                  ),
+                ] else if (hasMac)
+                  FilledButton.icon(
+                    key: Key('device_wol_wake_${device.id}'),
+                    onPressed: onWake,
+                    icon: const Icon(
+                      Icons.power_settings_new_rounded,
+                      size: 16,
+                    ),
+                    label: const Text('一键开机 (WOL)'),
+                  ),
               ],
             ),
           ],
@@ -381,6 +510,7 @@ class _DeviceRowCard extends StatelessWidget {
 
 class _StatusChip extends StatelessWidget {
   const _StatusChip({
+    super.key,
     required this.label,
     required this.bg,
     required this.border,

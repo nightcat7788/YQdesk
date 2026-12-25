@@ -383,11 +383,29 @@ class YqFfiBridge extends ChangeNotifier {
   bool _cursorLockedSynced = false;
   int _mockReleaseAllCount = 0;
 
+  @visibleForTesting
+  final List<({double nx, double ny})> mockMouseMoves = [];
+  @visibleForTesting
+  final List<({int button, bool down, double nx, double ny})> mockMouseButtons =
+      [];
+  @visibleForTesting
+  final List<({int dx120, int dy120, double nx, double ny})> mockWheels = [];
+  @visibleForTesting
+  final List<({int scancode, bool extended, bool down})> mockKeys = [];
+
   YqState get state => _state;
   bool get isNative => _native != null;
   bool get isLoading => _isLoading;
   int get mockReleaseAllCount => _mockReleaseAllCount;
   Stream<List<String>> get onFilesDropped => videoTexture.onFilesDropped;
+
+  @visibleForTesting
+  void clearMockInputLogs() {
+    mockMouseMoves.clear();
+    mockMouseButtons.clear();
+    mockWheels.clear();
+    mockKeys.clear();
+  }
 
   void _syncCursorLockFromState({bool forceUnlock = false}) {
     final session = _state.session;
@@ -525,12 +543,14 @@ class YqFfiBridge extends ChangeNotifier {
     required bool authPrompt,
     required bool authDual,
     required int refreshMode,
+    bool? allowTerminal,
   }) => dispatch({
     'op': 'save_security',
     'authCode': authCode,
     'authPrompt': authPrompt,
     'authDual': authDual,
     'refreshMode': refreshMode,
+    'allowTerminal': ?allowTerminal,
   });
 
   String? generatePassword() {
@@ -556,11 +576,61 @@ class YqFfiBridge extends ChangeNotifier {
     required String target,
     required String code,
     required String permission,
+    bool headlessTerminal = false,
   }) => dispatch({
     'op': 'connect',
     'target': target,
     'code': code,
     'permission': permission,
+    'headlessTerminal': headlessTerminal,
+  });
+
+  YqCommandResult setVideoPaused(bool paused) =>
+      dispatch({'op': 'set_video_paused', 'paused': paused});
+
+  YqCommandResult setTouchMode(YqTouchMode mode) =>
+      dispatch({'op': 'set_touch_mode', 'mode': mode.wireValue});
+
+  YqCommandResult setMacKeySwap(bool enabled) =>
+      dispatch({'op': 'set_mac_key_swap', 'enabled': enabled});
+
+  YqCommandResult terminalOpen({int cols = 120, int rows = 36}) =>
+      dispatch({'op': 'terminal_open', 'cols': cols, 'rows': rows});
+
+  YqCommandResult terminalInput(String data) =>
+      dispatch({'op': 'terminal_input', 'data': data});
+
+  YqCommandResult terminalClear() => dispatch({'op': 'terminal_clear'});
+
+  YqCommandResult terminalClose() => dispatch({'op': 'terminal_close'});
+
+  YqCommandResult wolBind({
+    required String id,
+    required String name,
+    required String mac,
+    String broadcast = '',
+  }) => dispatch({
+    'op': 'wol_bind',
+    'id': id,
+    'name': name,
+    'mac': mac,
+    'broadcast': broadcast,
+  });
+
+  YqCommandResult wolUnbind(String id) =>
+      dispatch({'op': 'wol_unbind', 'id': id});
+
+  YqCommandResult wolWake({
+    String id = '',
+    String mac = '',
+    String broadcast = '',
+    bool viaActiveSession = false,
+  }) => dispatch({
+    'op': 'wol_wake',
+    'id': id,
+    'mac': mac,
+    'broadcast': broadcast,
+    'viaActiveSession': viaActiveSession,
   });
 
   YqCommandResult disconnectSession() {
@@ -648,7 +718,11 @@ class YqFfiBridge extends ChangeNotifier {
   void sendMouseMove(double nx, double ny) {
     final clampedX = nx.clamp(0.0, 1.0);
     final clampedY = ny.clamp(0.0, 1.0);
-    _native?.mouseMove(clampedX, clampedY);
+    if (_native != null) {
+      _native.mouseMove(clampedX, clampedY);
+    } else {
+      mockMouseMoves.add((nx: clampedX, ny: clampedY));
+    }
   }
 
   void sendMouseRel(int dx, int dy) {
@@ -658,17 +732,52 @@ class YqFfiBridge extends ChangeNotifier {
   void sendMouseButton(int button, bool down, double nx, double ny) {
     final clampedX = nx.clamp(0.0, 1.0);
     final clampedY = ny.clamp(0.0, 1.0);
-    _native?.mouseButton(button, down, clampedX, clampedY);
+    if (_native != null) {
+      _native.mouseButton(button, down, clampedX, clampedY);
+    } else {
+      mockMouseButtons.add((
+        button: button,
+        down: down,
+        nx: clampedX,
+        ny: clampedY,
+      ));
+    }
   }
 
   void sendWheel(int dx120, int dy120, double nx, double ny) {
     final clampedX = nx.clamp(0.0, 1.0);
     final clampedY = ny.clamp(0.0, 1.0);
-    _native?.wheel(dx120, dy120, clampedX, clampedY);
+    if (_native != null) {
+      _native.wheel(dx120, dy120, clampedX, clampedY);
+    } else {
+      mockWheels.add((dx120: dx120, dy120: dy120, nx: clampedX, ny: clampedY));
+    }
   }
 
   void sendKey(int scancode, bool extended, bool down) {
-    _native?.key(scancode, extended, down);
+    if (_native != null) {
+      // Native yq_ffi_input_key applies macKeySwap on the Rust input layer.
+      _native.key(scancode, extended, down);
+    } else {
+      var code = scancode;
+      var ext = extended;
+      if (_state.session.macKeySwap) {
+        if (code == 0x1D && !ext) {
+          code = 0x5B;
+          ext = true;
+        } else if (code == 0x1D && ext) {
+          code = 0x5C;
+          ext = true;
+        } else if (code == 0x5B && ext) {
+          code = 0x1D;
+          ext = false;
+        } else if (code == 0x5C && ext) {
+          code = 0x1D;
+          ext = true;
+        }
+      }
+      mockKeys.add((scancode: code, extended: ext, down: down));
+    }
   }
 
   void releaseAllInput() {
@@ -744,6 +853,8 @@ class YqFfiBridge extends ChangeNotifier {
           platform: 'Linux',
           online: false,
           controlled: false,
+          mac: 'AA:BB:CC:DD:EE:01',
+          broadcast: '255.255.255.255',
         ),
       ],
       recentDevices: [
@@ -753,6 +864,15 @@ class YqFfiBridge extends ChangeNotifier {
           name: '设计部渲染主机',
           platform: 'Windows',
           online: true,
+        ),
+      ],
+      wolTargets: [
+        YqWolTarget(
+          id: '738491205',
+          name: 'CI 构建节点 Ubuntu',
+          mac: 'AA:BB:CC:DD:EE:01',
+          broadcast: '255.255.255.255',
+          online: false,
         ),
       ],
     );
@@ -883,6 +1003,9 @@ class YqFfiBridge extends ChangeNotifier {
         final refreshMode = (cmd['refreshMode'] is num)
             ? (cmd['refreshMode'] as num).toInt().clamp(0, 2)
             : 0;
+        final allowTerminal = cmd.containsKey('allowTerminal')
+            ? cmd['allowTerminal'] == true
+            : _state.security.allowTerminal;
         final summary = authDual
             ? '验证码 + 弹窗双重验证'
             : (authCode && authPrompt)
@@ -897,6 +1020,7 @@ class YqFfiBridge extends ChangeNotifier {
             authPrompt: authPrompt,
             authDual: authDual,
             refreshMode: refreshMode,
+            allowTerminal: allowTerminal,
           ),
         );
         return const YqCommandResult(ok: true, message: '安全策略已更新');
@@ -939,17 +1063,37 @@ class YqFfiBridge extends ChangeNotifier {
       case 'connect':
         final target = (cmd['target'] ?? '').toString().trim();
         final permission = (cmd['permission'] ?? 'control').toString();
+        final headlessTerminal = cmd['headlessTerminal'] == true;
         if (target.isEmpty) {
           _state = _state.copyWith(assistHint: '请输入伙伴设备 ID 或分享票据');
           return const YqCommandResult(ok: false, message: '目标不能为空');
         }
         final isReadOnly = permission == 'view';
+        final terminalState = headlessTerminal
+            ? (isReadOnly
+                  ? const YqTerminalState(
+                      phase: YqTerminalPhase.error,
+                      error: '只读观摩模式不允许打开远程终端',
+                    )
+                  : (!_state.security.allowTerminal
+                        ? const YqTerminalState(
+                            phase: YqTerminalPhase.error,
+                            error: '被控端已在安全设置中关闭远程终端权限',
+                          )
+                        : const YqTerminalState(
+                            phase: YqTerminalPhase.open,
+                            termId: 1,
+                            shell: 'PowerShell',
+                            output: 'YQdesk 加密远程终端已连接 (PowerShell UTF-8)\nPS C:\\Users\\Remote> ',
+                            outputSeq: 1,
+                          )))
+            : const YqTerminalState();
         _state = _state.copyWith(
           assistHint: '',
           session: YqSessionState(
             phase: YqSessionPhase.connected,
             peerLabel: target,
-            notice: '离线演示会话',
+            notice: headlessTerminal ? '已进入轻量免桌面终端模式' : '离线演示会话',
             readOnly: isReadOnly,
             signal: YqSignalLevel.good,
             sessionTime: '00:01',
@@ -966,6 +1110,11 @@ class YqFfiBridge extends ChangeNotifier {
             privacyMode: false,
             privacySupported: !isReadOnly,
             fileSupported: !isReadOnly,
+            headlessTerminal: headlessTerminal,
+            touchMode: YqTouchMode.pointer,
+            macKeySwap: false,
+            terminalSupported: !isReadOnly,
+            terminal: terminalState,
             fileTransfer: const YqFileTransferState(
               receiveDir: r'C:\Users\Demo\Downloads\YQdesk',
               localPath: r'C:\Users\Demo\Desktop',
@@ -1110,6 +1259,231 @@ class YqFfiBridge extends ChangeNotifier {
           session: _state.session.copyWith(clipboardOn: cmd['enabled'] == true),
         );
         return const YqCommandResult(ok: true);
+
+      case 'set_video_paused':
+        final paused = cmd['paused'] == true;
+        _state = _state.copyWith(
+          session: _state.session.copyWith(
+            headlessTerminal: paused,
+            notice: paused ? '已暂停视频流（免桌面终端）' : '已开启远程桌面视频流',
+          ),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'set_touch_mode':
+        final mode = YqTouchMode.fromWire(cmd['mode']);
+        _state = _state.copyWith(
+          session: _state.session.copyWith(touchMode: mode),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'set_mac_key_swap':
+        final enabled = cmd['enabled'] == true;
+        _state = _state.copyWith(
+          session: _state.session.copyWith(macKeySwap: enabled),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'terminal_open':
+        if (_state.session.readOnly) {
+          _state = _state.copyWith(
+            session: _state.session.copyWith(
+              terminal: _state.session.terminal.copyWith(
+                phase: YqTerminalPhase.error,
+                error: '只读观摩模式不允许打开远程终端',
+              ),
+            ),
+          );
+          return const YqCommandResult(ok: false, message: '只读观摩模式不允许打开远程终端');
+        }
+        if (!_state.security.allowTerminal) {
+          _state = _state.copyWith(
+            session: _state.session.copyWith(
+              terminal: _state.session.terminal.copyWith(
+                phase: YqTerminalPhase.error,
+                error: '被控端已在安全设置中关闭远程终端权限',
+              ),
+            ),
+          );
+          return const YqCommandResult(
+            ok: false,
+            message: '被控端已在安全设置中关闭远程终端权限',
+          );
+        }
+        final prevTerm = _state.session.terminal;
+        _state = _state.copyWith(
+          session: _state.session.copyWith(
+            terminalSupported: true,
+            terminal: YqTerminalState(
+              phase: YqTerminalPhase.open,
+              termId: prevTerm.termId + 1,
+              shell: 'PowerShell',
+              output:
+                  'YQdesk 加密远程终端已连接 (PowerShell UTF-8)\nPS C:\\Users\\Remote> ',
+              outputSeq: prevTerm.outputSeq + 1,
+              exitCode: 0,
+              error: '',
+            ),
+          ),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'terminal_input':
+        final data = (cmd['data'] ?? '').toString();
+        final term = _state.session.terminal;
+        if (term.phase != YqTerminalPhase.open) {
+          return const YqCommandResult(ok: false, message: '终端未处于打开状态');
+        }
+        if (data == '\x03') {
+          _state = _state.copyWith(
+            session: _state.session.copyWith(
+              terminal: term.copyWith(
+                output: '${term.output}^C\nPS C:\\Users\\Remote> ',
+                outputSeq: term.outputSeq + 1,
+              ),
+            ),
+          );
+          return const YqCommandResult(ok: true);
+        }
+        final trimmed = data.trim();
+        if (trimmed == 'exit') {
+          _state = _state.copyWith(
+            session: _state.session.copyWith(
+              terminal: term.copyWith(
+                phase: YqTerminalPhase.exited,
+                exitCode: 0,
+                output: '${term.output}exit\n[进程已退出，退出码 0]\n',
+                outputSeq: term.outputSeq + 1,
+              ),
+            ),
+          );
+          return const YqCommandResult(ok: true);
+        }
+        final reply = trimmed.isEmpty
+            ? '\nPS C:\\Users\\Remote> '
+            : '$trimmed\n[mock] executed: $trimmed\nPS C:\\Users\\Remote> ';
+        _state = _state.copyWith(
+          session: _state.session.copyWith(
+            terminal: term.copyWith(
+              output: '${term.output}$reply',
+              outputSeq: term.outputSeq + 1,
+            ),
+          ),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'terminal_clear':
+        final term = _state.session.terminal;
+        _state = _state.copyWith(
+          session: _state.session.copyWith(
+            terminal: term.copyWith(output: '', outputSeq: term.outputSeq + 1),
+          ),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'terminal_close':
+        _state = _state.copyWith(
+          session: _state.session.copyWith(
+            terminal: _state.session.terminal.copyWith(
+              phase: YqTerminalPhase.closed,
+            ),
+          ),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'wol_bind':
+        final id = (cmd['id'] ?? '').toString().trim();
+        final name = (cmd['name'] ?? '').toString().trim();
+        final rawMac = (cmd['mac'] ?? '').toString().trim();
+        final broadcast = (cmd['broadcast'] ?? '').toString().trim();
+        final normalizedMac = _normalizeMac(rawMac);
+        if (id.isEmpty || normalizedMac == null) {
+          return const YqCommandResult(
+            ok: false,
+            message: 'MAC 地址格式无效，请输入如 AA:BB:CC:DD:EE:FF',
+          );
+        }
+        final updatedDevices = _state.devices
+            .map(
+              (d) => d.id == id
+                  ? d.copyWith(mac: normalizedMac, broadcast: broadcast)
+                  : d,
+            )
+            .toList(growable: false);
+        final updatedRecent = _state.recentDevices
+            .map(
+              (d) => d.id == id
+                  ? d.copyWith(mac: normalizedMac, broadcast: broadcast)
+                  : d,
+            )
+            .toList(growable: false);
+        final matchingDev = updatedDevices.where((d) => d.id == id).firstOrNull;
+        final target = YqWolTarget(
+          id: id,
+          name: name.isNotEmpty ? name : (matchingDev?.name ?? id),
+          mac: normalizedMac,
+          broadcast: broadcast,
+          online: matchingDev?.online ?? false,
+        );
+        final nextTargets = [
+          ..._state.wolTargets.where((t) => t.id != id),
+          target,
+        ];
+        _state = _state.copyWith(
+          devices: updatedDevices,
+          recentDevices: updatedRecent,
+          wolTargets: nextTargets,
+        );
+        return YqCommandResult(ok: true, message: '已绑定 MAC：$normalizedMac');
+
+      case 'wol_unbind':
+        final id = (cmd['id'] ?? '').toString().trim();
+        final updatedDevices = _state.devices
+            .map((d) => d.id == id ? d.copyWith(mac: '', broadcast: '') : d)
+            .toList(growable: false);
+        final updatedRecent = _state.recentDevices
+            .map((d) => d.id == id ? d.copyWith(mac: '', broadcast: '') : d)
+            .toList(growable: false);
+        final nextTargets = _state.wolTargets
+            .where((t) => t.id != id)
+            .toList(growable: false);
+        _state = _state.copyWith(
+          devices: updatedDevices,
+          recentDevices: updatedRecent,
+          wolTargets: nextTargets,
+        );
+        return const YqCommandResult(ok: true, message: '已解除 MAC 绑定');
+
+      case 'wol_wake':
+        final id = (cmd['id'] ?? '').toString().trim();
+        var rawMac = (cmd['mac'] ?? '').toString().trim();
+        final viaSession = cmd['viaActiveSession'] == true;
+        if (rawMac.isEmpty && id.isNotEmpty) {
+          final found =
+              _state.wolTargets.where((t) => t.id == id).firstOrNull?.mac ??
+              _state.devices.where((d) => d.id == id).firstOrNull?.mac ??
+              '';
+          rawMac = found;
+        }
+        final normalizedMac = _normalizeMac(rawMac);
+        if (normalizedMac == null) {
+          return const YqCommandResult(
+            ok: false,
+            message: 'MAC 地址格式无效，无法发送 WOL 魔术包',
+          );
+        }
+        if (viaSession && !_state.session.isActive) {
+          return const YqCommandResult(
+            ok: false,
+            message: '当前没有活跃远控会话，无法代发唤醒包',
+          );
+        }
+        return YqCommandResult(
+          ok: true,
+          message: viaSession
+              ? '已通过当前远控会话节点代发 WOL 魔术包（$normalizedMac）'
+              : '已向局域网广播 WOL 魔术包（$normalizedMac）',
+        );
 
       case 'file_browse_local':
         final path = (cmd['path'] ?? '').toString();
@@ -1358,6 +1732,17 @@ class YqFfiBridge extends ChangeNotifier {
     if (idx <= 0) return trimmed;
     final parent = trimmed.substring(0, idx);
     return parent.endsWith(':') ? '$parent\\' : parent;
+  }
+
+  static String? _normalizeMac(String raw) {
+    final cleaned = raw.replaceAll(RegExp(r'[:\-\.\s]'), '').toUpperCase();
+    if (!RegExp(r'^[0-9A-F]{12}$').hasMatch(cleaned)) {
+      return null;
+    }
+    return List.generate(
+      6,
+      (i) => cleaned.substring(i * 2, i * 2 + 2),
+    ).join(':');
   }
 
   static String _randomCode(int length) {

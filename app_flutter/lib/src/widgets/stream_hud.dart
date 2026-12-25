@@ -13,10 +13,17 @@ class YqStreamHud extends StatefulWidget {
     required this.session,
     required this.isFullscreen,
     required this.isFileDrawerOpen,
+    this.isTerminalDrawerOpen = false,
+    this.isKeybarOpen = false,
     required this.onSelectDisplay,
     required this.onSelectQualityTier,
     required this.onTogglePrivacyMode,
     required this.onToggleFileDrawer,
+    this.onToggleTerminalDrawer,
+    this.onToggleTouchMode,
+    this.onToggleVirtualKeybar,
+    this.onToggleMacKeySwap,
+    this.onOpenWolModal,
     required this.onToggleAudio,
     required this.onToggleRemoteMute,
     required this.onToggleRelativeMouse,
@@ -31,10 +38,17 @@ class YqStreamHud extends StatefulWidget {
   final YqSessionState session;
   final bool isFullscreen;
   final bool isFileDrawerOpen;
+  final bool isTerminalDrawerOpen;
+  final bool isKeybarOpen;
   final ValueChanged<Object> onSelectDisplay;
   final ValueChanged<YqQualityTier> onSelectQualityTier;
   final ValueChanged<bool> onTogglePrivacyMode;
   final VoidCallback onToggleFileDrawer;
+  final VoidCallback? onToggleTerminalDrawer;
+  final ValueChanged<YqTouchMode>? onToggleTouchMode;
+  final VoidCallback? onToggleVirtualKeybar;
+  final ValueChanged<bool>? onToggleMacKeySwap;
+  final VoidCallback? onOpenWolModal;
   final ValueChanged<bool> onToggleAudio;
   final ValueChanged<bool> onToggleRemoteMute;
   final ValueChanged<bool> onToggleRelativeMouse;
@@ -207,7 +221,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
 
           final maxAllowedW = math.max(0.0, viewport.width - _edgeMargin * 2);
           final panelW = math.min(540.0, maxAllowedW);
-          final basePanelH = panelW < 420.0 ? 410.0 : 308.0;
+          final basePanelH = panelW < 420.0 ? 550.0 : 440.0;
           final estimatedPanelH =
               basePanelH +
               (_showTextBar ? 56.0 : 0.0) +
@@ -872,11 +886,81 @@ class _YqStreamHudState extends State<YqStreamHud> {
             ? null
             : () => setState(() => _showShortcutsBar = !_showShortcutsBar),
       ),
+      _ActionTile(
+        key: const Key('hud_action_terminal'),
+        icon: Icons.terminal_rounded,
+        label: '远程终端',
+        active: widget.isTerminalDrawerOpen,
+        activeAccent: const Color(0xFF38BDF8),
+        tooltip: session.readOnly
+            ? '仅观看模式下不可打开远程终端'
+            : (!session.terminalSupported ? '远端设备暂不支持远程终端' : '呼出加密远程终端侧滑抽屉'),
+        onTap:
+            (session.readOnly ||
+                !session.terminalSupported ||
+                widget.onToggleTerminalDrawer == null)
+            ? null
+            : widget.onToggleTerminalDrawer,
+      ),
+      _ActionTile(
+        key: const Key('hud_action_touch_mode'),
+        icon: session.touchMode == YqTouchMode.pointer
+            ? Icons.mouse_rounded
+            : Icons.touch_app_rounded,
+        label: session.touchMode == YqTouchMode.pointer ? '触控: 指针' : '触控: 直点',
+        active: session.touchMode == YqTouchMode.direct,
+        activeAccent: const Color(0xFF10B981),
+        tooltip: '在指针虚拟触控板与触屏直点缩放模式之间秒切',
+        onTap: widget.onToggleTouchMode == null
+            ? null
+            : () => widget.onToggleTouchMode!(
+                session.touchMode == YqTouchMode.pointer
+                    ? YqTouchMode.direct
+                    : YqTouchMode.pointer,
+              ),
+      ),
+      _ActionTile(
+        key: const Key('hud_action_virtual_keybar'),
+        icon: Icons.keyboard_alt_outlined,
+        label: '虚拟按键',
+        active: widget.isKeybarOpen,
+        activeAccent: const Color(0xFF60A5FA),
+        tooltip: session.readOnly ? '仅观看模式下不可使用虚拟按键条' : '展开/收起底部悬浮修饰键与功能键条',
+        onTap: (session.readOnly || widget.onToggleVirtualKeybar == null)
+            ? null
+            : widget.onToggleVirtualKeybar,
+      ),
+      _ActionTile(
+        key: const Key('hud_action_mac_swap'),
+        icon: Icons.swap_horiz_rounded,
+        label: 'Mac 键位',
+        active: session.macKeySwap,
+        activeAccent: const Color(0xFF8B5CF6),
+        tooltip: session.readOnly
+            ? '仅观看模式下不可切换键位映射'
+            : '跨系统键位映射：互换 Ctrl 与 Win/Cmd',
+        onTap: (session.readOnly || widget.onToggleMacKeySwap == null)
+            ? null
+            : () => widget.onToggleMacKeySwap!(!session.macKeySwap),
+      ),
+      _ActionTile(
+        key: const Key('hud_action_wol'),
+        icon: Icons.power_settings_new_rounded,
+        label: '远程唤醒',
+        active: false,
+        activeAccent: const Color(0xFF10B981),
+        tooltip: session.readOnly
+            ? '仅观看模式下不可通过远端节点代发唤醒包'
+            : '借由当前活跃远控会话节点代发局域网 WOL 魔术包',
+        onTap: (session.readOnly || widget.onOpenWolModal == null)
+            ? null
+            : widget.onOpenWolModal,
+      ),
     ];
 
     return LayoutBuilder(
       builder: (context, c) {
-        final cols = c.maxWidth >= 380 ? 4 : 2;
+        final cols = c.maxWidth >= 380 ? 4 : 3;
         final spacing = 8.0;
         final tileW = (c.maxWidth - spacing * (cols - 1)) / cols;
         return Wrap(
