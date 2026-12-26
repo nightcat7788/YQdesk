@@ -11,13 +11,13 @@ app_flutter/
 ├── lib/
 │   ├── main.dart                         # 应用入口与窗口生命周期挂载
 │   └── src/
-│       ├── bridge/yq_ffi_bridge.dart     # dart:ffi 动态库绑定、状态轮询、refreshLan 探测、headlessFiles 建连、setDeviceTags 标签管理、富剪贴板同步、虚拟屏/VDD 控制与无 DLL Mock 模式
+│       ├── bridge/yq_ffi_bridge.dart     # dart:ffi 动态库绑定、状态轮询、refreshLan 探测、headlessFiles 建连、setDeviceTags 标签管理、富剪贴板同步、虚拟屏/VDD 控制、15 分钟限时分享与无 DLL Mock 模式
 │       ├── input/scancode_map.dart       # Flutter PhysicalKeyboardKey -> PC AT Set-1 硬件扫描码映射
-│       ├── models/yq_state.dart          # 不可变状态模型（设备、彩色标签与硬件健康摘要、局域网设备、安全、会话遥测、headlessFiles、光标形态、画质、虚拟显示器与 VDD 驱动状态、隐私屏、文件传输、富剪贴板同步）
+│       ├── models/yq_state.dart          # 不可变状态模型（设备、彩色标签与硬件健康摘要、局域网设备、安全、会话遥测、headlessFiles、光标形态、画质、虚拟显示器与 VDD 驱动状态、限时网页分享、隐私屏、文件传输、富剪贴板同步）
 │       ├── theme/yq_theme.dart           # 高对比浅色/深色双主题 Token、中文字体回退栈与等宽样式助手
 │       ├── screens/
 │       │   ├── home_shell.dart           # 响应式主框架（桌面侧边栏/移动端底栏 + 一键三态主题切换）
-│       │   ├── assist_screen.dart        # 远程协助页（宽屏双主卡等高对齐、智能粘贴拆分、四态局域网发现与最近连接网格）
+│       │   ├── assist_screen.dart        # 远程协助页（宽屏双主卡等高对齐、智能粘贴拆分、15 分钟限时只读网页分享生成/复制/撤回胶囊、四态局域网发现与最近连接网格）
 │       │   ├── devices_screen.dart       # 我的设备页（全量在线/离线设备墙、局域网与动态彩色标签筛选、硬件健康摘要、双高频按钮 +「⋯」更多菜单）
 │       │   ├── settings_screen.dart      # 二级设置页（本机信息含硬件健康状态 / 常规含虚拟显示器驱动检测与安装引导 / 安全未保存提示 / 网络注册反馈 / 关于）
 │       │   └── stream_screen.dart        # 远控串流画布（零拷贝 Texture、免画面后台文件双栏工作台、自适应虚拟屏/扩展副屏联动、原生中文 IME、键鼠捕获、远端锁鼠提示、拖拽挂载剪贴板与顶部四态同步胶囊）
@@ -39,7 +39,8 @@ app_flutter/
     ├── phase1_cursor_input_test.dart     # 0ms 14 态硬件光标映射、黑边防误触与拖出释放防卡键、WM_INPUT 去重/回退及退出解锁测试
     ├── phase2a_headless_files_test.dart  # 免开画面后台文件双栏工作台、无缝切回桌面、文件夹一键收发及 360x800 窄屏零溢出测试
     ├── phase2b_device_tags_health_test.dart # 设备彩色标签预设/自定义编辑、动态标签筛选栏、硬件健康摘要及 360x800 窄屏零溢出测试
-    └── phase3_virtual_display_test.dart  # 自适应虚拟屏/扩展副屏三态切换、物理像素偶数钳制、未装驱动优雅回退、常规页驱动检测引导及 360x800 窄屏零溢出测试
+    ├── phase3_virtual_display_test.dart  # 自适应虚拟屏/扩展副屏三态切换、物理像素偶数钳制、未装驱动优雅回退、常规页驱动检测引导及 360x800 窄屏零溢出测试
+    └── phase4_share_link_test.dart       # 15 分钟限时只读屏幕分享状态模型、AssistScreen 生成/复制/撤回交互、禁用/错误态及 360x800 窄屏零溢出测试
 ```
 
 ---
@@ -124,6 +125,23 @@ app_flutter/
   - **无屏 `1920x1080@60` 自动保底**：被控端建连枚举物理显示器发现 `0` 块活跃输出（无物理屏服务器、拔出显卡欺骗器或笔记本合盖）且检测到本机已安装 VDD 驱动时，自动激活 `1920x1080@60` 保底虚拟屏（与 `Welcome` 协商初始尺寸严格一致）以保障硬件抓屏与视频编码正常工作；
   - **原子落盘与全路径自愈**：任何修改虚拟屏分辨率或多屏拓扑前，均先以 `.tmp + sync_all + rename` 原子落盘 `<data_dir>/display_recovery.json` 记录原始显示快照；切回 `off`、会话断开（`SessionVirtualDisplayGuard`）或进程退出（RAII `Drop`）时立即恢复原始显示配置并清理恢复文件，且 `yq_ffi_init` 与 `yq-service --agent` 服务代理启动时自动执行 `recover_stale_display` 完成崩溃/断电自愈。
 - **本机虚拟屏驱动只读检测与一键安装引导（`SettingsScreen > 常规`）**：`detect_vdd_driver()` 只读扫描 `EnumDisplayDevicesW`、`C:\VirtualDisplayDriver` 及 `HKLM\SYSTEM\CurrentControlSet\Enum\ROOT` PnP 注册表特征，识别主流 Windows 虚拟显示器驱动（`MttVDD` / `VirtualDisplayDriver` / `IddSampleDriver` / `usbmmidd` / `Parsec\VDA`）并同步至 `AppStateSnapshot.vdd`（`YqVddState`）；「设置 › 常规」新增「虚拟显示器与无屏远控」卡片（`Key('settings_vdd_card')`），展示驱动就绪/未安装徽标与场景说明，提供「重新检测」（`Key('vdd_refresh_btn')`，`vdd_refresh`）与未安装时的「安装驱动」（`Key('vdd_install_btn')`，`vdd_install`：通过 `VDD_INSTALL_BUSY` 防重入并以 `symlink_metadata` 拒绝重解析点，检测到程序目录 `drivers\vdd\*.inf` 时经 UAC 调用 `pnputil.exe` 安装，未内置 `.inf` 时给出清晰开源 MttVDD 安装指引）。
+
+---
+
+## 免安装 `WebCodecs` 浏览器远控工作台、15 分钟限时只读分享与公网安全防线
+
+在自建 `yq-server` 单二进制内直接内嵌零客户端浏览器 `WebCodecs` 远控与轻量终端工作台，打通 `AssistScreen` 一键生成可随时撤回的 15 分钟只读屏幕分享链接（`/s/<share_token>`），并全面收口公网多租户安全防线：
+
+- **`yq-server` 免安装 `WebCodecs` 浏览器远控工作台（`GET /`）**：
+  - **单二进制零构建依赖前端（`crates/yq-server/src/web/index.html`）**：支持账号登录拉取名下在线/离线设备墙、输入 9 位设备 ID + 验证码直连及内嵌轻量加密终端；前端采用浏览器原生 `WebCodecs` `VideoDecoder` 硬解 H.264 渲染至 `<canvas>`（非安全上下文自动展示清晰的 HTTPS / `localhost` 访问指引），配合 0ms CSS 硬件光标形态同步与 `requestAnimationFrame` 鼠标移动节流合并；HTML 响应附带 `CSP` / `X-Frame-Options: DENY` / `nosniff` / `no-store`，全篇采用 `createElement` + `textContent` 零 `innerHTML` 彻底阻断设备名与终端输出 XSS。
+  - **有界鉴权 QUIC-to-Web 网关（`crates/yq-server/src/web_portal.rs`）**：服务端托管临时 `iroh::Endpoint` + `ControllerSession`（全局 `Semaphore(32)` 并发会话上限、`45s` 空闲超时自动回收、每订阅者 `mpsc(32)` 有界队列背压丢 P 帧自动重请求关键帧）；`/api/v1/web/sessions/{sid}/{stream,action,ping,close}` 全路径强制校验 32 字节随机 `Bearer` 会话密钥（SHA-256 摘要常量时间比对，防止跨 `sid` 越权窥屏），经二进制分块流实时下推 H.264 视频帧、光标状态、分辨率变更与终端输出。
+- **15 分钟限时只读屏幕分享链接（`/s/<share_token>` 与 `AssistScreen` 一键生成/复制/撤回）**：
+  - **纯内存有界 `ShareRegistry`、`VIEW` 硬隔离与即时吊销（`crates/yq-server/src/share_api.rs`, `crates/yq-ffi/src/share_host.rs`）**：被控端经 Ed25519 `Signed` 签名请求 `POST /api/v1/share`（FFI `{"op": "share_create", "ttlSecs": 900}`，默认 `900s` = 15 分钟、上限 `3600s`）创建 24 字节随机 `share_token`（纯内存 `ShareRegistry` 上限 `4,096` 条，一次性 `temp_code` 手动 `Debug` 脱敏且**绝不落盘 SQLite**），返回 `<server_url>/s/<share_token>`；访客浏览器打开 `GET /s/<share_token>` 免安装免登录直看实时画面、`仅观看演示` 徽标与 `MM:SS` 倒计时，网关底层硬传 `permission::VIEW` 且不建立输入通道（`input = None`），`/action` 接口对分享/只读会话前置硬拒 `403 Forbidden`；被控端点击撤回（`POST /api/v1/share/revoke`，校验 `owner_device_id` 防跨设备越权撤回，FFI `{"op": "share_revoke"}`）、关闭“允许远程协助”、客户端退出或 TTL 到期时，立即经 `watch` 广播踢断全部在途访客流。
+  - **`AssistScreen` 本机限时网页分享交互**：本机被控卡片底部原位嵌入限时免安装网页分享区（映射 `YqState.share` / `YqShareLinkState`）：未激活时展示说明微字与「分享观看链接」按钮（`Key('assist_share_create_btn')`，`!allowRemote || share.busy` 自动禁用，未配置目录服务器时精确提示 `"请先在设置 › 网络配置目录服务器地址"`）；生效中渲染高亮胶囊卡片（`Key('assist_share_active_card')`），展示 `仅观看 · 剩余 X 分钟` 徽标、单行省略号 `shareUrl`、「复制链接」（`Key('assist_share_copy_btn')`，写入系统剪贴板并轻提示）与警示「撤回」（`Key('assist_share_revoke_btn')`），保持宽屏双主卡严格等高对齐与 `360x800` 窄屏零溢出。
+- **公网多租户安全防线收口（环回保护 / 流式帧上限 / IPv6 `/64` 限流与中继准入）**：
+  - **端口转发默认环回保护与断连零泄漏（`crates/yq-core/src/tunnel/port_forward.rs`）**：被控端默认经 `tokio::net::lookup_host` 解析目标地址并强制校验候选地址非空且**全部** `SocketAddr::ip().is_loopback()`，随后直连已校验 `SocketAddr` 切片（彻底阻断 `169.254.169.254` 云元数据、内网网段探测与 DNS 重绑定 TOCTOU SSRF；保留显式策略入口 `run_controlled_port_forward_with_policy`），且活跃双向隧道绑定 `stop_rx.changed()` + `session.wait_closed()` 确保会话关闭立即断流零泄漏。
+  - **视频帧与 `YUV 4:4:4` 流式有界内存保护（`protocol/frame.rs`, `media/{recv,yuv444}.rs`）**：多层联动拦截 `payload_len > 16 MiB`（`MAX_VIDEO_FRAME_BYTES`）与越界宽高（`1..=8192`），接收端以 `64 KiB`（`VIDEO_PAYLOAD_STREAM_INIT_CAP`）起步流式按块扩容杜绝 16B 伪造帧头触发一次性百兆内存预分配；`yuv444.rs` 在分配帧缓冲前校验最小字节数并以 `validate_dirty_rect` + `seen_tiles` 拦截越界与重复脏块。
+  - **IPv6 `/64` 前缀归一化限流与可选中继准入（`crates/yq-server/src/{auth,api,relay,main}.rs`）**：`RateLimitKey` 将 IPv4 按 `/32`、IPv4-mapped IPv6 还原 IPv4、原生 IPv6 按 `/64` 前缀归一化并施加 `<= 8,192` 条容量淘汰防 OOM，统一覆盖 `WrongCodeLimiter` 与 `/api/v1/lookup/{id}`、`/api/v1/devices/{id}` 每源限流；`yq-server` CLI 新增 `--restrict-relay`，开启后通过 `RestrictedRelayAccess` + RAII `EphemeralRelayKeyGuard` 仅放行已注册设备与活跃本机 Web 网关临时公钥接入内嵌中继。
 
 ---
 
