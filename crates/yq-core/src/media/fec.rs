@@ -109,8 +109,12 @@ pub struct RatioController {
 
 /// One rung of quiet time costs this many nanoseconds.
 const QUIET_NS: u64 = 10_000_000_000;
-/// Wait between upward steps so a brief hole burst cannot slam straight to 1/4.
+/// Wait between upward steps on upper rungs so a brief hole burst cannot slam straight to 1/4.
 const CLIMB_COOLDOWN_NS: u64 = 2_000_000_000;
+/// Accelerated cooldown from the first rung (`1/32` → `1/16`) during a multi-frame burst loss.
+const FIRST_BURST_COOLDOWN_NS: u64 = 250_000_000;
+/// Minimum holed frames in one report step classified as a sudden burst loss.
+const BURST_HOLE_FRAMES: u64 = 3;
 /// A hole only climbs the ladder while the backlog is this low or lower.
 const LOW_BACKLOG_FRAMES: u64 = 2;
 
@@ -131,9 +135,21 @@ impl RatioController {
         }
         if r.late_holed_delta > 0 {
             self.quiet_since_ns = Some(r.now_ns);
-            let cooled = self
-                .last_climb_ns
-                .is_none_or(|t| r.now_ns.saturating_sub(t) >= CLIMB_COOLDOWN_NS);
+            // Climbing out of `ZERO` never waits for cooldown; from the first
+            // rung (`1/32`), a multi-frame burst (`>= BURST_HOLE_FRAMES`) uses
+            // a short 250 ms cooldown to reach `1/16` quickly, while upper
+            // rungs keep the 2 s anti-oscillation guard.
+            let required_cooldown = if self.ratio == FecRatio::ZERO {
+                0
+            } else if self.ratio == FecRatio(1) && r.late_holed_delta >= BURST_HOLE_FRAMES {
+                FIRST_BURST_COOLDOWN_NS
+            } else {
+                CLIMB_COOLDOWN_NS
+            };
+            let cooled = required_cooldown == 0
+                || self
+                    .last_climb_ns
+                    .is_none_or(|t| r.now_ns.saturating_sub(t) >= required_cooldown);
             if r.backlog_frames <= LOW_BACKLOG_FRAMES && cooled {
                 let next = self.ratio.up();
                 if next != self.ratio {
@@ -147,6 +163,9 @@ impl RatioController {
             && r.now_ns.saturating_sub(quiet_since) >= QUIET_NS
         {
             self.ratio = self.ratio.down();
+            if self.ratio == FecRatio::ZERO {
+                self.last_climb_ns = None;
+            }
             // One rung per ten quiet seconds.
             self.quiet_since_ns = Some(r.now_ns);
         }
@@ -311,6 +330,45 @@ mod tests {
             c.step(&report(t0 + 2_000_000_000, 1, 0, 0, true)),
             FecRatio(2)
         );
+    }
+
+    #[test]
+    fn burst_loss_climbs_fast_from_zero_and_first_rung_while_upper_rungs_keep_cooldown() {
+        let mut c = RatioController::new();
+        let t0 = 1_000_000_000_000;
+        // First climb out of ZERO is immediate.
+        assert_eq!(c.step(&report(t0, 4, 0, 1, true)), FecRatio(1));
+        // Still inside 250 ms burst cooldown on rung 1: holds at 1.
+        assert_eq!(
+            c.step(&report(t0 + 200_000_000, 4, 0, 1, true)),
+            FecRatio(1)
+        );
+        // At 250 ms, sustained burst (>= 3 holed frames) steps 1 -> 2 without
+        // waiting for the full 2 s cooldown.
+        assert_eq!(
+            c.step(&report(t0 + 250_000_000, 4, 0, 1, true)),
+            FecRatio(2)
+        );
+        // On rung 2 and above, even a heavy burst must wait the full 2 s
+        // anti-oscillation cooldown before climbing to 4.
+        assert_eq!(
+            c.step(&report(t0 + 1_000_000_000, 5, 0, 0, true)),
+            FecRatio(2)
+        );
+        assert_eq!(
+            c.step(&report(t0 + 2_250_000_000, 5, 0, 0, true)),
+            FecRatio(4)
+        );
+
+        // After descending all the way back to ZERO, climbing from ZERO never
+        // suffers a stale cooldown even if timestamps reset.
+        let mut c2 = RatioController::new();
+        assert_eq!(c2.step(&report(t0, 1, 0, 0, true)), FecRatio(1));
+        assert_eq!(
+            c2.step(&report(t0 + 10_001_000_000, 0, 0, 0, true)),
+            FecRatio(0)
+        );
+        assert_eq!(c2.step(&report(500, 1, 0, 0, true)), FecRatio(1));
     }
 
     #[test]

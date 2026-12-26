@@ -361,6 +361,7 @@ pub(crate) async fn run_presence_supervisor(
     data_dir: PathBuf,
     secret: SecretKey,
     endpoint: Endpoint,
+    mut active_custom_relay: Option<iroh::RelayUrl>,
     state: Arc<AppState>,
     controlling_short_id: Arc<Mutex<Option<String>>>,
     lan_cache: Option<Arc<LanDiscoveryCache>>,
@@ -379,6 +380,12 @@ pub(crate) async fn run_presence_supervisor(
         let Some(handle) = DirectoryHandle::from_data_dir(&data_dir, &settings, secret.clone())
         else {
             if !*service_delegated.borrow() {
+                crate::relay_resolver::sync_endpoint_relay_opt(
+                    &endpoint,
+                    &mut active_custom_relay,
+                    &yq_core::transport::RelayOpt::Default,
+                )
+                .await;
                 state.update(|s| {
                     s.footer_status = "未配置目录服务器".to_owned();
                     s.footer_online = false;
@@ -407,6 +414,7 @@ pub(crate) async fn run_presence_supervisor(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut watcher = endpoint.watch_addr();
         let mut registered: Option<String> = None;
+        let mut relay_synced_this_epoch = false;
 
         loop {
             let step = tokio::select! {
@@ -512,11 +520,26 @@ pub(crate) async fn run_presence_supervisor(
             }
 
             if registered.is_some() {
+                if !relay_synced_this_epoch {
+                    let snap = SettingsStore::open(&data_dir)
+                        .and_then(|s| s.load())
+                        .unwrap_or_default();
+                    crate::relay_resolver::refresh_standby_endpoint_relay(
+                        &endpoint,
+                        &mut active_custom_relay,
+                        &data_dir,
+                        &snap,
+                        &secret,
+                    )
+                    .await;
+                    relay_synced_this_epoch = true;
+                }
                 let addr = watcher.get();
                 if let Err(DirectoryError::Status(401)) =
                     handle.dir.publish(&handle.secret, &addr).await
                 {
                     registered = None;
+                    relay_synced_this_epoch = false;
                 }
             }
 

@@ -70,7 +70,9 @@ use crate::audio::codec::AudioCodec;
 use crate::audio::playout::{AudioPlayout, AudioStats, PlayoutConfig, PlayoutItem};
 use crate::media::recv::NoRuntime;
 use crate::platform::AudioSink;
-use crate::protocol::{AudioDatagram, AudioFormat, FEATURE_AUDIO, decode_audio_datagram};
+use crate::protocol::{
+    AudioDatagram, AudioFormat, FEATURE_AUDIO, FEATURE_AUDIO_RED, decode_audio_datagram,
+};
 use crate::transport::controller::ControllerSession;
 
 /// Decoded frames waiting between the datagram task and the playout task.
@@ -186,10 +188,12 @@ pub fn run_audio_receiver<K: AudioCodec + 'static>(
     let (offer_tx, offer_rx) = mpsc::channel(OFFER_CHANNEL_CAP);
     let channel_drops = Arc::new(AtomicU64::new(0));
     let conn = session.connection().clone();
+    let allow_red = session.peer_features().has(FEATURE_AUDIO_RED);
     let reader = tokio::spawn(read_loop(
         conn,
         codec,
         format,
+        allow_red,
         offer_tx,
         Arc::clone(&channel_drops),
         stop_rx.clone(),
@@ -228,15 +232,38 @@ struct WireOffer {
 
 /// Wire-to-buffer sequence bookkeeping and decode discipline for audio
 /// datagrams: drops stale duplicates, walks gaps in chronological order with
-/// empty-payload PLC decodes, decodes `prev` only when `gap >= 1`, and emits
-/// decoded frames in playout-offer order (main, then `prev`, then descending
-/// PLC backfills).
-#[derive(Default)]
+/// empty-payload PLC decodes, decodes redundant `prev` when `gap >= 1` and
+/// [`FEATURE_AUDIO_RED`] is enabled, and emits decoded frames in playout-offer
+/// order (main, then `prev`, then descending PLC backfills).
 pub struct AudioIngest {
     last_seq: Option<u32>,
+    red_enabled: bool,
+    red_recovered: u64,
+}
+
+impl Default for AudioIngest {
+    fn default() -> Self {
+        Self::with_redundancy(true)
+    }
 }
 
 impl AudioIngest {
+    /// Creates an audio datagram ingester with `FEATURE_AUDIO_RED` recovery
+    /// enabled or disabled according to peer feature negotiation.
+    pub fn with_redundancy(red_enabled: bool) -> Self {
+        Self {
+            last_seq: None,
+            red_enabled,
+            red_recovered: 0,
+        }
+    }
+
+    /// Count of lost frames reconstructed seamlessly from redundant `prev`
+    /// payloads (`FEATURE_AUDIO_RED`).
+    pub fn recovered_redundant(&self) -> u64 {
+        self.red_recovered
+    }
+
     pub fn ingest_into<K: AudioCodec>(
         &mut self,
         codec: &mut K,
@@ -261,7 +288,8 @@ impl AudioIngest {
         } else {
             dg.seq.wrapping_sub(expected)
         };
-        let use_prev = gap >= 1 && dg.prev.is_some();
+        let use_prev =
+            self.red_enabled && gap >= 1 && dg.prev.as_ref().is_some_and(|p| !p.is_empty());
         let plc = gap.saturating_sub(u32::from(use_prev));
         let plc_count = plc.min(GAP_PLC_CAP);
         let first_plc_offset: u32 = if use_prev { 2 } else { 1 };
@@ -287,17 +315,22 @@ impl AudioIngest {
         // Only decode `prev` when `seq - 1` was actually lost (`gap >= 1`);
         // decoding it on 0% loss feeds every frame twice into stateful Opus.
         let prev_frame = if use_prev {
-            dg.prev.as_ref().and_then(|payload| match codec.decode(payload) {
-                Ok(pcm) => Some(AudioFrame {
-                    seq: dg.seq.wrapping_sub(1),
-                    t_ns: dg.t_ns.saturating_sub(frame_ns),
-                    pcm,
-                }),
-                Err(e) => {
-                    debug!(seq = dg.seq, error = %e, "the codec refused the previous frame's payload");
-                    None
-                }
-            })
+            dg.prev
+                .as_ref()
+                .and_then(|payload| match codec.decode_redundant(payload) {
+                    Ok(pcm) => {
+                        self.red_recovered += 1;
+                        Some(AudioFrame {
+                            seq: dg.seq.wrapping_sub(1),
+                            t_ns: dg.t_ns.saturating_sub(frame_ns),
+                            pcm,
+                        })
+                    }
+                    Err(e) => {
+                        debug!(seq = dg.seq, error = %e, "the codec refused the previous frame's payload");
+                        None
+                    }
+                })
         } else {
             None
         };
@@ -369,13 +402,14 @@ async fn read_loop<K: AudioCodec>(
     conn: Connection,
     mut codec: K,
     format: AudioFormat,
+    allow_red: bool,
     offers: mpsc::Sender<WireOffer>,
     drops: Arc<AtomicU64>,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut ingest = Ingest {
         offers,
-        inner: AudioIngest::default(),
+        inner: AudioIngest::with_redundancy(allow_red),
         drops,
     };
     loop {
@@ -729,5 +763,66 @@ mod tests {
             "the channel-full drop is counted"
         );
         let _ = rx.try_recv();
+    }
+
+    #[test]
+    fn single_packet_drop_recovers_seamlessly_with_red_and_falls_back_to_plc_for_legacy_peer() {
+        // 1. FEATURE_AUDIO_RED enabled: seq 1 is lost, seq 2 (`expected + 1`)
+        // arrives with `prev = p1`. `p1` is decoded BEFORE `p2` with zero PLC!
+        let mut red_codec = RecordingCodec::default();
+        let mut red_ingest = AudioIngest::with_redundancy(true);
+        let mut red_emitted = Vec::new();
+        red_ingest.ingest_into(
+            &mut red_codec,
+            &FORMAT,
+            datagram(0, b"p0", None),
+            |f, plc| {
+                red_emitted.push((f.seq, plc));
+            },
+        );
+        // Drop seq 1; deliver seq 2 (`seq == expected + 1`) carrying `prev = p1`.
+        red_ingest.ingest_into(
+            &mut red_codec,
+            &FORMAT,
+            datagram(2, b"p2", Some(b"p1")),
+            |f, plc| {
+                red_emitted.push((f.seq, plc));
+            },
+        );
+        assert_eq!(
+            red_codec.calls,
+            vec![b"p0".to_vec(), b"p1".to_vec(), b"p2".to_vec()],
+            "redundant frame p1 decoded seamlessly ahead of p2 with zero PLC"
+        );
+        assert_eq!(red_ingest.recovered_redundant(), 1);
+        assert_eq!(red_emitted, vec![(0, false), (2, false), (1, false)]);
+
+        // 2. Legacy peer without FEATURE_AUDIO_RED (`red_enabled = false`):
+        // single-packet drop conceals via PLC (`decode(&[])`) cleanly.
+        let mut old_codec = RecordingCodec::default();
+        let mut old_ingest = AudioIngest::with_redundancy(false);
+        let mut old_emitted = Vec::new();
+        old_ingest.ingest_into(
+            &mut old_codec,
+            &FORMAT,
+            datagram(0, b"p0", None),
+            |f, plc| {
+                old_emitted.push((f.seq, plc));
+            },
+        );
+        old_ingest.ingest_into(
+            &mut old_codec,
+            &FORMAT,
+            datagram(2, b"p2", None),
+            |f, plc| {
+                old_emitted.push((f.seq, plc));
+            },
+        );
+        assert_eq!(
+            old_codec.calls,
+            vec![b"p0".to_vec(), Vec::new(), b"p2".to_vec()]
+        );
+        assert_eq!(old_ingest.recovered_redundant(), 0);
+        assert_eq!(old_emitted, vec![(0, false), (2, false), (1, true)]);
     }
 }

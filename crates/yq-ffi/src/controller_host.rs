@@ -24,13 +24,12 @@ use yq_core::protocol::{
 };
 use yq_core::settings::{SettingsStore, parse_share_text};
 use yq_core::ticket::Ticket;
+use yq_core::transport::PathKind;
 use yq_core::transport::controller::{
     ConnectError, ControllerSession, PasswordInput, SessionEvent, connect_controller_addr,
     connect_controller_report, supervise_sessions,
 };
-use yq_core::transport::endpoint::{EndpointConfig, build_endpoint};
 use yq_core::transport::pin_alert::{PinAnswer, connect_trusting_new_key};
-use yq_core::transport::{PathKind, RelayOpt};
 
 use crate::auth_store::{DirectoryHandle, NO_SERVER_HINT, record_recent_device};
 use crate::clipboard_host::{ClipboardHostCmd, ControllerClipboardHost};
@@ -607,25 +606,18 @@ async fn run_controller_task(
         }
     };
 
-    let relay_opt = match &resolved {
-        ResolvedTarget::Ticket(t) => {
-            if t.addr.relay_urls().next().is_some() {
-                RelayOpt::Default
-            } else {
-                RelayOpt::Disabled
-            }
-        }
-        ResolvedTarget::Lan { .. } => RelayOpt::Disabled,
-        ResolvedTarget::Directory { .. } => RelayOpt::Default,
+    let needs_relay = match &resolved {
+        ResolvedTarget::Ticket(t) => t.addr.relay_urls().next().is_some(),
+        ResolvedTarget::Lan { .. } => false,
+        ResolvedTarget::Directory { .. } => true,
     };
 
-    let node = match build_endpoint(&EndpointConfig {
-        relay: relay_opt,
-        bind: None,
-        accept: false,
-        secret_key: Some(ctx.secret_key.clone()),
-        cc: Default::default(),
-    })
+    let node = match crate::relay_resolver::build_controller_endpoint(
+        &ctx.data_dir,
+        &settings,
+        &ctx.secret_key,
+        needs_relay,
+    )
     .await
     {
         Ok(n) => n,

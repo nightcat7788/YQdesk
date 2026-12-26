@@ -21,7 +21,9 @@ use yq_core::audio::recv::run_audio_receiver;
 use yq_core::audio::sender::run_audio_sender;
 use yq_core::clock::monotonic_ns;
 use yq_core::platform::{AudioCapture, AudioChunk, PlatformError};
-use yq_core::protocol::{AUDIO_CODEC_OPUS, AudioFormat, FEATURE_AUDIO, permission};
+use yq_core::protocol::{
+    AUDIO_CODEC_OPUS, AudioFormat, FEATURE_AUDIO, FEATURE_AUDIO_RED, permission,
+};
 use yq_core::testutil::{
     connected_pair_on_with_features, connected_pair_with_permission_with_features, settle_clock,
 };
@@ -316,14 +318,15 @@ fn loss_profile() -> Profile {
 /// dropped as late. The timing bounds are release assertions.
 #[tokio::test]
 async fn under_two_percent_loss_the_audio_stays_within_the_m10_bounds() {
+    let red_flags = FEATURE_AUDIO | FEATURE_AUDIO_RED;
     let (controlled, controller, _network) = connected_pair_on_with_features(
         loss_profile(),
         CongestionControl::default(),
-        FEATURE_AUDIO,
-        FEATURE_AUDIO,
+        red_flags,
+        red_flags,
     )
     .await;
-    features_exchanged(&controlled, &controller, FEATURE_AUDIO, FEATURE_AUDIO).await;
+    features_exchanged(&controlled, &controller, red_flags, red_flags).await;
     settle_clock(&controller).await;
     // The capture ends with the window, and the drain is one Missing window
     // (target + late grace = 115 ms) plus slop: long enough for a lost last

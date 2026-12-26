@@ -45,7 +45,7 @@ use tracing::{debug, warn};
 use crate::audio::codec::AudioCodec;
 use crate::media::send::NoRuntime;
 use crate::platform::{AudioCapture, AudioChunk};
-use crate::protocol::{AudioFormat, FEATURE_AUDIO, encode_audio_datagram};
+use crate::protocol::{AudioFormat, FEATURE_AUDIO, FEATURE_AUDIO_RED, encode_audio_datagram};
 use crate::transport::controlled::ControlledSession;
 
 /// The poll timeout handed to the capture: a quiet capture waits up to this
@@ -76,6 +76,9 @@ pub struct AudioSenderStats {
     /// Datagrams handed to the connection (the degraded no-copy retry that
     /// succeeded counts as one sent frame).
     pub frames_sent: u64,
+    /// Datagrams sent carrying a redundant copy of the previous Opus frame
+    /// (`FEATURE_AUDIO_RED` negotiated on both ends).
+    pub redundant_frames_sent: u64,
     /// Chunks the source flagged silent: neither gathered, encoded nor sent.
     pub silent_chunks: u64,
     /// Datagrams the wire format or the connection refused (a payload above
@@ -554,11 +557,13 @@ fn process_chunk<K: AudioCodec>(
     }
 }
 
-/// Builds one datagram (main payload + the previous frame's copy, R-2C-4)
-/// and hands it to the connection. A payload the wire format refuses sheds
-/// its copy and tries again; a datagram the connection refuses as too large
-/// does the same. `prev` and the sequence advance only on frames that
-/// actually left — the duplicate must always name `seq − 1`.
+/// Builds one datagram (main payload + the previous frame's copy when the peer
+/// announced [`FEATURE_AUDIO_RED`], R-2C-4) and hands it to the connection. An
+/// older peer without [`FEATURE_AUDIO_RED`] receives single-frame datagrams
+/// (`dup_len = 0`), keeping 100% wire compatibility. A payload the wire format
+/// refuses sheds its copy and tries again; a datagram the connection refuses
+/// as too large does the same. `prev` and the sequence advance only on frames
+/// that actually left — the duplicate must always name `seq − 1`.
 fn send_frame(
     session: &ControlledSession,
     sequencer: &mut SendSequencer,
@@ -567,11 +572,15 @@ fn send_frame(
     stats: &mut AudioSenderStats,
     warned: &mut Warned,
 ) {
-    let (seq, dup) = sequencer.take();
+    let peer_supports_red = session.peer_features().has(FEATURE_AUDIO_RED);
+    let (seq, raw_dup) = sequencer.take();
+    let dup = if peer_supports_red { raw_dup } else { None };
+    let mut carried_red = dup.is_some();
     let datagram = match encode_audio_datagram(seq, t_ns, &payload, dup) {
         Ok(datagram) => datagram,
         Err(e) => {
             stats.datagram_refusals += 1;
+            carried_red = false;
             if !warned.packaging {
                 warned.packaging = true;
                 warn!(
@@ -592,6 +601,9 @@ fn send_frame(
         Ok(()) => {
             sequencer.sent(&payload);
             stats.frames_sent += 1;
+            if carried_red {
+                stats.redundant_frames_sent += 1;
+            }
         }
         Err(SendDatagramError::TooLarge) => {
             // Both payloads do not fit the connection right now: shed the
@@ -951,13 +963,10 @@ mod tests {
 
     #[tokio::test]
     async fn silent_chunk_resets_sequencer_prev_so_post_silence_frame_has_no_stale_dup() {
-        let (controlled, controller) = connected_pair_with_permission_with_features(
-            permission::VIEW,
-            FEATURE_AUDIO,
-            FEATURE_AUDIO,
-        )
-        .await;
-        features_exchanged(&controlled, &controller, FEATURE_AUDIO, FEATURE_AUDIO).await;
+        let flags = FEATURE_AUDIO | FEATURE_AUDIO_RED;
+        let (controlled, controller) =
+            connected_pair_with_permission_with_features(permission::VIEW, flags, flags).await;
+        features_exchanged(&controlled, &controller, flags, flags).await;
         let mut codec = FakeCodec;
         let mut assembler = FrameAssembler::new(FORMAT);
         let mut sequencer = SendSequencer::default();
@@ -1036,5 +1045,103 @@ mod tests {
             frames[1].1.is_none(),
             "first voiced datagram after silence must not repeat pre-silence payload"
         );
+    }
+
+    #[tokio::test]
+    async fn sender_attaches_redundant_prev_only_when_peer_announces_audio_red() {
+        // 1. Peer with FEATURE_AUDIO_RED receives redundant `prev` on frame 1.
+        let red_flags = FEATURE_AUDIO | FEATURE_AUDIO_RED;
+        let (controlled_red, controller_red) =
+            connected_pair_with_permission_with_features(permission::VIEW, red_flags, red_flags)
+                .await;
+        features_exchanged(&controlled_red, &controller_red, red_flags, red_flags).await;
+        let mut codec = FakeCodec;
+        let mut assembler = FrameAssembler::new(FORMAT);
+        let mut sequencer = SendSequencer::default();
+        let mut stats = AudioSenderStats::default();
+        let mut warned = Warned::default();
+
+        for idx in 0..2u64 {
+            process_chunk(
+                &controlled_red,
+                &mut codec,
+                &mut assembler,
+                &mut sequencer,
+                AudioChunk {
+                    samples: Arc::new(vec![(idx as i16 + 1) * 300; 1920]),
+                    sample_rate: 48_000,
+                    channels: 2,
+                    t_ns: (idx + 1) * 20_000_000,
+                    silent: false,
+                },
+                &mut stats,
+                &mut warned,
+            );
+        }
+        assert_eq!(stats.frames_sent, 2);
+        assert_eq!(stats.redundant_frames_sent, 1);
+
+        let mut red_dgs = Vec::new();
+        for _ in 0..2 {
+            let raw = tokio::time::timeout(
+                Duration::from_secs(2),
+                controller_red.connection().read_datagram(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            red_dgs.push(crate::protocol::decode_audio_datagram(&raw).unwrap());
+        }
+        red_dgs.sort_by_key(|d| d.seq);
+        assert!(red_dgs[0].prev.is_none());
+        assert_eq!(
+            red_dgs[1].prev.as_deref(),
+            Some(red_dgs[0].payload.as_slice()),
+            "FEATURE_AUDIO_RED peer receives previous Opus payload attached"
+        );
+
+        // 2. Legacy peer announcing only FEATURE_AUDIO receives `dup_len = 0` (`prev == None`).
+        let (controlled_old, controller_old) = connected_pair_with_permission_with_features(
+            permission::VIEW,
+            FEATURE_AUDIO,
+            red_flags,
+        )
+        .await;
+        features_exchanged(&controlled_old, &controller_old, FEATURE_AUDIO, red_flags).await;
+        let mut assembler_old = FrameAssembler::new(FORMAT);
+        let mut sequencer_old = SendSequencer::default();
+        let mut stats_old = AudioSenderStats::default();
+        let mut warned_old = Warned::default();
+        for idx in 0..2u64 {
+            process_chunk(
+                &controlled_old,
+                &mut codec,
+                &mut assembler_old,
+                &mut sequencer_old,
+                AudioChunk {
+                    samples: Arc::new(vec![(idx as i16 + 1) * 300; 1920]),
+                    sample_rate: 48_000,
+                    channels: 2,
+                    t_ns: (idx + 1) * 20_000_000,
+                    silent: false,
+                },
+                &mut stats_old,
+                &mut warned_old,
+            );
+        }
+        assert_eq!(stats_old.frames_sent, 2);
+        assert_eq!(stats_old.redundant_frames_sent, 0);
+        for _ in 0..2 {
+            let raw = tokio::time::timeout(
+                Duration::from_secs(2),
+                controller_old.connection().read_datagram(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(raw[14], 0, "legacy datagram keeps dup_len == 0");
+            let dg = crate::protocol::decode_audio_datagram(&raw).unwrap();
+            assert!(dg.prev.is_none());
+        }
     }
 }

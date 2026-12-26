@@ -25,5 +25,11 @@ pub trait AudioCodec: Send {
     /// failed decode also returns the previous frame's concealment instead
     /// of an `Err` that would end the audio stream.
     fn decode(&mut self, payload: &[u8]) -> Result<Vec<i16>, AudioError>;
+    /// Decodes a forward-redundant (`FEATURE_AUDIO_RED`) copy of the previous
+    /// Opus frame (`seq - 1`) to heal a single-packet drop before decoding the
+    /// current frame.
+    fn decode_redundant(&mut self, redundant_payload: &[u8]) -> Result<Vec<i16>, AudioError> {
+        self.decode(redundant_payload)
+    }
     fn format(&self) -> AudioFormat;
 }

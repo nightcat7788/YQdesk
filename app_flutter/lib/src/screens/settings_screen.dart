@@ -922,34 +922,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
       badgeIcon = Icons.laptop_windows_rounded;
     }
 
-    Widget buildSpinner(Color color) => SizedBox(
-      width: 15,
-      height: 15,
-      child: CircularProgressIndicator(strokeWidth: 2, color: color),
-    );
-
     Widget buildPrimaryBtn({
       required Key key,
       required String label,
       required IconData icon,
       required VoidCallback onPressed,
-    }) {
-      final onPrimary = Theme.of(context).colorScheme.onPrimary;
-      return FilledButton(
-        key: key,
-        onPressed: isBusy ? null : onPressed,
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            isBusy
-                ? buildSpinner(p.textMuted)
-                : Icon(icon, size: 17, color: onPrimary),
-            const SizedBox(width: 8),
-            Flexible(child: Text(label, softWrap: true)),
-          ],
-        ),
-      );
-    }
+    }) => _buildPrimaryActionBtn(
+      context,
+      key: key,
+      label: label,
+      icon: icon,
+      busy: isBusy,
+      onPressed: onPressed,
+    );
 
     Widget buildOutlinedBtn({
       required Key key,
@@ -999,7 +984,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 if (badgeIcon != null)
                   Icon(badgeIcon, size: 16, color: badgeBorder)
                 else
-                  buildSpinner(badgeBorder),
+                  _buildSpinner(badgeBorder),
                 const SizedBox(width: 8),
                 Flexible(
                   child: Text(
@@ -1276,7 +1261,434 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ],
           ),
         ),
+        const SizedBox(height: 16),
+        _buildNetworkDoctorCard(context, state.doctor),
       ],
+    );
+  }
+
+  Widget _buildSpinner(Color color) => SizedBox(
+    width: 15,
+    height: 15,
+    child: CircularProgressIndicator(strokeWidth: 2, color: color),
+  );
+
+  Widget _buildPrimaryActionBtn(
+    BuildContext context, {
+    required Key key,
+    required String label,
+    required IconData icon,
+    required bool busy,
+    required VoidCallback onPressed,
+  }) {
+    final p = YqTheme.paletteOf(context);
+    final onPrimary = Theme.of(context).colorScheme.onPrimary;
+    return FilledButton(
+      key: key,
+      onPressed: busy ? null : onPressed,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          busy
+              ? _buildSpinner(p.textMuted)
+              : Icon(icon, size: 17, color: onPrimary),
+          const SizedBox(width: 8),
+          Flexible(child: Text(label, softWrap: true)),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildNetworkDoctorCard(
+    BuildContext context,
+    YqNetworkDoctorState doctor,
+  ) {
+    final p = YqTheme.paletteOf(context);
+    final isCompact = MediaQuery.sizeOf(context).width < 560;
+    final hasResult = doctor.hasResult;
+    final btnLabel = doctor.running
+        ? '正在探测链路…'
+        : (hasResult ? '重新诊断' : '开始网络诊断');
+    final btnIcon = hasResult
+        ? Icons.refresh_rounded
+        : Icons.network_check_rounded;
+
+    final runBtn = _buildPrimaryActionBtn(
+      context,
+      key: const Key('network_doctor_run_btn'),
+      label: btnLabel,
+      icon: btnIcon,
+      busy: doctor.running,
+      onPressed: () => widget.bridge.runNetworkDoctor(),
+    );
+
+    return YqSectionCard(
+      key: const Key('network_doctor_card'),
+      title: '网络诊断',
+      subtitle: '一键并发探测双栈 IPv4/IPv6、目录 HTTPS、自建中继 TCP/UDP 快速通道与局域网发现',
+      trailing: isCompact ? null : runBtn,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (isCompact) ...[
+            runBtn,
+            const SizedBox(height: 14),
+          ],
+          if (doctor.running)
+            Container(
+              key: const Key('network_doctor_loading_state'),
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+              decoration: BoxDecoration(
+                color: p.infoBg,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: p.infoBorder, width: 1.3),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(top: 2),
+                    child: _buildSpinner(p.infoBorder),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '正在并发探测 5 项网络链路…',
+                          style: TextStyle(
+                            color: p.infoFg,
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          '正在校验本机双栈 IPv4/IPv6、目录服务器 HTTPS、自建中继 TCP/UDP 1380B 快速通道与局域网 UDP 48710 端口，请稍候…',
+                          style: TextStyle(
+                            color: p.infoFg,
+                            fontSize: 12.5,
+                            height: 1.4,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            )
+          else if (!hasResult)
+            Container(
+              key: const Key('network_doctor_empty_state'),
+              width: double.infinity,
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: p.cardSubtleBg,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: p.border),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.only(top: 1),
+                        child: Icon(
+                          Icons.radar_rounded,
+                          size: 19,
+                          color: p.infoBorder,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          '尚未运行网络诊断。点击「开始网络诊断」将并发检测双栈 IPv4/IPv6、目录 HTTPS、自建中继 TCP/UDP 1380B 快速通道与局域网发现可用性。',
+                          style: TextStyle(
+                            color: p.textSecondary,
+                            fontSize: 13,
+                            height: 1.45,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: const [
+                      '双栈 IPv4/IPv6',
+                      '目录 HTTPS',
+                      '自建中继 TCP',
+                      '中继 UDP 1380B',
+                      '局域网发现',
+                    ]
+                        .map(
+                          (chip) => Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 9,
+                              vertical: 4,
+                            ),
+                            decoration: BoxDecoration(
+                              color: p.cardBg,
+                              borderRadius: BorderRadius.circular(999),
+                              border: Border.all(color: p.border),
+                            ),
+                            child: Text(
+                              chip,
+                              style: TextStyle(
+                                color: p.textMuted,
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        )
+                        .toList(growable: false),
+                  ),
+                ],
+              ),
+            )
+          else ...[
+            _buildNetworkDoctorSummaryBanner(context, doctor),
+            if (doctor.items.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              for (var i = 0; i < doctor.items.length; i++) ...[
+                if (i > 0) const SizedBox(height: 8),
+                _buildNetworkDoctorItemRow(context, doctor.items[i]),
+              ],
+            ],
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildNetworkDoctorSummaryBanner(
+    BuildContext context,
+    YqNetworkDoctorState doctor,
+  ) {
+    final p = YqTheme.paletteOf(context);
+    final grade = doctor.grade.trim().toLowerCase();
+
+    late final YqNetworkStatusKind bannerKind;
+    late final String fallbackTitle;
+    late final String fallbackAdvice;
+    late final String badgeLabel;
+    late final Color badgeBg;
+    late final Color badgeBorder;
+    late final Color badgeFg;
+
+    switch (grade) {
+      case 'good':
+        bannerKind = YqNetworkStatusKind.ok;
+        fallbackTitle = '网络链路优良';
+        fallbackAdvice = '当前网络支持低延迟直连与自建中继加速通道。';
+        badgeLabel = '优良';
+        badgeBg = p.okBg;
+        badgeBorder = p.okBorder;
+        badgeFg = p.okFg;
+      case 'fair':
+        bannerKind = YqNetworkStatusKind.info;
+        fallbackTitle = '网络链路一般';
+        fallbackAdvice = '部分快速通道受限，已自动启用备用链路兜底。';
+        badgeLabel = '一般';
+        badgeBg = p.warnBg;
+        badgeBorder = p.warnBorder;
+        badgeFg = p.warnFg;
+      case 'poor':
+      case 'error':
+      default:
+        final hasErrorItem = doctor.items.any((e) => e.status == 'error');
+        if (grade == 'poor' || grade == 'error' || hasErrorItem) {
+          bannerKind = YqNetworkStatusKind.error;
+          fallbackTitle = '网络链路受限';
+          fallbackAdvice = '请检查服务器地址、本地防火墙或 UDP/HTTPS 出站策略。';
+          badgeLabel = '受限';
+          badgeBg = p.errorBg;
+          badgeBorder = p.errorBorder;
+          badgeFg = p.errorFg;
+        } else {
+          bannerKind = YqNetworkStatusKind.info;
+          fallbackTitle = '网络诊断已完成';
+          fallbackAdvice = '请查看下方各项链路探测详情。';
+          badgeLabel = '一般';
+          badgeBg = p.warnBg;
+          badgeBorder = p.warnBorder;
+          badgeFg = p.warnFg;
+        }
+    }
+
+    final summaryText = doctor.summary.trim();
+    final adviceText = doctor.advice.trim();
+    late final String bannerTitle;
+    late final String bannerMessage;
+    if (summaryText.isNotEmpty && adviceText.isNotEmpty) {
+      bannerTitle = summaryText;
+      bannerMessage = adviceText;
+    } else if (summaryText.isNotEmpty) {
+      bannerTitle = fallbackTitle;
+      bannerMessage = summaryText;
+    } else if (adviceText.isNotEmpty) {
+      bannerTitle = fallbackTitle;
+      bannerMessage = adviceText;
+    } else {
+      bannerTitle = fallbackTitle;
+      bannerMessage = fallbackAdvice;
+    }
+
+    return YqStatusBanner(
+      key: const Key('network_doctor_summary_banner'),
+      kind: bannerKind,
+      title: bannerTitle,
+      message: bannerMessage,
+      trailing: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+        decoration: BoxDecoration(
+          color: badgeBg,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: badgeBorder, width: 1.2),
+        ),
+        child: Text(
+          badgeLabel,
+          style: TextStyle(
+            color: badgeFg,
+            fontSize: 11.5,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildNetworkDoctorItemRow(BuildContext context, YqDoctorItem item) {
+    final p = YqTheme.paletteOf(context);
+    late final Color statusBg;
+    late final Color statusBorder;
+    late final Color statusFg;
+    late final IconData statusIcon;
+
+    switch (item.status) {
+      case 'ok':
+        statusBg = p.okBg;
+        statusBorder = p.okBorder;
+        statusFg = p.okFg;
+        statusIcon = Icons.check_circle_rounded;
+      case 'warn':
+        statusBg = p.warnBg;
+        statusBorder = p.warnBorder;
+        statusFg = p.warnFg;
+        statusIcon = Icons.warning_amber_rounded;
+      case 'error':
+      default:
+        statusBg = p.errorBg;
+        statusBorder = p.errorBorder;
+        statusFg = p.errorFg;
+        statusIcon = Icons.error_rounded;
+    }
+
+    final resolvedLabel = item.label.trim().isNotEmpty
+        ? item.label.trim()
+        : switch (item.id) {
+            'dual_stack' => '双栈网卡 (IPv4 / IPv6)',
+            'directory' => '目录服务器 HTTPS',
+            'relay_tcp' => '自建中继 TCP 通道',
+            'relay_udp' => '自建中继 UDP 快速通道',
+            'lan_beacon' => '局域网发现 (UDP 48710)',
+            _ => item.id,
+          };
+    final detailText = item.detail.trim();
+
+    return Container(
+      key: Key('network_doctor_item_${item.id}'),
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+      decoration: BoxDecoration(
+        color: p.cardSubtleBg,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: p.border),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: Container(
+              width: 22,
+              height: 22,
+              decoration: BoxDecoration(
+                color: statusBg,
+                shape: BoxShape.circle,
+                border: Border.all(color: statusBorder, width: 1.2),
+              ),
+              child: Icon(statusIcon, size: 14, color: statusBorder),
+            ),
+          ),
+          const SizedBox(width: 11),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      resolvedLabel,
+                      style: TextStyle(
+                        color: p.textPrimary,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    if (item.latencyMs > 0)
+                      Container(
+                        key: Key('network_doctor_latency_${item.id}'),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: statusBg,
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                            color: statusBorder.withAlpha(160),
+                            width: 1.1,
+                          ),
+                        ),
+                        child: Text(
+                          '${item.latencyMs} ms',
+                          style: YqTheme.monoStyle(
+                            color: statusFg,
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+                if (detailText.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    detailText,
+                    style: TextStyle(
+                      color: p.textSecondary,
+                      fontSize: 12.5,
+                      height: 1.38,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
     );
   }
 

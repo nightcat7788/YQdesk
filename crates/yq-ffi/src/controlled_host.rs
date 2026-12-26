@@ -18,13 +18,12 @@ use yq_core::protocol::{
 };
 use yq_core::settings::{PasswordStoreFile, SettingsStore, TrustedDevices};
 use yq_core::ticket::{TICKET_TTL, Ticket, generate_token, new_ticket};
-use yq_core::transport::RelayOpt;
 use yq_core::transport::controlled::{
     AcceptError, AcceptOutcome, AuthHooks, AuthorizerBoxed, ConnectRequest, ControlledSession,
     Decision, TicketTokens, VideoOffer, accept_controller_auth, clamp_grant,
 };
 use yq_core::transport::controller::RESUME_GRACE;
-use yq_core::transport::endpoint::{EndpointConfig, NodeEndpoint, build_endpoint};
+use yq_core::transport::endpoint::NodeEndpoint;
 
 use crate::auth_store::{
     FfiAuthState, list_trusted_devices, load_security, password_verifier, rotate_temp_code,
@@ -221,6 +220,7 @@ impl ControlledBridge {
     }
 
     pub fn reload_presence(&self) {
+        crate::relay_resolver::invalidate_relay_cache();
         self.presence_reload_tx
             .send_modify(|n| *n = n.wrapping_add(1));
     }
@@ -399,45 +399,25 @@ async fn run_controlled_host(
     service_ctx: Option<crate::service_ipc::ServiceAgentContext>,
     #[cfg(windows)] overlay: Option<Arc<OverlayHandle>>,
 ) {
-    // Build endpoint: try default relays first; fall back to direct-only if offline.
-    // Race against shutdown so rapid shutdown never blocks waiting for relay online.
-    let default_cfg = EndpointConfig {
-        relay: RelayOpt::Default,
-        bind: None,
-        accept: true,
-        secret_key: Some(secret_key.clone()),
-        cc: Default::default(),
-    };
-    let built_default = tokio::select! {
-        _ = shutdown_rx.changed() => return,
-        res = build_endpoint(&default_cfg) => res,
-    };
-    let node = match built_default {
-        Ok(node) => node,
-        Err(first_err) => {
-            tracing::warn!(error = %first_err, "默认中继端点不可用，降级直连端点");
-            let direct_cfg = EndpointConfig {
-                relay: RelayOpt::Disabled,
-                bind: None,
-                accept: true,
-                secret_key: Some(secret_key.clone()),
-                cc: Default::default(),
-            };
-            let built_direct = tokio::select! {
-                _ = shutdown_rx.changed() => return,
-                res = build_endpoint(&direct_cfg) => res,
-            };
-            match built_direct {
-                Ok(node) => node,
-                Err(err) => {
-                    tracing::error!(error = %err, "无法建立被控端端点");
-                    state.update(|s| {
-                        s.footer_status = format!("网络端点启动失败：{err}");
-                        s.footer_online = false;
-                    });
-                    return;
-                }
-            }
+    // Build endpoint: prefer configured self-hosted relay (with N0 fallback)
+    // and BBRv3 congestion control; degrade cleanly if offline. Race against
+    // shutdown so rapid teardown never blocks.
+    let (node, initial_custom_relay) = match crate::relay_resolver::build_controlled_endpoint(
+        &data_dir,
+        &secret_key,
+        &mut shutdown_rx,
+    )
+    .await
+    {
+        None => return,
+        Some(Ok(pair)) => pair,
+        Some(Err(err)) => {
+            tracing::error!(error = %err, "无法建立被控端端点");
+            state.update(|s| {
+                s.footer_status = format!("网络端点启动失败：{err}");
+                s.footer_online = false;
+            });
+            return;
         }
     };
     if *shutdown_rx.borrow_and_update() {
@@ -461,6 +441,7 @@ async fn run_controlled_host(
         data_dir.clone(),
         secret_key.clone(),
         node.endpoint.clone(),
+        initial_custom_relay,
         Arc::clone(&state),
         Arc::clone(&controlling_short_id),
         lan_cache.clone(),
@@ -516,10 +497,13 @@ async fn run_controlled_host(
             break;
         }
 
-        // Rotate ticket if missing or expiring soon.
+        // Rotate ticket if missing, expiring soon, or the endpoint's home relay changed.
         let must_renew = match current_ticket.as_ref() {
             None => true,
-            Some(t) => ticket_remaining(t) < RENEW_AHEAD,
+            Some(t) => {
+                ticket_remaining(t) < RENEW_AHEAD
+                    || !t.addr.relay_urls().eq(node.endpoint.addr().relay_urls())
+            }
         };
         if must_renew && let Ok(t) = issue_fresh_ticket(&node, &tokens, &state) {
             current_ticket = Some(t);

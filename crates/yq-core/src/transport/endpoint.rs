@@ -14,6 +14,11 @@ use crate::transport::cc_delay::DelayConfig;
 /// How long `build_endpoint` waits for a relayed endpoint to come online.
 pub const ONLINE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Maximum UDP payload size QUIC PMTUD will probe up to, preventing IP
+/// fragmentation black holes across PPPoE, WireGuard/VPN, IPv6-in-IPv4 tunnels,
+/// and cloud relay paths.
+pub const QUIC_MTU_UPPER_BOUND: u16 = 1380;
+
 /// Which relays the endpoint may use.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum RelayOpt {
@@ -24,6 +29,9 @@ pub enum RelayOpt {
     Default,
     /// Use exactly the given relay URL as the only relay.
     Custom(String),
+    /// Prefer the given self-hosted relay URL while keeping N0 public relays
+    /// in the same [`iroh::RelayMap`] as a hot standby fallback.
+    CustomWithFallback(String),
 }
 
 /// Which congestion controller the endpoint's connections use.
@@ -125,10 +133,13 @@ pub async fn build_endpoint(cfg: &EndpointConfig) -> Result<NodeEndpoint, Transp
         .await
         .map_err(|e| TransportError::Iroh(e.to_string()))?;
 
-    if cfg.relay != RelayOpt::Disabled {
-        tokio::time::timeout(ONLINE_TIMEOUT, endpoint.online())
+    if cfg.relay != RelayOpt::Disabled
+        && tokio::time::timeout(ONLINE_TIMEOUT, endpoint.online())
             .await
-            .map_err(|_| TransportError::Offline)?;
+            .is_err()
+    {
+        endpoint.close().await;
+        return Err(TransportError::Offline);
     }
 
     let addr = endpoint.addr();
@@ -152,6 +163,24 @@ fn configure_relay(builder: Builder, relay: &RelayOpt) -> Result<Builder, Transp
                 .relay_mode(RelayMode::custom([url]))
                 .clear_address_lookup()
         }
+        RelayOpt::CustomWithFallback(url) => {
+            let custom_url =
+                RelayUrl::from_str(url).map_err(|e| TransportError::RelayUrl(e.to_string()))?;
+            // Put the self-hosted relay and N0 public relays in one RelayMap
+            // with QAD disabled so iroh's net_report probes all candidates
+            // (including plain-HTTP self-hosted relays without UDP 7842 QAD)
+            // on HTTP/HTTPS `/relay/probe` latency, preferring the faster
+            // self-hosted relay while keeping N0 public relays as hot standby.
+            let fallback_urls = iroh::endpoint::default_relay_mode()
+                .relay_map()
+                .urls::<Vec<_>>();
+            let map = iroh::RelayMap::from_iter(
+                std::iter::once(custom_url)
+                    .chain(fallback_urls)
+                    .map(|u| iroh::RelayConfig::new(u, None)),
+            );
+            builder.relay_mode(RelayMode::Custom(map))
+        }
         RelayOpt::Disabled => builder
             .relay_mode(RelayMode::Disabled)
             .clear_address_lookup(),
@@ -167,9 +196,12 @@ pub(crate) fn transport_config(
 ) -> Result<QuicTransportConfig, TransportError> {
     let idle = IdleTimeout::try_from(Duration::from_secs(30))
         .map_err(|e| TransportError::Iroh(e.to_string()))?;
+    let mut mtu = iroh::endpoint::MtuDiscoveryConfig::default();
+    mtu.upper_bound(QUIC_MTU_UPPER_BOUND);
     Ok(QuicTransportConfig::builder()
         .keep_alive_interval(Duration::from_secs(5))
         .max_idle_timeout(Some(idle))
+        .mtu_discovery_config(Some(mtu))
         // Eight stripes per video frame amplify uni-stream slot pressure
         // (plan 3B); the grant is fixed per endpoint ahead of feature
         // negotiation. Per-stream receive buffers still grow only with data
@@ -228,5 +260,45 @@ mod tests {
             lookups.is_empty(),
             "a custom relay must clear the N0 address lookup"
         );
+    }
+
+    #[tokio::test]
+    async fn custom_with_fallback_merges_custom_and_n0_relays_and_keeps_lookups() {
+        let custom = "http://127.0.0.1:18711/";
+        let builder = Endpoint::builder(presets::N0)
+            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+            .unwrap();
+        let builder =
+            configure_relay(builder, &RelayOpt::CustomWithFallback(custom.into())).unwrap();
+        let endpoint = builder
+            .bind()
+            .await
+            .expect("bind succeeds without waiting online");
+        let lookups = endpoint.address_lookup().expect("endpoint open");
+        assert!(
+            !lookups.is_empty(),
+            "CustomWithFallback preserves ticket/N0 address lookups"
+        );
+        endpoint.close().await;
+
+        let bad = configure_relay(
+            Endpoint::builder(presets::N0),
+            &RelayOpt::CustomWithFallback("not a valid url".into()),
+        );
+        assert!(matches!(bad, Err(TransportError::RelayUrl(_))));
+        assert_eq!(QUIC_MTU_UPPER_BOUND, 1380);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn offline_relay_timeout_closes_endpoint_cleanly_before_returning_err() {
+        let cfg = EndpointConfig {
+            relay: RelayOpt::Custom("http://127.0.0.1:1".into()),
+            bind: Some("127.0.0.1:0".parse().unwrap()),
+            accept: false,
+            secret_key: None,
+            cc: CongestionControl::Bbr3,
+        };
+        let res = build_endpoint(&cfg).await;
+        assert!(matches!(res, Err(TransportError::Offline)));
     }
 }

@@ -803,6 +803,166 @@ class YqShareLinkState {
   );
 }
 
+class YqDoctorItem {
+  const YqDoctorItem({
+    required this.id,
+    this.label = '',
+    this.status = 'ok',
+    this.latencyMs = 0,
+    this.detail = '',
+  });
+
+  final String id;
+  final String label;
+
+  /// `'ok' | 'warn' | 'error'`
+  final String status;
+  final int latencyMs;
+  final String detail;
+
+  factory YqDoctorItem.fromJson(Map<String, dynamic> json) {
+    final rawLatency = _asInt(json['latencyMs']);
+    return YqDoctorItem(
+      id: _asString(json['id']),
+      label: _asString(json['label']),
+      status: _parseDoctorItemStatus(json['status']),
+      latencyMs: rawLatency < 0 ? 0 : rawLatency,
+      detail: _asString(json['detail']),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'label': label,
+    'status': status,
+    'latencyMs': latencyMs,
+    'detail': detail,
+  };
+
+  YqDoctorItem copyWith({
+    String? id,
+    String? label,
+    String? status,
+    int? latencyMs,
+    String? detail,
+  }) {
+    return YqDoctorItem(
+      id: id ?? this.id,
+      label: label ?? this.label,
+      status: status ?? this.status,
+      latencyMs: latencyMs ?? this.latencyMs,
+      detail: detail ?? this.detail,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is YqDoctorItem &&
+        other.id == id &&
+        other.label == label &&
+        other.status == status &&
+        other.latencyMs == latencyMs &&
+        other.detail == detail;
+  }
+
+  @override
+  int get hashCode => Object.hash(id, label, status, latencyMs, detail);
+}
+
+class YqNetworkDoctorState {
+  const YqNetworkDoctorState({
+    this.running = false,
+    this.grade = '',
+    this.summary = '',
+    this.advice = '',
+    this.checkedUnixMs = 0,
+    this.items = const [],
+  });
+
+  final bool running;
+
+  /// `'' | 'good' | 'fair' | 'poor'`
+  final String grade;
+  final String summary;
+  final String advice;
+  final int checkedUnixMs;
+  final List<YqDoctorItem> items;
+
+  bool get hasResult =>
+      items.isNotEmpty ||
+      checkedUnixMs > 0 ||
+      summary.trim().isNotEmpty ||
+      advice.trim().isNotEmpty ||
+      grade == 'good' ||
+      grade == 'fair' ||
+      grade == 'poor' ||
+      grade == 'error';
+
+  factory YqNetworkDoctorState.fromJson(Map<String, dynamic> json) {
+    final rawChecked = _asInt(json['checkedUnixMs']);
+    return YqNetworkDoctorState(
+      running: _asBool(json['running']),
+      grade: _asString(json['grade']).trim().toLowerCase(),
+      summary: _asString(json['summary']),
+      advice: _asString(json['advice']),
+      checkedUnixMs: rawChecked < 0 ? 0 : rawChecked,
+      items: List<YqDoctorItem>.unmodifiable(
+        _asList(json['items']).map((e) => YqDoctorItem.fromJson(_asMap(e))),
+      ),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'running': running,
+    'grade': grade,
+    'summary': summary,
+    'advice': advice,
+    'checkedUnixMs': checkedUnixMs,
+    'items': items.map((e) => e.toJson()).toList(growable: false),
+  };
+
+  YqNetworkDoctorState copyWith({
+    bool? running,
+    String? grade,
+    String? summary,
+    String? advice,
+    int? checkedUnixMs,
+    List<YqDoctorItem>? items,
+  }) {
+    return YqNetworkDoctorState(
+      running: running ?? this.running,
+      grade: grade ?? this.grade,
+      summary: summary ?? this.summary,
+      advice: advice ?? this.advice,
+      checkedUnixMs: checkedUnixMs ?? this.checkedUnixMs,
+      items: items ?? this.items,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is YqNetworkDoctorState &&
+        other.running == running &&
+        other.grade == grade &&
+        other.summary == summary &&
+        other.advice == advice &&
+        other.checkedUnixMs == checkedUnixMs &&
+        _listEquals(other.items, items);
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    running,
+    grade,
+    summary,
+    advice,
+    checkedUnixMs,
+    Object.hashAll(items),
+  );
+}
+
 class YqTerminalState {
   const YqTerminalState({
     this.phase = YqTerminalPhase.closed,
@@ -2352,6 +2512,7 @@ class YqState {
     this.service = const YqServiceState(),
     this.vdd = const YqVddState(),
     this.share = const YqShareLinkState(),
+    this.doctor = const YqNetworkDoctorState(),
     this.devices = const [],
     this.recentDevices = const [],
     this.wolTargets = const [],
@@ -2390,6 +2551,7 @@ class YqState {
   final YqServiceState service;
   final YqVddState vdd;
   final YqShareLinkState share;
+  final YqNetworkDoctorState doctor;
   final List<YqDeviceItem> devices;
   final List<YqRecentDevice> recentDevices;
   final List<YqWolTarget> wolTargets;
@@ -2443,6 +2605,7 @@ class YqState {
       service: YqServiceState.fromJson(_asMap(json['service'])),
       vdd: YqVddState.fromJson(_asMap(json['vdd'])),
       share: YqShareLinkState.fromJson(_asMap(json['share'])),
+      doctor: YqNetworkDoctorState.fromJson(_asMap(json['doctor'])),
       devices: _asList(json['devices'])
           .map((e) => YqDeviceItem.fromJson(_asMap(e)))
           .toList(growable: false),
@@ -2497,6 +2660,7 @@ class YqState {
     YqServiceState? service,
     YqVddState? vdd,
     YqShareLinkState? share,
+    YqNetworkDoctorState? doctor,
     List<YqDeviceItem>? devices,
     List<YqRecentDevice>? recentDevices,
     List<YqWolTarget>? wolTargets,
@@ -2536,6 +2700,7 @@ class YqState {
       service: service ?? this.service,
       vdd: vdd ?? this.vdd,
       share: share ?? this.share,
+      doctor: doctor ?? this.doctor,
       devices: devices ?? this.devices,
       recentDevices: recentDevices ?? this.recentDevices,
       wolTargets: wolTargets ?? this.wolTargets,
@@ -2576,6 +2741,8 @@ class YqCommandResult {
     return const YqCommandResult(ok: false, message: '无法解析原生内核响应');
   }
 }
+
+typedef YqActionResult = YqCommandResult;
 
 class YqShareParseResult {
   const YqShareParseResult({
@@ -2868,6 +3035,28 @@ String _parseCursorShape(Object? raw) {
     return 'not_allowed';
   }
   return normalized;
+}
+
+String _parseDoctorItemStatus(Object? raw) {
+  switch (_asString(raw).trim().toLowerCase()) {
+    case '':
+    case 'ok':
+    case 'good':
+    case 'pass':
+      return 'ok';
+    case 'warn':
+    case 'warning':
+    case 'fair':
+      return 'warn';
+    case 'error':
+    case 'err':
+    case 'fail':
+    case 'failed':
+    case 'poor':
+      return 'error';
+    default:
+      return 'warn';
+  }
 }
 
 bool _listEquals<T>(List<T> a, List<T> b) {

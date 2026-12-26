@@ -52,6 +52,28 @@ pub struct AppStateSnapshot {
     pub keymap_presets: Vec<KeymapPresetSnapshot>,
     pub active_keymap_id: String,
     pub shortcut_macros: Vec<ShortcutMacroSnapshot>,
+    pub doctor: NetworkDoctorSnapshot,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoctorItemSnapshot {
+    pub id: String,
+    pub label: String,
+    pub status: String,
+    pub latency_ms: u32,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkDoctorSnapshot {
+    pub running: bool,
+    pub grade: String,
+    pub summary: String,
+    pub advice: String,
+    pub checked_unix_ms: u64,
+    pub items: Vec<DoctorItemSnapshot>,
 }
 
 fn default_localhost() -> String {
@@ -692,6 +714,7 @@ impl Default for AppStateSnapshot {
             keymap_presets: Vec::new(),
             active_keymap_id: String::new(),
             shortcut_macros: Vec::new(),
+            doctor: NetworkDoctorSnapshot::default(),
         }
     }
 }

@@ -100,6 +100,10 @@ fn the_product_announces_all_the_bits_we_speak() {
         our_features() & FEATURE_VIRTUAL_DISPLAY != 0,
         "virtual display bit must be on"
     );
+    assert!(
+        our_features() & FEATURE_AUDIO_RED != 0,
+        "audio forward redundancy bit must be on"
+    );
     assert_eq!(
         our_features(),
         FEATURE_FILE_TRANSFER
@@ -117,7 +121,8 @@ fn the_product_announces_all_the_bits_we_speak() {
             | FEATURE_RICH_CLIPBOARD
             | FEATURE_CURSOR_SHAPE
             | FEATURE_FOLDER_TRANSFER
-            | FEATURE_VIRTUAL_DISPLAY,
+            | FEATURE_VIRTUAL_DISPLAY
+            | FEATURE_AUDIO_RED,
         "every announced feature flag must match"
     );
 }

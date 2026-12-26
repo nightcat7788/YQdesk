@@ -6,6 +6,7 @@ pub mod clipboard;
 pub mod clock;
 pub mod directory;
 pub mod discovery;
+pub mod doctor;
 pub mod file;
 pub mod gamepad;
 pub mod input;

@@ -23,10 +23,12 @@ use crate::controlled_host::{
     ControlledBridge, ControlledHostOptions, PromptAnswer, spawn_controlled_host_full,
 };
 use crate::controller_host::ControllerHost;
+use crate::doctor_host::DoctorHost;
 use crate::file_host::{self, FileHostCmd};
 use crate::port_forward_host;
 use crate::presence_host::LanDiscoveryCache;
 use crate::preset_host;
+use crate::relay_resolver;
 use crate::service_host::{
     ServiceAction, ServiceCoordinator, is_status_fresh, program_data_root,
     query_scm_service_status, read_service_status,
@@ -53,6 +55,7 @@ struct FfiRuntime {
     service: Arc<ServiceCoordinator>,
     account: AccountHost,
     share: ShareHost,
+    doctor: DoctorHost,
 }
 
 static GLOBAL_RUNTIME: Mutex<Option<Arc<FfiRuntime>>> = Mutex::new(None);
@@ -227,6 +230,12 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
         Arc::clone(&auth_state),
         Arc::clone(&state),
     );
+    let doctor = DoctorHost::new(
+        rt_handle.clone(),
+        data_dir.clone(),
+        node_key.key.clone(),
+        Arc::clone(&state),
+    );
     let controller = ControllerHost::new(
         rt_handle,
         data_dir.clone(),
@@ -247,6 +256,7 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
         service,
         account,
         share,
+        doctor,
     }));
     Ok(())
 }
@@ -634,6 +644,8 @@ enum Command {
     },
     #[serde(alias = "shareRevoke")]
     ShareRevoke,
+    #[serde(alias = "networkDoctorRun")]
+    NetworkDoctorRun,
 }
 
 fn default_share_ttl_secs() -> u32 {
@@ -788,6 +800,7 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             registration_code,
         } => match save_network(&rt.data_dir, &server_url, &registration_code) {
             Ok(()) => {
+                relay_resolver::invalidate_relay_cache();
                 let trimmed = server_url.trim().to_owned();
                 let status_msg = if trimmed.is_empty() {
                     "已清除服务器配置，当前使用局域网直连或连接票据".to_owned()
@@ -1370,6 +1383,7 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
             Err(err) => DispatchResponse::err(err).to_json(),
         },
+        Command::NetworkDoctorRun => rt.doctor.run().to_json(),
     }
 }
 
@@ -1455,5 +1469,26 @@ pub fn input_gamepad(
             thumb_rx,
             thumb_ry,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_network_doctor_run_command_variants() {
+        assert!(matches!(
+            parse_command_json(r#"{"op":"network_doctor_run"}"#),
+            Ok(Command::NetworkDoctorRun)
+        ));
+        assert!(matches!(
+            parse_command_json(r#"{"op":"networkDoctorRun"}"#),
+            Ok(Command::NetworkDoctorRun)
+        ));
+        assert!(matches!(
+            parse_command_json(r#"{"cmd":"network_doctor_run"}"#),
+            Ok(Command::NetworkDoctorRun)
+        ));
     }
 }
