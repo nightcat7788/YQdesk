@@ -1470,6 +1470,7 @@ class _StreamScreenState extends State<StreamScreen>
     final sync = session.clipboardSync;
     final isError = sync.isError;
     final isReady = sync.isReady;
+    final isVirtualReady = sync.isVirtualReady;
     final isConfirm = sync.isConfirm;
     final isSyncing = sync.isSyncing;
 
@@ -1477,11 +1478,15 @@ class _StreamScreenState extends State<StreamScreen>
         ? const Color(0xF02B1115)
         : isConfirm
         ? const Color(0xF01C180E)
+        : isVirtualReady
+        ? const Color(0xF00B1F1D)
         : const Color(0xF00F172A);
     final borderColor = isError
         ? const Color(0xFFEF4444)
         : isConfirm
         ? const Color(0xFFF59E0B)
+        : isVirtualReady
+        ? const Color(0xFF14B8A6)
         : isReady
         ? const Color(0xFF10B981)
         : const Color(0xFF3370FF);
@@ -1489,6 +1494,8 @@ class _StreamScreenState extends State<StreamScreen>
         ? const Color(0xFFF87171)
         : isConfirm
         ? const Color(0xFFFBBF24)
+        : isVirtualReady
+        ? const Color(0xFF2DD4BF)
         : isReady
         ? const Color(0xFF34D399)
         : const Color(0xFF60A5FA);
@@ -1498,7 +1505,7 @@ class _StreamScreenState extends State<StreamScreen>
     final showOpenLoc =
         isReady &&
         sync.direction == 'remote_to_local' &&
-        (sync.primaryPath.isNotEmpty || sync.kind == 'files');
+        sync.primaryPath.trim().isNotEmpty;
     final confirmLabel = sync.direction == 'remote_to_local'
         ? '拉取到本地剪贴板'
         : '同步到远端剪贴板';
@@ -1526,7 +1533,8 @@ class _StreamScreenState extends State<StreamScreen>
                   sync: sync,
                   accentColor: accentColor,
                 );
-                final dismissBtn = (isConfirm || isReady || isError)
+                final dismissBtn =
+                    (isConfirm || isVirtualReady || isReady || isError)
                     ? InkWell(
                         key: const Key('clipboard_sync_dismiss_btn'),
                         borderRadius: BorderRadius.circular(8),
@@ -1657,7 +1665,7 @@ class _StreamScreenState extends State<StreamScreen>
                       const SizedBox(height: 2),
                       Text(
                         subline,
-                        maxLines: 1,
+                        maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
                           color: Color(0xFF94A3B8),
@@ -1816,6 +1824,20 @@ class _StreamScreenState extends State<StreamScreen>
           ? '远端复制了 $count 个大文件（$sizeLabel），确认后拉取'
           : '本机复制了 $count 个大文件（$sizeLabel），确认后同步';
     }
+    if (sync.isVirtualReady) {
+      final count = sync.fileCount;
+      final sizeSuffix = sync.totalBytes > 0
+          ? ' · ${_formatClipboardBytes(sync.totalBytes)}'
+          : '';
+      if (sync.direction == 'local_to_remote') {
+        return count > 0
+            ? '本机文件已挂入远端剪贴板（$count 项$sizeSuffix）'
+            : '本机文件已挂入远端剪贴板';
+      }
+      return count > 0
+          ? '远端文件已挂入剪贴板（$count 项$sizeSuffix）'
+          : '远端文件已挂入剪贴板';
+    }
     if (sync.isSyncing) {
       if (raw.isNotEmpty) return raw;
       if (sync.kind == 'image') {
@@ -1867,6 +1889,15 @@ class _StreamScreenState extends State<StreamScreen>
         return '';
       }
       return summary;
+    }
+    if (sync.isVirtualReady) {
+      final raw = sync.message.trim();
+      if (raw.isNotEmpty) {
+        return raw;
+      }
+      return sync.direction == 'local_to_remote'
+          ? '在远端按 Ctrl+V 即可按需流式粘贴，零预占远端空间'
+          : '按 Ctrl+V 即可按需流式粘贴，零预占本地空间';
     }
     if (sync.isSyncing) {
       final pct = '${(sync.progress * 100).round()}%';

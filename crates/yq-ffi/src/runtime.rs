@@ -1351,10 +1351,12 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             let snap = crate::vdisplay_host::refresh_local_vdd(&rt.state);
             DispatchResponse::ok_msg(snap.status_message).to_json()
         }
-        Command::VddInstall => match crate::vdisplay_host::dispatch_vdd_install(&rt.state) {
-            Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
-            Err(err) => DispatchResponse::err(err).to_json(),
-        },
+        Command::VddInstall => {
+            match crate::vdisplay_host::dispatch_vdd_install(&rt.state, &rt.data_dir) {
+                Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
+                Err(err) => DispatchResponse::err(err).to_json(),
+            }
+        }
         Command::SetVirtualDisplay {
             mode,
             width,

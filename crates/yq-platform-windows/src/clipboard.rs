@@ -652,11 +652,17 @@ impl Clipboard for WinClipboard {
     }
 
     fn text(&self) -> Result<Option<String>, PlatformError> {
+        if crate::clipboard_stream::is_virtual_clipboard_marker_available() {
+            return Ok(None);
+        }
         // SAFETY: one argument-only query.
         if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32) }.is_err() {
             return Ok(None);
         }
         let _open = open_clipboard()?;
+        if crate::clipboard_stream::is_virtual_clipboard_marker_available() {
+            return Ok(None);
+        }
         if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32) }.is_err() {
             return Ok(None);
         }
@@ -691,6 +697,9 @@ impl Clipboard for WinClipboard {
     }
 
     fn read_content(&self) -> Result<Option<ClipboardContent>, PlatformError> {
+        if crate::clipboard_stream::is_virtual_clipboard_marker_available() {
+            return Ok(None);
+        }
         // Priority: CF_HDROP -> CF_DIB -> CF_UNICODETEXT.
         let has_any = unsafe {
             IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_ok()
@@ -705,6 +714,9 @@ impl Clipboard for WinClipboard {
         // after `_open` drops (`CloseClipboard`).
         let dib_rgba = {
             let _open = open_clipboard()?;
+            if crate::clipboard_stream::is_virtual_clipboard_marker_available() {
+                return Ok(None);
+            }
             if unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32) }.is_ok()
                 && let Some(paths) = read_open_hdrop()?
             {

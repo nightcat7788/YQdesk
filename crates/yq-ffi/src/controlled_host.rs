@@ -1582,10 +1582,12 @@ async fn incoming_loop_windows(
     service_ctx: Option<crate::service_ipc::ServiceAgentContext>,
 ) {
     let (incoming_tx, stage_coord) = if session.granted() == permission::CONTROL {
-        let (in_tx, coord) = crate::clipboard_host::spawn_controlled_rich_clipboard_windows(
-            Arc::clone(&session),
-            control,
-        );
+        let (in_tx, coord) =
+            crate::folder_stage::spawn_controlled_rich_clipboard_windows_with_service(
+                Arc::clone(&session),
+                control,
+                service_ctx.clone(),
+            );
         (Some(in_tx), Some(coord))
     } else {
         drop(control);

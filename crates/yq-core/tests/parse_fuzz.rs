@@ -429,6 +429,34 @@ fn clipboard_frames_take_broken_and_lying_input() {
                 },
             ],
         },
+        ClipboardMessage::VirtualEntriesOffer {
+            batch_id: 4,
+            entries: vec![yq_core::protocol::ClipboardVirtualEntry {
+                rel_path: "Project/note.txt".into(),
+                size: 128,
+                is_dir: false,
+            }],
+        },
+        ClipboardMessage::VirtualStreamRequest {
+            stream_id: 9,
+            batch_id: 4,
+            entry_index: 0,
+            credits: 16,
+        },
+        ClipboardMessage::VirtualStreamCredit {
+            stream_id: 9,
+            credits: 2,
+        },
+        ClipboardMessage::VirtualStreamChunk {
+            stream_id: 9,
+            data: vec![1, 2, 3, 4],
+            eof: true,
+        },
+        ClipboardMessage::VirtualStreamCancel { stream_id: 9 },
+        ClipboardMessage::VirtualStreamError {
+            stream_id: 9,
+            message: "reparse refused".into(),
+        },
     ];
     let honest: Vec<Vec<u8>> = messages
         .iter()

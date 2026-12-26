@@ -72,6 +72,7 @@ slint-build = "~1.19"
 # Slint's femtovg renderer, with our present-mode patch (see the
 # `[patch.crates-io]` table below and vendor/i-slint-renderer-femtovg/YQDESK-PATCH.md).
 i-slint-renderer-femtovg = { path = "vendor/i-slint-renderer-femtovg", default-features = false }
+windows-core = "0.101.0"
 windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

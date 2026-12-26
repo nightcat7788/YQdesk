@@ -33,6 +33,15 @@ pub const CLIPBOARD_IMAGE_MAX_DIM: u32 = 8192;
 /// Maximum number of regular files carried in a single [`ClipboardMessage::Files`] batch.
 pub const CLIPBOARD_FILES_MAX_ITEMS: usize = 128;
 
+/// Maximum flattened file + directory entries carried in [`ClipboardMessage::VirtualEntriesOffer`].
+pub const CLIPBOARD_VIRTUAL_MAX_ENTRIES: usize = 2048;
+
+/// Maximum payload bytes carried in one [`ClipboardMessage::VirtualStreamChunk`] (`256 KiB`).
+pub const CLIPBOARD_VIRTUAL_CHUNK_MAX: usize = 256 * 1024;
+
+/// Maximum in-flight credit window (`16 * 256 KiB = 4 MiB`) per virtual file stream.
+pub const CLIPBOARD_VIRTUAL_WINDOW_CHUNKS: u32 = 16;
+
 /// First byte of every mouse-move datagram; any other first byte means the
 /// datagram is dropped.
 pub const MOVE_MARKER: u8 = 1;
@@ -125,6 +134,18 @@ pub struct ClipboardFsEntry {
     pub is_dir: bool,
 }
 
+/// Flattened relative file or directory entry advertised in
+/// [`ClipboardMessage::VirtualEntriesOffer`] (`FEATURE_VIRTUAL_CLIPBOARD`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardVirtualEntry {
+    /// Forward-slash relative path inside the copied selection (e.g. `"Docs"` or `"Docs/a.txt"`).
+    pub rel_path: String,
+    /// Uncompressed file byte size (`0` for directories).
+    pub size: u64,
+    /// `true` for a directory item, `false` for a regular file item.
+    pub is_dir: bool,
+}
+
 /// Append-only: never renumber, only add at the end.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClipboardMessage {
@@ -150,6 +171,40 @@ pub enum ClipboardMessage {
     Entries {
         batch_id: u64,
         entries: Vec<ClipboardFsEntry>,
+    },
+    /// Zero-prestage flattened virtual clipboard offer (`<= 2,048` entries),
+    /// gated on [`super::FEATURE_VIRTUAL_CLIPBOARD`].
+    VirtualEntriesOffer {
+        batch_id: u64,
+        entries: Vec<ClipboardVirtualEntry>,
+    },
+    /// Opens an on-demand byte stream for `entry_index` in active `batch_id`
+    /// with initial flow-control `credits` (`<= 16` chunks).
+    VirtualStreamRequest {
+        stream_id: u64,
+        batch_id: u64,
+        entry_index: u32,
+        credits: u32,
+    },
+    /// Replenishes flow-control `credits` as the receiver drains chunks.
+    VirtualStreamCredit {
+        stream_id: u64,
+        credits: u32,
+    },
+    /// One streamed file slice (`<= 256 KiB`) for `stream_id`.
+    VirtualStreamChunk {
+        stream_id: u64,
+        data: Vec<u8>,
+        eof: bool,
+    },
+    /// Receiver cancelled or dropped `IStream` for `stream_id`.
+    VirtualStreamCancel {
+        stream_id: u64,
+    },
+    /// Sender refused or aborted `stream_id` (stale batch, reparse point, I/O error).
+    VirtualStreamError {
+        stream_id: u64,
+        message: String,
     },
 }
 

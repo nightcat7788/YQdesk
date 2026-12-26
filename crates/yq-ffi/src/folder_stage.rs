@@ -28,7 +28,9 @@ use yq_core::protocol::{
     ClipboardMessage, ControlMessage, TransferId, encode_clipboard,
 };
 #[cfg(windows)]
-use yq_core::protocol::{FEATURE_FOLDER_TRANSFER, FEATURE_RICH_CLIPBOARD};
+use yq_core::protocol::{
+    FEATURE_FOLDER_TRANSFER, FEATURE_RICH_CLIPBOARD, FEATURE_VIRTUAL_CLIPBOARD,
+};
 #[cfg(windows)]
 use yq_core::transport::controlled::ControlledSession;
 
@@ -375,7 +377,8 @@ impl ControlledClipboardStageCoordinator {
 /// channel: sends `ClipboardMessage::Entries` (files + folders with recursive
 /// uncompressed sizes) when the peer supports `FEATURE_FOLDER_TRANSFER`, or
 /// falls back to `ClipboardMessage::Files` for older peers.
-pub async fn pump_controlled_local_files<F>(
+#[cfg(test)]
+pub(crate) async fn pump_controlled_local_files<F>(
     mut ev_rx: mpsc::UnboundedReceiver<RichClipboardEvent>,
     out_tx: mpsc::Sender<ClipboardMessage>,
     peer_folder_supported: F,
@@ -412,22 +415,37 @@ pub async fn pump_controlled_local_files<F>(
 }
 
 #[cfg(windows)]
-pub fn spawn_controlled_rich_clipboard_windows(
+pub fn spawn_controlled_rich_clipboard_windows_with_service(
     session: Arc<ControlledSession>,
     mut control: tokio::sync::broadcast::Receiver<ControlMessage>,
+    service_ctx: Option<crate::service_ipc::ServiceAgentContext>,
 ) -> (
     mpsc::Sender<ClipboardMessage>,
     Arc<ControlledClipboardStageCoordinator>,
 ) {
     let (sync_tx, sync_rx) = watch::channel(false);
     let (out_tx, out_rx) = mpsc::channel(CLIPBOARD_CHANNEL_CAP);
+    let (wire_in_tx, wire_in_rx) = mpsc::channel(CLIPBOARD_CHANNEL_CAP);
     let (in_tx, in_rx) = mpsc::channel(CLIPBOARD_CHANNEL_CAP);
     let (lw_tx, lw_rx) = mpsc::channel(LOCAL_WRITE_CAP);
-    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+
+    let (vhost, _vhost_pump) = crate::clipboard_stream_host::VirtualClipboardHost::new_controlled(
+        service_ctx,
+        out_tx.clone(),
+        Some(lw_tx.clone()),
+        sync_rx.clone(),
+        crate::clipboard_stream_host::OleClipboardMounter::new(),
+    );
+    tokio::spawn(crate::clipboard_stream_host::route_incoming_clipboard(
+        wire_in_rx,
+        in_tx,
+        Arc::clone(&vhost),
+    ));
 
     let out_tx_files = out_tx.clone();
     let peer_session = Arc::clone(&session);
-    let peer_folder_sess = Arc::clone(&session);
+    let peer_file_sess = Arc::clone(&session);
     tokio::spawn(run_rich_clipboard_sync(
         Box::new(WinClipboard::new()),
         RichClipboardEndpoints {
@@ -440,15 +458,41 @@ pub fn spawn_controlled_rich_clipboard_windows(
         move || peer_session.peer_features().has(FEATURE_RICH_CLIPBOARD),
     ));
     tokio::spawn(send_controlled_clipboard(out_rx, Arc::clone(&session)));
-    tokio::spawn(pump_controlled_local_files(
-        ev_rx,
-        out_tx_files,
-        move || {
-            peer_folder_sess
-                .peer_features()
-                .has(FEATURE_FOLDER_TRANSFER)
-        },
-    ));
+    tokio::spawn(async move {
+        while let Some(ev) = ev_rx.recv().await {
+            if let RichClipboardEvent::LocalFilesCopied { batch_id, paths } = ev {
+                let peer = peer_file_sess.peer_features();
+                if peer.has(FEATURE_VIRTUAL_CLIPBOARD) {
+                    vhost.on_local_files_copied(paths);
+                    continue;
+                }
+                let msg = if peer.has(FEATURE_FOLDER_TRANSFER) {
+                    let scanned =
+                        tokio::task::spawn_blocking(move || collect_clipboard_entries(&paths))
+                            .await;
+                    let Ok(Ok(entries)) = scanned else {
+                        continue;
+                    };
+                    if entries.is_empty() {
+                        continue;
+                    }
+                    ClipboardMessage::Entries { batch_id, entries }
+                } else {
+                    let (files, saw_dir) = collect_regular_file_items(&paths);
+                    if files.is_empty() && !saw_dir {
+                        continue;
+                    }
+                    ClipboardMessage::Files { batch_id, files }
+                };
+                if let Ok(frame) = encode_clipboard(&msg)
+                    && frame.len() <= CLIPBOARD_MAX_LEN + 4
+                    && out_tx_files.send(msg).await.is_err()
+                {
+                    break;
+                }
+            }
+        }
+    });
 
     tokio::spawn(async move {
         loop {
@@ -466,7 +510,7 @@ pub fn spawn_controlled_rich_clipboard_windows(
         Arc::new(Arc::clone(&session)) as Arc<dyn FileTransport>,
         lw_tx,
     );
-    (in_tx, stage_coord)
+    (wire_in_tx, stage_coord)
 }
 
 #[cfg(test)]

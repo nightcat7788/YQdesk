@@ -11,6 +11,8 @@
 mod account_host;
 mod auth_store;
 mod clipboard_host;
+#[cfg(windows)]
+mod clipboard_stream_host;
 mod controlled_host;
 mod controller_host;
 mod doctor_host;

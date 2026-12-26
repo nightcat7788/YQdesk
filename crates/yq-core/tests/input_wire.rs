@@ -139,11 +139,56 @@ fn clipboard_messages_round_trip_and_match_their_snapshot() {
         Err(FrameError::TooLarge)
     ));
     let mut unknown = encode_clipboard(&ClipboardMessage::Text("a".into())).unwrap();
-    unknown[4] = 7; // 变体号超出已知的
+    unknown[4] = 99; // 变体号超出已知的
     assert!(matches!(
         decode_clipboard(&unknown),
         Err(FrameError::Unknown)
     ));
+
+    // V4 Phase 2 append-only virtual clipboard variants round-trip within CLIPBOARD_MAX_LEN.
+    let virtual_cases = [
+        ClipboardMessage::VirtualEntriesOffer {
+            batch_id: 101,
+            entries: vec![
+                yq_core::protocol::ClipboardVirtualEntry {
+                    rel_path: "Docs".into(),
+                    size: 0,
+                    is_dir: true,
+                },
+                yq_core::protocol::ClipboardVirtualEntry {
+                    rel_path: "Docs/spec.pdf".into(),
+                    size: 1_048_576,
+                    is_dir: false,
+                },
+            ],
+        },
+        ClipboardMessage::VirtualStreamRequest {
+            stream_id: 7,
+            batch_id: 101,
+            entry_index: 1,
+            credits: 16,
+        },
+        ClipboardMessage::VirtualStreamCredit {
+            stream_id: 7,
+            credits: 4,
+        },
+        ClipboardMessage::VirtualStreamChunk {
+            stream_id: 7,
+            data: vec![0xAB; yq_core::protocol::CLIPBOARD_VIRTUAL_CHUNK_MAX],
+            eof: true,
+        },
+        ClipboardMessage::VirtualStreamCancel { stream_id: 7 },
+        ClipboardMessage::VirtualStreamError {
+            stream_id: 7,
+            message: "批次已过期".into(),
+        },
+    ];
+    for (offset, vc) in virtual_cases.iter().enumerate() {
+        let vf = encode_clipboard(vc).unwrap();
+        assert_eq!(&vf[4..8], &((4 + offset) as u32).to_le_bytes());
+        assert!(vf.len() <= CLIPBOARD_MAX_LEN + 4);
+        assert_eq!(&decode_clipboard(&vf).unwrap(), vc);
+    }
 }
 
 #[tokio::test]

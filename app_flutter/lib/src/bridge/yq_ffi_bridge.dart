@@ -2644,6 +2644,12 @@ class YqFfiBridge extends ChangeNotifier {
 
       case 'vdd_refresh':
         final vdd = _state.vdd;
+        if (vdd.busy) {
+          return const YqCommandResult(
+            ok: false,
+            message: '虚拟显示器驱动正在下载或安装中，请稍候',
+          );
+        }
         if (!vdd.supported) {
           const msg = '当前系统暂不支持 Windows 虚拟显示器驱动检测';
           _state = _state.copyWith(vdd: vdd.copyWith(statusMessage: msg));
@@ -2667,9 +2673,17 @@ class YqFfiBridge extends ChangeNotifier {
 
       case 'vdd_install':
         final vdd = _state.vdd;
+        if (vdd.busy) {
+          return const YqCommandResult(
+            ok: false,
+            message: '虚拟显示器驱动正在下载或安装中，请勿重复点击',
+          );
+        }
         if (!vdd.supported) {
           const msg = '仅 Windows 被控端支持安装虚拟显示器驱动（MttVDD）';
-          _state = _state.copyWith(vdd: vdd.copyWith(statusMessage: msg));
+          _state = _state.copyWith(
+            vdd: vdd.copyWith(busy: false, statusMessage: msg),
+          );
           return const YqCommandResult(ok: false, message: msg);
         }
         const installedMsg =
@@ -2677,6 +2691,7 @@ class YqFfiBridge extends ChangeNotifier {
         _state = _state.copyWith(
           vdd: vdd.copyWith(
             installed: true,
+            busy: false,
             backend: 'MttVDD',
             statusMessage: installedMsg,
           ),

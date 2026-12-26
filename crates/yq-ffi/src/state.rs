@@ -265,6 +265,8 @@ impl Default for ShareLinkSnapshot {
 pub struct VddSnapshot {
     pub supported: bool,
     pub installed: bool,
+    #[serde(default)]
+    pub busy: bool,
     pub backend: String,
     pub status_message: String,
 }
@@ -276,6 +278,7 @@ impl Default for VddSnapshot {
             Self {
                 supported: true,
                 installed: false,
+                busy: false,
                 backend: String::new(),
                 status_message: "尚未检测虚拟显示器驱动".to_owned(),
             }
@@ -285,6 +288,7 @@ impl Default for VddSnapshot {
             Self {
                 supported: false,
                 installed: false,
+                busy: false,
                 backend: String::new(),
                 status_message: "当前平台暂不支持 Windows 虚拟显示器驱动".to_owned(),
             }
@@ -474,7 +478,7 @@ pub struct SessionSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClipboardSyncSnapshot {
-    /// `"idle" | "confirm" | "syncing" | "ready" | "error"`.
+    /// `"idle" | "confirm" | "virtual_ready" | "syncing" | "ready" | "error"`.
     pub phase: String,
     /// `"none" | "remote_to_local" | "local_to_remote"`.
     pub direction: String,

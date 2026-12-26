@@ -12,6 +12,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -114,6 +115,13 @@ pub enum ClipboardLocalWrite {
     },
     Files {
         paths: Vec<PathBuf>,
+        reply: Option<oneshot::Sender<Result<(), String>>>,
+    },
+    /// Serializes an external platform clipboard operation (e.g. mounting an
+    /// OLE virtual `IDataObject`) through the single clipboard writer loop,
+    /// refreshing `last_seq` and resetting `last_fingerprint`.
+    Custom {
+        fut: Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
         reply: Option<oneshot::Sender<Result<(), String>>>,
     },
 }
@@ -794,6 +802,16 @@ pub async fn run_rich_clipboard_sync_with<F>(
                     }
                     emit(RichClipboardEvent::RemoteEntriesCopied { batch_id, entries });
                 }
+                Some(
+                    ClipboardMessage::VirtualEntriesOffer { .. }
+                    | ClipboardMessage::VirtualStreamRequest { .. }
+                    | ClipboardMessage::VirtualStreamCredit { .. }
+                    | ClipboardMessage::VirtualStreamChunk { .. }
+                    | ClipboardMessage::VirtualStreamCancel { .. }
+                    | ClipboardMessage::VirtualStreamError { .. },
+                ) => {
+                    debug!("virtual clipboard frame bypassed stream router; ignoring in base loop");
+                }
                 None => return,
             },
             write_req = recv_local_write(&mut local_writes) => {
@@ -850,6 +868,22 @@ pub async fn run_rich_clipboard_sync_with<F>(
                             }
                         }
                     }
+                    ClipboardLocalWrite::Custom { fut, reply } => {
+                        match fut.await {
+                            Ok(()) => {
+                                last_seq = current_seq(&*clip).or(last_seq);
+                                last_fingerprint = None;
+                                if let Some(tx) = reply {
+                                    let _ = tx.send(Ok(()));
+                                }
+                            }
+                            Err(err) => {
+                                if let Some(tx) = reply {
+                                    let _ = tx.send(Err(err));
+                                }
+                            }
+                        }
+                    }
                 }
             },
             change = enabled.changed(), if watch_open => match change {
@@ -871,7 +905,8 @@ fn reply_write(req: ClipboardLocalWrite, res: Result<(), String>) {
     let tx = match req {
         ClipboardLocalWrite::Text { reply, .. }
         | ClipboardLocalWrite::Image { reply, .. }
-        | ClipboardLocalWrite::Files { reply, .. } => reply,
+        | ClipboardLocalWrite::Files { reply, .. }
+        | ClipboardLocalWrite::Custom { reply, .. } => reply,
     };
     if let Some(tx) = tx {
         let _ = tx.send(res);

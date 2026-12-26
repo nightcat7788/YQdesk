@@ -499,24 +499,39 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final backendLabel = vdd.backend.trim().isNotEmpty
         ? vdd.backend.trim()
         : 'MttVDD';
-    final badgeLabel = vdd.installed ? '已就绪 · $backendLabel' : '未安装虚拟屏驱动';
-    final badgeBg = vdd.installed ? p.okBg : p.cardSubtleBg;
-    final badgeBorder = vdd.installed ? p.okBorder : p.borderStrong;
-    final badgeFg = vdd.installed ? p.okFg : p.textSecondary;
-    final badgeIcon = vdd.installed
-        ? Icons.check_circle_rounded
-        : Icons.monitor_rounded;
+    final badgeLabel = vdd.busy
+        ? '正在下载/安装驱动…'
+        : (vdd.installed ? '已就绪 · $backendLabel' : '未安装虚拟屏驱动');
+    final badgeBg = vdd.busy
+        ? p.infoBg
+        : (vdd.installed ? p.okBg : p.cardSubtleBg);
+    final badgeBorder = vdd.busy
+        ? p.infoBorder
+        : (vdd.installed ? p.okBorder : p.borderStrong);
+    final badgeFg = vdd.busy
+        ? p.infoFg
+        : (vdd.installed ? p.okFg : p.textSecondary);
+    final badgeIcon = vdd.busy
+        ? Icons.downloading_rounded
+        : (vdd.installed ? Icons.check_circle_rounded : Icons.monitor_rounded);
 
     final msg = vdd.statusMessage.trim();
     final bannerKind =
-        (msg.contains('失败') || msg.contains('错误') || msg.contains('拒绝'))
+        (msg.contains('失败') ||
+                msg.contains('错误') ||
+                msg.contains('拒绝') ||
+                msg.contains('不匹配') ||
+                msg.contains('超时'))
         ? YqNetworkStatusKind.error
-        : (vdd.installed ? YqNetworkStatusKind.ok : YqNetworkStatusKind.info);
+        : (vdd.installed && !vdd.busy
+              ? YqNetworkStatusKind.ok
+              : YqNetworkStatusKind.info);
 
     return YqSectionCard(
       key: const Key('settings_vdd_card'),
       title: '虚拟显示器与无屏远控',
-      subtitle: '支持主控自适应零黑边分辨率、无显示器/合盖主机保底远控、平板/副机无线扩展副屏（兼容开源 MttVDD）',
+      subtitle:
+          '支持主控自适应零黑边分辨率、无显示器/合盖主机保底远控与无线扩展副屏；本地离线包优先，缺失时自动下载 SHA-256 校验的开源签名 MttVDD 驱动',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -561,16 +576,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
             children: [
               OutlinedButton.icon(
                 key: const Key('vdd_refresh_btn'),
-                onPressed: () => widget.bridge.vddRefresh(),
+                onPressed: vdd.busy ? null : () => widget.bridge.vddRefresh(),
                 icon: const Icon(Icons.refresh_rounded, size: 17),
                 label: const Text('重新检测'),
               ),
-              if (!vdd.installed)
+              if (!vdd.installed || vdd.busy)
                 FilledButton.icon(
                   key: const Key('vdd_install_btn'),
-                  onPressed: () => widget.bridge.vddInstall(),
-                  icon: const Icon(Icons.download_for_offline_rounded, size: 17),
-                  label: const Text('安装驱动'),
+                  onPressed: vdd.busy ? null : () => widget.bridge.vddInstall(),
+                  icon: vdd.busy
+                      ? _buildSpinner(p.textMuted)
+                      : const Icon(
+                          Icons.download_for_offline_rounded,
+                          size: 17,
+                        ),
+                  label: Text(vdd.busy ? '正在下载/安装…' : '安装驱动'),
                 ),
             ],
           ),

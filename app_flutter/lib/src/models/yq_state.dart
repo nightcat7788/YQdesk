@@ -646,12 +646,14 @@ class YqVddState {
   const YqVddState({
     this.supported = false,
     this.installed = false,
+    this.busy = false,
     this.backend = '',
     this.statusMessage = '',
   });
 
   final bool supported;
   final bool installed;
+  final bool busy;
   final String backend;
   final String statusMessage;
 
@@ -659,6 +661,7 @@ class YqVddState {
     return YqVddState(
       supported: _asBool(json['supported']),
       installed: _asBool(json['installed']),
+      busy: _asBool(json['busy']),
       backend: _asString(json['backend']),
       statusMessage: _asString(json['statusMessage']),
     );
@@ -667,6 +670,7 @@ class YqVddState {
   Map<String, dynamic> toJson() => {
     'supported': supported,
     'installed': installed,
+    'busy': busy,
     'backend': backend,
     'statusMessage': statusMessage,
   };
@@ -674,12 +678,14 @@ class YqVddState {
   YqVddState copyWith({
     bool? supported,
     bool? installed,
+    bool? busy,
     String? backend,
     String? statusMessage,
   }) {
     return YqVddState(
       supported: supported ?? this.supported,
       installed: installed ?? this.installed,
+      busy: busy ?? this.busy,
       backend: backend ?? this.backend,
       statusMessage: statusMessage ?? this.statusMessage,
     );
@@ -691,13 +697,14 @@ class YqVddState {
     return other is YqVddState &&
         other.supported == supported &&
         other.installed == installed &&
+        other.busy == busy &&
         other.backend == backend &&
         other.statusMessage == statusMessage;
   }
 
   @override
   int get hashCode =>
-      Object.hash(supported, installed, backend, statusMessage);
+      Object.hash(supported, installed, busy, backend, statusMessage);
 }
 
 class YqShareLinkState {
@@ -1985,7 +1992,7 @@ class YqClipboardSyncState {
     this.primaryPath = '',
   });
 
-  /// `'idle' | 'confirm' | 'syncing' | 'ready' | 'error'`
+  /// `'idle' | 'confirm' | 'virtual_ready' | 'syncing' | 'ready' | 'error'`
   final String phase;
 
   /// `'none' | 'remote_to_local' | 'local_to_remote'`
@@ -2001,9 +2008,10 @@ class YqClipboardSyncState {
   final String message;
   final String primaryPath;
 
-  bool get isVisible => phase != 'idle';
+  bool get isVisible => phase != 'idle' || isVirtualReady;
   bool get isIdle => phase == 'idle';
   bool get isConfirm => phase == 'confirm';
+  bool get isVirtualReady => phase == 'virtual_ready';
   bool get isSyncing => phase == 'syncing';
   bool get isReady => phase == 'ready';
   bool get isError => phase == 'error';
@@ -2990,6 +2998,8 @@ String _parseClipboardSyncPhase(Object? raw) {
   switch (_asString(raw).toLowerCase().trim()) {
     case 'confirm':
       return 'confirm';
+    case 'virtual_ready':
+      return 'virtual_ready';
     case 'syncing':
       return 'syncing';
     case 'ready':

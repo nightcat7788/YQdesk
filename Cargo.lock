@@ -8976,15 +8976,18 @@ dependencies = [
 name = "yq-ffi"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "getrandom 0.2.17",
  "iroh",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "windows 0.101.0",
+ "windows-core 0.101.0",
  "yq-core",
  "yq-platform-windows",
  "yq-server",
@@ -8994,10 +8997,12 @@ dependencies = [
 name = "yq-platform-windows"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "i-slint-renderer-femtovg",
  "iroh",
  "png",
  "pollster",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -9007,6 +9012,7 @@ dependencies = [
  "tracing",
  "windows 0.101.0",
  "windows 0.62.2",
+ "windows-core 0.101.0",
  "yq-core",
  "yq-platform-windows",
 ]

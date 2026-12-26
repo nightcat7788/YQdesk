@@ -404,6 +404,17 @@ pub fn install_bundled_vdd_driver(exe_dir: &Path) -> Result<String, String> {
     let Some(inf_path) = find_bundled_vdd_inf(exe_dir) else {
         return Err(MISSING_BUNDLED_VDD_MSG.to_owned());
     };
+    install_vdd_inf_via_pnputil(&inf_path)
+}
+
+/// Installs an offline or SHA-256 verified `.inf` file via UAC-elevated
+/// `System32\pnputil.exe /add-driver "<inf>" /install`.
+pub fn install_vdd_inf_via_pnputil(inf_path: &Path) -> Result<String, String> {
+    let meta = std::fs::symlink_metadata(inf_path)
+        .map_err(|e| format!("无法读取驱动清单文件元数据：{e}"))?;
+    if !meta.is_file() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err("驱动清单文件无效或为重解析点，已拒绝安装".to_owned());
+    }
     let pnputil = system32_pnputil_path();
     let file_wide = to_wide_nul(&pnputil.to_string_lossy());
     let params = format!(

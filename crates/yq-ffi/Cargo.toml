@@ -21,8 +21,11 @@ getrandom.workspace = true
 [target.'cfg(windows)'.dependencies]
 yq-platform-windows.workspace = true
 windows.workspace = true
+windows-core.workspace = true
 
 [dev-dependencies]
+flate2.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 yq-core = { workspace = true, features = ["testutil"] }
 yq-server.workspace = true

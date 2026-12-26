@@ -16,6 +16,8 @@ pub mod capture_wgc;
 #[cfg(windows)]
 pub mod clipboard;
 #[cfg(windows)]
+pub mod clipboard_stream;
+#[cfg(windows)]
 pub mod color;
 #[cfg(windows)]
 pub mod cursor;
@@ -67,6 +69,8 @@ mod texture_pool;
 pub mod tray;
 #[cfg(windows)]
 pub mod true_color;
+#[cfg(windows)]
+pub mod vdd_installer;
 #[cfg(windows)]
 pub mod virtual_display;
 

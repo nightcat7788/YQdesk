@@ -18,7 +18,8 @@ use yq_core::clipboard::{
 use yq_core::file::{Direction, FileEngine, FileTransport, TransferState, TransferView};
 use yq_core::protocol::{
     CLIPBOARD_FILES_MAX_ITEMS, ClipboardFileItem, ClipboardFsEntry, ControlMessage,
-    FEATURE_FOLDER_TRANSFER, FEATURE_RICH_CLIPBOARD, TransferId, permission,
+    FEATURE_FOLDER_TRANSFER, FEATURE_RICH_CLIPBOARD, FEATURE_VIRTUAL_CLIPBOARD, TransferId,
+    permission,
 };
 use yq_core::transport::controller::ControllerSession;
 
@@ -26,8 +27,6 @@ use yq_core::transport::controller::ControllerSession;
 use yq_platform_windows::clipboard::WinClipboard;
 
 pub use crate::folder_stage::ControlledClipboardStageCoordinator;
-#[cfg(windows)]
-pub use crate::folder_stage::spawn_controlled_rich_clipboard_windows;
 #[cfg(test)]
 use crate::folder_stage::{ControlledStageTracker, StageOutcome};
 use crate::folder_stage::{
@@ -207,6 +206,10 @@ struct CoordinatorInner {
     transport: Option<Arc<dyn FileTransport>>,
     engine: Option<Arc<FileEngine>>,
     peer_rich_fn: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    #[cfg(windows)]
+    peer_virtual_fn: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    #[cfg(windows)]
+    virtual_host: Option<Arc<crate::clipboard_stream_host::VirtualClipboardHost>>,
     local_write_tx: Option<mpsc::Sender<ClipboardLocalWrite>>,
     cancelled_pull_absorber: usize,
     absorbed_ids: HashSet<TransferId>,
@@ -219,6 +222,10 @@ impl Default for CoordinatorInner {
             transport: None,
             engine: None,
             peer_rich_fn: None,
+            #[cfg(windows)]
+            peer_virtual_fn: None,
+            #[cfg(windows)]
+            virtual_host: None,
             local_write_tx: None,
             cancelled_pull_absorber: 0,
             absorbed_ids: HashSet::new(),
@@ -297,9 +304,43 @@ impl ControllerClipboardCoordinator {
         }
     }
 
+    #[cfg(windows)]
+    pub fn attach_virtual_host(
+        &self,
+        host: Arc<crate::clipboard_stream_host::VirtualClipboardHost>,
+        peer_virtual_fn: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) {
+        let mut guard = self.lock();
+        guard.virtual_host = Some(host);
+        guard.peer_virtual_fn = Some(peer_virtual_fn);
+    }
+
+    #[cfg(windows)]
+    pub fn peer_supports_virtual_clipboard(&self) -> bool {
+        let f = self.lock().peer_virtual_fn.clone();
+        f.is_some_and(|check| check())
+    }
+
+    #[cfg(windows)]
+    pub fn reset_legacy_for_virtual(&self) {
+        self.local_scan_gen.fetch_add(1, Ordering::AcqRel);
+        self.abort_active_transfers();
+        self.lock().phase = CoordinatorPhase::Idle;
+    }
+
     pub fn detach_and_reset(&self) {
         self.local_scan_gen.fetch_add(1, Ordering::AcqRel);
         self.abort_active_transfers();
+        #[cfg(windows)]
+        let vhost = {
+            let mut guard = self.lock();
+            guard.peer_virtual_fn = None;
+            guard.virtual_host.take()
+        };
+        #[cfg(windows)]
+        if let Some(vh) = vhost {
+            vh.abort_all_and_revoke();
+        }
         {
             let mut guard = self.lock();
             guard.phase = CoordinatorPhase::Idle;
@@ -316,11 +357,23 @@ impl ControllerClipboardCoordinator {
     pub fn cancel_sync(&self) {
         self.local_scan_gen.fetch_add(1, Ordering::AcqRel);
         self.abort_active_transfers();
+        #[cfg(windows)]
+        let vhost = self.lock().virtual_host.clone();
+        #[cfg(windows)]
+        if let Some(vh) = vhost {
+            vh.cancel_active_virtual();
+        }
         self.lock().phase = CoordinatorPhase::Idle;
         self.set_snapshot(ClipboardSyncSnapshot::default());
     }
 
     pub fn dismiss(&self) {
+        #[cfg(windows)]
+        if let Some(vh) = self.lock().virtual_host.clone()
+            && !vh.can_dismiss_capsule()
+        {
+            return;
+        }
         let should_clear = {
             let mut guard = self.lock();
             match guard.phase {
@@ -446,6 +499,16 @@ impl ControllerClipboardCoordinator {
     }
 
     pub fn on_local_files_copied(self: &Arc<Self>, paths: Vec<PathBuf>, bypass_confirm: bool) {
+        #[cfg(windows)]
+        if !bypass_confirm && self.peer_supports_virtual_clipboard() {
+            let maybe_vh = self.lock().virtual_host.clone();
+            if let Some(vh) = maybe_vh {
+                self.reset_legacy_for_virtual();
+                vh.on_local_files_copied(paths);
+                return;
+            }
+        }
+
         let folder_supported = self.peer_supports_folder();
         let scan_id = self.local_scan_gen.fetch_add(1, Ordering::AcqRel) + 1;
         if folder_supported && paths_contain_real_directory(&paths) {
@@ -1283,11 +1346,32 @@ impl ControllerClipboardHost {
         }
         let (cb_tx, cb_rx) = watch::channel(true);
         let (out_tx, out_rx) = mpsc::channel(CLIPBOARD_CHANNEL_CAP);
+        let (wire_in_tx, wire_in_rx) = mpsc::channel(CLIPBOARD_CHANNEL_CAP);
         let (in_tx, in_rx) = mpsc::channel(CLIPBOARD_CHANNEL_CAP);
         let (lw_tx, lw_rx) = mpsc::channel(LOCAL_WRITE_CAP);
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
 
-        self.coordinator.set_local_write_sender(Some(lw_tx));
+        self.coordinator.set_local_write_sender(Some(lw_tx.clone()));
+        let takeover_coord = Arc::clone(&self.coordinator);
+        let (vhost, vhost_pump) =
+            crate::clipboard_stream_host::VirtualClipboardHost::new_controller(
+                Arc::clone(&self.state),
+                out_tx.clone(),
+                Some(lw_tx),
+                cb_rx.clone(),
+                crate::clipboard_stream_host::OleClipboardMounter::new(),
+                Some(Arc::new(move || takeover_coord.reset_legacy_for_virtual())),
+            );
+        let vpeer_sess = Arc::clone(session);
+        self.coordinator.attach_virtual_host(
+            Arc::clone(&vhost),
+            Arc::new(move || vpeer_sess.peer_features().has(FEATURE_VIRTUAL_CLIPBOARD)),
+        );
+        self.tasks.push(vhost_pump);
+        self.tasks.push(tokio::spawn(
+            crate::clipboard_stream_host::route_incoming_clipboard(wire_in_rx, in_tx, vhost),
+        ));
+
         let _ = session
             .send_control(ControlMessage::SetClipboardSync { enabled: true })
             .await;
@@ -1310,7 +1394,7 @@ impl ControllerClipboardHost {
         )));
         self.tasks.push(tokio::spawn(receive_controller_clipboard(
             Arc::clone(session),
-            in_tx,
+            wire_in_tx,
         )));
 
         let coord = Arc::clone(&self.coordinator);

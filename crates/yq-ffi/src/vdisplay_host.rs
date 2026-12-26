@@ -4,8 +4,9 @@
 //! glue, and pure controller session helpers extracted to keep every source
 //! file well below the 2,000-line ceiling.
 
+use std::path::Path;
 #[cfg(windows)]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,9 +46,14 @@ use yq_platform_windows::input::{DisplayMap, DisplayRect, virtual_desktop_bounds
 #[cfg(windows)]
 use yq_platform_windows::media::{controlled_encoder_for, enumerate_displays};
 #[cfg(windows)]
+use yq_platform_windows::vdd_installer::{
+    VddPackageSpec, current_arch_vdd_package, download_and_extract_vdd_driver_blocking,
+    find_offline_vdd_inf,
+};
+#[cfg(windows)]
 use yq_platform_windows::virtual_display::{
     MISSING_BUNDLED_VDD_MSG, SessionVirtualDisplayGuard, VddDriverInfo, VirtualDisplayController,
-    VirtualDisplayOutcome, detect_vdd_driver, find_bundled_vdd_inf, install_bundled_vdd_driver,
+    VirtualDisplayOutcome, detect_vdd_driver, install_vdd_inf_via_pnputil,
 };
 
 #[cfg(windows)]
@@ -146,6 +152,7 @@ fn vdd_info_to_snapshot(info: VddDriverInfo) -> VddSnapshot {
     VddSnapshot {
         supported: info.supported,
         installed: info.installed,
+        busy: false,
         backend: info.backend,
         status_message: info.status_message,
     }
@@ -164,7 +171,13 @@ pub(crate) fn probe_local_vdd_snapshot() -> VddSnapshot {
 }
 
 /// Re-runs read-only VDD detection and updates `AppStateSnapshot.vdd`.
+/// Preserves `busy = true` and the live progress message while an online
+/// download or `pnputil` install is actively in flight.
 pub(crate) fn refresh_local_vdd(state: &AppState) -> VddSnapshot {
+    #[cfg(windows)]
+    if VDD_INSTALL_BUSY.load(Ordering::Acquire) {
+        return state.snapshot().vdd;
+    }
     let snap = probe_local_vdd_snapshot();
     state.update(|s| s.vdd = snap.clone());
     snap
@@ -179,57 +192,161 @@ fn resolve_exe_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Dispatches `{"op": "vdd_install"}` using the running executable's directory.
-pub(crate) fn dispatch_vdd_install(state: &Arc<AppState>) -> Result<String, String> {
+/// Dispatches `{"op": "vdd_install"}`: checks offline driver packages
+/// (`YQDESK_VDD_DIR` -> `<exe_dir>\drivers\vdd` -> `<data_dir>\drivers\vdd`),
+/// falling back in production to SHA-256 verified automatic download and
+/// pure-Rust bounded ZIP extraction into `<data_dir>\drivers\vdd\`, then
+/// invokes UAC `pnputil` and refreshes `vdd`.
+pub(crate) fn dispatch_vdd_install(
+    state: &Arc<AppState>,
+    data_dir: &Path,
+) -> Result<String, String> {
     #[cfg(windows)]
     {
         let exe_dir = resolve_exe_dir();
-        dispatch_vdd_install_from_dir(state, &exe_dir)
+        let allow_online = !cfg!(test) || std::env::var_os("YQDESK_VDD_DOWNLOAD_URLS").is_some();
+        dispatch_vdd_install_with_runner(
+            state,
+            &exe_dir,
+            data_dir,
+            None,
+            allow_online,
+            install_vdd_inf_via_pnputil,
+        )
     }
     #[cfg(not(windows))]
     {
+        let _ = data_dir;
         let msg = "当前平台暂不支持安装 Windows 虚拟显示器驱动".to_owned();
-        state.update(|s| s.vdd.status_message = msg.clone());
+        state.update(|s| {
+            s.vdd.busy = false;
+            s.vdd.status_message = msg.clone();
+        });
         Err(msg)
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 pub(crate) fn dispatch_vdd_install_from_dir(
     state: &Arc<AppState>,
     exe_dir: &Path,
 ) -> Result<String, String> {
-    if find_bundled_vdd_inf(exe_dir).is_none() {
+    if VDD_INSTALL_BUSY.load(Ordering::Acquire) {
+        return Err("正在下载或安装虚拟显示器驱动，请稍候".to_owned());
+    }
+    if yq_platform_windows::virtual_display::find_bundled_vdd_inf(exe_dir).is_none() {
         let msg = MISSING_BUNDLED_VDD_MSG.to_owned();
-        state.update(|s| s.vdd.status_message = msg.clone());
+        state.update(|s| {
+            s.vdd.busy = false;
+            s.vdd.status_message = msg.clone();
+        });
         return Err(msg);
     }
+    dispatch_vdd_install_with_runner(
+        state,
+        exe_dir,
+        exe_dir,
+        None,
+        false,
+        install_vdd_inf_via_pnputil,
+    )
+}
 
+#[cfg(windows)]
+pub(crate) fn dispatch_vdd_install_with_runner<F>(
+    state: &Arc<AppState>,
+    exe_dir: &Path,
+    data_dir: &Path,
+    package_override: Option<VddPackageSpec>,
+    allow_default_online: bool,
+    pnp_runner: F,
+) -> Result<String, String>
+where
+    F: FnOnce(&Path) -> Result<String, String> + Send + 'static,
+{
     if VDD_INSTALL_BUSY
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        return Err("正在安装虚拟显示器驱动，请稍候".to_owned());
+        return Err("正在下载或安装虚拟显示器驱动，请稍候".to_owned());
     }
 
+    let offline_inf = find_offline_vdd_inf(exe_dir, data_dir);
+    if offline_inf.is_none() && package_override.is_none() && !allow_default_online {
+        VDD_INSTALL_BUSY.store(false, Ordering::Release);
+        let msg = MISSING_BUNDLED_VDD_MSG.to_owned();
+        state.update(|s| {
+            s.vdd.busy = false;
+            s.vdd.status_message = msg.clone();
+        });
+        return Err(msg);
+    }
+
+    let online_spec = if offline_inf.is_none() {
+        match package_override {
+            Some(spec) => Some(spec),
+            None => match current_arch_vdd_package() {
+                Ok(spec) => Some(spec),
+                Err(err) => {
+                    VDD_INSTALL_BUSY.store(false, Ordering::Release);
+                    state.update(|s| {
+                        s.vdd.busy = false;
+                        s.vdd.status_message = err.clone();
+                    });
+                    return Err(err);
+                }
+            },
+        }
+    } else {
+        None
+    };
+
+    let init_msg = if offline_inf.is_some() {
+        "检测到本地离线驱动包，等待管理员授权并安装虚拟显示器驱动…".to_owned()
+    } else {
+        "本地未找到离线包，正在自动下载并校验开源签名 MttVDD 驱动…".to_owned()
+    };
     state.update(|s| {
-        s.vdd.status_message = "等待管理员授权并安装虚拟显示器驱动…".to_owned();
+        s.vdd.busy = true;
+        s.vdd.status_message = init_msg;
     });
 
     let state_clone = Arc::clone(state);
-    let dir_owned = exe_dir.to_path_buf();
+    let data_dir_owned = data_dir.to_path_buf();
     let spawned = std::thread::Builder::new()
         .name("yq-vdd-install".into())
         .spawn(move || {
-            struct BusyGuard;
+            struct BusyGuard(Arc<AppState>);
             impl Drop for BusyGuard {
                 fn drop(&mut self) {
                     VDD_INSTALL_BUSY.store(false, Ordering::Release);
+                    self.0.update(|s| s.vdd.busy = false);
                 }
             }
-            let _guard = BusyGuard;
-            let outcome = install_bundled_vdd_driver(&dir_owned);
+            let _guard = BusyGuard(Arc::clone(&state_clone));
+
+            let resolved_inf = match offline_inf {
+                Some(inf) => Ok(inf),
+                None => {
+                    let spec = online_spec.expect("online_spec resolved when offline_inf is None");
+                    download_and_extract_vdd_driver_blocking(&data_dir_owned, &spec)
+                }
+            };
+
+            let outcome = match resolved_inf {
+                Ok(inf_path) => {
+                    state_clone.update(|s| {
+                        s.vdd.busy = true;
+                        s.vdd.status_message =
+                            "驱动包就绪，等待管理员授权并安装虚拟显示器驱动…".to_owned();
+                    });
+                    pnp_runner(&inf_path)
+                }
+                Err(dl_err) => Err(dl_err),
+            };
+
             let mut snap = vdd_info_to_snapshot(detect_vdd_driver());
+            snap.busy = false;
             match outcome {
                 Ok(ok_msg) => {
                     if !snap.installed {
@@ -246,7 +363,10 @@ pub(crate) fn dispatch_vdd_install_from_dir(
     if let Err(err) = spawned {
         VDD_INSTALL_BUSY.store(false, Ordering::Release);
         let msg = format!("无法启动驱动安装线程：{err}");
-        state.update(|s| s.vdd.status_message = msg.clone());
+        state.update(|s| {
+            s.vdd.busy = false;
+            s.vdd.status_message = msg.clone();
+        });
         return Err(msg);
     }
 
@@ -1288,5 +1408,195 @@ mod tests {
         controlled.close().await;
         let _ = controlled_ep.endpoint.close().await;
         let _ = controller_ep.endpoint.close().await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn vdd_install_online_fallback_tracks_busy_verifies_sha256_extracts_inf_and_rejects_tampering()
+     {
+        use flate2::Compression;
+        use flate2::Crc;
+        use flate2::write::DeflateEncoder;
+        use sha2::{Digest, Sha256};
+        use std::io::Write as _;
+        use std::time::{Duration, Instant};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        fn make_single_file_zip(name: &str, data: &[u8]) -> Vec<u8> {
+            let mut crc = Crc::new();
+            crc.update(data);
+            let crc32 = crc.sum();
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(data).unwrap();
+            let comp = enc.finish().unwrap();
+            let nb = name.as_bytes();
+            let mut out = Vec::new();
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&8u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&crc32.to_le_bytes());
+            out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(nb);
+            out.extend_from_slice(&comp);
+            let cd_off = out.len() as u32;
+            let mut cd = Vec::new();
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&8u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&crc32.to_le_bytes());
+            cd.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(nb);
+            let cd_len = cd.len() as u32;
+            out.extend_from_slice(&cd);
+            out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&cd_len.to_le_bytes());
+            out.extend_from_slice(&cd_off.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        }
+
+        async fn serve_bytes_once(body: Vec<u8>) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut r = [0u8; 512];
+                    let _ = sock.read(&mut r).await;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                }
+            });
+            format!("http://{addr}/vdd.zip")
+        }
+
+        let zip = make_single_file_zip(
+            "MttVDD/MttVDD.inf",
+            b"[Version]\r\nSignature=\"$WINDOWS NT$\"\r\n",
+        );
+        let digest: [u8; 32] = Sha256::digest(&zip).into();
+        let sha_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+
+        // Check serde backward-compat for `VddSnapshot.busy` (`#[serde(default)]`).
+        let legacy: VddSnapshot = serde_json::from_str(
+            r#"{"supported":true,"installed":false,"backend":"","statusMessage":"ok"}"#,
+        )
+        .unwrap();
+        assert!(!legacy.busy);
+
+        let exe_dir = tempfile::tempdir().unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::default());
+
+        // 1. Valid local HTTP download -> `busy = true` -> extract `.inf` -> mock pnp_runner -> `busy = false`.
+        let url_ok = serve_bytes_once(zip.clone()).await;
+        let spec_ok = VddPackageSpec {
+            arch: "x86_64",
+            urls: vec![url_ok],
+            expected_sha256_hex: sha_hex.clone(),
+            connect_timeout: Duration::from_secs(3),
+            total_timeout: Duration::from_secs(5),
+        };
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let installed_inf = Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+        let installed_inf_clone = Arc::clone(&installed_inf);
+
+        dispatch_vdd_install_with_runner(
+            &state,
+            exe_dir.path(),
+            data_dir.path(),
+            Some(spec_ok),
+            false,
+            move |inf_path| {
+                let _ = gate_rx.recv_timeout(Duration::from_secs(3));
+                *installed_inf_clone.lock().unwrap() = Some(inf_path.to_path_buf());
+                Ok("模拟 pnputil 驱动安装成功".to_owned())
+            },
+        )
+        .unwrap();
+
+        assert!(
+            state.snapshot().vdd.busy,
+            "vdd.busy must be true while active"
+        );
+        // Double-click while busy is rejected cleanly.
+        assert!(dispatch_vdd_install_from_dir(&state, exe_dir.path()).is_err());
+        // `refresh_local_vdd` preserves `busy == true`.
+        assert!(refresh_local_vdd(&state).busy);
+
+        let _ = gate_tx.send(());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.snapshot().vdd.busy {
+            assert!(Instant::now() < deadline, "vdd install did not finish");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let landed_inf = installed_inf
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("pnp_runner invoked");
+        assert!(landed_inf.is_file());
+        assert!(landed_inf.starts_with(data_dir.path().join("drivers").join("vdd")));
+
+        // 2. Tampered SHA-256 download (fresh empty data_dir) -> rejected before `pnp_runner`, `busy = false`.
+        let data_dir2 = tempfile::tempdir().unwrap();
+        let mut tampered = zip;
+        tampered[10] ^= 0x55;
+        let url_bad = serve_bytes_once(tampered).await;
+        let spec_bad = VddPackageSpec {
+            arch: "x86_64",
+            urls: vec![url_bad],
+            expected_sha256_hex: sha_hex,
+            connect_timeout: Duration::from_secs(3),
+            total_timeout: Duration::from_secs(5),
+        };
+        let pnp_called = Arc::new(AtomicBool::new(false));
+        let pnp_called_clone = Arc::clone(&pnp_called);
+        dispatch_vdd_install_with_runner(
+            &state,
+            exe_dir.path(),
+            data_dir2.path(),
+            Some(spec_bad),
+            false,
+            move |_| {
+                pnp_called_clone.store(true, Ordering::Release);
+                Ok("should never run".to_owned())
+            },
+        )
+        .unwrap();
+
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        while state.snapshot().vdd.busy {
+            assert!(
+                Instant::now() < deadline2,
+                "tampered vdd install did not finish"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(!pnp_called.load(Ordering::Acquire));
+        assert!(state.snapshot().vdd.status_message.contains("SHA-256"));
+        assert!(!data_dir2.path().join("drivers").join("vdd").exists());
     }
 }
