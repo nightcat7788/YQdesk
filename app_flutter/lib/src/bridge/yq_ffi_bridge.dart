@@ -851,6 +851,25 @@ class YqFfiBridge extends ChangeNotifier {
 
   YqCommandResult serviceSync() => dispatch({'op': 'service_sync'});
 
+  // ---- v3 Phase 3 Virtual Display & VDD Driver commands ----
+
+  YqCommandResult vddRefresh() => dispatch({'op': 'vdd_refresh'});
+
+  YqCommandResult vddInstall() => dispatch({'op': 'vdd_install'});
+
+  YqCommandResult setVirtualDisplay({
+    required YqVirtualDisplayMode mode,
+    required int width,
+    required int height,
+    int refreshHz = 60,
+  }) => dispatch({
+    'op': 'set_virtual_display',
+    'mode': mode.wireValue,
+    'width': width,
+    'height': height,
+    'refreshHz': refreshHz,
+  });
+
   YqCommandResult connect({
     required String target,
     required String code,
@@ -1235,6 +1254,12 @@ class YqFfiBridge extends ChangeNotifier {
         binaryFound: true,
         statusMessage: '',
         statusKind: YqNetworkStatusKind.none,
+      ),
+      vdd: const YqVddState(
+        supported: true,
+        installed: false,
+        backend: '',
+        statusMessage: '',
       ),
       devices: const [
         YqDeviceItem(
@@ -1813,6 +1838,9 @@ class YqFfiBridge extends ChangeNotifier {
             gamepadSupported: !isReadOnly,
             gamepadBackend: isReadOnly ? '' : 'fallback',
             portForwardSupported: !isReadOnly,
+            virtualDisplayMode: YqVirtualDisplayMode.off,
+            virtualDisplaySupported: true,
+            remoteVddReady: true,
             fileTransfer: const YqFileTransferState(
               receiveDir: r'C:\Users\Demo\Downloads\YQdesk',
               localPath: r'C:\Users\Demo\Desktop',
@@ -2542,6 +2570,114 @@ class YqFfiBridge extends ChangeNotifier {
       case 'service_stop':
       case 'service_sync':
         return _handleMockServiceOp(op);
+
+      case 'vdd_refresh':
+        final vdd = _state.vdd;
+        if (!vdd.supported) {
+          const msg = '当前系统暂不支持 Windows 虚拟显示器驱动检测';
+          _state = _state.copyWith(vdd: vdd.copyWith(statusMessage: msg));
+          return const YqCommandResult(ok: false, message: msg);
+        }
+        if (vdd.installed) {
+          final backend = vdd.backend.isNotEmpty ? vdd.backend : 'MttVDD';
+          final msg =
+              '已检测到虚拟显示器驱动（$backend），支持自适应零黑边分辨率、无屏兜底与无线扩展副屏';
+          _state = _state.copyWith(
+            vdd: vdd.copyWith(backend: backend, statusMessage: msg),
+          );
+          return YqCommandResult(ok: true, message: msg);
+        }
+        const notFoundMsg =
+            '未检测到本机虚拟显示器驱动，可点击「安装驱动」或前往开源 MttVDD 安装以启用无屏保底与扩展副屏';
+        _state = _state.copyWith(
+          vdd: vdd.copyWith(statusMessage: notFoundMsg),
+        );
+        return const YqCommandResult(ok: true, message: notFoundMsg);
+
+      case 'vdd_install':
+        final vdd = _state.vdd;
+        if (!vdd.supported) {
+          const msg = '仅 Windows 被控端支持安装虚拟显示器驱动（MttVDD）';
+          _state = _state.copyWith(vdd: vdd.copyWith(statusMessage: msg));
+          return const YqCommandResult(ok: false, message: msg);
+        }
+        const installedMsg =
+            '已安装并就绪虚拟显示器驱动（MttVDD），支持主控自适应分辨率、无屏远控与无线扩展副屏';
+        _state = _state.copyWith(
+          vdd: vdd.copyWith(
+            installed: true,
+            backend: 'MttVDD',
+            statusMessage: installedMsg,
+          ),
+        );
+        return const YqCommandResult(ok: true, message: installedMsg);
+
+      case 'set_virtual_display':
+        if (_state.session.readOnly) {
+          return const YqCommandResult(
+            ok: false,
+            message: '仅观看模式下不可切换虚拟显示模式',
+          );
+        }
+        if (!_state.session.virtualDisplaySupported) {
+          return const YqCommandResult(
+            ok: false,
+            message: '远端设备暂不支持虚拟显示器协议',
+          );
+        }
+        final mode = YqVirtualDisplayMode.fromWire(cmd['mode']);
+        final rawW = (cmd['width'] is num)
+            ? (cmd['width'] as num).toInt()
+            : 1920;
+        final rawH = (cmd['height'] is num)
+            ? (cmd['height'] as num).toInt()
+            : 1080;
+        final evenW = (rawW & ~1).clamp(640, 3840);
+        final evenH = (rawH & ~1).clamp(480, 2160);
+        final refreshHz = (cmd['refreshHz'] is num)
+            ? (cmd['refreshHz'] as num).toInt()
+            : (_state.session.targetFps > 0 ? _state.session.targetFps : 60);
+
+        if (mode == YqVirtualDisplayMode.off) {
+          _state = _state.copyWith(
+            session: _state.session.copyWith(
+              virtualDisplayMode: YqVirtualDisplayMode.off,
+              width: 1920,
+              height: 1080,
+              notice: '已恢复被控端原屏物理分辨率 (1920×1080)',
+            ),
+          );
+          return const YqCommandResult(ok: true);
+        }
+
+        if (mode == YqVirtualDisplayMode.extend &&
+            !_state.session.remoteVddReady) {
+          const fallbackNotice =
+              '被控端未安装虚拟显示器驱动（MttVDD），暂无法开启扩展副屏';
+          _state = _state.copyWith(
+            session: _state.session.copyWith(
+              virtualDisplayMode: YqVirtualDisplayMode.off,
+              notice: fallbackNotice,
+            ),
+          );
+          return const YqCommandResult(ok: true, message: fallbackNotice);
+        }
+
+        final notice = mode == YqVirtualDisplayMode.extend
+            ? '已挂载无线虚拟扩展副屏 ($evenW×$evenH@${refreshHz}Hz)'
+            : (_state.session.remoteVddReady
+                  ? '已开启虚拟屏自适应分辨率 ($evenW×$evenH@${refreshHz}Hz)'
+                  : '被控端未安装虚拟屏驱动，已按物理屏幕安全匹配分辨率 ($evenW×$evenH)');
+        _state = _state.copyWith(
+          session: _state.session.copyWith(
+            virtualDisplayMode: mode,
+            width: evenW,
+            height: evenH,
+            fps: refreshHz > 0 ? refreshHz : 60,
+            notice: notice,
+          ),
+        );
+        return const YqCommandResult(ok: true);
 
       case 'send_shortcut':
         return const YqCommandResult(ok: true);

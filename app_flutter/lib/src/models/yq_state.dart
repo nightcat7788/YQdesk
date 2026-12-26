@@ -68,6 +68,32 @@ enum YqColorMode {
   }
 }
 
+enum YqVirtualDisplayMode {
+  off('off', '原屏'),
+  match('match', '自适应'),
+  extend('extend', '扩展副屏');
+
+  const YqVirtualDisplayMode(this.wireValue, this.label);
+  final String wireValue;
+  final String label;
+
+  static YqVirtualDisplayMode fromWire(Object? raw) {
+    switch (_asString(raw).toLowerCase().trim()) {
+      case 'match':
+      case 'matchclient':
+      case 'match_client':
+        return YqVirtualDisplayMode.match;
+      case 'extend':
+      case 'extendsecond':
+      case 'extend_second':
+        return YqVirtualDisplayMode.extend;
+      case 'off':
+      default:
+        return YqVirtualDisplayMode.off;
+    }
+  }
+}
+
 class YqXInputButtons {
   YqXInputButtons._();
 
@@ -611,6 +637,64 @@ class YqServiceState {
       statusKind: statusKind ?? this.statusKind,
     );
   }
+}
+
+class YqVddState {
+  const YqVddState({
+    this.supported = false,
+    this.installed = false,
+    this.backend = '',
+    this.statusMessage = '',
+  });
+
+  final bool supported;
+  final bool installed;
+  final String backend;
+  final String statusMessage;
+
+  factory YqVddState.fromJson(Map<String, dynamic> json) {
+    return YqVddState(
+      supported: _asBool(json['supported']),
+      installed: _asBool(json['installed']),
+      backend: _asString(json['backend']),
+      statusMessage: _asString(json['statusMessage']),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'supported': supported,
+    'installed': installed,
+    'backend': backend,
+    'statusMessage': statusMessage,
+  };
+
+  YqVddState copyWith({
+    bool? supported,
+    bool? installed,
+    String? backend,
+    String? statusMessage,
+  }) {
+    return YqVddState(
+      supported: supported ?? this.supported,
+      installed: installed ?? this.installed,
+      backend: backend ?? this.backend,
+      statusMessage: statusMessage ?? this.statusMessage,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is YqVddState &&
+        other.supported == supported &&
+        other.installed == installed &&
+        other.backend == backend &&
+        other.statusMessage == statusMessage;
+  }
+
+  @override
+  int get hashCode =>
+      Object.hash(supported, installed, backend, statusMessage);
 }
 
 class YqTerminalState {
@@ -1807,6 +1891,9 @@ class YqSessionState {
     this.portForwardSupported = false,
     this.cursorShape = 'default',
     this.remoteCursorLocked = false,
+    this.virtualDisplayMode = YqVirtualDisplayMode.off,
+    this.virtualDisplaySupported = false,
+    this.remoteVddReady = false,
   });
 
   final YqSessionPhase phase;
@@ -1853,6 +1940,9 @@ class YqSessionState {
   final bool portForwardSupported;
   final String cursorShape;
   final bool remoteCursorLocked;
+  final YqVirtualDisplayMode virtualDisplayMode;
+  final bool virtualDisplaySupported;
+  final bool remoteVddReady;
 
   bool get isActive => phase != YqSessionPhase.idle;
 
@@ -1912,6 +2002,11 @@ class YqSessionState {
       portForwardSupported: _asBool(json['portForwardSupported']),
       cursorShape: _parseCursorShape(json['cursorShape']),
       remoteCursorLocked: _asBool(json['remoteCursorLocked']),
+      virtualDisplayMode: YqVirtualDisplayMode.fromWire(
+        json['virtualDisplayMode'],
+      ),
+      virtualDisplaySupported: _asBool(json['virtualDisplaySupported']),
+      remoteVddReady: _asBool(json['remoteVddReady']),
     );
   }
 
@@ -1961,6 +2056,9 @@ class YqSessionState {
     bool? portForwardSupported,
     String? cursorShape,
     bool? remoteCursorLocked,
+    YqVirtualDisplayMode? virtualDisplayMode,
+    bool? virtualDisplaySupported,
+    bool? remoteVddReady,
   }) {
     return YqSessionState(
       phase: phase ?? this.phase,
@@ -2007,6 +2105,10 @@ class YqSessionState {
       portForwardSupported: portForwardSupported ?? this.portForwardSupported,
       cursorShape: cursorShape ?? this.cursorShape,
       remoteCursorLocked: remoteCursorLocked ?? this.remoteCursorLocked,
+      virtualDisplayMode: virtualDisplayMode ?? this.virtualDisplayMode,
+      virtualDisplaySupported:
+          virtualDisplaySupported ?? this.virtualDisplaySupported,
+      remoteVddReady: remoteVddReady ?? this.remoteVddReady,
     );
   }
 
@@ -2057,7 +2159,10 @@ class YqSessionState {
         other.gamepadBackend == gamepadBackend &&
         other.portForwardSupported == portForwardSupported &&
         other.cursorShape == cursorShape &&
-        other.remoteCursorLocked == remoteCursorLocked;
+        other.remoteCursorLocked == remoteCursorLocked &&
+        other.virtualDisplayMode == virtualDisplayMode &&
+        other.virtualDisplaySupported == virtualDisplaySupported &&
+        other.remoteVddReady == remoteVddReady;
   }
 
   @override
@@ -2106,6 +2211,9 @@ class YqSessionState {
     portForwardSupported,
     cursorShape,
     remoteCursorLocked,
+    virtualDisplayMode,
+    virtualDisplaySupported,
+    remoteVddReady,
   ]);
 }
 
@@ -2136,6 +2244,7 @@ class YqState {
     this.account = const YqAccountState(),
     this.security = const YqSecurityState(),
     this.service = const YqServiceState(),
+    this.vdd = const YqVddState(),
     this.devices = const [],
     this.recentDevices = const [],
     this.wolTargets = const [],
@@ -2172,6 +2281,7 @@ class YqState {
   final YqAccountState account;
   final YqSecurityState security;
   final YqServiceState service;
+  final YqVddState vdd;
   final List<YqDeviceItem> devices;
   final List<YqRecentDevice> recentDevices;
   final List<YqWolTarget> wolTargets;
@@ -2223,6 +2333,7 @@ class YqState {
       account: YqAccountState.fromJson(_asMap(json['account'])),
       security: YqSecurityState.fromJson(_asMap(json['security'])),
       service: YqServiceState.fromJson(_asMap(json['service'])),
+      vdd: YqVddState.fromJson(_asMap(json['vdd'])),
       devices: _asList(json['devices'])
           .map((e) => YqDeviceItem.fromJson(_asMap(e)))
           .toList(growable: false),
@@ -2275,6 +2386,7 @@ class YqState {
     YqAccountState? account,
     YqSecurityState? security,
     YqServiceState? service,
+    YqVddState? vdd,
     List<YqDeviceItem>? devices,
     List<YqRecentDevice>? recentDevices,
     List<YqWolTarget>? wolTargets,
@@ -2312,6 +2424,7 @@ class YqState {
       account: account ?? this.account,
       security: security ?? this.security,
       service: service ?? this.service,
+      vdd: vdd ?? this.vdd,
       devices: devices ?? this.devices,
       recentDevices: recentDevices ?? this.recentDevices,
       wolTargets: wolTargets ?? this.wolTargets,

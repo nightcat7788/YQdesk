@@ -467,6 +467,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         ),
         const SizedBox(height: 16),
+        _buildVddCard(context, state.vdd),
+        const SizedBox(height: 16),
         YqSectionCard(
           title: '被控端显示',
           subtitle: '控制本机被远端接入时的桌面顶部安全提示条',
@@ -489,6 +491,91 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         ),
       ],
+    );
+  }
+
+  Widget _buildVddCard(BuildContext context, YqVddState vdd) {
+    final p = YqTheme.paletteOf(context);
+    final backendLabel = vdd.backend.trim().isNotEmpty
+        ? vdd.backend.trim()
+        : 'MttVDD';
+    final badgeLabel = vdd.installed ? '已就绪 · $backendLabel' : '未安装虚拟屏驱动';
+    final badgeBg = vdd.installed ? p.okBg : p.cardSubtleBg;
+    final badgeBorder = vdd.installed ? p.okBorder : p.borderStrong;
+    final badgeFg = vdd.installed ? p.okFg : p.textSecondary;
+    final badgeIcon = vdd.installed
+        ? Icons.check_circle_rounded
+        : Icons.monitor_rounded;
+
+    final msg = vdd.statusMessage.trim();
+    final bannerKind =
+        (msg.contains('失败') || msg.contains('错误') || msg.contains('拒绝'))
+        ? YqNetworkStatusKind.error
+        : (vdd.installed ? YqNetworkStatusKind.ok : YqNetworkStatusKind.info);
+
+    return YqSectionCard(
+      key: const Key('settings_vdd_card'),
+      title: '虚拟显示器与无屏远控',
+      subtitle: '支持主控自适应零黑边分辨率、无显示器/合盖主机保底远控、平板/副机无线扩展副屏（兼容开源 MttVDD）',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            key: const Key('vdd_status_badge'),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+            decoration: BoxDecoration(
+              color: badgeBg,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: badgeBorder, width: 1.3),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(badgeIcon, size: 16, color: badgeBorder),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    badgeLabel,
+                    style: TextStyle(
+                      color: badgeFg,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (msg.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            YqStatusBanner(
+              key: const Key('vdd_status_banner'),
+              kind: bannerKind,
+              message: msg,
+            ),
+          ],
+          const SizedBox(height: 14),
+          Wrap(
+            spacing: 10,
+            runSpacing: 10,
+            children: [
+              OutlinedButton.icon(
+                key: const Key('vdd_refresh_btn'),
+                onPressed: () => widget.bridge.vddRefresh(),
+                icon: const Icon(Icons.refresh_rounded, size: 17),
+                label: const Text('重新检测'),
+              ),
+              if (!vdd.installed)
+                FilledButton.icon(
+                  key: const Key('vdd_install_btn'),
+                  onPressed: () => widget.bridge.vddInstall(),
+                  icon: const Icon(Icons.download_for_offline_rounded, size: 17),
+                  label: const Text('安装驱动'),
+                ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 

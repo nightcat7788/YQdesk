@@ -598,15 +598,46 @@ class _StreamScreenState extends State<StreamScreen>
         notice != _lastSeenNotice &&
         session.phase == YqSessionPhase.connected) {
       _lastSeenNotice = notice;
-      if (notice.contains('隐私屏') || notice.contains('画质')) {
+      if (notice.contains('隐私屏') ||
+          notice.contains('画质') ||
+          notice.contains('虚拟') ||
+          notice.contains('副屏') ||
+          notice.contains('分辨率')) {
+        final isWarning =
+            notice.contains('未安装') ||
+            notice.contains('无法') ||
+            notice.contains('失败') ||
+            notice.contains('不支持') ||
+            notice.contains('回退');
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) {
-            _showToast(notice);
+            _showToast(notice, isWarning: isWarning);
           }
         });
       }
     } else if (notice.isEmpty) {
       _lastSeenNotice = '';
+    }
+  }
+
+  void _handleSelectVirtualDisplayMode(
+    BuildContext context,
+    YqSessionState session,
+    YqVirtualDisplayMode mode,
+  ) {
+    final physicalSize =
+        MediaQuery.sizeOf(context) * MediaQuery.devicePixelRatioOf(context);
+    final width = ((physicalSize.width + 1e-6).floor() & ~1).clamp(640, 3840);
+    final height = ((physicalSize.height + 1e-6).floor() & ~1).clamp(480, 2160);
+    final refreshHz = session.targetFps > 0 ? session.targetFps : 60;
+    final res = widget.bridge.setVirtualDisplay(
+      mode: mode,
+      width: width,
+      height: height,
+      refreshHz: refreshHz,
+    );
+    if (!res.ok && res.message.isNotEmpty) {
+      _showToast(res.message, isWarning: true);
     }
   }
 
@@ -1021,6 +1052,8 @@ class _StreamScreenState extends State<StreamScreen>
                   _showToast('目标刷新率已切换至 $fps Hz');
                 }
               },
+              onSelectVirtualDisplayMode: (mode) =>
+                  _handleSelectVirtualDisplayMode(context, session, mode),
               onTogglePrivacyMode: (enabled) {
                 final res = widget.bridge.setPrivacyMode(enabled);
                 if (!res.ok && res.message.isNotEmpty) {

@@ -23,6 +23,7 @@ class YqStreamHud extends StatefulWidget {
     required this.onSelectQualityTier,
     this.onSelectColorMode,
     this.onSelectTargetFps,
+    this.onSelectVirtualDisplayMode,
     required this.onTogglePrivacyMode,
     required this.onToggleFileDrawer,
     this.onToggleTerminalDrawer,
@@ -58,6 +59,7 @@ class YqStreamHud extends StatefulWidget {
   final ValueChanged<YqQualityTier> onSelectQualityTier;
   final ValueChanged<YqColorMode>? onSelectColorMode;
   final ValueChanged<int>? onSelectTargetFps;
+  final ValueChanged<YqVirtualDisplayMode>? onSelectVirtualDisplayMode;
   final ValueChanged<bool> onTogglePrivacyMode;
   final VoidCallback onToggleFileDrawer;
   final VoidCallback? onToggleTerminalDrawer;
@@ -248,8 +250,8 @@ class _YqStreamHudState extends State<YqStreamHud> {
           final maxAllowedW = math.max(0.0, viewport.width - _edgeMargin * 2);
           final panelW = math.min(540.0, maxAllowedW);
           final basePanelH = switch (_selectedTab) {
-            _HudCategoryTab.all => panelW < 420.0 ? 680.0 : 530.0,
-            _HudCategoryTab.av => 260.0,
+            _HudCategoryTab.all => panelW < 420.0 ? 735.0 : 560.0,
+            _HudCategoryTab.av => 295.0,
             _HudCategoryTab.common => 200.0,
             _HudCategoryTab.input => 260.0,
             _HudCategoryTab.ops => 190.0,
@@ -1011,6 +1013,44 @@ class _YqStreamHudState extends State<YqStreamHud> {
                             selected: session.qualityTier == tier,
                             enabled: session.qualitySupported,
                             onTap: () => widget.onSelectQualityTier(tier),
+                          ),
+                        )
+                        .toList(growable: false),
+                  ),
+                ),
+              ),
+
+              // v3 Phase 3 Virtual Display mode capsule (原屏 / 自适应 / 扩展副屏)
+              Tooltip(
+                message: session.readOnly
+                    ? '仅观看模式下不可切换虚拟显示模式'
+                    : (!session.virtualDisplaySupported
+                          ? '远端设备暂不支持虚拟显示器协议'
+                          : (session.remoteVddReady
+                                ? '远端虚拟显示器驱动已就绪：可切换原屏、自适应零黑边或无线扩展副屏'
+                                : '远端未检测到虚拟显示器驱动（自适应按物理安全模式匹配，扩展副屏将安全回退）')),
+                child: Container(
+                  key: const Key('hud_vdisplay_switcher'),
+                  padding: const EdgeInsets.all(2),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF0B1220),
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: const Color(0xFF26354F)),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: YqVirtualDisplayMode.values
+                        .map(
+                          (mode) => _QualityTierPill(
+                            key: Key('hud_vdisplay_${mode.wireValue}'),
+                            label: mode.label,
+                            selected: session.virtualDisplayMode == mode,
+                            enabled:
+                                !session.readOnly &&
+                                session.virtualDisplaySupported &&
+                                widget.onSelectVirtualDisplayMode != null,
+                            onTap: () =>
+                                widget.onSelectVirtualDisplayMode?.call(mode),
                           ),
                         )
                         .toList(growable: false),
@@ -2001,7 +2041,7 @@ class _QualityTierPillState extends State<_QualityTierPill> {
           onTap: widget.enabled ? widget.onTap : null,
           child: AnimatedContainer(
             duration: const Duration(milliseconds: 130),
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 4),
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(999),
               gradient: widget.selected && widget.enabled
