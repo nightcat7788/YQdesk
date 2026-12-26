@@ -1300,6 +1300,8 @@ class YqDeviceItem {
     this.isLan = false,
     this.lanAddr = '',
     this.lanTarget = '',
+    this.tags = const [],
+    this.healthSummary = '',
   });
 
   final String id;
@@ -1317,11 +1319,21 @@ class YqDeviceItem {
   final bool isLan;
   final String lanAddr;
   final String lanTarget;
+  final List<String> tags;
+  final String healthSummary;
 
   String get effectiveTarget => lanTarget.isNotEmpty ? lanTarget : id;
   String get lanIp => _extractHostFromAddr(lanAddr);
 
   factory YqDeviceItem.fromJson(Map<String, dynamic> json) {
+    final parsedTags = <String>[];
+    final seenTags = <String>{};
+    for (final rawTag in _asList(json['tags'])) {
+      final clean = _asString(rawTag).trim();
+      if (clean.isNotEmpty && seenTags.add(clean)) {
+        parsedTags.add(clean);
+      }
+    }
     return YqDeviceItem(
       id: _asString(json['id']),
       name: _asString(json['name']),
@@ -1338,8 +1350,30 @@ class YqDeviceItem {
       isLan: _asBool(json['isLan']),
       lanAddr: _asString(json['lanAddr']),
       lanTarget: _asString(json['lanTarget']),
+      tags: List<String>.unmodifiable(parsedTags),
+      healthSummary: _asString(json['healthSummary']),
     );
   }
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'name': name,
+    'platform': platform,
+    'online': online,
+    'controlled': controlled,
+    'isSelf': isSelf,
+    'mac': mac,
+    'broadcast': broadcast,
+    'alias': alias,
+    'hostname': hostname,
+    'accountBound': accountBound,
+    'lastSeenUnixMs': lastSeenUnixMs,
+    'isLan': isLan,
+    'lanAddr': lanAddr,
+    'lanTarget': lanTarget,
+    'tags': List<String>.unmodifiable(tags),
+    'healthSummary': healthSummary,
+  };
 
   YqDeviceItem copyWith({
     String? name,
@@ -1356,6 +1390,8 @@ class YqDeviceItem {
     bool? isLan,
     String? lanAddr,
     String? lanTarget,
+    List<String>? tags,
+    String? healthSummary,
   }) {
     return YqDeviceItem(
       id: id,
@@ -1373,8 +1409,54 @@ class YqDeviceItem {
       isLan: isLan ?? this.isLan,
       lanAddr: lanAddr ?? this.lanAddr,
       lanTarget: lanTarget ?? this.lanTarget,
+      tags: tags != null ? List<String>.unmodifiable(tags) : this.tags,
+      healthSummary: healthSummary ?? this.healthSummary,
     );
   }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is YqDeviceItem &&
+        other.id == id &&
+        other.name == name &&
+        other.platform == platform &&
+        other.online == online &&
+        other.controlled == controlled &&
+        other.isSelf == isSelf &&
+        other.mac == mac &&
+        other.broadcast == broadcast &&
+        other.alias == alias &&
+        other.hostname == hostname &&
+        other.accountBound == accountBound &&
+        other.lastSeenUnixMs == lastSeenUnixMs &&
+        other.isLan == isLan &&
+        other.lanAddr == lanAddr &&
+        other.lanTarget == lanTarget &&
+        _listEquals(other.tags, tags) &&
+        other.healthSummary == healthSummary;
+  }
+
+  @override
+  int get hashCode => Object.hashAll([
+    id,
+    name,
+    platform,
+    online,
+    controlled,
+    isSelf,
+    mac,
+    broadcast,
+    alias,
+    hostname,
+    accountBound,
+    lastSeenUnixMs,
+    isLan,
+    lanAddr,
+    lanTarget,
+    Object.hashAll(tags),
+    healthSummary,
+  ]);
 }
 
 class YqRecentDevice {
@@ -2032,6 +2114,7 @@ class YqState {
     this.deviceName = 'YQdesk 设备',
     this.deviceId = '',
     this.deviceCode = '',
+    this.deviceHealth = '',
     this.allowRemote = true,
     this.beingControlled = false,
     this.ticket = '',
@@ -2067,6 +2150,7 @@ class YqState {
   final String deviceName;
   final String deviceId;
   final String deviceCode;
+  final String deviceHealth;
   final bool allowRemote;
   final bool beingControlled;
   final String ticket;
@@ -2115,6 +2199,7 @@ class YqState {
       deviceName: _asString(json['deviceName'], fallback: 'YQdesk 设备'),
       deviceId: _asString(json['deviceId']),
       deviceCode: _asString(json['deviceCode']),
+      deviceHealth: _asString(json['deviceHealth']),
       allowRemote: _asBool(json['allowRemote'], fallback: true),
       beingControlled: _asBool(json['beingControlled']),
       ticket: _asString(json['ticket']),
@@ -2168,6 +2253,7 @@ class YqState {
     String? deviceName,
     String? deviceId,
     String? deviceCode,
+    String? deviceHealth,
     bool? allowRemote,
     bool? beingControlled,
     String? ticket,
@@ -2204,6 +2290,7 @@ class YqState {
       deviceName: deviceName ?? this.deviceName,
       deviceId: deviceId ?? this.deviceId,
       deviceCode: deviceCode ?? this.deviceCode,
+      deviceHealth: deviceHealth ?? this.deviceHealth,
       allowRemote: allowRemote ?? this.allowRemote,
       beingControlled: beingControlled ?? this.beingControlled,
       ticket: ticket ?? this.ticket,

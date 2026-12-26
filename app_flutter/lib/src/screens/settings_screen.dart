@@ -239,7 +239,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
               borderRadius: BorderRadius.circular(10),
               border: Border.all(color: p.border),
             ),
-            child: Row(
+            child: Wrap(
+              spacing: 12,
+              runSpacing: 6,
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 Text(
                   '本机设备 ID',
@@ -249,7 +253,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     fontWeight: FontWeight.w600,
                   ),
                 ),
-                const Spacer(),
                 SelectableText(
                   state.formattedDeviceId,
                   style: YqTheme.monoStyle(
@@ -262,6 +265,54 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ],
             ),
           ),
+          if (state.deviceHealth.trim().isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Container(
+              key: const Key('settings_local_device_health'),
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(
+                horizontal: 14,
+                vertical: 11,
+              ),
+              decoration: BoxDecoration(
+                color: p.cardSubtleBg,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: p.border),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.memory_rounded,
+                    size: 17,
+                    color: p.infoBorder,
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    '硬件状态',
+                    style: TextStyle(
+                      color: p.textSecondary,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      state.deviceHealth.trim(),
+                      textAlign: TextAlign.right,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: YqTheme.monoStyle(
+                        color: p.textPrimary,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
           const SizedBox(height: 16),
           TextField(
             key: const Key('machine_alias_field'),

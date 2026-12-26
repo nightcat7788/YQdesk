@@ -811,6 +811,15 @@ class YqFfiBridge extends ChangeNotifier {
   YqCommandResult accountRenameDevice(String id, String alias) =>
       dispatch({'op': 'account_rename_device', 'id': id, 'alias': alias});
 
+  YqCommandResult setDeviceTags({
+    required String id,
+    required List<String> tags,
+  }) => dispatch({
+    'op': 'set_device_tags',
+    'id': id,
+    'tags': tags,
+  });
+
   String? generatePassword() {
     final res = dispatch({'op': 'generate_password'});
     if (!res.ok) return null;
@@ -1606,6 +1615,48 @@ class YqFfiBridge extends ChangeNotifier {
           ),
         );
         return YqCommandResult(ok: true, message: msg);
+
+      case 'set_device_tags':
+        final id = (cmd['id'] ?? '').toString().trim();
+        if (id.isEmpty) {
+          return const YqCommandResult(ok: false, message: '设备 ID 不能为空');
+        }
+        final rawList = cmd['tags'];
+        final normalizedTags = <String>[];
+        final seenTags = <String>{};
+        if (rawList is List) {
+          for (final item in rawList) {
+            var clean = (item ?? '').toString().trim();
+            if (clean.isEmpty) continue;
+            if (clean.runes.length > 16) {
+              clean = String.fromCharCodes(clean.runes.take(16));
+            }
+            if (seenTags.add(clean)) {
+              normalizedTags.add(clean);
+              if (normalizedTags.length >= 6) break;
+            }
+          }
+        }
+        String compactId(String raw) =>
+            raw.replaceAll(RegExp(r'[\s\u2009\u00A0]+'), '');
+        final targetCompact = compactId(id);
+        final updatedDevices = _state.devices
+            .map((d) {
+              if (d.id == id ||
+                  (targetCompact.isNotEmpty &&
+                      compactId(d.id) == targetCompact)) {
+                return d.copyWith(tags: normalizedTags);
+              }
+              return d;
+            })
+            .toList(growable: false);
+        _state = _state.copyWith(devices: updatedDevices);
+        return YqCommandResult(
+          ok: true,
+          message: normalizedTags.isEmpty
+              ? '已清空设备标签'
+              : '已保存 ${normalizedTags.length} 个设备标签',
+        );
 
       case 'generate_password':
         final pw = _randomCode(16);

@@ -28,6 +28,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
   String _query = '';
   bool _isGridView = true;
   _DeviceFilter _filter = _DeviceFilter.all;
+  String? _selectedTag;
 
   @override
   void dispose() {
@@ -84,6 +85,20 @@ class _DevicesScreenState extends State<DevicesScreen> {
     );
     if (res != null && mounted) {
       _showSnack(res.message.isNotEmpty ? res.message : '已更新设备备注');
+    }
+  }
+
+  Future<void> _openTagsDialog(YqDeviceItem device) async {
+    final res = await showDialog<YqCommandResult>(
+      context: context,
+      builder: (_) => YqDeviceTagsDialog(
+        device: device,
+        onSave: (tags) =>
+            widget.bridge.setDeviceTags(id: device.id, tags: tags),
+      ),
+    );
+    if (res != null && mounted) {
+      _showSnack(res.message.isNotEmpty ? res.message : '已更新设备标签');
     }
   }
 
@@ -273,6 +288,15 @@ class _DevicesScreenState extends State<DevicesScreen> {
     final offlineCount = visibleDevices.length - onlineCount;
     final wolCount = visibleDevices.where((d) => d.mac.isNotEmpty).length;
     final lanCount = visibleDevices.where((d) => d.isLan).length;
+    final availableTags = <String>{
+      for (final d in visibleDevices)
+        for (final t in d.tags)
+          if (t.trim().isNotEmpty) t.trim(),
+    }.toList()..sort();
+    if (_selectedTag != null && !availableTags.contains(_selectedTag)) {
+      _selectedTag = null;
+    }
+    final activeTag = _selectedTag;
 
     final filtered = visibleDevices
         .where((d) {
@@ -280,6 +304,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
           if (_filter == _DeviceFilter.offline && d.online) return false;
           if (_filter == _DeviceFilter.wol && d.mac.isEmpty) return false;
           if (_filter == _DeviceFilter.lan && !d.isLan) return false;
+          if (activeTag != null && !d.tags.contains(activeTag)) return false;
           if (_query.isEmpty) return true;
           final q = _query.toLowerCase();
           return d.name.toLowerCase().contains(q) ||
@@ -287,7 +312,8 @@ class _DevicesScreenState extends State<DevicesScreen> {
               d.hostname.toLowerCase().contains(q) ||
               d.id.toLowerCase().contains(q) ||
               d.lanAddr.toLowerCase().contains(q) ||
-              d.platform.toLowerCase().contains(q);
+              d.platform.toLowerCase().contains(q) ||
+              d.tags.any((t) => t.toLowerCase().contains(q));
         })
         .toList(growable: false);
 
@@ -438,9 +464,12 @@ class _DevicesScreenState extends State<DevicesScreen> {
                         ChoiceChip(
                           key: const Key('devices_filter_all'),
                           label: Text('全部 (${visibleDevices.length})'),
-                          selected: _filter == _DeviceFilter.all,
-                          onSelected: (_) =>
-                              setState(() => _filter = _DeviceFilter.all),
+                          selected:
+                              _filter == _DeviceFilter.all && activeTag == null,
+                          onSelected: (_) => setState(() {
+                            _filter = _DeviceFilter.all;
+                            _selectedTag = null;
+                          }),
                         ),
                         ChoiceChip(
                           key: const Key('devices_filter_online'),
@@ -515,6 +544,66 @@ class _DevicesScreenState extends State<DevicesScreen> {
                     ),
                   ],
                 ),
+                if (availableTags.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  Wrap(
+                    key: const Key('devices_tag_filter_bar'),
+                    spacing: 6,
+                    runSpacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.sell_outlined,
+                            size: 14,
+                            color: p.textMuted,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            '标签筛选：',
+                            style: TextStyle(
+                              color: p.textMuted,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                      ...availableTags.map((tag) {
+                        final selected = activeTag == tag;
+                        final tagColor = YqTagColorSpec.resolve(context, tag);
+                        return FilterChip(
+                          key: Key('device_tag_filter_$tag'),
+                          visualDensity: VisualDensity.compact,
+                          materialTapTargetSize:
+                              MaterialTapTargetSize.shrinkWrap,
+                          selectedColor: tagColor.bg,
+                          checkmarkColor: tagColor.fg,
+                          side: BorderSide(
+                            color: selected ? tagColor.border : p.border,
+                            width: selected ? 1.3 : 1.0,
+                          ),
+                          label: Text(
+                            tag,
+                            style: TextStyle(
+                              color: selected ? tagColor.fg : p.textSecondary,
+                              fontSize: 12,
+                              fontWeight: selected
+                                  ? FontWeight.w700
+                                  : FontWeight.w600,
+                            ),
+                          ),
+                          selected: selected,
+                          onSelected: (_) => setState(() {
+                            _selectedTag = selected ? null : tag;
+                          }),
+                        );
+                      }),
+                    ],
+                  ),
+                ],
                 SizedBox(height: isCompact ? 10 : 16),
                 if (filtered.isEmpty)
                   YqSectionCard(
@@ -550,6 +639,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
                                 child: _DeviceWallCard(
                                   device: device,
                                   isSelf: isSelfDevice(device),
+                                  localDeviceHealth: state.deviceHealth,
                                   isGrid: true,
                                   compact: isCompact,
                                   requirePassword:
@@ -572,6 +662,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
                                           _showSnack(res.message);
                                         }
                                       },
+                                  onEditTags: () => _openTagsDialog(device),
                                   onBindMac: () => _openWolBindDialog(device),
                                   onWake: () => _wakeDevice(device),
                                   onRename: () => _openRenameDialog(device),
@@ -608,6 +699,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
                             child: _DeviceWallCard(
                               device: device,
                               isSelf: isSelfDevice(device),
+                              localDeviceHealth: state.deviceHealth,
                               isGrid: false,
                               compact: isCompact,
                               requirePassword:
@@ -630,6 +722,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
                                       _showSnack(res.message);
                                     }
                                   },
+                              onEditTags: () => _openTagsDialog(device),
                               onBindMac: () => _openWolBindDialog(device),
                               onWake: () => _wakeDevice(device),
                               onRename: () => _openRenameDialog(device),
@@ -1074,6 +1167,7 @@ enum _DeviceCardMenuAction {
   headlessFiles,
   viewOnly,
   passwordConnect,
+  editTags,
   bindMac,
   rename,
   copyId,
@@ -1084,10 +1178,12 @@ class _DeviceWallCard extends StatelessWidget {
   const _DeviceWallCard({
     required this.device,
     this.isSelf = false,
+    this.localDeviceHealth = '',
     required this.isGrid,
     this.compact = false,
     this.requirePassword = false,
     required this.onConnect,
+    required this.onEditTags,
     required this.onBindMac,
     required this.onWake,
     required this.onRename,
@@ -1100,6 +1196,7 @@ class _DeviceWallCard extends StatelessWidget {
 
   final YqDeviceItem device;
   final bool isSelf;
+  final String localDeviceHealth;
   final bool isGrid;
   final bool compact;
   final bool requirePassword;
@@ -1109,6 +1206,7 @@ class _DeviceWallCard extends StatelessWidget {
     bool headlessFiles,
   })
   onConnect;
+  final VoidCallback onEditTags;
   final VoidCallback onBindMac;
   final VoidCallback onWake;
   final VoidCallback onRename;
@@ -1159,6 +1257,9 @@ class _DeviceWallCard extends StatelessWidget {
     final p = YqTheme.paletteOf(context);
     final hasMac = device.mac.isNotEmpty;
     final osLabel = device.platform.isNotEmpty ? device.platform : '桌面设备';
+    final effectiveHealth = device.healthSummary.trim().isNotEmpty
+        ? device.healthSummary.trim()
+        : (isSelf ? localDeviceHealth.trim() : '');
     final onlineDotColor = device.online
         ? const Color(0xFF16A34A)
         : p.borderStrong;
@@ -1195,6 +1296,8 @@ class _DeviceWallCard extends StatelessWidget {
             }
           case _DeviceCardMenuAction.passwordConnect:
             onPasswordConnect();
+          case _DeviceCardMenuAction.editTags:
+            onEditTags();
           case _DeviceCardMenuAction.bindMac:
             onBindMac();
           case _DeviceCardMenuAction.rename:
@@ -1234,6 +1337,15 @@ class _DeviceWallCard extends StatelessWidget {
             ),
           ),
         ],
+        PopupMenuItem<_DeviceCardMenuAction>(
+          key: Key('device_menu_tags_${device.id}'),
+          value: _DeviceCardMenuAction.editTags,
+          child: _buildMenuRow(
+            Icons.sell_outlined,
+            '编辑标签',
+            p.textPrimary,
+          ),
+        ),
         PopupMenuItem<_DeviceCardMenuAction>(
           key: Key('device_bind_mac_${device.id}'),
           value: _DeviceCardMenuAction.bindMac,
@@ -1418,6 +1530,49 @@ class _DeviceWallCard extends StatelessWidget {
                   ),
                 ],
               ),
+              if (effectiveHealth.isNotEmpty) ...[
+                const SizedBox(height: 5),
+                Row(
+                  key: Key('device_health_${device.id}'),
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.speed_rounded,
+                      size: 13,
+                      color: p.textMuted,
+                    ),
+                    const SizedBox(width: 4),
+                    Flexible(
+                      child: Text(
+                        effectiveHealth,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: YqTheme.monoStyle(
+                          color: p.textMuted,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+              if (device.tags.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                Wrap(
+                  key: Key('device_tags_wrap_${device.id}'),
+                  spacing: 5,
+                  runSpacing: 4,
+                  children: device.tags
+                      .map(
+                        (tag) => YqDeviceTagCapsule(
+                          key: Key('device_tag_${device.id}_$tag'),
+                          tag: tag,
+                        ),
+                      )
+                      .toList(growable: false),
+                ),
+              ],
               if (hasMac) ...[
                 const SizedBox(height: 6),
                 _StatusChip(

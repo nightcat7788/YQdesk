@@ -1384,3 +1384,523 @@ class _YqPasswordConnectDialogState extends State<YqPasswordConnectDialog> {
     );
   }
 }
+
+/// Soft semantic color triple for colorful device tag capsules across Light &
+/// Dark themes.
+class YqTagColorSpec {
+  const YqTagColorSpec({
+    required this.bg,
+    required this.border,
+    required this.fg,
+  });
+
+  final Color bg;
+  final Color border;
+  final Color fg;
+
+  static YqTagColorSpec resolve(BuildContext context, String tag) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final slot = switch (tag.trim()) {
+      '家里' => 0,
+      '公司' => 1,
+      '服务器' => 2,
+      '客户' => 3,
+      '开发机' => 4,
+      _ => _stableHash(tag) % 6,
+    };
+
+    if (isDark) {
+      return switch (slot) {
+        0 => const YqTagColorSpec(
+          bg: Color(0xFF072E22),
+          border: Color(0xFF10B981),
+          fg: Color(0xFF6EE7B7),
+        ),
+        1 => const YqTagColorSpec(
+          bg: Color(0xFF12284C),
+          border: Color(0xFF3B82F6),
+          fg: Color(0xFF93C5FD),
+        ),
+        2 => const YqTagColorSpec(
+          bg: Color(0xFF251A4A),
+          border: Color(0xFF8B5CF6),
+          fg: Color(0xFFC4B5FD),
+        ),
+        3 => const YqTagColorSpec(
+          bg: Color(0xFF36250B),
+          border: Color(0xFFF59E0B),
+          fg: Color(0xFFFDE68A),
+        ),
+        4 => const YqTagColorSpec(
+          bg: Color(0xFF082F38),
+          border: Color(0xFF06B6D4),
+          fg: Color(0xFF67E8F9),
+        ),
+        _ => const YqTagColorSpec(
+          bg: Color(0xFF3B121E),
+          border: Color(0xFFF43F5E),
+          fg: Color(0xFFFDA4AF),
+        ),
+      };
+    }
+
+    return switch (slot) {
+      0 => const YqTagColorSpec(
+        bg: Color(0xFFECFDF5),
+        border: Color(0xFF6EE7B7),
+        fg: Color(0xFF047857),
+      ),
+      1 => const YqTagColorSpec(
+        bg: Color(0xFFEFF6FF),
+        border: Color(0xFF93C5FD),
+        fg: Color(0xFF1D4ED8),
+      ),
+      2 => const YqTagColorSpec(
+        bg: Color(0xFFF5F3FF),
+        border: Color(0xFFC4B5FD),
+        fg: Color(0xFF6D28D9),
+      ),
+      3 => const YqTagColorSpec(
+        bg: Color(0xFFFFFBEB),
+        border: Color(0xFFFCD34D),
+        fg: Color(0xFFB45309),
+      ),
+      4 => const YqTagColorSpec(
+        bg: Color(0xFFECFEFF),
+        border: Color(0xFF67E8F9),
+        fg: Color(0xFF0E7490),
+      ),
+      _ => const YqTagColorSpec(
+        bg: Color(0xFFFFF1F2),
+        border: Color(0xFFFDA4AF),
+        fg: Color(0xFFBE123C),
+      ),
+    };
+  }
+
+  static int _stableHash(String text) {
+    var hash = 0x811C9DC5;
+    for (final unit in text.codeUnits) {
+      hash ^= unit;
+      hash = (hash * 0x01000193) & 0x7FFFFFFF;
+    }
+    return hash;
+  }
+}
+
+/// Compact colorful tag pill displayed on device cards and inside tag editors.
+class YqDeviceTagCapsule extends StatelessWidget {
+  const YqDeviceTagCapsule({
+    super.key,
+    required this.tag,
+    this.onRemove,
+  });
+
+  final String tag;
+  final VoidCallback? onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = YqTagColorSpec.resolve(context, tag);
+    final pill = Container(
+      padding: EdgeInsets.symmetric(
+        horizontal: onRemove != null ? 8 : 7,
+        vertical: onRemove != null ? 3.5 : 2,
+      ),
+      decoration: BoxDecoration(
+        color: c.bg,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: c.border),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Flexible(
+            child: Text(
+              tag,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: c.fg,
+                fontSize: onRemove != null ? 11.5 : 10.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+          if (onRemove != null) ...[
+            const SizedBox(width: 4),
+            Icon(Icons.close_rounded, size: 13, color: c.fg),
+          ],
+        ],
+      ),
+    );
+
+    if (onRemove == null) return pill;
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(999),
+        onTap: onRemove,
+        child: pill,
+      ),
+    );
+  }
+}
+
+/// Modal dialog for assigning up to 6 colorful preset or custom tags (<= 16
+/// characters each) to a device.
+class YqDeviceTagsDialog extends StatefulWidget {
+  const YqDeviceTagsDialog({
+    super.key,
+    required this.device,
+    required this.onSave,
+  });
+
+  final YqDeviceItem device;
+  final YqCommandResult Function(List<String> tags) onSave;
+
+  static const List<String> builtinPresets = [
+    '家里',
+    '公司',
+    '服务器',
+    '客户',
+    '开发机',
+  ];
+  static const int maxTags = 6;
+  static const int maxTagLength = 16;
+
+  @override
+  State<YqDeviceTagsDialog> createState() => _YqDeviceTagsDialogState();
+}
+
+class _YqDeviceTagsDialogState extends State<YqDeviceTagsDialog> {
+  final TextEditingController _customController = TextEditingController();
+  late final List<String> _tags;
+  String _feedbackMessage = '';
+  bool _isError = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final initial = <String>[];
+    final seen = <String>{};
+    for (final raw in widget.device.tags) {
+      var clean = raw.trim();
+      if (clean.isEmpty) continue;
+      if (clean.runes.length > YqDeviceTagsDialog.maxTagLength) {
+        clean = String.fromCharCodes(
+          clean.runes.take(YqDeviceTagsDialog.maxTagLength),
+        );
+      }
+      if (seen.add(clean)) {
+        initial.add(clean);
+        if (initial.length >= YqDeviceTagsDialog.maxTags) break;
+      }
+    }
+    _tags = initial;
+  }
+
+  @override
+  void dispose() {
+    _customController.dispose();
+    super.dispose();
+  }
+
+  void _togglePreset(String preset) {
+    setState(() {
+      if (_tags.contains(preset)) {
+        _tags.remove(preset);
+        _feedbackMessage = '';
+        _isError = false;
+      } else if (_tags.length >= YqDeviceTagsDialog.maxTags) {
+        _feedbackMessage = '最多可添加 6 个标签，点击已选标签可移除后再添加';
+        _isError = false;
+      } else {
+        _tags.add(preset);
+        _feedbackMessage = '';
+        _isError = false;
+      }
+    });
+  }
+
+  void _removeTag(String tag) {
+    setState(() {
+      _tags.remove(tag);
+      _feedbackMessage = '';
+      _isError = false;
+    });
+  }
+
+  void _addCustomTag() {
+    final raw = _customController.text.trim();
+    if (raw.isEmpty) {
+      setState(() {
+        _feedbackMessage = '请输入自定义标签名称';
+        _isError = false;
+      });
+      return;
+    }
+    if (raw.runes.length > YqDeviceTagsDialog.maxTagLength) {
+      setState(() {
+        _feedbackMessage = '单个标签最多支持 16 个字符';
+        _isError = true;
+      });
+      return;
+    }
+    if (_tags.contains(raw)) {
+      setState(() {
+        _customController.clear();
+        _feedbackMessage = '标签「$raw」已在已选列表中';
+        _isError = false;
+      });
+      return;
+    }
+    if (_tags.length >= YqDeviceTagsDialog.maxTags) {
+      setState(() {
+        _feedbackMessage = '最多可添加 6 个标签，点击已选标签可移除后再添加';
+        _isError = false;
+      });
+      return;
+    }
+    setState(() {
+      _tags.add(raw);
+      _customController.clear();
+      _feedbackMessage = '';
+      _isError = false;
+    });
+  }
+
+  void _save() {
+    final pending = _customController.text.trim();
+    if (pending.isNotEmpty) {
+      if (pending.runes.length > YqDeviceTagsDialog.maxTagLength) {
+        setState(() {
+          _feedbackMessage = '单个标签最多支持 16 个字符';
+          _isError = true;
+        });
+        return;
+      }
+      if (!_tags.contains(pending) &&
+          _tags.length < YqDeviceTagsDialog.maxTags) {
+        _tags.add(pending);
+        _customController.clear();
+      }
+    }
+    final res = widget.onSave(List<String>.unmodifiable(_tags));
+    if (res.ok) {
+      Navigator.of(context).pop(res);
+    } else {
+      setState(() {
+        _feedbackMessage = res.message.isNotEmpty ? res.message : '保存设备标签失败';
+        _isError = true;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = YqTheme.paletteOf(context);
+    final devName = widget.device.name.isNotEmpty
+        ? widget.device.name
+        : formatGroupedDeviceId(widget.device.id);
+    final atLimit = _tags.length >= YqDeviceTagsDialog.maxTags;
+    final bannerText = _feedbackMessage.isNotEmpty
+        ? _feedbackMessage
+        : (atLimit ? '已达 6 个标签上限，点击下方已选标签可随时移除' : '');
+
+    return AlertDialog(
+      key: const Key('device_tags_dialog'),
+      insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+      title: Row(
+        children: [
+          Container(
+            width: 34,
+            height: 34,
+            decoration: BoxDecoration(
+              color: p.infoBg,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: p.infoBorder),
+            ),
+            child: Icon(Icons.sell_outlined, color: p.infoBorder, size: 18),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              '编辑标签 · $devName',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 16.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+        ],
+      ),
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 420),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                '为设备打上分组标签以便在设备墙快速筛选（最多 6 个，每个不超过 16 字符）。',
+                style: TextStyle(
+                  color: p.textSecondary,
+                  fontSize: 13,
+                  height: 1.45,
+                ),
+              ),
+              const SizedBox(height: 12),
+              Text(
+                '常用快捷预设',
+                style: TextStyle(
+                  color: p.textSecondary,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: YqDeviceTagsDialog.builtinPresets
+                    .map((preset) {
+                      final selected = _tags.contains(preset);
+                      return FilterChip(
+                        key: Key('tag_preset_$preset'),
+                        visualDensity: VisualDensity.compact,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        label: Text(
+                          preset,
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: selected
+                                ? FontWeight.w700
+                                : FontWeight.w500,
+                          ),
+                        ),
+                        selected: selected,
+                        onSelected: (_) => _togglePreset(preset),
+                      );
+                    })
+                    .toList(growable: false),
+              ),
+              const SizedBox(height: 14),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Expanded(
+                    child: TextField(
+                      key: const Key('tag_custom_input'),
+                      controller: _customController,
+                      onChanged: (_) {
+                        if (_feedbackMessage.isNotEmpty) {
+                          setState(() {
+                            _feedbackMessage = '';
+                            _isError = false;
+                          });
+                        }
+                      },
+                      onSubmitted: (_) => _addCustomTag(),
+                      decoration: const InputDecoration(
+                        labelText: '自定义标签',
+                        hintText: '输入分组名称（<=16 字）',
+                        isDense: true,
+                        prefixIcon: Icon(Icons.label_outline_rounded, size: 18),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  OutlinedButton.icon(
+                    key: const Key('tag_add_btn'),
+                    style: OutlinedButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 11,
+                        vertical: 11,
+                      ),
+                    ),
+                    onPressed: _addCustomTag,
+                    icon: const Icon(Icons.add_rounded, size: 16),
+                    label: const Text('添加'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  Text(
+                    '已选标签 (${_tags.length}/${YqDeviceTagsDialog.maxTags})',
+                    style: TextStyle(
+                      color: p.textSecondary,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  if (_tags.isNotEmpty) ...[
+                    const Spacer(),
+                    Text(
+                      '点击标签可移除',
+                      style: TextStyle(color: p.textMuted, fontSize: 11.5),
+                    ),
+                  ],
+                ],
+              ),
+              const SizedBox(height: 6),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: p.cardSubtleBg,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: p.border),
+                ),
+                child: _tags.isEmpty
+                    ? Text(
+                        '暂未设置标签，可点选上方快捷预设或输入自定义标签',
+                        style: TextStyle(color: p.textMuted, fontSize: 12.5),
+                      )
+                    : Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: _tags
+                            .map(
+                              (tag) => YqDeviceTagCapsule(
+                                key: Key('tag_selected_$tag'),
+                                tag: tag,
+                                onRemove: () => _removeTag(tag),
+                              ),
+                            )
+                            .toList(growable: false),
+                      ),
+              ),
+              if (bannerText.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                YqStatusBanner(
+                  key: const Key('tag_limit_hint'),
+                  kind: _isError
+                      ? YqNetworkStatusKind.error
+                      : YqNetworkStatusKind.info,
+                  message: bannerText,
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        OutlinedButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('tag_save_btn'),
+          onPressed: _save,
+          child: const Text('保存标签'),
+        ),
+      ],
+    );
+  }
+}
