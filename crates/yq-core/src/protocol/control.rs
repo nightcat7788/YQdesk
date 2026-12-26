@@ -3,6 +3,7 @@
 use iroh::endpoint::{ReadError, ReadExactError, RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 
+use super::agent::AgentOp;
 use super::audio::{AudioFormat, DisplayEntry};
 use super::file::{FileListing, FileReject, TransferId};
 use super::wire::{WireError, decode, encode};
@@ -583,6 +584,24 @@ pub enum ControlMessage {
         height: u16,
         message: String,
     },
+    /// Controller → controlled: execute an AI Agent / CLI desktop inspection or
+    /// UI Automation operation. Requires `permission::CONTROL` and
+    /// `FEATURE_AGENT_CONTROL`.
+    AgentRequest {
+        request_id: u64,
+        op: AgentOp,
+    },
+    /// Controlled → controller: bounded `<= 32 KiB` response slice for an
+    /// [`ControlMessage::AgentRequest`], reassembled up to `<= 8 MiB` on the
+    /// controller without increasing `CONTROL_MAX_LEN` (`64 KiB`).
+    AgentResponseChunk {
+        request_id: u64,
+        ok: bool,
+        offset: u32,
+        total_len: u32,
+        eof: bool,
+        payload: Vec<u8>,
+    },
 }
 
 /// Hand-written `Debug`: the derived one prints `Hello`'s 32-byte token — a
@@ -915,6 +934,27 @@ impl std::fmt::Debug for ControlMessage {
                 .field("width", width)
                 .field("height", height)
                 .field("message", message)
+                .finish(),
+            Self::AgentRequest { request_id, op } => f
+                .debug_struct("AgentRequest")
+                .field("request_id", request_id)
+                .field("op", op)
+                .finish(),
+            Self::AgentResponseChunk {
+                request_id,
+                ok,
+                offset,
+                total_len,
+                eof,
+                payload,
+            } => f
+                .debug_struct("AgentResponseChunk")
+                .field("request_id", request_id)
+                .field("ok", ok)
+                .field("offset", offset)
+                .field("total_len", total_len)
+                .field("eof", eof)
+                .field("payload_len", &payload.len())
                 .finish(),
         }
     }

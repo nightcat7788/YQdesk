@@ -53,6 +53,19 @@ pub struct AppStateSnapshot {
     pub active_keymap_id: String,
     pub shortcut_macros: Vec<ShortcutMacroSnapshot>,
     pub doctor: NetworkDoctorSnapshot,
+    pub ai_skill: AiSkillSnapshot,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiSkillSnapshot {
+    pub cli_found: bool,
+    pub cli_path: String,
+    pub installed_targets: Vec<String>,
+    pub busy: bool,
+    pub status_message: String,
+    pub status_kind: String,
+    pub last_audit_summary: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -719,6 +732,7 @@ impl Default for AppStateSnapshot {
             active_keymap_id: String::new(),
             shortcut_macros: Vec::new(),
             doctor: NetworkDoctorSnapshot::default(),
+            ai_skill: AiSkillSnapshot::default(),
         }
     }
 }

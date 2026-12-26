@@ -1,0 +1,552 @@
+//! Endpoint construction (`Bbr3` + self-hosted relay priority), multi-source
+//! target resolution (alias/hostname, 9-digit ID, LAN IP, `YQ1.*` ticket),
+//! headless `SetVideoPaused { paused: true }` handshake, `devices`, and `doctor`.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::str::FromStr;
+use std::time::Duration;
+
+use iroh::{EndpointAddr, RelayUrl};
+use serde::Serialize;
+use yq_core::directory::{DeviceRow, Directory, DirectoryError, HttpDirectory};
+use yq_core::discovery::{
+    self, BEACON_PORT, LanDevice, lan_endpoint_addr, probe_lan, probe_targets, resolve_input,
+};
+use yq_core::doctor::{DoctorConfig, run_network_doctor};
+use yq_core::pin::PinStore;
+use yq_core::protocol::{Capabilities, Codec, ControlMessage, our_features, permission};
+use yq_core::ticket::Ticket;
+use yq_core::transport::controller::{
+    ConnectError, ControllerSession, PasswordInput, connect_controller_addr,
+    connect_controller_report,
+};
+use yq_core::transport::endpoint::{
+    CongestionControl, EndpointConfig, NodeEndpoint, RelayOpt, TransportError, build_endpoint,
+};
+
+use crate::config::{CliContext, current_platform};
+
+const RELAY_QUERY_TIMEOUT: Duration = Duration::from_millis(2_200);
+const LAN_SCAN_WINDOW: Duration = Duration::from_millis(650);
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliDeviceEntry {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub alias: String,
+    pub platform: String,
+    pub online: bool,
+    pub same_account: bool,
+    pub source: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub lan_addr: String,
+}
+
+fn normalize_short_id(raw: &str) -> Option<String> {
+    let digits: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '\t' | '-' | '\u{2009}' | '\u{00A0}'))
+        .collect();
+    (digits.len() == 9 && digits.bytes().all(|b| b.is_ascii_digit())).then_some(digits)
+}
+
+fn detect_local_outbound_ips() -> Vec<IpAddr> {
+    let mut ips = Vec::new();
+    if let Ok(sock) = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        && sock.connect(("8.8.8.8", 80)).is_ok()
+        && let Ok(local) = sock.local_addr()
+        && !local.ip().is_unspecified()
+    {
+        ips.push(local.ip());
+    }
+    ips
+}
+
+async fn ensure_registered(ctx: &CliContext, dir: &HttpDirectory) -> Result<(), DirectoryError> {
+    dir.register(
+        &ctx.node_key.key,
+        &ctx.device_display_name(),
+        current_platform(),
+        &ctx.registration_code,
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn resolve_preferred_relay(ctx: &CliContext) -> RelayOpt {
+    let Ok(Some(dir)) = ctx.build_directory() else {
+        return RelayOpt::Default;
+    };
+    let fut = async {
+        match dir.relay(&ctx.node_key.key).await {
+            Err(DirectoryError::Status(401)) => {
+                ensure_registered(ctx, &dir).await?;
+                dir.relay(&ctx.node_key.key).await
+            }
+            other => other,
+        }
+    };
+    match tokio::time::timeout(RELAY_QUERY_TIMEOUT, fut).await {
+        Ok(Ok(Some(url))) => {
+            let trimmed = url.trim().to_owned();
+            if !trimmed.is_empty() && RelayUrl::from_str(&trimmed).is_ok() {
+                RelayOpt::CustomWithFallback(trimmed)
+            } else {
+                RelayOpt::Default
+            }
+        }
+        _ => RelayOpt::Default,
+    }
+}
+
+/// Builds a controller `NodeEndpoint` using `CongestionControl::Bbr3` and
+/// self-hosted relay priority (`CustomWithFallback` -> `Default` -> `Disabled`).
+pub async fn build_cli_endpoint(ctx: &CliContext) -> Result<NodeEndpoint, String> {
+    let mut relay = resolve_preferred_relay(ctx).await;
+    loop {
+        let cfg = EndpointConfig {
+            relay: relay.clone(),
+            bind: None,
+            accept: false,
+            secret_key: Some(ctx.node_key.key.clone()),
+            cc: CongestionControl::Bbr3,
+        };
+        match build_endpoint(&cfg).await {
+            Ok(ep) => return Ok(ep),
+            Err(err) => {
+                let next = match (&relay, &err) {
+                    (
+                        RelayOpt::CustomWithFallback(_) | RelayOpt::Custom(_),
+                        TransportError::Offline,
+                    ) => Some(RelayOpt::Disabled),
+                    (RelayOpt::CustomWithFallback(_) | RelayOpt::Custom(_), _) => {
+                        Some(RelayOpt::Default)
+                    }
+                    (RelayOpt::Default, _) => Some(RelayOpt::Disabled),
+                    (RelayOpt::Disabled, _) => None,
+                };
+                match next {
+                    Some(n) => relay = n,
+                    None => return Err(format!("初始化本地 QUIC 端点失败：{err}")),
+                }
+            }
+        }
+    }
+}
+
+async fn scan_lan(ctx: &CliContext, extra_ip: Option<IpAddr>) -> Vec<LanDevice> {
+    let local_id = ctx.node_key.key.public();
+    let local_ips = detect_local_outbound_ips();
+    let mut targets = discovery::build_probe_targets(&local_ips, BEACON_PORT);
+    if let Some(ip) = extra_ip {
+        let unicast = SocketAddr::new(ip, BEACON_PORT);
+        if !targets.contains(&unicast) {
+            targets.insert(0, unicast);
+        }
+    }
+    probe_targets(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        &targets,
+        LAN_SCAN_WINDOW,
+        Some(&local_id),
+    )
+    .await
+    .or_else(|_| std::result::Result::<Vec<LanDevice>, ()>::Ok(Vec::new()))
+    .unwrap_or_default()
+}
+
+async fn fetch_directory_rows(ctx: &CliContext) -> (Vec<DeviceRow>, bool) {
+    let Ok(Some(dir)) = ctx.build_directory() else {
+        return (Vec::new(), false);
+    };
+    if let Some(tok) = ctx.active_account_token()
+        && let Ok(rows) = dir.account_devices(&tok).await
+    {
+        return (rows, true);
+    }
+    let rows = match dir.devices(&ctx.node_key.key).await {
+        Ok(r) => r,
+        Err(DirectoryError::Status(401)) => {
+            if ensure_registered(ctx, &dir).await.is_ok() {
+                dir.devices(&ctx.node_key.key).await.unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        }
+        Err(_) => Vec::new(),
+    };
+    (rows, false)
+}
+
+/// Collects bound account devices, directory devices, recent devices, and
+/// optional LAN peers.
+pub async fn collect_devices(ctx: &CliContext, include_lan: bool) -> Vec<CliDeviceEntry> {
+    let local_pk = ctx.node_key.key.public().to_string();
+    let ((dir_rows, from_account), lan_list) = tokio::join!(fetch_directory_rows(ctx), async {
+        if include_lan {
+            let ips = detect_local_outbound_ips();
+            probe_lan(
+                &ips,
+                BEACON_PORT,
+                LAN_SCAN_WINDOW,
+                Some(&ctx.node_key.key.public()),
+            )
+            .await
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    });
+
+    let mut out: Vec<CliDeviceEntry> = Vec::new();
+    for row in dir_rows {
+        if row.public_key == local_pk {
+            continue;
+        }
+        let same_acct = from_account
+            || ctx
+                .account_peers
+                .peer_endpoint_ids
+                .iter()
+                .any(|p| p == &row.public_key);
+        out.push(CliDeviceEntry {
+            id: row.short_id,
+            name: row.name,
+            alias: row.alias,
+            platform: row.platform,
+            online: row.online,
+            same_account: same_acct,
+            source: if from_account {
+                "account".to_owned()
+            } else {
+                "directory".to_owned()
+            },
+            lan_addr: String::new(),
+        });
+    }
+
+    for lan in lan_list {
+        if !lan.short_id.is_empty()
+            && let Some(existing) = out.iter_mut().find(|d| d.id == lan.short_id)
+        {
+            existing.online = true;
+            existing.lan_addr = lan.addr.to_string();
+            continue;
+        }
+        out.push(CliDeviceEntry {
+            id: if lan.short_id.is_empty() {
+                format!("lan:{}", lan.id_b64)
+            } else {
+                lan.short_id
+            },
+            name: if lan.name.is_empty() {
+                lan.addr.ip().to_string()
+            } else {
+                lan.name
+            },
+            alias: String::new(),
+            platform: lan.platform,
+            online: true,
+            same_account: false,
+            source: "lan".to_owned(),
+            lan_addr: lan.addr.to_string(),
+        });
+    }
+
+    for recent in &ctx.settings.recent_devices {
+        if !out.iter().any(|d| d.id == recent.id) {
+            out.push(CliDeviceEntry {
+                id: recent.id.clone(),
+                name: recent.name.clone(),
+                alias: String::new(),
+                platform: recent.platform.clone(),
+                online: false,
+                same_account: false,
+                source: "recent".to_owned(),
+                lan_addr: String::new(),
+            });
+        }
+    }
+
+    out
+}
+
+enum ResolvedDial {
+    Ticket(Ticket),
+    Addr { label: String, addr: EndpointAddr },
+}
+
+async fn lookup_short_id(ctx: &CliContext, short_id: &str) -> Result<EndpointAddr, String> {
+    let Some(dir) = ctx.build_directory()? else {
+        return Err("尚未配置目录服务器地址，无法解析 9 位设备 ID".to_owned());
+    };
+    let reply = match dir.lookup(&ctx.node_key.key, short_id).await {
+        Ok(r) => r,
+        Err(DirectoryError::Status(401)) => {
+            ensure_registered(ctx, &dir)
+                .await
+                .map_err(|e| format!("向目录服务器注册失败：{e}"))?;
+            dir.lookup(&ctx.node_key.key, short_id)
+                .await
+                .map_err(|e| format!("查询设备 {short_id} 失败：{e}"))?
+        }
+        Err(DirectoryError::Status(404)) => {
+            return Err(format!(
+                "未找到 9 位设备 ID：{short_id}（设备不存在或尚未上线）"
+            ));
+        }
+        Err(e) => return Err(format!("查询设备 {short_id} 失败：{e}")),
+    };
+    reply
+        .endpoint_addr
+        .ok_or_else(|| format!("设备 {short_id} 当前离线或尚未上报可用连接地址"))
+}
+
+async fn resolve_target(ctx: &CliContext, raw_target: &str) -> Result<ResolvedDial, String> {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() {
+        return Err("目标设备参数不能为空".to_owned());
+    }
+
+    // 1. Connection Ticket (`YQ1.*`)
+    if trimmed.starts_with("YQ1.") {
+        let ticket =
+            Ticket::decode_from_string(trimmed).map_err(|e| format!("解析连接票据失败：{e}"))?;
+        return Ok(ResolvedDial::Ticket(ticket));
+    }
+
+    // 2. Explicit 9-digit Short ID
+    if let Some(sid) = normalize_short_id(trimmed) {
+        let addr = lookup_short_id(ctx, &sid).await?;
+        return Ok(ResolvedDial::Addr { label: sid, addr });
+    }
+
+    // 3. `lan:<id_b64>` or direct IP / socket literal
+    if let Some(id_b64) = trimmed.strip_prefix("lan:").map(str::trim) {
+        let found = scan_lan(ctx, None).await;
+        if let Some(dev) = found.iter().find(|d| d.id_b64 == id_b64) {
+            let addr = lan_endpoint_addr(dev).map_err(|e| e.to_string())?;
+            return Ok(ResolvedDial::Addr {
+                label: format!("lan:{id_b64}"),
+                addr,
+            });
+        }
+        return Err(format!("局域网未扫描到节点 lan:{id_b64}"));
+    }
+
+    let parsed_ip = trimmed
+        .parse::<IpAddr>()
+        .ok()
+        .or_else(|| trimmed.parse::<SocketAddr>().ok().map(|s| s.ip()));
+    if parsed_ip.is_some() || discovery::is_ipv6_literal(trimmed) {
+        let found = scan_lan(ctx, parsed_ip).await;
+        if let Some(dev) = resolve_input(trimmed, &found) {
+            let addr = lan_endpoint_addr(&dev).map_err(|e| e.to_string())?;
+            return Ok(ResolvedDial::Addr {
+                label: dev.addr.ip().to_string(),
+                addr,
+            });
+        }
+        return Err(format!("局域网未发现地址为 {trimmed} 的在线 YQdesk 设备"));
+    }
+
+    // 4. Device alias / hostname match across account, directory, recent, and LAN
+    let needle = trimmed.to_lowercase();
+    let (dir_rows, _) = fetch_directory_rows(ctx).await;
+    if let Some(hit) = dir_rows
+        .iter()
+        .filter(|r| r.public_key != ctx.node_key.key.public().to_string())
+        .find(|r| {
+            r.alias.eq_ignore_ascii_case(trimmed)
+                || r.name.eq_ignore_ascii_case(trimmed)
+                || r.alias.to_lowercase().contains(&needle)
+                || r.name.to_lowercase().contains(&needle)
+        })
+    {
+        let addr = lookup_short_id(ctx, &hit.short_id).await?;
+        return Ok(ResolvedDial::Addr {
+            label: hit.short_id.clone(),
+            addr,
+        });
+    }
+
+    let lan_found = scan_lan(ctx, None).await;
+    if let Some(dev) = lan_found
+        .iter()
+        .find(|d| d.name.eq_ignore_ascii_case(trimmed) || d.name.to_lowercase().contains(&needle))
+    {
+        let addr = lan_endpoint_addr(dev).map_err(|e| e.to_string())?;
+        return Ok(ResolvedDial::Addr {
+            label: format!("lan:{}", dev.id_b64),
+            addr,
+        });
+    }
+
+    if let Some(rec) =
+        ctx.settings.recent_devices.iter().find(|r| {
+            r.name.eq_ignore_ascii_case(trimmed) || r.name.to_lowercase().contains(&needle)
+        })
+        && let Some(sid) = normalize_short_id(&rec.id)
+    {
+        let addr = lookup_short_id(ctx, &sid).await?;
+        return Ok(ResolvedDial::Addr { label: sid, addr });
+    }
+
+    Err(format!(
+        "无法解析目标设备 '{trimmed}'：请检查设备别名、9 位 ID、局域网 IP 或票据是否正确"
+    ))
+}
+
+fn format_connect_err(err: ConnectError) -> String {
+    match err {
+        ConnectError::PasswordRequired => {
+            "对端需要验证码或固定访问密码，请附加 --code <验证码> 或 --password <密码>".to_owned()
+        }
+        ConnectError::Busy => "对端当前正忙或未开启允许远程协助".to_owned(),
+        ConnectError::Expired => "连接票据已过期".to_owned(),
+        ConnectError::AuthorizeTimeout => "等待对端用户点击确认超时".to_owned(),
+        ConnectError::Timeout => "连接握手超时，请确认目标设备在线".to_owned(),
+        other => format!("建立远控会话失败：{other}"),
+    }
+}
+
+/// Resolves `raw_target`, establishes an encrypted `CONTROL` session over
+/// `Bbr3` + self-hosted relay, and immediately sends
+/// `ControlMessage::SetVideoPaused { paused: true }`.
+pub async fn connect_headless(
+    ctx: &CliContext,
+    raw_target: &str,
+    auth_secret: Option<&str>,
+) -> Result<(NodeEndpoint, ControllerSession), String> {
+    let dial = resolve_target(ctx, raw_target).await?;
+    let node = build_cli_endpoint(ctx).await?;
+    let caps = Capabilities {
+        codecs: vec![Codec::H264 as u8],
+        max_width: 1920,
+        max_height: 1080,
+    };
+    let pins = PinStore::open(&ctx.data_dir).map_err(|e| format!("读取公钥钉扎存储失败：{e}"))?;
+
+    let session_res = match dial {
+        ResolvedDial::Ticket(ticket) => {
+            connect_controller_report(&node, &ticket, caps, permission::CONTROL, None, || {}).await
+        }
+        ResolvedDial::Addr { label, addr } => {
+            let pw = auth_secret
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| PasswordInput::new(s.to_owned()));
+            connect_controller_addr(
+                &node,
+                &addr,
+                caps,
+                permission::CONTROL,
+                Some((&pins, label.as_str())),
+                pw.as_ref(),
+                || {
+                    eprintln!("等待远端设备人工确认授权…");
+                },
+                our_features(),
+            )
+            .await
+        }
+    };
+
+    let session = match session_res {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = tokio::time::timeout(Duration::from_secs(1), node.endpoint.close()).await;
+            return Err(format_connect_err(err));
+        }
+    };
+
+    // Immediately pause video encoding on the controlled side for zero media overhead.
+    let _ = session
+        .send_control(ControlMessage::SetVideoPaused { paused: true })
+        .await;
+
+    Ok((node, session))
+}
+
+pub async fn run_devices_command(
+    ctx: &CliContext,
+    include_lan: bool,
+    json_out: bool,
+) -> Result<(), String> {
+    let list = collect_devices(ctx, include_lan).await;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    if list.is_empty() {
+        println!("当前未发现可用设备（可登录同账号或使用 --lan 扫描局域网）。");
+        return Ok(());
+    }
+    println!(
+        "{:<14} {:<8} {:<10} {:<10} NAME / ALIAS",
+        "ID", "STATUS", "PLATFORM", "SOURCE"
+    );
+    for d in &list {
+        let st = if d.online { "online" } else { "offline" };
+        let disp = if !d.alias.is_empty() && d.alias != d.name {
+            format!("{} ({})", d.alias, d.name)
+        } else {
+            d.name.clone()
+        };
+        let extra = if d.lan_addr.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", d.lan_addr)
+        };
+        println!(
+            "{:<14} {:<8} {:<10} {:<10} {}{}",
+            d.id, st, d.platform, d.source, disp, extra
+        );
+    }
+    Ok(())
+}
+
+pub async fn run_doctor_command(ctx: &CliContext, json_out: bool) -> Result<(), String> {
+    let cfg = DoctorConfig {
+        server_url: ctx.server_url.clone(),
+        registration_code: ctx.registration_code.clone(),
+        account_token: ctx.active_account_token(),
+        secret_key: Some(ctx.node_key.key.clone()),
+        device_name: ctx.device_display_name(),
+        platform: current_platform().to_owned(),
+        lan_discovery_enabled: ctx.settings.lan_discovery,
+        ..DoctorConfig::default()
+    };
+    let report = run_network_doctor(cfg).await;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    println!(
+        "诊断评级: {} — {}",
+        report.grade.to_uppercase(),
+        report.summary
+    );
+    for item in &report.items {
+        println!(
+            "  [{:<5}] {:<24} ({:>4} ms) {}",
+            item.status.to_uppercase(),
+            item.label,
+            item.latency_ms,
+            item.detail
+        );
+    }
+    if !report.advice.is_empty() {
+        println!("建议: {}", report.advice);
+    }
+    Ok(())
+}

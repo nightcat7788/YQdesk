@@ -928,6 +928,12 @@ class YqFfiBridge extends ChangeNotifier {
 
   YqActionResult runNetworkDoctor() => dispatch({'op': 'network_doctor_run'});
 
+  // ---- v4 Phase 3 AI Agent & CLI Skill integration commands ----
+
+  YqCommandResult installAiSkill() => dispatch({'op': 'ai_skill_install'});
+
+  YqCommandResult refreshAiSkill() => dispatch({'op': 'ai_skill_refresh'});
+
   YqCommandResult connect({
     required String target,
     required String code,
@@ -1318,6 +1324,15 @@ class YqFfiBridge extends ChangeNotifier {
         installed: false,
         backend: '',
         statusMessage: '',
+      ),
+      aiSkill: YqAiSkillState(
+        cliFound: true,
+        cliPath: _defaultMockCliPath(),
+        installedTargets: const [],
+        busy: false,
+        statusMessage: '',
+        statusKind: 'none',
+        lastAuditSummary: '',
       ),
       devices: const [
         YqDeviceItem(
@@ -3147,6 +3162,69 @@ class YqFfiBridge extends ChangeNotifier {
         );
         return const YqCommandResult(ok: true, message: '网络诊断完成');
 
+      case 'ai_skill_refresh':
+        final ai = _state.aiSkill;
+        if (ai.busy) {
+          return const YqCommandResult(
+            ok: false,
+            message: 'AI Skill 操作正在执行中，请稍候',
+          );
+        }
+        final resolvedPath = ai.cliPath.trim().isNotEmpty
+            ? ai.cliPath.trim()
+            : _defaultMockCliPath();
+        final hasInstalled = ai.installedTargets.isNotEmpty;
+        final refreshMsg = hasInstalled
+            ? '已检测到 yq-cli 组件与已安装 AI Skill（${ai.installedTargets.join(' / ')}）'
+            : '已检测到本机 yq-cli 组件，可一键安装 AI Skill';
+        _state = _state.copyWith(
+          aiSkill: ai.copyWith(
+            cliFound: true,
+            cliPath: resolvedPath,
+            busy: false,
+            statusMessage: refreshMsg,
+            statusKind: hasInstalled ? 'ok' : 'info',
+          ),
+        );
+        return YqCommandResult(ok: true, message: refreshMsg);
+
+      case 'ai_skill_install':
+        final ai = _state.aiSkill;
+        if (ai.busy) {
+          return const YqCommandResult(
+            ok: false,
+            message: 'AI Skill 操作正在执行中，请勿重复点击',
+          );
+        }
+        if (!ai.cliFound) {
+          const missingMsg = '未检测到同目录 yq-cli 命令行组件，请确认安装文件完整后重试';
+          _state = _state.copyWith(
+            aiSkill: ai.copyWith(
+              busy: false,
+              statusMessage: missingMsg,
+              statusKind: 'error',
+            ),
+          );
+          return const YqCommandResult(ok: false, message: missingMsg);
+        }
+        final resolvedPath = ai.cliPath.trim().isNotEmpty
+            ? ai.cliPath.trim()
+            : _defaultMockCliPath();
+        const targets = <String>['Claude Code', 'Codex', 'Antigravity'];
+        const installMsg =
+            '已成功为 Claude Code、Codex、Antigravity 安装并同步 YQdesk AI Skill';
+        _state = _state.copyWith(
+          aiSkill: ai.copyWith(
+            cliFound: true,
+            cliPath: resolvedPath,
+            installedTargets: targets,
+            busy: false,
+            statusMessage: installMsg,
+            statusKind: 'ok',
+          ),
+        );
+        return const YqCommandResult(ok: true, message: installMsg);
+
       default:
         return YqCommandResult(ok: false, message: '未知指令：$op');
     }
@@ -3521,6 +3599,10 @@ class YqFfiBridge extends ChangeNotifier {
       (i) => cleaned.substring(i * 2, i * 2 + 2),
     ).join(':');
   }
+
+  static String _defaultMockCliPath() => Platform.isWindows
+      ? r'C:\Program Files\YQdesk\yq-cli.exe'
+      : '/usr/local/bin/yq-cli';
 
   static String _randomCode(int length) {
     const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';

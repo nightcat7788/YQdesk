@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../bridge/yq_ffi_bridge.dart';
@@ -469,6 +470,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
         const SizedBox(height: 16),
         _buildVddCard(context, state.vdd),
         const SizedBox(height: 16),
+        _buildAiSkillCard(context, state.aiSkill),
+        const SizedBox(height: 16),
         YqSectionCard(
           title: '被控端显示',
           subtitle: '控制本机被远端接入时的桌面顶部安全提示条',
@@ -592,6 +595,338 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ),
                   label: Text(vdd.busy ? '正在下载/安装…' : '安装驱动'),
                 ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _copyAiCliPath(String rawPath) {
+    final trimmed = rawPath.trim();
+    if (trimmed.isEmpty) return;
+    Clipboard.setData(ClipboardData(text: trimmed));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text('已复制 CLI 路径：$trimmed'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+  }
+
+  Widget _buildAiSkillCard(BuildContext context, YqAiSkillState ai) {
+    final p = YqTheme.paletteOf(context);
+    final hasInstalled = ai.installedTargets.isNotEmpty;
+    final trimmedCliPath = ai.cliPath.trim();
+    final hasCliPath = trimmedCliPath.isNotEmpty;
+    final auditText = ai.lastAuditSummary.trim();
+    final statusMsg = ai.statusMessage.trim();
+    final bannerKind = ai.resolvedStatusKind;
+
+    final cliBadgeBg = ai.cliFound ? p.okBg : p.warnBg;
+    final cliBadgeBorder = ai.cliFound ? p.okBorder : p.warnBorder;
+    final cliBadgeFg = ai.cliFound ? p.okFg : p.warnFg;
+    final cliBadgeIcon = ai.cliFound
+        ? Icons.check_circle_rounded
+        : Icons.warning_amber_rounded;
+    final cliBadgeLabel = ai.cliFound ? 'yq-cli 已就绪' : '未检测到 yq-cli';
+
+    const quickCommands = <String>[
+      'yq-cli devices',
+      'yq-cli shot',
+      'yq-cli ui tree',
+    ];
+
+    Widget buildOutlinedAction({
+      required Key key,
+      required String label,
+      required IconData icon,
+      required VoidCallback? onPressed,
+    }) {
+      return OutlinedButton(
+        key: key,
+        onPressed: onPressed,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 17),
+            const SizedBox(width: 8),
+            Flexible(child: Text(label, softWrap: true)),
+          ],
+        ),
+      );
+    }
+
+    return YqSectionCard(
+      key: const Key('settings_ai_skill_card'),
+      title: 'AI Agent 与命令行集成',
+      subtitle:
+          '通过独立 yq-cli 命令行实现同账号免密直连、无焦点 UI Automation 桌面操控与截屏，并一键配置 Claude Code、Codex 与 Antigravity 技能包',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Container(
+                key: const Key('ai_skill_cli_badge'),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 7,
+                ),
+                decoration: BoxDecoration(
+                  color: cliBadgeBg,
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: cliBadgeBorder, width: 1.3),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(cliBadgeIcon, size: 16, color: cliBadgeBorder),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        cliBadgeLabel,
+                        style: TextStyle(
+                          color: cliBadgeFg,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (!hasInstalled)
+                Container(
+                  key: const Key('ai_skill_targets_empty_badge'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 11,
+                    vertical: 6.5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: p.cardSubtleBg,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: p.border, width: 1.2),
+                  ),
+                  child: Text(
+                    '尚未安装 AI Skill',
+                    style: TextStyle(
+                      color: p.textMuted,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                )
+              else
+                ...ai.installedTargets.map(
+                  (target) => Container(
+                    key: Key('ai_skill_target_badge_$target'),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 6.5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: p.navActiveBg,
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(color: p.navActiveBorder, width: 1.25),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.auto_awesome_rounded,
+                          size: 14,
+                          color: p.navActiveBorder,
+                        ),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: Text(
+                            target,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: p.navActiveFg,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Container(
+            key: const Key('ai_skill_cli_path_box'),
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 11),
+            decoration: BoxDecoration(
+              color: p.cardSubtleBg,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: p.border),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'CLI 可执行文件路径',
+                  style: TextStyle(
+                    color: p.textMuted,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                SelectableText(
+                  hasCliPath ? trimmedCliPath : '未检测到本机 yq-cli 可执行文件路径',
+                  style: YqTheme.monoStyle(
+                    color: hasCliPath ? p.textPrimary : p.textMuted,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  '快速命令示例',
+                  style: TextStyle(
+                    color: p.textMuted,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  key: const Key('ai_skill_quick_commands'),
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: quickCommands
+                      .map(
+                        (cmd) => Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 9,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: p.cardBg,
+                            borderRadius: BorderRadius.circular(7),
+                            border: Border.all(color: p.border),
+                          ),
+                          child: Text(
+                            cmd,
+                            style: YqTheme.monoStyle(
+                              color: p.textSecondary,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      )
+                      .toList(growable: false),
+                ),
+              ],
+            ),
+          ),
+          if (auditText.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            Container(
+              key: const Key('ai_skill_audit_strip'),
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
+              decoration: BoxDecoration(
+                color: p.cardSubtleBg,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: p.infoBorder.withAlpha(150),
+                  width: 1.2,
+                ),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(top: 1),
+                    child: Icon(
+                      Icons.policy_rounded,
+                      size: 17,
+                      color: p.infoBorder,
+                    ),
+                  ),
+                  const SizedBox(width: 9),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '最近一次被控 AI / CLI 审计记录',
+                          style: TextStyle(
+                            color: p.textSecondary,
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          auditText,
+                          style: YqTheme.monoStyle(
+                            color: p.textPrimary,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          if (statusMsg.isNotEmpty &&
+              bannerKind != YqNetworkStatusKind.none) ...[
+            const SizedBox(height: 12),
+            YqStatusBanner(
+              key: const Key('ai_skill_status_banner'),
+              kind: bannerKind,
+              message: statusMsg,
+            ),
+          ],
+          const SizedBox(height: 14),
+          Wrap(
+            spacing: 10,
+            runSpacing: 10,
+            children: [
+              _buildPrimaryActionBtn(
+                context,
+                key: const Key('ai_skill_install_btn'),
+                label: hasInstalled ? '重新同步 AI Skill' : '一键安装 AI Skill',
+                icon: hasInstalled
+                    ? Icons.sync_rounded
+                    : Icons.auto_fix_high_rounded,
+                busy: ai.busy,
+                onPressed: () => widget.bridge.installAiSkill(),
+              ),
+              buildOutlinedAction(
+                key: const Key('ai_skill_copy_cli_btn'),
+                label: '复制 CLI 路径',
+                icon: Icons.copy_rounded,
+                onPressed: hasCliPath
+                    ? () => _copyAiCliPath(trimmedCliPath)
+                    : null,
+              ),
+              buildOutlinedAction(
+                key: const Key('ai_skill_refresh_btn'),
+                label: '刷新状态',
+                icon: Icons.refresh_rounded,
+                onPressed: ai.busy
+                    ? null
+                    : () => widget.bridge.refreshAiSkill(),
+              ),
             ],
           ),
         ],

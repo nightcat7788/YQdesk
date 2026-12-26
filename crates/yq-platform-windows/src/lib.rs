@@ -70,6 +70,8 @@ pub mod tray;
 #[cfg(windows)]
 pub mod true_color;
 #[cfg(windows)]
+pub mod ui_automation;
+#[cfg(windows)]
 pub mod vdd_installer;
 #[cfg(windows)]
 pub mod virtual_display;

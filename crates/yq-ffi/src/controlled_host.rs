@@ -602,6 +602,7 @@ async fn run_controlled_host(
                 let lost = run_controlled_session(
                     Arc::clone(&session),
                     data_dir.clone(),
+                    Arc::clone(&state),
                     &grace,
                     &mut cmd_rx,
                     &mut shutdown_rx,
@@ -761,9 +762,11 @@ async fn accept_round(
 
 /// Runs one active controlled session until disconnect, shutdown, or peer drop.
 /// Returns `true` if the peer dropped unexpectedly (so grace reconnect applies).
+#[allow(clippy::too_many_arguments)]
 async fn run_controlled_session(
     session: Arc<ControlledSession>,
     data_dir: PathBuf,
+    state: Arc<AppState>,
     grace: &GraceTrust,
     cmd_rx: &mut mpsc::UnboundedReceiver<ControlledCommand>,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -775,6 +778,7 @@ async fn run_controlled_session(
         run_controlled_session_windows(
             session,
             data_dir,
+            state,
             grace,
             cmd_rx,
             shutdown_rx,
@@ -800,7 +804,7 @@ async fn run_controlled_session(
         ));
         let mut control = session.subscribe_control();
         let (mut term_host, mut term_rx) =
-            ControlledTerminalHost::new_with_service(data_dir, service_ctx);
+            ControlledTerminalHost::new_with_service(data_dir.clone(), service_ctx.clone());
         let lost = loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => {
@@ -859,6 +863,23 @@ async fn run_controlled_session(
                                 message: "当前被控端平台暂不支持虚拟显示器".to_owned(),
                             })
                             .await;
+                    }
+                    Ok(ControlMessage::AgentRequest { request_id, op }) => {
+                        let s = Arc::clone(&session);
+                        let dir = data_dir.clone();
+                        let st = Arc::clone(&state);
+                        let svc = service_ctx.clone();
+                        tokio::spawn(async move {
+                            crate::agent_host::handle_agent_request(
+                                s,
+                                dir,
+                                Some(st),
+                                svc,
+                                request_id,
+                                op,
+                            )
+                            .await;
+                        });
                     }
                     Ok(other) => {
                         let _ = term_host.handle_control_message(&session, other).await;
@@ -951,9 +972,11 @@ impl Drop for PrivacyCurtainGuard {
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 async fn run_controlled_session_windows(
     session: Arc<ControlledSession>,
     data_dir: PathBuf,
+    state: Arc<AppState>,
     grace: &GraceTrust,
     cmd_rx: &mut mpsc::UnboundedReceiver<ControlledCommand>,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -1103,7 +1126,7 @@ async fn run_controlled_session_windows(
     let (curtain_ev_tx, mut curtain_ev_rx) = mpsc::unbounded_channel::<PrivacyCurtainEvent>();
     let mut privacy_guard = PrivacyCurtainGuard::new(Arc::clone(&mute_coord));
     let (mut term_host, mut term_rx) =
-        ControlledTerminalHost::new_with_service(data_dir, service_ctx);
+        ControlledTerminalHost::new_with_service(data_dir.clone(), service_ctx.clone());
 
     let lost = loop {
         tokio::select! {
@@ -1506,6 +1529,23 @@ async fn run_controlled_session_windows(
                     let s = Arc::clone(&session);
                     tokio::spawn(async move {
                         wol_host::handle_wol_relay_request(&s, mac, broadcast).await;
+                    });
+                }
+                Ok(ControlMessage::AgentRequest { request_id, op }) => {
+                    let s = Arc::clone(&session);
+                    let dir = data_dir.clone();
+                    let st = Arc::clone(&state);
+                    let svc = service_ctx.clone();
+                    tokio::spawn(async move {
+                        crate::agent_host::handle_agent_request(
+                            s,
+                            dir,
+                            Some(st),
+                            svc,
+                            request_id,
+                            op,
+                        )
+                        .await;
                     });
                 }
                 Ok(other) => {

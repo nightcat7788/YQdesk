@@ -8,6 +8,7 @@ default-members = [
     "crates/yq-app-desktop",
     "crates/yq-ffi",
     "crates/yq-service",
+    "crates/yq-cli",
 ]
 resolver = "3"
 
@@ -93,6 +94,7 @@ windows = { version = "0.101.0", features = [
     "Win32_System_Variant",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_Accessibility",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

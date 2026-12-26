@@ -745,6 +745,134 @@ pub fn spawn_shell_as_console_user(
     })
 }
 
+/// De-escalated one-shot command spawned inside the interactive desktop user's
+/// primary token (`CreateProcessAsUserW`) for `AgentOp::Exec` in service mode.
+pub struct SpawnedUserCommand {
+    pub process: SpawnedUserProcess,
+    pub stdout: File,
+    pub stderr: File,
+    pub profile_dir: PathBuf,
+}
+
+/// Spawns a single non-interactive command strictly under the logged-in console
+/// desktop user's primary token via `CreateProcessAsUserW` — NEVER as `LocalSystem`.
+///
+/// Refuses immediately with [`SERVICE_LOCKED_REFUSAL_MSG`] when the desktop is
+/// on `Winlogon` (locked/UAC) or no interactive user is logged in.
+pub fn spawn_command_as_console_user(
+    console_session_id: u32,
+    command: &str,
+    cwd_override: Option<&Path>,
+) -> Result<SpawnedUserCommand, String> {
+    if console_session_id == NO_ACTIVE_CONSOLE_SESSION {
+        return Err(SERVICE_LOCKED_REFUSAL_MSG.to_owned());
+    }
+    let active_desktop = crate::desktop_switch::query_input_desktop_name();
+    evaluate_service_session_gate(active_desktop.as_deref(), true).map_err(str::to_owned)?;
+
+    let mut raw_user_token = HANDLE::default();
+    if unsafe { WTSQueryUserToken(console_session_id, &mut raw_user_token) }.is_err() {
+        return Err(SERVICE_LOCKED_REFUSAL_MSG.to_owned());
+    }
+    let user_token =
+        OwnedHandle::new(raw_user_token).ok_or_else(|| SERVICE_LOCKED_REFUSAL_MSG.to_owned())?;
+
+    let primary_token = duplicate_to_primary_token(user_token.raw())?;
+    drop(user_token);
+
+    let mut raw_env: *mut c_void = std::ptr::null_mut();
+    unsafe { CreateEnvironmentBlock(&mut raw_env, Some(primary_token.raw()), false) }
+        .map_err(|e| format!("CreateEnvironmentBlock 失败：{e}"))?;
+    if raw_env.is_null() {
+        return Err("CreateEnvironmentBlock 返回空环境块".to_owned());
+    }
+    let env_guard = EnvBlockGuard(raw_env);
+
+    let profile_dir = resolve_token_profile_dir(primary_token.raw(), env_guard.0)?;
+    let work_dir = match cwd_override {
+        Some(p) if p.is_dir() => p.to_path_buf(),
+        Some(p) => {
+            return Err(format!("指定的工作目录不存在或不可用：{}", p.display()));
+        }
+        None => profile_dir.clone(),
+    };
+    let pipes = create_stdio_pipes()?;
+
+    let sys32 = system32_dir();
+    let ps_exe = sys32
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    let ps_script = format!(
+        "$utf8=[System.Text.UTF8Encoding]::new($false); \
+         try {{ [Console]::OutputEncoding=$utf8 }} catch {{}}; \
+         $OutputEncoding=$utf8; \
+         {command}"
+    );
+    let ps_cmd = format!(
+        "{} -NoLogo -NoProfile -NonInteractive -Command {}",
+        quote_win_arg(&ps_exe.to_string_lossy()),
+        quote_win_arg(&ps_script)
+    );
+
+    let process = match try_create_user_process(
+        primary_token.raw(),
+        &ps_exe,
+        &ps_cmd,
+        &work_dir,
+        env_guard.0,
+        &pipes,
+    ) {
+        Ok(proc_h) => proc_h,
+        Err(ps_err) => {
+            let cmd_exe = sys32.join("cmd.exe");
+            let cmd_line = format!(
+                "{} /D /S /C \"chcp 65001 >nul & {}\"",
+                quote_win_arg(&cmd_exe.to_string_lossy()),
+                command
+            );
+            try_create_user_process(
+                primary_token.raw(),
+                &cmd_exe,
+                &cmd_line,
+                &work_dir,
+                env_guard.0,
+                &pipes,
+            )
+            .map_err(|cmd_err| {
+                format!("以登录桌面用户身份执行命令失败（PowerShell: {ps_err}; cmd: {cmd_err}）")
+            })?
+        }
+    };
+
+    let StdioPipes {
+        stdin_read_child,
+        stdin_write_parent,
+        stdout_read_parent,
+        stdout_write_child,
+        stderr_read_parent,
+        stderr_write_child,
+    } = pipes;
+    // Close child ends AND parent stdin immediately so non-interactive commands
+    // reading stdin receive EOF instead of hanging.
+    drop(stdin_read_child);
+    drop(stdin_write_parent);
+    drop(stdout_write_child);
+    drop(stderr_write_child);
+
+    // SAFETY: each parent handle is uniquely owned and `into_raw_handle`
+    // transfers ownership cleanly without double-closing.
+    let stdout = unsafe { File::from_raw_handle(stdout_read_parent.into_raw_handle()) };
+    let stderr = unsafe { File::from_raw_handle(stderr_read_parent.into_raw_handle()) };
+
+    Ok(SpawnedUserCommand {
+        process,
+        stdout,
+        stderr,
+        profile_dir,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -8943,6 +8943,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "yq-cli"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "clap",
+ "iroh",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "yq-core",
+ "yq-platform-windows",
+]
+
+[[package]]
 name = "yq-core"
 version = "0.1.0"
 dependencies = [

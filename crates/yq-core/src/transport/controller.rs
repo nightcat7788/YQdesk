@@ -62,6 +62,7 @@ use iroh::{Endpoint, EndpointAddr, EndpointId};
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, warn};
 
+use crate::agent_client::AgentPendingMap;
 use crate::auth::{compute_proof, proof_key};
 use crate::clock::{ClockSync, estimate_offset, monotonic_ns};
 use crate::pin::{PinCheck, PinError, PinStore};
@@ -660,12 +661,14 @@ async fn dial_and_handshake(
     let clock = Arc::new(Mutex::new(ClockSync::default()));
     let peer_features = Arc::new(AtomicU64::new(0));
     let last_display_list: Arc<Mutex<Option<Vec<DisplayEntry>>>> = Arc::new(Mutex::new(None));
+    let agent_pending = Arc::new(AgentPendingMap::new());
     tokio::spawn(read_task(
         recv,
         clock.clone(),
         broadcast_tx.clone(),
         Arc::clone(&peer_features),
         Arc::clone(&last_display_list),
+        Arc::clone(&agent_pending),
     ));
     tokio::spawn(write_task(control_rx, send));
     tokio::spawn(clock_task(control_tx.clone()));
@@ -696,6 +699,7 @@ async fn dial_and_handshake(
         clock,
         peer_features,
         last_display_list,
+        agent_pending,
         frame_rx: tokio::sync::Mutex::new(frame_rx),
         shard_rx: tokio::sync::Mutex::new(shard_rx),
         clipboard_rx: tokio::sync::Mutex::new(clipboard_rx),
@@ -781,6 +785,7 @@ async fn read_task(
     broadcast_tx: broadcast::Sender<ControlMessage>,
     peer_features: Arc<AtomicU64>,
     last_display_list: Arc<Mutex<Option<Vec<DisplayEntry>>>>,
+    agent_pending: Arc<AgentPendingMap>,
 ) {
     loop {
         match read_control(&mut recv).await {
@@ -806,6 +811,26 @@ async fn read_task(
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = Some(displays.clone());
                 let _ = broadcast_tx.send(ControlMessage::DisplayList { displays });
+            }
+            Ok(ControlMessage::AgentResponseChunk {
+                request_id,
+                ok,
+                offset,
+                total_len,
+                eof,
+                payload,
+            }) => {
+                agent_pending.on_chunk(request_id, ok, offset, total_len, eof, &payload);
+                if broadcast_tx.receiver_count() > 0 {
+                    let _ = broadcast_tx.send(ControlMessage::AgentResponseChunk {
+                        request_id,
+                        ok,
+                        offset,
+                        total_len,
+                        eof,
+                        payload,
+                    });
+                }
             }
             // Send errors only mean nobody subscribed; keep reading.
             Ok(msg) => {
@@ -1110,6 +1135,8 @@ pub struct ControllerSession {
     /// delivered. `None` until one arrives; shared with the reader task
     /// behind an `Arc`.
     last_display_list: Arc<Mutex<Option<Vec<DisplayEntry>>>>,
+    /// Pending `AgentRequest` reassemblers (`agent_client::agent_call`).
+    agent_pending: Arc<AgentPendingMap>,
     /// Video streams queued by the uni dispatcher, taken one at a time by
     /// [`next_frame_stream`](Self::next_frame_stream).
     frame_rx: tokio::sync::Mutex<mpsc::Receiver<FrameStream>>,
@@ -1162,6 +1189,11 @@ impl ControllerSession {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Registry of in-flight `AgentRequest` chunk reassemblers for this session.
+    pub fn agent_pending(&self) -> &Arc<AgentPendingMap> {
+        &self.agent_pending
     }
 
     /// Queues a control message for the controlled machine.

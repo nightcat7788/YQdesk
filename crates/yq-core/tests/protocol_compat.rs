@@ -644,7 +644,9 @@ fn every_control_message_variant_encodes_within_the_bound() {
             | ControlMessage::CursorState { .. }
             | ControlMessage::SystemHealth { .. }
             | ControlMessage::SetVirtualDisplay { .. }
-            | ControlMessage::VirtualDisplayState { .. } => encode_control(msg),
+            | ControlMessage::VirtualDisplayState { .. }
+            | ControlMessage::AgentRequest { .. }
+            | ControlMessage::AgentResponseChunk { .. } => encode_control(msg),
         }
     }
     let samples = [
@@ -863,6 +865,20 @@ fn every_control_message_variant_encodes_within_the_bound() {
             width: 2560,
             height: 1440,
             message: "已开启无线扩展副屏".into(),
+        },
+        ControlMessage::AgentRequest {
+            request_id: 1,
+            op: AgentOp::ListWindows {
+                filter: Some("notepad".into()),
+            },
+        },
+        ControlMessage::AgentResponseChunk {
+            request_id: 1,
+            ok: true,
+            offset: 0,
+            total_len: 4,
+            eof: true,
+            payload: vec![1, 2, 3, 4],
         },
     ];
     for msg in &samples {

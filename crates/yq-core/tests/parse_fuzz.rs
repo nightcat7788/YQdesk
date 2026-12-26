@@ -238,6 +238,21 @@ fn control_frames_take_broken_and_lying_input() {
             height: 1200,
             message: "已自适应匹配分辨率 1920×1200 @ 60Hz".into(),
         },
+        ControlMessage::AgentRequest {
+            request_id: 77,
+            op: yq_core::protocol::AgentOp::UiTree {
+                hwnd: 0x1024,
+                max_depth: 5,
+            },
+        },
+        ControlMessage::AgentResponseChunk {
+            request_id: 77,
+            ok: true,
+            offset: 0,
+            total_len: 3,
+            eof: true,
+            payload: vec![0x04, b'{', b'}'],
+        },
     ];
     let honest: Vec<Vec<u8>> = messages
         .iter()

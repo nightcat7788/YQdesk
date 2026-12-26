@@ -9,6 +9,7 @@
 //!   [`yq_ffi_free_string`].
 
 mod account_host;
+pub mod agent_host;
 mod auth_store;
 mod clipboard_host;
 #[cfg(windows)]
@@ -28,6 +29,7 @@ mod runtime;
 pub mod service_host;
 pub mod service_ipc;
 mod share_host;
+pub mod skill_host;
 mod state;
 mod terminal_host;
 mod vdisplay_host;

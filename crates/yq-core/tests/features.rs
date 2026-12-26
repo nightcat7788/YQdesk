@@ -108,6 +108,10 @@ fn the_product_announces_all_the_bits_we_speak() {
         our_features() & FEATURE_VIRTUAL_CLIPBOARD != 0,
         "virtual streaming clipboard bit must be on"
     );
+    assert!(
+        our_features() & FEATURE_AGENT_CONTROL != 0,
+        "AI Agent control bit must be on"
+    );
     assert_eq!(
         our_features(),
         FEATURE_FILE_TRANSFER
@@ -127,7 +131,8 @@ fn the_product_announces_all_the_bits_we_speak() {
             | FEATURE_FOLDER_TRANSFER
             | FEATURE_VIRTUAL_DISPLAY
             | FEATURE_AUDIO_RED
-            | FEATURE_VIRTUAL_CLIPBOARD,
+            | FEATURE_VIRTUAL_CLIPBOARD
+            | FEATURE_AGENT_CONTROL,
         "every announced feature flag must match"
     );
 }

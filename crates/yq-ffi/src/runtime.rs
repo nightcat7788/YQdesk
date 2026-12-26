@@ -171,6 +171,7 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
     port_forward_host::sync_port_forwards_from_disk(&data_dir, &state);
     preset_host::sync_presets_and_macros_from_disk(&data_dir, &state);
     crate::vdisplay_host::refresh_local_vdd(&state);
+    crate::skill_host::refresh_ai_skill_state(&state, &data_dir);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -646,6 +647,10 @@ enum Command {
     ShareRevoke,
     #[serde(alias = "networkDoctorRun")]
     NetworkDoctorRun,
+    #[serde(alias = "aiSkillInstall")]
+    AiSkillInstall,
+    #[serde(alias = "aiSkillRefresh")]
+    AiSkillRefresh,
 }
 
 fn default_share_ttl_secs() -> u32 {
@@ -1386,6 +1391,16 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             Err(err) => DispatchResponse::err(err).to_json(),
         },
         Command::NetworkDoctorRun => rt.doctor.run().to_json(),
+        Command::AiSkillRefresh => {
+            let snap = crate::skill_host::refresh_ai_skill_state(&rt.state, &rt.data_dir);
+            DispatchResponse::ok_msg(snap.status_message).to_json()
+        }
+        Command::AiSkillInstall => {
+            match crate::skill_host::dispatch_ai_skill_install(&rt.state, &rt.data_dir) {
+                Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
+                Err(err) => DispatchResponse::err(err).to_json(),
+            }
+        }
     }
 }
 
@@ -1491,6 +1506,14 @@ mod tests {
         assert!(matches!(
             parse_command_json(r#"{"cmd":"network_doctor_run"}"#),
             Ok(Command::NetworkDoctorRun)
+        ));
+        assert!(matches!(
+            parse_command_json(r#"{"op":"ai_skill_install"}"#),
+            Ok(Command::AiSkillInstall)
+        ));
+        assert!(matches!(
+            parse_command_json(r#"{"op":"ai_skill_refresh"}"#),
+            Ok(Command::AiSkillRefresh)
         ));
     }
 }

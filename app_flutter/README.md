@@ -11,15 +11,15 @@ app_flutter/
 ├── lib/
 │   ├── main.dart                         # 应用入口与窗口生命周期挂载
 │   └── src/
-│       ├── bridge/yq_ffi_bridge.dart     # dart:ffi 动态库绑定、状态轮询、refreshLan 探测、headlessFiles 建连、setDeviceTags 标签管理、富剪贴板同步、虚拟屏/VDD 控制、15 分钟限时分享与无 DLL Mock 模式
+│       ├── bridge/yq_ffi_bridge.dart     # dart:ffi 动态库绑定、状态轮询、refreshLan/runNetworkDoctor 探测、headlessFiles 建连、标签管理、富剪贴板与 IDataObject 流式同步、虚拟屏/VDD 自动安装、限时分享、AI Skill 一键安装与无 DLL Mock 模式
 │       ├── input/scancode_map.dart       # Flutter PhysicalKeyboardKey -> PC AT Set-1 硬件扫描码映射
-│       ├── models/yq_state.dart          # 不可变状态模型（设备、彩色标签与硬件健康摘要、局域网设备、安全、会话遥测、headlessFiles、光标形态、画质、虚拟显示器与 VDD 驱动状态、限时网页分享、隐私屏、文件传输、富剪贴板同步）
+│       ├── models/yq_state.dart          # 不可变状态模型（设备、彩色标签与硬件健康摘要、局域网设备、网络诊断 doctor、安全、会话遥测、headlessFiles、光标形态、画质、虚拟屏与 VDD busy 状态、限时分享、文件传输、virtual_ready 流式剪贴板、AI Skill 状态）
 │       ├── theme/yq_theme.dart           # 高对比浅色/深色双主题 Token、中文字体回退栈与等宽样式助手
 │       ├── screens/
 │       │   ├── home_shell.dart           # 响应式主框架（桌面侧边栏/移动端底栏 + 一键三态主题切换）
 │       │   ├── assist_screen.dart        # 远程协助页（宽屏双主卡等高对齐、智能粘贴拆分、15 分钟限时只读网页分享生成/复制/撤回胶囊、四态局域网发现与最近连接网格）
 │       │   ├── devices_screen.dart       # 我的设备页（全量在线/离线设备墙、局域网与动态彩色标签筛选、硬件健康摘要、双高频按钮 +「⋯」更多菜单）
-│       │   ├── settings_screen.dart      # 二级设置页（本机信息含硬件健康状态 / 常规含虚拟显示器驱动检测与安装引导 / 安全未保存提示 / 网络注册反馈 / 关于）
+│       │   ├── settings_screen.dart      # 二级设置页（本机信息含硬件健康状态 / 常规含 VDD 自动下载安装与 AI Agent Skill 集成 / 安全未保存提示 / 网络含五维「网络诊断」 / 关于）
 │       │   └── stream_screen.dart        # 远控串流画布（零拷贝 Texture、免画面后台文件双栏工作台、自适应虚拟屏/扩展副屏联动、原生中文 IME、键鼠捕获、远端锁鼠提示、拖拽挂载剪贴板与顶部四态同步胶囊）
 │       └── widgets/
 │           ├── stream_hud.dart           # UU 风格磁吸悬浮球 + 5 胶囊筛选与四大语义分区（音画含三态虚拟屏切换/常用/外设/运维）控制中心
@@ -40,7 +40,10 @@ app_flutter/
     ├── phase2a_headless_files_test.dart  # 免开画面后台文件双栏工作台、无缝切回桌面、文件夹一键收发及 360x800 窄屏零溢出测试
     ├── phase2b_device_tags_health_test.dart # 设备彩色标签预设/自定义编辑、动态标签筛选栏、硬件健康摘要及 360x800 窄屏零溢出测试
     ├── phase3_virtual_display_test.dart  # 自适应虚拟屏/扩展副屏三态切换、物理像素偶数钳制、未装驱动优雅回退、常规页驱动检测引导及 360x800 窄屏零溢出测试
-    └── phase4_share_link_test.dart       # 15 分钟限时只读屏幕分享状态模型、AssistScreen 生成/复制/撤回交互、禁用/错误态及 360x800 窄屏零溢出测试
+    ├── phase4_share_link_test.dart       # 15 分钟限时只读屏幕分享状态模型、AssistScreen 生成/复制/撤回交互、禁用/错误态及 360x800 窄屏零溢出测试
+    ├── v4_network_doctor_test.dart       # 五维「网络诊断」状态模型、四态交互防连点、评级横幅/延迟徽章及 360x800 窄屏零溢出测试
+    ├── v4_idataobject_vdd_test.dart      # virtual_ready 按需流式剪贴板胶囊状态流转、VDD busy 在线下载安装态及 360x800 窄屏零溢出测试
+    └── v4_ai_skill_settings_test.dart    # AI Agent 与命令行集成 7 字段状态模型、三目标 Skill 安装/审计摘要条及 360x800 窄屏零溢出测试
 ```
 
 ---
@@ -124,7 +127,7 @@ app_flutter/
 - **无屏合盖主机自动兜底与 `display_recovery.json` 崩溃自愈**：
   - **无屏 `1920x1080@60` 自动保底**：被控端建连枚举物理显示器发现 `0` 块活跃输出（无物理屏服务器、拔出显卡欺骗器或笔记本合盖）且检测到本机已安装 VDD 驱动时，自动激活 `1920x1080@60` 保底虚拟屏（与 `Welcome` 协商初始尺寸严格一致）以保障硬件抓屏与视频编码正常工作；
   - **原子落盘与全路径自愈**：任何修改虚拟屏分辨率或多屏拓扑前，均先以 `.tmp + sync_all + rename` 原子落盘 `<data_dir>/display_recovery.json` 记录原始显示快照；切回 `off`、会话断开（`SessionVirtualDisplayGuard`）或进程退出（RAII `Drop`）时立即恢复原始显示配置并清理恢复文件，且 `yq_ffi_init` 与 `yq-service --agent` 服务代理启动时自动执行 `recover_stale_display` 完成崩溃/断电自愈。
-- **本机虚拟屏驱动只读检测与一键安装引导（`SettingsScreen > 常规`）**：`detect_vdd_driver()` 只读扫描 `EnumDisplayDevicesW`、`C:\VirtualDisplayDriver` 及 `HKLM\SYSTEM\CurrentControlSet\Enum\ROOT` PnP 注册表特征，识别主流 Windows 虚拟显示器驱动（`MttVDD` / `VirtualDisplayDriver` / `IddSampleDriver` / `usbmmidd` / `Parsec\VDA`）并同步至 `AppStateSnapshot.vdd`（`YqVddState`）；「设置 › 常规」新增「虚拟显示器与无屏远控」卡片（`Key('settings_vdd_card')`），展示驱动就绪/未安装徽标与场景说明，提供「重新检测」（`Key('vdd_refresh_btn')`，`vdd_refresh`）与未安装时的「安装驱动」（`Key('vdd_install_btn')`，`vdd_install`：通过 `VDD_INSTALL_BUSY` 防重入并以 `symlink_metadata` 拒绝重解析点，检测到程序目录 `drivers\vdd\*.inf` 时经 UAC 调用 `pnputil.exe` 安装，未内置 `.inf` 时给出清晰开源 MttVDD 安装指引）。
+- **本机虚拟屏驱动只读检测与一键安装（`SettingsScreen > 常规`）**：`detect_vdd_driver()` 只读扫描 `EnumDisplayDevicesW`、`C:\VirtualDisplayDriver` 及 `HKLM\SYSTEM\CurrentControlSet\Enum\ROOT` PnP 注册表特征，识别主流 Windows 虚拟显示器驱动（`MttVDD` / `VirtualDisplayDriver` / `IddSampleDriver` / `usbmmidd` / `Parsec\VDA`）并同步至 `AppStateSnapshot.vdd`（`YqVddState`）；「设置 › 常规」提供「虚拟显示器与无屏远控」卡片（`Key('settings_vdd_card')`），支持「重新检测」（`Key('vdd_refresh_btn')`，`vdd_refresh`）与「安装驱动」（`Key('vdd_install_btn')`，`vdd_install`：离线优先检索 `.inf`，本地缺失时自动走 SHA-256 校验在线下载 MttVDD `26.12.3` 并经 UAC `pnputil.exe` 安装，详见下文 V4 章节）。
 
 ---
 
@@ -142,6 +145,74 @@ app_flutter/
   - **端口转发默认环回保护与断连零泄漏（`crates/yq-core/src/tunnel/port_forward.rs`）**：被控端默认经 `tokio::net::lookup_host` 解析目标地址并强制校验候选地址非空且**全部** `SocketAddr::ip().is_loopback()`，随后直连已校验 `SocketAddr` 切片（彻底阻断 `169.254.169.254` 云元数据、内网网段探测与 DNS 重绑定 TOCTOU SSRF；保留显式策略入口 `run_controlled_port_forward_with_policy`），且活跃双向隧道绑定 `stop_rx.changed()` + `session.wait_closed()` 确保会话关闭立即断流零泄漏。
   - **视频帧与 `YUV 4:4:4` 流式有界内存保护（`protocol/frame.rs`, `media/{recv,yuv444}.rs`）**：多层联动拦截 `payload_len > 16 MiB`（`MAX_VIDEO_FRAME_BYTES`）与越界宽高（`1..=8192`），接收端以 `64 KiB`（`VIDEO_PAYLOAD_STREAM_INIT_CAP`）起步流式按块扩容杜绝 16B 伪造帧头触发一次性百兆内存预分配；`yuv444.rs` 在分配帧缓冲前校验最小字节数并以 `validate_dirty_rect` + `seen_tiles` 拦截越界与重复脏块。
   - **IPv6 `/64` 前缀归一化限流与可选中继准入（`crates/yq-server/src/{auth,api,relay,main}.rs`）**：`RateLimitKey` 将 IPv4 按 `/32`、IPv4-mapped IPv6 还原 IPv4、原生 IPv6 按 `/64` 前缀归一化并施加 `<= 8,192` 条容量淘汰防 OOM，统一覆盖 `WrongCodeLimiter` 与 `/api/v1/lookup/{id}`、`/api/v1/devices/{id}` 每源限流；`yq-server` CLI 新增 `--restrict-relay`，开启后通过 `RestrictedRelayAccess` + RAII `EphemeralRelayKeyGuard` 仅放行已注册设备与活跃本机 Web 网关临时公钥接入内嵌中继。
+
+---
+
+## 自建中继动态热切换、`BBRv3` / UDP / FEC 弱网加速与一键「网络诊断」（V4 Phase 1）
+
+全面打通跨运营商/弱网传输链路，实现自建中继零重启热切换、全链路 `BBRv3` 与 `1380B` MTU 防黑洞、音视频抗丢包增强及五维可视化网络排障：
+
+- **自建中继优先热备、运行期热切换与离线快速降级（`crates/yq-ffi/src/{relay_resolver,presence_host}.rs`, `crates/yq-core/src/transport/endpoint.rs`）**：
+  - 配置 `server_url` 时带 `2.2s` 超时与 `60s` TTL 缓存查询 `GET /api/v1/relay`，构建同时纳入自建中继与 N0 公共后备的 `RelayOpt::CustomWithFallback`（将 N0 后备项置为 `RelayConfig::new(n0_url, None)` 避免 QAD 抢占 `Probe::Https`）；
+  - 用户在运行期修改「设置 › 网络」服务器地址触发 `SaveNetwork` / `presence_reload` 时，基于 `iroh` `Endpoint::insert_relay` / `Endpoint::remove_relay` 动态热刷新待机 `Endpoint` 的 `RelayMap`，联动重发目录 `publish` 并自动续签连接票据，全程无需重启进程；
+  - `endpoint.online()` 超时返回 `TransportError::Offline` 前显式调用 `endpoint.close().await` 干净回收后台 Socket Actor，且 `CustomWithFallback` 遇全离线时直接跳过冗余 `RelayOpt::Default` 降级至 `RelayOpt::Disabled`（消除双重 `10s` 串行阻塞）。
+- **全链路 `BBRv3`、`1380B` QUIC MTU 与 `yq-server` 同端口 UDP 快速通道探针（`crates/yq-server/src/relay.rs`）**：
+  - `yq-ffi` 待机端与主控建连全链路默认启用 `CongestionControl::Bbr3`，并将 QUIC `MtuDiscoveryConfig::upper_bound` 收敛至 `1380B` 防止隧道/中继分片黑洞；
+  - `yq-server` 在中继 `http_bind` 同端口（默认 `8711/UDP`，绑定失败仅记告警不阻塞 TCP 中继）启动无状态有界 UDP 快速通道探针：严格校验 `YQUDP01\0`（8B）+ `nonce`（8B）+ 可选填充（总长 `16..=1380B`，丢弃越界包），经 IPv4 `/32`、IPv6 `/64` `SourceRateLimiter`（`<= 8,192` 桶）限流防反射放大后回显 18B `YQPONG1\0` + `nonce` + `received_len: u16`，实测检验 `1380B` 满载报文是否被链路截断或丢弃。
+- **视频动态 FEC 灵敏爬坡与 Opus 音频前向冗余（`FEATURE_AUDIO_RED = 1 << 16`）**：`media/fec.rs` `RatioController` 从 `FecRatio::ZERO` 首阶起爬零冷却、遇突发多帧丢包（`>= 3` 帧）以 `250ms` 快速爬坡恢复（高阶梯保留 `2s` 防震荡冷却）；双端协商 `FEATURE_AUDIO_RED` 时音频包尾部附带上一帧 Opus 冗余载荷，接收端遇单包跳号（`seq == expected + 1`）先解码冗余帧无缝补洞再解码当前帧（未宣告旧端保持 `dup_len = 0` 单帧线格式 100% 兼容）。
+- **五维「网络诊断 (Network Doctor)」面板（`yq_core::doctor` + `SettingsScreen > 网络`）**：通过 FFI 指令 `{"op": "network_doctor_run"}`（映射 `YqState.doctor` / `YqNetworkDoctorState`）在 `<= 3.5s` 内并发探测 `dual_stack`（本机 IPv4 / 全局单播 IPv6）、`directory`（`GET /health` RTT）、`relay_tcp`（`/api/v1/relay` 解析与 TCP 握手 RTT）、`relay_udp`（跨 IPv4/IPv6 地址族候选去重探测同端口 `1380B` 满载 `YQUDP01\0` RTT 与回显长度）及 `lan_beacon`（UDP `48710` 局域网信标回环验签），汇总输出 `good` / `fair` / `poor` 评级与一句排障建议 `advice`；「设置 › 网络」新增 `YqSectionCard`「网络诊断」（`Key('network_doctor_card')`、`Key('network_doctor_run_btn')`、`Key('network_doctor_summary_banner')`），完整覆盖空态、防连点加载态、评级横幅与 5 项延迟徽章明细态。
+
+---
+
+## Windows 原生 COM `IDataObject` + `IStream` 按需流式粘贴与 MttVDD 自动下载安装（V4 Phase 2）
+
+将 Windows 跨机文件复制粘贴升级为零磁盘预占的按需流式体验，并打通虚拟显示器驱动离线优先与在线 SHA-256 校验自动下载安装：
+
+- **零预占按需流式文件剪贴板（`FEATURE_VIRTUAL_CLIPBOARD = 1 << 17`）**：
+  - 双端协商 `FEATURE_VIRTUAL_CLIPBOARD` 后，远端 `Ctrl+C` 复制文件或嵌套文件夹仅秒传扁平化元信息 `ClipboardMessage::VirtualEntriesOffer`（`rel_path`, `size`, `is_dir`，上限 `<= 2,048` 项，`symlink_metadata` 跳过软链与重解析点，本地 0 字节预占磁盘、免除 `50 MiB` 预拉确认拦截）；
+  - Windows 端在专用 STA OLE 线程托管 `OleInitialize` / `OleSetClipboard`，挂载 `#[implement(IDataObject)]` + `#[implement(IStream)]` 暴露 `CFSTR_FILEDESCRIPTORW` + `CFSTR_FILECONTENTS`（`TYMED_ISTREAM`）及私有标记 `"YQdeskVirtualClipboardMarker"`；`WinClipboard` 轮询检测到该标记直接豁免跳过，彻底杜绝自激回声与误触发拉流。
+- **信用窗口流控、白名单防任意读与 Explorer 原生进度联动（`crates/yq-platform-windows/src/clipboard_stream.rs`, `crates/yq-ffi/src/clipboard_stream_host.rs`）**：
+  - 仅当用户在资源管理器按下 `Ctrl+V` 时，才经 `VirtualStreamRequest` / `VirtualStreamCredit` / `VirtualStreamChunk`（单块 `<= 256 KiB`、单帧 `<= 1 MiB`、在途信用窗口 `<= 16` 块 `4 MiB` 防 OOM）实时拉取字节并驱动 Windows 原生复制进度框与取消按钮；发送端严格校验当前活跃 `batch_id` 白名单索引且打开前复验非重解析点，彻底阻断任意文件读取；
+  - Explorer 取消粘贴（`IStream::Drop`）即时发送 `VirtualStreamCancel` 释放远端文件句柄，会话断开或 `15s` 超时时 `IStream::Read` 立即返回 `E_FAIL` 绝不卡死 `explorer.exe`；通过 `WeakVirtualCallbacks(Weak<VirtualClipboardHost>)` 斩断 COM 代理强引用环防止 STA 线程自 `join` 死锁，并将完成度计数收敛至 `non_empty_files`（`!is_dir && size > 0`）兼容 Explorer 对 `0 B` 空文件跳过 `GetData(CFSTR_FILECONTENTS)` 的原生行为；
+  - `StreamScreen` 顶部胶囊新增翡翠绿 `phase = "virtual_ready"` 就绪态（“远端文件已就绪 · 按 Ctrl+V 按需流式粘贴”，`primaryPath.isEmpty` 时隐藏无效“打开位置”按钮；拉流时切 `syncing` -> 完成后切 `ready`），对未宣告该特性的旧端/非 Windows 端及窗口拖拽 `mountClipboard` 保持预拉落盘链路 100% 兼容。
+- **MttVDD `26.12.3` 离线优先 + SHA-256 校验自动下载安装（`crates/yq-platform-windows/src/vdd_installer.rs`）**：「设置 › 常规」点击「安装驱动」（`vdd_install`，`YqVddState.busy` 期间禁用安装与重检按钮并展示进度文案）时，按 `YQDESK_VDD_DIR` -> `<exe_dir>\drivers\vdd` -> `<data_dir>\drivers\vdd` 顺序优先检索离线 `.inf`；本地缺失时自动下载官方开源签名 `VirtualDrivers/Virtual-Display-Driver`（MttVDD）`26.12.3` 轻量驱动包（连接超时 `10s`、总超时 `45s`、体积上限 `<= 8 MiB`），严格校验平台固定 SHA-256 指纹（`x86_64`：`9238068c6288e05445381e7bfb111d71e1a554d44f5f9293d5156d181c83c066`；`aarch64`：`7cab01391c58219fd37d04d01114a1f9b55241c321b3b0b074ffbaa3868c2274`，不符立即删包报错阻断），在纯 Rust 内存中校验 CRC32 并拦截 Zip-Slip/`..`/保留设备名/重解析点/压缩炸弹（`<= 32` 条目、`<= 16 MiB`）安全解压至 `<data_dir>\drivers\vdd\`，随后调起 UAC `pnputil.exe` 静默安装并刷新驱动状态。
+
+---
+
+## AI Agent 桌面 GUI 操控（`FEATURE_AGENT_CONTROL`）、独立 `yq-cli` 与一键安装 AI Skill（V4 Phase 3）
+
+在不膨胀控制帧上限且严守被控端权限与服务降权红线的前提下，赋予 YQdesk 原生 AI 桌面 GUI 自动化操控、独立全功能 `yq-cli` 与三大 AI 编程助手 Skill 一键集成：
+
+- **有界分块操控协议与四重安全审计防线（`FEATURE_AGENT_CONTROL = 1 << 18`）**：
+  - **64 KiB 控制帧冻结与流式有界重组**：保持 `CONTROL_MAX_LEN = 64 * 1024` 与既有 `.bin` 快照零改动，在 `ControlMessage` 末尾 append-only 追加 `AgentRequest` 与 `AgentResponseChunk`（单分片 `<= 32 KiB`）；主控端 `AgentReassembler` 直挂 `ControllerSession` 读循环防止多兆 `256` 分片触发 `broadcast` 溢出丢片，前置硬拒 `total_len > 8 MiB` 并按 `64 KiB` 步进流式扩容防伪造帧头 OOM；
+  - **提权与越权零容忍**：① 未获 `permission::CONTROL` 的只读会话（含 15 分钟网页分享访客）双端 100% 硬拒全部 `AgentOp`；② `AgentOp::Exec` 实时校验被控端 `allow_terminal` 开关、规范化拦截 `%ProgramData%\YQdesk\private`、强制 `1..=300s` 超时杀进程树并按 `<= 2 MiB` UTF-8 字符边界截断输出；③ Windows `SYSTEM` 服务模式（`service_ctx.is_some()`）下遇 `Winlogon` 锁屏或 `WTSQueryUserToken` 无交互登录用户 100% 硬阻断一切 `AgentOp`，已登录时 `Exec` 100% 强制经 `CreateProcessAsUserW` 降权至交互桌面用户（零 `SYSTEM` 回退）；④ 每次执行实时同步 `aiSkill.lastAuditSummary` 并脱敏追加至 `<data_dir>/agent_audit.log`（防重解析点，超 `5 MiB` 自动轮转为 `.1`）。
+- **Windows 窗口枚举、无扰截屏与 COM `IUIAutomation` 后台操控（`crates/yq-platform-windows/src/ui_automation*.rs`）**：提供 `ListWindows` 顶层可见窗口过滤枚举、`Screenshot` 全屏/指定显示器/区域/单窗口 `PrintWindow(..., PW_RENDERFULLCONTENT)`（`BitBlt` 回退 + GDI 32bpp 零 Alpha 提亮修正，PNG `<= 8 MiB`）抓图、独立 MTA 线程 `CUIAutomation` 迭代有界 BFS 控件树探测 `UiTree`（硬上限 `depth <= 8`、`nodes <= 400`），以及 `UiAction`（`invoke` / `set-value` / `focus` / `click` / `type` / `key` / `scroll`，支持 `--node` / `--aid` / `--name` / `--xy` 定位与 `--bg` 无焦点后台操控：优先经 `InvokePattern` / `ValuePattern` + `WM_SETTEXT` / `PostMessageW` 执行，不抢夺被控端物理鼠标与前台焦点）。
+- **独立命令行 `yq-cli` 速查（`crates/yq-cli`）**：自动复用本机 `<data_dir>`（默认 `%LOCALAPPDATA%\YQdesk`，支持全局 `--data-dir` / `--server` / `--code` / `--password` / `--json`）的 DPAPI `node.key`、`account.json` 与 `account_peers.json` 实现同账号设备名/9 位 ID/局域网设备免密 `BBRv3` + 自建中继优先直连，建连即发 `SetVideoPaused { paused: true }` 保持零抓屏编码开销：
+
+```powershell
+# 1. 列出账号/最近/局域网设备与五维网络诊断
+yq-cli devices --lan --json
+yq-cli doctor --json
+
+# 2. 远程命令执行、交互式终端与文件/文件夹（YQDIR01）双向传输
+yq-cli exec <target> "Get-Process | Select-Object -First 10" --timeout 30 --json
+yq-cli shell <target>
+yq-cli cp ./build-artifact <target>:
+yq-cli cp "<target>:C:\Logs\app" ./remote-logs
+
+# 3. 窗口枚举、单窗口无扰截屏与 UI Automation 无焦点（--bg）GUI 操控
+yq-cli windows <target> --filter notepad --json
+yq-cli shot <target> window.png --hwnd 131942
+yq-cli ui tree <target> --hwnd 131942 --depth 5 --json
+yq-cli ui invoke <target> --hwnd 131942 --name "确定" --bg --json
+yq-cli ui set-value <target> "Hello YQdesk" --hwnd 131942 --aid SearchBox --bg --json
+yq-cli ui click <target> --hwnd 131942 --xy 120,48 --bg --json
+
+# 4. 命令行一键写入三大 AI 编程助手 SKILL.md
+yq-cli skill install
+```
+
+- **「设置 › 常规」一键安装 AI Skill（`SettingsScreen` + `crates/yq-core/src/skill.rs`）**：新增「AI Agent 与命令行集成」卡片（`Key('settings_ai_skill_card')`，绑定 `YqState.aiSkill` / `YqAiSkillState` 7 字段与 `ai_skill_install` / `ai_skill_refresh` 指令），展示 `yq-cli` 就绪状态徽章、已安装目标徽章、CLI 路径只读条与一键复制（`Key('ai_skill_copy_cli_btn')`）、最近一次被控审计摘要条（`Key('ai_skill_audit_strip')`）及状态横幅（`Key('ai_skill_status_banner')`）；点击「一键安装 AI Skill」（`Key('ai_skill_install_btn')`，已安装显示“重新同步 AI Skill”）经 `symlink_metadata` 防重解析点校验后将含本机 `yq-cli` 真实路径的 `SKILL.md` 一键同步至 **Claude Code**（`~/.claude/skills/yqdesk-remote/SKILL.md`）、**Codex**（`~/.codex/skills/yqdesk-remote/SKILL.md`）与 **Antigravity**（`~/.gemini/config/skills/yqdesk-remote/SKILL.md`）。
 
 ---
 
@@ -168,8 +239,8 @@ app_flutter/
 # 运行全套组件与状态机单测（无需编译 DLL，自动走内置确定性 Mock 模式）
 & "C:\tools\flutter\bin\flutter.bat" test
 
-# 构建 Windows Release 包并配齐最新 Rust FFI 动态库
-cargo build --release -p yq-ffi --manifest-path ..\Cargo.toml
+# 构建 Windows Release 包并配齐最新 Rust FFI 动态库与独立 yq-cli
+cargo build --release -p yq-ffi -p yq-cli --manifest-path ..\Cargo.toml
 & "C:\tools\flutter\bin\flutter.bat" build windows --release
-Copy-Item ..\target\release\yq_ffi.dll build\windows\x64\runner\Release\ -Force
+Copy-Item ..\target\release\yq_ffi.dll, ..\target\release\yq-cli.exe build\windows\x64\runner\Release\ -Force
 ```

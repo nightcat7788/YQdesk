@@ -970,6 +970,102 @@ class YqNetworkDoctorState {
   );
 }
 
+class YqAiSkillState {
+  const YqAiSkillState({
+    this.cliFound = false,
+    this.cliPath = '',
+    this.installedTargets = const [],
+    this.busy = false,
+    this.statusMessage = '',
+    this.statusKind = 'none',
+    this.lastAuditSummary = '',
+  });
+
+  final bool cliFound;
+  final String cliPath;
+  final List<String> installedTargets;
+  final bool busy;
+  final String statusMessage;
+
+  /// `'none' | 'info' | 'ok' | 'error'`
+  final String statusKind;
+  final String lastAuditSummary;
+
+  YqNetworkStatusKind get resolvedStatusKind =>
+      _parseNetworkKind(statusKind, statusMessage.trim());
+
+  factory YqAiSkillState.fromJson(Map<String, dynamic> json) {
+    final statusMsg = _asString(json['statusMessage']);
+    return YqAiSkillState(
+      cliFound: _asBool(json['cliFound']),
+      cliPath: _asString(json['cliPath']),
+      installedTargets: List<String>.unmodifiable(
+        _asList(json['installedTargets'])
+            .map((e) => _asString(e).trim())
+            .where((e) => e.isNotEmpty),
+      ),
+      busy: _asBool(json['busy']),
+      statusMessage: statusMsg,
+      statusKind: _parseStatusKindString(json['statusKind'], statusMsg.trim()),
+      lastAuditSummary: _asString(json['lastAuditSummary']),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'cliFound': cliFound,
+    'cliPath': cliPath,
+    'installedTargets': List<String>.from(installedTargets, growable: false),
+    'busy': busy,
+    'statusMessage': statusMessage,
+    'statusKind': statusKind,
+    'lastAuditSummary': lastAuditSummary,
+  };
+
+  YqAiSkillState copyWith({
+    bool? cliFound,
+    String? cliPath,
+    List<String>? installedTargets,
+    bool? busy,
+    String? statusMessage,
+    String? statusKind,
+    String? lastAuditSummary,
+  }) {
+    return YqAiSkillState(
+      cliFound: cliFound ?? this.cliFound,
+      cliPath: cliPath ?? this.cliPath,
+      installedTargets: installedTargets ?? this.installedTargets,
+      busy: busy ?? this.busy,
+      statusMessage: statusMessage ?? this.statusMessage,
+      statusKind: statusKind ?? this.statusKind,
+      lastAuditSummary: lastAuditSummary ?? this.lastAuditSummary,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is YqAiSkillState &&
+        other.cliFound == cliFound &&
+        other.cliPath == cliPath &&
+        _listEquals(other.installedTargets, installedTargets) &&
+        other.busy == busy &&
+        other.statusMessage == statusMessage &&
+        other.statusKind == statusKind &&
+        other.lastAuditSummary == lastAuditSummary;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    cliFound,
+    cliPath,
+    Object.hashAll(installedTargets),
+    busy,
+    statusMessage,
+    statusKind,
+    lastAuditSummary,
+  );
+}
+
 class YqTerminalState {
   const YqTerminalState({
     this.phase = YqTerminalPhase.closed,
@@ -2521,6 +2617,7 @@ class YqState {
     this.vdd = const YqVddState(),
     this.share = const YqShareLinkState(),
     this.doctor = const YqNetworkDoctorState(),
+    this.aiSkill = const YqAiSkillState(),
     this.devices = const [],
     this.recentDevices = const [],
     this.wolTargets = const [],
@@ -2560,6 +2657,7 @@ class YqState {
   final YqVddState vdd;
   final YqShareLinkState share;
   final YqNetworkDoctorState doctor;
+  final YqAiSkillState aiSkill;
   final List<YqDeviceItem> devices;
   final List<YqRecentDevice> recentDevices;
   final List<YqWolTarget> wolTargets;
@@ -2614,6 +2712,7 @@ class YqState {
       vdd: YqVddState.fromJson(_asMap(json['vdd'])),
       share: YqShareLinkState.fromJson(_asMap(json['share'])),
       doctor: YqNetworkDoctorState.fromJson(_asMap(json['doctor'])),
+      aiSkill: YqAiSkillState.fromJson(_asMap(json['aiSkill'])),
       devices: _asList(json['devices'])
           .map((e) => YqDeviceItem.fromJson(_asMap(e)))
           .toList(growable: false),
@@ -2669,6 +2768,7 @@ class YqState {
     YqVddState? vdd,
     YqShareLinkState? share,
     YqNetworkDoctorState? doctor,
+    YqAiSkillState? aiSkill,
     List<YqDeviceItem>? devices,
     List<YqRecentDevice>? recentDevices,
     List<YqWolTarget>? wolTargets,
@@ -2709,6 +2809,7 @@ class YqState {
       vdd: vdd ?? this.vdd,
       share: share ?? this.share,
       doctor: doctor ?? this.doctor,
+      aiSkill: aiSkill ?? this.aiSkill,
       devices: devices ?? this.devices,
       recentDevices: recentDevices ?? this.recentDevices,
       wolTargets: wolTargets ?? this.wolTargets,

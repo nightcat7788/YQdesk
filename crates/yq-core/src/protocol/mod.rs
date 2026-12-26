@@ -3,6 +3,7 @@
 //! Everything in here is the wire format. Changes are protocol changes:
 //! constants and variant numbers are append-only, layouts are frozen.
 
+pub mod agent;
 pub mod audio;
 pub mod control;
 pub mod features;
@@ -13,6 +14,16 @@ pub mod shard;
 pub mod stream;
 pub mod wire;
 
+pub use agent::{
+    AGENT_CHUNK_MAX_BYTES, AGENT_EXEC_DEFAULT_TIMEOUT_SECS, AGENT_EXEC_MAX_OUTPUT_BYTES,
+    AGENT_EXEC_MAX_TIMEOUT_SECS, AGENT_EXEC_MIN_TIMEOUT_SECS, AGENT_MAX_RESPONSE_BYTES,
+    AGENT_MAX_SCREENSHOT_PNG_BYTES, AGENT_STREAM_RESERVE_STEP, AGENT_UI_TREE_MAX_DEPTH,
+    AGENT_UI_TREE_MAX_NODES, AgentOp, AgentResponse, AgentWindowInfo, ExecResponse,
+    ListWindowsResponse, ScreenshotResponse, ScreenshotTarget, UiActionKind, UiActionRequest,
+    UiActionResponse, UiMouseButton, UiNodeInfo, UiRect, UiSelector, UiTreeResponse,
+    chunk_agent_payload, decode_agent_response, encode_agent_response,
+    truncate_utf8_on_char_boundary,
+};
 pub use audio::{
     AUDIO_CODEC_OPUS, AUDIO_DATAGRAM_MAX, AUDIO_DATAGRAM_MIN, AUDIO_MARKER, AUDIO_MAX_PAYLOAD,
     AudioDatagram, AudioFormat, DisplayEntry, decode_audio_datagram, encode_audio_datagram,
@@ -24,11 +35,11 @@ pub use control::{
     read_control, write_control,
 };
 pub use features::{
-    FEATURE_AUDIO, FEATURE_AUDIO_RED, FEATURE_CURSOR_SHAPE, FEATURE_FEC, FEATURE_FILE_TRANSFER,
-    FEATURE_FOLDER_TRANSFER, FEATURE_GAMEPAD, FEATURE_HIGH_FPS, FEATURE_MULTI_DISPLAY,
-    FEATURE_PORT_FORWARD, FEATURE_PRIVACY_MODE, FEATURE_QUALITY_TIER, FEATURE_RICH_CLIPBOARD,
-    FEATURE_TERMINAL, FEATURE_TRUE_COLOR_444, FEATURE_VIRTUAL_CLIPBOARD, FEATURE_VIRTUAL_DISPLAY,
-    FEATURE_WOL_RELAY, PeerFeatures, our_features,
+    FEATURE_AGENT_CONTROL, FEATURE_AUDIO, FEATURE_AUDIO_RED, FEATURE_CURSOR_SHAPE, FEATURE_FEC,
+    FEATURE_FILE_TRANSFER, FEATURE_FOLDER_TRANSFER, FEATURE_GAMEPAD, FEATURE_HIGH_FPS,
+    FEATURE_MULTI_DISPLAY, FEATURE_PORT_FORWARD, FEATURE_PRIVACY_MODE, FEATURE_QUALITY_TIER,
+    FEATURE_RICH_CLIPBOARD, FEATURE_TERMINAL, FEATURE_TRUE_COLOR_444, FEATURE_VIRTUAL_CLIPBOARD,
+    FEATURE_VIRTUAL_DISPLAY, FEATURE_WOL_RELAY, PeerFeatures, our_features,
 };
 pub use file::{
     ChunkHeaderError, FILE_CHUNK_HEADER_LEN, FILE_CHUNK_LEN, FILE_CHUNK_MAX_LEN,
