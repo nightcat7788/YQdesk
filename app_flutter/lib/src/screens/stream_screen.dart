@@ -67,6 +67,7 @@ class _StreamScreenState extends State<StreamScreen>
   bool _isMacroRecorderOpen = false;
   bool _isPortForwardDrawerOpen = false;
   bool _hudTextFocused = false;
+  bool _wasHeadlessWorkbench = false;
 
   String? _toastMessage;
   bool _toastIsWarning = false;
@@ -89,6 +90,8 @@ class _StreamScreenState extends State<StreamScreen>
     _lastRemoteCursorLocked =
         initialSession.phase == YqSessionPhase.connected &&
         initialSession.remoteCursorLocked;
+    _wasHeadlessWorkbench =
+        initialSession.headlessTerminal || initialSession.headlessFiles;
     _dropSub = widget.bridge.onFilesDropped.listen(_handleFilesDropped);
     unawaited(_ensureTexture());
     WidgetsBinding.instance.addPostFrameCallback((_) => _syncImeConnection());
@@ -113,12 +116,36 @@ class _StreamScreenState extends State<StreamScreen>
 
   void _syncOverlayVisibilityWithSession() {
     final session = widget.bridge.state.session;
+    final isHeadless = session.headlessTerminal || session.headlessFiles;
+    if (_wasHeadlessWorkbench && !isHeadless) {
+      if (!_hasAnyTextOverlayOpen) {
+        _hudTextFocused = false;
+        _restoreCanvasFocusIfIdle();
+      }
+    }
+    _wasHeadlessWorkbench = isHeadless;
     if (session.phase != YqSessionPhase.connected || session.readOnly) {
       _isKeymapOpen = false;
       _isGamepadOpen = false;
       _isMacroRecorderOpen = false;
       _isKeybarOpen = false;
       _hudTextFocused = false;
+    }
+  }
+
+  void _handleSwitchHeadlessToDesktop() {
+    FocusScope.of(context).unfocus();
+    final res = widget.bridge.setVideoPaused(false);
+    if (!res.ok && res.message.isNotEmpty) {
+      _showToast(res.message, isWarning: true);
+    } else {
+      if (_hudTextFocused) {
+        setState(() => _hudTextFocused = false);
+      } else {
+        _hudTextFocused = false;
+      }
+      _restoreCanvasFocusIfIdle();
+      unawaited(_ensureTexture());
     }
   }
 
@@ -872,14 +899,7 @@ class _StreamScreenState extends State<StreamScreen>
               onOpenWolModal: session.readOnly
                   ? null
                   : () => unawaited(_openSessionWolModal()),
-              onSwitchToDesktop: () {
-                final res = widget.bridge.setVideoPaused(false);
-                if (!res.ok && res.message.isNotEmpty) {
-                  _showToast(res.message, isWarning: true);
-                } else {
-                  unawaited(_ensureTexture());
-                }
-              },
+              onSwitchToDesktop: _handleSwitchHeadlessToDesktop,
               onRequestDisconnect: _confirmDisconnect,
             ),
             if (session.phase == YqSessionPhase.reconnecting)
@@ -915,14 +935,7 @@ class _StreamScreenState extends State<StreamScreen>
               onPullFiles: widget.bridge.filePull,
               onCancelTransfer: widget.bridge.fileCancel,
               onTextInputFocusChanged: _handleTextInputFocusChanged,
-              onSwitchToDesktop: () {
-                final res = widget.bridge.setVideoPaused(false);
-                if (!res.ok && res.message.isNotEmpty) {
-                  _showToast(res.message, isWarning: true);
-                } else {
-                  unawaited(_ensureTexture());
-                }
-              },
+              onSwitchToDesktop: _handleSwitchHeadlessToDesktop,
               onRequestDisconnect: _confirmDisconnect,
             ),
             if (session.phase == YqSessionPhase.reconnecting)
@@ -1140,68 +1153,7 @@ class _StreamScreenState extends State<StreamScreen>
               onOpenSoftKeyboard: _openSoftKeyboard,
               onClose: () => setState(() => _isKeybarOpen = false),
             ),
-          if (_isFileDrawerOpen &&
-              (session.phase == YqSessionPhase.connected ||
-                  session.phase == YqSessionPhase.reconnecting))
-            YqFileTransferDrawer(
-              key: const Key('file_transfer_drawer'),
-              session: session,
-              onClose: () {
-                setState(() {
-                  _isFileDrawerOpen = false;
-                  _hudTextFocused = false;
-                });
-                _restoreCanvasFocusIfIdle();
-              },
-              onPickAndSendFiles: () => unawaited(_pickAndSendFiles()),
-              onOpenLocation: widget.bridge.fileOpenLocation,
-              onBrowseLocal: widget.bridge.fileBrowseLocal,
-              onBackLocal: widget.bridge.fileBackLocal,
-              onBrowseRemote: widget.bridge.fileBrowseRemote,
-              onBackRemote: widget.bridge.fileBackRemote,
-              onMkdirRemote: widget.bridge.fileMkdirRemote,
-              onSendFiles: widget.bridge.fileSend,
-              onPullFiles: widget.bridge.filePull,
-              onCancelTransfer: widget.bridge.fileCancel,
-              onTextInputFocusChanged: _handleTextInputFocusChanged,
-            ),
-          if (_isTerminalDrawerOpen &&
-              (session.phase == YqSessionPhase.connected ||
-                  session.phase == YqSessionPhase.reconnecting))
-            YqTerminalPanel(
-              fullScreen: false,
-              session: session,
-              onOpenTerminal: widget.bridge.terminalOpen,
-              onSendInput: widget.bridge.terminalInput,
-              onClearTerminal: widget.bridge.terminalClear,
-              onCloseDrawer: () {
-                setState(() {
-                  _isTerminalDrawerOpen = false;
-                  _hudTextFocused = false;
-                });
-                _restoreCanvasFocusIfIdle();
-              },
-              onCloseTerminalProcess: widget.bridge.terminalClose,
-              onTextInputFocusChanged: _handleTextInputFocusChanged,
-            ),
-          if (_isPortForwardDrawerOpen &&
-              (session.phase == YqSessionPhase.connected ||
-                  session.phase == YqSessionPhase.reconnecting))
-            YqPortForwardDrawer(
-              session: session,
-              rules: widget.bridge.state.portForwards,
-              onAddRule: widget.bridge.portForwardAdd,
-              onToggleRule: widget.bridge.portForwardToggle,
-              onRemoveRule: widget.bridge.portForwardRemove,
-              onTextInputFocusChanged: _handleTextInputFocusChanged,
-              onClose: () {
-                setState(() {
-                  _isPortForwardDrawerOpen = false;
-                  _hudTextFocused = false;
-                });
-                _restoreCanvasFocusIfIdle();
-              },
-            ),
+          _buildAnimatedWorkbenchDrawer(context, session),
           if (_isMacroRecorderOpen &&
               (session.phase == YqSessionPhase.connected ||
                   session.phase == YqSessionPhase.reconnecting))
@@ -1238,6 +1190,138 @@ class _StreamScreenState extends State<StreamScreen>
           if (_toastMessage != null) _buildToastBanner(),
         ],
       ),
+    );
+  }
+
+  Widget _buildAnimatedWorkbenchDrawer(
+    BuildContext context,
+    YqSessionState session,
+  ) {
+    final canShowDrawer =
+        session.phase == YqSessionPhase.connected ||
+        session.phase == YqSessionPhase.reconnecting;
+    final disableAnimations =
+        MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    final isDesktopDrawer = MediaQuery.sizeOf(context).width >= 600.0;
+
+    Widget activeDrawer = const SizedBox.shrink(
+      key: ValueKey<String>('workbench_drawer_none'),
+    );
+
+    if (canShowDrawer) {
+      if (_isFileDrawerOpen) {
+        activeDrawer = KeyedSubtree(
+          key: const ValueKey<String>('workbench_drawer_files'),
+          child: YqFileTransferDrawer(
+            key: const Key('file_transfer_drawer'),
+            session: session,
+            onClose: () {
+              setState(() {
+                _isFileDrawerOpen = false;
+                _hudTextFocused = false;
+              });
+              _restoreCanvasFocusIfIdle();
+            },
+            onPickAndSendFiles: () => unawaited(_pickAndSendFiles()),
+            onOpenLocation: widget.bridge.fileOpenLocation,
+            onBrowseLocal: widget.bridge.fileBrowseLocal,
+            onBackLocal: widget.bridge.fileBackLocal,
+            onBrowseRemote: widget.bridge.fileBrowseRemote,
+            onBackRemote: widget.bridge.fileBackRemote,
+            onMkdirRemote: widget.bridge.fileMkdirRemote,
+            onSendFiles: widget.bridge.fileSend,
+            onPullFiles: widget.bridge.filePull,
+            onCancelTransfer: widget.bridge.fileCancel,
+            onTextInputFocusChanged: _handleTextInputFocusChanged,
+          ),
+        );
+      } else if (_isTerminalDrawerOpen) {
+        activeDrawer = KeyedSubtree(
+          key: const ValueKey<String>('workbench_drawer_terminal'),
+          child: YqTerminalPanel(
+            fullScreen: false,
+            session: session,
+            onOpenTerminal: widget.bridge.terminalOpen,
+            onSendInput: widget.bridge.terminalInput,
+            onClearTerminal: widget.bridge.terminalClear,
+            onCloseDrawer: () {
+              setState(() {
+                _isTerminalDrawerOpen = false;
+                _hudTextFocused = false;
+              });
+              _restoreCanvasFocusIfIdle();
+            },
+            onCloseTerminalProcess: widget.bridge.terminalClose,
+            onTextInputFocusChanged: _handleTextInputFocusChanged,
+          ),
+        );
+      } else if (_isPortForwardDrawerOpen) {
+        activeDrawer = KeyedSubtree(
+          key: const ValueKey<String>('workbench_drawer_port_forward'),
+          child: YqPortForwardDrawer(
+            session: session,
+            rules: widget.bridge.state.portForwards,
+            onAddRule: widget.bridge.portForwardAdd,
+            onToggleRule: widget.bridge.portForwardToggle,
+            onRemoveRule: widget.bridge.portForwardRemove,
+            onTextInputFocusChanged: _handleTextInputFocusChanged,
+            onClose: () {
+              setState(() {
+                _isPortForwardDrawerOpen = false;
+                _hudTextFocused = false;
+              });
+              _restoreCanvasFocusIfIdle();
+            },
+          ),
+        );
+      }
+    }
+
+    if (disableAnimations) {
+      return activeDrawer;
+    }
+
+    final beginOffset = isDesktopDrawer
+        ? const Offset(0.10, 0.0)
+        : const Offset(0.0, 0.10);
+
+    return AnimatedSwitcher(
+      duration: const Duration(milliseconds: 240),
+      reverseDuration: const Duration(milliseconds: 180),
+      switchInCurve: Curves.easeOutCubic,
+      switchOutCurve: Curves.easeInCubic,
+      layoutBuilder: (currentChild, previousChildren) {
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            ...previousChildren,
+            ?currentChild,
+          ],
+        );
+      },
+      transitionBuilder: (child, animation) {
+        if (child.key == const ValueKey<String>('workbench_drawer_none')) {
+          return child;
+        }
+        final isExiting = animation.status == AnimationStatus.reverse;
+        return IgnorePointer(
+          ignoring: isExiting,
+          child: ExcludeFocus(
+            excluding: isExiting,
+            child: FadeTransition(
+              opacity: animation,
+              child: SlideTransition(
+                position: Tween<Offset>(
+                  begin: beginOffset,
+                  end: Offset.zero,
+                ).animate(animation),
+                child: child,
+              ),
+            ),
+          ),
+        );
+      },
+      child: activeDrawer,
     );
   }
 
@@ -1422,7 +1506,7 @@ class _StreamScreenState extends State<StreamScreen>
               border: Border.all(
                 color: _toastIsWarning
                     ? const Color(0xFFF59E0B)
-                    : const Color(0xFF3370FF),
+                    : YqTheme.primaryDark,
                 width: 1.2,
               ),
             ),

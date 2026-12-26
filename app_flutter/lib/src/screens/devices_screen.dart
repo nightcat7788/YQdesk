@@ -5,6 +5,7 @@ import '../bridge/yq_ffi_bridge.dart';
 import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
 import '../widgets/dialogs.dart';
+import '../widgets/motion_primitives.dart';
 import '../widgets/status_banner.dart';
 
 class DevicesScreen extends StatefulWidget {
@@ -426,13 +427,16 @@ class _DevicesScreenState extends State<DevicesScreen> {
                 ],
               ),
               SizedBox(height: isCompact ? 10 : 16),
-              _buildAccountBanner(
-                context,
-                state.account,
-                totalDevices: visibleDevices.length,
-                onlineCount: onlineCount,
-                offlineCount: offlineCount,
-                compact: isCompact,
+              YqWaterfallItem(
+                index: 0,
+                child: _buildAccountBanner(
+                  context,
+                  state.account,
+                  totalDevices: visibleDevices.length,
+                  onlineCount: onlineCount,
+                  offlineCount: offlineCount,
+                  compact: isCompact,
+                ),
               ),
               if (state.networkStatusKind == YqNetworkStatusKind.error &&
                   state.networkStatus.isNotEmpty) ...[
@@ -647,14 +651,19 @@ class _DevicesScreenState extends State<DevicesScreen> {
                         key: const Key('devices_grid_view'),
                         spacing: spacing,
                         runSpacing: spacing,
-                        children: filtered
-                            .map(
-                              (device) => SizedBox(
-                                width: cardW,
+                        children: [
+                          for (var i = 0; i < filtered.length; i++)
+                            SizedBox(
+                              width: cardW,
+                              child: YqWaterfallItem(
+                                key: ValueKey<String>(
+                                  'dev_grid_wf_${filtered[i].id}',
+                                ),
+                                index: i,
                                 child: _DeviceWallCard(
-                                  device: device,
-                                  gnbIp: resolveDeviceGnbIp(device),
-                                  isSelf: isSelfDevice(device),
+                                  device: filtered[i],
+                                  gnbIp: resolveDeviceGnbIp(filtered[i]),
+                                  isSelf: isSelfDevice(filtered[i]),
                                   localDeviceHealth: state.deviceHealth,
                                   isGrid: true,
                                   compact: isCompact,
@@ -667,6 +676,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
                                         bool headlessTerminal = false,
                                         bool headlessFiles = false,
                                       }) {
+                                        final device = filtered[i];
                                         final res = widget.bridge.connect(
                                           target: device.effectiveTarget,
                                           code: '',
@@ -678,44 +688,52 @@ class _DevicesScreenState extends State<DevicesScreen> {
                                           _showSnack(res.message);
                                         }
                                       },
-                                  onEditTags: () => _openTagsDialog(device),
-                                  onBindMac: () => _openWolBindDialog(device),
-                                  onWake: () => _wakeDevice(device),
-                                  onRename: () => _openRenameDialog(device),
+                                  onEditTags: () =>
+                                      _openTagsDialog(filtered[i]),
+                                  onBindMac: () =>
+                                      _openWolBindDialog(filtered[i]),
+                                  onWake: () => _wakeDevice(filtered[i]),
+                                  onRename: () =>
+                                      _openRenameDialog(filtered[i]),
                                   onPasswordConnect: () =>
-                                      _openPasswordConnectDialog(device),
+                                      _openPasswordConnectDialog(filtered[i]),
                                   onPasswordTerminalConnect: () =>
                                       _openPasswordConnectDialog(
-                                        device,
+                                        filtered[i],
                                         headlessTerminal: true,
                                       ),
                                   onPasswordFilesConnect: () =>
                                       _openPasswordConnectDialog(
-                                        device,
+                                        filtered[i],
                                         headlessFiles: true,
                                       ),
-                                  onCopyId: () => _copyDeviceId(device.id),
-                                  onUnbindDevice: isSelfDevice(device)
+                                  onCopyId: () => _copyDeviceId(filtered[i].id),
+                                  onUnbindDevice: isSelfDevice(filtered[i])
                                       ? _unbindLocalDevice
-                                      : () => _confirmUnbindDevice(device),
+                                      : () => _confirmUnbindDevice(filtered[i]),
                                 ),
                               ),
-                            )
-                            .toList(growable: false),
+                            ),
+                        ],
                       );
                     },
                   )
                 else
                   Column(
                     key: const Key('devices_list_view'),
-                    children: filtered
-                        .map(
-                          (device) => Padding(
-                            padding: const EdgeInsets.only(bottom: 12),
+                    children: [
+                      for (var i = 0; i < filtered.length; i++)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 12),
+                          child: YqWaterfallItem(
+                            key: ValueKey<String>(
+                              'dev_list_wf_${filtered[i].id}',
+                            ),
+                            index: i,
                             child: _DeviceWallCard(
-                              device: device,
-                              gnbIp: resolveDeviceGnbIp(device),
-                              isSelf: isSelfDevice(device),
+                              device: filtered[i],
+                              gnbIp: resolveDeviceGnbIp(filtered[i]),
+                              isSelf: isSelfDevice(filtered[i]),
                               localDeviceHealth: state.deviceHealth,
                               isGrid: false,
                               compact: isCompact,
@@ -728,6 +746,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
                                     bool headlessTerminal = false,
                                     bool headlessFiles = false,
                                   }) {
+                                    final device = filtered[i];
                                     final res = widget.bridge.connect(
                                       target: device.effectiveTarget,
                                       code: '',
@@ -739,30 +758,30 @@ class _DevicesScreenState extends State<DevicesScreen> {
                                       _showSnack(res.message);
                                     }
                                   },
-                              onEditTags: () => _openTagsDialog(device),
-                              onBindMac: () => _openWolBindDialog(device),
-                              onWake: () => _wakeDevice(device),
-                              onRename: () => _openRenameDialog(device),
+                              onEditTags: () => _openTagsDialog(filtered[i]),
+                              onBindMac: () => _openWolBindDialog(filtered[i]),
+                              onWake: () => _wakeDevice(filtered[i]),
+                              onRename: () => _openRenameDialog(filtered[i]),
                               onPasswordConnect: () =>
-                                  _openPasswordConnectDialog(device),
+                                  _openPasswordConnectDialog(filtered[i]),
                               onPasswordTerminalConnect: () =>
                                   _openPasswordConnectDialog(
-                                    device,
+                                    filtered[i],
                                     headlessTerminal: true,
                                   ),
                               onPasswordFilesConnect: () =>
                                   _openPasswordConnectDialog(
-                                    device,
+                                    filtered[i],
                                     headlessFiles: true,
                                   ),
-                              onCopyId: () => _copyDeviceId(device.id),
-                              onUnbindDevice: isSelfDevice(device)
+                              onCopyId: () => _copyDeviceId(filtered[i].id),
+                              onUnbindDevice: isSelfDevice(filtered[i])
                                   ? _unbindLocalDevice
-                                  : () => _confirmUnbindDevice(device),
+                                  : () => _confirmUnbindDevice(filtered[i]),
                             ),
                           ),
-                        )
-                        .toList(growable: false),
+                        ),
+                    ],
                   ),
               ],
             ],
