@@ -8998,6 +8998,8 @@ dependencies = [
  "iroh",
  "png",
  "pollster",
+ "serde",
+ "serde_json",
  "sha2",
  "slint",
  "tempfile",
