@@ -191,6 +191,41 @@ pub struct AccountDeviceMetaRequest {
     pub wol_broadcast: Option<String>,
 }
 
+/// Request body for `POST /api/v1/share` (time-limited read-only screen share).
+/// Manual `Debug` redacts `temp_code` so live credentials never enter logs.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CreateShareRequest {
+    pub ttl_secs: u32,
+    pub temp_code: String,
+    #[serde(default)]
+    pub device_name: String,
+}
+
+impl std::fmt::Debug for CreateShareRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateShareRequest")
+            .field("ttl_secs", &self.ttl_secs)
+            .field("temp_code", &"<redacted>")
+            .field("device_name", &self.device_name)
+            .finish()
+    }
+}
+
+/// Reply for `POST /api/v1/share`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateShareReply {
+    pub share_id: String,
+    pub share_token: String,
+    pub share_path: String,
+    pub expires_unix_ms: u64,
+}
+
+/// Request body for `POST /api/v1/share/revoke`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeShareRequest {
+    pub share_id: String,
+}
+
 /// The four signature headers as one struct: `X-YQ-Id` (`id`), `X-YQ-Ts`
 /// (`ts_unix_ms`), `X-YQ-Nonce` (`nonce_b64`) and `X-YQ-Sig`
 /// (`signature_b64`).

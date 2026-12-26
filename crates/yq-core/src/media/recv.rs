@@ -91,11 +91,12 @@ use crate::media::fec::FecCodec;
 use crate::media::freeze::{FreezeMeter, FreezeReport};
 use crate::media::slot::LatestSlot;
 use crate::platform::{CodedFrame, Decoder, Presenter};
-use crate::protocol::{Codec, ControlMessage, ReceiverReport, StreamReport};
-use crate::stats::Samples;
-use crate::transport::controller::{
-    ControllerSession, FrameReadError, FrameStream, MAX_PAYLOAD_LEN,
+use crate::protocol::{
+    Codec, ControlMessage, MAX_VIDEO_FRAME_BYTES, ReceiverReport, StreamReport,
+    VIDEO_PAYLOAD_STREAM_INIT_CAP,
 };
+use crate::stats::Samples;
+use crate::transport::controller::{ControllerSession, FrameReadError, FrameStream};
 
 /// Every unit polls its slot or stop flag with this period: idle work stays at
 /// a handful of wakeups per second.
@@ -767,6 +768,18 @@ async fn accept_task(
         };
         match stream {
             Ok(Some(mut stream)) => {
+                if let Err(reason) = stream.header.validate_video_bounds() {
+                    warn!(
+                        seq = stream.header.seq,
+                        width = stream.header.width,
+                        height = stream.header.height,
+                        payload_len = stream.header.payload_len,
+                        reason,
+                        "stopping video stream with out-of-bounds frame header"
+                    );
+                    let _ = stream.recv.stop(0u32.into());
+                    continue;
+                }
                 if !codec_matches(cfg.expected_codec, stream.header.codec) {
                     debug!(
                         seq = stream.header.seq,
@@ -824,7 +837,19 @@ async fn read_task(
     keyframe_deadline: Duration,
 ) {
     // 按值拆开：头部留给后面的分支，流交给读取循环（FrameHeader 不带 Copy）
-    let FrameStream { header, recv } = stream;
+    let FrameStream { header, mut recv } = stream;
+    if let Err(reason) = header.validate_video_bounds() {
+        warn!(
+            seq = header.seq,
+            width = header.width,
+            height = header.height,
+            payload_len = header.payload_len,
+            reason,
+            "rejecting video frame before payload allocation"
+        );
+        let _ = recv.stop(0u32.into());
+        return;
+    }
     // 关键帧不因大而作废：它之后的帧没有它都解不了，再要一条也一样大。
     // 等它的代价只是时间，有自己的上界
     let budget = if header.is_keyframe() {
@@ -884,31 +909,34 @@ async fn read_payload_counting(
     payload_len: u32,
     deadline: Instant,
 ) -> Result<Vec<u8>, (FrameReadError, usize)> {
-    // 第二道防线，照 read_payload：先拒绝再分配，绝不只信头部
-    if payload_len > MAX_PAYLOAD_LEN {
+    // 第二道防线：强制上限 MAX_VIDEO_FRAME_BYTES (16 MiB)，并以最多 64 KiB
+    // 初始容量流式按块增长，绝不因 27 字节未校验/恶意大帧头一次性预分配大内存。
+    if payload_len > MAX_VIDEO_FRAME_BYTES {
+        let _ = recv.stop(0u32.into());
         return Err((
             FrameReadError::Read(format!(
-                "payload_len {payload_len} exceeds MAX_PAYLOAD_LEN ({MAX_PAYLOAD_LEN})"
+                "payload_len {payload_len} exceeds MAX_VIDEO_FRAME_BYTES ({MAX_VIDEO_FRAME_BYTES})"
             )),
             0,
         ));
     }
-    let mut payload = vec![0u8; payload_len as usize];
-    let mut read_bytes = 0usize;
-    while read_bytes < payload.len() {
-        match tokio::time::timeout_at(deadline.into(), recv.read(&mut payload[read_bytes..])).await
-        {
+    let target_len = payload_len as usize;
+    let mut payload = Vec::with_capacity(target_len.min(VIDEO_PAYLOAD_STREAM_INIT_CAP));
+    let mut chunk = [0u8; VIDEO_PAYLOAD_STREAM_INIT_CAP];
+    while payload.len() < target_len {
+        let want = (target_len - payload.len()).min(chunk.len());
+        match tokio::time::timeout_at(deadline.into(), recv.read(&mut chunk[..want])).await {
             // 流提前结束：头部声称的载荷没有来齐
-            Ok(Ok(None)) => return Err((FrameReadError::Closed, read_bytes)),
-            Ok(Ok(Some(n))) => read_bytes += n,
-            Ok(Err(ReadError::Reset(_))) => return Err((FrameReadError::Stopped, read_bytes)),
+            Ok(Ok(None)) => return Err((FrameReadError::Closed, payload.len())),
+            Ok(Ok(Some(n))) => payload.extend_from_slice(&chunk[..n]),
+            Ok(Err(ReadError::Reset(_))) => return Err((FrameReadError::Stopped, payload.len())),
             Ok(Err(ReadError::ConnectionLost(_))) => {
-                return Err((FrameReadError::Closed, read_bytes));
+                return Err((FrameReadError::Closed, payload.len()));
             }
-            Ok(Err(e)) => return Err((FrameReadError::Read(e.to_string()), read_bytes)),
+            Ok(Err(e)) => return Err((FrameReadError::Read(e.to_string()), payload.len())),
             Err(_) => {
                 let _ = recv.stop(0u32.into());
-                return Err((FrameReadError::Late, read_bytes));
+                return Err((FrameReadError::Late, payload.len()));
             }
         }
     }
@@ -1512,5 +1540,56 @@ async fn request_keyframes(
         // 翻倍能把间隔真正抬起来
         *keyframe_at_request = Some(decoded_keyframe);
         *retry_interval = (*retry_interval * 2).min(KEYFRAME_RETRY_MAX);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{FLAG_KEYFRAME, FrameHeader, MAX_VIDEO_FRAME_DIM};
+
+    fn base_header() -> FrameHeader {
+        FrameHeader {
+            seq: 1,
+            capture_ns: 100,
+            codec: Codec::H264.as_u8(),
+            flags: FLAG_KEYFRAME,
+            display_id: 0,
+            width: 1920,
+            height: 1080,
+            payload_len: 4096,
+        }
+    }
+
+    #[test]
+    fn frame_header_bounds_reject_over_16_mib_and_invalid_dimensions() {
+        assert_eq!(MAX_VIDEO_FRAME_BYTES, 16 * 1024 * 1024);
+        assert_eq!(VIDEO_PAYLOAD_STREAM_INIT_CAP, 64 * 1024);
+
+        let mut ok = base_header();
+        assert!(ok.validate_video_bounds().is_ok());
+        ok.payload_len = MAX_VIDEO_FRAME_BYTES;
+        ok.width = MAX_VIDEO_FRAME_DIM;
+        ok.height = MAX_VIDEO_FRAME_DIM;
+        assert!(ok.validate_video_bounds().is_ok());
+
+        let mut too_big = base_header();
+        too_big.payload_len = MAX_VIDEO_FRAME_BYTES + 1;
+        assert!(too_big.validate_video_bounds().is_err());
+
+        for (w, h) in [
+            (0, 1080),
+            (1920, 0),
+            (MAX_VIDEO_FRAME_DIM + 1, 1080),
+            (1920, MAX_VIDEO_FRAME_DIM + 1),
+        ] {
+            let mut bad_dim = base_header();
+            bad_dim.width = w;
+            bad_dim.height = h;
+            assert!(
+                bad_dim.validate_video_bounds().is_err(),
+                "expected ({w}x{h}) to be rejected"
+            );
+        }
     }
 }

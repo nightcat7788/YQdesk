@@ -23,6 +23,41 @@ const TILE_HEADER_LEN: usize = 9;
 const TILE_CODEC_RAW: u8 = 0;
 const TILE_CODEC_PACKBITS: u8 = 1;
 
+/// Validates that a dirty-tile rectangle `(x, y, w, h)` fits strictly inside a
+/// valid `width x height` frame without integer overflow or zero dimensions.
+pub fn validate_dirty_rect(
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    width: u16,
+    height: u16,
+) -> Result<(), PlatformError> {
+    if width == 0
+        || height == 0
+        || width > YUV444_MAX_DIM
+        || height > YUV444_MAX_DIM
+        || w == 0
+        || h == 0
+    {
+        return Err(PlatformError::Other(format!(
+            "yuv444 invalid dirty rect ({x},{y} {w}x{h}) for frame {width}x{height}"
+        )));
+    }
+    let Some(x_end) = x.checked_add(w) else {
+        return Err(PlatformError::Other("yuv444 dirty rect x overflow".into()));
+    };
+    let Some(y_end) = y.checked_add(h) else {
+        return Err(PlatformError::Other("yuv444 dirty rect y overflow".into()));
+    };
+    if x_end > u32::from(width) || y_end > u32::from(height) {
+        return Err(PlatformError::Other(format!(
+            "yuv444 dirty rect ({x},{y} {w}x{h}) exceeds frame bounds {width}x{height}"
+        )));
+    }
+    Ok(())
+}
+
 /// Reversible integer RGB -> YCoCg-R transform (bit-exact).
 #[inline]
 pub fn rgb_to_ycocg_r(r: u8, g: u8, b: u8) -> (u8, i16, i16) {
@@ -346,6 +381,21 @@ impl Yuv444Decoder {
                 "yuv444 changed_tiles {changed_tiles} exceeds total_tiles {total_tiles}"
             )));
         }
+        if is_keyframe && changed_tiles != total_tiles {
+            return Err(PlatformError::Other(format!(
+                "yuv444 keyframe changed_tiles {changed_tiles} != total_tiles {total_tiles}"
+            )));
+        }
+        // Every encoded tile needs at least TILE_HEADER_LEN + 2 bytes (11 B).
+        // Checking this before resizing `self.fb_bgra` prevents a tiny forged
+        // 8192x8192 keyframe header from triggering a 256 MiB framebuffer allocation.
+        let min_bytes_needed = FRAME_HEADER_LEN
+            .saturating_add((changed_tiles as usize).saturating_mul(TILE_HEADER_LEN + 2));
+        if data.len() < min_bytes_needed {
+            return Err(PlatformError::Other(
+                "yuv444 payload truncated for declared changed_tiles".into(),
+            ));
+        }
 
         let dims_changed = !self.has_frame || self.width != width || self.height != height;
         if dims_changed && !is_keyframe {
@@ -362,6 +412,7 @@ impl Yuv444Decoder {
         let tile_sz = tile_size as usize;
         let stride = width as usize * 4;
         let max_tile_raw = 5 * tile_sz * tile_sz;
+        let mut seen_tiles = vec![false; total_tiles as usize];
         let mut cursor = FRAME_HEADER_LEN;
 
         for _ in 0..changed_tiles {
@@ -384,6 +435,14 @@ impl Yuv444Decoder {
                     "yuv444 tile index ({tx}, {ty}) out of bounds ({tiles_x}x{tiles_y})"
                 )));
             }
+            let flat_tile_idx = (ty as usize) * (tiles_x as usize) + (tx as usize);
+            if seen_tiles[flat_tile_idx] {
+                return Err(PlatformError::Other(format!(
+                    "yuv444 duplicate dirty tile ({tx}, {ty}) in frame"
+                )));
+            }
+            seen_tiles[flat_tile_idx] = true;
+
             if payload_len > max_tile_raw || cursor + payload_len > data.len() {
                 return Err(PlatformError::Other(
                     "yuv444 tile payload length out of bounds".into(),
@@ -392,10 +451,20 @@ impl Yuv444Decoder {
             let tile_bytes = &data[cursor..cursor + payload_len];
             cursor += payload_len;
 
-            let x0 = tx as usize * tile_sz;
-            let y0 = ty as usize * tile_sz;
-            let tw = (width as usize - x0).min(tile_sz);
-            let th = (height as usize - y0).min(tile_sz);
+            let x0 = (tx as u32).saturating_mul(tile_size as u32);
+            let y0 = (ty as u32).saturating_mul(tile_size as u32);
+            let tw_u32 = u32::from(width)
+                .saturating_sub(x0)
+                .min(u32::from(tile_size));
+            let th_u32 = u32::from(height)
+                .saturating_sub(y0)
+                .min(u32::from(tile_size));
+            validate_dirty_rect(x0, y0, tw_u32, th_u32, width, height)?;
+
+            let x0 = x0 as usize;
+            let y0 = y0 as usize;
+            let tw = tw_u32 as usize;
+            let th = th_u32 as usize;
             let n = tw * th;
             let expected_raw = 5 * n;
 
@@ -429,7 +498,13 @@ impl Yuv444Decoder {
             let mut p_idx = 0usize;
             for dy in 0..th {
                 let row_off = (y0 + dy) * stride + x0 * 4;
-                let dst_row = &mut self.fb_bgra[row_off..row_off + tw * 4];
+                let row_end = row_off
+                    .checked_add(tw * 4)
+                    .filter(|&end| end <= self.fb_bgra.len())
+                    .ok_or_else(|| {
+                        PlatformError::Other("yuv444 tile row write out of bounds".into())
+                    })?;
+                let dst_row = &mut self.fb_bgra[row_off..row_end];
                 for px in dst_row.as_chunks_mut::<4>().0 {
                     let co = u16::from_le_bytes([co_lo[p_idx], co_hi[p_idx]]) as i16;
                     let cg = u16::from_le_bytes([cg_lo[p_idx], cg_hi[p_idx]]) as i16;
@@ -560,5 +635,50 @@ mod tests {
         p_first[5] = 0;
         p_first[6..8].copy_from_slice(&64u16.to_le_bytes());
         assert!(dec.decode_to_bgra(&p_first).is_err());
+
+        // Forged 8192x8192 keyframe with 0 or truncated tiles is rejected before fb allocation
+        let mut forged_8k = [0u8; 16];
+        forged_8k[0..4].copy_from_slice(&YUV444_MAGIC);
+        forged_8k[4] = YUV444_VERSION;
+        forged_8k[5] = YUV444_FLAG_KEYFRAME;
+        forged_8k[6..8].copy_from_slice(&8192u16.to_le_bytes());
+        forged_8k[8..10].copy_from_slice(&8192u16.to_le_bytes());
+        forged_8k[10..12].copy_from_slice(&64u16.to_le_bytes());
+        forged_8k[12..16].copy_from_slice(&0u32.to_le_bytes());
+        assert!(dec.decode_to_bgra(&forged_8k).is_err());
+        assert_eq!(dec.fb_bgra.capacity(), 0);
+    }
+
+    #[test]
+    fn dirty_rect_and_out_of_bounds_tile_indices_are_rejected() {
+        assert!(validate_dirty_rect(0, 0, 64, 64, 64, 64).is_ok());
+        assert!(validate_dirty_rect(60, 60, 4, 4, 64, 64).is_ok());
+        assert!(validate_dirty_rect(61, 60, 4, 4, 64, 64).is_err());
+        assert!(validate_dirty_rect(60, 61, 4, 4, 64, 64).is_err());
+        assert!(validate_dirty_rect(u32::MAX, 0, 2, 2, 64, 64).is_err());
+        assert!(validate_dirty_rect(0, 0, 0, 4, 64, 64).is_err());
+
+        // Seed decoder with a valid 64x64 keyframe, then feed forged delta tiles.
+        let mut enc = Yuv444Encoder::new();
+        let mut dec = Yuv444Decoder::new();
+        let frame = vec![255u8; 64 * 64 * 4];
+        let (kf, _) = enc.encode_bgra(&frame, 64, 64, true).unwrap();
+        assert!(dec.decode_to_bgra(&kf).is_ok());
+
+        // Out-of-bounds tile index tx = 1 on a 1x1-tile (64x64) frame.
+        let mut bad_tile = Vec::new();
+        bad_tile.extend_from_slice(&YUV444_MAGIC);
+        bad_tile.push(YUV444_VERSION);
+        bad_tile.push(0); // delta
+        bad_tile.extend_from_slice(&64u16.to_le_bytes());
+        bad_tile.extend_from_slice(&64u16.to_le_bytes());
+        bad_tile.extend_from_slice(&64u16.to_le_bytes());
+        bad_tile.extend_from_slice(&1u32.to_le_bytes());
+        bad_tile.extend_from_slice(&1u16.to_le_bytes()); // tx = 1 (>= tiles_x = 1)
+        bad_tile.extend_from_slice(&0u16.to_le_bytes()); // ty = 0
+        bad_tile.push(TILE_CODEC_PACKBITS);
+        bad_tile.extend_from_slice(&2u32.to_le_bytes());
+        bad_tile.extend_from_slice(&[128, 0]);
+        assert!(dec.decode_to_bgra(&bad_tile).is_err());
     }
 }

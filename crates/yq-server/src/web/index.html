@@ -1,0 +1,1342 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>YQdesk · 免安装网页远控工作台</title>
+  <style>
+    :root {
+      --bg-0: #070b14;
+      --bg-1: #0e1628;
+      --glass: rgba(16, 24, 42, 0.76);
+      --glass-strong: rgba(12, 18, 32, 0.92);
+      --border: rgba(148, 163, 184, 0.16);
+      --border-hi: rgba(56, 189, 248, 0.42);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-2: #6366f1;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --radius: 16px;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%;
+      background:
+        radial-gradient(900px 520px at 12% -8%, rgba(56, 189, 248, 0.16), transparent 60%),
+        radial-gradient(820px 500px at 90% 8%, rgba(99, 102, 241, 0.15), transparent 60%),
+        var(--bg-0);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      -webkit-font-smoothing: antialiased;
+      overflow-x: hidden;
+    }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    .hidden { display: none !important; }
+
+    /* Top Bar */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 22px;
+      background: rgba(8, 13, 24, 0.82);
+      backdrop-filter: blur(18px);
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      letter-spacing: 0.2px;
+      font-size: 16px;
+    }
+    .brand-mark {
+      width: 30px;
+      height: 30px;
+      border-radius: 9px;
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 800;
+      font-size: 13px;
+      color: #04101d;
+      box-shadow: 0 0 18px rgba(56, 189, 248, 0.35);
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: rgba(30, 41, 59, 0.55);
+      color: var(--muted);
+    }
+    .pill.ok { color: #86efac; border-color: rgba(34, 197, 94, 0.36); background: rgba(20, 83, 45, 0.32); }
+    .pill.warn { color: #fde68a; border-color: rgba(245, 158, 11, 0.42); background: rgba(120, 53, 15, 0.36); }
+    .pill.view-badge {
+      color: #7dd3fc;
+      border-color: rgba(56, 189, 248, 0.5);
+      background: rgba(14, 116, 144, 0.32);
+    }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+
+    /* Buttons & Inputs */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 9px 15px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: rgba(30, 41, 59, 0.68);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .btn:hover:not(:disabled) { border-color: var(--border-hi); background: rgba(51, 65, 85, 0.76); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary {
+      background: linear-gradient(135deg, #0ea5e9, #4f46e5);
+      border-color: rgba(125, 211, 252, 0.35);
+      color: #fff;
+      box-shadow: 0 6px 20px rgba(14, 165, 233, 0.24);
+    }
+    .btn-primary:hover:not(:disabled) { filter: brightness(1.08); }
+    .btn-danger {
+      background: rgba(127, 29, 29, 0.55);
+      border-color: rgba(239, 68, 68, 0.45);
+      color: #fecaca;
+    }
+    .btn-sm { padding: 6px 11px; font-size: 12px; border-radius: 8px; }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .field label { font-size: 12px; color: var(--muted); font-weight: 500; }
+    .input, .select {
+      width: 100%;
+      padding: 10px 13px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: rgba(9, 14, 26, 0.78);
+      color: var(--text);
+      font-size: 14px;
+      outline: none;
+      transition: border-color 0.15s ease;
+    }
+    .input:focus, .select:focus { border-color: var(--accent); }
+
+    /* Portal Dashboard Layout */
+    .portal-wrap {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 26px 20px 48px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .banner {
+      padding: 12px 16px;
+      border-radius: 12px;
+      border: 1px solid rgba(245, 158, 11, 0.42);
+      background: rgba(120, 53, 15, 0.28);
+      color: #fde68a;
+      font-size: 13px;
+      line-height: 1.55;
+    }
+    .banner.error {
+      border-color: rgba(239, 68, 68, 0.45);
+      background: rgba(127, 29, 29, 0.34);
+      color: #fecaca;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 370px 1fr;
+      gap: 20px;
+      align-items: stretch;
+    }
+    @media (max-width: 920px) {
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--glass);
+      backdrop-filter: blur(20px);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      box-shadow: 0 18px 44px rgba(0, 0, 0, 0.36);
+    }
+    .card-title { font-size: 17px; font-weight: 700; }
+    .card-sub { font-size: 13px; color: var(--muted); line-height: 1.5; }
+
+    /* Device Wall */
+    .wall-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .device-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+      gap: 12px;
+    }
+    .dev-card {
+      padding: 15px;
+      border-radius: 13px;
+      border: 1px solid var(--border);
+      background: rgba(11, 17, 30, 0.72);
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+      transition: border-color 0.15s ease;
+    }
+    .dev-card:hover { border-color: rgba(56, 189, 248, 0.32); }
+    .dev-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .dev-name { font-weight: 700; font-size: 14px; word-break: break-word; }
+    .dev-meta { font-size: 12px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+    .dev-actions { display: flex; gap: 7px; flex-wrap: wrap; margin-top: auto; }
+
+    /* Active Stream Stage */
+    .workspace {
+      height: calc(100vh - 59px);
+      display: flex;
+      flex-direction: column;
+      background: #03060c;
+    }
+    .hud-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 16px;
+      background: var(--glass-strong);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .hud-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .stage-box {
+      flex: 1;
+      min-height: 0;
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      background: #020409;
+    }
+    #remoteCanvas {
+      max-width: 100%;
+      max-height: 100%;
+      width: auto;
+      height: auto;
+      object-fit: contain;
+      outline: none;
+      background: #000;
+      box-shadow: 0 0 40px rgba(0, 0, 0, 0.75);
+    }
+    .stage-overlay {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background: rgba(4, 8, 16, 0.76);
+      backdrop-filter: blur(8px);
+      z-index: 10;
+    }
+    .overlay-card {
+      max-width: 440px;
+      text-align: center;
+      padding: 26px;
+      border-radius: 16px;
+      background: var(--glass-strong);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    /* Built-in Terminal Panel */
+    .term-drawer {
+      height: 250px;
+      background: rgba(7, 11, 20, 0.96);
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+    }
+    .term-drawer.full { height: 100%; border-top: none; }
+    .term-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 7px 14px;
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .term-out {
+      flex: 1;
+      padding: 10px 14px;
+      overflow-y: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12.5px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-break: break-all;
+      color: #e2e8f0;
+    }
+    .term-in-row {
+      display: flex;
+      gap: 8px;
+      padding: 8px 12px;
+      border-top: 1px solid var(--border);
+      background: rgba(12, 18, 32, 0.9);
+    }
+    .countdown {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-weight: 700;
+      color: #fde68a;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">YQ</span>
+      <span id="topTitle">YQdesk 网页远控工作台</span>
+      <span id="shareReadOnlyBadge" class="pill view-badge hidden">仅观看演示</span>
+      <span id="shareCountdownPill" class="pill warn hidden">剩余 <span id="shareCountdownText" class="countdown">15:00</span></span>
+    </div>
+    <div class="hud-group">
+      <span id="webcodecsPill" class="pill">检测解码器…</span>
+      <span id="accountUserPill" class="pill hidden"></span>
+      <button id="btnTopLogout" class="btn btn-sm hidden" type="button">退出账号</button>
+    </div>
+  </header>
+
+  <!-- View 1: Portal Home (Quick Connect + Account Device Wall) -->
+  <main id="portalView" class="portal-wrap">
+    <div id="insecureCodecBanner" class="banner hidden">
+      当前浏览器上下文未开放原生 <strong>WebCodecs (VideoDecoder)</strong> 硬件解码接口。请通过
+      <strong>HTTPS</strong> 域名或本机 <strong>http://localhost / 127.0.0.1</strong> 访问以开启超低延迟画面渲染（非安全 HTTP 下仍可使用“轻量终端”模式）。
+    </div>
+    <div id="portalErrorBanner" class="banner error hidden"></div>
+
+    <div class="grid-2">
+      <!-- Left: Device ID + Verification Code Direct Connect -->
+      <section class="card">
+        <div>
+          <h2 class="card-title">设备 ID 快速远控</h2>
+          <p class="card-sub">免安装客户端，输入被控端 9 位设备 ID 与验证码即可在浏览器内直连。</p>
+        </div>
+        <form id="quickConnectForm" class="field" style="gap: 13px;">
+          <div class="field">
+            <label for="quickShortId">远程设备 ID（9 位数字）</label>
+            <input id="quickShortId" class="input" type="text" inputmode="numeric" autocomplete="off" placeholder="例如 123 456 789" required />
+          </div>
+          <div class="field">
+            <label for="quickCode">连接验证码 / 访问密码</label>
+            <input id="quickCode" class="input" type="password" autocomplete="off" placeholder="输入被控端临时验证码" />
+          </div>
+          <div class="field">
+            <label for="quickMode">连接模式</label>
+            <select id="quickMode" class="select">
+              <option value="control">网页远控（键鼠控制 + 终端）</option>
+              <option value="view">仅观看（只读画面演示）</option>
+              <option value="terminal">轻量终端（免画面低带宽运维）</option>
+            </select>
+          </div>
+          <button id="btnQuickConnect" class="btn btn-primary" type="submit" style="margin-top: 4px;">立即连接远程设备</button>
+        </form>
+      </section>
+
+      <!-- Right: Account Login & Cloud Device Wall -->
+      <section class="card">
+        <div class="wall-toolbar">
+          <div>
+            <h2 class="card-title">账号设备墙</h2>
+            <p class="card-sub">登录自建目录账号，集中查看名下设备在线状态并一键发起网页远控。</p>
+          </div>
+          <div id="wallControls" class="hud-group hidden">
+            <input id="deviceSearchInput" class="input" type="search" placeholder="搜索设备名或 ID…" style="width: 190px; padding: 6px 11px; font-size: 13px;" />
+            <button id="btnRefreshDevices" class="btn btn-sm" type="button">刷新列表</button>
+          </div>
+        </div>
+
+        <form id="accountLoginForm" class="field" style="max-width: 400px; gap: 12px;">
+          <div class="field">
+            <label for="loginUsername">账号用户名</label>
+            <input id="loginUsername" class="input" type="text" autocomplete="username" placeholder="输入用户名" required />
+          </div>
+          <div class="field">
+            <label for="loginPassword">账号密码</label>
+            <input id="loginPassword" class="input" type="password" autocomplete="current-password" placeholder="输入密码" required />
+          </div>
+          <button id="btnAccountLogin" class="btn btn-primary" type="submit">登录并拉取设备墙</button>
+        </form>
+
+        <div id="deviceWallBox" class="hidden" style="display: flex; flex-direction: column; gap: 12px;">
+          <div id="deviceWallEmpty" class="card-sub hidden">当前账号下暂无已绑定设备。</div>
+          <div id="deviceGrid" class="device-grid"></div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- View 2: Active Remote Stream & Terminal Workspace (also used by /s/{share_token}) -->
+  <section id="workspaceView" class="workspace hidden">
+    <div class="hud-bar">
+      <div class="hud-group">
+        <span id="peerNameLabel" style="font-weight: 700; font-size: 14px;">远程桌面</span>
+        <span id="sessionModeBadge" class="pill">连接中</span>
+        <span id="telemetryPill" class="pill">0×0 · -- ms</span>
+      </div>
+      <div class="hud-group">
+        <select id="displaySelect" class="select hidden" style="width: auto; padding: 5px 10px; font-size: 12px;"></select>
+        <select id="qualitySelect" class="select" style="width: auto; padding: 5px 10px; font-size: 12px;">
+          <option value="smooth">流畅 4M</option>
+          <option value="hd" selected>高清 8M</option>
+          <option value="original">原画 24M</option>
+        </select>
+        <select id="shortcutSelect" class="select" style="width: auto; padding: 5px 10px; font-size: 12px;">
+          <option value="">系统快捷键…</option>
+          <option value="ctrl_alt_del">Ctrl + Alt + Del</option>
+          <option value="win_d">Win + D 显示桌面</option>
+          <option value="win_l">Win + L 锁定屏幕</option>
+          <option value="alt_tab">Alt + Tab 切换窗口</option>
+          <option value="task_mgr">Ctrl + Shift + Esc 任务管理器</option>
+        </select>
+        <button id="btnSendTextPrompt" class="btn btn-sm" type="button">发送文本</button>
+        <button id="btnToggleTerminal" class="btn btn-sm" type="button">轻量终端</button>
+        <button id="btnFullscreen" class="btn btn-sm" type="button">全屏</button>
+        <button id="btnDisconnect" class="btn btn-sm btn-danger" type="button">断开</button>
+      </div>
+    </div>
+
+    <div id="stageBox" class="stage-box">
+      <canvas id="remoteCanvas" width="1280" height="720" tabindex="0"></canvas>
+      <div id="stageOverlay" class="stage-overlay">
+        <div class="overlay-card">
+          <h3 id="overlayTitle" style="font-size: 17px;">正在建立加密画面通道…</h3>
+          <p id="overlayDesc" class="card-sub">正在通过 WebCodecs 准备低延迟视频解码器</p>
+          <button id="btnOverlayBack" class="btn hidden" type="button">返回工作台</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="terminalDrawer" class="term-drawer hidden">
+      <div class="term-head">
+        <span id="termStatusText">远程终端（UTF-8）</span>
+        <div class="hud-group">
+          <button id="btnTermCtrlC" class="btn btn-sm" type="button">Ctrl+C 中断</button>
+          <button id="btnTermClear" class="btn btn-sm" type="button">清屏</button>
+        </div>
+      </div>
+      <div id="termOutput" class="term-out"></div>
+      <form id="termForm" class="term-in-row">
+        <input id="termInput" class="input" type="text" autocomplete="off" placeholder="输入 Shell 命令按回车执行…" style="padding: 7px 11px; font-family: ui-monospace, Consolas, monospace; font-size: 13px;" />
+        <button class="btn btn-sm btn-primary" type="submit">执行</button>
+      </form>
+    </div>
+  </section>
+
+  <script>
+    (function () {
+      'use strict';
+
+      const KIND_VIDEO = 0x01;
+      const KIND_META = 0x02;
+      const KIND_CURSOR = 0x03;
+      const KIND_TERMINAL = 0x04;
+      const KIND_PING = 0x05;
+
+      // Standard DOM KeyboardEvent.code -> PC AT Set-1 [scancode, extended]
+      const CODE_TO_SCAN = {
+        Escape: [0x01, false], Digit1: [0x02, false], Digit2: [0x03, false], Digit3: [0x04, false],
+        Digit4: [0x05, false], Digit5: [0x06, false], Digit6: [0x07, false], Digit7: [0x08, false],
+        Digit8: [0x09, false], Digit9: [0x0A, false], Digit0: [0x0B, false], Minus: [0x0C, false],
+        Equal: [0x0D, false], Backspace: [0x0E, false], Tab: [0x0F, false],
+        KeyQ: [0x10, false], KeyW: [0x11, false], KeyE: [0x12, false], KeyR: [0x13, false],
+        KeyT: [0x14, false], KeyY: [0x15, false], KeyU: [0x16, false], KeyI: [0x17, false],
+        KeyO: [0x18, false], KeyP: [0x19, false], BracketLeft: [0x1A, false], BracketRight: [0x1B, false],
+        Enter: [0x1C, false], ControlLeft: [0x1D, false],
+        KeyA: [0x1E, false], KeyS: [0x1F, false], KeyD: [0x20, false], KeyF: [0x21, false],
+        KeyG: [0x22, false], KeyH: [0x23, false], KeyJ: [0x24, false], KeyK: [0x25, false],
+        KeyL: [0x26, false], Semicolon: [0x27, false], Quote: [0x28, false], Backquote: [0x29, false],
+        ShiftLeft: [0x2A, false], Backslash: [0x2B, false],
+        KeyZ: [0x2C, false], KeyX: [0x2D, false], KeyC: [0x2E, false], KeyV: [0x2F, false],
+        KeyB: [0x30, false], KeyN: [0x31, false], KeyM: [0x32, false], Comma: [0x33, false],
+        Period: [0x34, false], Slash: [0x35, false], ShiftRight: [0x36, false],
+        NumpadMultiply: [0x37, false], AltLeft: [0x38, false], Space: [0x39, false], CapsLock: [0x3A, false],
+        F1: [0x3B, false], F2: [0x3C, false], F3: [0x3D, false], F4: [0x3E, false],
+        F5: [0x3F, false], F6: [0x40, false], F7: [0x41, false], F8: [0x42, false],
+        F9: [0x43, false], F10: [0x44, false], NumLock: [0x45, false], ScrollLock: [0x46, false],
+        F11: [0x57, false], F12: [0x58, false],
+        NumpadEnter: [0x1C, true], ControlRight: [0x1D, true], NumpadDivide: [0x35, true],
+        AltRight: [0x38, true], Home: [0x47, true], ArrowUp: [0x48, true], PageUp: [0x49, true],
+        ArrowLeft: [0x4B, true], ArrowRight: [0x4D, true], End: [0x4F, true],
+        ArrowDown: [0x50, true], PageDown: [0x51, true], Insert: [0x52, true], Delete: [0x53, true],
+        MetaLeft: [0x5B, true], MetaRight: [0x5C, true], ContextMenu: [0x5D, true]
+      };
+
+      const hasWebCodecs = typeof window.VideoDecoder === 'function';
+      const shareMatch = window.location.pathname.match(/^\/s\/([A-Za-z0-9_-]+)\/?$/);
+      const guestShareToken = shareMatch ? shareMatch[1] : null;
+
+      const el = (id) => document.getElementById(id);
+      const canvas = el('remoteCanvas');
+      const ctx2d = canvas.getContext('2d', { alpha: false });
+
+      let accountToken = sessionStorage.getItem('yq_web_account_token') || '';
+      let accountUser = sessionStorage.getItem('yq_web_account_user') || '';
+      let cachedDevices = [];
+
+      let activeSession = null; // { id, secret, readOnly, isShare, expiresUnixMs, abortCtrl, decoder, decoderCodec, rttMs, width, height, fpsCount, fps, termOpen }
+      let countdownTimer = null;
+      let pendingMove = null;
+      let moveRafId = 0;
+
+      // Update WebCodecs status pill
+      const codecPill = el('webcodecsPill');
+      if (hasWebCodecs) {
+        codecPill.textContent = 'WebCodecs 硬解就绪';
+        codecPill.className = 'pill ok';
+      } else {
+        codecPill.textContent = 'WebCodecs 需 HTTPS / localhost';
+        codecPill.className = 'pill warn';
+        el('insecureCodecBanner').classList.remove('hidden');
+      }
+
+      function showPortalError(msg) {
+        const b = el('portalErrorBanner');
+        if (!msg) {
+          b.textContent = '';
+          b.classList.add('hidden');
+        } else {
+          b.textContent = msg;
+          b.classList.remove('hidden');
+        }
+      }
+
+      function formatShortId(raw) {
+        const d = String(raw || '').replace(/\D/g, '');
+        if (d.length !== 9) return raw || '';
+        return d.slice(0, 3) + ' ' + d.slice(3, 6) + ' ' + d.slice(6, 9);
+      }
+
+      // Extract RFC 6381 `avc1.PPCCLL` codec string from H.264 Annex-B SPS NAL (type 7)
+      function detectAvcCodecFromAnnexB(bytes) {
+        const len = bytes.length;
+        for (let i = 0; i + 7 < len; i++) {
+          let scLen = 0;
+          if (bytes[i] === 0 && bytes[i + 1] === 0 && bytes[i + 2] === 1) scLen = 3;
+          else if (bytes[i] === 0 && bytes[i + 1] === 0 && bytes[i + 2] === 0 && bytes[i + 3] === 1) scLen = 4;
+          if (scLen > 0) {
+            const nalIdx = i + scLen;
+            if (nalIdx + 3 < len && (bytes[nalIdx] & 0x1f) === 7) {
+              const p = bytes[nalIdx + 1].toString(16).padStart(2, '0');
+              const c = bytes[nalIdx + 2].toString(16).padStart(2, '0');
+              const l = bytes[nalIdx + 3].toString(16).padStart(2, '0');
+              return 'avc1.' + p + c + l;
+            }
+            i += scLen - 1;
+          }
+        }
+        return 'avc1.640028';
+      }
+
+      // ---------------- Account & Device Wall ----------------
+      function syncAccountUi() {
+        const loggedIn = Boolean(accountToken);
+        el('accountLoginForm').classList.toggle('hidden', loggedIn);
+        el('deviceWallBox').classList.toggle('hidden', !loggedIn);
+        el('wallControls').classList.toggle('hidden', !loggedIn);
+        el('accountUserPill').classList.toggle('hidden', !loggedIn);
+        el('btnTopLogout').classList.toggle('hidden', !loggedIn);
+        if (loggedIn) {
+          el('accountUserPill').textContent = '已登录：' + accountUser;
+        }
+      }
+
+      function renderDeviceWall() {
+        const grid = el('deviceGrid');
+        grid.replaceChildren();
+        const q = (el('deviceSearchInput').value || '').trim().toLowerCase();
+        const filtered = cachedDevices.filter((d) => {
+          if (!q) return true;
+          return String(d.name || '').toLowerCase().includes(q) ||
+                 String(d.short_id || '').toLowerCase().includes(q) ||
+                 String(d.hostname || '').toLowerCase().includes(q);
+        });
+        el('deviceWallEmpty').classList.toggle('hidden', filtered.length > 0);
+
+        for (const dev of filtered) {
+          const card = document.createElement('div');
+          card.className = 'dev-card';
+
+          const head = document.createElement('div');
+          head.className = 'dev-head';
+
+          const titleWrap = document.createElement('div');
+          const nameEl = document.createElement('div');
+          nameEl.className = 'dev-name';
+          nameEl.textContent = dev.name || dev.hostname || ('设备 ' + dev.short_id);
+          const metaEl = document.createElement('div');
+          metaEl.className = 'dev-meta';
+          metaEl.textContent = 'ID: ' + formatShortId(dev.short_id) + (dev.platform ? ' · ' + dev.platform : '');
+          titleWrap.appendChild(nameEl);
+          titleWrap.appendChild(metaEl);
+
+          const statusPill = document.createElement('span');
+          statusPill.className = dev.online ? 'pill ok' : 'pill';
+          const dot = document.createElement('span');
+          dot.className = 'dot';
+          const stText = document.createElement('span');
+          stText.textContent = dev.online ? '在线' : '离线';
+          statusPill.appendChild(dot);
+          statusPill.appendChild(stText);
+
+          head.appendChild(titleWrap);
+          head.appendChild(statusPill);
+
+          const actions = document.createElement('div');
+          actions.className = 'dev-actions';
+          for (const [mode, label, primary] of [
+            ['control', '网页远控', true],
+            ['view', '仅观看', false],
+            ['terminal', '轻量终端', false]
+          ]) {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'btn btn-sm' + (primary ? ' btn-primary' : '');
+            b.disabled = !dev.online;
+            b.textContent = label;
+            b.addEventListener('click', () => promptAndConnectDevice(dev, mode));
+            actions.appendChild(b);
+          }
+
+          card.appendChild(head);
+          card.appendChild(actions);
+          grid.appendChild(card);
+        }
+      }
+
+      async function promptAndConnectDevice(dev, mode) {
+        const code = window.prompt('请输入设备「' + (dev.name || dev.short_id) + '」的连接验证码或访问密码（若被控端为免密询问可留空）：', '');
+        if (code === null) return;
+        await startNormalWebSession(dev.short_id, code, mode);
+      }
+
+      async function fetchAccountDevices() {
+        if (!accountToken) return;
+        try {
+          const resp = await fetch('/api/v1/account/devices', {
+            headers: { 'X-YQ-Account': accountToken }
+          });
+          if (resp.status === 401) {
+            accountToken = '';
+            accountUser = '';
+            sessionStorage.removeItem('yq_web_account_token');
+            sessionStorage.removeItem('yq_web_account_user');
+            syncAccountUi();
+            showPortalError('账号会话已过期，请重新登录');
+            return;
+          }
+          if (!resp.ok) throw new Error('拉取设备列表失败 (' + resp.status + ')');
+          const data = await resp.json();
+          cachedDevices = Array.isArray(data.devices) ? data.devices : [];
+          renderDeviceWall();
+        } catch (err) {
+          showPortalError(err.message || '网络请求失败');
+        }
+      }
+
+      el('accountLoginForm').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        showPortalError('');
+        const btn = el('btnAccountLogin');
+        btn.disabled = true;
+        try {
+          const resp = await fetch('/api/v1/account/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              username: el('loginUsername').value.trim(),
+              password: el('loginPassword').value
+            })
+          });
+          if (!resp.ok) {
+            throw new Error(resp.status === 401 ? '用户名或密码错误' : '登录失败 (' + resp.status + ')');
+          }
+          const data = await resp.json();
+          accountToken = data.session_token;
+          accountUser = data.username;
+          sessionStorage.setItem('yq_web_account_token', accountToken);
+          sessionStorage.setItem('yq_web_account_user', accountUser);
+          el('loginPassword').value = '';
+          syncAccountUi();
+          await fetchAccountDevices();
+        } catch (err) {
+          showPortalError(err.message || '登录失败');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      el('btnTopLogout').addEventListener('click', async () => {
+        if (accountToken) {
+          fetch('/api/v1/account/logout', {
+            method: 'POST',
+            headers: { 'X-YQ-Account': accountToken }
+          }).catch(() => {});
+        }
+        accountToken = '';
+        accountUser = '';
+        cachedDevices = [];
+        sessionStorage.removeItem('yq_web_account_token');
+        sessionStorage.removeItem('yq_web_account_user');
+        syncAccountUi();
+      });
+
+      el('btnRefreshDevices').addEventListener('click', fetchAccountDevices);
+      el('deviceSearchInput').addEventListener('input', renderDeviceWall);
+
+      el('quickConnectForm').addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const sid = el('quickShortId').value.replace(/\s+/g, '');
+        const code = el('quickCode').value;
+        const mode = el('quickMode').value;
+        await startNormalWebSession(sid, code, mode);
+      });
+
+      // ---------------- Session Setup & Binary Stream ----------------
+      async function startNormalWebSession(shortId, code, mode) {
+        showPortalError('');
+        const btn = el('btnQuickConnect');
+        btn.disabled = true;
+        try {
+          const headers = { 'Content-Type': 'application/json' };
+          if (accountToken) headers['X-YQ-Account'] = accountToken;
+          const resp = await fetch('/api/v1/web/sessions', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ shortId, code, mode })
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) {
+            throw new Error(data.error || ('建立远控会话失败 (' + resp.status + ')'));
+          }
+          enterWorkspace(data);
+        } catch (err) {
+          showPortalError(err.message || '连接失败');
+        } finally {
+          btn.disabled = false;
+        }
+      }
+
+      async function bootstrapGuestShare(token) {
+        el('portalView').classList.add('hidden');
+        el('workspaceView').classList.remove('hidden');
+        el('shareReadOnlyBadge').classList.remove('hidden');
+        setControlWidgetsVisible(false);
+        setOverlay(true, '正在接入实时屏幕演示…', '正在验证 15 分钟限时只读分享链接', false);
+
+        try {
+          const infoResp = await fetch('/api/v1/share/' + encodeURIComponent(token));
+          if (!infoResp.ok) {
+            setOverlay(true, '分享链接不可用', '该 15 分钟分享链接不存在、已过期或已被主持人撤回。', false);
+            return;
+          }
+          const info = await infoResp.json();
+          el('topTitle').textContent = (info.deviceName || '远程设备') + ' · 实时屏幕分享';
+          el('peerNameLabel').textContent = info.deviceName || ('设备 ' + formatShortId(info.shortId));
+          startCountdown(info.expiresUnixMs);
+
+          const sessResp = await fetch('/api/v1/share/' + encodeURIComponent(token) + '/session', {
+            method: 'POST'
+          });
+          const sessData = await sessResp.json().catch(() => ({}));
+          if (!sessResp.ok) {
+            setOverlay(true, '无法接入分享画面', sessData.error || '被分享的设备当前不在线或分享已结束。', false);
+            return;
+          }
+          enterWorkspace(sessData);
+        } catch (err) {
+          setOverlay(true, '连接中断', err.message || '无法连接分享服务器', false);
+        }
+      }
+
+      function setControlWidgetsVisible(canControl) {
+        el('qualitySelect').classList.toggle('hidden', !canControl);
+        el('shortcutSelect').classList.toggle('hidden', !canControl);
+        el('btnSendTextPrompt').classList.toggle('hidden', !canControl);
+        el('btnToggleTerminal').classList.toggle('hidden', !canControl);
+        if (!canControl) {
+          el('displaySelect').classList.add('hidden');
+          el('terminalDrawer').classList.add('hidden');
+        }
+      }
+
+      function setOverlay(visible, title, desc, showBack) {
+        const ov = el('stageOverlay');
+        ov.classList.toggle('hidden', !visible);
+        if (title !== undefined) el('overlayTitle').textContent = title;
+        if (desc !== undefined) el('overlayDesc').textContent = desc;
+        el('btnOverlayBack').classList.toggle('hidden', !showBack || Boolean(guestShareToken));
+      }
+
+      function startCountdown(expiresUnixMs) {
+        if (countdownTimer) clearInterval(countdownTimer);
+        if (!expiresUnixMs) {
+          el('shareCountdownPill').classList.add('hidden');
+          return;
+        }
+        el('shareCountdownPill').classList.remove('hidden');
+        const tick = () => {
+          const remMs = Math.max(0, expiresUnixMs - Date.now());
+          const totalSec = Math.ceil(remMs / 1000);
+          const mm = String(Math.floor(totalSec / 60)).padStart(2, '0');
+          const ss = String(totalSec % 60).padStart(2, '0');
+          el('shareCountdownText').textContent = mm + ':' + ss;
+          if (remMs <= 0) {
+            clearInterval(countdownTimer);
+            countdownTimer = null;
+            endSessionLocal('15 分钟限时分享已到期');
+          }
+        };
+        tick();
+        countdownTimer = setInterval(tick, 1000);
+      }
+
+      function updateTelemetryText() {
+        if (!activeSession) return;
+        const rtt = activeSession.rttMs != null ? (activeSession.rttMs + ' ms') : '-- ms';
+        el('telemetryPill').textContent =
+          activeSession.width + '×' + activeSession.height + ' · ' + activeSession.fps + ' FPS · ' + rtt;
+      }
+
+      function enterWorkspace(reply) {
+        cleanupActiveSession(false);
+        el('portalView').classList.add('hidden');
+        el('workspaceView').classList.remove('hidden');
+
+        const readOnly = Boolean(reply.readOnly || reply.isShare || guestShareToken);
+        setControlWidgetsVisible(!readOnly);
+
+        el('peerNameLabel').textContent = reply.deviceName || ('设备 ' + formatShortId(reply.shortId));
+        const badge = el('sessionModeBadge');
+        badge.textContent = readOnly ? '仅观看模式' : (reply.headlessTerminal ? '轻量终端' : '远控控制中');
+        badge.className = readOnly ? 'pill view-badge' : 'pill ok';
+
+        if (reply.width > 0 && reply.height > 0) {
+          canvas.width = reply.width;
+          canvas.height = reply.height;
+        }
+
+        const abortCtrl = new AbortController();
+        activeSession = {
+          id: reply.sessionId,
+          secret: reply.sessionSecret,
+          readOnly,
+          isShare: Boolean(reply.isShare || guestShareToken),
+          headlessTerminal: Boolean(reply.headlessTerminal),
+          expiresUnixMs: reply.expiresUnixMs || null,
+          abortCtrl,
+          decoder: null,
+          decoderCodec: '',
+          waitingKeyframe: true,
+          rttMs: null,
+          width: reply.width || 1920,
+          height: reply.height || 1080,
+          fpsCount: 0,
+          fps: 0,
+          termOpen: Boolean(reply.headlessTerminal)
+        };
+        updateTelemetryText();
+
+        if (activeSession.expiresUnixMs) {
+          startCountdown(activeSession.expiresUnixMs);
+        }
+
+        if (activeSession.headlessTerminal && !readOnly) {
+          el('stageBox').classList.add('hidden');
+          const drawer = el('terminalDrawer');
+          drawer.classList.remove('hidden');
+          drawer.classList.add('full');
+          el('termOutput').textContent = '';
+          setOverlay(false);
+        } else {
+          el('stageBox').classList.remove('hidden');
+          el('terminalDrawer').classList.remove('full');
+          if (!hasWebCodecs) {
+            setOverlay(
+              true,
+              '当前非安全上下文不支持 WebCodecs 画面解码',
+              '请使用 HTTPS 或 http://localhost 访问以观看 H.264 实时画面。' +
+              (readOnly ? '' : ' 您仍可点击右上角“轻量终端”进行命令行运维。'),
+              !guestShareToken
+            );
+          } else {
+            setOverlay(true, '正在等待首帧关键帧…', '安全通道已建立，正在同步远端桌面画面', false);
+          }
+        }
+
+        consumeBinaryStream(activeSession);
+      }
+
+      function ensureVideoDecoder(sess, keyframeBytes) {
+        if (!hasWebCodecs) return null;
+        const codec = detectAvcCodecFromAnnexB(keyframeBytes);
+        if (sess.decoder && sess.decoder.state !== 'closed' && sess.decoderCodec === codec) {
+          return sess.decoder;
+        }
+        if (sess.decoder && sess.decoder.state !== 'closed') {
+          try { sess.decoder.close(); } catch (_) {}
+        }
+        const dec = new VideoDecoder({
+          output: (frame) => {
+            try {
+              if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+                canvas.width = frame.displayWidth;
+                canvas.height = frame.displayHeight;
+                sess.width = frame.displayWidth;
+                sess.height = frame.displayHeight;
+              }
+              ctx2d.drawImage(frame, 0, 0, canvas.width, canvas.height);
+              sess.fpsCount += 1;
+              setOverlay(false);
+            } finally {
+              frame.close();
+            }
+          },
+          error: () => {
+            sess.waitingKeyframe = true;
+            if (!sess.readOnly) {
+              sendAction({ type: 'keyframe' });
+            }
+          }
+        });
+        try {
+          dec.configure({
+            codec,
+            optimizeForLatency: true,
+            hardwareAcceleration: 'prefer-hardware'
+          });
+        } catch (_) {
+          dec.configure({ codec: 'avc1.42e01f', optimizeForLatency: true });
+        }
+        sess.decoder = dec;
+        sess.decoderCodec = codec;
+        return dec;
+      }
+
+      async function consumeBinaryStream(sess) {
+        try {
+          const resp = await fetch('/api/v1/web/sessions/' + encodeURIComponent(sess.id) + '/stream', {
+            headers: { 'Authorization': 'Bearer ' + sess.secret },
+            signal: sess.abortCtrl.signal
+          });
+          if (!resp.ok || !resp.body) {
+            endSessionLocal('视频流连接已拒绝或已失效 (' + resp.status + ')');
+            return;
+          }
+          const reader = resp.body.getReader();
+          let buf = new Uint8Array(0);
+          const utf8Dec = new TextDecoder('utf-8');
+
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (!value || value.byteLength === 0) continue;
+
+            if (buf.byteLength === 0) {
+              buf = value;
+            } else {
+              const merged = new Uint8Array(buf.byteLength + value.byteLength);
+              merged.set(buf, 0);
+              merged.set(value, buf.byteLength);
+              buf = merged;
+            }
+
+            let offset = 0;
+            const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+            while (buf.byteLength - offset >= 10) {
+              const kind = buf[offset];
+              const flags = buf[offset + 1];
+              const tsMs = view.getUint32(offset + 2, true);
+              const payloadLen = view.getUint32(offset + 6, true);
+              if (payloadLen > 16 * 1024 * 1024) {
+                endSessionLocal('收到超大异常帧，已安全断开');
+                return;
+              }
+              if (buf.byteLength - offset < 10 + payloadLen) {
+                break;
+              }
+              const payload = buf.subarray(offset + 10, offset + 10 + payloadLen);
+              offset += 10 + payloadLen;
+              handleStreamFrame(sess, kind, flags, tsMs, payload, utf8Dec);
+            }
+            if (offset > 0) {
+              buf = offset === buf.byteLength ? new Uint8Array(0) : buf.slice(offset);
+            }
+          }
+          if (activeSession === sess) {
+            endSessionLocal(sess.isShare ? '演示已结束或已被主持人撤回' : '远程会话连接已结束');
+          }
+        } catch (err) {
+          if (sess.abortCtrl.signal.aborted) return;
+          if (activeSession === sess) {
+            endSessionLocal('实时流已断开：' + (err.message || '网络中断'));
+          }
+        }
+      }
+
+      function handleStreamFrame(sess, kind, flags, tsMs, payload, utf8Dec) {
+        if (kind === KIND_VIDEO) {
+          if (!hasWebCodecs) return;
+          const isKey = (flags & 1) !== 0;
+          if (isKey) {
+            const dec = ensureVideoDecoder(sess, payload);
+            if (!dec) return;
+            sess.waitingKeyframe = false;
+          } else if (sess.waitingKeyframe || !sess.decoder || sess.decoder.state !== 'configured') {
+            return;
+          }
+          try {
+            const chunk = new EncodedVideoChunk({
+              type: isKey ? 'key' : 'delta',
+              timestamp: tsMs * 1000,
+              data: payload
+            });
+            sess.decoder.decode(chunk);
+          } catch (_) {
+            sess.waitingKeyframe = true;
+          }
+        } else if (kind === KIND_CURSOR) {
+          const css = utf8Dec.decode(payload).trim() || 'default';
+          canvas.style.cursor = css;
+        } else if (kind === KIND_META) {
+          try {
+            const meta = JSON.parse(utf8Dec.decode(payload));
+            if (meta.type === 'welcome' || meta.type === 'resolution') {
+              if (meta.width > 0 && meta.height > 0) {
+                sess.width = meta.width;
+                sess.height = meta.height;
+                updateTelemetryText();
+              }
+              if (Array.isArray(meta.displays)) {
+                renderDisplayOptions(sess, meta.displays);
+              }
+            } else if (meta.type === 'displays' && Array.isArray(meta.displays)) {
+              renderDisplayOptions(sess, meta.displays);
+            } else if (meta.type === 'stats') {
+              sess.rttMs = meta.rttMs;
+              updateTelemetryText();
+            } else if (meta.type === 'closed') {
+              endSessionLocal(meta.reason || '远程会话已关闭');
+            }
+          } catch (_) {}
+        } else if (kind === KIND_TERMINAL) {
+          const outEl = el('termOutput');
+          if (flags === 0) {
+            outEl.textContent += utf8Dec.decode(payload);
+            if (outEl.textContent.length > 65536) {
+              outEl.textContent = outEl.textContent.slice(-65536);
+            }
+            outEl.scrollTop = outEl.scrollHeight;
+          } else {
+            try {
+              const ev = JSON.parse(utf8Dec.decode(payload));
+              if (ev.event === 'opened') {
+                el('termStatusText').textContent = '远程终端已就绪 (' + (ev.shell || 'shell') + ')';
+              } else if (ev.event === 'refused') {
+                el('termStatusText').textContent = '终端被拒绝：' + (ev.reason || '无权限');
+              } else if (ev.event === 'exited') {
+                el('termStatusText').textContent = '终端进程已退出 (code ' + ev.exitCode + ')';
+              }
+            } catch (_) {}
+          }
+        } else if (kind === KIND_PING) {
+          // Stream heartbeat ok
+        }
+      }
+
+      function renderDisplayOptions(sess, displays) {
+        const sel = el('displaySelect');
+        sel.replaceChildren();
+        if (sess.readOnly || displays.length <= 1) {
+          sel.classList.add('hidden');
+          return;
+        }
+        for (const d of displays) {
+          const opt = document.createElement('option');
+          opt.value = String(d.id);
+          opt.textContent = (d.name || ('屏幕 ' + (d.id + 1))) + ' (' + d.width + '×' + d.height + ')';
+          sel.appendChild(opt);
+        }
+        sel.classList.remove('hidden');
+      }
+
+      function sendAction(payload) {
+        if (!activeSession || activeSession.readOnly) return;
+        fetch('/api/v1/web/sessions/' + encodeURIComponent(activeSession.id) + '/action', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer ' + activeSession.secret
+          },
+          body: JSON.stringify(payload)
+        }).catch(() => {});
+      }
+
+      function endSessionLocal(reason) {
+        const wasShare = guestShareToken || (activeSession && activeSession.isShare);
+        cleanupActiveSession(true);
+        setOverlay(true, wasShare ? '实时分享已结束' : '远程会话已断开', reason || '', !wasShare);
+      }
+
+      function cleanupActiveSession(notifyServer) {
+        if (pendingMove) {
+          pendingMove = null;
+        }
+        if (moveRafId) {
+          cancelAnimationFrame(moveRafId);
+          moveRafId = 0;
+        }
+        if (!activeSession) return;
+        const s = activeSession;
+        activeSession = null;
+        s.abortCtrl.abort();
+        if (s.decoder && s.decoder.state !== 'closed') {
+          try { s.decoder.close(); } catch (_) {}
+        }
+        if (notifyServer) {
+          fetch('/api/v1/web/sessions/' + encodeURIComponent(s.id) + '/close', {
+            method: 'POST',
+            headers: { 'Authorization': 'Bearer ' + s.secret },
+            keepalive: true
+          }).catch(() => {});
+        }
+      }
+
+      function returnToPortal() {
+        cleanupActiveSession(true);
+        if (countdownTimer) {
+          clearInterval(countdownTimer);
+          countdownTimer = null;
+        }
+        el('workspaceView').classList.add('hidden');
+        el('portalView').classList.remove('hidden');
+        if (accountToken) fetchAccountDevices();
+      }
+
+      // FPS counter tick
+      setInterval(() => {
+        if (activeSession) {
+          activeSession.fps = activeSession.fpsCount;
+          activeSession.fpsCount = 0;
+          updateTelemetryText();
+        }
+      }, 1000);
+
+      // ---------------- Input & HUD Controls (rAF Mouse Coalescing) ----------------
+      function canvasNormCoords(ev) {
+        const rect = canvas.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return [0, 0];
+        const nx = Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width));
+        const ny = Math.min(1, Math.max(0, (ev.clientY - rect.top) / rect.height));
+        return [nx, ny];
+      }
+
+      function mapDomMouseButton(domBtn) {
+        if (domBtn === 0) return 1; // Left
+        if (domBtn === 2) return 2; // Right
+        if (domBtn === 1) return 3; // Middle
+        if (domBtn === 3) return 4;
+        if (domBtn === 4) return 5;
+        return 0;
+      }
+
+      canvas.addEventListener('pointermove', (ev) => {
+        if (!activeSession || activeSession.readOnly) return;
+        const [nx, ny] = canvasNormCoords(ev);
+        pendingMove = { type: 'mouse_move', nx, ny };
+        if (!moveRafId) {
+          moveRafId = requestAnimationFrame(() => {
+            moveRafId = 0;
+            if (pendingMove) {
+              const m = pendingMove;
+              pendingMove = null;
+              sendAction(m);
+            }
+          });
+        }
+      });
+
+      canvas.addEventListener('pointerdown', (ev) => {
+        if (!activeSession || activeSession.readOnly) return;
+        canvas.focus();
+        const button = mapDomMouseButton(ev.button);
+        if (!button) return;
+        ev.preventDefault();
+        const [nx, ny] = canvasNormCoords(ev);
+        sendAction({ type: 'mouse_button', button, down: true, nx, ny });
+      });
+
+      canvas.addEventListener('pointerup', (ev) => {
+        if (!activeSession || activeSession.readOnly) return;
+        const button = mapDomMouseButton(ev.button);
+        if (!button) return;
+        ev.preventDefault();
+        const [nx, ny] = canvasNormCoords(ev);
+        sendAction({ type: 'mouse_button', button, down: false, nx, ny });
+      });
+
+      canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
+
+      canvas.addEventListener('wheel', (ev) => {
+        if (!activeSession || activeSession.readOnly) return;
+        ev.preventDefault();
+        const [nx, ny] = canvasNormCoords(ev);
+        const dx = Math.round(-ev.deltaX);
+        const dy = Math.round(-ev.deltaY);
+        if (dx !== 0 || dy !== 0) {
+          sendAction({ type: 'wheel', dx, dy, nx, ny });
+        }
+      }, { passive: false });
+
+      canvas.addEventListener('keydown', (ev) => {
+        if (!activeSession || activeSession.readOnly) return;
+        const mapped = CODE_TO_SCAN[ev.code];
+        if (!mapped) return;
+        ev.preventDefault();
+        sendAction({ type: 'key', scancode: mapped[0], extended: mapped[1], down: true });
+      });
+
+      canvas.addEventListener('keyup', (ev) => {
+        if (!activeSession || activeSession.readOnly) return;
+        const mapped = CODE_TO_SCAN[ev.code];
+        if (!mapped) return;
+        ev.preventDefault();
+        sendAction({ type: 'key', scancode: mapped[0], extended: mapped[1], down: false });
+      });
+
+      window.addEventListener('blur', () => {
+        if (activeSession && !activeSession.readOnly) {
+          sendAction({ type: 'release_all' });
+        }
+      });
+
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden && activeSession && !activeSession.readOnly) {
+          sendAction({ type: 'release_all' });
+        }
+      });
+
+      el('qualitySelect').addEventListener('change', (ev) => {
+        sendAction({ type: 'quality', tier: ev.target.value });
+      });
+
+      el('displaySelect').addEventListener('change', (ev) => {
+        sendAction({ type: 'select_display', display_id: Number(ev.target.value) || 0 });
+      });
+
+      el('shortcutSelect').addEventListener('change', (ev) => {
+        const combo = ev.target.value;
+        ev.target.value = '';
+        if (combo) sendAction({ type: 'shortcut', combo });
+      });
+
+      el('btnSendTextPrompt').addEventListener('click', () => {
+        if (!activeSession || activeSession.readOnly) return;
+        const text = window.prompt('输入要直接发送到远端光标处的文字（支持中文/长文本）：', '');
+        if (text) sendAction({ type: 'text', text });
+      });
+
+      el('btnToggleTerminal').addEventListener('click', () => {
+        if (!activeSession || activeSession.readOnly) return;
+        const drawer = el('terminalDrawer');
+        const hidden = drawer.classList.toggle('hidden');
+        if (!hidden && !activeSession.termOpen) {
+          activeSession.termOpen = true;
+          sendAction({ type: 'terminal_open', cols: 120, rows: 32 });
+          el('termInput').focus();
+        }
+      });
+
+      el('termForm').addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        if (!activeSession || activeSession.readOnly) return;
+        const input = el('termInput');
+        const cmd = input.value;
+        input.value = '';
+        sendAction({ type: 'terminal_input', data: cmd + '\n' });
+      });
+
+      el('btnTermCtrlC').addEventListener('click', () => {
+        sendAction({ type: 'terminal_input', data: '\x03' });
+      });
+
+      el('btnTermClear').addEventListener('click', () => {
+        el('termOutput').textContent = '';
+      });
+
+      el('btnFullscreen').addEventListener('click', () => {
+        const target = el('workspaceView');
+        if (!document.fullscreenElement) {
+          target.requestFullscreen && target.requestFullscreen().catch(() => {});
+        } else {
+          document.exitFullscreen && document.exitFullscreen().catch(() => {});
+        }
+      });
+
+      el('btnDisconnect').addEventListener('click', () => {
+        if (guestShareToken) {
+          endSessionLocal('您已离开屏幕分享演示');
+        } else {
+          returnToPortal();
+        }
+      });
+
+      el('btnOverlayBack').addEventListener('click', returnToPortal);
+      window.addEventListener('beforeunload', () => cleanupActiveSession(true));
+
+      // Boot entrypoint
+      if (guestShareToken) {
+        bootstrapGuestShare(guestShareToken);
+      } else {
+        syncAccountUi();
+        if (accountToken) fetchAccountDevices();
+      }
+    })();
+  </script>
+</body>
+</html>

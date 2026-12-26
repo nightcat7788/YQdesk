@@ -52,6 +52,37 @@ pub const ACCOUNT_SESSION_TTL: std::time::Duration = std::time::Duration::from_s
 /// Maximum concurrent Argon2id verifications across the server.
 pub const MAX_CONCURRENT_ARGON2: usize = 8;
 
+/// Hard ceiling on tracked rate-limit buckets so spoofed or distributed IPv4 /
+/// IPv6 `/64` floods can never exhaust server memory.
+pub const MAX_RATE_LIMIT_ENTRIES: usize = 8_192;
+
+/// Normalized rate-limiting key:
+/// - IPv4 addresses (and IPv4-mapped IPv6 `::ffff:a.b.c.d`) map to `/32`
+/// - Native IPv6 addresses map to their high 64-bit `/64` subnet prefix
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RateLimitKey {
+    V4(std::net::Ipv4Addr),
+    V6Prefix64(u64),
+}
+
+impl RateLimitKey {
+    pub fn from_ip(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(v4) => Self::V4(v4),
+            IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    Self::V4(mapped)
+                } else {
+                    let o = v6.octets();
+                    let prefix =
+                        u64::from_be_bytes([o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]]);
+                    Self::V6Prefix64(prefix)
+                }
+            }
+        }
+    }
+}
+
 /// Generates a 32-byte random session token encoded as URL-safe base64 and
 /// returns `(plaintext_token, sha256_hash)`. Only `sha256_hash` is persisted.
 pub fn generate_session_token() -> Result<(String, [u8; 32]), getrandom::Error> {
@@ -196,12 +227,12 @@ struct SourceWindow {
     start: Instant,
 }
 
-/// RAII reservation for one in-flight registration-code check from a source IP.
-/// Dropping it without calling [`Self::succeed`] or [`Self::fail`] releases the
-/// in-flight slot without recording a failure.
+/// RAII reservation for one in-flight registration-code check from a normalized
+/// source key. Dropping it without calling [`Self::succeed`] or [`Self::fail`]
+/// releases the in-flight slot without recording a failure.
 pub struct WrongCodeAttempt {
     limiter: Arc<WrongCodeLimiter>,
-    source: IpAddr,
+    source: RateLimitKey,
     now: Instant,
     completed: bool,
 }
@@ -228,23 +259,40 @@ impl Drop for WrongCodeAttempt {
     }
 }
 
-/// Wrong registration codes per source IP, counted in memory: after
+/// Wrong registration codes / credentials per normalized source (IPv4 `/32`,
+/// IPv6 `/64`), counted in memory with a hard `<= 8,192` table cap: after
 /// [`WRONG_CODE_MAX_FAILURES`] failures (including in-flight attempts) inside
 /// [`WRONG_CODE_WINDOW`] the source is locked for the rest of that window (and
-/// the Argon2id check is skipped, so locking costs nothing). Deliberately not
-/// persisted — the plan keeps the server-side count in memory.
+/// the Argon2id check is skipped, so locking costs nothing).
 pub struct WrongCodeLimiter {
-    entries: Mutex<HashMap<IpAddr, SourceWindow>>,
+    max_entries: usize,
+    entries: Mutex<HashMap<RateLimitKey, SourceWindow>>,
 }
 
 impl WrongCodeLimiter {
     pub fn new() -> Self {
+        Self::with_max_entries(MAX_RATE_LIMIT_ENTRIES)
+    }
+
+    pub fn with_max_entries(max_entries: usize) -> Self {
         Self {
+            max_entries: max_entries.max(1),
             entries: Mutex::new(HashMap::new()),
         }
     }
 
-    fn prune_expired(entries: &mut HashMap<IpAddr, SourceWindow>, now: Instant) {
+    pub fn len(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn prune_expired(entries: &mut HashMap<RateLimitKey, SourceWindow>, now: Instant) {
         entries.retain(|_, w| {
             if now.duration_since(w.start) < WRONG_CODE_WINDOW {
                 true
@@ -258,12 +306,35 @@ impl WrongCodeLimiter {
         });
     }
 
+    fn ensure_capacity_for(
+        entries: &mut HashMap<RateLimitKey, SourceWindow>,
+        incoming: RateLimitKey,
+        max_entries: usize,
+    ) {
+        if entries.contains_key(&incoming) {
+            return;
+        }
+        while entries.len() >= max_entries {
+            let victim = entries
+                .iter()
+                .filter(|(_, w)| w.in_flight == 0)
+                .min_by_key(|(_, w)| w.start)
+                .or_else(|| entries.iter().min_by_key(|(_, w)| w.start))
+                .map(|(&k, _)| k);
+            let Some(victim) = victim else {
+                break;
+            };
+            entries.remove(&victim);
+        }
+    }
+
     /// `true` while the source may present a code. Expired windows are
     /// pruned on the way in, so the table stays bounded.
     pub fn allows(&self, source: IpAddr, now: Instant) -> bool {
+        let key = RateLimitKey::from_ip(source);
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         Self::prune_expired(&mut entries, now);
-        match entries.get(&source) {
+        match entries.get(&key) {
             Some(w) => w.failures.saturating_add(w.in_flight) < WRONG_CODE_MAX_FAILURES,
             None => true,
         }
@@ -271,12 +342,14 @@ impl WrongCodeLimiter {
 
     /// Reserves one in-flight verification slot for `source` if
     /// `failures + in_flight < WRONG_CODE_MAX_FAILURES`. Prevents a concurrent
-    /// burst of requests from one IP from all passing the gate before any
-    /// Argon2id check finishes.
+    /// burst of requests from one IP / IPv6 `/64` from all passing the gate
+    /// before any Argon2id check finishes.
     pub fn try_begin(self: &Arc<Self>, source: IpAddr, now: Instant) -> Option<WrongCodeAttempt> {
+        let key = RateLimitKey::from_ip(source);
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         Self::prune_expired(&mut entries, now);
-        let entry = entries.entry(source).or_insert(SourceWindow {
+        Self::ensure_capacity_for(&mut entries, key, self.max_entries);
+        let entry = entries.entry(key).or_insert(SourceWindow {
             failures: 0,
             in_flight: 0,
             start: now,
@@ -287,7 +360,7 @@ impl WrongCodeLimiter {
         entry.in_flight += 1;
         Some(WrongCodeAttempt {
             limiter: Arc::clone(self),
-            source,
+            source: key,
             now,
             completed: false,
         })
@@ -296,9 +369,11 @@ impl WrongCodeLimiter {
     /// Records one wrong code for the source; a failure after the window has
     /// passed starts a fresh window.
     pub fn record_failure(&self, source: IpAddr, now: Instant) {
+        let key = RateLimitKey::from_ip(source);
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         Self::prune_expired(&mut entries, now);
-        let entry = entries.entry(source).or_insert(SourceWindow {
+        Self::ensure_capacity_for(&mut entries, key, self.max_entries);
+        let entry = entries.entry(key).or_insert(SourceWindow {
             failures: 0,
             in_flight: 0,
             start: now,
@@ -306,26 +381,92 @@ impl WrongCodeLimiter {
         entry.failures = entry.failures.saturating_add(1);
     }
 
-    fn finish_success(&self, source: IpAddr) {
+    fn finish_success(&self, key: RateLimitKey) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(w) = entries.get_mut(&source) {
+        if let Some(w) = entries.get_mut(&key) {
             w.in_flight = w.in_flight.saturating_sub(1);
             if w.failures == 0 && w.in_flight == 0 {
-                entries.remove(&source);
+                entries.remove(&key);
             }
         }
     }
 
-    fn finish_failure(&self, source: IpAddr, now: Instant) {
+    fn finish_failure(&self, key: RateLimitKey, now: Instant) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         Self::prune_expired(&mut entries, now);
-        let entry = entries.entry(source).or_insert(SourceWindow {
+        Self::ensure_capacity_for(&mut entries, key, self.max_entries);
+        let entry = entries.entry(key).or_insert(SourceWindow {
             failures: 0,
             in_flight: 0,
             start: now,
         });
         entry.in_flight = entry.in_flight.saturating_sub(1);
         entry.failures = entry.failures.saturating_add(1);
+    }
+}
+
+/// Bounded fixed-window request rate limiter keyed by [`RateLimitKey`]
+/// (IPv4 `/32`, IPv6 `/64`) with a hard entry cap (`<= 8,192`) to prevent
+/// enumeration brute-forcing and memory exhaustion.
+pub struct SourceRateLimiter {
+    max_requests: u32,
+    window: std::time::Duration,
+    max_entries: usize,
+    entries: Mutex<HashMap<RateLimitKey, (u32, Instant)>>,
+}
+
+impl SourceRateLimiter {
+    pub fn new(max_requests: u32, window: std::time::Duration) -> Self {
+        Self::with_max_entries(max_requests, window, MAX_RATE_LIMIT_ENTRIES)
+    }
+
+    pub fn with_max_entries(
+        max_requests: u32,
+        window: std::time::Duration,
+        max_entries: usize,
+    ) -> Self {
+        Self {
+            max_requests,
+            window,
+            max_entries: max_entries.max(1),
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Records one hit from `source` and returns `true` if within budget.
+    pub fn check_and_record(&self, source: IpAddr, now: Instant) -> bool {
+        let key = RateLimitKey::from_ip(source);
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.retain(|_, (_, start)| now.duration_since(*start) < self.window);
+        if !entries.contains_key(&key) {
+            while entries.len() >= self.max_entries {
+                let Some(oldest) = entries
+                    .iter()
+                    .min_by_key(|(_, (_, start))| *start)
+                    .map(|(&k, _)| k)
+                else {
+                    break;
+                };
+                entries.remove(&oldest);
+            }
+        }
+        let entry = entries.entry(key).or_insert((0, now));
+        if entry.0 >= self.max_requests {
+            return false;
+        }
+        entry.0 += 1;
+        true
     }
 }
 
@@ -769,5 +910,57 @@ mod tests {
         );
         assert!(verify_registration_code(&hash, "a-test-code"));
         assert!(!verify_registration_code(&hash, "another"));
+    }
+
+    #[test]
+    fn ipv6_slash64_and_ipv4_mapped_addresses_share_normalized_rate_limit_buckets() {
+        let limiter = WrongCodeLimiter::new();
+        let now = Instant::now();
+
+        let v6_a: IpAddr = "2001:db8:cafe:1234::1".parse().unwrap();
+        let v6_b: IpAddr = "2001:db8:cafe:1234:aaaa:bbbb:cccc:dddd".parse().unwrap();
+        let v6_other_subnet: IpAddr = "2001:db8:cafe:1235::1".parse().unwrap();
+
+        assert_eq!(RateLimitKey::from_ip(v6_a), RateLimitKey::from_ip(v6_b));
+        assert_ne!(
+            RateLimitKey::from_ip(v6_a),
+            RateLimitKey::from_ip(v6_other_subnet)
+        );
+
+        // Rotating /128 suffixes inside the same /64 still hits the 10-failure lock.
+        for i in 0..WRONG_CODE_MAX_FAILURES {
+            let rotated: IpAddr = format!("2001:db8:cafe:1234::{i:x}").parse().unwrap();
+            assert!(limiter.allows(rotated, now));
+            limiter.record_failure(rotated, now);
+        }
+        assert!(!limiter.allows(v6_b, now));
+        assert!(limiter.allows(v6_other_subnet, now));
+
+        // IPv4-mapped IPv6 `::ffff:203.0.113.5` collapses onto IPv4 `203.0.113.5`.
+        let v4: IpAddr = "203.0.113.5".parse().unwrap();
+        let mapped: IpAddr = "::ffff:203.0.113.5".parse().unwrap();
+        assert_eq!(RateLimitKey::from_ip(v4), RateLimitKey::from_ip(mapped));
+    }
+
+    #[test]
+    fn rate_limiters_enforce_bounded_table_capacity_eviction() {
+        let wrong = WrongCodeLimiter::with_max_entries(16);
+        let lookup = SourceRateLimiter::with_max_entries(3, Duration::from_secs(60), 16);
+        let t0 = Instant::now();
+
+        for i in 0..64u16 {
+            let ip: IpAddr = format!("2001:db8:1:{i:x}::1").parse().unwrap();
+            let t = t0 + Duration::from_millis(u64::from(i));
+            wrong.record_failure(ip, t);
+            assert!(lookup.check_and_record(ip, t));
+            assert!(wrong.len() <= 16);
+            assert!(lookup.len() <= 16);
+        }
+        // Newest /64 remains tracked and hits the 3-req limit on the 4th hit.
+        let newest: IpAddr = "2001:db8:1:3f::99".parse().unwrap();
+        let t_now = t0 + Duration::from_millis(100);
+        assert!(lookup.check_and_record(newest, t_now));
+        assert!(lookup.check_and_record(newest, t_now));
+        assert!(!lookup.check_and_record(newest, t_now));
     }
 }

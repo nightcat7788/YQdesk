@@ -21,9 +21,10 @@ use serde::de::DeserializeOwned;
 
 use super::proto::{
     ACCOUNT_TOKEN_HEADER, AccountAuthReply, AccountBindDeviceRequest, AccountDeviceMetaRequest,
-    AccountLoginRequest, AccountRegisterRequest, ChallengeReply, ChallengeRequest, DeviceRow,
-    DevicesReply, LookupReply, PublishRequest, REGISTRATION_CODE_HEADER, RegisterReply,
-    RegisterRequest, RelayReply, SignedHeaders, sign_headers,
+    AccountLoginRequest, AccountRegisterRequest, ChallengeReply, ChallengeRequest,
+    CreateShareReply, CreateShareRequest, DeviceRow, DevicesReply, LookupReply, PublishRequest,
+    REGISTRATION_CODE_HEADER, RegisterReply, RegisterRequest, RelayReply, RevokeShareRequest,
+    SignedHeaders, sign_headers,
 };
 use super::{API_PREFIX, Directory, DirectoryError};
 
@@ -625,6 +626,39 @@ impl Directory for HttpDirectory {
             let path = format!("{API_PREFIX}/account/devices/{short_id}/meta");
             self.post_json_headers(&path, &req, &[(ACCOUNT_TOKEN_HEADER, &token)])
                 .await
+        })
+    }
+
+    fn create_share(
+        &self,
+        secret: &SecretKey,
+        req: &CreateShareRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<CreateShareReply, DirectoryError>> + Send + '_>> {
+        let secret = secret.clone();
+        let req = req.clone();
+        Box::pin(async move {
+            let path = format!("{API_PREFIX}/share");
+            let body = serde_json::to_vec(&req).map_err(|e| DirectoryError::Http(e.to_string()))?;
+            let response = self.send_signed(&secret, "POST", &path, body).await?;
+            response
+                .json::<CreateShareReply>()
+                .await
+                .map_err(|e| DirectoryError::Decode(e.to_string()))
+        })
+    }
+
+    fn revoke_share(
+        &self,
+        secret: &SecretKey,
+        req: &RevokeShareRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<(), DirectoryError>> + Send + '_>> {
+        let secret = secret.clone();
+        let req = req.clone();
+        Box::pin(async move {
+            let path = format!("{API_PREFIX}/share/revoke");
+            let body = serde_json::to_vec(&req).map_err(|e| DirectoryError::Http(e.to_string()))?;
+            self.send_signed(&secret, "POST", &path, body).await?;
+            Ok(())
         })
     }
 }

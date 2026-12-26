@@ -115,6 +115,7 @@ impl FrameSet {
     ) -> Deposit {
         if !shard.is_valid()
             || !shard.matches_frame(&frame)
+            || frame.validate_video_bounds().is_err()
             || u64::from(frame.payload_len) > MAX_PAYLOAD_LEN as u64
             || shard.total_shards() > MAX_TOTAL_SHARDS
             || index >= shard.total_shards()
@@ -391,6 +392,10 @@ pub(crate) async fn assembly_task(
             Ok(Some(stream)) => stream,
             Ok(None) | Err(_) => return,
         };
+        if stream.frame.validate_video_bounds().is_err() {
+            let _ = stream.recv.stop(0u32.into());
+            continue;
+        }
         if !codec_matches(expected_codec, stream.frame.codec) {
             debug!(
                 seq = stream.frame.seq,

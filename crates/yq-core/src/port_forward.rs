@@ -142,8 +142,14 @@ async fn write_error_reply(send: &mut SendStream, msg: &str) {
     let _ = send.finish();
 }
 
+/// Denial reason returned when a controlled host refuses a non-loopback target
+/// under the default security policy.
+pub const NON_LOOPBACK_DENIED_MSG: &str =
+    "port forwarding denied: non-loopback target blocked by security policy";
+
 /// Runs the controlled-side port-forwarding accept loop until `stop` becomes
-/// `true` or the session closes.
+/// `true` or the session closes, enforcing the default loopback-only target
+/// policy.
 ///
 /// Each accepted bi-stream immediately spawns its own Tokio task so a stalled
 /// or unknown bi-stream never blocks `accept_bi()` for subsequent tunnels.
@@ -151,16 +157,56 @@ pub async fn run_controlled_port_forward(
     session: Arc<ControlledSession>,
     stop: watch::Receiver<bool>,
 ) {
-    run_controlled_port_forward_within(session, stop, HEADER_READ_TIMEOUT, TCP_CONNECT_TIMEOUT)
-        .await;
+    run_controlled_port_forward_with_policy(session, stop, false).await;
 }
 
-/// Injectable-timeout variant of [`run_controlled_port_forward`] for tests.
+/// Policy-configurable variant of [`run_controlled_port_forward`].
+///
+/// When `allow_non_loopback` is `false` (the default), `host` is resolved via
+/// `tokio::net::lookup_host` and **every** resolved `SocketAddr` must satisfy
+/// `addr.ip().is_loopback()` (and the resolved list must be non-empty) before
+/// connecting directly to those resolved addresses (preventing LAN scanning,
+/// cloud-metadata `169.254.169.254` SSRF, and DNS-rebinding TOCTOU).
+pub async fn run_controlled_port_forward_with_policy(
+    session: Arc<ControlledSession>,
+    stop: watch::Receiver<bool>,
+    allow_non_loopback: bool,
+) {
+    run_controlled_port_forward_within_with_policy(
+        session,
+        stop,
+        HEADER_READ_TIMEOUT,
+        TCP_CONNECT_TIMEOUT,
+        allow_non_loopback,
+    )
+    .await;
+}
+
+/// Injectable-timeout variant of [`run_controlled_port_forward`] for tests
+/// (enforces the default loopback-only policy).
 pub async fn run_controlled_port_forward_within(
+    session: Arc<ControlledSession>,
+    stop: watch::Receiver<bool>,
+    header_timeout: Duration,
+    connect_timeout: Duration,
+) {
+    run_controlled_port_forward_within_with_policy(
+        session,
+        stop,
+        header_timeout,
+        connect_timeout,
+        false,
+    )
+    .await;
+}
+
+/// Injectable-timeout and policy variant of [`run_controlled_port_forward`].
+pub async fn run_controlled_port_forward_within_with_policy(
     session: Arc<ControlledSession>,
     mut stop: watch::Receiver<bool>,
     header_timeout: Duration,
     connect_timeout: Duration,
+    allow_non_loopback: bool,
 ) {
     let slots = Arc::new(Semaphore::new(MAX_PORT_FORWARD_CONNS));
     loop {
@@ -176,27 +222,33 @@ pub async fn run_controlled_port_forward_within(
         };
         let session = Arc::clone(&session);
         let slots = Arc::clone(&slots);
+        let conn_stop = stop.clone();
         tokio::spawn(async move {
             handle_controlled_bi_stream(
                 session,
                 slots,
                 send,
                 recv,
+                conn_stop,
                 header_timeout,
                 connect_timeout,
+                allow_non_loopback,
             )
             .await;
         });
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_controlled_bi_stream(
     session: Arc<ControlledSession>,
     slots: Arc<Semaphore>,
     mut send: SendStream,
     mut recv: RecvStream,
+    mut stop_rx: watch::Receiver<bool>,
     header_timeout: Duration,
     connect_timeout: Duration,
+    allow_non_loopback: bool,
 ) {
     let mut prefix = [0u8; 5];
     match tokio::time::timeout(header_timeout, recv.read_exact(&mut prefix)).await {
@@ -272,26 +324,69 @@ async fn handle_controlled_bi_stream(
         return;
     };
 
-    let target = (host, remote_port);
-    let mut tcp = match tokio::time::timeout(connect_timeout, TcpStream::connect(target)).await {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(err)) => {
-            write_error_reply(&mut send, &format!("tcp connect failed: {err}")).await;
-            return;
-        }
-        Err(_) => {
-            write_error_reply(&mut send, "tcp connect timed out").await;
-            return;
-        }
-    };
+    let deadline = tokio::time::Instant::now() + connect_timeout;
+    let resolved: Vec<std::net::SocketAddr> =
+        match tokio::time::timeout_at(deadline, tokio::net::lookup_host((host, remote_port))).await
+        {
+            Ok(Ok(iter)) => iter.collect(),
+            Ok(Err(err)) => {
+                write_error_reply(&mut send, &format!("tcp connect failed: {err}")).await;
+                return;
+            }
+            Err(_) => {
+                write_error_reply(&mut send, "tcp connect timed out").await;
+                return;
+            }
+        };
+
+    if !allow_non_loopback
+        && (resolved.is_empty() || !resolved.iter().all(|a| a.ip().is_loopback()))
+    {
+        session.record_refused();
+        write_error_reply(&mut send, NON_LOOPBACK_DENIED_MSG).await;
+        return;
+    }
+    if resolved.is_empty() {
+        write_error_reply(&mut send, "tcp connect failed: no target address resolved").await;
+        return;
+    }
+    if *stop_rx.borrow() {
+        let _ = send.finish();
+        return;
+    }
+
+    // Connect directly to the already-validated SocketAddrs so DNS rebinding
+    // cannot swap in a non-loopback address between validation and connect.
+    let mut tcp =
+        match tokio::time::timeout_at(deadline, TcpStream::connect(resolved.as_slice())).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(err)) => {
+                write_error_reply(&mut send, &format!("tcp connect failed: {err}")).await;
+                return;
+            }
+            Err(_) => {
+                write_error_reply(&mut send, "tcp connect timed out").await;
+                return;
+            }
+        };
 
     if send.write_all(&[0u8]).await.is_err() {
         return;
     }
 
     let mut quic_bi = QuicBiStream::new(recv, send);
-    if let Err(err) = tokio::io::copy_bidirectional(&mut tcp, &mut quic_bi).await {
-        debug!(error = %err, host, remote_port, "port-forward tunnel ended");
+    tokio::select! {
+        _ = stop_rx.changed() => {
+            debug!(host, remote_port, "port-forward tunnel terminated on stop signal");
+        }
+        _ = session.wait_closed() => {
+            debug!(host, remote_port, "port-forward tunnel terminated on session close");
+        }
+        res = tokio::io::copy_bidirectional(&mut tcp, &mut quic_bi) => {
+            if let Err(err) = res {
+                debug!(error = %err, host, remote_port, "port-forward tunnel ended");
+            }
+        }
     }
 }
 

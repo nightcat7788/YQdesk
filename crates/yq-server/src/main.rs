@@ -42,6 +42,10 @@ struct Cli {
     /// limiting when running behind a reverse proxy.
     #[arg(long)]
     trust_proxy: bool,
+    /// Restrict the embedded relay so only registered devices and active local
+    /// Web Portal gateway endpoints may connect.
+    #[arg(long)]
+    restrict_relay: bool,
 }
 
 #[tokio::main]
@@ -57,6 +61,7 @@ async fn main() {
             http_bind: cli.relay_http,
             quic_bind: cli.relay_quic,
             public_host: cli.public_host,
+            restrict_relay: cli.restrict_relay,
         })
     };
     let (server, first_run_code) = match run_api(ServerOpts {

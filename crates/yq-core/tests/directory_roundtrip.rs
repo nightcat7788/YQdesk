@@ -140,3 +140,69 @@ fn register_signed_headers_verify_over_the_challenge_bytes() {
         Err(VerifyError::Signature(_))
     ));
 }
+
+#[tokio::test]
+async fn create_and_revoke_share_round_trips_and_redacts_temp_code() {
+    use yq_core::directory::{CreateShareRequest, RevokeShareRequest};
+
+    let dir = FakeDirectory::new();
+    let owner = SecretKey::generate();
+    let stranger = SecretKey::generate();
+
+    let req = CreateShareRequest {
+        ttl_secs: 900,
+        temp_code: "SECRET88".into(),
+        device_name: "Demo-PC".into(),
+    };
+    let dbg_str = format!("{req:?}");
+    assert!(
+        !dbg_str.contains("SECRET88"),
+        "CreateShareRequest Debug must redact temp_code: {dbg_str}"
+    );
+
+    // Unregistered device -> 401.
+    assert!(matches!(
+        dir.create_share(&owner, &req).await,
+        Err(DirectoryError::Status(401))
+    ));
+
+    registered_short_id(&dir, &owner).await;
+    registered_short_id(&dir, &stranger).await;
+
+    let reply = dir.create_share(&owner, &req).await.unwrap();
+    assert!(!reply.share_id.is_empty());
+    assert!(!reply.share_token.is_empty());
+    assert_eq!(reply.share_path, format!("/s/{}", reply.share_token));
+
+    // Stranger cannot revoke owner's share -> 404.
+    assert!(matches!(
+        dir.revoke_share(
+            &stranger,
+            &RevokeShareRequest {
+                share_id: reply.share_id.clone(),
+            },
+        )
+        .await,
+        Err(DirectoryError::Status(404))
+    ));
+
+    // Owner revokes successfully; second revoke -> 404.
+    dir.revoke_share(
+        &owner,
+        &RevokeShareRequest {
+            share_id: reply.share_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        dir.revoke_share(
+            &owner,
+            &RevokeShareRequest {
+                share_id: reply.share_id,
+            },
+        )
+        .await,
+        Err(DirectoryError::Status(404))
+    ));
+}

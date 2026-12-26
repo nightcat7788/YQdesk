@@ -567,3 +567,141 @@ fn account_c_abi_end_to_end_bind_rename_wol_sync_security_and_logout() {
     unsafe { yq_ffi_shutdown() };
     rt.block_on(server.shutdown());
 }
+
+#[test]
+fn share_create_and_share_revoke_c_abi_end_to_end() {
+    use std::time::{Duration, Instant};
+    use yq_server::{ServerOpts, run_api};
+
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let srv_dir = tempfile::tempdir().unwrap();
+    let (server, base) = rt.block_on(async {
+        let (srv, _) = run_api(ServerOpts {
+            http_bind: "127.0.0.1:0".parse().unwrap(),
+            db_path: srv_dir.path().join("yq.sqlite"),
+            registration_code: Some("ffi-share-reg".into()),
+            relay: None,
+            trust_proxy: false,
+        })
+        .await
+        .expect("start yq-server");
+        let base = format!("http://{}", srv.http_addr);
+        (srv, base)
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_c = CString::new(tmp.path().to_str().unwrap()).unwrap();
+    unsafe {
+        yq_ffi_shutdown();
+        assert_eq!(yq_ffi_init(dir_c.as_ptr()), 0);
+    }
+
+    // 1. Without configured `serverUrl`, `share_create` fails cleanly with exact guidance.
+    let no_srv = dispatch(&json!({ "op": "share_create", "ttlSecs": 900 }));
+    assert_eq!(no_srv["ok"], false);
+    assert_eq!(no_srv["message"], "请先在设置 › 网络配置目录服务器地址");
+    let st_err = get_state();
+    assert_eq!(st_err["share"]["active"], false);
+    assert_eq!(st_err["share"]["statusKind"], "error");
+    assert_eq!(
+        st_err["share"]["statusMessage"],
+        "请先在设置 › 网络配置目录服务器地址"
+    );
+
+    // 2. Configure network, verify `allowRemote == false` rejects share creation.
+    assert_eq!(
+        dispatch(&json!({
+            "op": "save_network",
+            "serverUrl": base,
+            "registrationCode": "ffi-share-reg"
+        }))["ok"],
+        true
+    );
+    assert_eq!(
+        dispatch(&json!({ "op": "toggle_allow_remote", "enabled": false }))["ok"],
+        true
+    );
+    assert_eq!(
+        dispatch(&json!({ "op": "share_create", "ttlSecs": 900 }))["ok"],
+        false
+    );
+    assert_eq!(
+        dispatch(&json!({ "op": "toggle_allow_remote", "enabled": true }))["ok"],
+        true
+    );
+
+    // 3. Create 15-minute share link and poll until active.
+    let create_resp = dispatch(&json!({ "op": "share_create", "ttlSecs": 900 }));
+    assert_eq!(create_resp["ok"], true);
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut share_url = String::new();
+    while Instant::now() < deadline {
+        let s = get_state();
+        if s["share"]["active"] == true {
+            share_url = s["share"]["shareUrl"].as_str().unwrap_or("").to_owned();
+            assert!(!s["share"]["shareId"].as_str().unwrap_or("").is_empty());
+            assert!(s["share"]["expiresUnixMs"].as_u64().unwrap_or(0) > 0);
+            assert_eq!(s["share"]["statusKind"], "ok");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        share_url.starts_with(&format!("{base}/s/")),
+        "expected shareUrl under {base}/s/, got {share_url:?}"
+    );
+    let token = share_url
+        .strip_prefix(&format!("{base}/s/"))
+        .expect("share token suffix")
+        .to_owned();
+
+    async fn http_get_status(addr: std::net::SocketAddr, path: &str) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 256];
+        let n = sock.read(&mut buf).await.unwrap();
+        let head = std::str::from_utf8(&buf[..n]).unwrap_or("");
+        head.lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0)
+    }
+
+    // Verify the share exists on the server.
+    let srv_addr = server.http_addr;
+    let share_info_path = format!("/api/v1/share/{token}");
+    let info_status = rt.block_on(http_get_status(srv_addr, &share_info_path));
+    assert_eq!(info_status, 200);
+
+    // 4. Revoke share via `{"op": "share_revoke"}` -> immediate local clear + server 404.
+    let rev_resp = dispatch(&json!({ "op": "share_revoke" }));
+    assert_eq!(rev_resp["ok"], true);
+    let after_local = get_state();
+    assert_eq!(after_local["share"]["active"], false);
+    assert_eq!(after_local["share"]["shareUrl"], "");
+    assert_eq!(after_local["share"]["shareId"], "");
+
+    let rev_deadline = Instant::now() + Duration::from_secs(5);
+    let mut server_gone = false;
+    while Instant::now() < rev_deadline {
+        let code = rt.block_on(http_get_status(srv_addr, &share_info_path));
+        if code == 404 {
+            server_gone = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(server_gone, "share_revoke did not revoke share on server");
+
+    unsafe { yq_ffi_shutdown() };
+    rt.block_on(server.shutdown());
+}

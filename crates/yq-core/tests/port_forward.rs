@@ -9,8 +9,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use yq_core::port_forward::{
-    PortForwardError, PortForwardRule, open_port_forward_tunnel, run_controlled_port_forward,
-    run_controlled_port_forward_within, start_port_forward_listener,
+    NON_LOOPBACK_DENIED_MSG, PortForwardError, PortForwardRule, open_port_forward_tunnel,
+    run_controlled_port_forward, run_controlled_port_forward_within, start_port_forward_listener,
 };
 use yq_core::protocol::{
     Codec, DisplayInfo, FEATURE_PORT_FORWARD, PROTOCOL_VERSION, StreamKind, our_features,
@@ -241,4 +241,83 @@ async fn stalled_bi_stream_does_not_block_subsequent_tunnels() {
     let _ = stop_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), pf_server).await;
     echo_task.abort();
+}
+
+#[tokio::test]
+async fn non_loopback_targets_are_rejected_by_default_security_policy() {
+    let (controlled, controller) = establish_session(permission::CONTROL, our_features()).await;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let pf_server = tokio::spawn(run_controlled_port_forward(
+        Arc::clone(&controlled),
+        stop_rx,
+    ));
+
+    for target_host in [
+        "192.0.2.1",
+        "169.254.169.254",
+        "10.0.0.1",
+        "2001:db8::1",
+        "::ffff:169.254.169.254",
+    ] {
+        let err = open_port_forward_tunnel(&controller, target_host, 80)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("non-loopback target {target_host} must be rejected"));
+        match err {
+            PortForwardError::RemoteRejected(msg) => {
+                assert_eq!(msg, NON_LOOPBACK_DENIED_MSG, "host={target_host}");
+            }
+            other => panic!("expected RemoteRejected for {target_host}, got {other:?}"),
+        }
+    }
+    assert!(controlled.refused_streams() >= 5);
+
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), pf_server).await;
+}
+
+#[tokio::test]
+async fn stop_signal_immediately_terminates_active_in_flight_tunnels() {
+    let (controlled, controller) = establish_session(permission::CONTROL, our_features()).await;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let target_port = listener.local_addr().unwrap().port();
+    let (eof_tx, eof_rx) = tokio::sync::oneshot::channel::<usize>();
+    let target_server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut first = [0u8; 4];
+        sock.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"ping");
+        sock.write_all(b"pong").await.unwrap();
+        // Hold connection open waiting for controlled-side tunnel teardown EOF.
+        let mut rest = [0u8; 16];
+        let n = sock.read(&mut rest).await.unwrap_or(0);
+        let _ = eof_tx.send(n);
+    });
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let pf_server = tokio::spawn(run_controlled_port_forward(
+        Arc::clone(&controlled),
+        stop_rx,
+    ));
+
+    let mut tunnel = open_port_forward_tunnel(&controller, "127.0.0.1", target_port)
+        .await
+        .unwrap();
+    tunnel.write_all(b"ping").await.unwrap();
+    let mut reply = [0u8; 4];
+    tunnel.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"pong");
+
+    // Signal stop while `tunnel` is still held open on the controller side:
+    // the controlled-side `copy_bidirectional` MUST abort immediately and drop its TcpStream.
+    stop_tx.send(true).unwrap();
+    let eof_bytes = tokio::time::timeout(Duration::from_secs(1), eof_rx)
+        .await
+        .expect("in-flight TCP socket must close promptly when stop fires")
+        .unwrap();
+    assert_eq!(eof_bytes, 0);
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), pf_server).await;
+    let _ = target_server.await;
 }

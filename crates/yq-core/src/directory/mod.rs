@@ -16,10 +16,10 @@ pub use fake::FakeDirectory;
 pub use http::HttpDirectory;
 pub use proto::{
     ACCOUNT_TOKEN_HEADER, AccountAuthReply, AccountBindDeviceRequest, AccountDeviceMetaRequest,
-    AccountLoginRequest, AccountRegisterRequest, ChallengeReply, ChallengeRequest, DeviceRow,
-    DevicesReply, LookupReply, NonceCache, PublishRequest, REGISTRATION_CODE_HEADER, RegisterReply,
-    RegisterRequest, RelayReply, SignedHeaders, VerifyError, sign_headers, signature_input,
-    verify_headers,
+    AccountLoginRequest, AccountRegisterRequest, ChallengeReply, ChallengeRequest,
+    CreateShareReply, CreateShareRequest, DeviceRow, DevicesReply, LookupReply, NonceCache,
+    PublishRequest, REGISTRATION_CODE_HEADER, RegisterReply, RegisterRequest, RelayReply,
+    RevokeShareRequest, SignedHeaders, VerifyError, sign_headers, signature_input, verify_headers,
 };
 
 /// Every route sits under this prefix on the server.
@@ -138,6 +138,22 @@ pub trait Directory: Send + Sync {
         _short_id: &str,
         _req: &AccountDeviceMetaRequest,
     ) -> Pin<Box<dyn Future<Output = Result<DeviceRow, DirectoryError>> + Send + '_>> {
+        Box::pin(std::future::ready(Err(DirectoryError::Status(501))))
+    }
+
+    fn create_share(
+        &self,
+        _secret: &SecretKey,
+        _req: &CreateShareRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<CreateShareReply, DirectoryError>> + Send + '_>> {
+        Box::pin(std::future::ready(Err(DirectoryError::Status(501))))
+    }
+
+    fn revoke_share(
+        &self,
+        _secret: &SecretKey,
+        _req: &RevokeShareRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<(), DirectoryError>> + Send + '_>> {
         Box::pin(std::future::ready(Err(DirectoryError::Status(501))))
     }
 }

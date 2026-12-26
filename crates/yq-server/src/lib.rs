@@ -9,6 +9,8 @@ pub mod api;
 pub mod auth;
 pub mod db;
 pub mod relay;
+pub mod share_api;
+pub mod web_portal;
 
 pub use api::{RunningServer, ServerError, ServerOpts, run_api};
-pub use relay::{RelayHandle, RelayOpts, spawn_relay};
+pub use relay::{RelayAdmission, RelayHandle, RelayOpts, spawn_relay};

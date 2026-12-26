@@ -45,6 +45,7 @@ pub struct AppStateSnapshot {
     pub session: SessionSnapshot,
     pub service: ServiceSnapshot,
     pub vdd: VddSnapshot,
+    pub share: ShareLinkSnapshot,
     pub port_forwards: Vec<PortForwardRuleSnapshot>,
     pub keymap_presets: Vec<KeymapPresetSnapshot>,
     pub active_keymap_id: String,
@@ -202,6 +203,33 @@ impl Default for ServiceSnapshot {
             active_desktop: String::new(),
             console_session_id: 0,
             binary_found: false,
+            status_message: String::new(),
+            status_kind: "none".to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareLinkSnapshot {
+    pub active: bool,
+    pub busy: bool,
+    pub share_id: String,
+    pub share_url: String,
+    pub expires_unix_ms: u64,
+    pub status_message: String,
+    /// `"none" | "info" | "ok" | "error"`.
+    pub status_kind: String,
+}
+
+impl Default for ShareLinkSnapshot {
+    fn default() -> Self {
+        Self {
+            active: false,
+            busy: false,
+            share_id: String::new(),
+            share_url: String::new(),
+            expires_unix_ms: 0,
             status_message: String::new(),
             status_kind: "none".to_owned(),
         }
@@ -657,6 +685,7 @@ impl Default for AppStateSnapshot {
             session: SessionSnapshot::default(),
             service: ServiceSnapshot::default(),
             vdd: VddSnapshot::default(),
+            share: ShareLinkSnapshot::default(),
             port_forwards: Vec::new(),
             keymap_presets: Vec::new(),
             active_keymap_id: String::new(),

@@ -14,7 +14,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use iroh::{EndpointAddr, SecretKey};
 
 use super::proto::{
-    AccountAuthReply, AccountBindDeviceRequest, AccountDeviceMetaRequest, DeviceRow, LookupReply,
+    AccountAuthReply, AccountBindDeviceRequest, AccountDeviceMetaRequest, CreateShareReply,
+    CreateShareRequest, DeviceRow, LookupReply, RevokeShareRequest,
 };
 use super::{Directory, DirectoryError};
 
@@ -45,6 +46,16 @@ struct FakeAccount {
     password: String,
 }
 
+#[allow(dead_code)]
+struct FakeShare {
+    share_id: String,
+    share_token: String,
+    owner_public_key: String,
+    device_name: String,
+    temp_code: String,
+    expires_unix_ms: u64,
+}
+
 #[derive(Default)]
 struct FakeState {
     /// Keyed by the device's public key id string.
@@ -63,6 +74,9 @@ struct FakeState {
     next_session_seq: u64,
     /// Optional default account token attached to this handle.
     account_token: Option<String>,
+    /// Active time-limited read-only share entries keyed by `share_id`.
+    shares: HashMap<String, FakeShare>,
+    next_share_seq: u64,
 }
 
 /// Current wall-clock time in unix milliseconds.
@@ -477,6 +491,77 @@ impl FakeDirectory {
             .relay_url
             .clone())
     }
+
+    fn create_share_sync(
+        &self,
+        secret: &SecretKey,
+        req: &CreateShareRequest,
+    ) -> Result<CreateShareReply, DirectoryError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = secret.public().to_string();
+        let Some(dev) = state.devices.get(&key) else {
+            return Err(DirectoryError::Status(401));
+        };
+        if req.temp_code.trim().is_empty() || req.temp_code.len() > 128 {
+            return Err(DirectoryError::Status(400));
+        }
+        let ttl_secs = if req.ttl_secs == 0 {
+            900
+        } else {
+            req.ttl_secs.min(3_600)
+        };
+        let device_name = if req.device_name.trim().is_empty() {
+            dev.name.clone()
+        } else {
+            req.device_name.trim().to_string()
+        };
+        let now = unix_ms();
+        state.shares.retain(|_, s| s.expires_unix_ms > now);
+        state.next_share_seq += 1;
+        let seq = state.next_share_seq;
+        let share_id = format!("fake_share_id_{seq}");
+        let share_token = format!("fake_share_tok_{seq}");
+        let share_path = format!("/s/{share_token}");
+        let expires_unix_ms = now.saturating_add(u64::from(ttl_secs) * 1_000);
+        state.shares.insert(
+            share_id.clone(),
+            FakeShare {
+                share_id: share_id.clone(),
+                share_token: share_token.clone(),
+                owner_public_key: key,
+                device_name,
+                temp_code: req.temp_code.trim().to_string(),
+                expires_unix_ms,
+            },
+        );
+        Ok(CreateShareReply {
+            share_id,
+            share_token,
+            share_path,
+            expires_unix_ms,
+        })
+    }
+
+    fn revoke_share_sync(
+        &self,
+        secret: &SecretKey,
+        req: &RevokeShareRequest,
+    ) -> Result<(), DirectoryError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = secret.public().to_string();
+        if !state.devices.contains_key(&key) {
+            return Err(DirectoryError::Status(401));
+        }
+        let owned = state
+            .shares
+            .get(&req.share_id)
+            .is_some_and(|s| s.owner_public_key == key);
+        if !owned {
+            return Err(DirectoryError::Status(404));
+        }
+        state.shares.remove(&req.share_id);
+        Ok(())
+    }
 }
 
 impl Default for FakeDirectory {
@@ -598,5 +683,21 @@ impl Directory for FakeDirectory {
         Box::pin(std::future::ready(
             self.account_update_device_meta_sync(token, short_id, req),
         ))
+    }
+
+    fn create_share(
+        &self,
+        secret: &SecretKey,
+        req: &CreateShareRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<CreateShareReply, DirectoryError>> + Send + '_>> {
+        Box::pin(std::future::ready(self.create_share_sync(secret, req)))
+    }
+
+    fn revoke_share(
+        &self,
+        secret: &SecretKey,
+        req: &RevokeShareRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<(), DirectoryError>> + Send + '_>> {
+        Box::pin(std::future::ready(self.revoke_share_sync(secret, req)))
     }
 }

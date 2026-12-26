@@ -23,6 +23,7 @@ mod preset_host;
 mod runtime;
 pub mod service_host;
 pub mod service_ipc;
+mod share_host;
 mod state;
 mod terminal_host;
 mod vdisplay_host;
@@ -482,9 +483,16 @@ mod tests {
             "session",
             "service",
             "vdd",
+            "share",
         ] {
             assert!(state.get(key).is_some(), "missing top-level key {key}");
         }
+        assert_eq!(state["share"]["active"], false);
+        assert_eq!(state["share"]["busy"], false);
+        assert_eq!(state["share"]["shareId"], "");
+        assert_eq!(state["share"]["shareUrl"], "");
+        assert_eq!(state["share"]["expiresUnixMs"], 0);
+        assert_eq!(state["share"]["statusKind"], "none");
         for key in [
             "authCode",
             "authPrompt",

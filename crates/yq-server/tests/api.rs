@@ -359,6 +359,7 @@ async fn relay_url_is_handed_out_when_enabled() {
                 http_bind: Some("127.0.0.1:0".parse().expect("relay bind address")),
                 quic_bind: None,
                 public_host: Some("127.0.0.1".to_string()),
+                restrict_relay: false,
             }),
             trust_proxy: false,
         })
@@ -412,6 +413,7 @@ async fn a_quic_relay_without_tls_refuses_to_start() {
                 http_bind: Some("127.0.0.1:0".parse().expect("relay bind address")),
                 quic_bind: Some("127.0.0.1:0".parse().expect("quic bind address")),
                 public_host: Some("127.0.0.1".to_string()),
+                restrict_relay: false,
             }),
             trust_proxy: false,
         })
@@ -457,6 +459,7 @@ async fn without_a_public_host_the_address_follows_the_request_host() {
                 http_bind: Some("127.0.0.1:0".parse().expect("relay bind address")),
                 quic_bind: None,
                 public_host: None,
+                restrict_relay: false,
             }),
             trust_proxy: false,
         })
@@ -772,6 +775,7 @@ async fn relay_formats_bare_ipv6_host_with_brackets() {
                 http_bind: Some("127.0.0.1:0".parse().expect("relay bind address")),
                 quic_bind: None,
                 public_host: None,
+                restrict_relay: false,
             }),
             trust_proxy: false,
         })

@@ -31,6 +31,7 @@ use crate::service_host::{
     ServiceAction, ServiceCoordinator, is_status_fresh, program_data_root,
     query_scm_service_status, read_service_status,
 };
+use crate::share_host::ShareHost;
 use crate::state::{
     AppState, AppStateSnapshot, DispatchResponse, GeneratePasswordResponse, KeymapPresetSnapshot,
     SecuritySnapshot, ShareTextResponse, ShortcutMacroSnapshot, format_auth_summary,
@@ -51,6 +52,7 @@ struct FfiRuntime {
     controller: ControllerHost,
     service: Arc<ServiceCoordinator>,
     account: AccountHost,
+    share: ShareHost,
 }
 
 static GLOBAL_RUNTIME: Mutex<Option<Arc<FfiRuntime>>> = Mutex::new(None);
@@ -220,6 +222,13 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
         Arc::clone(&controlling_short_id),
         Arc::clone(&lan_cache),
     );
+    let share = ShareHost::new(
+        rt_handle.clone(),
+        data_dir.clone(),
+        node_key.key.clone(),
+        Arc::clone(&auth_state),
+        Arc::clone(&state),
+    );
     let controller = ControllerHost::new(
         rt_handle,
         data_dir.clone(),
@@ -239,6 +248,7 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
         controller,
         service,
         account,
+        share,
     }));
     Ok(())
 }
@@ -251,6 +261,7 @@ pub fn shutdown() {
     let Some(rt_arc) = taken else {
         return;
     };
+    rt_arc.share.revoke_if_active();
     rt_arc.service.shutdown();
     rt_arc.controller.disconnect();
     rt_arc.controlled.request_disconnect();
@@ -590,6 +601,22 @@ enum Command {
         )]
         refresh_hz: u16,
     },
+    // 15-minute revocable read-only web screen share link
+    #[serde(alias = "shareCreate")]
+    ShareCreate {
+        #[serde(
+            rename = "ttlSecs",
+            alias = "ttl_secs",
+            default = "default_share_ttl_secs"
+        )]
+        ttl_secs: u32,
+    },
+    #[serde(alias = "shareRevoke")]
+    ShareRevoke,
+}
+
+fn default_share_ttl_secs() -> u32 {
+    900
 }
 
 fn default_vdisplay_width() -> u16 {
@@ -684,6 +711,9 @@ pub fn dispatch_json(cmd_str: &str) -> String {
         Command::ParseShareText { .. } | Command::GeneratePassword => unreachable!(),
         Command::ToggleAllowRemote { enabled } => {
             let next = enabled.unwrap_or_else(|| !rt.state.lock().allow_remote);
+            if !next {
+                rt.share.revoke_if_active();
+            }
             rt.service.set_user_allow_remote(next);
             DispatchResponse::ok().to_json()
         }
@@ -1311,6 +1341,14 @@ pub fn dispatch_json(cmd_str: &str) -> String {
                 Err(err) => DispatchResponse::err(err).to_json(),
             }
         }
+        Command::ShareCreate { ttl_secs } => match rt.share.create_share(ttl_secs) {
+            Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::ShareRevoke => match rt.share.revoke_share() {
+            Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
     }
 }
 

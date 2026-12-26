@@ -35,7 +35,10 @@ pub use file::{
     FILE_LIST_MAX_ENTRIES, FILE_MAX_SIZE, FILE_NAME_MAX, FILE_STREAMS, FileEntry, FileListing,
     FileReject, TransferId, decode_chunk_header, encode_chunk_header,
 };
-pub use frame::{FLAG_KEYFRAME, FRAME_HEADER_LEN, FrameHeader};
+pub use frame::{
+    FLAG_KEYFRAME, FRAME_HEADER_LEN, FrameHeader, MAX_VIDEO_FRAME_BYTES, MAX_VIDEO_FRAME_DIM,
+    VIDEO_PAYLOAD_STREAM_INIT_CAP,
+};
 pub use input::{
     CLIPBOARD_FILES_MAX_ITEMS, CLIPBOARD_IMAGE_CHUNK_MAX, CLIPBOARD_IMAGE_MAX_DIM,
     CLIPBOARD_IMAGE_MAX_LEN, CLIPBOARD_MAX_LEN, ClipboardFileItem, ClipboardFsEntry,

@@ -10,10 +10,10 @@ use std::collections::HashMap;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
-use axum::extract::{Path, Request, State};
+use axum::extract::{ConnectInfo, FromRequest, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -27,10 +27,13 @@ use yq_core::directory::{
 
 use crate::account_api;
 use crate::auth::{
-    self, ChallengeGuard, Signed, WrongCodeLimiter, parse_signed_headers, resolve_optional_account,
+    self, ChallengeGuard, Signed, SourceRateLimiter, WrongCodeLimiter, client_ip,
+    parse_signed_headers, resolve_optional_account,
 };
 use crate::db::Db;
-use crate::relay::{RelayHandle, RelayOpts, spawn_relay};
+use crate::relay::{RelayAdmission, RelayHandle, RelayOpts, spawn_relay_with_context};
+use crate::share_api::{self, ShareRegistry};
+use crate::web_portal::{self, WebPortalRegistry};
 
 /// Presence stays online for this long after the last publish (the
 /// heartbeat publishes every 30 s; three missed beats end it).
@@ -47,6 +50,10 @@ pub const NONCE_TTL: Duration = Duration::from_secs(60);
 pub const WRONG_CODE_MAX_FAILURES: u32 = 10;
 /// The window a source's wrong-code count lives in.
 pub const WRONG_CODE_WINDOW: Duration = Duration::from_secs(600);
+/// Maximum `/lookup` (and share/web session lookup) requests per source per minute.
+pub const LOOKUP_MAX_PER_WINDOW: u32 = 60;
+/// Sliding/fixed window duration for `/lookup` enumeration throttling.
+pub const LOOKUP_WINDOW: Duration = Duration::from_secs(60);
 /// Largest request body accepted on any route.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
 /// Maximum number of outstanding challenges kept in memory at once.
@@ -69,6 +76,10 @@ pub struct ApiState {
     /// dropped once used. Expired entries are pruned on each issue.
     pub(crate) challenges: Arc<Mutex<HashMap<String, Challenge>>>,
     pub(crate) wrong_codes: Arc<WrongCodeLimiter>,
+    pub(crate) lookup_limiter: Arc<SourceRateLimiter>,
+    pub(crate) shares: Arc<ShareRegistry>,
+    pub(crate) web_portal: Arc<WebPortalRegistry>,
+    pub(crate) relay_admission: RelayAdmission,
     /// The registration code's Argon2id PHC hash, cached at startup so
     /// `RegistrationGuard` never contends on the SQLite mutex to read it.
     pub(crate) registration_hash: Arc<str>,
@@ -148,17 +159,21 @@ impl RunningServer {
 /// Serves the API on the given address until [`RunningServer::shutdown`].
 /// Library and CLI share this entry point.
 pub async fn run_api(opts: ServerOpts) -> Result<(RunningServer, Option<String>), ServerError> {
-    // The relay spawns before anything else: a relay bind failure fails the
-    // call before the API serves a single request.
+    let db = Arc::new(Db::open(&opts.db_path)?);
+    let relay_admission = RelayAdmission::new();
+    // The relay spawns before the HTTP API binds: a relay bind/TLS failure
+    // fails `run_api` before the API serves a single request.
     let relay_handle = match opts.relay {
-        Some(relay_opts) => Some(spawn_relay(relay_opts).await?),
+        Some(relay_opts) => Some(
+            spawn_relay_with_context(relay_opts, Some(Arc::clone(&db)), relay_admission.clone())
+                .await?,
+        ),
         None => None,
     };
     let relay_url = relay_handle
         .as_ref()
         .and_then(|relay| relay.relay_url.clone());
     let relay_port = relay_handle.as_ref().and_then(RelayHandle::http_port);
-    let db = Db::open(&opts.db_path)?;
     // An operator-provided code wins; its hash is written on the first run
     // and whenever the code changes. Without one, the stored hash applies —
     // and only a first run has a plaintext to hand back, exactly once.
@@ -188,10 +203,14 @@ pub async fn run_api(opts: ServerOpts) -> Result<(RunningServer, Option<String>)
     };
     let dummy_password_hash = auth::hash_registration_code("yq-dummy-account-timing-guard")?;
     let state = ApiState {
-        db: Arc::new(db),
+        db,
         nonces: Arc::new(NonceCache::new(NONCE_TTL)),
         challenges: Arc::new(Mutex::new(HashMap::new())),
         wrong_codes: Arc::new(WrongCodeLimiter::new()),
+        lookup_limiter: Arc::new(SourceRateLimiter::new(LOOKUP_MAX_PER_WINDOW, LOOKUP_WINDOW)),
+        shares: Arc::new(ShareRegistry::new()),
+        web_portal: Arc::new(WebPortalRegistry::new()),
+        relay_admission,
         registration_hash: Arc::from(registration_hash),
         dummy_password_hash: Arc::from(dummy_password_hash),
         argon2_permits: Arc::new(tokio::sync::Semaphore::new(auth::MAX_CONCURRENT_ARGON2)),
@@ -201,11 +220,50 @@ pub async fn run_api(opts: ServerOpts) -> Result<(RunningServer, Option<String>)
     };
     let devices_path = format!("{API_PREFIX}/devices");
     let app = axum::Router::new()
+        .route("/", get(web_portal::index_html))
+        .route("/s/{share_token}", get(web_portal::share_html))
         .route(&format!("{API_PREFIX}/devices/challenge"), post(challenge))
         .route(&devices_path, post(register).get(devices))
+        .route(&format!("{API_PREFIX}/devices/{{short_id}}"), get(lookup))
         .route(&format!("{API_PREFIX}/addresses"), post(publish))
         .route(&format!("{API_PREFIX}/lookup/{{short_id}}"), get(lookup))
         .route(&format!("{API_PREFIX}/relay"), get(relay))
+        .route(
+            &format!("{API_PREFIX}/share"),
+            post(share_api::create_share),
+        )
+        .route(
+            &format!("{API_PREFIX}/share/revoke"),
+            post(share_api::revoke_share),
+        )
+        .route(
+            &format!("{API_PREFIX}/share/{{share_token}}"),
+            get(share_api::get_share_info),
+        )
+        .route(
+            &format!("{API_PREFIX}/share/{{share_token}}/session"),
+            post(share_api::create_share_session),
+        )
+        .route(
+            &format!("{API_PREFIX}/web/sessions"),
+            post(web_portal::create_web_session),
+        )
+        .route(
+            &format!("{API_PREFIX}/web/sessions/{{sid}}/stream"),
+            get(web_portal::stream_web_session),
+        )
+        .route(
+            &format!("{API_PREFIX}/web/sessions/{{sid}}/action"),
+            post(web_portal::web_session_action),
+        )
+        .route(
+            &format!("{API_PREFIX}/web/sessions/{{sid}}/ping"),
+            post(web_portal::ping_web_session),
+        )
+        .route(
+            &format!("{API_PREFIX}/web/sessions/{{sid}}/close"),
+            post(web_portal::close_web_session),
+        )
         .route(
             &format!("{API_PREFIX}/account/register"),
             post(account_api::account_register),
@@ -423,13 +481,28 @@ async fn publish(State(state): State<ApiState>, signed: Signed) -> Response {
     }
 }
 
-/// GET /api/v1/lookup/{short_id} — the short ID's key, name and presence;
-/// an unknown short ID is a 404.
+/// GET /api/v1/lookup/{short_id} (and GET /api/v1/devices/{short_id}) — the
+/// short ID's key, name and presence; an unknown short ID is a 404.
+/// Rate-limited per normalized IPv4 `/32` or IPv6 `/64` source (`<= 8,192` buckets).
 async fn lookup(
     State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(short_id): Path<String>,
-    _signed: Signed,
+    req: Request,
 ) -> Response {
+    let source = {
+        let (parts, body) = req.into_parts();
+        let src = client_ip(&parts, peer.ip(), state.trust_proxy);
+        if !state.lookup_limiter.check_and_record(src, Instant::now()) {
+            return too_many_requests();
+        }
+        let rebuilt = Request::from_parts(parts, body);
+        match Signed::from_request(rebuilt, &state).await {
+            Ok(_signed) => src,
+            Err(resp) => return resp,
+        }
+    };
+    let _ = source;
     let db = Arc::clone(&state.db);
     let lookup_id = short_id.clone();
     let now = unix_ms();
@@ -602,6 +675,11 @@ pub(crate) fn not_found() -> Response {
 /// A duplicate unique resource (such as an already-registered username).
 pub(crate) fn conflict() -> Response {
     (StatusCode::CONFLICT, "conflict").into_response()
+}
+
+/// Rate limit exceeded (`429 Too Many Requests`).
+pub(crate) fn too_many_requests() -> Response {
+    (StatusCode::TOO_MANY_REQUESTS, "too many requests").into_response()
 }
 
 /// A storage or randomness failure: nothing about the request was wrong.

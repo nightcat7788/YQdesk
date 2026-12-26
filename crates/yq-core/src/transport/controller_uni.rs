@@ -93,11 +93,14 @@ pub(super) async fn uni_dispatcher_within(
                     continue;
                 }
             };
-            if header.payload_len > MAX_PAYLOAD_LEN {
+            if let Err(reason) = header.validate_video_bounds() {
                 warn!(
                     seq = header.seq,
+                    width = header.width,
+                    height = header.height,
                     payload_len = header.payload_len,
-                    "refusing a frame whose payload_len exceeds {MAX_PAYLOAD_LEN}"
+                    reason,
+                    "refusing a video frame with invalid header bounds"
                 );
                 let _ = recv.stop(0u32.into());
                 continue;
@@ -151,7 +154,7 @@ pub(super) async fn uni_dispatcher_within(
                 }
             };
             let shard = ShardHeader::decode(&shard_bytes);
-            if frame.payload_len > MAX_PAYLOAD_LEN
+            if frame.validate_video_bounds().is_err()
                 || !shard.is_valid()
                 || !shard.matches_frame(&frame)
             {

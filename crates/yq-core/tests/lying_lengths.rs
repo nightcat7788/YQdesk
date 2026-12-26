@@ -138,3 +138,37 @@ fn a_body_that_fills_its_limit_still_decodes() {
     assert_eq!(frame.len(), CLIPBOARD_MAX_LEN + 4);
     assert_eq!(decode_clipboard(&frame).ok().as_ref(), Some(&message));
 }
+
+#[test]
+fn video_frame_header_bounds_cap_payload_at_16_mib_and_dimensions_at_8192() {
+    use yq_core::protocol::{
+        FLAG_KEYFRAME, FrameHeader, MAX_VIDEO_FRAME_BYTES, MAX_VIDEO_FRAME_DIM,
+    };
+
+    assert_eq!(MAX_VIDEO_FRAME_BYTES, 16 * 1024 * 1024);
+    assert_eq!(MAX_VIDEO_FRAME_DIM, 8192);
+
+    let valid = FrameHeader {
+        seq: 1,
+        capture_ns: 42,
+        codec: 0,
+        flags: FLAG_KEYFRAME,
+        display_id: 0,
+        width: 1920,
+        height: 1080,
+        payload_len: MAX_VIDEO_FRAME_BYTES,
+    };
+    assert!(valid.validate_video_bounds().is_ok());
+
+    let mut huge_payload = valid.clone();
+    huge_payload.payload_len = MAX_VIDEO_FRAME_BYTES + 1;
+    assert!(huge_payload.validate_video_bounds().is_err());
+
+    let mut zero_w = valid.clone();
+    zero_w.width = 0;
+    assert!(zero_w.validate_video_bounds().is_err());
+
+    let mut huge_h = valid;
+    huge_h.height = MAX_VIDEO_FRAME_DIM + 1;
+    assert!(huge_h.validate_video_bounds().is_err());
+}

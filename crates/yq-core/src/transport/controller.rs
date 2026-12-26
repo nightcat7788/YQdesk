@@ -57,7 +57,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use iroh::endpoint::{Connection, ReadError, ReadExactError, RecvStream, SendStream, WriteError};
+use iroh::endpoint::{Connection, ReadError, RecvStream, SendStream, WriteError};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, warn};
@@ -68,9 +68,10 @@ use crate::pin::{PinCheck, PinError, PinStore};
 use crate::protocol::{
     ALPN, Capabilities, ClipboardMessage, Codec, ControlMessage, ControlReadError, DisplayEntry,
     DisplayInfo, FEATURE_FILE_TRANSFER, FRAME_HEADER_LEN, FrameHeader, InputEvent, InputKind,
-    MOVE_DATAGRAM_LEN, PROTOCOL_VERSION, PeerFeatures, RejectReason, SHARD_HEADER_LEN, ShardHeader,
-    StreamKind, encode_move_datagram, our_features, permission, read_clipboard, read_control,
-    write_clipboard, write_control, write_input,
+    MAX_VIDEO_FRAME_BYTES, MOVE_DATAGRAM_LEN, PROTOCOL_VERSION, PeerFeatures, RejectReason,
+    SHARD_HEADER_LEN, ShardHeader, StreamKind, VIDEO_PAYLOAD_STREAM_INIT_CAP, encode_move_datagram,
+    our_features, permission, read_clipboard, read_control, write_clipboard, write_control,
+    write_input,
 };
 use crate::ticket::{Ticket, TicketError};
 use crate::transport::NodeEndpoint;
@@ -98,12 +99,13 @@ pub const AUTHORIZE_WAIT: Duration = Duration::from_secs(40);
 /// How often the background clock task sends a `Ping`.
 pub const PING_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Largest frame payload the controller will handle: 64 MiB, far above any
-/// real frame (a 4K intra frame at high bitrate is a few hundred KiB to a few
-/// MiB) and far below what a forged header could otherwise force the process
-/// to allocate. `payload_len` comes from the peer, and flow control limits
-/// what it can *send*, not what we would *allocate*.
-pub const MAX_PAYLOAD_LEN: u32 = 64 * 1024 * 1024;
+/// Largest frame payload the controller will handle: 16 MiB
+/// ([`MAX_VIDEO_FRAME_BYTES`]), far above any real frame (a 4K intra frame at
+/// high bitrate is a few hundred KiB to a few MiB) and far below what a forged
+/// header could otherwise force the process to allocate. `payload_len` comes
+/// from the peer, and flow control limits what it can *send*, not what we would
+/// *allocate*.
+pub const MAX_PAYLOAD_LEN: u32 = MAX_VIDEO_FRAME_BYTES;
 
 /// Unknown control messages skipped while waiting for the handshake reply.
 const MAX_UNKNOWN_REPLIES: u32 = 3;
@@ -1578,29 +1580,35 @@ impl FrameStream {
     /// A late frame stops its stream, so the writer learns it can skip ahead
     /// to the next frame.
     pub async fn read_payload(self, deadline: Instant) -> Result<Vec<u8>, FrameReadError> {
+        let mut recv = self.recv;
         // Second line of defence behind `next_frame_stream`'s cap: refuse
-        // before allocating, never trust the header alone.
-        if self.header.payload_len > MAX_PAYLOAD_LEN {
+        // before allocating, and stream in bounded chunks instead of trusting
+        // an unverified 27-byte header to reserve megabytes up front.
+        if let Err(reason) = self.header.validate_video_bounds() {
+            let _ = recv.stop(0u32.into());
             return Err(FrameReadError::Read(format!(
-                "payload_len {} exceeds MAX_PAYLOAD_LEN ({MAX_PAYLOAD_LEN})",
-                self.header.payload_len
+                "{reason} (payload_len={}, dims={}x{})",
+                self.header.payload_len, self.header.width, self.header.height
             )));
         }
-        let mut recv = self.recv;
-        let mut payload = vec![0u8; self.header.payload_len as usize];
-        match tokio::time::timeout_at(deadline.into(), recv.read_exact(&mut payload)).await {
-            Ok(Ok(())) => Ok(payload),
-            Ok(Err(ReadExactError::ReadError(ReadError::Reset(_)))) => Err(FrameReadError::Stopped),
-            Ok(Err(ReadExactError::FinishedEarly(_)))
-            | Ok(Err(ReadExactError::ReadError(ReadError::ConnectionLost(_)))) => {
-                Err(FrameReadError::Closed)
-            }
-            Ok(Err(ReadExactError::ReadError(e))) => Err(FrameReadError::Read(e.to_string())),
-            Err(_) => {
-                let _ = recv.stop(0u32.into());
-                Err(FrameReadError::Late)
+        let target_len = self.header.payload_len as usize;
+        let mut payload = Vec::with_capacity(target_len.min(VIDEO_PAYLOAD_STREAM_INIT_CAP));
+        let mut chunk = [0u8; VIDEO_PAYLOAD_STREAM_INIT_CAP];
+        while payload.len() < target_len {
+            let want = (target_len - payload.len()).min(chunk.len());
+            match tokio::time::timeout_at(deadline.into(), recv.read(&mut chunk[..want])).await {
+                Ok(Ok(None)) => return Err(FrameReadError::Closed),
+                Ok(Ok(Some(n))) => payload.extend_from_slice(&chunk[..n]),
+                Ok(Err(ReadError::Reset(_))) => return Err(FrameReadError::Stopped),
+                Ok(Err(ReadError::ConnectionLost(_))) => return Err(FrameReadError::Closed),
+                Ok(Err(e)) => return Err(FrameReadError::Read(e.to_string())),
+                Err(_) => {
+                    let _ = recv.stop(0u32.into());
+                    return Err(FrameReadError::Late);
+                }
             }
         }
+        Ok(payload)
     }
 
     /// Gives up on this frame immediately, telling the writer to stop.
