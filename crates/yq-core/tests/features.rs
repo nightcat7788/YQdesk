@@ -96,6 +96,10 @@ fn the_product_announces_all_the_bits_we_speak() {
         our_features() & FEATURE_FOLDER_TRANSFER != 0,
         "folder transfer bit must be on"
     );
+    assert!(
+        our_features() & FEATURE_VIRTUAL_DISPLAY != 0,
+        "virtual display bit must be on"
+    );
     assert_eq!(
         our_features(),
         FEATURE_FILE_TRANSFER
@@ -112,7 +116,8 @@ fn the_product_announces_all_the_bits_we_speak() {
             | FEATURE_HIGH_FPS
             | FEATURE_RICH_CLIPBOARD
             | FEATURE_CURSOR_SHAPE
-            | FEATURE_FOLDER_TRANSFER,
+            | FEATURE_FOLDER_TRANSFER
+            | FEATURE_VIRTUAL_DISPLAY,
         "every announced feature flag must match"
     );
 }
@@ -224,6 +229,7 @@ async fn the_product_announcement_reads_back_on_both_ends() {
         assert!(peer.has(FEATURE_RICH_CLIPBOARD));
         assert!(peer.has(FEATURE_CURSOR_SHAPE));
         assert!(peer.has(FEATURE_FOLDER_TRANSFER));
+        assert!(peer.has(FEATURE_VIRTUAL_DISPLAY));
         assert!(!peer.is_empty());
     }
     remote.close().await;

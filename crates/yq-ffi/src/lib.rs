@@ -25,6 +25,7 @@ pub mod service_host;
 pub mod service_ipc;
 mod state;
 mod terminal_host;
+mod vdisplay_host;
 mod video_surface;
 mod wol_host;
 
@@ -479,6 +480,8 @@ mod tests {
             "recentDevices",
             "prompt",
             "session",
+            "service",
+            "vdd",
         ] {
             assert!(state.get(key).is_some(), "missing top-level key {key}");
         }
@@ -525,6 +528,9 @@ mod tests {
             "headlessFiles",
             "displays",
             "pinAlert",
+            "virtualDisplayMode",
+            "virtualDisplaySupported",
+            "remoteVddReady",
         ] {
             assert!(
                 state["session"].get(key).is_some(),
@@ -536,6 +542,12 @@ mod tests {
         assert_eq!(state["session"]["privacyMode"], false);
         assert_eq!(state["session"]["privacySupported"], false);
         assert_eq!(state["session"]["fileSupported"], false);
+        assert_eq!(state["session"]["virtualDisplayMode"], "off");
+        assert_eq!(state["session"]["virtualDisplaySupported"], false);
+        assert_eq!(state["session"]["remoteVddReady"], false);
+        for key in ["supported", "installed", "backend", "statusMessage"] {
+            assert!(state["vdd"].get(key).is_some(), "missing vdd key {key}");
+        }
         for key in [
             "receiveDir",
             "localPath",
@@ -1583,6 +1595,41 @@ mod tests {
                 "tags": [" 公司 ", "服务器", "公司", "客户", "开发机", "家里", "备用机", "第七个超限"]
             }))["ok"],
             true
+        );
+
+        // v3 Phase 3: vdd_refresh, vdd_install (missing inf), and set_virtual_display validation.
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "vdd_refresh" }))["ok"],
+            true
+        );
+        let vdd_inst = dispatch_val(&serde_json::json!({ "op": "vdd_install" }));
+        assert_eq!(vdd_inst["ok"], false);
+        assert!(
+            vdd_inst["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("drivers\\vdd")
+                || !cfg!(windows)
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({
+                "op": "set_virtual_display",
+                "mode": "invalid_mode",
+                "width": 1920,
+                "height": 1080,
+                "refreshHz": 60
+            }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({
+                "op": "set_virtual_display",
+                "mode": "extend",
+                "width": 2560,
+                "height": 1600,
+                "refreshHz": 120
+            }))["ok"],
+            false
         );
 
         let disk = yq_core::settings::SettingsStore::open(tmp.path())

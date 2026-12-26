@@ -67,6 +67,8 @@ mod texture_pool;
 pub mod tray;
 #[cfg(windows)]
 pub mod true_color;
+#[cfg(windows)]
+pub mod virtual_display;
 
 #[cfg(windows)]
 pub use gamepad::{WinGamepadInjector, XInputPoller};

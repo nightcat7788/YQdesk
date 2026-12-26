@@ -44,6 +44,7 @@ pub struct AppStateSnapshot {
     pub prompt: Option<PromptSnapshot>,
     pub session: SessionSnapshot,
     pub service: ServiceSnapshot,
+    pub vdd: VddSnapshot,
     pub port_forwards: Vec<PortForwardRuleSnapshot>,
     pub keymap_presets: Vec<KeymapPresetSnapshot>,
     pub active_keymap_id: String,
@@ -203,6 +204,38 @@ impl Default for ServiceSnapshot {
             binary_found: false,
             status_message: String::new(),
             status_kind: "none".to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VddSnapshot {
+    pub supported: bool,
+    pub installed: bool,
+    pub backend: String,
+    pub status_message: String,
+}
+
+impl Default for VddSnapshot {
+    fn default() -> Self {
+        #[cfg(windows)]
+        {
+            Self {
+                supported: true,
+                installed: false,
+                backend: String::new(),
+                status_message: "尚未检测虚拟显示器驱动".to_owned(),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {
+                supported: false,
+                installed: false,
+                backend: String::new(),
+                status_message: "当前平台暂不支持 Windows 虚拟显示器驱动".to_owned(),
+            }
         }
     }
 }
@@ -380,6 +413,10 @@ pub struct SessionSnapshot {
     /// `"default" | "text" | "pointer" | "wait" | "progress" | "crosshair" | "nwse" | "nesw" | "ew" | "ns" | "move" | "not_allowed" | "help" | "hidden"`.
     pub cursor_shape: String,
     pub remote_cursor_locked: bool,
+    /// `"off" | "match" | "extend"`.
+    pub virtual_display_mode: String,
+    pub virtual_display_supported: bool,
+    pub remote_vdd_ready: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -555,6 +592,9 @@ impl Default for SessionSnapshot {
             clipboard_sync: ClipboardSyncSnapshot::default(),
             cursor_shape: "default".to_owned(),
             remote_cursor_locked: false,
+            virtual_display_mode: "off".to_owned(),
+            virtual_display_supported: false,
+            remote_vdd_ready: false,
         }
     }
 }
@@ -616,6 +656,7 @@ impl Default for AppStateSnapshot {
             prompt: None,
             session: SessionSnapshot::default(),
             service: ServiceSnapshot::default(),
+            vdd: VddSnapshot::default(),
             port_forwards: Vec::new(),
             keymap_presets: Vec::new(),
             active_keymap_id: String::new(),

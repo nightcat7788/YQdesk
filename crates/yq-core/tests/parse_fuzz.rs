@@ -14,9 +14,9 @@ use yq_core::protocol::{
     AudioDatagram, CONTROL_MAX_LEN, ClipboardMessage, Codec, ColorMode, ControlMessage,
     CursorShape, FRAME_HEADER_LEN, FrameHeader, InputEvent, InputKind, MAX_TOTAL_SHARDS,
     MouseButton, MoveDatagram, QualityTier, ReceiverReport, SHARD_HEADER_LEN, SenderStats,
-    ShardHeader, StreamReport, decode_audio_datagram, decode_clipboard, decode_control,
-    decode_input, decode_move_datagram, encode_audio_datagram, encode_clipboard, encode_control,
-    encode_input, encode_move_datagram, wire::decode,
+    ShardHeader, StreamReport, VirtualDisplayMode, decode_audio_datagram, decode_clipboard,
+    decode_control, decode_input, decode_move_datagram, encode_audio_datagram, encode_clipboard,
+    encode_control, encode_input, encode_move_datagram, wire::decode,
 };
 use yq_core::ticket::{TICKET_TTL, Ticket, new_ticket};
 
@@ -223,6 +223,20 @@ fn control_frames_take_broken_and_lying_input() {
         },
         ControlMessage::SystemHealth {
             summary: "16核 · 内存 12/32 GB · 磁盘余 240 GB · 运行 2天".into(),
+        },
+        ControlMessage::SetVirtualDisplay {
+            mode: VirtualDisplayMode::ExtendSecond,
+            width: 2560,
+            height: 1600,
+            refresh_hz: 120,
+        },
+        ControlMessage::VirtualDisplayState {
+            mode: VirtualDisplayMode::MatchClient,
+            driver_ready: true,
+            active_display_id: 1,
+            width: 1920,
+            height: 1200,
+            message: "已自适应匹配分辨率 1920×1200 @ 60Hz".into(),
         },
     ];
     let honest: Vec<Vec<u8>> = messages

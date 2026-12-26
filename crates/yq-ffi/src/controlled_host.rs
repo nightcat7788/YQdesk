@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, watch};
 use yq_core::auth::GraceTrust;
 use yq_core::port_forward::run_controlled_port_forward;
 use yq_core::protocol::{
-    ColorMode, ControlMessage, DisplayEntry, DisplayInfo, FEATURE_CURSOR_SHAPE, FEATURE_GAMEPAD,
+    ColorMode, ControlMessage, DisplayInfo, FEATURE_CURSOR_SHAPE, FEATURE_GAMEPAD,
     FEATURE_HIGH_FPS, FEATURE_MULTI_DISPLAY, FEATURE_TRUE_COLOR_444, QualityTier, RejectReason,
     our_features, permission,
 };
@@ -42,6 +42,11 @@ use crate::wol_host;
 #[cfg(windows)]
 use crate::gamepad_host::ControlledGamepadBridge;
 #[cfg(windows)]
+use crate::vdisplay_host::{
+    BoxedEncoder, compute_desktop_bounds, enumerate_display_entries, find_display_rect,
+    rebuild_sender_pipeline,
+};
+#[cfg(windows)]
 use yq_core::audio::opus::OpusCodec;
 #[cfg(windows)]
 use yq_core::audio::sender::{AudioSenderHandle, run_audio_sender};
@@ -50,14 +55,11 @@ use yq_core::clipboard::read_clipboard_stream;
 #[cfg(windows)]
 use yq_core::input::run_input_with_gamepad;
 #[cfg(windows)]
-use yq_core::media::send::{AdaptMode, SenderConfig, SenderHandle, SenderSnapshot, run_sender};
+use yq_core::media::send::{SenderConfig, SenderHandle, SenderSnapshot, run_sender};
 #[cfg(windows)]
-use yq_core::platform::{
-    CapturedFrame, EncodedBytes, Encoder, EncoderCapabilities, InputInjector, PlatformError,
-    ScaleTier,
-};
+use yq_core::platform::{InputInjector, PlatformError};
 #[cfg(windows)]
-use yq_core::protocol::{AUDIO_CODEC_OPUS, AudioFormat, Codec, InputKind};
+use yq_core::protocol::{AUDIO_CODEC_OPUS, AudioFormat, InputKind};
 #[cfg(windows)]
 use yq_core::transport::Incoming;
 #[cfg(windows)]
@@ -69,13 +71,11 @@ use yq_platform_windows::capture_dxgi::DxgiCapture;
 #[cfg(windows)]
 use yq_platform_windows::cursor::{CURSOR_POLL_INTERVAL, WinCursorMonitor};
 #[cfg(windows)]
-use yq_platform_windows::gpu::{Gpu, pick_render_gpu};
+use yq_platform_windows::gpu::pick_render_gpu;
 #[cfg(windows)]
-use yq_platform_windows::input::{
-    DisplayMap, DisplayRect, SendInputInjector, virtual_desktop_bounds,
-};
+use yq_platform_windows::input::{DisplayMap, SendInputInjector, virtual_desktop_bounds};
 #[cfg(windows)]
-use yq_platform_windows::media::{controlled_encoder_for, enumerate_displays};
+use yq_platform_windows::media::controlled_encoder_for;
 #[cfg(windows)]
 use yq_platform_windows::overlay::{OverlayEvent, OverlayHandle};
 #[cfg(windows)]
@@ -864,6 +864,18 @@ async fn run_controlled_session(
                             })
                             .await;
                     }
+                    Ok(ControlMessage::SetVirtualDisplay { .. }) => {
+                        let _ = session
+                            .send_control(ControlMessage::VirtualDisplayState {
+                                mode: yq_core::protocol::VirtualDisplayMode::Off,
+                                driver_ready: false,
+                                active_display_id: 0,
+                                width: DEFAULT_WIDTH,
+                                height: DEFAULT_HEIGHT,
+                                message: "当前被控端平台暂不支持虚拟显示器".to_owned(),
+                            })
+                            .await;
+                    }
                     Ok(other) => {
                         let _ = term_host.handle_control_message(&session, other).await;
                     }
@@ -955,40 +967,6 @@ impl Drop for PrivacyCurtainGuard {
 }
 
 #[cfg(windows)]
-struct BoxedEncoder(Box<dyn Encoder>);
-
-#[cfg(windows)]
-impl Encoder for BoxedEncoder {
-    fn encode(
-        &mut self,
-        frame: CapturedFrame,
-        force_keyframe: bool,
-    ) -> Result<EncodedBytes, PlatformError> {
-        self.0.encode(frame, force_keyframe)
-    }
-
-    fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> Result<bool, PlatformError> {
-        self.0.set_bitrate_kbps(bitrate_kbps)
-    }
-
-    fn rebuild_at(&mut self, bitrate_kbps: u32) -> Result<(), PlatformError> {
-        self.0.rebuild_at(bitrate_kbps)
-    }
-
-    fn rebuild_scaled(&mut self, bitrate_kbps: u32, scale: ScaleTier) -> Result<(), PlatformError> {
-        self.0.rebuild_scaled(bitrate_kbps, scale)
-    }
-
-    fn set_intra_refresh(&mut self, period: Option<u32>) -> Result<bool, PlatformError> {
-        self.0.set_intra_refresh(period)
-    }
-
-    fn capabilities(&self) -> EncoderCapabilities {
-        self.0.capabilities()
-    }
-}
-
-#[cfg(windows)]
 async fn run_controlled_session_windows(
     session: Arc<ControlledSession>,
     data_dir: PathBuf,
@@ -1008,23 +986,34 @@ async fn run_controlled_session_windows(
             session.path_kind(),
             active_target_fps,
         );
+    let (vdd_session, session_vdd_guard) =
+        crate::vdisplay_host::ControlledVddSession::new(data_dir.clone(), 0, initial_stream_dims());
     let media_res = tokio::task::spawn_blocking(move || {
+        let (init_disp, (init_w, init_h)) =
+            vdd_session.prepare_headless_before_capture(DEFAULT_WIDTH, DEFAULT_HEIGHT);
         let gpu = pick_render_gpu()?;
-        let capture = Box::new(DxgiCapture::new(&gpu, 0)?);
+        let capture = Box::new(DxgiCapture::new(&gpu, init_disp)?);
         let encoder = controlled_encoder_for(
             &gpu,
             init_codec,
-            DEFAULT_WIDTH,
-            DEFAULT_HEIGHT,
+            init_w,
+            init_h,
             init_bitrate_kbps,
             120,
             init_max_fps,
         )?;
-        Ok::<_, PlatformError>((gpu, capture, encoder))
+        Ok::<_, PlatformError>((
+            vdd_session,
+            gpu,
+            capture,
+            encoder,
+            init_disp,
+            (init_w, init_h),
+        ))
     })
     .await;
 
-    let (gpu, capture, encoder) = match media_res {
+    let (mut vdd_session, gpu, capture, encoder, init_display_id, init_dims) = match media_res {
         Ok(Ok(m)) => m,
         Ok(Err(err)) => {
             tracing::warn!(error = %err, "被控端采集/编码初始化失败");
@@ -1099,9 +1088,9 @@ async fn run_controlled_session_windows(
         cursor_shut_rx,
     ));
 
-    let entries = enumerate_display_entries(&gpu).await;
+    let mut entries = enumerate_display_entries(&gpu).await;
     if let (Some(rect), Some(desktop)) = (
-        find_display_rect(0, &entries),
+        find_display_rect(init_display_id, &entries),
         virtual_desktop_bounds().or_else(|| compute_desktop_bounds(&entries)),
     ) {
         display_map.set(rect, desktop);
@@ -1121,8 +1110,11 @@ async fn run_controlled_session_windows(
     }
 
     let mut display_control = session.subscribe_control();
-    let mut current_display = 0u8;
-    let mut current_dims = initial_stream_dims();
+    let mut current_display = init_display_id;
+    let mut current_dims = init_dims;
+    vdd_session
+        .announce_initial_if_needed(&session, current_display, current_dims)
+        .await;
 
     let (curtain_ev_tx, mut curtain_ev_rx) = mpsc::unbounded_channel::<PrivacyCurtainEvent>();
     let mut privacy_guard = PrivacyCurtainGuard::new(Arc::clone(&mute_coord));
@@ -1162,6 +1154,41 @@ async fn run_controlled_session_windows(
                 None => {}
             },
             msg = display_control.recv() => match msg {
+                Ok(ControlMessage::Features { .. }) => {
+                    vdd_session
+                        .announce_initial_if_needed(&session, current_display, current_dims)
+                        .await;
+                }
+                Ok(ControlMessage::SetVirtualDisplay {
+                    mode,
+                    width,
+                    height,
+                    refresh_hz,
+                }) => {
+                    let params = effective_sender_params(
+                        active_color_mode,
+                        current_tier,
+                        session.path_kind(),
+                        active_target_fps,
+                    );
+                    vdd_session
+                        .apply_and_sync_pipeline(
+                            &session,
+                            &gpu,
+                            &mut entries,
+                            &display_map,
+                            &mut sender,
+                            &mut snapshot,
+                            &mut current_display,
+                            &mut current_dims,
+                            params,
+                            mode,
+                            width,
+                            height,
+                            refresh_hz,
+                        )
+                        .await;
+                }
                 Ok(ControlMessage::SelectDisplay { display_id }) => {
                     if !session.peer_features().has(FEATURE_MULTI_DISPLAY) {
                         continue;
@@ -1535,6 +1562,7 @@ async fn run_controlled_session_windows(
         s.stop();
         let _ = tokio::time::timeout(PIPELINE_JOIN_BOUND, s.join()).await;
     }
+    session_vdd_guard.restore_now();
     let _ = tokio::time::timeout(PIPELINE_JOIN_BOUND, session.close()).await;
     if tokio::time::timeout(PIPELINE_JOIN_BOUND, &mut incoming)
         .await
@@ -1543,65 +1571,6 @@ async fn run_controlled_session_windows(
         incoming.abort();
     }
     lost
-}
-
-#[cfg(windows)]
-#[allow(clippy::too_many_arguments)]
-async fn rebuild_sender_pipeline(
-    session: &Arc<ControlledSession>,
-    sender: &mut Option<SenderHandle>,
-    display_id: u8,
-    codec: Codec,
-    width: u16,
-    height: u16,
-    bitrate_kbps: u32,
-    adapt: AdaptMode,
-    max_fps: u32,
-    rebuild_shrinks_frames: bool,
-) -> Option<SenderHandle> {
-    if let Some(old) = sender.take() {
-        old.stop();
-        let _ = tokio::time::timeout(PIPELINE_JOIN_BOUND, old.join()).await;
-    }
-    let rebuilt = tokio::task::spawn_blocking(move || {
-        let gpu = pick_render_gpu()?;
-        let capture = Box::new(DxgiCapture::new(&gpu, display_id)?);
-        let encoder =
-            controlled_encoder_for(&gpu, codec, width, height, bitrate_kbps, 120, max_fps)?;
-        Ok::<_, PlatformError>((capture, encoder))
-    })
-    .await;
-    match rebuilt {
-        Ok(Ok((capture, encoder))) => match run_sender(
-            Arc::clone(session),
-            capture,
-            BoxedEncoder(encoder),
-            SenderConfig {
-                codec,
-                bitrate_kbps,
-                keyframe_interval: 120,
-                max_fps,
-                adapt,
-                rebuild_shrinks_frames,
-                intra_refresh: false,
-                fec: yq_core::media::fec::FecConfig::default(),
-            },
-        ) {
-            Ok(new_sender) => Some(new_sender),
-            Err(err) => {
-                tracing::warn!(error = %err, "重建发送管线失败");
-                None
-            }
-        },
-        Ok(Err(err)) => {
-            tracing::warn!(error = %err, "重建被控端采集/编码失败");
-            None
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, "重建被控端媒体任务失败");
-            None
-        }
-    }
 }
 
 #[cfg(windows)]
@@ -1794,52 +1763,4 @@ async fn run_audio_control_windows(
         handle.stop();
         let _ = tokio::time::timeout(PIPELINE_JOIN_BOUND, handle.join()).await;
     }
-}
-
-#[cfg(windows)]
-async fn enumerate_display_entries(gpu: &Gpu) -> Vec<DisplayEntry> {
-    let gpu = gpu.clone();
-    match tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::task::spawn_blocking(move || enumerate_displays(&gpu)),
-    )
-    .await
-    {
-        Ok(Ok(Ok(list))) => list.into_iter().map(|d| d.entry).collect(),
-        _ => Vec::new(),
-    }
-}
-
-#[cfg(windows)]
-fn find_display_rect(display_id: u8, displays: &[DisplayEntry]) -> Option<DisplayRect> {
-    displays
-        .iter()
-        .find(|d| d.info.display_id == display_id)
-        .map(|d| DisplayRect {
-            x: d.x,
-            y: d.y,
-            width: i32::from(d.info.width),
-            height: i32::from(d.info.height),
-        })
-}
-
-#[cfg(windows)]
-fn compute_desktop_bounds(displays: &[DisplayEntry]) -> Option<DisplayRect> {
-    let first = displays.first()?;
-    let mut left = first.x;
-    let mut top = first.y;
-    let mut right = first.x + i32::from(first.info.width);
-    let mut bottom = first.y + i32::from(first.info.height);
-    for d in displays.iter().skip(1) {
-        left = left.min(d.x);
-        top = top.min(d.y);
-        right = right.max(d.x + i32::from(d.info.width));
-        bottom = bottom.max(d.y + i32::from(d.info.height));
-    }
-    Some(DisplayRect {
-        x: left,
-        y: top,
-        width: right - left,
-        height: bottom - top,
-    })
 }

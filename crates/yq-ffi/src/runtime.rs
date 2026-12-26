@@ -92,6 +92,7 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
     #[cfg(windows)]
     {
         let _ = yq_platform_windows::audio_mute::recover_stale_mute(&data_dir);
+        let _ = yq_platform_windows::virtual_display::recover_stale_display(&data_dir);
     }
 
     let node_key = load_or_create_node_key(&data_dir)?;
@@ -166,6 +167,7 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
     wol_host::sync_wol_state(&state, &settings.wol_bindings);
     port_forward_host::sync_port_forwards_from_disk(&data_dir, &state);
     preset_host::sync_presets_and_macros_from_disk(&data_dir, &state);
+    crate::vdisplay_host::refresh_local_vdd(&state);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -569,6 +571,37 @@ enum Command {
         #[serde(default)]
         tags: Vec<String>,
     },
+    // Virtual display & headless / wireless extended display
+    #[serde(alias = "vddRefresh")]
+    VddRefresh,
+    #[serde(alias = "vddInstall")]
+    VddInstall,
+    #[serde(alias = "setVirtualDisplay")]
+    SetVirtualDisplay {
+        mode: String,
+        #[serde(default = "default_vdisplay_width")]
+        width: u16,
+        #[serde(default = "default_vdisplay_height")]
+        height: u16,
+        #[serde(
+            rename = "refreshHz",
+            alias = "refresh_hz",
+            default = "default_vdisplay_refresh"
+        )]
+        refresh_hz: u16,
+    },
+}
+
+fn default_vdisplay_width() -> u16 {
+    1920
+}
+
+fn default_vdisplay_height() -> u16 {
+    1080
+}
+
+fn default_vdisplay_refresh() -> u16 {
+    60
 }
 
 fn default_bind_this_device() -> bool {
@@ -1247,6 +1280,34 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             match crate::service_ipc::set_device_tags_and_sync(&rt.data_dir, &rt.state, &id, &tags)
             {
                 Ok(_) => DispatchResponse::ok().to_json(),
+                Err(err) => DispatchResponse::err(err).to_json(),
+            }
+        }
+        Command::VddRefresh => {
+            let snap = crate::vdisplay_host::refresh_local_vdd(&rt.state);
+            DispatchResponse::ok_msg(snap.status_message).to_json()
+        }
+        Command::VddInstall => match crate::vdisplay_host::dispatch_vdd_install(&rt.state) {
+            Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::SetVirtualDisplay {
+            mode,
+            width,
+            height,
+            refresh_hz,
+        } => {
+            let (parsed_mode, w, h, hz) = match crate::vdisplay_host::parse_virtual_display_request(
+                &mode, width, height, refresh_hz,
+            ) {
+                Ok(v) => v,
+                Err(err) => return DispatchResponse::err(err).to_json(),
+            };
+            if let Err(err) = check_control_session(&rt.state, "切换虚拟显示器") {
+                return DispatchResponse::err(err).to_json();
+            }
+            match rt.controller.set_virtual_display(parsed_mode, w, h, hz) {
+                Ok(()) => DispatchResponse::ok().to_json(),
                 Err(err) => DispatchResponse::err(err).to_json(),
             }
         }

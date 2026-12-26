@@ -872,6 +872,7 @@ pub async fn run_headless_service_agent_async(
     #[cfg(windows)]
     {
         let _ = yq_platform_windows::audio_mute::recover_stale_mute(&private_dir);
+        let _ = yq_platform_windows::virtual_display::recover_stale_display(&private_dir);
     }
 
     let node_key = load_or_create_machine_node_key(&private_dir)?;
@@ -955,6 +956,7 @@ pub async fn run_headless_service_agent_async(
         s.recent_devices = recent_list;
     });
     crate::account_host::sync_account_state_from_disk(&private_dir, &state);
+    crate::vdisplay_host::refresh_local_vdd(&state);
 
     let (_never_delegated_tx, never_delegated_rx) = watch::channel(false);
     let controlling_short_id = Arc::new(Mutex::new(None));

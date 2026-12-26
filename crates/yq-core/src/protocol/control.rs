@@ -230,6 +230,37 @@ impl CursorShape {
     }
 }
 
+/// Adaptive / extended virtual display mode requested by the controller.
+/// Append-only: never renumber, only add at the end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VirtualDisplayMode {
+    #[default]
+    Off,
+    MatchClient,
+    ExtendSecond,
+}
+
+impl VirtualDisplayMode {
+    /// Wire/JSON lowercase identifier (`"off"`, `"match"`, `"extend"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::MatchClient => "match",
+            Self::ExtendSecond => "extend",
+        }
+    }
+
+    /// Parses the JSON lowercase identifier into a [`VirtualDisplayMode`].
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s {
+            "off" => Some(Self::Off),
+            "match" => Some(Self::MatchClient),
+            "extend" => Some(Self::ExtendSecond),
+            _ => None,
+        }
+    }
+}
+
 /// Append-only: never renumber, only add at the end. Peers that only know a
 /// prefix of these variants stay compatible: unknown bodies decode to
 /// [`ControlReadError::Unknown`] and are skipped.
@@ -531,6 +562,26 @@ pub enum ControlMessage {
     /// controlled machine (`<= 160` characters), sent once after handshake.
     SystemHealth {
         summary: String,
+    },
+    /// Controller → controlled: switch virtual display mode (`Off`, `MatchClient`,
+    /// or `ExtendSecond`) at target `width`×`height` and `refresh_hz`. Requires
+    /// `permission::CONTROL` and `FEATURE_VIRTUAL_DISPLAY`.
+    SetVirtualDisplay {
+        mode: VirtualDisplayMode,
+        width: u16,
+        height: u16,
+        refresh_hz: u16,
+    },
+    /// Controlled → controller: reports active virtual display mode, whether a
+    /// local VDD driver is ready, active `display_id` and dimensions, plus an
+    /// optional human-readable status or fallback message.
+    VirtualDisplayState {
+        mode: VirtualDisplayMode,
+        driver_ready: bool,
+        active_display_id: u8,
+        width: u16,
+        height: u16,
+        message: String,
     },
 }
 
@@ -836,6 +887,34 @@ impl std::fmt::Debug for ControlMessage {
             Self::SystemHealth { summary } => f
                 .debug_struct("SystemHealth")
                 .field("summary", summary)
+                .finish(),
+            Self::SetVirtualDisplay {
+                mode,
+                width,
+                height,
+                refresh_hz,
+            } => f
+                .debug_struct("SetVirtualDisplay")
+                .field("mode", mode)
+                .field("width", width)
+                .field("height", height)
+                .field("refresh_hz", refresh_hz)
+                .finish(),
+            Self::VirtualDisplayState {
+                mode,
+                driver_ready,
+                active_display_id,
+                width,
+                height,
+                message,
+            } => f
+                .debug_struct("VirtualDisplayState")
+                .field("mode", mode)
+                .field("driver_ready", driver_ready)
+                .field("active_display_id", active_display_id)
+                .field("width", width)
+                .field("height", height)
+                .field("message", message)
                 .finish(),
         }
     }

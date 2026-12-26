@@ -642,7 +642,9 @@ fn every_control_message_variant_encodes_within_the_bound() {
             | ControlMessage::ClipboardStageFiles { .. }
             | ControlMessage::ClipboardFilesMounted { .. }
             | ControlMessage::CursorState { .. }
-            | ControlMessage::SystemHealth { .. } => encode_control(msg),
+            | ControlMessage::SystemHealth { .. }
+            | ControlMessage::SetVirtualDisplay { .. }
+            | ControlMessage::VirtualDisplayState { .. } => encode_control(msg),
         }
     }
     let samples = [
@@ -847,6 +849,20 @@ fn every_control_message_variant_encodes_within_the_bound() {
         },
         ControlMessage::SystemHealth {
             summary: "16核 · 内存 12/32 GB · 磁盘余 240 GB · 运行 2天".into(),
+        },
+        ControlMessage::SetVirtualDisplay {
+            mode: VirtualDisplayMode::MatchClient,
+            width: 1920,
+            height: 1200,
+            refresh_hz: 60,
+        },
+        ControlMessage::VirtualDisplayState {
+            mode: VirtualDisplayMode::ExtendSecond,
+            driver_ready: true,
+            active_display_id: 1,
+            width: 2560,
+            height: 1440,
+            message: "已开启无线扩展副屏".into(),
         },
     ];
     for msg in &samples {
@@ -1261,4 +1277,70 @@ fn device_tags_and_health_cache_sanitize_and_persist_in_settings() {
         .unwrap();
     assert!(cleared.is_empty());
     assert!(!store.load().unwrap().device_tags.contains_key("123456789"));
+}
+
+#[test]
+fn virtual_display_feature_and_control_variants_append_and_round_trip() {
+    assert_eq!(FEATURE_VIRTUAL_DISPLAY, 1 << 15);
+    assert_ne!(our_features() & FEATURE_VIRTUAL_DISPLAY, 0);
+    assert_eq!(VirtualDisplayMode::default(), VirtualDisplayMode::Off);
+
+    let expected_modes = [
+        (0u32, VirtualDisplayMode::Off, "off"),
+        (1, VirtualDisplayMode::MatchClient, "match"),
+        (2, VirtualDisplayMode::ExtendSecond, "extend"),
+    ];
+    for (wire_idx, mode, name) in expected_modes {
+        assert_eq!(mode.as_str(), name);
+        assert_eq!(VirtualDisplayMode::from_name(name), Some(mode));
+        assert_eq!(
+            encode(&mode).unwrap(),
+            wire_idx.to_le_bytes().to_vec(),
+            "VirtualDisplayMode::{mode:?} wire index must be frozen at {wire_idx}"
+        );
+    }
+    assert_eq!(VirtualDisplayMode::from_name("invalid"), None);
+
+    let set_msg = ControlMessage::SetVirtualDisplay {
+        mode: VirtualDisplayMode::ExtendSecond,
+        width: 2560,
+        height: 1600,
+        refresh_hz: 120,
+    };
+    let state_msg = ControlMessage::VirtualDisplayState {
+        mode: VirtualDisplayMode::Off,
+        driver_ready: false,
+        active_display_id: 0,
+        width: 1920,
+        height: 1080,
+        message: "被控端未安装虚拟显示器驱动（MttVDD），暂无法开启扩展副屏".into(),
+    };
+
+    let set_frame = encode_control(&set_msg).unwrap();
+    let state_frame = encode_control(&state_msg).unwrap();
+    // Strictly after SystemHealth (variant 55): wire indices 56 and 57.
+    assert_eq!(&set_frame[4..8], &56u32.to_le_bytes());
+    assert_eq!(&state_frame[4..8], &57u32.to_le_bytes());
+
+    for frame in [&set_frame, &state_frame] {
+        assert!(
+            matches!(prefix_decode_control(frame), Err(ControlReadError::Unknown)),
+            "prefix-only decoder must skip virtual display control variant"
+        );
+        assert!(
+            matches!(
+                pre_stream_report_decode_control(frame),
+                Err(ControlReadError::Unknown)
+            ),
+            "pre-3A decoder must skip virtual display control variant"
+        );
+    }
+
+    assert_eq!(decode_control(&set_frame).unwrap(), set_msg);
+    assert_eq!(decode_control(&state_frame).unwrap(), state_msg);
+
+    let set_dbg = format!("{set_msg:?}");
+    let state_dbg = format!("{state_msg:?}");
+    assert!(set_dbg.contains("SetVirtualDisplay"));
+    assert!(state_dbg.contains("VirtualDisplayState"));
 }

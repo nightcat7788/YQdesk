@@ -13,13 +13,14 @@ use iroh::{EndpointAddr, SecretKey};
 use tokio::sync::{mpsc, watch};
 use yq_core::clock::monotonic_ns;
 use yq_core::discovery::{self, LanDevice};
-use yq_core::panel::{PanelNumbers, format_hud_telemetry};
+use yq_core::panel::format_hud_telemetry;
 use yq_core::pin::PinStore;
 use yq_core::protocol::{
-    Capabilities, Codec, ColorMode, ControlMessage, CursorShape, DisplayEntry, FEATURE_AUDIO,
+    Capabilities, Codec, ColorMode, ControlMessage, DisplayEntry, FEATURE_AUDIO,
     FEATURE_FILE_TRANSFER, FEATURE_GAMEPAD, FEATURE_HIGH_FPS, FEATURE_PORT_FORWARD,
     FEATURE_PRIVACY_MODE, FEATURE_QUALITY_TIER, FEATURE_TERMINAL, FEATURE_TRUE_COLOR_444,
-    FEATURE_WOL_RELAY, QualityTier, our_features, permission,
+    FEATURE_VIRTUAL_DISPLAY, FEATURE_WOL_RELAY, QualityTier, VirtualDisplayMode, our_features,
+    permission,
 };
 use yq_core::settings::{SettingsStore, parse_share_text};
 use yq_core::ticket::Ticket;
@@ -29,7 +30,7 @@ use yq_core::transport::controller::{
 };
 use yq_core::transport::endpoint::{EndpointConfig, build_endpoint};
 use yq_core::transport::pin_alert::{PinAnswer, connect_trusting_new_key};
-use yq_core::transport::{ConnectionInfo, PathKind, RelayOpt};
+use yq_core::transport::{PathKind, RelayOpt};
 
 use crate::auth_store::{DirectoryHandle, NO_SERVER_HINT, record_recent_device};
 use crate::clipboard_host::{ClipboardHostCmd, ControllerClipboardHost};
@@ -48,6 +49,16 @@ use crate::state::{
 };
 use crate::terminal_host::{
     ControllerTerminalState, REFUSE_READ_ONLY, TERMINAL_CHUNK_MAX, split_utf8_chunks,
+};
+#[cfg(windows)]
+use crate::vdisplay_host::build_panel_numbers;
+pub(crate) use crate::vdisplay_host::{
+    apply_remote_cursor_state, reset_remote_cursor_state, should_rebuild_receiver_for_quality,
+    should_send_quality_tier,
+};
+use crate::vdisplay_host::{
+    apply_virtual_display_state, codec_for_color_mode, empty_panel_numbers,
+    reset_virtual_display_state, send_controller_virtual_display, unquote_key,
 };
 use crate::video_surface::VideoSurfaceBridge;
 
@@ -76,13 +87,6 @@ const STATS_INTERVAL: Duration = Duration::from_millis(200);
 const AUDIO_REPLY_BOUND: Duration = Duration::from_secs(2);
 const KEYFRAME_WAIT_NOTICE: &str = "画面中断，等待恢复…";
 
-fn codec_for_color_mode(mode: ColorMode) -> Codec {
-    match mode {
-        ColorMode::Yuv444 => Codec::Yuv444,
-        ColorMode::Yuv420 => Codec::H264,
-    }
-}
-
 #[derive(Debug)]
 enum SessionControlCmd {
     SelectDisplay(u8),
@@ -94,6 +98,12 @@ enum SessionControlCmd {
     SetTargetFps(u16),
     SetGamepadEnabled(bool),
     SetPrivacyMode(bool),
+    SetVirtualDisplay {
+        mode: VirtualDisplayMode,
+        width: u16,
+        height: u16,
+        refresh_hz: u16,
+    },
     SetVideoPaused(bool),
     TerminalOpen {
         cols: u16,
@@ -339,6 +349,21 @@ impl ControllerHost {
 
     pub fn set_privacy_mode(&self, enabled: bool) -> Result<(), String> {
         self.send_cmd(SessionControlCmd::SetPrivacyMode(enabled))
+    }
+
+    pub fn set_virtual_display(
+        &self,
+        mode: VirtualDisplayMode,
+        width: u16,
+        height: u16,
+        refresh_hz: u16,
+    ) -> Result<(), String> {
+        self.send_cmd(SessionControlCmd::SetVirtualDisplay {
+            mode,
+            width,
+            height,
+            refresh_hz,
+        })
     }
 
     pub fn set_video_paused(&self, paused: bool) -> Result<(), String> {
@@ -793,6 +818,8 @@ async fn run_controller_task(
                     let high_fps_supported = peer.has(FEATURE_HIGH_FPS) && can_control;
                     let gamepad_supported = peer.has(FEATURE_GAMEPAD) && can_control;
                     let port_forward_supported = peer.has(FEATURE_PORT_FORWARD) && can_control;
+                    let virtual_display_supported =
+                        peer.has(FEATURE_VIRTUAL_DISPLAY) && can_control;
                     let peer_name = if !ctx.peer_label.is_empty() {
                         ctx.peer_label.clone()
                     } else {
@@ -835,6 +862,8 @@ async fn run_controller_task(
                         s.session.gamepad_backend.clear();
                         s.session.port_forward_supported = port_forward_supported;
                         s.session.clipboard_sync = Default::default();
+                        s.session.virtual_display_supported = virtual_display_supported;
+                        reset_virtual_display_state(&mut s.session, false);
                         reset_remote_cursor_state(&mut s.session);
                     });
                     if can_control {
@@ -944,6 +973,7 @@ async fn run_controller_task(
                         s.session.privacy_mode = false;
                         s.session.gamepad_enabled = false;
                         s.session.gamepad_backend.clear();
+                        reset_virtual_display_state(&mut s.session, true);
                         reset_remote_cursor_state(&mut s.session);
                     });
                 }
@@ -1160,6 +1190,14 @@ async fn run_controller_task(
                         &summary,
                     );
                 }
+                Some(ControlMessage::VirtualDisplayState {
+                    mode,
+                    driver_ready,
+                    message,
+                    ..
+                }) => {
+                    apply_virtual_display_state(&ctx.state, mode, driver_ready, message);
+                }
                 _ => {}
             },
             cmd = cmd_rx.recv() => match cmd {
@@ -1281,6 +1319,24 @@ async fn run_controller_task(
                                 .send_control(ControlMessage::SetPrivacyMode { enabled })
                                 .await;
                         }
+                    }
+                }
+                Some(SessionControlCmd::SetVirtualDisplay {
+                    mode,
+                    width,
+                    height,
+                    refresh_hz,
+                }) => {
+                    if let Some(session) = current_session.as_ref() {
+                        send_controller_virtual_display(
+                            session,
+                            &ctx.state,
+                            mode,
+                            width,
+                            height,
+                            refresh_hz,
+                        )
+                        .await;
                     }
                 }
                 Some(SessionControlCmd::SetVideoPaused(paused)) => {
@@ -1640,26 +1696,6 @@ async fn dial_once(
     res
 }
 
-/// Whether a controller `SetQualityTier` request needs to go over the wire.
-/// Skipping no-op switches avoids triggering a redundant sender/receiver reset.
-pub(crate) fn should_send_quality_tier(applied: QualityTier, requested: QualityTier) -> bool {
-    applied != requested
-}
-
-/// Whether receiving `QualityTierApplied` requires rebuilding the local video
-/// receiver so `last_decoded` resets cleanly for the controlled side's new
-/// `run_sender` (whose frame sequence restarts at `seq = 0`).
-pub(crate) fn should_rebuild_receiver_for_quality(
-    applied: QualityTier,
-    incoming: QualityTier,
-) -> bool {
-    applied != incoming
-}
-
-fn unquote_key(s: &str) -> String {
-    s.trim().trim_matches('"').to_owned()
-}
-
 fn sync_peer_capabilities(
     session: &Arc<ControllerSession>,
     state: &Arc<AppState>,
@@ -1675,6 +1711,7 @@ fn sync_peer_capabilities(
     let high_fps_supported = peer.has(FEATURE_HIGH_FPS) && can_control;
     let gamepad_supported = peer.has(FEATURE_GAMEPAD) && can_control;
     let port_forward_supported = peer.has(FEATURE_PORT_FORWARD) && can_control;
+    let virtual_display_supported = peer.has(FEATURE_VIRTUAL_DISPLAY) && can_control;
     state.update(|s| {
         s.session.quality_supported = quality_supported;
         s.session.privacy_supported = privacy_supported;
@@ -1684,6 +1721,7 @@ fn sync_peer_capabilities(
         s.session.high_fps_supported = high_fps_supported;
         s.session.gamepad_supported = gamepad_supported;
         s.session.port_forward_supported = port_forward_supported;
+        s.session.virtual_display_supported = virtual_display_supported;
     });
     if file_supported && let Some(fh) = file_host.as_mut() {
         fh.attach_if_ready(session);
@@ -1698,20 +1736,8 @@ fn set_session_error(state: &Arc<AppState>, error: String) {
         s.session.pin_alert = None;
         s.session.headless_terminal = false;
         s.session.headless_files = false;
+        reset_virtual_display_state(&mut s.session, true);
         reset_remote_cursor_state(&mut s.session);
-    });
-}
-
-pub(crate) fn reset_remote_cursor_state(session: &mut SessionSnapshot) {
-    session.cursor_shape = CursorShape::Default.as_str().to_owned();
-    session.remote_cursor_locked = false;
-}
-
-pub(crate) fn apply_remote_cursor_state(state: &AppState, shape: CursorShape, locked: bool) {
-    let shape_str = shape.as_str().to_owned();
-    state.update(|s| {
-        s.session.cursor_shape = shape_str;
-        s.session.remote_cursor_locked = locked;
     });
 }
 
@@ -1730,41 +1756,6 @@ async fn recv_control_opt(
                 return None;
             }
         }
-    }
-}
-
-fn empty_panel_numbers(info: &ConnectionInfo) -> PanelNumbers {
-    PanelNumbers {
-        path: match info.path {
-            PathKind::Direct => "直连",
-            PathKind::Relay => "中转",
-            PathKind::Unknown => "",
-        },
-        rtt_ms: info.rtt_ms,
-        lost_fraction: info.lost_fraction,
-        ..PanelNumbers::default()
-    }
-}
-
-#[cfg(windows)]
-fn build_panel_numbers(snap: &ReceiverSnapshot, info: &ConnectionInfo) -> PanelNumbers {
-    PanelNumbers {
-        path: match info.path {
-            PathKind::Direct => "直连",
-            PathKind::Relay => "中转",
-            PathKind::Unknown => "",
-        },
-        rtt_ms: info.rtt_ms,
-        lost_fraction: info.lost_fraction,
-        decoded_bytes_per_sec: snap.decoded_bytes_per_sec,
-        fps: snap.fps,
-        glass_to_glass_p50_ns: snap.glass_to_glass_p50_ns,
-        capture_to_recv_p50_ns: snap.capture_to_recv_p50_ns,
-        decode_p50_ns: snap.decode_p50_ns,
-        render_p50_ns: snap.render_p50_ns,
-        late: snap.report.late,
-        dropped_stale: snap.report.dropped_stale,
-        last_seq: snap.last_seq,
     }
 }
 

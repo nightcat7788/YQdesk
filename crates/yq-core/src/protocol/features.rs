@@ -39,6 +39,8 @@ pub const FEATURE_RICH_CLIPBOARD: u64 = 1 << 12;
 pub const FEATURE_CURSOR_SHAPE: u64 = 1 << 13;
 /// This build supports recursive `YQDIR01` folder transfer, pull, drag-drop, and clipboard sync.
 pub const FEATURE_FOLDER_TRANSFER: u64 = 1 << 14;
+/// This build supports adaptive virtual display resolution, headless fallback, and wireless extended display.
+pub const FEATURE_VIRTUAL_DISPLAY: u64 = 1 << 15;
 
 /// The features this build speaks. Every bit stays off until its own feature
 /// plan turns it on — and a plan does so only once its feature works end to
@@ -71,6 +73,7 @@ pub fn our_features() -> u64 {
         | FEATURE_RICH_CLIPBOARD
         | FEATURE_CURSOR_SHAPE
         | FEATURE_FOLDER_TRANSFER
+        | FEATURE_VIRTUAL_DISPLAY
 }
 
 /// Read-only view of the flags a peer announced in its `Features` message;
