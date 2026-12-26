@@ -1274,14 +1274,14 @@ class _DeviceWallCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     final hasMac = device.mac.isNotEmpty;
     final osLabel = device.platform.isNotEmpty ? device.platform : '桌面设备';
     final effectiveHealth = device.healthSummary.trim().isNotEmpty
         ? device.healthSummary.trim()
         : (isSelf ? localDeviceHealth.trim() : '');
-    final onlineDotColor = device.online
-        ? const Color(0xFF16A34A)
-        : p.borderStrong;
+    final resolvedGnbIp = (gnbIp.isNotEmpty ? gnbIp : device.gnbIp).trim();
+    final onlineDotColor = device.online ? YqTheme.emerald : p.borderStrong;
 
     final moreMenu = PopupMenuButton<_DeviceCardMenuAction>(
       key: Key('device_more_menu_${device.id}'),
@@ -1408,37 +1408,49 @@ class _DeviceWallCard extends StatelessWidget {
           clipBehavior: Clip.none,
           children: [
             Container(
-              width: 44,
-              height: 44,
+              width: 42,
+              height: 42,
               decoration: BoxDecoration(
-                gradient: device.online ? YqTheme.uuAccentGradient : null,
+                gradient: device.online
+                    ? LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: isDark
+                            ? const [Color(0xFF19325E), Color(0xFF12213E)]
+                            : const [Color(0xFFEAF2FF), Color(0xFFDCE8FF)],
+                      )
+                    : null,
                 color: device.online ? null : p.cardSubtleBg,
-                borderRadius: BorderRadius.circular(12),
+                borderRadius: BorderRadius.circular(11),
                 border: Border.all(
-                  color: device.online ? p.navActiveBorder : p.border,
+                  color: device.online
+                      ? p.navActiveBorder.withAlpha(isDark ? 155 : 115)
+                      : p.border,
+                  width: 1.0,
                 ),
               ),
               child: Icon(
                 _iconForPlatform(device.platform),
-                color: device.online ? Colors.white : p.textMuted,
-                size: 22,
+                color: device.online ? p.navActiveFg : p.textMuted,
+                size: 21,
               ),
             ),
             Positioned(
               right: -2,
               bottom: -2,
               child: Container(
-                width: 13,
-                height: 13,
+                width: 12.5,
+                height: 12.5,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
                   color: onlineDotColor,
-                  border: Border.all(color: p.cardBg, width: 2.2),
+                  border: Border.all(color: p.cardBg, width: 2.0),
                   boxShadow: device.online
                       ? [
                           BoxShadow(
-                            color: onlineDotColor.withAlpha(110),
-                            blurRadius: 5,
+                            color: YqTheme.emerald.withAlpha(180),
+                            blurRadius: 6,
+                            spreadRadius: 0.8,
                           ),
                         ]
                       : null,
@@ -1447,7 +1459,7 @@ class _DeviceWallCard extends StatelessWidget {
             ),
           ],
         ),
-        const SizedBox(width: 13),
+        const SizedBox(width: 12),
         Expanded(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -1461,8 +1473,9 @@ class _DeviceWallCard extends StatelessWidget {
                     device.name.isNotEmpty ? device.name : device.id,
                     style: TextStyle(
                       color: p.textPrimary,
-                      fontSize: 15,
+                      fontSize: 14.8,
                       fontWeight: FontWeight.w700,
+                      letterSpacing: 0.1,
                     ),
                   ),
                   if (isSelf)
@@ -1489,16 +1502,16 @@ class _DeviceWallCard extends StatelessWidget {
                       border: p.okBorder,
                       fg: p.okFg,
                     ),
-                  if ((gnbIp.isNotEmpty ? gnbIp : device.gnbIp).isNotEmpty)
+                  if (resolvedGnbIp.isNotEmpty)
                     Tooltip(
-                      message:
-                          'OpenGNB 虚拟专网直连：${gnbIp.isNotEmpty ? gnbIp : device.gnbIp}',
+                      message: 'OpenGNB 虚拟专网直连：$resolvedGnbIp',
                       child: _StatusChip(
                         key: Key('device_gnb_badge_${device.id}'),
                         label: 'GNB 直连',
                         bg: p.okBg,
                         border: p.okBorder,
                         fg: p.okFg,
+                        glowDot: true,
                       ),
                     ),
                   if (device.controlled)
@@ -1524,7 +1537,7 @@ class _DeviceWallCard extends StatelessWidget {
                         : formatGroupedDeviceId(device.id),
                     style: YqTheme.monoStyle(
                       color: p.textSecondary,
-                      fontSize: 12.5,
+                      fontSize: 12.2,
                       fontWeight: FontWeight.w600,
                     ),
                   ),
@@ -1535,8 +1548,17 @@ class _DeviceWallCard extends StatelessWidget {
                       device.lanIp,
                       style: YqTheme.monoStyle(
                         color: p.okFg,
-                        fontSize: 12,
+                        fontSize: 11.8,
                         fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  if (resolvedGnbIp.isNotEmpty)
+                    Text(
+                      resolvedGnbIp,
+                      style: YqTheme.monoStyle(
+                        color: p.okFg,
+                        fontSize: 11.8,
+                        fontWeight: FontWeight.w700,
                       ),
                     ),
                   Text(
@@ -1563,29 +1585,40 @@ class _DeviceWallCard extends StatelessWidget {
               ),
               if (effectiveHealth.isNotEmpty) ...[
                 const SizedBox(height: 5),
-                Row(
+                Container(
                   key: Key('device_health_${device.id}'),
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      Icons.speed_rounded,
-                      size: 13,
-                      color: p.textMuted,
-                    ),
-                    const SizedBox(width: 4),
-                    Flexible(
-                      child: Text(
-                        effectiveHealth,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: YqTheme.monoStyle(
-                          color: p.textMuted,
-                          fontSize: 11,
-                          fontWeight: FontWeight.w500,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2.5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: p.cardSubtleBg,
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(color: p.border, width: 1.0),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.speed_rounded,
+                        size: 12.5,
+                        color: p.textMuted,
+                      ),
+                      const SizedBox(width: 4),
+                      Flexible(
+                        child: Text(
+                          effectiveHealth,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: YqTheme.monoStyle(
+                            color: p.textSecondary,
+                            fontSize: 10.8,
+                            fontWeight: FontWeight.w500,
+                          ),
                         ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ],
               if (device.tags.isNotEmpty) ...[
@@ -1622,18 +1655,20 @@ class _DeviceWallCard extends StatelessWidget {
     );
 
     final outlinedStyle = OutlinedButton.styleFrom(
-      visualDensity: compact ? VisualDensity.compact : VisualDensity.standard,
+      visualDensity: VisualDensity.compact,
       padding: EdgeInsets.symmetric(
-        horizontal: compact ? 10 : 14,
-        vertical: compact ? 8 : 11,
+        horizontal: compact ? 9 : 12,
+        vertical: compact ? 7 : 9,
       ),
+      textStyle: const TextStyle(fontSize: 12.8, fontWeight: FontWeight.w600),
     );
     final filledStyle = FilledButton.styleFrom(
-      visualDensity: compact ? VisualDensity.compact : VisualDensity.standard,
+      visualDensity: VisualDensity.compact,
       padding: EdgeInsets.symmetric(
-        horizontal: compact ? 10 : 14,
-        vertical: compact ? 8 : 11,
+        horizontal: compact ? 9 : 12,
+        vertical: compact ? 7 : 9,
       ),
+      textStyle: const TextStyle(fontSize: 12.8, fontWeight: FontWeight.w700),
     );
 
     Widget? primaryActions;
@@ -1723,7 +1758,10 @@ class _DeviceWallCard extends StatelessWidget {
                   ],
                 ),
                 if (primaryActions != null) ...[
-                  Divider(height: compact ? 16 : 20),
+                  Divider(
+                    height: compact ? 14 : 18,
+                    color: p.border.withAlpha(185),
+                  ),
                   primaryActions,
                 ],
               ],
@@ -1771,6 +1809,7 @@ class _StatusChip extends StatelessWidget {
     required this.border,
     required this.fg,
     this.mono = false,
+    this.glowDot = false,
   });
 
   final String label;
@@ -1778,26 +1817,48 @@ class _StatusChip extends StatelessWidget {
   final Color border;
   final Color fg;
   final bool mono;
+  final bool glowDot;
 
   @override
   Widget build(BuildContext context) {
+    final textWidget = Text(
+      label,
+      style: mono
+          ? YqTheme.monoStyle(
+              color: fg,
+              fontSize: 10.5,
+              fontWeight: FontWeight.w600,
+            )
+          : TextStyle(color: fg, fontSize: 10.5, fontWeight: FontWeight.w700),
+    );
+
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
       decoration: BoxDecoration(
         color: bg,
         borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: border),
+        border: Border.all(color: border.withAlpha(180), width: 1.0),
       ),
-      child: Text(
-        label,
-        style: mono
-            ? YqTheme.monoStyle(
-                color: fg,
-                fontSize: 10.5,
-                fontWeight: FontWeight.w600,
-              )
-            : TextStyle(color: fg, fontSize: 10.5, fontWeight: FontWeight.w700),
-      ),
+      child: glowDot
+          ? Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 5,
+                  height: 5,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: border,
+                    boxShadow: [
+                      BoxShadow(color: border.withAlpha(160), blurRadius: 5),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 4.5),
+                textWidget,
+              ],
+            )
+          : textWidget,
     );
   }
 }

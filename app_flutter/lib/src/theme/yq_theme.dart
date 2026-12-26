@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
-/// Semantic high-contrast palette tokens shared across Light & Dark themes.
+/// Semantic Liquid-Glass & Precision Industrial palette tokens shared across
+/// Frosted Porcelain (Light) and Obsidian Liquid Glass (Dark) themes.
 @immutable
 class YqPalette extends ThemeExtension<YqPalette> {
   const YqPalette({
@@ -59,28 +60,29 @@ class YqPalette extends ThemeExtension<YqPalette> {
   final Color warnBorder;
   final Color warnFg;
 
+  /// Frosted Porcelain light palette — crisp cool-white surfaces, zero purple.
   static const YqPalette light = YqPalette(
-    canvasBg: Color(0xFFF3F6FB),
-    sidebarBg: Color(0xFFFFFFFF),
+    canvasBg: Color(0xFFF4F7FB),
+    sidebarBg: Color(0xFFFAFCFF),
     cardBg: Color(0xFFFFFFFF),
-    cardSubtleBg: Color(0xFFF8FAFD),
-    cardHoverBg: Color(0xFFF0F5FF),
-    cardShadow: Color(0x120F172A),
-    border: Color(0xFFD8E1EE),
+    cardSubtleBg: Color(0xFFF7FAFF),
+    cardHoverBg: Color(0xFFEDF3FC),
+    cardShadow: Color(0x140F172A),
+    border: Color(0xFFDCE4F0),
     borderStrong: Color(0xFF94A3B8),
     textPrimary: Color(0xFF0F172A),
     textSecondary: Color(0xFF334155),
     textMuted: Color(0xFF64748B),
-    navActiveBg: Color(0xFFE8F0FF),
-    navActiveBorder: Color(0xFF3370FF),
+    navActiveBg: Color(0xFFEAF1FF),
+    navActiveBorder: Color(0xFF2563EB),
     navActiveFg: Color(0xFF1D4ED8),
-    okBg: Color(0xFFECFDF3),
-    okBorder: Color(0xFF16A34A),
-    okFg: Color(0xFF14532D),
+    okBg: Color(0xFFECFDF5),
+    okBorder: Color(0xFF10B981),
+    okFg: Color(0xFF047857),
     errorBg: Color(0xFFFEF2F2),
     errorBorder: Color(0xFFDC2626),
     errorFg: Color(0xFF7F1D1D),
-    infoBg: Color(0xFFEFF6FF),
+    infoBg: Color(0xFFEAF1FF),
     infoBorder: Color(0xFF2563EB),
     infoFg: Color(0xFF1E3A8A),
     warnBg: Color(0xFFFFFBEB),
@@ -88,31 +90,32 @@ class YqPalette extends ThemeExtension<YqPalette> {
     warnFg: Color(0xFF78350F),
   );
 
+  /// Obsidian Liquid Glass dark palette — deep midnight slate, zero purple.
   static const YqPalette dark = YqPalette(
-    canvasBg: Color(0xFF0B111B),
-    sidebarBg: Color(0xFF111827),
-    cardBg: Color(0xFF161F2E),
-    cardSubtleBg: Color(0xFF1D283A),
-    cardHoverBg: Color(0xFF213047),
-    cardShadow: Color(0x45000000),
-    border: Color(0xFF2B394F),
-    borderStrong: Color(0xFF64748B),
+    canvasBg: Color(0xFF080C14),
+    sidebarBg: Color(0xFF0C121E),
+    cardBg: Color(0xFF111927),
+    cardSubtleBg: Color(0xFF162032),
+    cardHoverBg: Color(0xFF1B283E),
+    cardShadow: Color(0x56000000),
+    border: Color(0xFF223047),
+    borderStrong: Color(0xFF3B4F6E),
     textPrimary: Color(0xFFF8FAFC),
     textSecondary: Color(0xFFCBD5E1),
     textMuted: Color(0xFF94A3B8),
-    navActiveBg: Color(0xFF1B3363),
-    navActiveBorder: Color(0xFF5B93FF),
+    navActiveBg: Color(0xFF15284B),
+    navActiveBorder: Color(0xFF4F8BFF),
     navActiveFg: Color(0xFF93C5FD),
-    okBg: Color(0xFF0B2E1E),
-    okBorder: Color(0xFF22C55E),
-    okFg: Color(0xFF86EFAC),
-    errorBg: Color(0xFF341319),
+    okBg: Color(0xFF08271C),
+    okBorder: Color(0xFF10B981),
+    okFg: Color(0xFF6EE7B7),
+    errorBg: Color(0xFF2E1218),
     errorBorder: Color(0xFFF87171),
     errorFg: Color(0xFFFCA5A5),
-    infoBg: Color(0xFF112647),
-    infoBorder: Color(0xFF60A5FA),
+    infoBg: Color(0xFF0E2342),
+    infoBorder: Color(0xFF4F8BFF),
     infoFg: Color(0xFFBFDBFE),
-    warnBg: Color(0xFF33240C),
+    warnBg: Color(0xFF2E200A),
     warnBorder: Color(0xFFF59E0B),
     warnFg: Color(0xFFFDE68A),
   );
@@ -210,14 +213,85 @@ class YqPalette extends ThemeExtension<YqPalette> {
   }
 }
 
+/// Reusable Nano Banana super-ellipse brand mark rendered from
+/// `assets/brand/yqdesk_icon.png` with a 1px specular micro-shimmer rim and
+/// resilient `errorBuilder` fallback.
+class YqBrandMark extends StatelessWidget {
+  const YqBrandMark({
+    super.key,
+    this.size = 34,
+    this.borderRadius,
+  });
+
+  static const String assetPath = 'assets/brand/yqdesk_icon.png';
+
+  final double size;
+  final double? borderRadius;
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final radius = BorderRadius.circular(borderRadius ?? (size * 0.27));
+    final rimColor = isDark
+        ? const Color(0x33FFFFFF)
+        : const Color(0x220F172A);
+
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        borderRadius: radius,
+        boxShadow: [
+          BoxShadow(
+            color: isDark
+                ? const Color(0x4D000000)
+                : const Color(0x1F1E3A8A),
+            blurRadius: size * 0.28,
+            offset: const Offset(0, 2),
+          ),
+        ],
+      ),
+      foregroundDecoration: BoxDecoration(
+        borderRadius: radius,
+        border: Border.all(color: rimColor, width: 1.0),
+      ),
+      child: ClipRRect(
+        borderRadius: radius,
+        child: Image.asset(
+          assetPath,
+          width: size,
+          height: size,
+          fit: BoxFit.cover,
+          filterQuality: FilterQuality.high,
+          errorBuilder: (context, error, stackTrace) {
+            return DecoratedBox(
+              decoration: const BoxDecoration(
+                gradient: YqTheme.uuAccentGradient,
+              ),
+              child: Center(
+                child: Icon(
+                  Icons.desktop_windows_rounded,
+                  color: Colors.white,
+                  size: size * 0.54,
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
 class YqTheme {
   YqTheme._();
 
-  static const Color primary = Color(0xFF3370FF);
-  static const Color primaryDark = Color(0xFF5B93FF);
-  static const Color uuIndigo = Color(0xFF2B6CB0);
-  static const Color uuDeepSurface = Color(0xFF0B111B);
-  static const Color uuPanelSurface = Color(0xFF111827);
+  static const Color primary = Color(0xFF2563EB);
+  static const Color primaryDark = Color(0xFF4F8BFF);
+  static const Color emerald = Color(0xFF10B981);
+  static const Color emeraldBright = Color(0xFF34D399);
+  static const Color uuDeepSurface = Color(0xFF080C14);
+  static const Color uuPanelSurface = Color(0xFF0C121E);
   static const double desktopBreakpoint = 760;
 
   /// High-clarity CJK + desktop UI font fallback stack.
@@ -229,7 +303,17 @@ class YqTheme {
     'sans-serif',
   ];
 
-  /// Monospace tabular-figures style for device IDs, codes, MACs, and telemetry.
+  /// Precision monospace font fallback stack.
+  static const List<String> monoFontFallback = [
+    'JetBrains Mono',
+    'Consolas',
+    'SF Mono',
+    'Menlo',
+    'monospace',
+  ];
+
+  /// Monospace tabular-figures style for 9-digit device IDs, codes, virtual IPs,
+  /// latency ms, MAC addresses, and frame-rate telemetry.
   static TextStyle monoStyle({
     required Color color,
     double fontSize = 14,
@@ -239,13 +323,8 @@ class YqTheme {
   }) {
     return TextStyle(
       color: color,
-      fontFamily: 'Consolas',
-      fontFamilyFallback: const [
-        'JetBrains Mono',
-        'SF Mono',
-        'Menlo',
-        'monospace',
-      ],
+      fontFamily: 'Cascadia Mono',
+      fontFamilyFallback: monoFontFallback,
       fontSize: fontSize,
       fontWeight: fontWeight,
       letterSpacing: letterSpacing,
@@ -254,18 +333,33 @@ class YqTheme {
     );
   }
 
+  /// Restrained royal-sapphire micro-highlight gradient (strictly zero purple).
   static const LinearGradient uuAccentGradient = LinearGradient(
     begin: Alignment.topLeft,
     end: Alignment.bottomRight,
-    colors: [Color(0xFF3370FF), Color(0xFF2B6CB0)],
+    colors: [Color(0xFF3B82F6), Color(0xFF2563EB)],
   );
 
+  /// Liquid-glass elevated card surface gradient.
+  static LinearGradient glassCardGradient(bool isDark) => LinearGradient(
+    begin: Alignment.topCenter,
+    end: Alignment.bottomCenter,
+    colors: isDark
+        ? const [Color(0xFF152033), Color(0xFF101826)]
+        : const [Color(0xFFFFFFFF), Color(0xFFFAFBFD)],
+  );
+
+  /// Top 1px specular inner highlight color for liquid-glass surfaces.
+  static Color glassSpecularHighlight(bool isDark) =>
+      isDark ? const Color(0x12FFFFFF) : const Color(0xE6FFFFFF);
+
+  /// Restrained sapphire glass chamber gradient for hero device-ID pods.
   static LinearGradient uuHeroGradient(bool isDark) => LinearGradient(
     begin: Alignment.topLeft,
     end: Alignment.bottomRight,
     colors: isDark
-        ? const [Color(0xFF132240), Color(0xFF111827)]
-        : const [Color(0xFFEEF4FF), Color(0xFFFFFFFF)],
+        ? const [Color(0xFF15233B), Color(0xFF0F1829)]
+        : const [Color(0xFFF2F7FF), Color(0xFFFFFFFF)],
   );
 
   static YqPalette paletteOf(BuildContext context) {
@@ -282,12 +376,13 @@ class YqTheme {
   static ThemeData _build(Brightness brightness, YqPalette palette) {
     final isDark = brightness == Brightness.dark;
     final brand = isDark ? primaryDark : primary;
+    final buttonFill = isDark ? const Color(0xFF2F6FED) : primary;
     final colorScheme = ColorScheme(
       brightness: brightness,
       primary: brand,
-      onPrimary: isDark ? const Color(0xFF061229) : Colors.white,
+      onPrimary: Colors.white,
       secondary: isDark ? const Color(0xFF38BDF8) : const Color(0xFF0284C7),
-      onSecondary: isDark ? const Color(0xFF051824) : Colors.white,
+      onSecondary: Colors.white,
       error: isDark ? const Color(0xFFF87171) : const Color(0xFFDC2626),
       onError: isDark ? const Color(0xFF2D0707) : Colors.white,
       surface: palette.cardBg,
@@ -311,17 +406,17 @@ class YqTheme {
         margin: EdgeInsets.zero,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(14),
-          side: BorderSide(color: palette.border, width: 1.2),
+          side: BorderSide(color: palette.border, width: 1.0),
         ),
       ),
       popupMenuTheme: PopupMenuThemeData(
         color: palette.cardBg,
         surfaceTintColor: Colors.transparent,
-        elevation: isDark ? 10 : 6,
+        elevation: isDark ? 12 : 8,
         shadowColor: palette.cardShadow,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(12),
-          side: BorderSide(color: palette.border, width: 1.2),
+          side: BorderSide(color: palette.border, width: 1.0),
         ),
         textStyle: TextStyle(
           color: palette.textPrimary,
@@ -332,10 +427,10 @@ class YqTheme {
       ),
       tooltipTheme: TooltipThemeData(
         decoration: BoxDecoration(
-          color: isDark ? const Color(0xFF1E293B) : const Color(0xFF0F172A),
+          color: isDark ? const Color(0xFF162032) : const Color(0xFF0F172A),
           borderRadius: BorderRadius.circular(8),
           border: Border.all(
-            color: isDark ? palette.border : Colors.transparent,
+            color: isDark ? palette.borderStrong : const Color(0xFF1E293B),
           ),
         ),
         textStyle: const TextStyle(
@@ -355,6 +450,7 @@ class YqTheme {
           color: palette.textPrimary,
           fontSize: 17,
           fontWeight: FontWeight.w700,
+          fontFamilyFallback: cjkFontFallback,
         ),
       ),
       navigationBarTheme: NavigationBarThemeData(
@@ -384,49 +480,84 @@ class YqTheme {
           horizontal: 14,
           vertical: 12,
         ),
-        hintStyle: TextStyle(color: palette.textMuted, fontSize: 14),
+        hintStyle: TextStyle(color: palette.textMuted, fontSize: 13.5),
         labelStyle: TextStyle(
           color: palette.textSecondary,
           fontWeight: FontWeight.w500,
         ),
         enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(10),
-          borderSide: BorderSide(color: palette.border, width: 1.3),
+          borderRadius: BorderRadius.circular(11),
+          borderSide: BorderSide(color: palette.border, width: 1.0),
         ),
         focusedBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(10),
-          borderSide: BorderSide(color: brand, width: 2),
+          borderRadius: BorderRadius.circular(11),
+          borderSide: BorderSide(color: brand, width: 1.6),
         ),
         errorBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(10),
-          borderSide: BorderSide(color: palette.errorBorder, width: 1.5),
+          borderRadius: BorderRadius.circular(11),
+          borderSide: BorderSide(color: palette.errorBorder, width: 1.2),
         ),
         focusedErrorBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(10),
-          borderSide: BorderSide(color: palette.errorBorder, width: 2),
+          borderRadius: BorderRadius.circular(11),
+          borderSide: BorderSide(color: palette.errorBorder, width: 1.6),
         ),
       ),
       filledButtonTheme: FilledButtonThemeData(
         style: FilledButton.styleFrom(
-          backgroundColor: brand,
-          foregroundColor: isDark ? const Color(0xFF061229) : Colors.white,
+          backgroundColor: buttonFill,
+          foregroundColor: Colors.white,
+          elevation: 0,
           padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 13),
-          textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+          textStyle: const TextStyle(
+            fontSize: 13.5,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 0.2,
+          ),
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(10),
+            side: BorderSide(
+              color: isDark
+                  ? const Color(0x5593C5FD)
+                  : const Color(0x26FFFFFF),
+              width: 1.0,
+            ),
           ),
         ),
       ),
       outlinedButtonTheme: OutlinedButtonThemeData(
         style: OutlinedButton.styleFrom(
           foregroundColor: palette.textPrimary,
-          side: BorderSide(color: palette.borderStrong, width: 1.2),
+          backgroundColor: isDark
+              ? const Color(0x66162032)
+              : const Color(0xCCFFFFFF),
+          side: BorderSide(color: palette.border, width: 1.0),
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-          textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+          textStyle: const TextStyle(
+            fontSize: 13.5,
+            fontWeight: FontWeight.w600,
+          ),
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(10),
           ),
         ),
+      ),
+      chipTheme: ChipThemeData(
+        backgroundColor: palette.cardSubtleBg,
+        selectedColor: palette.navActiveBg,
+        disabledColor: palette.cardSubtleBg,
+        side: BorderSide(color: palette.border, width: 1.0),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
+        labelStyle: TextStyle(
+          color: palette.textSecondary,
+          fontSize: 12.5,
+          fontWeight: FontWeight.w600,
+        ),
+        secondaryLabelStyle: TextStyle(
+          color: palette.navActiveFg,
+          fontSize: 12.5,
+          fontWeight: FontWeight.w700,
+        ),
+        checkmarkColor: palette.navActiveFg,
       ),
       switchTheme: SwitchThemeData(
         thumbColor: WidgetStateProperty.resolveWith((states) {
@@ -437,9 +568,9 @@ class YqTheme {
         }),
         trackColor: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.selected)) {
-            return brand;
+            return buttonFill;
           }
-          return isDark ? const Color(0xFF283548) : const Color(0xFFE2E8F0);
+          return isDark ? const Color(0xFF1E2B3E) : const Color(0xFFE2E8F0);
         }),
         trackOutlineColor: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.selected)) {
@@ -453,16 +584,21 @@ class YqTheme {
         surfaceTintColor: Colors.transparent,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(16),
-          side: BorderSide(color: palette.border, width: 1.2),
+          side: BorderSide(color: palette.border, width: 1.0),
         ),
       ),
       snackBarTheme: SnackBarThemeData(
         behavior: SnackBarBehavior.floating,
         backgroundColor: isDark
-            ? const Color(0xFF1E293B)
+            ? const Color(0xFF162032)
             : const Color(0xFF0F172A),
         contentTextStyle: const TextStyle(color: Colors.white, fontSize: 13),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: BorderSide(
+            color: isDark ? palette.border : const Color(0xFF1E293B),
+          ),
+        ),
       ),
     );
   }

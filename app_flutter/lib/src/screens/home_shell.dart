@@ -79,6 +79,7 @@ class _HomeShellState extends State<HomeShell> {
   Widget build(BuildContext context) {
     final state = widget.bridge.state;
     final p = YqTheme.paletteOf(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     final isDesktop =
         MediaQuery.sizeOf(context).width >= YqTheme.desktopBreakpoint;
 
@@ -101,8 +102,45 @@ class _HomeShellState extends State<HomeShell> {
         ? _BeingControlledStrip(onDisconnectAll: widget.bridge.disconnectAll)
         : const SizedBox.shrink();
 
+    final canvasStack = Stack(
+      fit: StackFit.expand,
+      children: [
+        Positioned.fill(
+          child: IgnorePointer(
+            key: const Key('home_ambient_glow_layer'),
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: RadialGradient(
+                  center: const Alignment(-0.55, -1.08),
+                  radius: 1.25,
+                  colors: isDark
+                      ? const [
+                          Color(0x1C3B82F6),
+                          Color(0x091D4ED8),
+                          Colors.transparent,
+                        ]
+                      : const [
+                          Color(0x0D2563EB),
+                          Colors.transparent,
+                        ],
+                  stops: isDark ? const [0.0, 0.46, 1.0] : const [0.0, 1.0],
+                ),
+              ),
+            ),
+          ),
+        ),
+        Column(
+          children: [
+            controlledBanner,
+            Expanded(child: body),
+          ],
+        ),
+      ],
+    );
+
     if (isDesktop) {
       return Scaffold(
+        backgroundColor: p.canvasBg,
         body: Row(
           children: [
             _DesktopSidebar(
@@ -117,47 +155,26 @@ class _HomeShellState extends State<HomeShell> {
               onAccountTap: _handleAccountAction,
             ),
             VerticalDivider(width: 1, thickness: 1, color: p.border),
-            Expanded(
-              child: Column(
-                children: [
-                  controlledBanner,
-                  Expanded(child: body),
-                ],
-              ),
-            ),
+            Expanded(child: canvasStack),
           ],
         ),
       );
     }
 
     return Scaffold(
+      backgroundColor: p.canvasBg,
       appBar: AppBar(
         titleSpacing: 12,
-        title: Row(
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(1),
+          child: Divider(height: 1, thickness: 1, color: p.border),
+        ),
+        title: const Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Container(
-              width: 28,
-              height: 28,
-              decoration: BoxDecoration(
-                gradient: YqTheme.uuAccentGradient,
-                borderRadius: BorderRadius.circular(8),
-                boxShadow: const [
-                  BoxShadow(
-                    color: Color(0x443370FF),
-                    blurRadius: 8,
-                    offset: Offset(0, 2),
-                  ),
-                ],
-              ),
-              child: const Icon(
-                Icons.desktop_windows_rounded,
-                color: Colors.white,
-                size: 16,
-              ),
-            ),
-            const SizedBox(width: 8),
-            const Flexible(
+            YqBrandMark(key: Key('mobile_brand_mark'), size: 28),
+            SizedBox(width: 8),
+            Flexible(
               child: Text(
                 'YQdesk',
                 maxLines: 1,
@@ -197,22 +214,24 @@ class _HomeShellState extends State<HomeShell> {
           ),
         ],
       ),
-      body: Column(
-        children: [
-          controlledBanner,
-          Expanded(child: body),
-        ],
-      ),
-      bottomNavigationBar: NavigationBar(
-        key: const Key('mobile_navigation_bar'),
-        selectedIndex: _currentTab.index,
-        onDestinationSelected: (idx) => _selectTab(YqNavTab.values[idx]),
-        destinations: YqNavTab.values
-            .map(
-              (tab) =>
-                  NavigationDestination(icon: Icon(tab.icon), label: tab.label),
-            )
-            .toList(growable: false),
+      body: canvasStack,
+      bottomNavigationBar: DecoratedBox(
+        decoration: BoxDecoration(
+          border: Border(top: BorderSide(color: p.border, width: 1)),
+        ),
+        child: NavigationBar(
+          key: const Key('mobile_navigation_bar'),
+          selectedIndex: _currentTab.index,
+          onDestinationSelected: (idx) => _selectTab(YqNavTab.values[idx]),
+          destinations: YqNavTab.values
+              .map(
+                (tab) => NavigationDestination(
+                  icon: Icon(tab.icon),
+                  label: tab.label,
+                ),
+              )
+              .toList(growable: false),
+        ),
       ),
     );
   }
@@ -243,35 +262,26 @@ class _DesktopSidebar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     return Container(
-      width: 224,
-      color: p.sidebarBg,
+      width: 228,
+      decoration: BoxDecoration(
+        color: p.sidebarBg,
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: isDark
+              ? const [Color(0xFF0E1624), Color(0xFF0B111C)]
+              : const [Color(0xFFFAFCFF), Color(0xFFF6F9FE)],
+        ),
+      ),
       padding: const EdgeInsets.fromLTRB(14, 20, 14, 16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(
             children: [
-              Container(
-                width: 38,
-                height: 38,
-                decoration: BoxDecoration(
-                  gradient: YqTheme.uuAccentGradient,
-                  borderRadius: BorderRadius.circular(11),
-                  boxShadow: const [
-                    BoxShadow(
-                      color: Color(0x553370FF),
-                      blurRadius: 12,
-                      offset: Offset(0, 3),
-                    ),
-                  ],
-                ),
-                child: const Icon(
-                  Icons.desktop_windows_rounded,
-                  color: Colors.white,
-                  size: 20,
-                ),
-              ),
+              const YqBrandMark(key: Key('sidebar_brand_mark'), size: 36),
               const SizedBox(width: 10),
               Expanded(
                 child: Column(
@@ -286,41 +296,48 @@ class _DesktopSidebar extends StatelessWidget {
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               color: p.textPrimary,
-                              fontSize: 17,
+                              fontSize: 16.5,
                               fontWeight: FontWeight.w800,
-                              letterSpacing: 0.3,
+                              letterSpacing: 0.25,
                             ),
                           ),
                         ),
                         const SizedBox(width: 6),
                         Container(
                           padding: const EdgeInsets.symmetric(
-                            horizontal: 5,
-                            vertical: 1,
+                            horizontal: 5.5,
+                            vertical: 1.5,
                           ),
                           decoration: BoxDecoration(
                             color: p.navActiveBg,
                             borderRadius: BorderRadius.circular(5),
                             border: Border.all(
-                              color: p.navActiveBorder.withAlpha(140),
+                              color: p.navActiveBorder.withAlpha(135),
+                              width: 1.0,
                             ),
                           ),
                           child: Text(
                             'PRO',
-                            style: TextStyle(
+                            style: YqTheme.monoStyle(
                               color: p.navActiveFg,
                               fontSize: 9.5,
                               fontWeight: FontWeight.w800,
+                              letterSpacing: 0.4,
                             ),
                           ),
                         ),
                       ],
                     ),
+                    const SizedBox(height: 1),
                     Text(
                       '4:4:4 · 144Hz',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(color: p.textMuted, fontSize: 11),
+                      style: YqTheme.monoStyle(
+                        color: p.textMuted,
+                        fontSize: 10.8,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ],
                 ),
@@ -339,7 +356,7 @@ class _DesktopSidebar extends StatelessWidget {
             ),
           ),
           const Spacer(),
-          Divider(height: 20, color: p.border.withAlpha(170)),
+          Divider(height: 20, color: p.border.withAlpha(180)),
           _SidebarThemeToggle(
             key: const Key('sidebar_theme_toggle'),
             themeMode: themeMode,
@@ -386,12 +403,10 @@ class _SidebarNavItemState extends State<_SidebarNavItem> {
   @override
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     final selected = widget.selected;
-    final bg = selected
-        ? p.navActiveBg
-        : (_hovered ? p.cardHoverBg : Colors.transparent);
     final borderColor = selected
-        ? p.navActiveBorder
+        ? p.navActiveBorder.withAlpha(isDark ? 160 : 120)
         : (_hovered ? p.border : Colors.transparent);
 
     return MouseRegion(
@@ -402,13 +417,25 @@ class _SidebarNavItemState extends State<_SidebarNavItem> {
         duration: const Duration(milliseconds: 160),
         curve: Curves.easeOutCubic,
         decoration: BoxDecoration(
-          color: bg,
+          color: selected
+              ? null
+              : (_hovered ? p.cardHoverBg : Colors.transparent),
+          gradient: selected
+              ? LinearGradient(
+                  begin: Alignment.centerLeft,
+                  end: Alignment.centerRight,
+                  colors: [
+                    p.navActiveBg,
+                    p.navActiveBg.withAlpha(isDark ? 175 : 210),
+                  ],
+                )
+              : null,
           borderRadius: BorderRadius.circular(11),
-          border: Border.all(color: borderColor, width: selected ? 1.4 : 1.1),
+          border: Border.all(color: borderColor, width: 1.0),
           boxShadow: selected
               ? [
                   BoxShadow(
-                    color: p.navActiveBorder.withAlpha(45),
+                    color: p.navActiveBorder.withAlpha(isDark ? 42 : 24),
                     blurRadius: 12,
                     offset: const Offset(0, 2),
                   ),
@@ -424,22 +451,31 @@ class _SidebarNavItemState extends State<_SidebarNavItem> {
             hoverColor: Colors.transparent,
             onTap: widget.onTap,
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 11),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10.5),
               child: Row(
                 children: [
                   AnimatedContainer(
                     duration: const Duration(milliseconds: 160),
-                    width: 3,
+                    width: 2.5,
                     height: selected ? 18 : 0,
-                    margin: EdgeInsets.only(right: selected ? 9 : 0),
+                    margin: EdgeInsets.only(right: selected ? 10 : 0),
                     decoration: BoxDecoration(
                       color: p.navActiveBorder,
                       borderRadius: BorderRadius.circular(99),
+                      boxShadow: selected
+                          ? [
+                              BoxShadow(
+                                color: p.navActiveBorder.withAlpha(190),
+                                blurRadius: 6,
+                                spreadRadius: 0.4,
+                              ),
+                            ]
+                          : null,
                     ),
                   ),
                   Icon(
                     widget.tab.icon,
-                    size: 20,
+                    size: 19.5,
                     color: selected
                         ? p.navActiveFg
                         : (_hovered ? p.textPrimary : p.textSecondary),
@@ -452,7 +488,7 @@ class _SidebarNavItemState extends State<_SidebarNavItem> {
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         color: selected ? p.navActiveFg : p.textPrimary,
-                        fontSize: 14,
+                        fontSize: 13.8,
                         fontWeight: selected
                             ? FontWeight.w700
                             : FontWeight.w500,
@@ -513,6 +549,7 @@ class _SidebarThemeToggleState extends State<_SidebarThemeToggle> {
   @override
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     return Tooltip(
       message: _themeModeTooltip(widget.themeMode),
       child: MouseRegion(
@@ -526,8 +563,10 @@ class _SidebarThemeToggleState extends State<_SidebarThemeToggle> {
             color: _hovered ? p.cardHoverBg : p.cardSubtleBg,
             borderRadius: BorderRadius.circular(10),
             border: Border.all(
-              color: _hovered ? p.navActiveBorder.withAlpha(150) : p.border,
-              width: 1.15,
+              color: _hovered
+                  ? p.navActiveBorder.withAlpha(isDark ? 150 : 120)
+                  : p.border,
+              width: 1.0,
             ),
           ),
           child: Material(
@@ -540,13 +579,13 @@ class _SidebarThemeToggleState extends State<_SidebarThemeToggle> {
               child: Padding(
                 padding: const EdgeInsets.symmetric(
                   horizontal: 11,
-                  vertical: 9,
+                  vertical: 8.5,
                 ),
                 child: Row(
                   children: [
                     Icon(
                       _themeModeIcon(widget.themeMode),
-                      size: 17,
+                      size: 16.5,
                       color: _hovered ? p.navActiveFg : p.textSecondary,
                     ),
                     const SizedBox(width: 9),
@@ -604,7 +643,7 @@ class _MobileThemeToggleButton extends StatelessWidget {
             height: 32,
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(9),
-              border: Border.all(color: p.border),
+              border: Border.all(color: p.border, width: 1.0),
             ),
             alignment: Alignment.center,
             child: Icon(
@@ -639,10 +678,12 @@ class _AccountSidebarCardState extends State<_AccountSidebarCard> {
   @override
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     final account = widget.account;
     final initial = account.username.trim().isNotEmpty
         ? account.username.trim().substring(0, 1).toUpperCase()
         : 'U';
+    final specular = YqTheme.glassSpecularHighlight(isDark);
 
     return MouseRegion(
       cursor: SystemMouseCursors.click,
@@ -661,127 +702,170 @@ class _AccountSidebarCardState extends State<_AccountSidebarCard> {
             color: account.loggedIn
                 ? (_hovered
                       ? p.navActiveBorder
-                      : p.navActiveBorder.withAlpha(170))
-                : (_hovered ? p.navActiveBorder.withAlpha(150) : p.border),
-            width: 1.25,
+                      : p.navActiveBorder.withAlpha(150))
+                : (_hovered ? p.navActiveBorder.withAlpha(135) : p.border),
+            width: 1.0,
           ),
-          boxShadow: _hovered
-              ? [
-                  BoxShadow(
-                    color: account.loggedIn
-                        ? p.navActiveBorder.withAlpha(45)
-                        : p.cardShadow,
-                    blurRadius: 12,
-                    offset: const Offset(0, 3),
-                  ),
-                ]
-              : null,
+          boxShadow: [
+            BoxShadow(
+              color: _hovered
+                  ? (account.loggedIn
+                        ? p.navActiveBorder.withAlpha(38)
+                        : p.cardShadow)
+                  : p.cardShadow.withAlpha(isDark ? 60 : 14),
+              blurRadius: _hovered ? 12 : 8,
+              offset: const Offset(0, 2),
+            ),
+          ],
         ),
-        child: Material(
-          color: Colors.transparent,
+        child: ClipRRect(
           borderRadius: BorderRadius.circular(11),
-          child: InkWell(
-            borderRadius: BorderRadius.circular(11),
-            hoverColor: Colors.transparent,
-            onTap: widget.onTap,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
-              child: Row(
-                children: [
-                  Container(
-                    width: 32,
-                    height: 32,
-                    decoration: BoxDecoration(
-                      gradient: account.loggedIn
-                          ? YqTheme.uuAccentGradient
-                          : null,
-                      color: account.loggedIn ? null : p.cardBg,
-                      shape: BoxShape.circle,
-                      border: Border.all(
-                        color: account.loggedIn
-                            ? p.navActiveBorder
-                            : p.borderStrong,
-                      ),
+          child: Stack(
+            children: [
+              Material(
+                color: Colors.transparent,
+                borderRadius: BorderRadius.circular(11),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(11),
+                  hoverColor: Colors.transparent,
+                  onTap: widget.onTap,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 9.5,
                     ),
-                    alignment: Alignment.center,
-                    child: account.loggedIn
-                        ? Text(
-                            initial,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 13.5,
-                              fontWeight: FontWeight.w800,
-                            ),
-                          )
-                        : Icon(
-                            Icons.person_outline_rounded,
-                            size: 18,
-                            color: p.textSecondary,
-                          ),
-                  ),
-                  const SizedBox(width: 9),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
+                    child: Row(
                       children: [
-                        Text(
-                          account.loggedIn ? account.username : '登录 / 注册账号',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: p.textPrimary,
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w700,
+                        Container(
+                          width: 31,
+                          height: 31,
+                          decoration: BoxDecoration(
+                            gradient: account.loggedIn
+                                ? YqTheme.uuAccentGradient
+                                : null,
+                            color: account.loggedIn ? null : p.cardBg,
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: account.loggedIn
+                                  ? p.navActiveBorder
+                                  : p.borderStrong,
+                              width: 1.0,
+                            ),
                           ),
-                        ),
-                        const SizedBox(height: 2),
-                        Row(
-                          children: [
-                            if (account.loggedIn) ...[
-                              Container(
-                                width: 7,
-                                height: 7,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: account.thisDeviceBound
-                                      ? const Color(0xFF16A34A)
-                                      : const Color(0xFFF59E0B),
+                          alignment: Alignment.center,
+                          child: account.loggedIn
+                              ? Text(
+                                  initial,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                )
+                              : Icon(
+                                  Icons.person_outline_rounded,
+                                  size: 17,
+                                  color: p.textSecondary,
                                 ),
-                              ),
-                              const SizedBox(width: 5),
-                            ],
-                            Expanded(
-                              child: Text(
+                        ),
+                        const SizedBox(width: 9),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
                                 account.loggedIn
-                                    ? (account.thisDeviceBound ? '已绑定' : '未绑定')
-                                    : '多设备同步 · 免密直连',
+                                    ? account.username
+                                    : '登录 / 注册账号',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
-                                  color: account.loggedIn
-                                      ? (account.thisDeviceBound
-                                            ? p.okFg
-                                            : p.warnFg)
-                                      : p.textMuted,
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w600,
+                                  color: p.textPrimary,
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w700,
                                 ),
                               ),
-                            ),
-                          ],
+                              const SizedBox(height: 2),
+                              Row(
+                                children: [
+                                  if (account.loggedIn) ...[
+                                    Container(
+                                      width: 6.5,
+                                      height: 6.5,
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        color: account.thisDeviceBound
+                                            ? YqTheme.emerald
+                                            : const Color(0xFFF59E0B),
+                                        boxShadow: account.thisDeviceBound
+                                            ? [
+                                                BoxShadow(
+                                                  color: YqTheme.emerald
+                                                      .withAlpha(140),
+                                                  blurRadius: 5,
+                                                ),
+                                              ]
+                                            : null,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 5),
+                                  ],
+                                  Expanded(
+                                    child: Text(
+                                      account.loggedIn
+                                          ? (account.thisDeviceBound
+                                                ? '已绑定'
+                                                : '未绑定')
+                                          : '多设备同步 · 免密直连',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        color: account.loggedIn
+                                            ? (account.thisDeviceBound
+                                                  ? p.okFg
+                                                  : p.warnFg)
+                                            : p.textMuted,
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                        Icon(
+                          Icons.chevron_right_rounded,
+                          size: 16,
+                          color: p.textMuted,
                         ),
                       ],
                     ),
                   ),
-                  Icon(
-                    Icons.chevron_right_rounded,
-                    size: 16,
-                    color: p.textMuted,
-                  ),
-                ],
+                ),
               ),
-            ),
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: IgnorePointer(
+                  child: Container(
+                    height: 1,
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        colors: [
+                          specular.withAlpha(0),
+                          specular,
+                          specular.withAlpha(0),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
       ),
@@ -820,8 +904,9 @@ class _MobileAccountActionButton extends StatelessWidget {
               borderRadius: BorderRadius.circular(10),
               border: Border.all(
                 color: account.loggedIn
-                    ? p.navActiveBorder.withAlpha(160)
+                    ? p.navActiveBorder.withAlpha(150)
                     : p.border,
+                width: 1.0,
               ),
             ),
             child: Row(
@@ -857,7 +942,7 @@ class _MobileAccountActionButton extends StatelessWidget {
                           decoration: BoxDecoration(
                             shape: BoxShape.circle,
                             color: account.thisDeviceBound
-                                ? const Color(0xFF16A34A)
+                                ? YqTheme.emerald
                                 : const Color(0xFFF59E0B),
                             border: Border.all(color: p.cardBg, width: 1),
                           ),
@@ -907,55 +992,93 @@ class _FooterStatusPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
-    final dotColor = online ? const Color(0xFF16A34A) : const Color(0xFFF59E0B);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final dotColor = online ? YqTheme.emerald : const Color(0xFFF59E0B);
+    final specular = YqTheme.glassSpecularHighlight(isDark);
+
     return Container(
       width: fullWidth ? double.infinity : null,
-      padding: EdgeInsets.symmetric(
-        horizontal: fullWidth ? 11 : 8,
-        vertical: fullWidth ? 8 : 6,
-      ),
       decoration: BoxDecoration(
-        color: p.cardSubtleBg,
+        color: online ? p.okBg.withAlpha(isDark ? 150 : 190) : p.cardSubtleBg,
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: p.border),
+        border: Border.all(
+          color: online ? p.okBorder.withAlpha(isDark ? 140 : 120) : p.border,
+          width: 1.0,
+        ),
       ),
-      child: Row(
-        mainAxisSize: fullWidth ? MainAxisSize.max : MainAxisSize.min,
-        children: [
-          Container(
-            width: 12,
-            height: 12,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: dotColor.withAlpha(42),
-            ),
-            alignment: Alignment.center,
-            child: Container(
-              width: 7,
-              height: 7,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: dotColor,
-                boxShadow: [
-                  BoxShadow(color: dotColor.withAlpha(110), blurRadius: 4),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(10),
+        child: Stack(
+          children: [
+            Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: fullWidth ? 11 : 8,
+                vertical: fullWidth ? 8 : 6,
+              ),
+              child: Row(
+                mainAxisSize: fullWidth ? MainAxisSize.max : MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 12,
+                    height: 12,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: dotColor.withAlpha(40),
+                    ),
+                    alignment: Alignment.center,
+                    child: Container(
+                      width: 6.5,
+                      height: 6.5,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: dotColor,
+                        boxShadow: [
+                          BoxShadow(
+                            color: dotColor.withAlpha(online ? 160 : 95),
+                            blurRadius: 6,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 7),
+                  Flexible(
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: online ? p.okFg : p.textSecondary,
+                        fontSize: 11.8,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
                 ],
               ),
             ),
-          ),
-          const SizedBox(width: 7),
-          Flexible(
-            child: Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: p.textSecondary,
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
+            if (fullWidth)
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: IgnorePointer(
+                  child: Container(
+                    height: 1,
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        colors: [
+                          specular.withAlpha(0),
+                          specular,
+                          specular.withAlpha(0),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
               ),
-            ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -974,7 +1097,7 @@ class _BeingControlledStrip extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
       decoration: BoxDecoration(
         color: p.warnBg,
-        border: Border(bottom: BorderSide(color: p.warnBorder, width: 1.4)),
+        border: Border(bottom: BorderSide(color: p.warnBorder, width: 1.0)),
       ),
       child: Row(
         children: [

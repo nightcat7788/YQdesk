@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:ui' show AppExitResponse;
+import 'dart:ui' show AppExitResponse, ImageFilter;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart';
 import '../bridge/yq_ffi_bridge.dart';
 import '../input/scancode_map.dart';
 import '../models/yq_state.dart';
+import '../theme/yq_theme.dart';
 import '../widgets/connect_transition_overlay.dart';
 import '../widgets/dialogs.dart';
 import '../widgets/file_transfer_drawer.dart';
@@ -1010,6 +1011,8 @@ class _StreamScreenState extends State<StreamScreen>
             _buildReconnectingOverlay(session),
           if (session.phase == YqSessionPhase.error)
             _buildErrorOverlay(session),
+          if (session.clipboardSync.isVisible)
+            _buildClipboardSyncCapsule(session),
           if (session.phase == YqSessionPhase.connected ||
               session.phase == YqSessionPhase.reconnecting)
             YqStreamHud(
@@ -1122,8 +1125,6 @@ class _StreamScreenState extends State<StreamScreen>
               !_isTerminalDrawerOpen &&
               !_isPortForwardDrawerOpen)
             _buildNarrowTouchPill(session),
-          if (session.clipboardSync.isVisible)
-            _buildClipboardSyncCapsule(session),
           if (_isKeybarOpen &&
               !session.readOnly &&
               session.phase == YqSessionPhase.connected)
@@ -1248,127 +1249,152 @@ class _StreamScreenState extends State<StreamScreen>
         alignment: Alignment.bottomLeft,
         child: Padding(
           padding: const EdgeInsets.only(left: 12, bottom: 12),
-          child: Material(
-            key: const Key('narrow_touch_controls_pill'),
-            color: const Color(0xE60D1526),
-            borderRadius: BorderRadius.circular(999),
-            elevation: 8,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(color: const Color(0xFF2D3E5B), width: 1.1),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  InkWell(
-                    key: const Key('narrow_touch_mode_btn'),
-                    borderRadius: BorderRadius.circular(999),
-                    onTap: () => widget.bridge.setTouchMode(
-                      isPointer ? YqTouchMode.direct : YqTouchMode.pointer,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(999),
+              boxShadow: const [
+                BoxShadow(
+                  color: Color(0x66000000),
+                  blurRadius: 16,
+                  offset: Offset(0, 5),
+                ),
+              ],
+            ),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(999),
+              child: BackdropFilter(
+                filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+                child: Material(
+                  key: const Key('narrow_touch_controls_pill'),
+                  color: const Color(0xCC0C1322),
+                  borderRadius: BorderRadius.circular(999),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 4,
                     ),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 4,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: const Color(0x38FFFFFF),
+                        width: 1.0,
                       ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        InkWell(
+                          key: const Key('narrow_touch_mode_btn'),
+                          borderRadius: BorderRadius.circular(999),
+                          onTap: () => widget.bridge.setTouchMode(
                             isPointer
-                                ? Icons.mouse_rounded
-                                : Icons.touch_app_rounded,
-                            size: 14,
-                            color: const Color(0xFF34D399),
+                                ? YqTouchMode.direct
+                                : YqTouchMode.pointer,
                           ),
-                          const SizedBox(width: 4),
-                          Text(
-                            isPointer ? '指针' : '直点',
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w700,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 4,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  isPointer
+                                      ? Icons.mouse_rounded
+                                      : Icons.touch_app_rounded,
+                                  size: 14,
+                                  color: const Color(0xFF34D399),
+                                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  isPointer ? '指针' : '直点',
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        if (!session.readOnly) ...[
+                          Container(
+                            width: 1,
+                            height: 14,
+                            color: const Color(0x33FFFFFF),
+                          ),
+                          InkWell(
+                            key: const Key('narrow_ime_btn'),
+                            borderRadius: BorderRadius.circular(999),
+                            onTap: _openSoftKeyboard,
+                            child: const Padding(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 4,
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.translate_rounded,
+                                    size: 13,
+                                    color: Color(0xFFFDE68A),
+                                  ),
+                                  SizedBox(width: 4),
+                                  Text(
+                                    '输入法',
+                                    style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          Container(
+                            width: 1,
+                            height: 14,
+                            color: const Color(0x33FFFFFF),
+                          ),
+                          InkWell(
+                            key: const Key('narrow_keybar_btn'),
+                            borderRadius: BorderRadius.circular(999),
+                            onTap: _toggleVirtualKeybar,
+                            child: const Padding(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 4,
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.keyboard_alt_outlined,
+                                    size: 14,
+                                    color: Color(0xFF93C5FD),
+                                  ),
+                                  SizedBox(width: 4),
+                                  Text(
+                                    '按键',
+                                    style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
                           ),
                         ],
-                      ),
+                      ],
                     ),
                   ),
-                  if (!session.readOnly) ...[
-                    Container(
-                      width: 1,
-                      height: 14,
-                      color: const Color(0xFF2D3E5B),
-                    ),
-                    InkWell(
-                      key: const Key('narrow_ime_btn'),
-                      borderRadius: BorderRadius.circular(999),
-                      onTap: _openSoftKeyboard,
-                      child: const Padding(
-                        padding: EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 4,
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.translate_rounded,
-                              size: 13,
-                              color: Color(0xFFFDE68A),
-                            ),
-                            SizedBox(width: 4),
-                            Text(
-                              '输入法',
-                              style: TextStyle(
-                                color: Colors.white,
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    Container(
-                      width: 1,
-                      height: 14,
-                      color: const Color(0xFF2D3E5B),
-                    ),
-                    InkWell(
-                      key: const Key('narrow_keybar_btn'),
-                      borderRadius: BorderRadius.circular(999),
-                      onTap: _toggleVirtualKeybar,
-                      child: const Padding(
-                        padding: EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 4,
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.keyboard_alt_outlined,
-                              size: 14,
-                              color: Color(0xFF93C5FD),
-                            ),
-                            SizedBox(width: 4),
-                            Text(
-                              '按键',
-                              style: TextStyle(
-                                color: Colors.white,
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                ],
+                ),
               ),
             ),
           ),
@@ -1475,21 +1501,21 @@ class _StreamScreenState extends State<StreamScreen>
     final isSyncing = sync.isSyncing;
 
     final surfaceColor = isError
-        ? const Color(0xF02B1115)
+        ? const Color(0xCC291015)
         : isConfirm
-        ? const Color(0xF01C180E)
+        ? const Color(0xCC1C170C)
         : isVirtualReady
-        ? const Color(0xF00B1F1D)
-        : const Color(0xF00F172A);
+        ? const Color(0xCC091D1A)
+        : const Color(0xCC0C1423);
     final borderColor = isError
         ? const Color(0xFFEF4444)
         : isConfirm
         ? const Color(0xFFF59E0B)
         : isVirtualReady
-        ? const Color(0xFF14B8A6)
+        ? const Color(0xFF10B981)
         : isReady
         ? const Color(0xFF10B981)
-        : const Color(0xFF3370FF);
+        : const Color(0xFF4F8BFF);
     final accentColor = isError
         ? const Color(0xFFF87171)
         : isConfirm
@@ -1667,9 +1693,9 @@ class _StreamScreenState extends State<StreamScreen>
                         subline,
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: Color(0xFF94A3B8),
-                          fontSize: 11,
+                        style: YqTheme.monoStyle(
+                          color: const Color(0xFF94A3B8),
+                          fontSize: 10.8,
                           fontWeight: FontWeight.w500,
                         ),
                       ),
@@ -1679,81 +1705,100 @@ class _StreamScreenState extends State<StreamScreen>
 
                 final secondaryAction = confirmBtn ?? openLocBtn;
 
-                return Material(
-                  key: const Key('clipboard_sync_capsule'),
-                  color: surfaceColor,
-                  borderRadius: BorderRadius.circular(14),
-                  elevation: 12,
-                  shadowColor: const Color(0xAA020617),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 13,
-                      vertical: 9,
-                    ),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(
-                        color: borderColor.withValues(alpha: 0.78),
-                        width: 1.15,
+                return DecoratedBox(
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(14),
+                    boxShadow: const [
+                      BoxShadow(
+                        color: Color(0x78000000),
+                        blurRadius: 22,
+                        offset: Offset(0, 8),
                       ),
-                      gradient: LinearGradient(
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                        colors: [
-                          Colors.white.withValues(alpha: 0.05),
-                          Colors.transparent,
-                        ],
-                      ),
-                    ),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            leading,
-                            const SizedBox(width: 10),
-                            Expanded(child: textColumn),
-                            if (!isCompact && secondaryAction != null) ...[
-                              const SizedBox(width: 8),
-                              secondaryAction,
-                            ],
-                            if (cancelBtn != null) ...[
-                              const SizedBox(width: 8),
-                              cancelBtn,
-                            ],
-                            if (dismissBtn != null) ...[
-                              const SizedBox(width: 4),
-                              dismissBtn,
-                            ],
-                          ],
-                        ),
-                        if (isCompact && secondaryAction != null) ...[
-                          const SizedBox(height: 8),
-                          Wrap(
-                            alignment: WrapAlignment.end,
-                            spacing: 8,
-                            runSpacing: 6,
-                            children: [secondaryAction],
+                    ],
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(14),
+                    child: BackdropFilter(
+                      filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+                      child: Material(
+                        key: const Key('clipboard_sync_capsule'),
+                        color: surfaceColor,
+                        borderRadius: BorderRadius.circular(14),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 13,
+                            vertical: 9,
                           ),
-                        ],
-                        if (isSyncing) ...[
-                          const SizedBox(height: 7),
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(999),
-                            child: LinearProgressIndicator(
-                              key: const Key('clipboard_sync_progress_bar'),
-                              value: sync.progress.clamp(0.0, 1.0),
-                              minHeight: 3.5,
-                              backgroundColor: const Color(0xFF1E293B),
-                              valueColor: AlwaysStoppedAnimation<Color>(
-                                accentColor,
-                              ),
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(
+                              color: borderColor.withValues(alpha: 0.72),
+                              width: 1.0,
+                            ),
+                            gradient: LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              colors: [
+                                Colors.white.withValues(alpha: 0.08),
+                                Colors.transparent,
+                              ],
                             ),
                           ),
-                        ],
-                      ],
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  leading,
+                                  const SizedBox(width: 10),
+                                  Expanded(child: textColumn),
+                                  if (!isCompact &&
+                                      secondaryAction != null) ...[
+                                    const SizedBox(width: 8),
+                                    secondaryAction,
+                                  ],
+                                  if (cancelBtn != null) ...[
+                                    const SizedBox(width: 8),
+                                    cancelBtn,
+                                  ],
+                                  if (dismissBtn != null) ...[
+                                    const SizedBox(width: 4),
+                                    dismissBtn,
+                                  ],
+                                ],
+                              ),
+                              if (isCompact && secondaryAction != null) ...[
+                                const SizedBox(height: 8),
+                                Wrap(
+                                  alignment: WrapAlignment.end,
+                                  spacing: 8,
+                                  runSpacing: 6,
+                                  children: [secondaryAction],
+                                ),
+                              ],
+                              if (isSyncing) ...[
+                                const SizedBox(height: 7),
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(999),
+                                  child: LinearProgressIndicator(
+                                    key: const Key(
+                                      'clipboard_sync_progress_bar',
+                                    ),
+                                    value: sync.progress.clamp(0.0, 1.0),
+                                    minHeight: 3.5,
+                                    backgroundColor: const Color(0xFF1E293B),
+                                    valueColor: AlwaysStoppedAnimation<Color>(
+                                      accentColor,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ),
                     ),
                   ),
                 );

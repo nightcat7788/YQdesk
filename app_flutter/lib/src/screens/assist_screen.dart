@@ -205,14 +205,15 @@ class _AssistScreenState extends State<AssistScreen> {
                   ),
                   Container(
                     padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
+                      horizontal: 11,
                       vertical: 6,
                     ),
                     decoration: BoxDecoration(
                       gradient: YqTheme.uuHeroGradient(isDark),
                       borderRadius: BorderRadius.circular(999),
                       border: Border.all(
-                        color: p.navActiveBorder.withAlpha(140),
+                        color: p.navActiveBorder.withAlpha(isDark ? 140 : 110),
+                        width: 1.0,
                       ),
                     ),
                     child: Row(
@@ -229,7 +230,7 @@ class _AssistScreenState extends State<AssistScreen> {
                             'QUIC · 4:4:4 真彩 · 144Hz 就绪',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
+                            style: YqTheme.monoStyle(
                               color: p.navActiveFg,
                               fontSize: 11.5,
                               fontWeight: FontWeight.w700,
@@ -376,10 +377,6 @@ class _AssistScreenState extends State<AssistScreen> {
                   children: [
                     Container(
                       width: double.infinity,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 14,
-                      ),
                       decoration: BoxDecoration(
                         gradient: YqTheme.uuHeroGradient(
                           Theme.of(context).brightness == Brightness.dark,
@@ -387,186 +384,276 @@ class _AssistScreenState extends State<AssistScreen> {
                         borderRadius: BorderRadius.circular(14),
                         border: Border.all(
                           color: allow
-                              ? p.navActiveBorder.withAlpha(150)
+                              ? p.navActiveBorder.withAlpha(130)
                               : p.border,
-                          width: 1.3,
+                          width: 1.0,
                         ),
+                        boxShadow: [
+                          BoxShadow(
+                            color: p.cardShadow.withAlpha(
+                              Theme.of(context).brightness == Brightness.dark
+                                  ? 70
+                                  : 18,
+                            ),
+                            blurRadius: 14,
+                            offset: const Offset(0, 4),
+                          ),
+                        ],
                       ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(
-                            children: [
-                              Text(
-                                '设备 ID',
-                                style: TextStyle(
-                                  color: p.textSecondary,
-                                  fontSize: 12.5,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                              const Spacer(),
-                              TextButton.icon(
-                                key: const Key('copy_share_text_button'),
-                                onPressed: !allow
-                                    ? null
-                                    : hasRegisteredId
-                                    ? () => _copyText(
-                                        state.deviceCode.isNotEmpty
-                                            ? '设备 ID：${state.formattedDeviceId}\n验证码：${state.deviceCode}'
-                                            : '设备 ID：${state.formattedDeviceId}',
-                                        state.deviceCode.isNotEmpty
-                                            ? '分享文案（ID + 验证码）'
-                                            : '设备 ID',
-                                      )
-                                    : state.ticket.isNotEmpty
-                                    ? () => _copyText(state.ticket, '直连票据')
-                                    : null,
-                                icon: const Icon(
-                                  Icons.copy_all_rounded,
-                                  size: 16,
-                                ),
-                                label: Text(
-                                  hasRegisteredId ? '复制分享文案' : '复制直连票据',
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 4),
-                          Row(
-                            children: [
-                              Expanded(
-                                child: SelectableText(
-                                  state.formattedDeviceId,
-                                  style: YqTheme.monoStyle(
-                                    color: p.textPrimary,
-                                    fontSize: 28,
-                                    fontWeight: FontWeight.w800,
-                                    letterSpacing: 1.4,
-                                  ),
-                                ),
-                              ),
-                              IconButton(
-                                key: const Key('copy_device_id_button'),
-                                tooltip: hasRegisteredId
-                                    ? '复制设备 ID'
-                                    : '尚未注册设备 ID',
-                                onPressed: allow && hasRegisteredId
-                                    ? () => _copyText(compactId, '设备 ID')
-                                    : null,
-                                icon: const Icon(Icons.copy_rounded, size: 19),
-                              ),
-                            ],
-                          ),
-                          const Divider(height: 18),
-                          if (state.service.running && state.deviceCode.isEmpty)
-                            Container(
-                              key: const Key('service_managed_code_hint'),
-                              width: double.infinity,
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(14),
+                        child: Stack(
+                          children: [
+                            Padding(
                               padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 10,
+                                horizontal: 16,
+                                vertical: 14,
                               ),
-                              decoration: BoxDecoration(
-                                color: p.infoBg,
-                                borderRadius: BorderRadius.circular(8),
-                                border: Border.all(
-                                  color: p.infoBorder.withAlpha(140),
-                                ),
-                              ),
-                              child: Row(
+                              child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  Icon(
-                                    Icons.lock_person_rounded,
-                                    size: 17,
-                                    color: p.infoBorder,
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Expanded(
-                                    child: Text(
-                                      '已由系统服务托管，请使用固定访问密码或可信设备连接',
-                                      style: TextStyle(
-                                        color: p.infoFg,
-                                        fontSize: 12.5,
-                                        height: 1.4,
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            )
-                          else
-                            Row(
-                              children: [
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
+                                  Row(
                                     children: [
+                                      Container(
+                                        width: 6,
+                                        height: 6,
+                                        decoration: BoxDecoration(
+                                          shape: BoxShape.circle,
+                                          color: allow
+                                              ? YqTheme.emerald
+                                              : p.borderStrong,
+                                          boxShadow: allow
+                                              ? [
+                                                  BoxShadow(
+                                                    color: YqTheme.emerald
+                                                        .withAlpha(160),
+                                                    blurRadius: 6,
+                                                  ),
+                                                ]
+                                              : null,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 7),
                                       Text(
-                                        '临时验证码',
+                                        '设备 ID',
                                         style: TextStyle(
                                           color: p.textSecondary,
                                           fontSize: 12.5,
-                                          fontWeight: FontWeight.w600,
+                                          fontWeight: FontWeight.w700,
+                                          letterSpacing: 0.3,
                                         ),
                                       ),
-                                      const SizedBox(height: 4),
-                                      Container(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 10,
-                                          vertical: 4,
+                                      const Spacer(),
+                                      TextButton.icon(
+                                        key: const Key(
+                                          'copy_share_text_button',
                                         ),
-                                        decoration: BoxDecoration(
-                                          color: p.cardBg,
-                                          borderRadius: BorderRadius.circular(
-                                            999,
-                                          ),
-                                          border: Border.all(color: p.border),
+                                        onPressed: !allow
+                                            ? null
+                                            : hasRegisteredId
+                                            ? () => _copyText(
+                                                state.deviceCode.isNotEmpty
+                                                    ? '设备 ID：${state.formattedDeviceId}\n验证码：${state.deviceCode}'
+                                                    : '设备 ID：${state.formattedDeviceId}',
+                                                state.deviceCode.isNotEmpty
+                                                    ? '分享文案（ID + 验证码）'
+                                                    : '设备 ID',
+                                              )
+                                            : state.ticket.isNotEmpty
+                                            ? () =>
+                                                  _copyText(state.ticket, '直连票据')
+                                            : null,
+                                        icon: const Icon(
+                                          Icons.copy_all_rounded,
+                                          size: 16,
                                         ),
-                                        child: Text(
-                                          displayCode,
-                                          key: const Key(
-                                            'local_device_code_text',
-                                          ),
-                                          style: YqTheme.monoStyle(
-                                            color: p.textPrimary,
-                                            fontSize: 19,
-                                            fontWeight: FontWeight.w700,
-                                            letterSpacing: 2.2,
-                                          ),
+                                        label: Text(
+                                          hasRegisteredId
+                                              ? '复制分享文案'
+                                              : '复制直连票据',
                                         ),
                                       ),
                                     ],
                                   ),
-                                ),
-                                IconButton(
-                                  key: const Key('toggle_local_code_visibility'),
-                                  tooltip: _showLocalCode ? '隐藏验证码' : '显示验证码',
-                                  onPressed: () => setState(
-                                    () => _showLocalCode = !_showLocalCode,
+                                  const SizedBox(height: 6),
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: SelectableText(
+                                          state.formattedDeviceId,
+                                          style: YqTheme.monoStyle(
+                                            color: p.textPrimary,
+                                            fontSize: 30,
+                                            fontWeight: FontWeight.w800,
+                                            letterSpacing: 1.8,
+                                          ),
+                                        ),
+                                      ),
+                                      IconButton(
+                                        key: const Key(
+                                          'copy_device_id_button',
+                                        ),
+                                        tooltip: hasRegisteredId
+                                            ? '复制设备 ID'
+                                            : '尚未注册设备 ID',
+                                        onPressed: allow && hasRegisteredId
+                                            ? () =>
+                                                  _copyText(compactId, '设备 ID')
+                                            : null,
+                                        icon: const Icon(
+                                          Icons.copy_rounded,
+                                          size: 19,
+                                        ),
+                                      ),
+                                    ],
                                   ),
-                                  icon: Icon(
-                                    _showLocalCode
-                                        ? Icons.visibility_off_rounded
-                                        : Icons.visibility_rounded,
+                                  Divider(
+                                    height: 18,
+                                    color: p.border.withAlpha(190),
                                   ),
-                                ),
-                                IconButton(
-                                  tooltip: '复制验证码',
-                                  onPressed: allow
-                                      ? () => _copyText(state.deviceCode, '验证码')
-                                      : null,
-                                  icon: const Icon(
-                                    Icons.copy_rounded,
-                                    size: 19,
-                                  ),
-                                ),
-                              ],
+                                  if (state.service.running &&
+                                      state.deviceCode.isEmpty)
+                                    Container(
+                                      key: const Key(
+                                        'service_managed_code_hint',
+                                      ),
+                                      width: double.infinity,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 12,
+                                        vertical: 10,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: p.infoBg,
+                                        borderRadius: BorderRadius.circular(9),
+                                        border: Border.all(
+                                          color: p.infoBorder.withAlpha(140),
+                                        ),
+                                      ),
+                                      child: Row(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Icon(
+                                            Icons.lock_person_rounded,
+                                            size: 17,
+                                            color: p.infoBorder,
+                                          ),
+                                          const SizedBox(width: 8),
+                                          Expanded(
+                                            child: Text(
+                                              '已由系统服务托管，请使用固定访问密码或可信设备连接',
+                                              style: TextStyle(
+                                                color: p.infoFg,
+                                                fontSize: 12.5,
+                                                height: 1.4,
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    )
+                                  else
+                                    Row(
+                                      children: [
+                                        Expanded(
+                                          child: Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              Text(
+                                                '临时验证码',
+                                                style: TextStyle(
+                                                  color: p.textSecondary,
+                                                  fontSize: 12,
+                                                  fontWeight: FontWeight.w600,
+                                                ),
+                                              ),
+                                              const SizedBox(height: 5),
+                                              Container(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                      horizontal: 12,
+                                                      vertical: 5,
+                                                    ),
+                                                decoration: BoxDecoration(
+                                                  color: p.cardBg,
+                                                  borderRadius:
+                                                      BorderRadius.circular(
+                                                        999,
+                                                      ),
+                                                  border: Border.all(
+                                                    color: p.border,
+                                                    width: 1.0,
+                                                  ),
+                                                ),
+                                                child: Text(
+                                                  displayCode,
+                                                  key: const Key(
+                                                    'local_device_code_text',
+                                                  ),
+                                                  style: YqTheme.monoStyle(
+                                                    color: p.textPrimary,
+                                                    fontSize: 18.5,
+                                                    fontWeight: FontWeight.w700,
+                                                    letterSpacing: 2.4,
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                        IconButton(
+                                          key: const Key(
+                                            'toggle_local_code_visibility',
+                                          ),
+                                          tooltip: _showLocalCode
+                                              ? '隐藏验证码'
+                                              : '显示验证码',
+                                          onPressed: () => setState(
+                                            () => _showLocalCode =
+                                                !_showLocalCode,
+                                          ),
+                                          icon: Icon(
+                                            _showLocalCode
+                                                ? Icons.visibility_off_rounded
+                                                : Icons.visibility_rounded,
+                                          ),
+                                        ),
+                                        IconButton(
+                                          tooltip: '复制验证码',
+                                          onPressed: allow
+                                              ? () => _copyText(
+                                                  state.deviceCode,
+                                                  '验证码',
+                                                )
+                                              : null,
+                                          icon: const Icon(
+                                            Icons.copy_rounded,
+                                            size: 19,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                ],
+                              ),
                             ),
-                        ],
+                            Positioned(
+                              top: 0,
+                              left: 0,
+                              right: 0,
+                              child: IgnorePointer(
+                                child: Container(
+                                  height: 1,
+                                  color: YqTheme.glassSpecularHighlight(
+                                    Theme.of(context).brightness ==
+                                        Brightness.dark,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                     if (!allow) ...[
@@ -1006,6 +1093,7 @@ class _AssistScreenState extends State<AssistScreen> {
     required bool expandCard,
   }) {
     final p = YqTheme.paletteOf(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     return YqSectionCard(
       key: const Key('assist_partner_connect_card'),
       title: '远程控制伙伴',
@@ -1025,36 +1113,71 @@ class _AssistScreenState extends State<AssistScreen> {
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              TextField(
-                key: const Key('partner_id_field'),
-                controller: _partnerIdController,
-                onChanged: _trySmartSplit,
-                decoration: const InputDecoration(
-                  labelText: '伙伴设备 ID / 分享文案 / 票据',
-                  hintText: '例如 619 204 831 或粘贴完整分享文本',
-                  prefixIcon: Icon(Icons.desktop_windows_rounded, size: 20),
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  gradient: YqTheme.uuHeroGradient(isDark),
+                  borderRadius: BorderRadius.circular(13),
+                  border: Border.all(color: p.border, width: 1.0),
                 ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                key: const Key('partner_code_field'),
-                controller: _partnerCodeController,
-                obscureText: !_showPartnerCode,
-                onSubmitted: (_) => _connectNow(),
-                decoration: InputDecoration(
-                  labelText: '访问验证码（可选）',
-                  hintText: '留空则由对方弹窗手动确认',
-                  prefixIcon: const Icon(Icons.lock_outline_rounded, size: 20),
-                  suffixIcon: IconButton(
-                    tooltip: _showPartnerCode ? '隐藏验证码' : '显示验证码',
-                    onPressed: () =>
-                        setState(() => _showPartnerCode = !_showPartnerCode),
-                    icon: Icon(
-                      _showPartnerCode
-                          ? Icons.visibility_off_rounded
-                          : Icons.visibility_rounded,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    TextField(
+                      key: const Key('partner_id_field'),
+                      controller: _partnerIdController,
+                      onChanged: _trySmartSplit,
+                      style: YqTheme.monoStyle(
+                        color: p.textPrimary,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.6,
+                      ),
+                      decoration: InputDecoration(
+                        fillColor: p.cardBg,
+                        labelText: '伙伴设备 ID / 分享文案 / 票据',
+                        hintText: '例如 619 204 831 或粘贴完整分享文本',
+                        prefixIcon: Icon(
+                          Icons.search_rounded,
+                          size: 20,
+                          color: p.navActiveFg,
+                        ),
+                      ),
                     ),
-                  ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      key: const Key('partner_code_field'),
+                      controller: _partnerCodeController,
+                      obscureText: !_showPartnerCode,
+                      onSubmitted: (_) => _connectNow(),
+                      style: YqTheme.monoStyle(
+                        color: p.textPrimary,
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: 1.0,
+                      ),
+                      decoration: InputDecoration(
+                        fillColor: p.cardBg,
+                        labelText: '访问验证码（可选）',
+                        hintText: '留空则由对方弹窗手动确认',
+                        prefixIcon: const Icon(
+                          Icons.lock_outline_rounded,
+                          size: 20,
+                        ),
+                        suffixIcon: IconButton(
+                          tooltip: _showPartnerCode ? '隐藏验证码' : '显示验证码',
+                          onPressed: () => setState(
+                            () => _showPartnerCode = !_showPartnerCode,
+                          ),
+                          icon: Icon(
+                            _showPartnerCode
+                                ? Icons.visibility_off_rounded
+                                : Icons.visibility_rounded,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
               const SizedBox(height: 14),
@@ -1108,11 +1231,38 @@ class _AssistScreenState extends State<AssistScreen> {
           ),
           Padding(
             padding: const EdgeInsets.only(top: 16),
-            child: FilledButton.icon(
-              key: const Key('connect_partner_button'),
-              onPressed: _connectNow,
-              icon: const Icon(Icons.rocket_launch_rounded, size: 18),
-              label: const Text('连接伙伴设备'),
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(11),
+                boxShadow: [
+                  BoxShadow(
+                    color: const Color(0xFF2563EB).withAlpha(isDark ? 68 : 42),
+                    blurRadius: 16,
+                    offset: const Offset(0, 4),
+                  ),
+                ],
+              ),
+              child: FilledButton.icon(
+                key: const Key('connect_partner_button'),
+                style: FilledButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 20,
+                    vertical: 14,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(11),
+                    side: BorderSide(
+                      color: isDark
+                          ? const Color(0x6693C5FD)
+                          : const Color(0x33FFFFFF),
+                      width: 1.0,
+                    ),
+                  ),
+                ),
+                onPressed: _connectNow,
+                icon: const Icon(Icons.rocket_launch_rounded, size: 18),
+                label: const Text('连接伙伴设备'),
+              ),
             ),
           ),
         ],
@@ -1273,11 +1423,18 @@ class _AssistScreenState extends State<AssistScreen> {
                                   height: 11,
                                   decoration: BoxDecoration(
                                     shape: BoxShape.circle,
-                                    color: const Color(0xFF16A34A),
+                                    color: YqTheme.emerald,
                                     border: Border.all(
                                       color: p.cardBg,
                                       width: 1.8,
                                     ),
+                                    boxShadow: [
+                                      BoxShadow(
+                                        color: YqTheme.emerald.withAlpha(170),
+                                        blurRadius: 6,
+                                        spreadRadius: 0.6,
+                                      ),
+                                    ],
                                   ),
                                 ),
                               ),
@@ -1519,12 +1676,22 @@ class _AssistScreenState extends State<AssistScreen> {
                                         decoration: BoxDecoration(
                                           shape: BoxShape.circle,
                                           color: item.online
-                                              ? const Color(0xFF16A34A)
+                                              ? YqTheme.emerald
                                               : p.borderStrong,
                                           border: Border.all(
                                             color: p.cardBg,
                                             width: 1.8,
                                           ),
+                                          boxShadow: item.online
+                                              ? [
+                                                  BoxShadow(
+                                                    color: YqTheme.emerald
+                                                        .withAlpha(160),
+                                                    blurRadius: 6,
+                                                    spreadRadius: 0.5,
+                                                  ),
+                                                ]
+                                              : null,
                                         ),
                                       ),
                                     ),

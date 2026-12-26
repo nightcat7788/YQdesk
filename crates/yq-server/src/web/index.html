@@ -6,35 +6,66 @@
   <title>YQdesk · 免安装网页远控工作台</title>
   <style>
     :root {
-      --bg-0: #070b14;
-      --bg-1: #0e1628;
-      --glass: rgba(16, 24, 42, 0.76);
-      --glass-strong: rgba(12, 18, 32, 0.92);
-      --border: rgba(148, 163, 184, 0.16);
-      --border-hi: rgba(56, 189, 248, 0.42);
-      --text: #f1f5f9;
-      --muted: #94a3b8;
-      --accent: #38bdf8;
-      --accent-2: #6366f1;
-      --ok: #22c55e;
+      --bg-0: #080c14;
+      --bg-1: #0c121e;
+      --glass: rgba(17, 25, 39, 0.82);
+      --glass-subtle: rgba(22, 32, 50, 0.78);
+      --glass-strong: rgba(12, 18, 30, 0.90);
+      --border: #223047;
+      --border-hi: rgba(79, 139, 255, 0.55);
+      --primary: #3b82f6;
+      --primary-hi: #4f8bff;
+      --ok: #10b981;
+      --ok-hi: #34d399;
       --warn: #f59e0b;
       --danger: #ef4444;
+      --text: #f1f5f9;
+      --text-secondary: #cbd5e1;
+      --muted: #8b9bb4;
+      --mono: "Cascadia Mono", "JetBrains Mono", Consolas, ui-monospace, monospace;
       --radius: 16px;
+      --glass-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 16px 40px rgba(0, 0, 0, 0.38);
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     html, body {
       height: 100%;
       background:
-        radial-gradient(900px 520px at 12% -8%, rgba(56, 189, 248, 0.16), transparent 60%),
-        radial-gradient(820px 500px at 90% 8%, rgba(99, 102, 241, 0.15), transparent 60%),
+        radial-gradient(960px 520px at 14% -10%, rgba(79, 139, 255, 0.11), transparent 62%),
+        radial-gradient(760px 440px at 88% -6%, rgba(56, 189, 248, 0.06), transparent 58%),
+        linear-gradient(180deg, var(--bg-1) 0%, var(--bg-0) 420px),
         var(--bg-0);
+      background-attachment: fixed;
       color: var(--text);
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
       -webkit-font-smoothing: antialiased;
       overflow-x: hidden;
     }
     button, input, select, textarea { font: inherit; color: inherit; }
     .hidden { display: none !important; }
+
+    .mono-tabular,
+    #quickShortId,
+    #quickCode,
+    #telemetryPill,
+    #shareCountdownPill,
+    #shareCountdownText,
+    .countdown,
+    .dev-meta,
+    .term-out,
+    #termInput {
+      font-family: "Cascadia Mono", "JetBrains Mono", Consolas, ui-monospace, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Liquid Glass Surface Contract (.topbar / .card / .hud) */
+    .topbar,
+    .card,
+    .hud,
+    .hud-bar {
+      -webkit-backdrop-filter: blur(18px);
+      backdrop-filter: blur(18px);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 16px 40px rgba(0, 0, 0, 0.38);
+    }
 
     /* Top Bar */
     .topbar {
@@ -42,9 +73,8 @@
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding: 14px 22px;
-      background: rgba(8, 13, 24, 0.82);
-      backdrop-filter: blur(18px);
+      padding: 13px 22px;
+      background: rgba(12, 18, 30, 0.84);
       border-bottom: 1px solid var(--border);
       position: sticky;
       top: 0;
@@ -54,23 +84,25 @@
     .brand {
       display: flex;
       align-items: center;
-      gap: 10px;
+      gap: 11px;
       font-weight: 700;
-      letter-spacing: 0.2px;
-      font-size: 16px;
+      letter-spacing: -0.01em;
+      font-size: 15.5px;
     }
     .brand-mark {
-      width: 30px;
-      height: 30px;
+      width: 32px;
+      height: 32px;
       border-radius: 9px;
-      background: linear-gradient(135deg, var(--accent), var(--accent-2));
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      font-weight: 800;
-      font-size: 13px;
-      color: #04101d;
-      box-shadow: 0 0 18px rgba(56, 189, 248, 0.35);
+      flex-shrink: 0;
+      filter: drop-shadow(0 4px 10px rgba(0, 0, 0, 0.42));
+    }
+    .brand-mark svg {
+      width: 32px;
+      height: 32px;
+      display: block;
     }
     .pill {
       display: inline-flex;
@@ -81,17 +113,54 @@
       font-size: 12px;
       font-weight: 600;
       border: 1px solid var(--border);
-      background: rgba(30, 41, 59, 0.55);
+      background: var(--glass-subtle);
       color: var(--muted);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
     }
-    .pill.ok { color: #86efac; border-color: rgba(34, 197, 94, 0.36); background: rgba(20, 83, 45, 0.32); }
-    .pill.warn { color: #fde68a; border-color: rgba(245, 158, 11, 0.42); background: rgba(120, 53, 15, 0.36); }
+    .pill.ok {
+      color: #6ee7b7;
+      border-color: rgba(16, 185, 129, 0.36);
+      background: rgba(6, 78, 59, 0.34);
+    }
+    .pill.warn {
+      color: #fde68a;
+      border-color: rgba(245, 158, 11, 0.38);
+      background: rgba(120, 53, 15, 0.32);
+    }
     .pill.view-badge {
-      color: #7dd3fc;
-      border-color: rgba(56, 189, 248, 0.5);
-      background: rgba(14, 116, 144, 0.32);
+      color: #93c5fd;
+      border-color: var(--border-hi);
+      background: rgba(37, 99, 235, 0.18);
     }
-    .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+      flex-shrink: 0;
+    }
+    @keyframes emeraldBreathe {
+      0%, 100% {
+        background-color: var(--ok);
+        box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.42), 0 0 6px rgba(16, 185, 129, 0.34);
+        opacity: 1;
+      }
+      50% {
+        background-color: var(--ok-hi);
+        box-shadow: 0 0 0 3.5px rgba(16, 185, 129, 0), 0 0 9px rgba(52, 211, 153, 0.52);
+        opacity: 0.88;
+      }
+    }
+    .pill.ok .dot,
+    .dot-online {
+      background-color: var(--ok);
+      box-shadow: 0 0 6px rgba(16, 185, 129, 0.36);
+      animation: emeraldBreathe 2.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .pill.ok .dot,
+      .dot-online { animation: none; }
+    }
 
     /* Buttons & Inputs */
     .btn {
@@ -102,26 +171,40 @@
       padding: 9px 15px;
       border-radius: 10px;
       border: 1px solid var(--border);
-      background: rgba(30, 41, 59, 0.68);
+      background: var(--glass-subtle);
       color: var(--text);
       font-size: 13px;
       font-weight: 600;
       cursor: pointer;
-      transition: all 0.15s ease;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+      transition: background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease, transform 0.1s ease;
     }
-    .btn:hover:not(:disabled) { border-color: var(--border-hi); background: rgba(51, 65, 85, 0.76); }
+    .btn:hover:not(:disabled) {
+      border-color: var(--border-hi);
+      background: rgba(30, 43, 66, 0.88);
+    }
+    .btn:active:not(:disabled) { transform: translateY(0.5px); }
     .btn:disabled { opacity: 0.45; cursor: not-allowed; }
     .btn-primary {
-      background: linear-gradient(135deg, #0ea5e9, #4f46e5);
-      border-color: rgba(125, 211, 252, 0.35);
-      color: #fff;
-      box-shadow: 0 6px 20px rgba(14, 165, 233, 0.24);
+      background: linear-gradient(180deg, var(--primary-hi) 0%, var(--primary) 100%);
+      border-color: rgba(120, 170, 255, 0.42);
+      color: #ffffff;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 4px 12px rgba(8, 12, 20, 0.45);
     }
-    .btn-primary:hover:not(:disabled) { filter: brightness(1.08); }
+    .btn-primary:hover:not(:disabled) {
+      background: linear-gradient(180deg, #5b93ff 0%, #4387f7 100%);
+      border-color: rgba(147, 197, 253, 0.58);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 6px 16px rgba(8, 12, 20, 0.52);
+    }
     .btn-danger {
-      background: rgba(127, 29, 29, 0.55);
-      border-color: rgba(239, 68, 68, 0.45);
+      background: rgba(127, 29, 29, 0.48);
+      border-color: rgba(239, 68, 68, 0.42);
       color: #fecaca;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    }
+    .btn-danger:hover:not(:disabled) {
+      background: rgba(153, 27, 27, 0.62);
+      border-color: rgba(248, 113, 113, 0.58);
     }
     .btn-sm { padding: 6px 11px; font-size: 12px; border-radius: 8px; }
     .field {
@@ -129,25 +212,44 @@
       flex-direction: column;
       gap: 6px;
     }
-    .field label { font-size: 12px; color: var(--muted); font-weight: 500; }
+    .field label {
+      font-size: 12px;
+      color: var(--muted);
+      font-weight: 500;
+      letter-spacing: 0.01em;
+    }
     .input, .select {
       width: 100%;
       padding: 10px 13px;
       border-radius: 10px;
       border: 1px solid var(--border);
-      background: rgba(9, 14, 26, 0.78);
+      background: rgba(8, 12, 20, 0.78);
       color: var(--text);
       font-size: 14px;
       outline: none;
-      transition: border-color 0.15s ease;
+      box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.36), 0 1px 0 rgba(255, 255, 255, 0.03);
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
     }
-    .input:focus, .select:focus { border-color: var(--accent); }
+    #quickShortId,
+    #quickCode {
+      letter-spacing: 0.04em;
+      font-weight: 600;
+    }
+    #quickShortId::placeholder,
+    #quickCode::placeholder {
+      letter-spacing: normal;
+      font-weight: 400;
+    }
+    .input:focus, .select:focus {
+      border-color: var(--primary-hi);
+      box-shadow: 0 0 0 3px rgba(79, 139, 255, 0.16), inset 0 1px 2px rgba(0, 0, 0, 0.32);
+    }
 
     /* Portal Dashboard Layout */
     .portal-wrap {
       max-width: 1240px;
       margin: 0 auto;
-      padding: 26px 20px 48px;
+      padding: 28px 20px 48px;
       display: flex;
       flex-direction: column;
       gap: 18px;
@@ -155,20 +257,23 @@
     .banner {
       padding: 12px 16px;
       border-radius: 12px;
-      border: 1px solid rgba(245, 158, 11, 0.42);
-      background: rgba(120, 53, 15, 0.28);
+      border: 1px solid rgba(245, 158, 11, 0.38);
+      background: rgba(69, 32, 10, 0.42);
+      -webkit-backdrop-filter: blur(14px);
+      backdrop-filter: blur(14px);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
       color: #fde68a;
       font-size: 13px;
       line-height: 1.55;
     }
     .banner.error {
-      border-color: rgba(239, 68, 68, 0.45);
-      background: rgba(127, 29, 29, 0.34);
+      border-color: rgba(239, 68, 68, 0.42);
+      background: rgba(96, 22, 22, 0.44);
       color: #fecaca;
     }
     .grid-2 {
       display: grid;
-      grid-template-columns: 370px 1fr;
+      grid-template-columns: 376px 1fr;
       gap: 20px;
       align-items: stretch;
     }
@@ -176,18 +281,25 @@
       .grid-2 { grid-template-columns: 1fr; }
     }
     .card {
-      background: var(--glass);
-      backdrop-filter: blur(20px);
+      background: linear-gradient(180deg, rgba(21, 32, 51, 0.86) 0%, var(--glass) 100%);
       border: 1px solid var(--border);
       border-radius: var(--radius);
       padding: 22px;
       display: flex;
       flex-direction: column;
       gap: 16px;
-      box-shadow: 0 18px 44px rgba(0, 0, 0, 0.36);
     }
-    .card-title { font-size: 17px; font-weight: 700; }
-    .card-sub { font-size: 13px; color: var(--muted); line-height: 1.5; }
+    .card-title {
+      font-size: 17px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .card-sub {
+      font-size: 13px;
+      color: var(--muted);
+      line-height: 1.55;
+      margin-top: 4px;
+    }
 
     /* Device Wall */
     .wall-toolbar {
@@ -206,13 +318,17 @@
       padding: 15px;
       border-radius: 13px;
       border: 1px solid var(--border);
-      background: rgba(11, 17, 30, 0.72);
+      background: linear-gradient(180deg, var(--glass-subtle) 0%, rgba(14, 21, 34, 0.84) 100%);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 8px 20px rgba(0, 0, 0, 0.24);
       display: flex;
       flex-direction: column;
-      gap: 11px;
-      transition: border-color 0.15s ease;
+      gap: 12px;
+      transition: border-color 0.15s ease, transform 0.15s ease;
     }
-    .dev-card:hover { border-color: rgba(56, 189, 248, 0.32); }
+    .dev-card:hover {
+      border-color: var(--border-hi);
+      transform: translateY(-1px);
+    }
     .dev-head {
       display: flex;
       align-items: flex-start;
@@ -220,7 +336,12 @@
       gap: 8px;
     }
     .dev-name { font-weight: 700; font-size: 14px; word-break: break-word; }
-    .dev-meta { font-size: 12px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+    .dev-meta {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 3px;
+      letter-spacing: 0.02em;
+    }
     .dev-actions { display: flex; gap: 7px; flex-wrap: wrap; margin-top: auto; }
 
     /* Active Stream Stage */
@@ -228,19 +349,26 @@
       height: calc(100vh - 59px);
       display: flex;
       flex-direction: column;
-      background: #03060c;
+      background: var(--bg-0);
     }
+    .hud,
     .hud-bar {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 10px;
       padding: 8px 16px;
-      background: var(--glass-strong);
+      background: var(--glass);
       border-bottom: 1px solid var(--border);
       flex-wrap: wrap;
+      position: relative;
+      z-index: 15;
     }
     .hud-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    #telemetryPill {
+      color: var(--text-secondary);
+      letter-spacing: 0.02em;
+    }
     .stage-box {
       flex: 1;
       min-height: 0;
@@ -249,7 +377,7 @@
       align-items: center;
       justify-content: center;
       overflow: hidden;
-      background: #020409;
+      background: radial-gradient(circle at 50% 45%, var(--bg-1) 0%, var(--bg-0) 78%);
     }
     #remoteCanvas {
       max-width: 100%;
@@ -258,8 +386,9 @@
       height: auto;
       object-fit: contain;
       outline: none;
-      background: #000;
-      box-shadow: 0 0 40px rgba(0, 0, 0, 0.75);
+      background: #060910;
+      border: 1px solid rgba(34, 48, 71, 0.65);
+      box-shadow: 0 20px 56px rgba(0, 0, 0, 0.72);
     }
     .stage-overlay {
       position: absolute;
@@ -268,17 +397,21 @@
       align-items: center;
       justify-content: center;
       padding: 24px;
-      background: rgba(4, 8, 16, 0.76);
-      backdrop-filter: blur(8px);
+      background: rgba(8, 12, 20, 0.74);
+      -webkit-backdrop-filter: blur(12px);
+      backdrop-filter: blur(12px);
       z-index: 10;
     }
     .overlay-card {
       max-width: 440px;
       text-align: center;
       padding: 26px;
-      border-radius: 16px;
-      background: var(--glass-strong);
+      border-radius: var(--radius);
+      background: linear-gradient(180deg, rgba(21, 32, 51, 0.88) 0%, var(--glass) 100%);
+      -webkit-backdrop-filter: blur(18px);
+      backdrop-filter: blur(18px);
       border: 1px solid var(--border);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 16px 40px rgba(0, 0, 0, 0.38);
       display: flex;
       flex-direction: column;
       gap: 12px;
@@ -287,8 +420,11 @@
     /* Built-in Terminal Panel */
     .term-drawer {
       height: 250px;
-      background: rgba(7, 11, 20, 0.96);
+      background: rgba(10, 15, 25, 0.94);
+      -webkit-backdrop-filter: blur(18px);
+      backdrop-filter: blur(18px);
       border-top: 1px solid var(--border);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
       display: flex;
       flex-direction: column;
     }
@@ -298,6 +434,7 @@
       align-items: center;
       justify-content: space-between;
       padding: 7px 14px;
+      background: rgba(14, 21, 34, 0.82);
       border-bottom: 1px solid var(--border);
       font-size: 12px;
       color: var(--muted);
@@ -306,7 +443,6 @@
       flex: 1;
       padding: 10px 14px;
       overflow-y: auto;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       font-size: 12.5px;
       line-height: 1.5;
       white-space: pre-wrap;
@@ -318,22 +454,74 @@
       gap: 8px;
       padding: 8px 12px;
       border-top: 1px solid var(--border);
-      background: rgba(12, 18, 32, 0.9);
+      background: rgba(12, 18, 30, 0.92);
     }
     .countdown {
-      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
       font-weight: 700;
       color: #fde68a;
+      letter-spacing: 0.03em;
     }
   </style>
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <span class="brand-mark">YQ</span>
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 36 36" width="32" height="32" fill="none">
+          <defs>
+            <linearGradient id="nbGlassBase" x1="4" y1="2" x2="32" y2="34" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#131e33" />
+              <stop offset="52%" stop-color="#0b1220" />
+              <stop offset="100%" stop-color="#060a12" />
+            </linearGradient>
+            <radialGradient id="nbGlassSheen" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(10 6) rotate(48) scale(22 18)">
+              <stop offset="0%" stop-color="#4f8bff" stop-opacity="0.22" />
+              <stop offset="100%" stop-color="#080c14" stop-opacity="0" />
+            </radialGradient>
+            <linearGradient id="nbGlassRim" x1="6" y1="1.5" x2="30" y2="34.5" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#ffffff" stop-opacity="0.24" />
+              <stop offset="45%" stop-color="#4f8bff" stop-opacity="0.25" />
+              <stop offset="100%" stop-color="#223047" stop-opacity="0.88" />
+            </linearGradient>
+            <linearGradient id="nbRearScreen" x1="6.5" y1="8.2" x2="20.7" y2="18.4" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.18" />
+              <stop offset="100%" stop-color="#1e293b" stop-opacity="0.32" />
+            </linearGradient>
+            <linearGradient id="nbRearStroke" x1="6.5" y1="8.2" x2="20.7" y2="18.4" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#7dd3fc" stop-opacity="0.65" />
+              <stop offset="100%" stop-color="#3b82f6" stop-opacity="0.28" />
+            </linearGradient>
+            <linearGradient id="nbFrontScreen" x1="15.3" y1="16.8" x2="29.5" y2="27" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#18263e" stop-opacity="0.88" />
+              <stop offset="100%" stop-color="#0d1525" stop-opacity="0.92" />
+            </linearGradient>
+            <linearGradient id="nbFrontStroke" x1="15.3" y1="16.8" x2="29.5" y2="27" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#93c5fd" stop-opacity="0.72" />
+              <stop offset="100%" stop-color="#3b82f6" stop-opacity="0.42" />
+            </linearGradient>
+            <linearGradient id="nbLaserArc" x1="11.2" y1="14.6" x2="24.8" y2="20.8" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#38bdf8" />
+              <stop offset="52%" stop-color="#22d3ee" />
+              <stop offset="100%" stop-color="#10b981" />
+            </linearGradient>
+          </defs>
+          <path d="M18 1.2C31.1 1.2 34.8 4.9 34.8 18C34.8 31.1 31.1 34.8 18 34.8C4.9 34.8 1.2 31.1 1.2 18C1.2 4.9 4.9 1.2 18 1.2Z" fill="url(#nbGlassBase)" />
+          <path d="M18 1.2C31.1 1.2 34.8 4.9 34.8 18C34.8 31.1 31.1 34.8 18 34.8C4.9 34.8 1.2 31.1 1.2 18C1.2 4.9 4.9 1.2 18 1.2Z" fill="url(#nbGlassSheen)" stroke="url(#nbGlassRim)" stroke-width="1.15" />
+          <rect x="6.5" y="8.4" width="14" height="10" rx="2.3" fill="url(#nbRearScreen)" stroke="url(#nbRearStroke)" stroke-width="1.15" />
+          <line x1="8.9" y1="10.6" x2="14.2" y2="10.6" stroke="#7dd3fc" stroke-opacity="0.45" stroke-width="1" stroke-linecap="round" />
+          <rect x="15.5" y="17" width="14" height="10" rx="2.3" fill="url(#nbFrontScreen)" stroke="url(#nbFrontStroke)" stroke-width="1.2" />
+          <line x1="17.9" y1="19.2" x2="23.4" y2="19.2" stroke="#e2e8f0" stroke-opacity="0.36" stroke-width="1" stroke-linecap="round" />
+          <path d="M11.2 14.6C13.2 6.3 25.6 7.1 24.4 20.8" stroke="url(#nbLaserArc)" stroke-width="3.6" stroke-opacity="0.24" stroke-linecap="round" />
+          <path d="M11.2 14.6C13.2 6.3 25.6 7.1 24.4 20.8" stroke="url(#nbLaserArc)" stroke-width="1.85" stroke-linecap="round" />
+          <circle cx="11.2" cy="14.6" r="1.85" fill="#38bdf8" />
+          <circle cx="11.2" cy="14.6" r="0.78" fill="#f0f9ff" />
+          <circle cx="24.4" cy="20.8" r="1.95" fill="#10b981" />
+          <circle cx="24.4" cy="20.8" r="0.82" fill="#ecfdf5" />
+        </svg>
+      </span>
       <span id="topTitle">YQdesk 网页远控工作台</span>
       <span id="shareReadOnlyBadge" class="pill view-badge hidden">仅观看演示</span>
-      <span id="shareCountdownPill" class="pill warn hidden">剩余 <span id="shareCountdownText" class="countdown">15:00</span></span>
+      <span id="shareCountdownPill" class="pill warn hidden">剩余 <span id="shareCountdownText" class="countdown mono-tabular">15:00</span></span>
     </div>
     <div class="hud-group">
       <span id="webcodecsPill" class="pill">检测解码器…</span>
@@ -360,11 +548,11 @@
         <form id="quickConnectForm" class="field" style="gap: 13px;">
           <div class="field">
             <label for="quickShortId">远程设备 ID（9 位数字）</label>
-            <input id="quickShortId" class="input" type="text" inputmode="numeric" autocomplete="off" placeholder="例如 123 456 789" required />
+            <input id="quickShortId" class="input mono-tabular" type="text" inputmode="numeric" autocomplete="off" placeholder="例如 123 456 789" required />
           </div>
           <div class="field">
             <label for="quickCode">连接验证码 / 访问密码</label>
-            <input id="quickCode" class="input" type="password" autocomplete="off" placeholder="输入被控端临时验证码" />
+            <input id="quickCode" class="input mono-tabular" type="password" autocomplete="off" placeholder="输入被控端临时验证码" />
           </div>
           <div class="field">
             <label for="quickMode">连接模式</label>
@@ -413,11 +601,11 @@
 
   <!-- View 2: Active Remote Stream & Terminal Workspace (also used by /s/{share_token}) -->
   <section id="workspaceView" class="workspace hidden">
-    <div class="hud-bar">
+    <div class="hud hud-bar">
       <div class="hud-group">
         <span id="peerNameLabel" style="font-weight: 700; font-size: 14px;">远程桌面</span>
         <span id="sessionModeBadge" class="pill">连接中</span>
-        <span id="telemetryPill" class="pill">0×0 · -- ms</span>
+        <span id="telemetryPill" class="pill mono-tabular">0×0 · -- ms</span>
       </div>
       <div class="hud-group">
         <select id="displaySelect" class="select hidden" style="width: auto; padding: 5px 10px; font-size: 12px;"></select>
@@ -462,7 +650,7 @@
       </div>
       <div id="termOutput" class="term-out"></div>
       <form id="termForm" class="term-in-row">
-        <input id="termInput" class="input" type="text" autocomplete="off" placeholder="输入 Shell 命令按回车执行…" style="padding: 7px 11px; font-family: ui-monospace, Consolas, monospace; font-size: 13px;" />
+        <input id="termInput" class="input mono-tabular" type="text" autocomplete="off" placeholder="输入 Shell 命令按回车执行…" style="padding: 7px 11px; font-size: 13px;" />
         <button class="btn btn-sm btn-primary" type="submit">执行</button>
       </form>
     </div>
@@ -610,7 +798,7 @@
           nameEl.className = 'dev-name';
           nameEl.textContent = dev.name || dev.hostname || ('设备 ' + dev.short_id);
           const metaEl = document.createElement('div');
-          metaEl.className = 'dev-meta';
+          metaEl.className = 'dev-meta mono-tabular';
           metaEl.textContent = 'ID: ' + formatShortId(dev.short_id) + (dev.platform ? ' · ' + dev.platform : '');
           titleWrap.appendChild(nameEl);
           titleWrap.appendChild(metaEl);
@@ -618,7 +806,7 @@
           const statusPill = document.createElement('span');
           statusPill.className = dev.online ? 'pill ok' : 'pill';
           const dot = document.createElement('span');
-          dot.className = 'dot';
+          dot.className = dev.online ? 'dot dot-online' : 'dot';
           const stText = document.createElement('span');
           stText.textContent = dev.online ? '在线' : '离线';
           statusPill.appendChild(dot);

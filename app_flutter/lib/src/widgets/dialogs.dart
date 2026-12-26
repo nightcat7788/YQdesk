@@ -1426,9 +1426,9 @@ class YqTagColorSpec {
           fg: Color(0xFF93C5FD),
         ),
         2 => const YqTagColorSpec(
-          bg: Color(0xFF251A4A),
-          border: Color(0xFF8B5CF6),
-          fg: Color(0xFFC4B5FD),
+          bg: Color(0xFF132236),
+          border: Color(0xFF60A5FA),
+          fg: Color(0xFFBAE6FD),
         ),
         3 => const YqTagColorSpec(
           bg: Color(0xFF36250B),
@@ -1460,9 +1460,9 @@ class YqTagColorSpec {
         fg: Color(0xFF1D4ED8),
       ),
       2 => const YqTagColorSpec(
-        bg: Color(0xFFF5F3FF),
-        border: Color(0xFFC4B5FD),
-        fg: Color(0xFF6D28D9),
+        bg: Color(0xFFF1F5F9),
+        border: Color(0xFF94A3B8),
+        fg: Color(0xFF334155),
       ),
       3 => const YqTagColorSpec(
         bg: Color(0xFFFFFBEB),

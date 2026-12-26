@@ -1769,11 +1769,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     Flexible(
                       child: Text(
                         topBadgeLabel,
-                        style: TextStyle(
-                          color: topBadgeFg,
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w700,
-                        ),
+                        style: gnb.running
+                            ? YqTheme.monoStyle(
+                                color: topBadgeFg,
+                                fontSize: 12.2,
+                                fontWeight: FontWeight.w700,
+                              )
+                            : TextStyle(
+                                color: topBadgeFg,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w700,
+                              ),
                       ),
                     ),
                   ],
@@ -2143,7 +2149,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 decoration: BoxDecoration(
                   color: badgeBg,
                   borderRadius: BorderRadius.circular(999),
-                  border: Border.all(color: badgeBorder),
+                  border: Border.all(color: badgeBorder.withAlpha(180)),
                 ),
                 child: Text(
                   badgeText,
@@ -2154,12 +2160,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                 ),
               ),
-              Text(
-                latencyText,
-                style: YqTheme.monoStyle(
-                  color: peer.direct ? p.okFg : p.textSecondary,
-                  fontSize: 12,
-                  fontWeight: FontWeight.w700,
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 8,
+                  vertical: 2.5,
+                ),
+                decoration: BoxDecoration(
+                  color: peer.direct ? p.okBg : p.cardBg,
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(
+                    color: peer.direct
+                        ? p.okBorder.withAlpha(165)
+                        : p.border,
+                    width: 1.0,
+                  ),
+                ),
+                child: Text(
+                  latencyText,
+                  style: YqTheme.monoStyle(
+                    color: peer.direct ? p.okFg : p.textSecondary,
+                    fontSize: 11.8,
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
               ),
               Text(
@@ -2604,13 +2626,87 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Widget _buildAboutSection(BuildContext context) {
     final p = YqTheme.paletteOf(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     return YqSectionCard(
       title: '关于 YQdesk',
       subtitle: '多端自适应高性能远程桌面客户端 (Phase 1)',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          _AboutRow(label: '客户端版本', value: 'v0.1.0-flutter'),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+            decoration: BoxDecoration(
+              gradient: YqTheme.uuHeroGradient(isDark),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: p.border, width: 1.0),
+            ),
+            child: Row(
+              children: [
+                const YqBrandMark(key: Key('about_brand_mark'), size: 46),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text(
+                            'YQdesk',
+                            style: TextStyle(
+                              color: p.textPrimary,
+                              fontSize: 17,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: 0.25,
+                            ),
+                          ),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: p.navActiveBg,
+                              borderRadius: BorderRadius.circular(999),
+                              border: Border.all(
+                                color: p.navActiveBorder.withAlpha(140),
+                                width: 1.0,
+                              ),
+                            ),
+                            child: Text(
+                              'Liquid Glass · QUIC P2P',
+                              style: YqTheme.monoStyle(
+                                color: p.navActiveFg,
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        '4:4:4 真彩 · 144Hz 零拷贝 DXGI 硬件呈现 · OpenGNB 虚拟专网',
+                        style: TextStyle(
+                          color: p.textSecondary,
+                          fontSize: 12.2,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+          const _AboutRow(
+            label: '客户端版本',
+            value: 'v0.1.0-flutter',
+            mono: true,
+          ),
           const Divider(height: 20),
           _AboutRow(
             label: '原生内核状态',
@@ -2619,7 +2715,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 : '离线演示模式（未检测到 yq_ffi 动态库）',
           ),
           const Divider(height: 20),
-          _AboutRow(
+          const _AboutRow(
             label: '支持平台',
             value: 'Windows · macOS · Linux · Android · iOS',
           ),
@@ -2677,11 +2773,16 @@ class _SectionTabButtonState extends State<_SectionTabButton> {
         decoration: BoxDecoration(
           color: bg,
           borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: borderColor, width: selected ? 1.3 : 1.1),
+          border: Border.all(
+            color: selected
+                ? borderColor.withAlpha(160)
+                : borderColor,
+            width: 1.0,
+          ),
           boxShadow: selected
               ? [
                   BoxShadow(
-                    color: p.navActiveBorder.withAlpha(38),
+                    color: p.navActiveBorder.withAlpha(36),
                     blurRadius: 10,
                     offset: const Offset(0, 2),
                   ),
@@ -2707,12 +2808,20 @@ class _SectionTabButtonState extends State<_SectionTabButton> {
                   if (!compact)
                     AnimatedContainer(
                       duration: const Duration(milliseconds: 150),
-                      width: 3,
+                      width: 2.5,
                       height: selected ? 16 : 0,
-                      margin: EdgeInsets.only(right: selected ? 8 : 0),
+                      margin: EdgeInsets.only(right: selected ? 9 : 0),
                       decoration: BoxDecoration(
                         color: p.navActiveBorder,
                         borderRadius: BorderRadius.circular(99),
+                        boxShadow: selected
+                            ? [
+                                BoxShadow(
+                                  color: p.navActiveBorder.withAlpha(180),
+                                  blurRadius: 5,
+                                ),
+                              ]
+                            : null,
                       ),
                     ),
                   Icon(
@@ -2742,10 +2851,15 @@ class _SectionTabButtonState extends State<_SectionTabButton> {
 }
 
 class _AboutRow extends StatelessWidget {
-  const _AboutRow({required this.label, required this.value});
+  const _AboutRow({
+    required this.label,
+    required this.value,
+    this.mono = false,
+  });
 
   final String label;
   final String value;
+  final bool mono;
 
   @override
   Widget build(BuildContext context) {
@@ -2767,11 +2881,17 @@ class _AboutRow extends StatelessWidget {
         Expanded(
           child: Text(
             value,
-            style: TextStyle(
-              color: p.textPrimary,
-              fontSize: 13.5,
-              fontWeight: FontWeight.w600,
-            ),
+            style: mono
+                ? YqTheme.monoStyle(
+                    color: p.textPrimary,
+                    fontSize: 13.2,
+                    fontWeight: FontWeight.w700,
+                  )
+                : TextStyle(
+                    color: p.textPrimary,
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                  ),
           ),
         ),
       ],

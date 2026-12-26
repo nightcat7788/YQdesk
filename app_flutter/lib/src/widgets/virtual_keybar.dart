@@ -304,7 +304,7 @@ class _YqVirtualKeybarState extends State<YqVirtualKeybar> {
                           key: const Key('keybar_mac_swap_toggle'),
                           label: 'Mac 键位',
                           active: widget.macKeySwap,
-                          accent: const Color(0xFF8B5CF6),
+                          accent: const Color(0xFF4F8BFF),
                           tooltip: '互换 Ctrl 与 Win/Cmd 键位映射',
                           onTap: () {
                             // Release any held modifiers BEFORE flipping swap so

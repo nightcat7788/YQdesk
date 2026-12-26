@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' show ImageFilter;
 
 import 'package:material_ui/material_ui.dart';
 
 import '../models/yq_state.dart';
+import '../theme/yq_theme.dart';
 
 /// UU-style draggable magnetic floating ball + flat Level-1 control center +
 /// optional compact Network Details overlay rendered above the stream canvas.
@@ -218,7 +220,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
   Color _signalColor(YqSignalLevel signal) {
     switch (signal) {
       case YqSignalLevel.good:
-        return const Color(0xFF22C55E);
+        return YqTheme.emerald;
       case YqSignalLevel.fair:
         return const Color(0xFFF59E0B);
       case YqSignalLevel.poor:
@@ -400,166 +402,175 @@ class _YqStreamHudState extends State<YqStreamHud> {
             scale: _isHovered && !_isDragging ? 1.03 : 1.0,
             duration: const Duration(milliseconds: 140),
             curve: Curves.easeOutCubic,
-            child: Material(
-              color: Colors.transparent,
+            child: DecoratedBox(
+            decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(999),
-              elevation: _isHovered ? 14 : 10,
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 160),
-                height: _ballHeight,
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(999),
-                  gradient: LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: _isHovered
-                        ? const [Color(0xF2192744), Color(0xEE0D1528)]
-                        : const [Color(0xEB121C32), Color(0xEB09101E)],
-                  ),
-                  border: Border.all(
-                    color: session.privacyMode
-                        ? const Color(0xCC9D74F7)
-                        : (_isHovered
-                              ? const Color(0xCC60A5FA)
-                              : const Color(0x884B628A)),
-                    width: 1.25,
-                  ),
-                  boxShadow: [
-                    const BoxShadow(
-                      color: Color(0x66000000),
-                      blurRadius: 14,
-                      offset: Offset(0, 4),
-                    ),
-                    BoxShadow(
-                      color: (session.privacyMode
-                              ? const Color(0xFF8B5CF6)
-                              : signalColor)
-                          .withAlpha(_isHovered ? 72 : 34),
-                      blurRadius: _isHovered ? 16 : 10,
-                      spreadRadius: -2,
-                    ),
-                  ],
+              boxShadow: [
+                const BoxShadow(
+                  color: Color(0x70000000),
+                  blurRadius: 18,
+                  offset: Offset(0, 6),
                 ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    _SignalDot(color: signalColor),
-                  const SizedBox(width: 7),
-                  Text(
-                    metricText,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w700,
-                      fontFeatures: [FontFeature.tabularFigures()],
+                BoxShadow(
+                  color: (session.privacyMode
+                          ? const Color(0xFF38BDF8)
+                          : signalColor)
+                      .withAlpha(_isHovered ? 68 : 30),
+                  blurRadius: _isHovered ? 16 : 10,
+                  spreadRadius: -2,
+                ),
+              ],
+            ),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(999),
+              child: BackdropFilter(
+                filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+                child: Material(
+                  color: Colors.transparent,
+                  borderRadius: BorderRadius.circular(999),
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 160),
+                    height: _ballHeight,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(999),
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: _isHovered
+                            ? const [Color(0xD9162236), Color(0xE00C1322)]
+                            : const [Color(0xCC111A2B), Color(0xD6080D17)],
+                      ),
+                      border: Border.all(
+                        color: session.privacyMode
+                            ? const Color(0xAA38BDF8)
+                            : (_isHovered
+                                  ? const Color(0xAA4F8BFF)
+                                  : const Color(0x38FFFFFF)),
+                        width: 1.0,
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _SignalDot(color: signalColor),
+                        const SizedBox(width: 7),
+                        Text(
+                          metricText,
+                          style: YqTheme.monoStyle(
+                            color: Colors.white,
+                            fontSize: 12.2,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        if (session.colorMode == YqColorMode.yuv444) ...[
+                          const SizedBox(width: 6),
+                          Container(
+                            key: const Key('hud_ball_color_badge'),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 5,
+                              vertical: 1,
+                            ),
+                            decoration: BoxDecoration(
+                              color: const Color(0x2E38BDF8),
+                              borderRadius: BorderRadius.circular(999),
+                              border: Border.all(
+                                color: const Color(0x9938BDF8),
+                                width: 1.0,
+                              ),
+                            ),
+                            child: Text(
+                              '4:4:4',
+                              style: YqTheme.monoStyle(
+                                color: const Color(0xFFBAE6FD),
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ),
+                        ],
+                        if (session.targetFps >= 120) ...[
+                          const SizedBox(width: 5),
+                          Container(
+                            key: const Key('hud_ball_fps_badge'),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 5,
+                              vertical: 1,
+                            ),
+                            decoration: BoxDecoration(
+                              color: const Color(0x2E10B981),
+                              borderRadius: BorderRadius.circular(999),
+                              border: Border.all(
+                                color: const Color(0x9910B981),
+                                width: 1.0,
+                              ),
+                            ),
+                            child: Text(
+                              '${session.targetFps}Hz',
+                              style: YqTheme.monoStyle(
+                                color: const Color(0xFF6EE7B7),
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ),
+                        ],
+                        if (session.privacyMode) ...[
+                          const SizedBox(width: 6),
+                          const Tooltip(
+                            message: '隐私屏保护中',
+                            child: Icon(
+                              Icons.visibility_off_rounded,
+                              size: 14,
+                              color: Color(0xFF7DD3FC),
+                            ),
+                          ),
+                        ],
+                        if (session.relativeMouse) ...[
+                          const SizedBox(width: 5),
+                          const Tooltip(
+                            message: '游戏鼠标锁定中 (Ctrl+Alt+M 解锁)',
+                            child: Icon(
+                              Icons.sports_esports_rounded,
+                              size: 14,
+                              color: Color(0xFFFBBF24),
+                            ),
+                          ),
+                        ],
+                        if (activeTransfers > 0) ...[
+                          const SizedBox(width: 6),
+                          Container(
+                            key: const Key('hud_ball_transfer_badge'),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 5,
+                              vertical: 1,
+                            ),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF2563EB),
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Text(
+                              '$activeTransfers',
+                              style: YqTheme.monoStyle(
+                                color: Colors.white,
+                                fontSize: 10,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ),
+                        ],
+                        const SizedBox(width: 4),
+                        Icon(
+                          Icons.tune_rounded,
+                          size: 14,
+                          color: _isHovered
+                              ? const Color(0xFFCBD5E1)
+                              : const Color(0xFF94A3B8),
+                        ),
+                      ],
                     ),
                   ),
-                  if (session.colorMode == YqColorMode.yuv444) ...[
-                    const SizedBox(width: 6),
-                    Container(
-                      key: const Key('hud_ball_color_badge'),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 5,
-                        vertical: 1,
-                      ),
-                      decoration: BoxDecoration(
-                        color: const Color(0x3338BDF8),
-                        borderRadius: BorderRadius.circular(999),
-                        border: Border.all(
-                          color: const Color(0xAA38BDF8),
-                          width: 0.9,
-                        ),
-                      ),
-                      child: const Text(
-                        '4:4:4',
-                        style: TextStyle(
-                          color: Color(0xFFBAE6FD),
-                          fontSize: 9.5,
-                          fontWeight: FontWeight.w800,
-                        ),
-                      ),
-                    ),
-                  ],
-                  if (session.targetFps >= 120) ...[
-                    const SizedBox(width: 5),
-                    Container(
-                      key: const Key('hud_ball_fps_badge'),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 5,
-                        vertical: 1,
-                      ),
-                      decoration: BoxDecoration(
-                        color: const Color(0x3322C55E),
-                        borderRadius: BorderRadius.circular(999),
-                        border: Border.all(
-                          color: const Color(0xAA22C55E),
-                          width: 0.9,
-                        ),
-                      ),
-                      child: Text(
-                        '${session.targetFps}Hz',
-                        style: const TextStyle(
-                          color: Color(0xFF86EFAC),
-                          fontSize: 9.5,
-                          fontWeight: FontWeight.w800,
-                        ),
-                      ),
-                    ),
-                  ],
-                  if (session.privacyMode) ...[
-                    const SizedBox(width: 6),
-                    const Tooltip(
-                      message: '隐私屏保护中',
-                      child: Icon(
-                        Icons.visibility_off_rounded,
-                        size: 14,
-                        color: Color(0xFFC4B5FD),
-                      ),
-                    ),
-                  ],
-                  if (session.relativeMouse) ...[
-                    const SizedBox(width: 5),
-                    const Tooltip(
-                      message: '游戏鼠标锁定中 (Ctrl+Alt+M 解锁)',
-                      child: Icon(
-                        Icons.sports_esports_rounded,
-                        size: 14,
-                        color: Color(0xFFFBBF24),
-                      ),
-                    ),
-                  ],
-                  if (activeTransfers > 0) ...[
-                    const SizedBox(width: 6),
-                    Container(
-                      key: const Key('hud_ball_transfer_badge'),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 5,
-                        vertical: 1,
-                      ),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF2563EB),
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: Text(
-                        '$activeTransfers',
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 10,
-                          fontWeight: FontWeight.w800,
-                        ),
-                      ),
-                    ),
-                  ],
-                  const SizedBox(width: 4),
-                  Icon(
-                    Icons.tune_rounded,
-                    size: 14,
-                    color: _isHovered
-                        ? const Color(0xFFCBD5E1)
-                        : const Color(0xFF94A3B8),
-                  ),
-                ],
+                ),
               ),
             ),
           ),
@@ -593,91 +604,104 @@ class _YqStreamHudState extends State<YqStreamHud> {
         _selectedTab == _HudCategoryTab.all ||
         _selectedTab == _HudCategoryTab.ops;
 
-    return Material(
+    return DecoratedBox(
       key: const Key('hud_control_center'),
-      color: Colors.transparent,
-      borderRadius: BorderRadius.circular(18),
-      elevation: 18,
-      child: Container(
-        padding: const EdgeInsets.all(10),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(18),
-          gradient: const LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [Color(0xF5121C32), Color(0xF50A1120)],
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(18),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x80000000),
+            blurRadius: 28,
+            offset: Offset(0, 12),
           ),
-          border: Border.all(color: const Color(0xFF33476B), width: 1.2),
-          boxShadow: const [
-            BoxShadow(
-              color: Color(0x77000000),
-              blurRadius: 22,
-              offset: Offset(0, 10),
+          BoxShadow(
+            color: Color(0x222563EB),
+            blurRadius: 24,
+            spreadRadius: -6,
+          ),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(18),
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+          child: Material(
+            color: Colors.transparent,
+            borderRadius: BorderRadius.circular(18),
+            child: Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(18),
+                gradient: const LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [Color(0xD8121B2C), Color(0xE20A101B)],
+                ),
+                border: Border.all(
+                  color: const Color(0x33FFFFFF),
+                  width: 1.0,
+                ),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _buildTopBar(session),
+                  const SizedBox(height: 8),
+                  _buildCategoryFilterBar(),
+                  if (showAv) ...[
+                    const SizedBox(height: 8),
+                    const _HudSectionHeader(
+                      icon: Icons.high_quality_rounded,
+                      title: '音画设置',
+                    ),
+                    const SizedBox(height: 4),
+                    _buildAvSection(session),
+                  ],
+                  if (showCommon) ...[
+                    const SizedBox(height: 8),
+                    const _HudSectionHeader(
+                      icon: Icons.flash_on_rounded,
+                      title: '常用快捷',
+                    ),
+                    const SizedBox(height: 4),
+                    _buildCommonSection(
+                      session: session,
+                      activeTransfers: activeTransfers,
+                      privacyCanToggle: privacyCanToggle,
+                      privacyTooltip: privacyTooltip,
+                    ),
+                  ],
+                  if (showInput) ...[
+                    const SizedBox(height: 8),
+                    const _HudSectionHeader(
+                      icon: Icons.keyboard_alt_outlined,
+                      title: '键鼠与外设',
+                    ),
+                    const SizedBox(height: 4),
+                    _buildInputSection(session),
+                  ],
+                  if (showOps) ...[
+                    const SizedBox(height: 8),
+                    const _HudSectionHeader(
+                      icon: Icons.build_circle_outlined,
+                      title: '运维工具',
+                    ),
+                    const SizedBox(height: 4),
+                    _buildOpsSection(session),
+                  ],
+                  if (_showShortcutsBar && !session.readOnly) ...[
+                    const SizedBox(height: 8),
+                    _buildShortcutsStrip(),
+                  ],
+                  if (_showTextBar && !session.readOnly) ...[
+                    const SizedBox(height: 8),
+                    _buildSendTextStrip(),
+                  ],
+                ],
+              ),
             ),
-            BoxShadow(
-              color: Color(0x223370FF),
-              blurRadius: 24,
-              spreadRadius: -6,
-            ),
-          ],
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            _buildTopBar(session),
-            const SizedBox(height: 8),
-            _buildCategoryFilterBar(),
-            if (showAv) ...[
-              const SizedBox(height: 8),
-              const _HudSectionHeader(
-                icon: Icons.high_quality_rounded,
-                title: '音画设置',
-              ),
-              const SizedBox(height: 4),
-              _buildAvSection(session),
-            ],
-            if (showCommon) ...[
-              const SizedBox(height: 8),
-              const _HudSectionHeader(
-                icon: Icons.flash_on_rounded,
-                title: '常用快捷',
-              ),
-              const SizedBox(height: 4),
-              _buildCommonSection(
-                session: session,
-                activeTransfers: activeTransfers,
-                privacyCanToggle: privacyCanToggle,
-                privacyTooltip: privacyTooltip,
-              ),
-            ],
-            if (showInput) ...[
-              const SizedBox(height: 8),
-              const _HudSectionHeader(
-                icon: Icons.keyboard_alt_outlined,
-                title: '键鼠与外设',
-              ),
-              const SizedBox(height: 4),
-              _buildInputSection(session),
-            ],
-            if (showOps) ...[
-              const SizedBox(height: 8),
-              const _HudSectionHeader(
-                icon: Icons.build_circle_outlined,
-                title: '运维工具',
-              ),
-              const SizedBox(height: 4),
-              _buildOpsSection(session),
-            ],
-            if (_showShortcutsBar && !session.readOnly) ...[
-              const SizedBox(height: 8),
-              _buildShortcutsStrip(),
-            ],
-            if (_showTextBar && !session.readOnly) ...[
-              const SizedBox(height: 8),
-              _buildSendTextStrip(),
-            ],
-          ],
+          ),
         ),
       ),
     );
@@ -971,20 +995,19 @@ class _YqStreamHudState extends State<YqStreamHud> {
                     const SizedBox(width: 6),
                     Text(
                       resLabel,
-                      style: const TextStyle(
-                        color: Color(0xFFE2E8F0),
-                        fontSize: 12,
+                      style: YqTheme.monoStyle(
+                        color: const Color(0xFFE2E8F0),
+                        fontSize: 11.8,
                         fontWeight: FontWeight.w600,
-                        fontFeatures: [FontFeature.tabularFigures()],
                       ),
                     ),
                     const SizedBox(width: 8),
                     Text(
                       session.sessionTime,
-                      style: const TextStyle(
-                        color: Color(0xFF94A3B8),
-                        fontSize: 11.5,
-                        fontFeatures: [FontFeature.tabularFigures()],
+                      style: YqTheme.monoStyle(
+                        color: const Color(0xFF94A3B8),
+                        fontSize: 11.2,
+                        fontWeight: FontWeight.w500,
                       ),
                     ),
                   ],
@@ -1194,7 +1217,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
             : Icons.shield_outlined,
         label: '隐私屏',
         active: session.privacyMode,
-        activeAccent: const Color(0xFF8B5CF6),
+        activeAccent: const Color(0xFF38BDF8),
         compactHorizontal: compact,
         tooltip: privacyTooltip,
         onTap: privacyCanToggle
@@ -1283,7 +1306,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
         icon: Icons.swap_horiz_rounded,
         label: 'Mac 键位',
         active: session.macKeySwap,
-        activeAccent: const Color(0xFF8B5CF6),
+        activeAccent: const Color(0xFF4F8BFF),
         compactHorizontal: compact,
         tooltip: session.readOnly
             ? '仅观看模式下不可切换键位映射'
@@ -1547,98 +1570,121 @@ class _NetworkDetailsCard extends StatelessWidget {
     final res = (session.width > 0 && session.height > 0)
         ? '${session.width}×${session.height}'
         : '--';
-    return Material(
-      color: const Color(0xDE0B1220),
-      borderRadius: BorderRadius.circular(12),
-      elevation: 10,
-      child: Container(
-        constraints: const BoxConstraints(maxWidth: 320),
-        padding: const EdgeInsets.fromLTRB(12, 9, 8, 9),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: const Color(0xFF2B3C59)),
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                _SignalDot(color: signalColor),
-                const SizedBox(width: 7),
-                const Text(
-                  '网络与画质详情',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Text(
-                  session.hudRelay ? 'Relay 中继' : 'P2P 直连',
-                  style: TextStyle(
-                    color: session.hudRelay
-                        ? const Color(0xFFFBBF24)
-                        : const Color(0xFF4ADE80),
-                    fontSize: 11,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(width: 6),
-                InkWell(
-                  borderRadius: BorderRadius.circular(6),
-                  onTap: onClose,
-                  child: const Padding(
-                    padding: EdgeInsets.all(2),
-                    child: Icon(
-                      Icons.close_rounded,
-                      size: 14,
-                      color: Color(0xFF94A3B8),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 6),
-            Wrap(
-              spacing: 12,
-              runSpacing: 4,
-              children: [
-                _MetricPair(
-                  label: 'FPS',
-                  value: session.fps > 0 ? '${session.fps}' : '--',
-                ),
-                _MetricPair(
-                  label: '码率',
-                  value: _formatBitrate(session.bitrateKbps),
-                ),
-                _MetricPair(
-                  label: 'RTT',
-                  value: session.rttMs > 0 ? '${session.rttMs} ms' : '--',
-                ),
-                _MetricPair(label: '画质', value: session.qualityTier.label),
-                _MetricPair(label: '色彩', value: session.colorMode.label),
-                _MetricPair(
-                  label: '目标帧率',
-                  value: '${session.targetFps > 0 ? session.targetFps : 60} Hz',
-                ),
-                _MetricPair(label: '分辨率', value: res),
-              ],
-            ),
-            if (session.hudTelemetry.isNotEmpty) ...[
-              const SizedBox(height: 5),
-              Text(
-                session.hudTelemetry,
-                style: const TextStyle(
-                  color: Color(0xFF93C5FD),
-                  fontSize: 11,
-                  fontFeatures: [FontFeature.tabularFigures()],
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(13),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x66000000),
+            blurRadius: 18,
+            offset: Offset(0, 6),
+          ),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(13),
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+          child: Material(
+            color: const Color(0xCC0B111D),
+            borderRadius: BorderRadius.circular(13),
+            child: Container(
+              constraints: const BoxConstraints(maxWidth: 320),
+              padding: const EdgeInsets.fromLTRB(12, 9, 8, 9),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(13),
+                border: Border.all(
+                  color: const Color(0x33FFFFFF),
+                  width: 1.0,
                 ),
               ),
-            ],
-          ],
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _SignalDot(color: signalColor),
+                      const SizedBox(width: 7),
+                      const Text(
+                        '网络与画质详情',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Text(
+                        session.hudRelay ? 'Relay 中继' : 'P2P 直连',
+                        style: TextStyle(
+                          color: session.hudRelay
+                              ? const Color(0xFFFBBF24)
+                              : const Color(0xFF34D399),
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      InkWell(
+                        borderRadius: BorderRadius.circular(6),
+                        onTap: onClose,
+                        child: const Padding(
+                          padding: EdgeInsets.all(2),
+                          child: Icon(
+                            Icons.close_rounded,
+                            size: 14,
+                            color: Color(0xFF94A3B8),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 12,
+                    runSpacing: 4,
+                    children: [
+                      _MetricPair(
+                        label: 'FPS',
+                        value: session.fps > 0 ? '${session.fps}' : '--',
+                      ),
+                      _MetricPair(
+                        label: '码率',
+                        value: _formatBitrate(session.bitrateKbps),
+                      ),
+                      _MetricPair(
+                        label: 'RTT',
+                        value: session.rttMs > 0
+                            ? '${session.rttMs} ms'
+                            : '--',
+                      ),
+                      _MetricPair(label: '画质', value: session.qualityTier.label),
+                      _MetricPair(label: '色彩', value: session.colorMode.label),
+                      _MetricPair(
+                        label: '目标帧率',
+                        value:
+                            '${session.targetFps > 0 ? session.targetFps : 60} Hz',
+                      ),
+                      _MetricPair(label: '分辨率', value: res),
+                    ],
+                  ),
+                  if (session.hudTelemetry.isNotEmpty) ...[
+                    const SizedBox(height: 5),
+                    Text(
+                      session.hudTelemetry,
+                      style: YqTheme.monoStyle(
+                        color: const Color(0xFF93C5FD),
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
         ),
       ),
     );
@@ -1662,11 +1708,10 @@ class _MetricPair extends StatelessWidget {
         ),
         Text(
           value,
-          style: const TextStyle(
+          style: YqTheme.monoStyle(
             color: Colors.white,
-            fontSize: 11.5,
+            fontSize: 11.2,
             fontWeight: FontWeight.w700,
-            fontFeatures: [FontFeature.tabularFigures()],
           ),
         ),
       ],
