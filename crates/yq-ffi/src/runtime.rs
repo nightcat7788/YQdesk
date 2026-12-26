@@ -290,6 +290,29 @@ pub fn get_state_json() -> String {
     serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_owned())
 }
 
+/// Returns `(current_revision, Some(json))` only when the state revision has
+/// changed from `last_revision` (or `last_revision == 0`); otherwise returns
+/// `(current_revision, None)` without cloning or serializing [`AppStateSnapshot`].
+pub fn get_state_json_since(last_revision: u64) -> (u64, Option<String>) {
+    match current_runtime() {
+        Some(rt) => {
+            let (rev, maybe_snap) = rt.state.snapshot_since(last_revision);
+            let json = maybe_snap
+                .map(|snap| serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_owned()));
+            (rev, json)
+        }
+        None => {
+            if last_revision == u64::MAX {
+                (u64::MAX, None)
+            } else {
+                let json = serde_json::to_string(&AppStateSnapshot::default())
+                    .unwrap_or_else(|_| "{}".to_owned());
+                (u64::MAX, Some(json))
+            }
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Command {

@@ -10,7 +10,7 @@ publish = false
 # bench-side consumer. opus is the audio scenario's codec (real Opus on the
 # fake-capture chain).
 yq-core = { workspace = true, features = ["opus", "testutil"] }
-yq-platform-windows = { workspace = true, features = ["testutil"] }
+yq-platform-windows = { workspace = true, features = ["testutil", "legacy-slint"] }
 # The directory scenario (plan 2A Task 14) names the endpoint keys and the
 # registered public keys it compares (iroh types through yq-core's API).
 iroh.workspace = true

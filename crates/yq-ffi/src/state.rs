@@ -1,6 +1,8 @@
 //! Shared application state snapshots and JSON payloads matching the frozen
 //! Phase 1 C-ABI contract (`.agents/specs/20261224-flutter-multiplatform-phase1.md`).
 
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -694,31 +696,89 @@ impl Default for AppStateSnapshot {
     }
 }
 
-/// Thread-safe holder for [`AppStateSnapshot`].
+/// Thread-safe holder for [`AppStateSnapshot`] with a monotonic revision
+/// counter so [`AppState::snapshot_since`] can short-circuit unchanged polls
+/// with zero clone or JSON allocation.
 pub struct AppState {
     inner: Mutex<AppStateSnapshot>,
+    revision: AtomicU64,
 }
 
 impl Default for AppState {
     fn default() -> Self {
         Self {
             inner: Mutex::new(AppStateSnapshot::default()),
+            revision: AtomicU64::new(1),
+        }
+    }
+}
+
+/// Guard returned by [`AppState::lock`]: read-only [`Deref`] access leaves the
+/// revision untouched, whereas any [`DerefMut`] mutation bumps `revision`
+/// strictly before the underlying mutex unlocks.
+pub struct AppStateGuard<'a> {
+    guard: MutexGuard<'a, AppStateSnapshot>,
+    revision: &'a AtomicU64,
+    mutated: bool,
+}
+
+impl Deref for AppStateGuard<'_> {
+    type Target = AppStateSnapshot;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for AppStateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.mutated = true;
+        &mut self.guard
+    }
+}
+
+impl Drop for AppStateGuard<'_> {
+    fn drop(&mut self) {
+        if self.mutated {
+            self.revision.fetch_add(1, Ordering::AcqRel);
         }
     }
 }
 
 impl AppState {
-    pub fn lock(&self) -> MutexGuard<'_, AppStateSnapshot> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    pub fn lock(&self) -> AppStateGuard<'_> {
+        AppStateGuard {
+            guard: self.inner.lock().unwrap_or_else(PoisonError::into_inner),
+            revision: &self.revision,
+            mutated: false,
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
     }
 
     pub fn snapshot(&self) -> AppStateSnapshot {
-        self.lock().clone()
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.clone()
+    }
+
+    /// Returns `(current_revision, None)` when `last_revision != 0` matches the
+    /// current revision, avoiding cloning or serializing unchanged state.
+    pub fn snapshot_since(&self, last_revision: u64) -> (u64, Option<AppStateSnapshot>) {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let cur = self.revision.load(Ordering::Acquire);
+        if last_revision != 0 && cur == last_revision {
+            (cur, None)
+        } else {
+            (cur, Some(guard.clone()))
+        }
     }
 
     pub fn update(&self, f: impl FnOnce(&mut AppStateSnapshot)) {
-        let mut guard = self.lock();
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         f(&mut guard);
+        self.revision.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -990,4 +1050,39 @@ pub fn map_displays(entries: &[DisplayEntry], active_id: u8) -> Vec<DisplaySnaps
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod revision_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_since_short_circuits_unchanged_and_tracks_mutations() {
+        let state = AppState::default();
+        let (r1, snap1) = state.snapshot_since(0);
+        assert!(r1 >= 1);
+        assert!(snap1.is_some());
+
+        // Read-only lock access does not advance revision.
+        let _allow = state.lock().allow_remote;
+        assert_eq!(state.revision(), r1);
+        let (r_same, snap_none) = state.snapshot_since(r1);
+        assert_eq!(r_same, r1);
+        assert!(snap_none.is_none());
+
+        // `update` advances revision and yields a fresh snapshot.
+        state.update(|s| s.device_id = "123456789".to_owned());
+        let (r2, snap2) = state.snapshot_since(r1);
+        assert!(r2 > r1);
+        assert_eq!(snap2.unwrap().device_id, "123456789");
+
+        // Mutable `lock()` deref also advances revision on drop.
+        {
+            let mut guard = state.lock();
+            guard.allow_remote = false;
+        }
+        let (r3, snap3) = state.snapshot_since(r2);
+        assert!(r3 > r2);
+        assert!(!snap3.unwrap().allow_remote);
+    }
 }

@@ -8,6 +8,18 @@ publish = false
 # Offline synthetic capture & media constructors used only by benchmarks and
 # integration tests (kept out of the shipping desktop app binary).
 testutil = []
+# Legacy Slint + wgpu + femtovg presenter used only by `yq-app-desktop` and
+# `yq-bench` (excluded from shipping `yq_ffi.dll` and `yq-service.exe`).
+legacy-slint = [
+    "dep:slint",
+    "dep:i-slint-renderer-femtovg",
+    "dep:windows-d3d12",
+    "dep:pollster",
+]
+
+[[test]]
+name = "present"
+required-features = ["legacy-slint"]
 
 [dependencies]
 # 2C：计划文件结构给本 crate 的 yq-core 依赖带 `opus` 特性（Task 7 在分支上
@@ -29,11 +41,11 @@ windows = { workspace = true, features = [
     "Win32_System_SystemInformation",
     "Win32_Storage_FileSystem",
 ] }
-windows-d3d12.workspace = true
-slint.workspace = true
+windows-d3d12 = { workspace = true, optional = true }
+slint = { workspace = true, optional = true }
 # Only for `wgpu::set_present_mode` (the vendored copy Slint renders with).
-i-slint-renderer-femtovg.workspace = true
-pollster.workspace = true
+i-slint-renderer-femtovg = { workspace = true, optional = true }
+pollster = { workspace = true, optional = true }
 png.workspace = true
 serde.workspace = true
 serde_json.workspace = true

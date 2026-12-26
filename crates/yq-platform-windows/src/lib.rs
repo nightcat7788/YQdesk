@@ -49,11 +49,11 @@ pub mod overlay;
 mod overlay_paint;
 #[cfg(windows)]
 pub mod power;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "legacy-slint"))]
 pub mod present;
 #[cfg(windows)]
 pub mod privacy_curtain;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "legacy-slint"))]
 pub mod slint_ui;
 #[cfg(all(windows, feature = "testutil"))]
 pub mod synth_capture;

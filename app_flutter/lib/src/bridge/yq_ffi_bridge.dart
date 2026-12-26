@@ -21,6 +21,17 @@ typedef _YqShutdownDart = void Function();
 typedef _YqGetStateNative = ffi.Pointer<Utf8> Function();
 typedef _YqGetStateDart = ffi.Pointer<Utf8> Function();
 
+typedef _YqGetStateSinceNative =
+    ffi.Pointer<Utf8> Function(
+      ffi.Uint64 lastRevision,
+      ffi.Pointer<ffi.Uint64> outRevision,
+    );
+typedef _YqGetStateSinceDart =
+    ffi.Pointer<Utf8> Function(
+      int lastRevision,
+      ffi.Pointer<ffi.Uint64> outRevision,
+    );
+
 typedef _YqDispatchNative = ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8> cmd);
 typedef _YqDispatchDart = ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8> cmd);
 
@@ -99,6 +110,7 @@ class _YqNativeBindings {
       getStateJson = lib.lookupFunction<_YqGetStateNative, _YqGetStateDart>(
         'yq_ffi_get_state_json',
       ),
+      getStateJsonSince = _tryLookupGetStateSince(lib),
       dispatchJson = lib.lookupFunction<_YqDispatchNative, _YqDispatchDart>(
         'yq_ffi_dispatch_json',
       ),
@@ -134,9 +146,20 @@ class _YqNativeBindings {
     }
   }
 
+  static _YqGetStateSinceDart? _tryLookupGetStateSince(ffi.DynamicLibrary lib) {
+    try {
+      return lib.lookupFunction<_YqGetStateSinceNative, _YqGetStateSinceDart>(
+        'yq_ffi_get_state_json_since',
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
   final _YqInitDart init;
   final _YqShutdownDart shutdown;
   final _YqGetStateDart getStateJson;
+  final _YqGetStateSinceDart? getStateJsonSince;
   final _YqDispatchDart dispatchJson;
   final _YqFreeStringDart freeString;
   final _YqMouseMoveDart mouseMove;
@@ -544,6 +567,7 @@ class YqFfiBridge extends ChangeNotifier {
   }
 
   final List<String> mockSentTexts = <String>[];
+  int _lastNativeRevision = 0;
   @visibleForTesting
   final List<Map<String, dynamic>> mockDispatchedCommands = [];
   @visibleForTesting
@@ -620,8 +644,27 @@ class YqFfiBridge extends ChangeNotifier {
     final native = _native;
     if (native == null || _disposed) return;
 
-    final ptr = native.getStateJson();
-    if (ptr == ffi.nullptr) return;
+    ffi.Pointer<Utf8> ptr = ffi.nullptr;
+    int nextRevision = _lastNativeRevision;
+    final sinceFn = native.getStateJsonSince;
+    if (sinceFn != null) {
+      final revPtr = calloc<ffi.Uint64>();
+      try {
+        revPtr.value = _lastNativeRevision;
+        ptr = sinceFn(_lastNativeRevision, revPtr);
+        nextRevision = revPtr.value;
+      } finally {
+        calloc.free(revPtr);
+      }
+      if (ptr == ffi.nullptr) {
+        _lastNativeRevision = nextRevision;
+        return;
+      }
+    } else {
+      ptr = native.getStateJson();
+      if (ptr == ffi.nullptr) return;
+    }
+
     String jsonText;
     try {
       jsonText = ptr.toDartString();
@@ -633,6 +676,7 @@ class YqFfiBridge extends ChangeNotifier {
     try {
       final prevPhase = _state.session.phase;
       _state = YqState.fromJsonString(jsonText);
+      _lastNativeRevision = nextRevision;
       _isLoading = false;
       _syncCursorLockFromState();
       _applyDefaultStreamPreferencesIfConnected(prevPhase);

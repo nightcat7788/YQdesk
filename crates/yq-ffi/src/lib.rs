@@ -156,6 +156,33 @@ pub unsafe extern "C" fn yq_ffi_get_state_json() -> *mut c_char {
     }
 }
 
+/// Returns a newly allocated JSON state snapshot only when the state revision
+/// differs from `last_revision` (or `last_revision == 0`); returns null when
+/// unchanged so 200ms UI polling incurs zero clone/JSON/rebuild overhead.
+/// Writes the current revision into `out_revision` when non-null.
+///
+/// # Safety
+/// If `out_revision` is non-null, it must be a valid writable `*mut u64`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yq_ffi_get_state_json_since(
+    last_revision: u64,
+    out_revision: *mut u64,
+) -> *mut c_char {
+    match catch_unwind(AssertUnwindSafe(|| {
+        let (rev, maybe_json) = runtime::get_state_json_since(last_revision);
+        if !out_revision.is_null() {
+            // SAFETY: caller guarantees `out_revision` is valid when non-null.
+            unsafe {
+                *out_revision = rev;
+            }
+        }
+        maybe_json.map_or(std::ptr::null_mut(), into_c_string)
+    })) {
+        Ok(ptr) => ptr,
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
 /// Executes a JSON command and returns a JSON response string. Caller must
 /// release the returned pointer with [`yq_ffi_free_string`].
 ///
