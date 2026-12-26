@@ -217,6 +217,8 @@ mod tests {
                 is_lan: false,
                 lan_addr: String::new(),
                 lan_target: String::new(),
+                tags: Vec::new(),
+                health_summary: String::new(),
             });
         });
 

@@ -42,6 +42,17 @@ const READ_BUF_LEN: usize = 8 * 1024;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+#[cfg(windows)]
+const PS_UTF8_LOOP: &str = "$utf8=[System.Text.UTF8Encoding]::new($false); \
+    try { [Console]::InputEncoding=$utf8 } catch {}; \
+    try { [Console]::OutputEncoding=$utf8 } catch {}; \
+    $OutputEncoding=$utf8; \
+    $r=[System.IO.StreamReader]::new([Console]::OpenStandardInput(),$utf8); \
+    while(($l=$r.ReadLine()) -ne $null){ \
+        if($l.Trim().Length -eq 0){ continue }; \
+        try { Invoke-Expression $l | Out-Default } catch { [Console]::Error.WriteLine($_.ToString()) } \
+    }";
+
 /// Asynchronous events emitted by the controlled-side shell threads.
 #[derive(Debug)]
 pub enum TerminalEvent {
@@ -108,12 +119,54 @@ fn interrupt_shell_children(parent_pid: u32) {
 #[cfg(not(windows))]
 pub fn kill_process_tree(_pid: u32) {}
 
+enum ShellProcess {
+    Std(Child),
+    #[cfg(windows)]
+    WinUser(yq_platform_windows::sysinfo::SpawnedUserProcess),
+}
+
+impl ShellProcess {
+    fn try_wait(&mut self) -> Result<Option<i32>, ()> {
+        match self {
+            Self::Std(c) => match c.try_wait() {
+                Ok(Some(st)) => Ok(Some(st.code().unwrap_or(-1))),
+                Ok(None) => Ok(None),
+                Err(_) => Err(()),
+            },
+            #[cfg(windows)]
+            Self::WinUser(p) => p.try_wait().map_err(|_| ()),
+        }
+    }
+
+    fn kill_and_wait(&mut self) {
+        match self {
+            Self::Std(c) => {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            #[cfg(windows)]
+            Self::WinUser(p) => p.kill_and_wait(),
+        }
+    }
+}
+
+struct SpawnedShellIo {
+    process: ShellProcess,
+    pid: u32,
+    stdin: Box<dyn Write + Send>,
+    stdout: Box<dyn Read + Send>,
+    stderr: Box<dyn Read + Send>,
+    shell_name: String,
+    is_cmd: bool,
+    init_script: Option<String>,
+}
+
 struct ActiveShell {
     term_id: u32,
     pid: u32,
     stdin_tx: Option<std_mpsc::SyncSender<Vec<u8>>>,
     closed_by_us: Arc<AtomicBool>,
-    child: Arc<Mutex<Option<Child>>>,
+    child: Arc<Mutex<Option<ShellProcess>>>,
 }
 
 impl ActiveShell {
@@ -124,8 +177,7 @@ impl ActiveShell {
         kill_process_tree(self.pid);
         let mut guard = self.child.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(mut child) = guard.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            child.kill_and_wait();
         }
     }
 }
@@ -140,16 +192,26 @@ impl Drop for ActiveShell {
 /// Dropping this host unconditionally terminates the active shell process tree.
 pub struct ControlledTerminalHost {
     data_dir: PathBuf,
+    service_ctx: Option<crate::service_ipc::ServiceAgentContext>,
     event_tx: mpsc::UnboundedSender<TerminalEvent>,
     active: Option<ActiveShell>,
 }
 
 impl ControlledTerminalHost {
+    #[cfg(test)]
     pub fn new(data_dir: PathBuf) -> (Self, mpsc::UnboundedReceiver<TerminalEvent>) {
+        Self::new_with_service(data_dir, None)
+    }
+
+    pub fn new_with_service(
+        data_dir: PathBuf,
+        service_ctx: Option<crate::service_ipc::ServiceAgentContext>,
+    ) -> (Self, mpsc::UnboundedReceiver<TerminalEvent>) {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         (
             Self {
                 data_dir,
+                service_ctx,
                 event_tx,
                 active: None,
             },
@@ -172,22 +234,23 @@ impl ControlledTerminalHost {
         _rows: u16,
     ) -> Result<String, String> {
         check_open_allowed(&self.data_dir, granted).map_err(str::to_owned)?;
+        let spawned = if let Some(ref svc_ctx) = self.service_ctx {
+            spawn_service_user_shell(svc_ctx)?
+        } else {
+            spawn_portable_shell()?
+        };
         self.close_all();
 
-        let (mut child, shell_name, is_cmd, init_script) = spawn_platform_shell()?;
-        let pid = child.id();
-        let child_stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "无法接管远程终端标准输入".to_owned())?;
-        let child_stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "无法接管远程终端标准输出".to_owned())?;
-        let child_stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| "无法接管远程终端标准错误".to_owned())?;
+        let SpawnedShellIo {
+            process,
+            pid,
+            stdin: child_stdin,
+            stdout: child_stdout,
+            stderr: child_stderr,
+            shell_name,
+            is_cmd,
+            init_script,
+        } = spawned;
 
         let (stdin_tx, stdin_rx) = std_mpsc::sync_channel::<Vec<u8>>(128);
         if let Some(init) = init_script {
@@ -195,7 +258,7 @@ impl ControlledTerminalHost {
         }
 
         let closed_by_us = Arc::new(AtomicBool::new(false));
-        let child_arc = Arc::new(Mutex::new(Some(child)));
+        let child_arc = Arc::new(Mutex::new(Some(process)));
 
         // Stdin writer thread.
         let writer_event_tx = self.event_tx.clone();
@@ -256,12 +319,12 @@ impl ControlledTerminalHost {
                         let mut guard = exit_child.lock().unwrap_or_else(PoisonError::into_inner);
                         match guard.as_mut() {
                             Some(c) => match c.try_wait() {
-                                Ok(Some(st)) => {
+                                Ok(Some(code)) => {
                                     guard.take();
-                                    Some(st.code().unwrap_or(-1))
+                                    Some(code)
                                 }
                                 Ok(None) => None,
-                                Err(_) => {
+                                Err(()) => {
                                     guard.take();
                                     Some(-1)
                                 }
@@ -513,6 +576,66 @@ fn normalize_crlf(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+fn spawn_service_user_shell(
+    svc_ctx: &crate::service_ipc::ServiceAgentContext,
+) -> Result<SpawnedShellIo, String> {
+    #[cfg(test)]
+    if svc_ctx.has_fake_probe() {
+        let _ = svc_ctx.resolve_logged_in_user_profile()?;
+    }
+
+    #[cfg(windows)]
+    {
+        let spawned = yq_platform_windows::sysinfo::spawn_shell_as_console_user(
+            svc_ctx.console_session_id,
+            PS_UTF8_LOOP,
+        )?;
+        let pid = spawned.process.pid;
+        Ok(SpawnedShellIo {
+            process: ShellProcess::WinUser(spawned.process),
+            pid,
+            stdin: Box::new(spawned.stdin),
+            stdout: Box::new(spawned.stdout),
+            stderr: Box::new(spawned.stderr),
+            shell_name: spawned.shell_name,
+            is_cmd: spawned.is_cmd,
+            init_script: None,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = svc_ctx;
+        Err(crate::service_ipc::SERVICE_LOCKED_REFUSAL_MSG.to_owned())
+    }
+}
+
+fn spawn_portable_shell() -> Result<SpawnedShellIo, String> {
+    let (mut child, shell_name, is_cmd, init_script) = spawn_platform_shell()?;
+    let pid = child.id();
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "无法接管远程终端标准输入".to_owned())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法接管远程终端标准输出".to_owned())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "无法接管远程终端标准错误".to_owned())?;
+    Ok(SpawnedShellIo {
+        process: ShellProcess::Std(child),
+        pid,
+        stdin: Box::new(stdin),
+        stdout: Box::new(stdout),
+        stderr: Box::new(stderr),
+        shell_name,
+        is_cmd,
+        init_script,
+    })
+}
+
 #[cfg(windows)]
 fn spawn_platform_shell() -> Result<(Child, String, bool, Option<String>), String> {
     use std::os::windows::process::CommandExt;
@@ -520,16 +643,6 @@ fn spawn_platform_shell() -> Result<(Child, String, bool, Option<String>), Strin
     // Set UTF-8 encodings BEFORE reading lines from raw stdin via StreamReader;
     // `-Command -` would otherwise capture the host ANSI/GBK code page for its
     // stdin reader before any user script line can update `[Console]::InputEncoding`.
-    const PS_UTF8_LOOP: &str = "$utf8=[System.Text.UTF8Encoding]::new($false); \
-        try { [Console]::InputEncoding=$utf8 } catch {}; \
-        try { [Console]::OutputEncoding=$utf8 } catch {}; \
-        $OutputEncoding=$utf8; \
-        $r=[System.IO.StreamReader]::new([Console]::OpenStandardInput(),$utf8); \
-        while(($l=$r.ReadLine()) -ne $null){ \
-            if($l.Trim().Length -eq 0){ continue }; \
-            try { Invoke-Expression $l | Out-Default } catch { [Console]::Error.WriteLine($_.ToString()) } \
-        }";
-
     let ps = Command::new("powershell.exe")
         .args(["-NoLogo", "-NoProfile", "-Command", PS_UTF8_LOOP])
         .creation_flags(CREATE_NO_WINDOW)
@@ -850,5 +963,31 @@ mod tests {
                 "shell PID {pid} must not survive drop: {text}"
             );
         }
+    }
+
+    #[test]
+    fn service_agent_terminal_refuses_when_locked_or_without_user_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let locked_ctx = crate::service_ipc::ServiceAgentContext::with_fake_probe(
+            dir.path().to_path_buf(),
+            || Err(crate::service_ipc::SERVICE_LOCKED_REFUSAL_MSG.to_owned()),
+        );
+        let (mut host, _rx) =
+            ControlledTerminalHost::new_with_service(dir.path().to_path_buf(), Some(locked_ctx));
+        let err = host.open(permission::CONTROL, 1, 120, 32).unwrap_err();
+        assert_eq!(err, crate::service_ipc::SERVICE_LOCKED_REFUSAL_MSG);
+        assert!(host.active_pid().is_none());
+
+        // Real session_id = 0xFFFF_FFFF (no console session) must also fail closed
+        // without ever falling back to a local SYSTEM shell.
+        let no_session_ctx =
+            crate::service_ipc::ServiceAgentContext::new(0xFFFF_FFFF, dir.path().to_path_buf());
+        let (mut real_host, _rx2) = ControlledTerminalHost::new_with_service(
+            dir.path().to_path_buf(),
+            Some(no_session_ctx),
+        );
+        let err2 = real_host.open(permission::CONTROL, 2, 120, 32).unwrap_err();
+        assert_eq!(err2, crate::service_ipc::SERVICE_LOCKED_REFUSAL_MSG);
+        assert!(real_host.active_pid().is_none());
     }
 }

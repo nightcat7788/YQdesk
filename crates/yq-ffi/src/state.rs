@@ -17,6 +17,7 @@ pub struct AppStateSnapshot {
     pub device_name: String,
     pub device_id: String,
     pub device_code: String,
+    pub device_health: String,
     pub allow_remote: bool,
     pub being_controlled: bool,
     pub ticket: String,
@@ -292,6 +293,8 @@ pub struct DeviceSnapshot {
     pub is_lan: bool,
     pub lan_addr: String,
     pub lan_target: String,
+    pub tags: Vec<String>,
+    pub health_summary: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -586,6 +589,7 @@ impl Default for AppStateSnapshot {
             device_name: host,
             device_id: String::new(),
             device_code: String::new(),
+            device_health: crate::service_ipc::collect_local_health(),
             allow_remote: true,
             being_controlled: false,
             ticket: String::new(),

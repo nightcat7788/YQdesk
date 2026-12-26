@@ -48,6 +48,15 @@ pub enum CodeRefresh {
 /// Most recently connected devices persisted in `settings.json`.
 pub const MAX_RECENT_DEVICES: usize = 6;
 
+/// Maximum tags per device persisted in `settings.json`.
+pub const MAX_DEVICE_TAGS: usize = 6;
+
+/// Maximum Unicode scalar values per single device tag.
+pub const MAX_DEVICE_TAG_CHARS: usize = 16;
+
+/// Maximum Unicode scalar values for a cached hardware health summary.
+pub const MAX_HEALTH_SUMMARY_CHARS: usize = 160;
+
 /// One recently connected remote partner device persisted in `settings.json`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct RecentDevice {
@@ -218,6 +227,13 @@ pub struct SettingsFile {
     /// authenticate with this machine's access password / code (default `false`).
     #[serde(default)]
     pub account_require_password: bool,
+    /// Per-device grouping tags keyed by normalized device id (up to 6 non-empty
+    /// deduplicated tags per device, each `<= 16` chars).
+    #[serde(default)]
+    pub device_tags: BTreeMap<String, Vec<String>>,
+    /// Per-device cached hardware health summary keyed by normalized device id (`<= 160` chars).
+    #[serde(default)]
+    pub device_health_cache: BTreeMap<String, String>,
 }
 
 impl Default for SettingsFile {
@@ -242,6 +258,8 @@ impl Default for SettingsFile {
             port_forwards: Vec::new(),
             account_auto_trust: true,
             account_require_password: false,
+            device_tags: BTreeMap::new(),
+            device_health_cache: BTreeMap::new(),
         }
     }
 }
@@ -261,16 +279,94 @@ impl SettingsFile {
         self.recent_devices.insert(0, device);
         self.recent_devices.truncate(MAX_RECENT_DEVICES);
     }
+
+    /// Sanitizes and stores `tags` for `id`, removing the entry when empty.
+    pub fn set_device_tags<I, S>(&mut self, id: &str, tags: I) -> Vec<String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let key = normalize_device_id(id);
+        if key.is_empty() {
+            return Vec::new();
+        }
+        let cleaned = sanitize_device_tags(tags);
+        if cleaned.is_empty() {
+            self.device_tags.remove(&key);
+            self.device_tags.remove(id.trim());
+        } else {
+            self.device_tags.insert(key, cleaned.clone());
+        }
+        cleaned
+    }
+
+    /// Sanitizes and caches a hardware health `summary` (`<= 160` chars) for `id`.
+    pub fn cache_device_health(&mut self, id: &str, summary: &str) -> String {
+        let key = normalize_device_id(id);
+        let cleaned = sanitize_health_summary(summary);
+        if !key.is_empty() && !cleaned.is_empty() {
+            self.device_health_cache.insert(key, cleaned.clone());
+        }
+        cleaned
+    }
 }
 
-/// Normalizes a device identifier: 9-digit short IDs with spaces or hyphens
-/// collapse to 9 contiguous digits; other identifiers are trimmed.
-fn normalize_device_id(raw: &str) -> String {
+/// Normalizes a device identifier: 9-digit short IDs with spaces (including
+/// Unicode thin/non-breaking spaces) or hyphens collapse to 9 contiguous
+/// digits; other identifiers are trimmed.
+pub fn normalize_device_id(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Some(digits) = parse_standalone_nine_digits(trimmed) {
         return digits;
     }
+    let stripped: String = trimmed
+        .chars()
+        .filter(|&c| !matches!(c, ' ' | '\t' | '-' | '\u{2009}' | '\u{00A0}'))
+        .collect();
+    if stripped.len() == 9 && stripped.bytes().all(|b| b.is_ascii_digit()) {
+        return stripped;
+    }
     trimmed.to_string()
+}
+
+/// Cleans a list of raw device tags: trims whitespace/control characters,
+/// drops empty strings, truncates each tag to [`MAX_DEVICE_TAG_CHARS`] (16)
+/// chars, deduplicates preserving first-seen order, and caps at
+/// [`MAX_DEVICE_TAGS`] (6).
+pub fn sanitize_device_tags<I, S>(tags: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out: Vec<String> = Vec::with_capacity(MAX_DEVICE_TAGS);
+    for raw in tags {
+        if out.len() >= MAX_DEVICE_TAGS {
+            break;
+        }
+        let cleaned: String = raw
+            .as_ref()
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let truncated: String = cleaned
+            .trim()
+            .chars()
+            .take(MAX_DEVICE_TAG_CHARS)
+            .collect::<String>()
+            .trim()
+            .to_owned();
+        if truncated.is_empty() || out.contains(&truncated) {
+            continue;
+        }
+        out.push(truncated);
+    }
+    out
+}
+
+/// Cleans and truncates a hardware health summary to at most
+/// [`MAX_HEALTH_SUMMARY_CHARS`] (160) chars on a single line.
+pub fn sanitize_health_summary(raw: &str) -> String {
+    crate::protocol::clamp_health_summary(raw)
 }
 
 /// Parses pasted clipboard or share text into `(target_id, optional_code)`.
@@ -611,6 +707,26 @@ impl SettingsStore {
             self.save(&s)?;
         }
         Ok(s)
+    }
+
+    /// Sanitizes and persists `tags` for `id`, returning the saved tag list.
+    pub fn set_device_tags<I, S>(&self, id: &str, tags: I) -> Result<Vec<String>, SettingsError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut s = self.load()?;
+        let cleaned = s.set_device_tags(id, tags);
+        self.save(&s)?;
+        Ok(cleaned)
+    }
+
+    /// Sanitizes and persists `summary` (`<= 160` chars) for `id` in `device_health_cache`.
+    pub fn cache_device_health(&self, id: &str, summary: &str) -> Result<String, SettingsError> {
+        let mut s = self.load()?;
+        let cleaned = s.cache_device_health(id, summary);
+        self.save(&s)?;
+        Ok(cleaned)
     }
 }
 
@@ -1034,6 +1150,14 @@ mod tests {
             }],
             account_auto_trust: false,
             account_require_password: true,
+            device_tags: BTreeMap::from([(
+                "123456789".to_string(),
+                vec!["公司".to_string(), "服务器".to_string()],
+            )]),
+            device_health_cache: BTreeMap::from([(
+                "123456789".to_string(),
+                "16核 · 内存 12/32 GB · 磁盘余 240 GB · 运行 2天".to_string(),
+            )]),
         };
         settings.save(&file)?;
         assert_eq!(settings.load()?, file);

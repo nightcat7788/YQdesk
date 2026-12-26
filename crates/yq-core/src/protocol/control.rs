@@ -10,6 +10,25 @@ use super::wire::{WireError, decode, encode};
 /// Upper bound for one control frame's body. Checked before any allocation.
 pub const CONTROL_MAX_LEN: usize = 64 * 1024;
 
+/// Maximum character count for [`ControlMessage::SystemHealth`]'s `summary`.
+pub const SYSTEM_HEALTH_MAX_CHARS: usize = 160;
+
+/// Trims control/newline characters and truncates `raw` on a char boundary to
+/// at most [`SYSTEM_HEALTH_MAX_CHARS`] (160) Unicode scalar values.
+pub fn clamp_health_summary(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    cleaned
+        .trim()
+        .chars()
+        .take(SYSTEM_HEALTH_MAX_CHARS)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
     pub codecs: Vec<u8>,
@@ -508,6 +527,11 @@ pub enum ControlMessage {
         shape: CursorShape,
         locked: bool,
     },
+    /// Controlled → controller: lightweight hardware health summary of the
+    /// controlled machine (`<= 160` characters), sent once after handshake.
+    SystemHealth {
+        summary: String,
+    },
 }
 
 /// Hand-written `Debug`: the derived one prints `Hello`'s 32-byte token — a
@@ -808,6 +832,10 @@ impl std::fmt::Debug for ControlMessage {
                 .debug_struct("CursorState")
                 .field("shape", shape)
                 .field("locked", locked)
+                .finish(),
+            Self::SystemHealth { summary } => f
+                .debug_struct("SystemHealth")
+                .field("summary", summary)
                 .finish(),
         }
     }

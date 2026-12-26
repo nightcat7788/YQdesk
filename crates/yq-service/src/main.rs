@@ -1,11 +1,11 @@
 //! `yq-service.exe` — Windows `SYSTEM` unattended remote-control service binary.
 //!
 //! Subcommands:
-//! - `install [--seed-from <user_dir>] [--data-dir <dir>]`
+//! - `install [--seed-from <user_dir>] [--data-dir <dir>] [--owner-sid <SID>]`
 //! - `uninstall [--data-dir <dir>]`
 //! - `start`
 //! - `stop [--data-dir <dir>]`
-//! - `sync [--seed-from <user_dir>] [--data-dir <dir>]`
+//! - `sync [--seed-from <user_dir>] [--data-dir <dir>] [--owner-sid <SID>]`
 //! - `status [--data-dir <dir>]`
 //! - `--service [--data-dir <dir>]` (Session 0 SCM dispatcher)
 //! - `--agent --data-dir <dir> [--session-id <id>] [--stop-event <name>]`
@@ -24,6 +24,7 @@ enum Action {
     Install {
         seed_from: Option<PathBuf>,
         data_dir: Option<PathBuf>,
+        owner_sid: Option<String>,
     },
     Uninstall {
         data_dir: Option<PathBuf>,
@@ -35,6 +36,7 @@ enum Action {
     Sync {
         seed_from: Option<PathBuf>,
         data_dir: Option<PathBuf>,
+        owner_sid: Option<String>,
     },
     Status {
         data_dir: Option<PathBuf>,
@@ -57,6 +59,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Action, String>
 
     let mut seed_from: Option<PathBuf> = None;
     let mut data_dir: Option<PathBuf> = None;
+    let mut owner_sid: Option<String> = None;
     let mut session_id: Option<u32> = None;
     let mut stop_event: Option<String> = None;
 
@@ -76,6 +79,14 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Action, String>
                     .get(idx)
                     .ok_or_else(|| "--data-dir 缺少目录参数".to_owned())?;
                 data_dir = Some(PathBuf::from(val));
+            }
+            "--owner-sid" => {
+                idx += 1;
+                let val = items
+                    .get(idx)
+                    .ok_or_else(|| "--owner-sid 缺少 SID 参数".to_owned())?;
+                let validated = acl::validate_sid(val)?;
+                owner_sid = Some(validated.to_owned());
             }
             "--session-id" => {
                 idx += 1;
@@ -105,6 +116,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Action, String>
         "install" => Ok(Action::Install {
             seed_from,
             data_dir,
+            owner_sid,
         }),
         "uninstall" => Ok(Action::Uninstall { data_dir }),
         "start" => Ok(Action::Start),
@@ -112,6 +124,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Action, String>
         "sync" => Ok(Action::Sync {
             seed_from,
             data_dir,
+            owner_sid,
         }),
         "status" => Ok(Action::Status { data_dir }),
         "--service" => Ok(Action::Service { data_dir }),
@@ -157,10 +170,17 @@ fn run(action: Action) -> Result<(), String> {
         Action::Install {
             seed_from,
             data_dir,
+            owner_sid,
         } => {
             let custom = data_dir.is_some();
             let root = data_dir.unwrap_or_else(yq_ffi::program_data_root);
-            scm::install_service(&exe_path, &root, seed_from.as_deref(), custom)
+            scm::install_service(
+                &exe_path,
+                &root,
+                seed_from.as_deref(),
+                owner_sid.as_deref(),
+                custom,
+            )
         }
         Action::Uninstall { data_dir } => {
             let root = data_dir.unwrap_or_else(yq_ffi::program_data_root);
@@ -174,9 +194,10 @@ fn run(action: Action) -> Result<(), String> {
         Action::Sync {
             seed_from,
             data_dir,
+            owner_sid,
         } => {
             let root = data_dir.unwrap_or_else(yq_ffi::program_data_root);
-            scm::sync_service(&root, seed_from.as_deref())
+            scm::sync_service(&root, seed_from.as_deref(), owner_sid.as_deref())
         }
         Action::Status { data_dir } => {
             let root = data_dir.unwrap_or_else(yq_ffi::program_data_root);
@@ -240,6 +261,22 @@ mod tests {
             Action::Install {
                 seed_from: Some(PathBuf::from(r"C:\Users\A\YQdesk")),
                 data_dir: None,
+                owner_sid: None,
+            }
+        );
+        assert_eq!(
+            parse_args(s(&[
+                "install",
+                "--seed-from",
+                r"C:\Users\A\YQdesk",
+                "--owner-sid",
+                "S-1-5-21-11-22-33-1001"
+            ]))
+            .unwrap(),
+            Action::Install {
+                seed_from: Some(PathBuf::from(r"C:\Users\A\YQdesk")),
+                data_dir: None,
+                owner_sid: Some("S-1-5-21-11-22-33-1001".to_owned()),
             }
         );
         assert_eq!(
@@ -247,8 +284,10 @@ mod tests {
             Action::Sync {
                 seed_from: Some(PathBuf::from(r"C:\Seed")),
                 data_dir: None,
+                owner_sid: None,
             }
         );
+        assert!(parse_args(s(&["install", "--owner-sid", "bad-sid"])).is_err());
         assert_eq!(parse_args(s(&["start"])).unwrap(), Action::Start);
         assert_eq!(
             parse_args(s(&["stop"])).unwrap(),

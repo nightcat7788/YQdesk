@@ -161,9 +161,17 @@ impl LanDiscoveryCache {
     }
 
     pub fn snapshot_lan_devices(&self, data_dir: &Path) -> Vec<LanDeviceSnapshot> {
+        let settings = SettingsStore::open(data_dir)
+            .and_then(|s| s.load())
+            .unwrap_or_default();
+        let acct_session = yq_core::settings::AccountSessionStore::open(data_dir)
+            .and_then(|s| s.load())
+            .unwrap_or_default();
         let peers = AccountPeersStore::open(data_dir)
             .and_then(|s| s.load())
             .unwrap_or_default();
+        let valid_acct =
+            crate::account_host::has_valid_account_peer_context(&settings, &acct_session, &peers);
         let guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let mut out: Vec<LanDeviceSnapshot> = guard
             .values()
@@ -181,7 +189,7 @@ impl LanDiscoveryCache {
                 } else {
                     entry.device.platform.trim().to_owned()
                 };
-                let account_bound = peers.this_device_bound
+                let account_bound = valid_acct
                     && peers
                         .peer_endpoint_ids
                         .iter()
@@ -226,7 +234,14 @@ impl LanDiscoveryCache {
             .clone();
         let mut merged =
             merge_directory_and_lan_devices(&dir_base, &lan_snaps, active_target.as_deref());
+        let local_health = crate::service_ipc::collect_local_health();
+        crate::service_ipc::enrich_devices_tags_and_health(
+            Some(data_dir),
+            &local_health,
+            &mut merged,
+        );
         state.update(|s| {
+            s.device_health = local_health;
             apply_wol_bindings_to_devices(&mut merged, &s.wol_targets);
             s.lan_devices = lan_snaps;
             s.devices = merged;
@@ -322,6 +337,8 @@ pub(crate) fn merge_directory_and_lan_devices(
                     is_lan: true,
                     lan_addr: lan.lan_addr.clone(),
                     lan_target: lan.id.clone(),
+                    tags: Vec::new(),
+                    health_summary: String::new(),
                 },
                 lan.endpoint_id.clone(),
             ));
@@ -559,19 +576,12 @@ async fn sync_devices_from_server(
                 return;
             }
             Err(DirectoryError::Status(401)) => {
-                if let Ok(store) = yq_core::settings::AccountSessionStore::open(data_dir) {
-                    let _ = store.clear();
-                }
-                if let Ok(peers) = yq_core::settings::AccountPeersStore::open(data_dir) {
-                    let _ = peers.clear();
-                }
-                state.update(|s| {
-                    s.account.logged_in = false;
-                    s.account.this_device_bound = false;
-                    s.account.peer_count = 0;
-                    s.account.status_message = "账号会话已失效，请重新登录".to_owned();
-                    s.account.status_kind = "error".to_owned();
-                });
+                crate::account_host::clear_invalid_account_session(
+                    data_dir,
+                    state,
+                    controlling_short_id,
+                    lan_cache,
+                );
             }
             Err(_) => return,
         }
@@ -662,6 +672,8 @@ pub(crate) fn apply_directory_devices_with_lan(
                 is_lan: false,
                 lan_addr: String::new(),
                 lan_target: String::new(),
+                tags: Vec::new(),
+                health_summary: String::new(),
             },
             public_key,
         ));
@@ -677,12 +689,15 @@ pub(crate) fn apply_directory_devices_with_lan(
         None
     };
 
+    let local_health = crate::service_ipc::collect_local_health();
     state.update(|s| {
+        s.device_health = local_health.clone();
         if let Some(snaps) = lan_snaps {
             s.lan_devices = snaps;
         }
         let mut merged =
             merge_directory_and_lan_devices(&base_rows, &s.lan_devices, active_target.as_deref());
+        crate::service_ipc::enrich_devices_tags_and_health(data_dir, &local_health, &mut merged);
         apply_wol_bindings_to_devices(&mut merged, &s.wol_targets);
         s.devices = merged;
         for rec in &mut s.recent_devices {
@@ -993,7 +1008,23 @@ mod tests {
         let peer_a_hex = peer_a.to_string();
         let peer_b_hex = peer_b.to_string();
 
-        // Mark peer_a as same-account trusted in account_peers.json.
+        // Mark peer_a as same-account trusted in account.json + settings.json + account_peers.json.
+        let settings_store = SettingsStore::open(dir.path()).unwrap();
+        let mut sf = settings_store.load().unwrap();
+        sf.server_url = "http://127.0.0.1:8080".into();
+        settings_store.save(&sf).unwrap();
+
+        yq_core::settings::AccountSessionStore::open(dir.path())
+            .unwrap()
+            .save(&yq_core::settings::AccountSessionFile {
+                server_url: "http://127.0.0.1:8080".into(),
+                username: "alice".into(),
+                session_token: "tok-alice".into(),
+                expires_unix_ms: 99_999,
+                device_bound: true,
+            })
+            .unwrap();
+
         AccountPeersStore::open(dir.path())
             .unwrap()
             .save(&AccountPeersFile {
@@ -1123,5 +1154,172 @@ mod tests {
         assert!(!reverted_a.online);
         assert!(reverted_a.lan_addr.is_empty());
         assert!(reverted_a.lan_target.is_empty());
+    }
+
+    #[tokio::test]
+    async fn account_devices_401_immediately_clears_session_and_peers_and_tags_health_project() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use yq_core::directory::{Directory, LookupReply};
+        use yq_core::settings::AccountSessionStore;
+
+        struct Reject401Dir;
+        impl Directory for Reject401Dir {
+            fn register(
+                &self,
+                _s: &SecretKey,
+                _n: &str,
+                _p: &str,
+                _c: &str,
+            ) -> Pin<Box<dyn Future<Output = Result<String, DirectoryError>> + Send + '_>>
+            {
+                Box::pin(std::future::ready(Ok("111111111".to_owned())))
+            }
+            fn publish(
+                &self,
+                _s: &SecretKey,
+                _a: &iroh::EndpointAddr,
+            ) -> Pin<Box<dyn Future<Output = Result<(), DirectoryError>> + Send + '_>> {
+                Box::pin(std::future::ready(Ok(())))
+            }
+            fn lookup(
+                &self,
+                _s: &SecretKey,
+                _id: &str,
+            ) -> Pin<Box<dyn Future<Output = Result<LookupReply, DirectoryError>> + Send + '_>>
+            {
+                Box::pin(std::future::ready(Err(DirectoryError::Status(404))))
+            }
+            fn devices(
+                &self,
+                _s: &SecretKey,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<DeviceRow>, DirectoryError>> + Send + '_>>
+            {
+                Box::pin(std::future::ready(Ok(vec![
+                    DeviceRow {
+                        short_id: "111111111".into(),
+                        name: "SelfPC".into(),
+                        online: true,
+                        account_bound: true,
+                        ..Default::default()
+                    },
+                    DeviceRow {
+                        short_id: "222222222".into(),
+                        name: "RemoteSrv".into(),
+                        online: true,
+                        account_bound: true,
+                        ..Default::default()
+                    },
+                ])))
+            }
+            fn relay(
+                &self,
+                _s: &SecretKey,
+            ) -> Pin<Box<dyn Future<Output = Result<Option<String>, DirectoryError>> + Send + '_>>
+            {
+                Box::pin(std::future::ready(Ok(None)))
+            }
+            fn account_devices(
+                &self,
+                _token: &str,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<DeviceRow>, DirectoryError>> + Send + '_>>
+            {
+                Box::pin(std::future::ready(Err(DirectoryError::Status(401))))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let peer_id = SecretKey::from([9u8; 32]).public();
+        let store = SettingsStore::open(dir.path()).unwrap();
+        let mut settings = store.load().unwrap();
+        settings.server_url = "http://127.0.0.1:8710".into();
+        settings.set_device_tags("222222222", ["公司", "服务器"]);
+        settings.cache_device_health("222222222", "8核 · 内存 4/16 GB · 磁盘余 120 GB · 运行 5天");
+        store.save(&settings).unwrap();
+
+        AccountSessionStore::open(dir.path())
+            .unwrap()
+            .save(&yq_core::settings::AccountSessionFile {
+                server_url: "http://127.0.0.1:8710".into(),
+                username: "alice".into(),
+                session_token: "expired-token".into(),
+                expires_unix_ms: 99_999,
+                device_bound: true,
+            })
+            .unwrap();
+        AccountPeersStore::open(dir.path())
+            .unwrap()
+            .save(&AccountPeersFile {
+                server_url: "http://127.0.0.1:8710".into(),
+                username: "alice".into(),
+                this_device_bound: true,
+                updated_unix_ms: 1_000,
+                peer_endpoint_ids: vec![peer_id.to_string()],
+            })
+            .unwrap();
+        assert!(crate::account_host::is_same_account_trusted_peer(
+            dir.path(),
+            &peer_id
+        ));
+
+        let state = Arc::new(AppState::default());
+        state.update(|s| {
+            s.account.logged_in = true;
+            s.account.username = "alice".into();
+            s.account.this_device_bound = true;
+            s.account.peer_count = 1;
+        });
+        let controlling = Arc::new(Mutex::new(None));
+        let handle = DirectoryHandle {
+            dir: Arc::new(Reject401Dir),
+            secret: SecretKey::from([1u8; 32]),
+        };
+
+        sync_devices_from_server(
+            dir.path(),
+            &settings,
+            &handle,
+            Some("111111111"),
+            &state,
+            &controlling,
+            None,
+        )
+        .await;
+
+        // 401 must have wiped account.json & account_peers.json and revoked auto-trust!
+        assert!(
+            !AccountSessionStore::open(dir.path())
+                .unwrap()
+                .load()
+                .unwrap()
+                .is_logged_in()
+        );
+        assert!(
+            !AccountPeersStore::open(dir.path())
+                .unwrap()
+                .load()
+                .unwrap()
+                .this_device_bound
+        );
+        assert!(!crate::account_host::is_same_account_trusted_peer(
+            dir.path(),
+            &peer_id
+        ));
+
+        let snap = state.snapshot();
+        assert!(!snap.account.logged_in);
+        assert!(snap.account.username.is_empty());
+        assert!(!snap.device_health.is_empty());
+
+        let self_dev = snap.devices.iter().find(|d| d.id == "111111111").unwrap();
+        assert!(self_dev.is_self);
+        assert_eq!(self_dev.health_summary, snap.device_health);
+
+        let remote_dev = snap.devices.iter().find(|d| d.id == "222222222").unwrap();
+        assert_eq!(remote_dev.tags, vec!["公司", "服务器"]);
+        assert_eq!(
+            remote_dev.health_summary,
+            "8核 · 内存 4/16 GB · 磁盘余 120 GB · 运行 5天"
+        );
     }
 }

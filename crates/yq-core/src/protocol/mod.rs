@@ -19,8 +19,9 @@ pub use audio::{
 };
 pub use control::{
     CONTROL_MAX_LEN, Capabilities, ColorMode, ControlMessage, ControlReadError, CursorShape,
-    DisplayInfo, QualityTier, ReceiverReport, RejectReason, SenderStats, StreamReport,
-    decode_control, encode_control, read_control, write_control,
+    DisplayInfo, QualityTier, ReceiverReport, RejectReason, SYSTEM_HEALTH_MAX_CHARS, SenderStats,
+    StreamReport, clamp_health_summary, decode_control, encode_control, read_control,
+    write_control,
 };
 pub use features::{
     FEATURE_AUDIO, FEATURE_CURSOR_SHAPE, FEATURE_FEC, FEATURE_FILE_TRANSFER,

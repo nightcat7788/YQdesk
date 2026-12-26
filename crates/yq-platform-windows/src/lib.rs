@@ -58,6 +58,8 @@ pub mod slint_ui;
 #[cfg(all(windows, feature = "testutil"))]
 pub mod synth_capture;
 #[cfg(windows)]
+pub mod sysinfo;
+#[cfg(windows)]
 pub mod texture;
 #[cfg(windows)]
 mod texture_pool;

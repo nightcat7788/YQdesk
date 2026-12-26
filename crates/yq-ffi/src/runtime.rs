@@ -135,6 +135,7 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
         s.device_name = device_name;
         s.device_id = device_id;
         s.device_code = auth_state.current_code();
+        s.device_health = crate::service_ipc::collect_local_health();
         s.allow_remote = true;
         s.being_controlled = false;
         s.auth_summary = format_auth_summary(
@@ -193,6 +194,8 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
             initial_allow_remote: !initial_delegated,
             spawn_overlay: true,
             service_delegated_rx: delegated_rx,
+            is_service_agent: false,
+            console_session_id: 0,
         },
         Some(Arc::clone(&lan_cache)),
     ));
@@ -278,12 +281,19 @@ pub fn get_state_json() -> String {
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Command {
     // Main / Controlled
+    #[serde(
+        alias = "set_allow_remote",
+        alias = "setAllowRemote",
+        alias = "toggleAllowRemote"
+    )]
     ToggleAllowRemote {
         #[serde(default)]
         enabled: Option<bool>,
     },
     NewTicket,
     DisconnectAll,
+    #[serde(alias = "disconnectControlled")]
+    DisconnectControlled,
     PromptAnswer {
         #[serde(alias = "answer")]
         decision: String,
@@ -553,6 +563,12 @@ enum Command {
         alias = "account_refresh"
     )]
     RefreshDevices,
+    #[serde(alias = "setDeviceTags")]
+    SetDeviceTags {
+        id: String,
+        #[serde(default)]
+        tags: Vec<String>,
+    },
 }
 
 fn default_bind_this_device() -> bool {
@@ -645,6 +661,12 @@ pub fn dispatch_json(cmd_str: &str) -> String {
         Command::DisconnectAll => {
             rt.controller.disconnect();
             rt.controlled.request_disconnect();
+            rt.service.notify_disconnect_controlled();
+            DispatchResponse::ok().to_json()
+        }
+        Command::DisconnectControlled => {
+            rt.controlled.request_disconnect();
+            rt.service.notify_disconnect_controlled();
             DispatchResponse::ok().to_json()
         }
         Command::PromptAnswer { decision, trust } => {
@@ -742,12 +764,15 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             }
         }
         Command::SetOverlayShow { show } => {
-            if let Err(reason) = rt.controlled.set_overlay_show(show) {
+            if !rt.service.is_delegated()
+                && let Err(reason) = rt.controlled.set_overlay_show(show)
+            {
                 return DispatchResponse::err(reason).to_json();
             }
             match save_overlay_show(&rt.data_dir, show) {
                 Ok(()) => {
                     rt.state.update(|s| s.overlay_show = show);
+                    rt.service.notify_overlay_show(show);
                     DispatchResponse::ok().to_json()
                 }
                 Err(err) => DispatchResponse::err(format!("保存提示条设置失败：{err}")).to_json(),
@@ -1186,7 +1211,10 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             Err(err) => DispatchResponse::err(err).to_json(),
         },
         Command::AccountLogout => match rt.account.logout() {
-            Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
+            Ok(msg) => {
+                rt.service.notify_account_logout();
+                DispatchResponse::ok_msg(msg).to_json()
+            }
             Err(err) => DispatchResponse::err(err).to_json(),
         },
         Command::RefreshDevices => {
@@ -1215,6 +1243,13 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
             Err(err) => DispatchResponse::err(err).to_json(),
         },
+        Command::SetDeviceTags { id, tags } => {
+            match crate::service_ipc::set_device_tags_and_sync(&rt.data_dir, &rt.state, &id, &tags)
+            {
+                Ok(_) => DispatchResponse::ok().to_json(),
+                Err(err) => DispatchResponse::err(err).to_json(),
+            }
+        }
     }
 }
 

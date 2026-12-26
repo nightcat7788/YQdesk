@@ -22,6 +22,7 @@ mod presence_host;
 mod preset_host;
 mod runtime;
 pub mod service_host;
+pub mod service_ipc;
 mod state;
 mod terminal_host;
 mod video_surface;
@@ -32,10 +33,18 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 pub use service_host::{
     OwnerCodeFile, SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_NAME, STATUS_FRESHNESS_MS,
-    ScmQueryResult, ServiceStatusFile, is_status_fresh, owner_code_path, program_data_root,
-    query_scm_service_status, quote_windows_arg, read_owner_code, read_service_status,
-    run_headless_service_agent, run_headless_service_agent_async, service_private_dir,
-    service_status_path, write_owner_code, write_preserving_dacl, write_service_status,
+    ScmQueryResult, ServiceStatusFile, build_service_action_args_with_owner, is_status_fresh,
+    owner_code_path, program_data_root, query_scm_service_status, quote_windows_arg,
+    read_owner_code, read_service_status, run_headless_service_agent,
+    run_headless_service_agent_async, service_private_dir, service_status_path, write_owner_code,
+    write_preserving_dacl, write_service_status,
+};
+pub use service_ipc::{
+    OWNER_CONTROL_POLL_INTERVAL, OwnerControlActions, OwnerControlFile, OwnerControlTracker,
+    SERVICE_LOCKED_REFUSAL_MSG, SERVICE_PRIVATE_PATH_REFUSAL_MSG, current_process_user_sid,
+    ensure_not_reparse_point, ensure_tree_no_reparse_points, owner_control_path,
+    read_owner_control, record_owner_allow_remote, record_owner_disconnect, record_owner_logout,
+    record_owner_overlay_show, update_owner_control, write_owner_control,
 };
 pub use video_surface::{YqDxgiSurface, YqFrameReadyCallback};
 
@@ -448,6 +457,7 @@ mod tests {
             "deviceName",
             "deviceId",
             "deviceCode",
+            "deviceHealth",
             "allowRemote",
             "beingControlled",
             "ticket",
@@ -1396,6 +1406,7 @@ mod tests {
 
         let srv = rt.spawn(async move {
             let ep = build_endpoint(&EndpointConfig {
+                relay: yq_core::transport::RelayOpt::Disabled,
                 bind: Some("127.0.0.1:0".parse().unwrap()),
                 accept: true,
                 ..Default::default()
@@ -1418,7 +1429,7 @@ mod tests {
             let mut sessions = Vec::new();
             while !stop_srv_clone.load(Ordering::Relaxed) {
                 if let Ok(Ok(AcceptOutcome::Session(s))) = tokio::time::timeout(
-                    Duration::from_millis(100),
+                    Duration::from_millis(500),
                     accept_controller_within(
                         &ep,
                         token,
@@ -1534,5 +1545,55 @@ mod tests {
         unsafe { yq_ffi_shutdown() };
         stop_srv.store(true, Ordering::Relaxed);
         let _ = rt.block_on(srv);
+    }
+
+    #[test]
+    fn set_device_tags_persists_sanitized_tags_and_exposes_device_health() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_c = CString::new(tmp.path().to_str().unwrap()).unwrap();
+
+        unsafe {
+            yq_ffi_shutdown();
+            assert_eq!(yq_ffi_init(dir_c.as_ptr()), 0);
+        }
+
+        let init_state: serde_json::Value =
+            serde_json::from_str(&take_c_string(unsafe { yq_ffi_get_state_json() })).unwrap();
+        let health_str = init_state["deviceHealth"]
+            .as_str()
+            .expect("deviceHealth string");
+        assert!(health_str.contains("核"), "unexpected health: {health_str}");
+
+        // Empty device id is rejected.
+        assert_eq!(
+            dispatch_val(&serde_json::json!({
+                "op": "set_device_tags",
+                "id": "   ",
+                "tags": ["公司"]
+            }))["ok"],
+            false
+        );
+
+        // Valid tags sanitize (trim, dedup, <=16 chars, <=6 tags) and persist to settings.json.
+        assert_eq!(
+            dispatch_val(&serde_json::json!({
+                "op": "set_device_tags",
+                "id": "123 456 789",
+                "tags": [" 公司 ", "服务器", "公司", "客户", "开发机", "家里", "备用机", "第七个超限"]
+            }))["ok"],
+            true
+        );
+
+        let disk = yq_core::settings::SettingsStore::open(tmp.path())
+            .unwrap()
+            .load()
+            .unwrap();
+        assert_eq!(
+            disk.device_tags.get("123456789").cloned().unwrap(),
+            vec!["公司", "服务器", "客户", "开发机", "家里", "备用机"]
+        );
+
+        unsafe { yq_ffi_shutdown() };
     }
 }

@@ -48,11 +48,15 @@ const AGENT_STATUS_INTERVAL: Duration = Duration::from_secs(1);
 #[cfg(windows)]
 const ACTION_WAIT_TIMEOUT_MS: u32 = 60_000;
 
+fn default_true() -> bool {
+    true
+}
+
 /// Public status file written by `yq-service --agent` to
 /// `%ProgramData%\YQdesk\service_status.json`.
 ///
 /// MUST NEVER contain any plaintext password, verification code, or key.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceStatusFile {
     pub running: bool,
@@ -60,6 +64,7 @@ pub struct ServiceStatusFile {
     pub console_session_id: u32,
     pub active_desktop: String,
     pub device_id: String,
+    #[serde(default = "default_true")]
     pub allow_remote: bool,
     pub being_controlled: bool,
     pub has_fixed_password: bool,
@@ -70,6 +75,26 @@ pub struct ServiceStatusFile {
     #[serde(default)]
     pub account_bound: bool,
     pub updated_unix_ms: u64,
+}
+
+impl Default for ServiceStatusFile {
+    fn default() -> Self {
+        Self {
+            running: false,
+            pid: 0,
+            console_session_id: 0,
+            active_desktop: String::new(),
+            device_id: String::new(),
+            allow_remote: true,
+            being_controlled: false,
+            has_fixed_password: false,
+            network_status: String::new(),
+            network_status_kind: String::new(),
+            account_username: String::new(),
+            account_bound: false,
+            updated_unix_ms: 0,
+        }
+    }
 }
 
 /// Owner-only temporary verification code file written by `yq-service --agent`
@@ -179,19 +204,36 @@ pub fn is_status_fresh(status: &ServiceStatusFile, now_unix_ms: u64) -> bool {
 }
 
 /// Writes `bytes` in-place when `path` already exists so explicit Windows file
-/// DACLs (e.g. `owner_code.json` and `service_status.json`) are preserved
-/// instead of being replaced by parent-inherited permissions on temp rename.
+/// DACLs (e.g. `owner_code.json`, `owner_control.json`, and
+/// `service_status.json`) are preserved instead of being replaced by
+/// parent-inherited permissions on temp rename.
 pub fn write_preserving_dacl(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("无法创建目录 {}：{e}", parent.display()))?;
+        crate::service_ipc::ensure_not_reparse_point(parent)?;
     }
-    let mut file = std::fs::OpenOptions::new()
+    crate::service_ipc::ensure_not_reparse_point(path)?;
+
+    let mut file = match std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
         .truncate(true)
         .open(path)
-        .map_err(|e| format!("无法打开 {}：{e}", path.display()))?;
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|err| format!("无法创建目录 {}：{err}", parent.display()))?;
+                crate::service_ipc::ensure_not_reparse_point(parent)?;
+            }
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(path)
+                .map_err(|err| format!("无法打开 {}：{err}", path.display()))?
+        }
+        Err(e) => return Err(format!("无法打开 {}：{e}", path.display())),
+    };
     file.write_all(bytes)
         .map_err(|e| format!("无法写入 {}：{e}", path.display()))?;
     file.flush()
@@ -299,11 +341,28 @@ pub fn quote_windows_arg(arg: &str) -> String {
 
 /// Builds the argument string passed to `yq-service.exe` via `ShellExecuteExW`.
 pub fn build_service_action_args(action: ServiceAction, data_dir: &Path) -> String {
+    build_service_action_args_with_owner(action, data_dir, None)
+}
+
+/// Builds the argument string passed to `yq-service.exe` via `ShellExecuteExW`,
+/// forwarding `--owner-sid <SID>` on `install` and `sync` so the unelevated
+/// desktop user retains explicit DACL access to `owner_code.json` and
+/// `owner_control.json` even when UAC elevates under a different admin account.
+pub fn build_service_action_args_with_owner(
+    action: ServiceAction,
+    data_dir: &Path,
+    owner_sid: Option<&str>,
+) -> String {
     let dir_str = data_dir.to_string_lossy();
     let quoted_dir = quote_windows_arg(&dir_str);
+    let sid_suffix = owner_sid
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|sid| format!(" --owner-sid {}", quote_windows_arg(sid)))
+        .unwrap_or_default();
     match action {
-        ServiceAction::Install => format!("install --seed-from {quoted_dir}"),
-        ServiceAction::Sync => format!("sync --seed-from {quoted_dir}"),
+        ServiceAction::Install => format!("install --seed-from {quoted_dir}{sid_suffix}"),
+        ServiceAction::Sync => format!("sync --seed-from {quoted_dir}{sid_suffix}"),
         ServiceAction::Start => "start".to_owned(),
         ServiceAction::Stop => "stop".to_owned(),
         ServiceAction::Uninstall => "uninstall".to_owned(),
@@ -470,6 +529,7 @@ pub struct ServiceCoordinator {
     delegated_tx: watch::Sender<bool>,
     delegated_flag: AtomicBool,
     user_allow_remote: AtomicBool,
+    pending_allow_override: Mutex<Option<(bool, std::time::Instant)>>,
     busy: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -496,6 +556,7 @@ impl ServiceCoordinator {
             delegated_tx,
             delegated_flag: AtomicBool::new(initial_delegated),
             user_allow_remote: AtomicBool::new(true),
+            pending_allow_override: Mutex::new(None),
             busy: AtomicBool::new(false),
             shutdown_tx,
         });
@@ -517,13 +578,51 @@ impl ServiceCoordinator {
         coord
     }
 
+    pub fn is_delegated(&self) -> bool {
+        self.delegated_flag.load(Ordering::Acquire)
+    }
+
     /// Records the user's preferred GUI `allow_remote` toggle without clobbering
-    /// service delegation when `YQdeskService` is active.
+    /// service delegation when `YQdeskService` is active, and relays the update
+    /// via `owner_control.json` when delegated.
     pub fn set_user_allow_remote(&self, enabled: bool) {
         self.user_allow_remote.store(enabled, Ordering::Release);
         self.state.update(|s| s.allow_remote = enabled);
-        if !self.delegated_flag.load(Ordering::Acquire) {
+        if self.is_delegated() {
+            *self
+                .pending_allow_override
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some((enabled, std::time::Instant::now()));
+            let _ = crate::service_ipc::record_owner_allow_remote(&self.status_root, enabled);
+        } else {
             self.controlled.set_allow_remote(enabled);
+        }
+    }
+
+    /// Signals `YQdeskService` via `owner_control.json` to terminate any active
+    /// incoming remote-control session immediately.
+    pub fn notify_disconnect_controlled(&self) {
+        if self.is_delegated() {
+            let _ = crate::service_ipc::record_owner_disconnect(&self.status_root);
+            self.state.update(|s| s.being_controlled = false);
+        }
+    }
+
+    /// Signals `YQdeskService` via `owner_control.json` to update `overlay_show`.
+    pub fn notify_overlay_show(&self, show: bool) {
+        if self.is_delegated() {
+            let _ = crate::service_ipc::record_owner_overlay_show(&self.status_root, show);
+        }
+    }
+
+    /// Signals `YQdeskService` via `owner_control.json` to clear its private
+    /// `account.json` & `account_peers.json` immediately on GUI logout.
+    pub fn notify_account_logout(&self) {
+        if self.is_delegated()
+            || crate::service_ipc::owner_control_path(&self.status_root).is_file()
+        {
+            let _ = crate::service_ipc::record_owner_logout(&self.status_root);
         }
     }
 
@@ -568,6 +667,32 @@ impl ServiceCoordinator {
         }
 
         let local_code = self.auth_state.current_code();
+        let delegated_allow = if delegated && let Some(ref st) = fresh_status {
+            let mut guard = self
+                .pending_allow_override
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let eff = match *guard {
+                Some((desired, since)) => {
+                    if st.allow_remote == desired || since.elapsed() > Duration::from_millis(1_500)
+                    {
+                        *guard = None;
+                        st.allow_remote
+                    } else {
+                        desired
+                    }
+                }
+                None => st.allow_remote,
+            };
+            self.user_allow_remote.store(eff, Ordering::Release);
+            Some(eff)
+        } else {
+            *self
+                .pending_allow_override
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            None
+        };
 
         self.state.update(|s| {
             s.service.supported = scm.supported;
@@ -581,6 +706,9 @@ impl ServiceCoordinator {
                 s.service.console_session_id = st.console_session_id;
                 if !st.device_id.is_empty() {
                     s.device_id = st.device_id.clone();
+                }
+                if let Some(allow_val) = delegated_allow {
+                    s.allow_remote = allow_val;
                 }
                 s.being_controlled = st.being_controlled;
                 if !st.network_status.is_empty() {
@@ -657,7 +785,9 @@ impl ServiceCoordinator {
             });
 
             let coord = Arc::clone(self);
-            let args = build_service_action_args(action, &self.data_dir);
+            let owner_sid = crate::service_ipc::current_process_user_sid();
+            let args =
+                build_service_action_args_with_owner(action, &self.data_dir, owner_sid.as_deref());
             let spawned = std::thread::Builder::new()
                 .name("yq-svc-action".into())
                 .spawn(move || {
@@ -739,12 +869,29 @@ pub async fn run_headless_service_agent_async(
     std::fs::create_dir_all(&private_dir)
         .map_err(|e| format!("无法创建服务私有目录 {}：{e}", private_dir.display()))?;
 
+    #[cfg(windows)]
+    {
+        let _ = yq_platform_windows::audio_mute::recover_stale_mute(&private_dir);
+    }
+
     let node_key = load_or_create_machine_node_key(&private_dir)?;
     let endpoint_id = node_key.key.public();
 
     let settings = SettingsStore::open(&private_dir)
         .and_then(|s| s.load())
         .unwrap_or_default();
+    let initial_ctrl = crate::service_ipc::read_owner_control(&root_dir);
+    let initial_allow = initial_ctrl
+        .as_ref()
+        .and_then(|c| c.allow_remote)
+        .unwrap_or(true);
+    let initial_overlay = initial_ctrl
+        .as_ref()
+        .and_then(|c| c.overlay_show)
+        .unwrap_or(settings.overlay_show);
+    if initial_overlay != settings.overlay_show {
+        let _ = crate::auth_store::save_overlay_show(&private_dir, initial_overlay);
+    }
     let security = load_security(&private_dir);
     let trusted_list = list_trusted_devices(&private_dir);
     let recent_list = recent_device_snapshots(&settings);
@@ -780,7 +927,8 @@ pub async fn run_headless_service_agent_async(
         s.device_name = device_name;
         s.device_id = device_id;
         s.device_code = auth_state.current_code();
-        s.allow_remote = true;
+        s.device_health = crate::service_ipc::collect_local_health();
+        s.allow_remote = initial_allow;
         s.being_controlled = false;
         s.auth_summary = format_auth_summary(
             security.code,
@@ -792,7 +940,7 @@ pub async fn run_headless_service_agent_async(
         s.registration_code = settings.registration_code.clone();
         s.lan_discovery = settings.lan_discovery;
         s.machine_alias = settings.device_alias.clone();
-        s.overlay_show = false;
+        s.overlay_show = initial_overlay;
         s.security = SecuritySnapshot {
             auth_code: security.code,
             auth_prompt: security.prompt,
@@ -818,18 +966,39 @@ pub async fn run_headless_service_agent_async(
         Arc::clone(&state),
         controlling_short_id,
         ControlledHostOptions {
-            initial_allow_remote: true,
-            spawn_overlay: false,
+            initial_allow_remote: initial_allow,
+            spawn_overlay: initial_overlay,
             service_delegated_rx: never_delegated_rx,
+            is_service_agent: true,
+            console_session_id,
         },
     );
 
     let pid = std::process::id();
     let mut last_written_code = String::new();
+    let mut ctrl_tracker = crate::service_ipc::OwnerControlTracker::from_initial(
+        initial_ctrl.as_ref(),
+        initial_allow,
+        initial_overlay,
+    );
     let mut ticker = tokio::time::interval(AGENT_STATUS_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut ctrl_ticker = tokio::time::interval(crate::service_ipc::OWNER_CONTROL_POLL_INTERVAL);
+    ctrl_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
+        if let Some(ctrl) = crate::service_ipc::read_owner_control(&root_dir) {
+            let actions = ctrl_tracker.diff(&ctrl);
+            if actions.any() {
+                crate::service_ipc::apply_owner_control_actions(
+                    &actions,
+                    &private_dir,
+                    &state,
+                    &controlled,
+                );
+            }
+        }
+
         let now_ms = unix_ms_now();
         let active_desktop = current_active_desktop_name();
         let snap = state.snapshot();
@@ -874,6 +1043,7 @@ pub async fn run_headless_service_agent_async(
                     break;
                 }
             }
+            _ = ctrl_ticker.tick() => {}
             _ = ticker.tick() => {}
         }
     }
@@ -979,6 +1149,15 @@ mod tests {
             Path::new(r"C:\Users\Alice Smith\YQdesk"),
         );
         assert_eq!(args, r#"install --seed-from "C:\Users\Alice Smith\YQdesk""#);
+        let args_sid = build_service_action_args_with_owner(
+            ServiceAction::Install,
+            Path::new(r"C:\Users\Alice Smith\YQdesk"),
+            Some("S-1-5-21-100-200-300-1001"),
+        );
+        assert_eq!(
+            args_sid,
+            r#"install --seed-from "C:\Users\Alice Smith\YQdesk" --owner-sid S-1-5-21-100-200-300-1001"#
+        );
         assert_eq!(
             build_service_action_args(ServiceAction::Stop, Path::new(r"C:\a")),
             "stop"
@@ -1050,6 +1229,7 @@ mod tests {
             delegated_tx,
             delegated_flag: AtomicBool::new(false),
             user_allow_remote: AtomicBool::new(true),
+            pending_allow_override: Mutex::new(None),
             busy: AtomicBool::new(false),
             shutdown_tx: coord_shut_tx,
         };
@@ -1106,16 +1286,28 @@ mod tests {
         assert!(snap.being_controlled);
         assert!(snap.footer_online);
 
+        // Legacy service_status.json without allowRemote defaults allow_remote to true.
+        let legacy_status: ServiceStatusFile = serde_json::from_str(
+            r#"{"running":true,"pid":1,"consoleSessionId":1,"activeDesktop":"Default","deviceId":"111222333","beingControlled":false,"hasFixedPassword":false,"networkStatus":"","networkStatusKind":"","updatedUnixMs":1000}"#,
+        )
+        .unwrap();
+        assert!(legacy_status.allow_remote);
+
         // Transition 1b: unreadable owner_code.json clears device_code so UI
-        // prompts using fixed password instead of leaking stale GUI code.
+        // prompts using fixed password instead of leaking stale GUI code, and
+        // st.allow_remote == false propagates into AppState.allow_remote!
+        let mut status_disallowed = fresh_status.clone();
+        status_disallowed.allow_remote = false;
         coord.apply_snapshot(
             running_scm.clone(),
             true,
-            Some(fresh_status.clone()),
+            Some(status_disallowed),
             None,
             52_000,
         );
         assert_eq!(state.snapshot().device_code, "");
+        assert!(!state.snapshot().allow_remote);
+        coord.set_user_allow_remote(true);
 
         // Transition 1c: SCM still reports SERVICE_RUNNING, but agent heartbeat
         // is stale (> STATUS_FRESHNESS_MS) -> must exit delegation, restore GUI
@@ -1177,6 +1369,15 @@ mod tests {
         coord.set_user_allow_remote(false);
         assert!(!state.snapshot().allow_remote);
         assert!(!*allow_rx.borrow());
+        // Delegated GUI actions also write owner_control.json for YQdeskService!
+        coord.notify_overlay_show(false);
+        coord.notify_disconnect_controlled();
+        coord.notify_account_logout();
+        let owner_ctrl = crate::service_ipc::read_owner_control(dir.path()).unwrap();
+        assert_eq!(owner_ctrl.allow_remote, Some(false));
+        assert_eq!(owner_ctrl.overlay_show, Some(false));
+        assert_eq!(owner_ctrl.disconnect_seq, 1);
+        assert_eq!(owner_ctrl.logout_seq, 1);
 
         let stopped_scm = ScmQueryResult {
             supported: true,

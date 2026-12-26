@@ -175,9 +175,10 @@ mod win_impl {
         exe_path: &Path,
         root_dir: &Path,
         seed_from: Option<&Path>,
+        owner_sid: Option<&str>,
         custom_data_dir: bool,
     ) -> Result<(), String> {
-        setup_program_data_layout(root_dir, None)?;
+        setup_program_data_layout(root_dir, owner_sid)?;
         if let Some(seed_dir) = seed_from {
             let private_dir = service_private_dir(root_dir);
             seed_user_data(seed_dir, &private_dir)?;
@@ -257,8 +258,12 @@ mod win_impl {
         Ok(())
     }
 
-    pub fn sync_service(root_dir: &Path, seed_from: Option<&Path>) -> Result<(), String> {
-        setup_program_data_layout(root_dir, None)?;
+    pub fn sync_service(
+        root_dir: &Path,
+        seed_from: Option<&Path>,
+        owner_sid: Option<&str>,
+    ) -> Result<(), String> {
+        setup_program_data_layout(root_dir, owner_sid)?;
         if let Some(seed_dir) = seed_from {
             let private_dir = service_private_dir(root_dir);
             seed_user_data(seed_dir, &private_dir)?;
@@ -467,13 +472,18 @@ pub fn install_service(
     _exe_path: &Path,
     _root_dir: &Path,
     _seed_from: Option<&Path>,
+    _owner_sid: Option<&str>,
     _custom_data_dir: bool,
 ) -> Result<(), String> {
     Err("仅支持 Windows 平台".to_owned())
 }
 
 #[cfg(not(windows))]
-pub fn sync_service(_root_dir: &Path, _seed_from: Option<&Path>) -> Result<(), String> {
+pub fn sync_service(
+    _root_dir: &Path,
+    _seed_from: Option<&Path>,
+    _owner_sid: Option<&str>,
+) -> Result<(), String> {
     Err("仅支持 Windows 平台".to_owned())
 }
 

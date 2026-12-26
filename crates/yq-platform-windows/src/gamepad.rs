@@ -12,7 +12,9 @@
 use core::ffi::c_void;
 
 use windows::Win32::Foundation::{ERROR_SUCCESS, FreeLibrary, HMODULE};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, LoadLibraryW,
+};
 use windows::core::{PCWSTR, s, w};
 
 use yq_core::gamepad::{GamepadInjector, GamepadSnapshot, MAX_GAMEPADS};
@@ -213,7 +215,9 @@ struct VigemBackend {
 impl VigemBackend {
     fn try_connect() -> Result<Self, String> {
         unsafe {
-            let Ok(module) = LoadLibraryW(w!("ViGEmClient.dll")) else {
+            let Ok(module) =
+                LoadLibraryExW(w!("ViGEmClient.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+            else {
                 return Err("ViGEmClient.dll not found; using virtual fallback".into());
             };
             macro_rules! load_sym {

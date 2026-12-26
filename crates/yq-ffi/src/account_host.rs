@@ -23,7 +23,6 @@ use crate::wol_host;
 
 const MAX_ALIAS_CHARS: usize = 64;
 
-#[cfg(test)]
 fn normalize_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_owned()
 }
@@ -125,6 +124,64 @@ pub fn sync_account_state_from_disk(data_dir: &Path, state: &Arc<AppState>) {
     });
 }
 
+/// Evaluates whether `data_dir` currently holds an active logged-in
+/// `account.json` whose normalized `server_url` matches `settings.json` (and,
+/// when present, `account_peers.json`).
+pub fn has_valid_account_peer_context(
+    settings: &yq_core::settings::SettingsFile,
+    session: &AccountSessionFile,
+    peers: &AccountPeersFile,
+) -> bool {
+    if !session.is_logged_in() || !peers.this_device_bound {
+        return false;
+    }
+    let acct_url = normalize_url(&session.server_url);
+    let settings_url = normalize_url(&settings.server_url);
+    if acct_url.is_empty()
+        || settings_url.is_empty()
+        || !acct_url.eq_ignore_ascii_case(&settings_url)
+    {
+        return false;
+    }
+    let peers_url = normalize_url(&peers.server_url);
+    if !peers_url.is_empty() && !peers_url.eq_ignore_ascii_case(&acct_url) {
+        return false;
+    }
+    if !peers.username.trim().is_empty() && peers.username.trim() != session.username.trim() {
+        return false;
+    }
+    true
+}
+
+/// Immediately clears expired/revoked local `account.json` and
+/// `account_peers.json` when the directory server rejects an account token with
+/// HTTP 401, updating `AppState` and LAN/directory caches.
+pub(crate) fn clear_invalid_account_session(
+    data_dir: &Path,
+    state: &Arc<AppState>,
+    controlling_short_id: &Arc<Mutex<Option<String>>>,
+    lan_cache: Option<&LanDiscoveryCache>,
+) {
+    if let Ok(store) = AccountSessionStore::open(data_dir) {
+        let _ = store.clear();
+    }
+    if let Ok(peers) = AccountPeersStore::open(data_dir) {
+        let _ = peers.clear();
+    }
+    state.update(|s| {
+        s.account.logged_in = false;
+        s.account.username.clear();
+        s.account.this_device_bound = false;
+        s.account.peer_count = 0;
+        s.account.status_message = "账号会话已失效，请重新登录".to_owned();
+        s.account.status_kind = "error".to_owned();
+    });
+    if let Some(cache) = lan_cache {
+        cache.clear_directory_base();
+        cache.sync_to_state(data_dir, state, controlling_short_id);
+    }
+}
+
 /// Evaluates whether `remote` is admitted for passwordless `permission::CONTROL`
 /// via same-account Ed25519 peer mutual trust.
 ///
@@ -132,6 +189,8 @@ pub fn sync_account_state_from_disk(data_dir: &Path, state: &Arc<AppState>) {
 /// - `settings.account_auto_trust == true`
 /// - `settings.account_require_password == false`
 /// - `settings.auth_dual == false`
+/// - `account.json` is still actively logged in and its normalized `server_url`
+///   matches `settings.json` (and `account_peers.json`)
 /// - `account_peers.json` records `this_device_bound == true` AND lists `remote`
 pub fn is_same_account_trusted_peer(data_dir: &Path, remote: &EndpointId) -> bool {
     let settings = match SettingsStore::open(data_dir).and_then(|s| s.load()) {
@@ -141,10 +200,17 @@ pub fn is_same_account_trusted_peer(data_dir: &Path, remote: &EndpointId) -> boo
     if !settings.account_auto_trust || settings.account_require_password || settings.auth_dual {
         return false;
     }
+    let session = match AccountSessionStore::open(data_dir).and_then(|s| s.load()) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
     let peers = match AccountPeersStore::open(data_dir).and_then(|s| s.load()) {
         Ok(p) => p,
         Err(_) => return false,
     };
+    if !has_valid_account_peer_context(&settings, &session, &peers) {
+        return false;
+    }
     peers.contains_peer(remote)
 }
 
@@ -181,11 +247,16 @@ pub(crate) fn apply_account_devices_and_peers_with_lan(
     controlling_short_id: &Arc<Mutex<Option<String>>>,
     lan_cache: Option<&LanDiscoveryCache>,
 ) {
+    let session = AccountSessionStore::open(data_dir)
+        .and_then(|s| s.load())
+        .unwrap_or_default();
+    let logged_in = session.is_logged_in();
+
     let (this_device_bound, self_short_id) = match rows.iter().find(|r| {
         (!r.public_key.is_empty() && r.public_key == local_public_key)
             || local_short_id.is_some_and(|sid| !sid.is_empty() && sid == r.short_id)
     }) {
-        Some(r) => (r.account_bound, Some(r.short_id.clone())),
+        Some(r) => (logged_in && r.account_bound, Some(r.short_id.clone())),
         None => (false, None),
     };
 
@@ -204,10 +275,7 @@ pub(crate) fn apply_account_devices_and_peers_with_lan(
     let peer_count = peer_ids.len();
 
     // Persist `account_peers.json` when changed (always immediately clearing
-    // when this device is unbound so passwordless trust is revoked right away).
-    let session = AccountSessionStore::open(data_dir)
-        .and_then(|s| s.load())
-        .unwrap_or_default();
+    // when this device is unbound or logged out so passwordless trust is revoked right away).
     if let Ok(peers_store) = AccountPeersStore::open(data_dir) {
         let existing = peers_store.load().unwrap_or_default();
         if existing.this_device_bound != this_device_bound
@@ -215,10 +283,15 @@ pub(crate) fn apply_account_devices_and_peers_with_lan(
             || (this_device_bound && existing.username != session.username)
         {
             let next = if this_device_bound {
-                let server_url = SettingsStore::open(data_dir)
+                let configured_url = SettingsStore::open(data_dir)
                     .and_then(|s| s.load())
                     .map(|s| s.server_url)
                     .unwrap_or_default();
+                let server_url = if configured_url.trim().is_empty() {
+                    session.server_url.clone()
+                } else {
+                    configured_url
+                };
                 AccountPeersFile {
                     server_url,
                     username: session.username.clone(),
@@ -608,20 +681,31 @@ impl AccountHost {
                 if url.is_empty() {
                     return;
                 }
-                if let Ok(dir) = HttpDirectory::new(&url, &settings.registration_code)
-                    && let Ok(rows) = dir.account_devices(&session.session_token).await
-                {
-                    let local_pk = secret_key.public().to_string();
-                    let local_id = resolve_local_short_id(&data_dir, &state);
-                    apply_account_devices_and_peers_with_lan(
-                        &data_dir,
-                        &local_pk,
-                        local_id.as_deref(),
-                        rows,
-                        &state,
-                        &controlling_short_id,
-                        Some(&lan_cache),
-                    );
+                if let Ok(dir) = HttpDirectory::new(&url, &settings.registration_code) {
+                    match dir.account_devices(&session.session_token).await {
+                        Ok(rows) => {
+                            let local_pk = secret_key.public().to_string();
+                            let local_id = resolve_local_short_id(&data_dir, &state);
+                            apply_account_devices_and_peers_with_lan(
+                                &data_dir,
+                                &local_pk,
+                                local_id.as_deref(),
+                                rows,
+                                &state,
+                                &controlling_short_id,
+                                Some(&lan_cache),
+                            );
+                        }
+                        Err(DirectoryError::Status(401)) => {
+                            clear_invalid_account_session(
+                                &data_dir,
+                                &state,
+                                &controlling_short_id,
+                                Some(&lan_cache),
+                            );
+                        }
+                        Err(_) => {}
+                    }
                 }
             });
         }
@@ -1150,6 +1234,21 @@ mod tests {
         let peer_a = SecretKey::generate().public();
         let stranger = SecretKey::generate().public();
 
+        let settings_store = SettingsStore::open(dir.path()).unwrap();
+        let mut s = settings_store.load().unwrap();
+        s.server_url = "http://127.0.0.1:8710".into();
+        settings_store.save(&s).unwrap();
+
+        let acct_store = AccountSessionStore::open(dir.path()).unwrap();
+        let valid_session = AccountSessionFile {
+            server_url: "http://127.0.0.1:8710/".into(),
+            username: "alice".into(),
+            session_token: "tok-live".into(),
+            expires_unix_ms: 9_999_999,
+            device_bound: true,
+        };
+        acct_store.save(&valid_session).unwrap();
+
         let peers_store = AccountPeersStore::open(dir.path()).unwrap();
         peers_store
             .save(&AccountPeersFile {
@@ -1169,8 +1268,21 @@ mod tests {
         assert_eq!(closure(&peer_a), Some(permission::CONTROL));
         assert_eq!(closure(&stranger), None);
 
+        // Mismatched server_url in settings.json -> immediately blocks stale peers!
+        s.server_url = "http://other-server.local:8710".into();
+        settings_store.save(&s).unwrap();
+        assert_eq!(closure(&peer_a), None);
+        s.server_url = "http://127.0.0.1:8710".into();
+        settings_store.save(&s).unwrap();
+        assert_eq!(closure(&peer_a), Some(permission::CONTROL));
+
+        // Logged-out account.json with leftover account_peers.json -> MUST reject!
+        acct_store.clear().unwrap();
+        assert_eq!(closure(&peer_a), None);
+        acct_store.save(&valid_session).unwrap();
+        assert_eq!(closure(&peer_a), Some(permission::CONTROL));
+
         // Single-machine require_password override -> blocks passwordless auto-trust.
-        let settings_store = SettingsStore::open(dir.path()).unwrap();
         let mut s = settings_store.load().unwrap();
         s.account_require_password = true;
         settings_store.save(&s).unwrap();
@@ -1207,6 +1319,11 @@ mod tests {
 
         let state = Arc::new(AppState::default());
         let controlling = Arc::new(Mutex::new(None));
+
+        let settings_store = SettingsStore::open(dir.path()).unwrap();
+        let mut s = settings_store.load().unwrap();
+        s.server_url = "http://127.0.0.1:8710".into();
+        settings_store.save(&s).unwrap();
 
         AccountSessionStore::open(dir.path())
             .unwrap()

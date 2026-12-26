@@ -261,6 +261,8 @@ pub struct ControlledHostOptions {
     pub initial_allow_remote: bool,
     pub spawn_overlay: bool,
     pub service_delegated_rx: watch::Receiver<bool>,
+    pub is_service_agent: bool,
+    pub console_session_id: u32,
 }
 
 pub fn spawn_controlled_host_with_options(
@@ -343,6 +345,10 @@ pub(crate) fn spawn_controlled_host_full(
         None
     };
 
+    let service_ctx = options.is_service_agent.then(|| {
+        crate::service_ipc::ServiceAgentContext::new(options.console_session_id, data_dir.clone())
+    });
+
     let host_task = runtime.spawn(run_controlled_host(
         data_dir,
         secret_key,
@@ -357,6 +363,7 @@ pub(crate) fn spawn_controlled_host_full(
         presence_reload_rx,
         options.service_delegated_rx,
         shutdown_rx,
+        service_ctx,
         #[cfg(windows)]
         overlay.clone(),
     ));
@@ -389,6 +396,7 @@ async fn run_controlled_host(
     presence_reload_rx: watch::Receiver<u64>,
     service_delegated_rx: watch::Receiver<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
+    service_ctx: Option<crate::service_ipc::ServiceAgentContext>,
     #[cfg(windows)] overlay: Option<Arc<OverlayHandle>>,
 ) {
     // Build endpoint: try default relays first; fall back to direct-only if offline.
@@ -613,6 +621,7 @@ async fn run_controlled_host(
                     &grace,
                     &mut cmd_rx,
                     &mut shutdown_rx,
+                    service_ctx.clone(),
                     #[cfg(windows)]
                     overlay.clone(),
                 )
@@ -774,21 +783,40 @@ async fn run_controlled_session(
     grace: &GraceTrust,
     cmd_rx: &mut mpsc::UnboundedReceiver<ControlledCommand>,
     shutdown_rx: &mut watch::Receiver<bool>,
+    service_ctx: Option<crate::service_ipc::ServiceAgentContext>,
     #[cfg(windows)] overlay: Option<Arc<OverlayHandle>>,
 ) -> bool {
     #[cfg(windows)]
     {
-        run_controlled_session_windows(session, data_dir, grace, cmd_rx, shutdown_rx, overlay).await
+        run_controlled_session_windows(
+            session,
+            data_dir,
+            grace,
+            cmd_rx,
+            shutdown_rx,
+            service_ctx,
+            overlay,
+        )
+        .await
     }
     #[cfg(not(windows))]
     {
+        let health_summary = crate::service_ipc::collect_local_health();
+        if !health_summary.is_empty() {
+            let _ = session
+                .send_control(ControlMessage::SystemHealth {
+                    summary: health_summary,
+                })
+                .await;
+        }
         let (pf_stop_tx, pf_stop_rx) = watch::channel(false);
         let pf_task = tokio::spawn(run_controlled_port_forward(
             Arc::clone(&session),
             pf_stop_rx,
         ));
         let mut control = session.subscribe_control();
-        let (mut term_host, mut term_rx) = ControlledTerminalHost::new(data_dir);
+        let (mut term_host, mut term_rx) =
+            ControlledTerminalHost::new_with_service(data_dir, service_ctx);
         let lost = loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => {
@@ -967,6 +995,7 @@ async fn run_controlled_session_windows(
     grace: &GraceTrust,
     cmd_rx: &mut mpsc::UnboundedReceiver<ControlledCommand>,
     shutdown_rx: &mut watch::Receiver<bool>,
+    service_ctx: Option<crate::service_ipc::ServiceAgentContext>,
     overlay: Option<Arc<OverlayHandle>>,
 ) -> bool {
     let mut active_color_mode = ColorMode::Yuv420;
@@ -1050,6 +1079,7 @@ async fn run_controlled_session_windows(
         display_map.clone(),
         overlay,
         Arc::clone(&gamepad_bridge),
+        service_ctx.clone(),
     ));
 
     let mute_coord = Arc::new(SpeakerMuteCoordinator::new(data_dir.clone()));
@@ -1081,6 +1111,14 @@ async fn run_controlled_session_windows(
             displays: entries.clone(),
         })
         .await;
+    let health_summary = crate::service_ipc::collect_local_health();
+    if !health_summary.is_empty() {
+        let _ = session
+            .send_control(ControlMessage::SystemHealth {
+                summary: health_summary,
+            })
+            .await;
+    }
 
     let mut display_control = session.subscribe_control();
     let mut current_display = 0u8;
@@ -1088,7 +1126,8 @@ async fn run_controlled_session_windows(
 
     let (curtain_ev_tx, mut curtain_ev_rx) = mpsc::unbounded_channel::<PrivacyCurtainEvent>();
     let mut privacy_guard = PrivacyCurtainGuard::new(Arc::clone(&mute_coord));
-    let (mut term_host, mut term_rx) = ControlledTerminalHost::new(data_dir);
+    let (mut term_host, mut term_rx) =
+        ControlledTerminalHost::new_with_service(data_dir, service_ctx);
 
     let lost = loop {
         tokio::select! {
@@ -1587,6 +1626,7 @@ async fn incoming_loop_windows(
     display_map: DisplayMap,
     overlay: Option<Arc<OverlayHandle>>,
     gamepad_bridge: Arc<ControlledGamepadBridge>,
+    service_ctx: Option<crate::service_ipc::ServiceAgentContext>,
 ) {
     let (incoming_tx, stage_coord) = if session.granted() == permission::CONTROL {
         let (in_tx, coord) = crate::clipboard_host::spawn_controlled_rich_clipboard_windows(
@@ -1600,10 +1640,11 @@ async fn incoming_loop_windows(
     };
 
     let (file_streams_tx, file_streams_rx) = mpsc::channel(FILE_STREAM_HANDOFF_CAP);
-    let file_task = crate::file_host::spawn_controlled_file_task_with_clipboard(
+    let file_task = crate::file_host::spawn_controlled_file_task_with_service(
         Arc::clone(&session),
         file_streams_rx,
         stage_coord,
+        service_ctx,
     );
 
     loop {

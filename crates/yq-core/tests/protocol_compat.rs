@@ -641,7 +641,8 @@ fn every_control_message_variant_encodes_within_the_bound() {
             | ControlMessage::GamepadBackendState { .. }
             | ControlMessage::ClipboardStageFiles { .. }
             | ControlMessage::ClipboardFilesMounted { .. }
-            | ControlMessage::CursorState { .. } => encode_control(msg),
+            | ControlMessage::CursorState { .. }
+            | ControlMessage::SystemHealth { .. } => encode_control(msg),
         }
     }
     let samples = [
@@ -843,6 +844,9 @@ fn every_control_message_variant_encodes_within_the_bound() {
         ControlMessage::CursorState {
             shape: CursorShape::Pointer,
             locked: true,
+        },
+        ControlMessage::SystemHealth {
+            summary: "16核 · 内存 12/32 GB · 磁盘余 240 GB · 运行 2天".into(),
         },
     ];
     for msg in &samples {
@@ -1165,4 +1169,96 @@ fn folder_transfer_feature_and_clipboard_entries_variant_append_and_round_trip()
         "an older clipboard decoder without Entries must reject variant 3 as unknown"
     );
     assert_eq!(decode_clipboard(&frame).unwrap(), msg);
+}
+
+#[test]
+fn system_health_variant_appends_after_cursor_state_and_round_trips() {
+    let long_raw = format!("16核 · 内存 12/32 GB · {}", "盘".repeat(200));
+    let clamped = clamp_health_summary(&long_raw);
+    assert_eq!(clamped.chars().count(), SYSTEM_HEALTH_MAX_CHARS);
+    assert_eq!(SYSTEM_HEALTH_MAX_CHARS, 160);
+
+    let msg = ControlMessage::SystemHealth {
+        summary: "16核 · 内存 12/32 GB · 磁盘余 240 GB · 运行 2天".into(),
+    };
+    let frame = encode_control(&msg).unwrap();
+    // Strictly after CursorState (variant 54): wire index 55.
+    assert_eq!(&frame[4..8], &55u32.to_le_bytes());
+    assert!(
+        matches!(
+            prefix_decode_control(&frame),
+            Err(ControlReadError::Unknown)
+        ),
+        "prefix-only decoder must skip SystemHealth"
+    );
+    assert!(
+        matches!(
+            pre_stream_report_decode_control(&frame),
+            Err(ControlReadError::Unknown)
+        ),
+        "pre-3A decoder must skip SystemHealth"
+    );
+    assert_eq!(decode_control(&frame).unwrap(), msg);
+    let dbg = format!("{msg:?}");
+    assert!(dbg.contains("SystemHealth"));
+    assert!(dbg.contains("16核"));
+}
+
+#[test]
+fn device_tags_and_health_cache_sanitize_and_persist_in_settings() {
+    use yq_core::settings::{
+        MAX_DEVICE_TAG_CHARS, MAX_DEVICE_TAGS, SettingsStore, sanitize_device_tags,
+        sanitize_health_summary,
+    };
+
+    assert_eq!(MAX_DEVICE_TAGS, 6);
+    assert_eq!(MAX_DEVICE_TAG_CHARS, 16);
+
+    let raw_tags = [
+        "  公司  ",
+        "",
+        "   ",
+        "公司",
+        "这是一个超过十六个字符长度的超长设备分组标签测试",
+        "服务器",
+        "客户",
+        "开发机",
+        "家里",
+        "第七个多余标签",
+    ];
+    let cleaned = sanitize_device_tags(raw_tags);
+    assert_eq!(cleaned.len(), 6);
+    assert_eq!(cleaned[0], "公司");
+    assert_eq!(cleaned[1].chars().count(), 16);
+    assert_eq!(cleaned[2], "服务器");
+    assert_eq!(cleaned[3], "客户");
+    assert_eq!(cleaned[4], "开发机");
+    assert_eq!(cleaned[5], "家里");
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = SettingsStore::open(dir.path()).unwrap();
+    let saved_tags = store.set_device_tags("123 456 789", raw_tags).unwrap();
+    assert_eq!(saved_tags, cleaned);
+
+    let raw_health = format!("  16核 · 内存 12/32 GB\n\r{}", "余".repeat(200));
+    let saved_health = store
+        .cache_device_health("123-456-789", &raw_health)
+        .unwrap();
+    assert!(saved_health.chars().count() <= 160);
+    assert!(!saved_health.contains('\n'));
+    assert_eq!(saved_health, sanitize_health_summary(&raw_health));
+
+    let loaded = store.load().unwrap();
+    assert_eq!(loaded.device_tags.get("123456789"), Some(&cleaned));
+    assert_eq!(
+        loaded.device_health_cache.get("123456789"),
+        Some(&saved_health)
+    );
+
+    // Clearing tags removes the map entry so settings.json stays compact.
+    let cleared = store
+        .set_device_tags("123\u{2009}456\u{2009}789", ["  ", ""])
+        .unwrap();
+    assert!(cleared.is_empty());
+    assert!(!store.load().unwrap().device_tags.contains_key("123456789"));
 }

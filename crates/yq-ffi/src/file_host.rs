@@ -967,12 +967,15 @@ fn reconcile_transfers(
 
 /// Spawns the controlled-side file-engine task: waits boundedly for
 /// `FEATURE_FILE_TRANSFER`, enforces `permission::CONTROL`, pumps control
-/// messages and `Incoming::File` streams into [`FileEngine`], and coordinates
-/// optional rich-clipboard staged-file mounting.
-pub fn spawn_controlled_file_task_with_clipboard(
+/// messages and `Incoming::File` streams into [`FileEngine`], coordinates
+/// optional rich-clipboard staged-file mounting, and applies `SYSTEM` service
+/// lock-screen gating + logged-in user profile + `%ProgramData%\YQdesk\private`
+/// path interception when `service_ctx` is present.
+pub fn spawn_controlled_file_task_with_service(
     session: Arc<ControlledSession>,
     mut stream_rx: mpsc::Receiver<RecvStream>,
     stage_coord: Option<Arc<ControlledClipboardStageCoordinator>>,
+    service_ctx: Option<crate::service_ipc::ServiceAgentContext>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         if session.granted() != permission::CONTROL {
@@ -996,6 +999,12 @@ pub fn spawn_controlled_file_task_with_clipboard(
                     None => return,
                 },
             }
+        }
+
+        if let Some(svc_ctx) = service_ctx {
+            run_service_gated_file_loop(session, control, stream_rx, early, stage_coord, svc_ctx)
+                .await;
+            return;
         }
 
         let receive = match receive_dir() {
@@ -1076,6 +1085,213 @@ pub fn spawn_controlled_file_task_with_clipboard(
 #[cfg(test)]
 pub(crate) fn path_is_dir(p: &std::path::Path) -> bool {
     std::fs::metadata(p).map(|m| m.is_dir()).unwrap_or(false)
+}
+
+async fn reply_file_control_refusal(
+    session: &Arc<ControlledSession>,
+    msg: &ControlMessage,
+    reason: String,
+) {
+    match msg {
+        ControlMessage::FileBrowse { path, .. } => {
+            let _ = session
+                .send_control(ControlMessage::FileListing(FileListing {
+                    path: path.clone(),
+                    error: reason,
+                    truncated: false,
+                    entries: Vec::new(),
+                }))
+                .await;
+        }
+        ControlMessage::FileMkdir { request_id, .. }
+        | ControlMessage::FilePull { request_id, .. } => {
+            let _ = session
+                .send_control(ControlMessage::FileOpResult {
+                    request_id: *request_id,
+                    error: reason,
+                })
+                .await;
+        }
+        ControlMessage::FileOffer { transfer_id, .. } => {
+            let _ = session
+                .send_control(ControlMessage::FileAnswer {
+                    transfer_id: *transfer_id,
+                    accepted: false,
+                    resume_offset: 0,
+                    reason: Some(yq_core::protocol::FileReject::IoFailed),
+                })
+                .await;
+        }
+        ControlMessage::ClipboardStageFiles { batch_id, .. } => {
+            let _ = session
+                .send_control(ControlMessage::ClipboardFilesMounted {
+                    batch_id: *batch_id,
+                    ok: false,
+                    message: reason,
+                })
+                .await;
+        }
+        _ => {}
+    }
+}
+
+fn ensure_service_user_file_engine(
+    session: &Arc<ControlledSession>,
+    stage_coord: &Option<Arc<ControlledClipboardStageCoordinator>>,
+    svc_ctx: &crate::service_ipc::ServiceAgentContext,
+    active: &mut Option<(PathBuf, Arc<FileEngine>)>,
+) -> Result<(PathBuf, Arc<FileEngine>), String> {
+    let profile_dir = match svc_ctx.resolve_logged_in_user_profile() {
+        Ok(dir) => dir,
+        Err(reason) => {
+            // Drop any previously mounted engine immediately so in-flight transfers
+            // cannot continue after the workstation enters Winlogon lock screen.
+            if let Some((_, old_eng)) = active.take() {
+                for item in old_eng.snapshot() {
+                    old_eng.cancel(item.id);
+                }
+            }
+            return Err(reason);
+        }
+    };
+
+    if let Some((cur_profile, eng)) = active.as_ref()
+        && cur_profile == &profile_dir
+    {
+        return Ok((cur_profile.clone(), Arc::clone(eng)));
+    }
+
+    let recv_dir = profile_dir.join("Downloads").join("YQdesk");
+    svc_ctx.check_file_path_allowed(&recv_dir.to_string_lossy(), &profile_dir, false)?;
+    std::fs::create_dir_all(&recv_dir)
+        .map_err(|e| format!("无法初始化登录用户文件接收目录：{e}"))?;
+
+    let (events_tx, mut events_rx) = mpsc::channel::<FileEvent>(FILE_EVENTS_QUEUE);
+    let cfg = FileEngineConfig {
+        receive_dir: recv_dir,
+        browse_root: profile_dir.clone(),
+        granted_control: true,
+    };
+    let engine = FileEngine::new(
+        Arc::new(Arc::clone(session)) as Arc<dyn FileTransport>,
+        session.peer_features(),
+        cfg,
+        events_tx,
+    )
+    .map_err(|_| "被控端文件引擎拒绝启动：缺少控制权限".to_owned())?;
+
+    let stage_for_events = stage_coord.clone();
+    tokio::spawn(async move {
+        while let Some(event) = events_rx.recv().await {
+            if let FileEvent::Update(view) = event
+                && let Some(sc) = &stage_for_events
+            {
+                sc.on_transfer_update(&view).await;
+            }
+        }
+    });
+
+    *active = Some((profile_dir.clone(), Arc::clone(&engine)));
+    Ok((profile_dir, engine))
+}
+
+async fn run_service_gated_file_loop(
+    session: Arc<ControlledSession>,
+    mut control: tokio::sync::broadcast::Receiver<ControlMessage>,
+    mut stream_rx: mpsc::Receiver<RecvStream>,
+    early: Vec<RecvStream>,
+    stage_coord: Option<Arc<ControlledClipboardStageCoordinator>>,
+    svc_ctx: crate::service_ipc::ServiceAgentContext,
+) {
+    let mut active_engine: Option<(PathBuf, Arc<FileEngine>)> = None;
+
+    for mut recv in early {
+        match ensure_service_user_file_engine(&session, &stage_coord, &svc_ctx, &mut active_engine)
+        {
+            Ok((_, eng)) => eng.on_stream(recv),
+            Err(_) => {
+                let _ = recv.stop(0u32.into());
+            }
+        }
+    }
+
+    loop {
+        tokio::select! {
+            msg = control.recv() => match msg {
+                Ok(msg) => {
+                    let is_file_msg = matches!(
+                        msg,
+                        ControlMessage::FileBrowse { .. }
+                            | ControlMessage::FileMkdir { .. }
+                            | ControlMessage::FilePull { .. }
+                            | ControlMessage::FileOffer { .. }
+                            | ControlMessage::FileAnswer { .. }
+                            | ControlMessage::FileCancel { .. }
+                            | ControlMessage::FileDone { .. }
+                            | ControlMessage::FileError { .. }
+                            | ControlMessage::ClipboardStageFiles { .. }
+                    );
+                    if !is_file_msg {
+                        continue;
+                    }
+                    let (profile_dir, engine) = match ensure_service_user_file_engine(
+                        &session,
+                        &stage_coord,
+                        &svc_ctx,
+                        &mut active_engine,
+                    ) {
+                        Ok(pair) => pair,
+                        Err(lock_reason) => {
+                            reply_file_control_refusal(&session, &msg, lock_reason).await;
+                            continue;
+                        }
+                    };
+
+                    let path_check = match &msg {
+                        ControlMessage::FileBrowse { path, .. }
+                        | ControlMessage::FileMkdir { path, .. } => {
+                            svc_ctx.check_file_path_allowed(path, &profile_dir, false)
+                        }
+                        ControlMessage::FilePull { path, .. } => {
+                            svc_ctx.check_file_path_allowed(path, &profile_dir, true)
+                        }
+                        _ => Ok(()),
+                    };
+                    if let Err(priv_reason) = path_check {
+                        reply_file_control_refusal(&session, &msg, priv_reason).await;
+                        continue;
+                    }
+
+                    engine.on_control(&msg);
+                    if let ControlMessage::ClipboardStageFiles { batch_id, transfer_ids } = msg
+                        && let Some(sc) = &stage_coord
+                    {
+                        sc.on_stage_files(batch_id, transfer_ids, &engine).await;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "服务态文件控制订阅落后");
+                }
+                Err(_) => break,
+            },
+            recv = stream_rx.recv() => match recv {
+                Some(mut recv) => {
+                    match ensure_service_user_file_engine(
+                        &session,
+                        &stage_coord,
+                        &svc_ctx,
+                        &mut active_engine,
+                    ) {
+                        Ok((_, eng)) => eng.on_stream(recv),
+                        Err(_) => {
+                            let _ = recv.stop(0u32.into());
+                        }
+                    }
+                }
+                None => break,
+            },
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1328,5 +1544,186 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
         assert_eq!(state.snapshot().session.file_transfer.local_path, root_str);
+    }
+
+    #[tokio::test]
+    async fn service_gated_file_host_blocks_lock_screen_and_private_dir_and_recovers_on_login() {
+        use yq_core::testutil::connected_pair_with_permission;
+        use yq_core::transport::Incoming;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let svc_root = tmp.path().join("ProgramDataYQdesk");
+        let priv_dir = svc_root.join("private");
+        let user_home = tmp.path().join("Users").join("Alice");
+        std::fs::create_dir_all(&priv_dir).unwrap();
+        std::fs::create_dir_all(&user_home).unwrap();
+        std::fs::write(
+            priv_dir.join("account.json"),
+            b"{\"session_token\":\"secret\"}",
+        )
+        .unwrap();
+        std::fs::write(user_home.join("readme.txt"), b"hello alice").unwrap();
+
+        let unlocked = Arc::new(AtomicBool::new(false));
+        let unlocked_probe = Arc::clone(&unlocked);
+        let user_home_probe = user_home.clone();
+        let svc_ctx =
+            crate::service_ipc::ServiceAgentContext::with_fake_probe(priv_dir.clone(), move || {
+                if unlocked_probe.load(Ordering::Acquire) {
+                    Ok(user_home_probe.clone())
+                } else {
+                    Err(crate::service_ipc::SERVICE_LOCKED_REFUSAL_MSG.to_owned())
+                }
+            });
+
+        let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !controller.peer_features().has(FEATURE_FILE_TRANSFER)
+            || !controlled.peer_features().has(FEATURE_FILE_TRANSFER)
+        {
+            assert!(Instant::now() < deadline, "features timed out");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let (stream_tx, stream_rx) = mpsc::channel(16);
+        let file_task = spawn_controlled_file_task_with_service(
+            Arc::clone(&controlled),
+            stream_rx,
+            None,
+            Some(svc_ctx),
+        );
+        let incoming_pump = tokio::spawn({
+            let controlled = Arc::clone(&controlled);
+            async move {
+                while let Ok(Some(inc)) = controlled.next_incoming().await {
+                    if let Incoming::File(recv) = inc {
+                        let _ = stream_tx.send(recv).await;
+                    }
+                }
+            }
+        });
+
+        let mut ctrl_rx = controller.subscribe_control();
+
+        // 1. While locked: FileBrowse, FileMkdir, FilePull, and FileOffer must ALL be refused!
+        controller
+            .send_control(ControlMessage::FileBrowse {
+                request_id: 1,
+                path: String::new(),
+            })
+            .await
+            .unwrap();
+        let reply1 = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(ControlMessage::FileListing(listing)) = ctrl_rx.recv().await {
+                    break listing;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(reply1.error, crate::service_ipc::SERVICE_LOCKED_REFUSAL_MSG);
+        assert!(reply1.entries.is_empty());
+
+        controller
+            .send_control(ControlMessage::FileOffer {
+                transfer_id: [7u8; 16],
+                name: "evil.exe".into(),
+                size: 4,
+                sha256: [0u8; 32],
+                chunk_len: 65536,
+                streams: 1,
+            })
+            .await
+            .unwrap();
+        let offer_ans = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(ControlMessage::FileAnswer {
+                    transfer_id,
+                    accepted,
+                    ..
+                }) = ctrl_rx.recv().await
+                    && transfer_id == [7u8; 16]
+                {
+                    break accepted;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!offer_ans, "FileOffer while locked must be rejected");
+
+        // 2. User logs in on desktop -> browse empty path lists `user_home`, NOT system32!
+        unlocked.store(true, Ordering::Release);
+        controller
+            .send_control(ControlMessage::FileBrowse {
+                request_id: 2,
+                path: String::new(),
+            })
+            .await
+            .unwrap();
+        let reply2 = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(ControlMessage::FileListing(listing)) = ctrl_rx.recv().await {
+                    break listing;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(reply2.error.is_empty(), "got err: {}", reply2.error);
+        assert_eq!(PathBuf::from(&reply2.path), user_home);
+        assert!(reply2.entries.iter().any(|e| e.name == "readme.txt"));
+        assert!(user_home.join("Downloads").join("YQdesk").is_dir());
+
+        // 3. Even while logged in, browsing or pulling `private` (or pulling parent `svc_root`) is blocked!
+        controller
+            .send_control(ControlMessage::FileBrowse {
+                request_id: 3,
+                path: priv_dir.to_string_lossy().into_owned(),
+            })
+            .await
+            .unwrap();
+        let priv_browse = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(ControlMessage::FileListing(listing)) = ctrl_rx.recv().await {
+                    break listing;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            priv_browse.error,
+            crate::service_ipc::SERVICE_PRIVATE_PATH_REFUSAL_MSG
+        );
+
+        controller
+            .send_control(ControlMessage::FilePull {
+                request_id: 4,
+                path: svc_root.to_string_lossy().into_owned(),
+            })
+            .await
+            .unwrap();
+        let priv_pull = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(ControlMessage::FileOpResult {
+                    request_id: 4,
+                    error,
+                }) = ctrl_rx.recv().await
+                {
+                    break error;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            priv_pull,
+            crate::service_ipc::SERVICE_PRIVATE_PATH_REFUSAL_MSG
+        );
+
+        file_task.abort();
+        incoming_pump.abort();
     }
 }

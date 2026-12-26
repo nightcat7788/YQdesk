@@ -698,6 +698,17 @@ async fn run_controller_task(
     let mut term_state = ControllerTerminalState::default();
     let mut pending_wol_reply: Option<std::sync::mpsc::Sender<Result<String, String>>> = None;
     let mut clip_host = ControllerClipboardHost::new(Arc::clone(&ctx.state));
+    let health_target_keys: Vec<String> = match &resolved {
+        ResolvedTarget::Directory { short_id, .. } => vec![short_id.clone()],
+        ResolvedTarget::Lan { device, .. } => {
+            let mut keys = vec![format!("lan:{}", device.id_b64)];
+            if !device.short_id.trim().is_empty() {
+                keys.push(device.short_id.trim().to_owned());
+            }
+            keys
+        }
+        ResolvedTarget::Ticket(_) => Vec::new(),
+    };
 
     #[cfg(windows)]
     let mut receiver: Option<ReceiverHandle> = None;
@@ -1140,6 +1151,14 @@ async fn run_controller_task(
                 }
                 Some(ControlMessage::CursorState { shape, locked }) => {
                     apply_remote_cursor_state(&ctx.state, shape, locked);
+                }
+                Some(ControlMessage::SystemHealth { summary }) => {
+                    crate::service_ipc::cache_remote_health_and_sync(
+                        &ctx.data_dir,
+                        &ctx.state,
+                        &health_target_keys,
+                        &summary,
+                    );
                 }
                 _ => {}
             },

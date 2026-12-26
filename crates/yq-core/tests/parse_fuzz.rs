@@ -221,6 +221,9 @@ fn control_frames_take_broken_and_lying_input() {
             shape: CursorShape::Hidden,
             locked: true,
         },
+        ControlMessage::SystemHealth {
+            summary: "16核 · 内存 12/32 GB · 磁盘余 240 GB · 运行 2天".into(),
+        },
     ];
     let honest: Vec<Vec<u8>> = messages
         .iter()

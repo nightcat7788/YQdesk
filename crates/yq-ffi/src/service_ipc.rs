@@ -1,0 +1,883 @@
+//! Phase 2B GUI ↔ `YQdeskService` UAC-free control channel (`owner_control.json`),
+//! reparse-point guards, service-agent lock-screen / user-profile / private-path
+//! security enforcement, and local/remote hardware health + device tag state sync.
+
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use yq_core::settings::{
+    AccountPeersStore, AccountSessionStore, SettingsStore, normalize_device_id,
+    sanitize_health_summary,
+};
+
+use crate::auth_store::{lock_settings_rmw, save_overlay_show};
+use crate::controlled_host::ControlledBridge;
+use crate::service_host::{program_data_root, service_private_dir, write_preserving_dacl};
+use crate::state::{AppState, DeviceSnapshot, unix_ms_now};
+
+/// Polling cadence in `run_headless_service_agent_async` for `owner_control.json`
+/// (`<= 500ms` SLA required by Phase 2B contract).
+pub const OWNER_CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Mandatory refusal string when `yq-service --agent` is on the `Winlogon`
+/// secure/lock desktop or no interactive user is logged into the console session.
+pub const SERVICE_LOCKED_REFUSAL_MSG: &str =
+    "当前处于 Windows 锁屏或未登录状态，已保护锁定终端与文件访问，请先在桌面登录";
+
+/// Refusal string when a remote peer attempts to browse, pull, or mkdir inside
+/// `%ProgramData%\YQdesk\private` (or pull an ancestor directory containing it).
+pub const SERVICE_PRIVATE_PATH_REFUSAL_MSG: &str = "已拦截访问系统服务受保护私密目录";
+
+static OWNER_CONTROL_RMW_LOCK: Mutex<()> = Mutex::new(());
+
+/// Owner-writable control channel persisted at
+/// `%ProgramData%\YQdesk\owner_control.json` with explicit `<OwnerSID>` R/W DACL.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnerControlFile {
+    #[serde(default, alias = "allow_remote")]
+    pub allow_remote: Option<bool>,
+    #[serde(default, alias = "overlay_show")]
+    pub overlay_show: Option<bool>,
+    #[serde(default, alias = "disconnect_seq")]
+    pub disconnect_seq: u64,
+    #[serde(default, alias = "logout_seq")]
+    pub logout_seq: u64,
+    #[serde(default, alias = "updated_unix_ms")]
+    pub updated_unix_ms: u64,
+}
+
+pub fn owner_control_path(root: &Path) -> PathBuf {
+    root.join("owner_control.json")
+}
+
+/// Checks `symlink_metadata` on `path` (without following links) and rejects
+/// symlinks or NTFS reparse points (`FILE_ATTRIBUTE_REPARSE_POINT = 0x0400`).
+/// A non-existent path returns `Ok(())`.
+pub fn ensure_not_reparse_point(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(md) => {
+            if is_metadata_reparse_or_symlink(&md) {
+                Err(format!(
+                    "检测到重解析点或符号链接，已拒绝访问：{}",
+                    path.display()
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("读取 {} 元数据失败：{e}", path.display())),
+    }
+}
+
+/// Recursively verifies `root` and up to 512 existing descendants contain zero
+/// NTFS junctions / symlinks before applying inherited SDDL DACLs.
+pub fn ensure_tree_no_reparse_points(root: &Path) -> Result<(), String> {
+    ensure_not_reparse_point(root)?;
+    let md = match std::fs::symlink_metadata(root) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("读取 {} 元数据失败：{e}", root.display())),
+    };
+    if !md.is_dir() {
+        return Ok(());
+    }
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        let entries =
+            std::fs::read_dir(&dir).map_err(|e| format!("扫描目录 {} 失败：{e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("读取目录项失败：{e}"))?;
+            let child = entry.path();
+            ensure_not_reparse_point(&child)?;
+            visited += 1;
+            if visited > 512 {
+                return Err(format!("目录 {} 条目过多，中止赋权扫描", root.display()));
+            }
+            if let Ok(child_md) = std::fs::symlink_metadata(&child)
+                && child_md.is_dir()
+            {
+                stack.push(child);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_metadata_reparse_or_symlink(md: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        md.file_type().is_symlink() || (md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        md.file_type().is_symlink()
+    }
+}
+
+/// Reads `%ProgramData%\YQdesk\owner_control.json` with a short retry for
+/// concurrent in-place truncation writes.
+pub fn read_owner_control(root: &Path) -> Option<OwnerControlFile> {
+    ensure_not_reparse_point(root).ok()?;
+    let path = owner_control_path(root);
+    ensure_not_reparse_point(&path).ok()?;
+    for attempt in 0..2 {
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(_) => return None,
+        };
+        if let Ok(parsed) = serde_json::from_slice(&bytes) {
+            return Some(parsed);
+        }
+        if attempt == 0 {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    None
+}
+
+/// Writes `owner_control.json` in-place via [`write_preserving_dacl`] so the
+/// explicit `<OwnerSID>` read/write DACL is preserved across updates.
+pub fn write_owner_control(root: &Path, ctrl: &OwnerControlFile) -> Result<(), String> {
+    let json = serde_json::to_vec_pretty(ctrl)
+        .map_err(|e| format!("序列化 owner_control.json 失败：{e}"))?;
+    write_preserving_dacl(&owner_control_path(root), &json)
+}
+
+/// Atomically reads, mutates, stamps `updated_unix_ms`, and writes
+/// `owner_control.json` in-place preserving its DACL.
+pub fn update_owner_control(
+    root: &Path,
+    mutate: impl FnOnce(&mut OwnerControlFile),
+) -> Result<OwnerControlFile, String> {
+    let _guard = OWNER_CONTROL_RMW_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut current = read_owner_control(root).unwrap_or_default();
+    mutate(&mut current);
+    current.updated_unix_ms = unix_ms_now();
+    write_owner_control(root, &current)?;
+    Ok(current)
+}
+
+pub fn record_owner_allow_remote(root: &Path, allow: bool) -> Result<OwnerControlFile, String> {
+    update_owner_control(root, |c| c.allow_remote = Some(allow))
+}
+
+pub fn record_owner_overlay_show(root: &Path, show: bool) -> Result<OwnerControlFile, String> {
+    update_owner_control(root, |c| c.overlay_show = Some(show))
+}
+
+pub fn record_owner_disconnect(root: &Path) -> Result<OwnerControlFile, String> {
+    update_owner_control(root, |c| {
+        c.disconnect_seq = c.disconnect_seq.saturating_add(1);
+    })
+}
+
+pub fn record_owner_logout(root: &Path) -> Result<OwnerControlFile, String> {
+    update_owner_control(root, |c| {
+        c.logout_seq = c.logout_seq.saturating_add(1);
+    })
+}
+
+/// Edge-triggered actions computed by [`OwnerControlTracker::diff`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnerControlActions {
+    pub set_allow_remote: Option<bool>,
+    pub set_overlay_show: Option<bool>,
+    pub disconnect: bool,
+    pub logout: bool,
+}
+
+impl OwnerControlActions {
+    pub fn any(&self) -> bool {
+        self.set_allow_remote.is_some()
+            || self.set_overlay_show.is_some()
+            || self.disconnect
+            || self.logout
+    }
+}
+
+/// Tracks the last applied `owner_control.json` state inside `yq-service --agent`.
+#[derive(Clone, Debug)]
+pub struct OwnerControlTracker {
+    last_allow_remote: Option<bool>,
+    last_overlay_show: Option<bool>,
+    last_disconnect_seq: u64,
+    last_logout_seq: u64,
+}
+
+impl OwnerControlTracker {
+    pub fn from_initial(
+        initial: Option<&OwnerControlFile>,
+        current_allow_remote: bool,
+        current_overlay_show: bool,
+    ) -> Self {
+        Self {
+            last_allow_remote: Some(current_allow_remote),
+            last_overlay_show: Some(current_overlay_show),
+            last_disconnect_seq: initial.map_or(0, |c| c.disconnect_seq),
+            last_logout_seq: initial.map_or(0, |c| c.logout_seq),
+        }
+    }
+
+    pub fn diff(&mut self, incoming: &OwnerControlFile) -> OwnerControlActions {
+        let mut out = OwnerControlActions::default();
+        if let Some(allow) = incoming.allow_remote
+            && self.last_allow_remote != Some(allow)
+        {
+            self.last_allow_remote = Some(allow);
+            out.set_allow_remote = Some(allow);
+        }
+        if let Some(show) = incoming.overlay_show
+            && self.last_overlay_show != Some(show)
+        {
+            self.last_overlay_show = Some(show);
+            out.set_overlay_show = Some(show);
+        }
+        if incoming.disconnect_seq > self.last_disconnect_seq {
+            self.last_disconnect_seq = incoming.disconnect_seq;
+            out.disconnect = true;
+        }
+        if incoming.logout_seq > self.last_logout_seq {
+            self.last_logout_seq = incoming.logout_seq;
+            out.logout = true;
+        }
+        out
+    }
+}
+
+/// Applies diffed [`OwnerControlActions`] to the live service agent's
+/// `ControlledBridge`, `AppState`, and `private\` account/settings files.
+pub fn apply_owner_control_actions(
+    actions: &OwnerControlActions,
+    private_dir: &Path,
+    state: &Arc<AppState>,
+    controlled: &ControlledBridge,
+) {
+    if let Some(allow) = actions.set_allow_remote {
+        controlled.set_allow_remote(allow);
+        if !allow {
+            controlled.request_disconnect();
+        }
+        state.update(|s| {
+            s.allow_remote = allow;
+            if !allow {
+                s.being_controlled = false;
+            }
+        });
+    }
+    if actions.disconnect {
+        controlled.request_disconnect();
+        state.update(|s| s.being_controlled = false);
+    }
+    if let Some(show) = actions.set_overlay_show {
+        let _ = controlled.set_overlay_show(show);
+        let _ = save_overlay_show(private_dir, show);
+        state.update(|s| s.overlay_show = show);
+    }
+    if actions.logout {
+        if let Ok(store) = AccountSessionStore::open(private_dir) {
+            let _ = store.clear();
+        }
+        if let Ok(peers) = AccountPeersStore::open(private_dir) {
+            let _ = peers.clear();
+        }
+        state.update(|s| {
+            s.account.logged_in = false;
+            s.account.username.clear();
+            s.account.this_device_bound = false;
+            s.account.peer_count = 0;
+        });
+        controlled.reload_presence();
+    }
+}
+
+// ===========================================================================
+// Service-agent session security context (lock-screen gate + private dir block)
+// ===========================================================================
+
+#[cfg(test)]
+type FakeProfileProbe = Arc<dyn Fn() -> Result<PathBuf, String> + Send + Sync>;
+
+/// Runtime security context attached to controlled terminal & file hosts when
+/// `is_service_agent == true`.
+#[derive(Clone)]
+pub struct ServiceAgentContext {
+    pub console_session_id: u32,
+    pub private_dir: PathBuf,
+    #[cfg(test)]
+    fake_probe: Option<FakeProfileProbe>,
+}
+
+impl ServiceAgentContext {
+    pub fn new(console_session_id: u32, private_dir: PathBuf) -> Self {
+        Self {
+            console_session_id,
+            private_dir,
+            #[cfg(test)]
+            fake_probe: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_fake_probe(
+        private_dir: PathBuf,
+        probe: impl Fn() -> Result<PathBuf, String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            console_session_id: 1,
+            private_dir,
+            fake_probe: Some(Arc::new(probe)),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn has_fake_probe(&self) -> bool {
+        self.fake_probe.is_some()
+    }
+
+    /// Resolves the logged-in desktop user's real profile directory, or returns
+    /// `Err(SERVICE_LOCKED_REFUSAL_MSG)` when on `Winlogon` / not logged in.
+    pub fn resolve_logged_in_user_profile(&self) -> Result<PathBuf, String> {
+        #[cfg(test)]
+        if let Some(ref probe) = self.fake_probe {
+            return probe();
+        }
+        #[cfg(windows)]
+        {
+            yq_platform_windows::sysinfo::query_logged_in_console_user(self.console_session_id)
+                .map(|u| u.profile_dir)
+        }
+        #[cfg(not(windows))]
+        {
+            Err(SERVICE_LOCKED_REFUSAL_MSG.to_owned())
+        }
+    }
+
+    /// Enforces that `raw_path` (resolved against `browse_root` when empty)
+    /// neither points into `%ProgramData%\YQdesk\private` (or `self.private_dir`)
+    /// nor (when `is_pull == true`) pulls an ancestor folder containing it.
+    pub fn check_file_path_allowed(
+        &self,
+        raw_path: &str,
+        browse_root: &Path,
+        is_pull: bool,
+    ) -> Result<(), String> {
+        let trimmed = raw_path.trim();
+        let target = if trimmed.is_empty() {
+            browse_root.to_path_buf()
+        } else {
+            PathBuf::from(trimmed)
+        };
+        let default_private = service_private_dir(&program_data_root());
+        for protected in [&self.private_dir, &default_private] {
+            if is_path_blocked_against_private(&target, protected, is_pull) {
+                return Err(SERVICE_PRIVATE_PATH_REFUSAL_MSG.to_owned());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Normalizes a filesystem path into comparable components (resolving any
+/// existing prefix via `std::fs::canonicalize` to defeat 8.3 short names,
+/// symlinks, junctions, and `\\?\` extended prefixes, then lexically folding
+/// remaining `.` / `..` suffix components).
+pub fn normalize_comparable_components(path: &Path) -> Vec<String> {
+    let mut tail_rev: Vec<String> = Vec::new();
+    let mut cursor: Option<&Path> = Some(path);
+    let mut canonical_base: Option<PathBuf> = None;
+
+    while let Some(cur) = cursor {
+        if !cur.as_os_str().is_empty()
+            && let Ok(canon) = std::fs::canonicalize(cur)
+        {
+            canonical_base = Some(canon);
+            break;
+        }
+        if let Some(name) = cur.file_name() {
+            tail_rev.push(name.to_string_lossy().into_owned());
+            cursor = cur.parent();
+        } else {
+            break;
+        }
+    }
+
+    let resolved = match canonical_base {
+        Some(mut base) => {
+            for seg in tail_rev.into_iter().rev() {
+                base.push(seg);
+            }
+            base
+        }
+        None => path.to_path_buf(),
+    };
+
+    let raw_str = resolved.to_string_lossy();
+    let stripped = if let Some(unc) = raw_str
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw_str.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{unc}")
+    } else if let Some(plain) = raw_str.strip_prefix(r"\\?\") {
+        plain.to_owned()
+    } else {
+        raw_str.into_owned()
+    };
+
+    let unified = if cfg!(windows) {
+        stripped.replace('/', r"\")
+    } else {
+        stripped
+    };
+
+    let mut comps: Vec<String> = Vec::new();
+    for comp in Path::new(&unified).components() {
+        match comp {
+            Component::Prefix(p) => {
+                let s = p.as_os_str().to_string_lossy();
+                comps.push(fold_case(&s));
+            }
+            Component::RootDir => {
+                if comps.is_empty() {
+                    comps.push("/".to_owned());
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if comps.len() > 1 {
+                    comps.pop();
+                }
+            }
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                let trimmed_seg = if cfg!(windows) {
+                    s.trim_end_matches([' ', '.'])
+                } else {
+                    s.as_ref()
+                };
+                if !trimmed_seg.is_empty() {
+                    comps.push(fold_case(trimmed_seg));
+                }
+            }
+        }
+    }
+    comps
+}
+
+fn fold_case(s: &str) -> String {
+    if cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        s.to_owned()
+    }
+}
+
+pub fn is_path_blocked_against_private(
+    target: &Path,
+    private_dir: &Path,
+    block_ancestors: bool,
+) -> bool {
+    if private_dir.as_os_str().is_empty() {
+        return false;
+    }
+    let target_c = normalize_comparable_components(target);
+    let priv_c = normalize_comparable_components(private_dir);
+    if target_c.is_empty() || priv_c.is_empty() {
+        return false;
+    }
+    // Target is `private_dir` itself or inside `private_dir`.
+    if target_c.len() >= priv_c.len() && target_c[..priv_c.len()] == priv_c[..] {
+        return true;
+    }
+    // When pulling a folder, block pulling an ancestor directory that contains
+    // `private_dir` so `.yqdir` recursive bundling cannot pack service secrets.
+    if block_ancestors && priv_c.len() >= target_c.len() && priv_c[..target_c.len()] == target_c[..]
+    {
+        return true;
+    }
+    false
+}
+
+// ===========================================================================
+// Current user SID, local hardware health, and device tag/health projection
+// ===========================================================================
+
+/// Returns the calling process user's Windows SID (`S-1-...`), if available.
+pub fn current_process_user_sid() -> Option<String> {
+    #[cfg(windows)]
+    {
+        yq_platform_windows::sysinfo::current_process_user_sid().ok()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Samples a lightweight `<= 160`-char hardware health summary for this machine.
+pub fn collect_local_health() -> String {
+    #[cfg(windows)]
+    {
+        yq_platform_windows::sysinfo::collect_local_health_summary()
+    }
+    #[cfg(not(windows))]
+    {
+        let cores = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        format!("{cores}核")
+    }
+}
+
+/// Enriches `devices` with persisted `device_tags` and `device_health_cache`
+/// from `data_dir` (always using live `local_health` for `is_self` rows).
+pub fn enrich_devices_tags_and_health(
+    data_dir: Option<&Path>,
+    local_health: &str,
+    devices: &mut [DeviceSnapshot],
+) {
+    let settings = data_dir
+        .and_then(|dir| SettingsStore::open(dir).and_then(|s| s.load()).ok())
+        .unwrap_or_default();
+
+    for dev in devices {
+        let norm_id = normalize_device_id(&dev.id);
+        let lan_key = dev.lan_target.trim();
+
+        let tags = settings
+            .device_tags
+            .get(&norm_id)
+            .or_else(|| settings.device_tags.get(dev.id.trim()))
+            .or_else(|| {
+                (!lan_key.is_empty())
+                    .then(|| settings.device_tags.get(lan_key))
+                    .flatten()
+            })
+            .cloned()
+            .unwrap_or_default();
+        dev.tags = tags;
+
+        if dev.is_self {
+            dev.health_summary = local_health.to_owned();
+        } else {
+            dev.health_summary = settings
+                .device_health_cache
+                .get(&norm_id)
+                .or_else(|| settings.device_health_cache.get(dev.id.trim()))
+                .or_else(|| {
+                    (!lan_key.is_empty())
+                        .then(|| settings.device_health_cache.get(lan_key))
+                        .flatten()
+                })
+                .cloned()
+                .unwrap_or_default();
+        }
+    }
+}
+
+/// Sanitizes and persists `tags` for `id` in `settings.json`, then immediately
+/// updates matching entries in `state.devices`.
+pub fn set_device_tags_and_sync(
+    data_dir: &Path,
+    state: &Arc<AppState>,
+    id: &str,
+    tags: &[String],
+) -> Result<Vec<String>, String> {
+    let key = normalize_device_id(id);
+    if key.is_empty() {
+        return Err("设备 ID 不能为空".to_owned());
+    }
+    let saved = {
+        let _guard = lock_settings_rmw();
+        let store = SettingsStore::open(data_dir).map_err(|e| format!("设置存储：{e}"))?;
+        store
+            .set_device_tags(&key, tags)
+            .map_err(|e| format!("保存设备标签失败：{e}"))?
+    };
+
+    state.update(|s| {
+        for dev in &mut s.devices {
+            if normalize_device_id(&dev.id) == key
+                || dev.id.trim() == key
+                || (!dev.lan_target.is_empty() && dev.lan_target.trim() == key)
+            {
+                dev.tags = saved.clone();
+            }
+        }
+    });
+    Ok(saved)
+}
+
+/// Caches an incoming `ControlMessage::SystemHealth` summary (`<= 160` chars)
+/// under `target_keys` in `settings.json` and updates `state.devices` live.
+pub fn cache_remote_health_and_sync(
+    data_dir: &Path,
+    state: &Arc<AppState>,
+    target_keys: &[String],
+    raw_summary: &str,
+) {
+    let cleaned = sanitize_health_summary(raw_summary);
+    if cleaned.is_empty() {
+        return;
+    }
+    let normalized_keys: Vec<String> = target_keys
+        .iter()
+        .map(|k| normalize_device_id(k))
+        .filter(|k| !k.is_empty())
+        .collect();
+    if normalized_keys.is_empty() {
+        return;
+    }
+
+    {
+        let _guard = lock_settings_rmw();
+        if let Ok(store) = SettingsStore::open(data_dir)
+            && let Ok(mut settings) = store.load()
+        {
+            let mut changed = false;
+            for key in &normalized_keys {
+                if settings.device_health_cache.get(key) != Some(&cleaned) {
+                    settings.cache_device_health(key, &cleaned);
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = store.save(&settings);
+            }
+        }
+    }
+
+    state.update(|s| {
+        for dev in &mut s.devices {
+            if dev.is_self {
+                continue;
+            }
+            let dev_key = normalize_device_id(&dev.id);
+            let lan_key = dev.lan_target.trim();
+            if normalized_keys
+                .iter()
+                .any(|k| k == &dev_key || (!lan_key.is_empty() && k == lan_key))
+            {
+                dev.health_summary = cleaned.clone();
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::{mpsc, watch};
+    use yq_core::settings::AccountSessionFile;
+
+    fn dummy_controlled_bridge() -> (
+        ControlledBridge,
+        watch::Receiver<bool>,
+        mpsc::UnboundedReceiver<crate::controlled_host::ControlledCommand>,
+        watch::Receiver<u64>,
+    ) {
+        let (allow_tx, allow_rx) = watch::channel(true);
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (prompt_tx, _prompt_rx) = mpsc::channel(1);
+        let (presence_reload_tx, presence_reload_rx) = watch::channel(0u64);
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let bridge = ControlledBridge {
+            allow_tx,
+            cmd_tx,
+            prompt_tx,
+            prompt_trust: Arc::new(AtomicBool::new(false)),
+            presence_reload_tx,
+            shutdown_tx,
+            host_task: Mutex::new(None),
+            #[cfg(windows)]
+            overlay: None,
+        };
+        (bridge, allow_rx, cmd_rx, presence_reload_rx)
+    }
+
+    #[test]
+    fn owner_control_round_trip_tracker_diff_and_action_application() {
+        let root = tempfile::tempdir().unwrap();
+        let private_dir = service_private_dir(root.path());
+        std::fs::create_dir_all(&private_dir).unwrap();
+
+        // Seed logged-in account & peers inside private_dir.
+        AccountSessionStore::open(&private_dir)
+            .unwrap()
+            .save(&AccountSessionFile {
+                server_url: "http://127.0.0.1:8710".into(),
+                username: "alice".into(),
+                session_token: "tok-1".into(),
+                expires_unix_ms: 99_999,
+                device_bound: true,
+            })
+            .unwrap();
+        AccountPeersStore::open(&private_dir)
+            .unwrap()
+            .save(&yq_core::settings::AccountPeersFile {
+                server_url: "http://127.0.0.1:8710".into(),
+                username: "alice".into(),
+                this_device_bound: true,
+                updated_unix_ms: 1_000,
+                peer_endpoint_ids: vec!["peer1".into()],
+            })
+            .unwrap();
+
+        let state = Arc::new(AppState::default());
+        state.update(|s| {
+            s.allow_remote = true;
+            s.being_controlled = true;
+            s.overlay_show = true;
+            s.account.logged_in = true;
+            s.account.username = "alice".into();
+            s.account.this_device_bound = true;
+            s.account.peer_count = 1;
+        });
+
+        let (controlled, allow_rx, mut cmd_rx, mut reload_rx) = dummy_controlled_bridge();
+        let mut tracker = OwnerControlTracker::from_initial(None, true, true);
+
+        // 1. Toggle allow_remote = false, overlay_show = false, disconnect, and logout.
+        record_owner_allow_remote(root.path(), false).unwrap();
+        record_owner_overlay_show(root.path(), false).unwrap();
+        record_owner_disconnect(root.path()).unwrap();
+        let written = record_owner_logout(root.path()).unwrap();
+        assert_eq!(written.allow_remote, Some(false));
+        assert_eq!(written.overlay_show, Some(false));
+        assert_eq!(written.disconnect_seq, 1);
+        assert_eq!(written.logout_seq, 1);
+
+        let loaded = read_owner_control(root.path()).unwrap();
+        assert_eq!(loaded, written);
+
+        let actions = tracker.diff(&loaded);
+        assert_eq!(
+            actions,
+            OwnerControlActions {
+                set_allow_remote: Some(false),
+                set_overlay_show: Some(false),
+                disconnect: true,
+                logout: true,
+            }
+        );
+
+        // Second poll of unchanged file emits zero actions.
+        assert!(!tracker.diff(&loaded).any());
+
+        apply_owner_control_actions(&actions, &private_dir, &state, &controlled);
+        assert!(!*allow_rx.borrow());
+        assert!(cmd_rx.try_recv().is_ok());
+        assert!(*reload_rx.borrow_and_update() > 0);
+
+        let snap = state.snapshot();
+        assert!(!snap.allow_remote);
+        assert!(!snap.being_controlled);
+        assert!(!snap.overlay_show);
+        assert!(!snap.account.logged_in);
+        assert!(snap.account.username.is_empty());
+        assert!(!snap.account.this_device_bound);
+        assert_eq!(snap.account.peer_count, 0);
+
+        // Disk files in private_dir must be cleared.
+        assert!(
+            !AccountSessionStore::open(&private_dir)
+                .unwrap()
+                .load()
+                .unwrap()
+                .is_logged_in()
+        );
+        assert!(
+            !AccountPeersStore::open(&private_dir)
+                .unwrap()
+                .load()
+                .unwrap()
+                .this_device_bound
+        );
+        assert!(
+            !SettingsStore::open(&private_dir)
+                .unwrap()
+                .load()
+                .unwrap()
+                .overlay_show
+        );
+    }
+
+    #[test]
+    fn private_path_guard_blocks_direct_traversal_extended_prefix_and_parent_pull() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc_root = tmp.path().join("YQdesk");
+        let priv_dir = svc_root.join("private");
+        let user_home = tmp.path().join("Users").join("Alice");
+        std::fs::create_dir_all(&priv_dir).unwrap();
+        std::fs::create_dir_all(&user_home).unwrap();
+        std::fs::write(priv_dir.join("node.key"), b"secret").unwrap();
+
+        let ctx = ServiceAgentContext::new(1, priv_dir.clone());
+
+        // Allowed normal user paths.
+        assert!(ctx.check_file_path_allowed("", &user_home, false).is_ok());
+        assert!(
+            ctx.check_file_path_allowed(&user_home.to_string_lossy(), &user_home, true)
+                .is_ok()
+        );
+
+        // Direct private dir & child file (mixed case, forward slashes, `..`, non-existent child).
+        assert!(
+            ctx.check_file_path_allowed(&priv_dir.to_string_lossy(), &user_home, false)
+                .is_err()
+        );
+        assert!(
+            ctx.check_file_path_allowed(
+                &priv_dir.join("node.key").to_string_lossy(),
+                &user_home,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            ctx.check_file_path_allowed(
+                &priv_dir.join("nonexistent_sub").to_string_lossy(),
+                &user_home,
+                false
+            )
+            .is_err()
+        );
+        let traversal = format!(r"{}\..\private\account.json", priv_dir.display());
+        assert!(
+            ctx.check_file_path_allowed(&traversal, &user_home, true)
+                .is_err()
+        );
+
+        #[cfg(windows)]
+        {
+            let ext_upper = format!(
+                r"\\?\{}",
+                priv_dir.join("NODE.KEY").to_string_lossy().to_uppercase()
+            );
+            assert!(
+                ctx.check_file_path_allowed(&ext_upper, &user_home, true)
+                    .is_err()
+            );
+        }
+
+        // Browsing `svc_root` (parent of `private`) is allowed single-level,
+        // whereas pulling `svc_root` as a folder bundle MUST be blocked!
+        assert!(
+            ctx.check_file_path_allowed(&svc_root.to_string_lossy(), &user_home, false)
+                .is_ok()
+        );
+        assert!(
+            ctx.check_file_path_allowed(&svc_root.to_string_lossy(), &user_home, true)
+                .is_err()
+        );
+    }
+}

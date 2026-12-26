@@ -16,8 +16,9 @@
 use std::path::Path;
 
 use yq_ffi::{
-    OwnerCodeFile, ServiceStatusFile, owner_code_path, service_private_dir, service_status_path,
-    write_owner_code, write_service_status,
+    OwnerCodeFile, OwnerControlFile, ServiceStatusFile, ensure_not_reparse_point,
+    ensure_tree_no_reparse_points, owner_code_path, owner_control_path, service_private_dir,
+    service_status_path, write_owner_code, write_owner_control, write_service_status,
 };
 
 /// Only `SYSTEM` (`SY`) and built-in `Administrators` (`BA`), protected with
@@ -40,9 +41,8 @@ const SEEDED_CONFIG_FILES: &[&str] = &[
     "account_peers.json",
 ];
 
-/// Validates a Windows SID string (`S-1-...`) and builds the owner-only SDDL
-/// for `owner_code.json`.
-pub fn owner_code_sddl(owner_sid: &str) -> Result<String, String> {
+/// Validates a Windows SID string (`S-1-...`) and returns the trimmed SID.
+pub fn validate_sid(owner_sid: &str) -> Result<&str, String> {
     let trimmed = owner_sid.trim();
     if !trimmed.starts_with("S-1-")
         || trimmed.len() < 7
@@ -52,7 +52,22 @@ pub fn owner_code_sddl(owner_sid: &str) -> Result<String, String> {
     {
         return Err(format!("无效的 Windows SID：{trimmed}"));
     }
+    Ok(trimmed)
+}
+
+/// Validates a Windows SID string (`S-1-...`) and builds the owner-only
+/// read-only SDDL for `owner_code.json`.
+pub fn owner_code_sddl(owner_sid: &str) -> Result<String, String> {
+    let trimmed = validate_sid(owner_sid)?;
     Ok(format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{trimmed})"))
+}
+
+/// Validates a Windows SID string (`S-1-...`) and builds the owner read/write
+/// SDDL for `owner_control.json` (`SYSTEM` + `Administrators` Full Control,
+/// `<OwnerSID>` File Generic Read + Write `FRFW`).
+pub fn owner_control_sddl(owner_sid: &str) -> Result<String, String> {
+    let trimmed = validate_sid(owner_sid)?;
+    Ok(format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFW;;;{trimmed})"))
 }
 
 #[cfg(windows)]
@@ -209,33 +224,56 @@ pub fn apply_sddl_to_path(_path: &Path, _sddl: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Creates `%ProgramData%\YQdesk`, `private\`, `service_status.json`, and
-/// `owner_code.json`, and applies the two-tier least-privilege DACLs.
+/// Creates `%ProgramData%\YQdesk`, `private\`, `service_status.json`,
+/// `owner_code.json`, and `owner_control.json`, rejecting any NTFS reparse
+/// points / symlinks before applying the two-tier least-privilege DACLs.
 pub fn setup_program_data_layout(
     root: &Path,
     owner_sid_override: Option<&str>,
 ) -> Result<(), String> {
+    let owner_sid = match owner_sid_override {
+        Some(sid) if !sid.trim().is_empty() => {
+            validate_sid(sid)?;
+            sid.trim().to_owned()
+        }
+        _ => current_user_sid_string()?,
+    };
+    let code_sddl = owner_code_sddl(&owner_sid)?;
+    let control_sddl = owner_control_sddl(&owner_sid)?;
+
+    // Reject pre-planted NTFS junctions / symlinks on `root` or any existing child
+    // BEFORE creating directories or invoking `SetNamedSecurityInfoW`.
+    ensure_tree_no_reparse_points(root)?;
+
     let private_dir = service_private_dir(root);
     std::fs::create_dir_all(&private_dir)
         .map_err(|e| format!("无法创建 {}：{e}", private_dir.display()))?;
+    ensure_tree_no_reparse_points(root)?;
     apply_sddl_to_path(&private_dir, PRIVATE_DIR_SDDL)?;
 
     let status_file = service_status_path(root);
+    ensure_not_reparse_point(&status_file)?;
     if !status_file.exists() {
         write_service_status(root, &ServiceStatusFile::default())?;
     }
+    ensure_not_reparse_point(&status_file)?;
     apply_sddl_to_path(&status_file, STATUS_FILE_SDDL)?;
 
-    let owner_sid = match owner_sid_override {
-        Some(sid) if !sid.trim().is_empty() => sid.trim().to_owned(),
-        _ => current_user_sid_string()?,
-    };
-    let owner_sddl = owner_code_sddl(&owner_sid)?;
     let owner_file = owner_code_path(root);
+    ensure_not_reparse_point(&owner_file)?;
     if !owner_file.exists() {
         write_owner_code(root, &OwnerCodeFile::default())?;
     }
-    apply_sddl_to_path(&owner_file, &owner_sddl)?;
+    ensure_not_reparse_point(&owner_file)?;
+    apply_sddl_to_path(&owner_file, &code_sddl)?;
+
+    let control_file = owner_control_path(root);
+    ensure_not_reparse_point(&control_file)?;
+    if !control_file.exists() {
+        write_owner_control(root, &OwnerControlFile::default())?;
+    }
+    ensure_not_reparse_point(&control_file)?;
+    apply_sddl_to_path(&control_file, &control_sddl)?;
 
     Ok(())
 }
@@ -244,8 +282,10 @@ pub fn setup_program_data_layout(
 /// machine-DPAPI inside `private_dir` so the 9-digit Device ID, fixed password,
 /// trusted devices, and pins are inherited 100% intact.
 pub fn seed_user_data(seed_dir: &Path, private_dir: &Path) -> Result<(), String> {
+    ensure_tree_no_reparse_points(private_dir)?;
     std::fs::create_dir_all(private_dir)
         .map_err(|e| format!("无法创建服务私有目录 {}：{e}", private_dir.display()))?;
+    ensure_tree_no_reparse_points(private_dir)?;
 
     let src_key_path = seed_dir.join("node.key");
     if src_key_path.is_file() {
@@ -300,30 +340,99 @@ mod tests {
     use super::*;
 
     #[test]
-    fn owner_code_sddl_validates_sid_and_formats_protected_dacl() {
+    fn owner_code_and_control_sddl_validate_sid_and_format_protected_dacls() {
         let sddl = owner_code_sddl("S-1-5-21-100-200-300-1001").unwrap();
         assert_eq!(
             sddl,
             "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;S-1-5-21-100-200-300-1001)"
         );
+        let ctrl_sddl = owner_control_sddl("S-1-5-21-100-200-300-1001").unwrap();
+        assert_eq!(
+            ctrl_sddl,
+            "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFW;;;S-1-5-21-100-200-300-1001)"
+        );
         assert!(owner_code_sddl("invalid").is_err());
-        assert!(owner_code_sddl("S-1-5-21;inject").is_err());
+        assert!(owner_control_sddl("S-1-5-21;inject").is_err());
         assert!(owner_code_sddl("").is_err());
     }
 
     #[cfg(windows)]
     #[test]
-    fn current_user_sid_and_apply_sddl_work_in_tempdir() {
+    fn current_user_sid_apply_sddl_and_dacl_preserving_overwrite_work_in_tempdir() {
         let sid = current_user_sid_string().unwrap();
         assert!(sid.starts_with("S-1-"), "unexpected SID: {sid}");
 
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("owner_test.json");
+        let file = dir.path().join("owner_control.json");
         std::fs::write(&file, b"{}").unwrap();
-        // Grant current user full access in the temp test so TempDir cleanup
-        // succeeds even when `cargo test` runs unelevated.
-        let test_sddl = format!("D:P(A;;FA;;;{sid})");
-        apply_sddl_to_path(&file, &test_sddl).unwrap();
+        // Verify real Win32 ConvertStringSecurityDescriptorToSecurityDescriptorW
+        // + SetNamedSecurityInfoW accept `FRFW` owner-control SDDL and in-place
+        // write_owner_control succeeds while preserving access.
+        let ctrl_sddl = format!("D:P(A;;FA;;;{sid})(A;;FRFW;;;{sid})");
+        apply_sddl_to_path(&file, &ctrl_sddl).unwrap();
+        yq_ffi::record_owner_allow_remote(dir.path(), false).unwrap();
+        assert_eq!(
+            yq_ffi::read_owner_control(dir.path()).unwrap().allow_remote,
+            Some(false)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_program_data_layout_rejects_ntfs_junction_on_root_and_private() {
+        use std::os::windows::process::CommandExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim_dir");
+        std::fs::create_dir_all(&victim).unwrap();
+
+        // 1. Junction at `root` itself -> must be rejected!
+        let junction_root = dir.path().join("junction_root");
+        let st1 = std::process::Command::new("cmd.exe")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction_root.to_string_lossy(),
+                &victim.to_string_lossy(),
+            ])
+            .creation_flags(0x0800_0000)
+            .status()
+            .unwrap();
+        assert!(st1.success(), "mklink /J failed");
+
+        let sid = current_user_sid_string().unwrap();
+        let err1 = setup_program_data_layout(&junction_root, Some(&sid)).unwrap_err();
+        assert!(
+            err1.contains("重解析点"),
+            "expected reparse point rejection on root, got: {err1}"
+        );
+        // Clean up junction link (remove_dir deletes junction without touching target).
+        std::fs::remove_dir(&junction_root).unwrap();
+
+        // 2. Real `root`, but `root\private` pre-planted as an NTFS junction -> must be rejected!
+        let real_root = dir.path().join("real_root");
+        std::fs::create_dir_all(&real_root).unwrap();
+        let junction_private = real_root.join("private");
+        let st2 = std::process::Command::new("cmd.exe")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction_private.to_string_lossy(),
+                &victim.to_string_lossy(),
+            ])
+            .creation_flags(0x0800_0000)
+            .status()
+            .unwrap();
+        assert!(st2.success(), "mklink /J on private failed");
+
+        let err2 = setup_program_data_layout(&real_root, Some(&sid)).unwrap_err();
+        assert!(
+            err2.contains("重解析点"),
+            "expected reparse point rejection on private, got: {err2}"
+        );
+        std::fs::remove_dir(&junction_private).unwrap();
     }
 
     #[cfg(windows)]

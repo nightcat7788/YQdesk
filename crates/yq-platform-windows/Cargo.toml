@@ -25,6 +25,9 @@ windows = { workspace = true, features = [
     "Win32_Devices_Display",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Power",
+    "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
+    "Win32_Storage_FileSystem",
 ] }
 windows-d3d12.workspace = true
 slint.workspace = true
