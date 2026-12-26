@@ -11,15 +11,15 @@ app_flutter/
 ├── lib/
 │   ├── main.dart                         # 应用入口与窗口生命周期挂载
 │   └── src/
-│       ├── bridge/yq_ffi_bridge.dart     # dart:ffi 动态库绑定、状态轮询、refreshLan 探测、headlessFiles 建连、富剪贴板同步指令与无 DLL Mock 模式
+│       ├── bridge/yq_ffi_bridge.dart     # dart:ffi 动态库绑定、状态轮询、refreshLan 探测、headlessFiles 建连、setDeviceTags 标签管理、富剪贴板同步与无 DLL Mock 模式
 │       ├── input/scancode_map.dart       # Flutter PhysicalKeyboardKey -> PC AT Set-1 硬件扫描码映射
-│       ├── models/yq_state.dart          # 不可变状态模型（设备、局域网设备、安全、会话遥测、headlessFiles、光标形态、画质、隐私屏、文件传输、富剪贴板同步）
+│       ├── models/yq_state.dart          # 不可变状态模型（设备、彩色标签与硬件健康摘要、局域网设备、安全、会话遥测、headlessFiles、光标形态、画质、隐私屏、文件传输、富剪贴板同步）
 │       ├── theme/yq_theme.dart           # 高对比浅色/深色双主题 Token、中文字体回退栈与等宽样式助手
 │       ├── screens/
 │       │   ├── home_shell.dart           # 响应式主框架（桌面侧边栏/移动端底栏 + 一键三态主题切换）
 │       │   ├── assist_screen.dart        # 远程协助页（宽屏双主卡等高对齐、智能粘贴拆分、四态局域网发现与最近连接网格）
-│       │   ├── devices_screen.dart       # 我的设备页（全量在线/离线设备墙、局域网筛选合并、双高频按钮 +「⋯」更多菜单含免画面后台文件）
-│       │   ├── settings_screen.dart      # 二级设置页（本机信息 / 常规 / 安全未保存提示 / 网络注册反馈 / 关于）
+│       │   ├── devices_screen.dart       # 我的设备页（全量在线/离线设备墙、局域网与动态彩色标签筛选、硬件健康摘要、双高频按钮 +「⋯」更多菜单）
+│       │   ├── settings_screen.dart      # 二级设置页（本机信息含硬件健康状态 / 常规 / 安全未保存提示 / 网络注册反馈 / 关于）
 │       │   └── stream_screen.dart        # 远控串流画布（零拷贝 Texture、免画面后台文件双栏工作台、原生中文 IME、键鼠捕获、远端锁鼠提示、拖拽文件/文件夹挂载剪贴板与顶部四态同步胶囊）
 │       └── widgets/
 │           ├── stream_hud.dart           # UU 风格磁吸悬浮球 + 5 胶囊筛选与四大语义分区（音画/常用/外设/运维）控制中心
@@ -27,7 +27,7 @@ app_flutter/
 │           ├── virtual_keybar.dart       # 底部可折叠锁定态修饰键条（Ctrl/Alt/Shift/Win/F1-F12/Mac映射/中文键盘）
 │           ├── terminal_panel.dart       # 双形态复用加密终端（免桌面全屏模式 + 会话内深色毛玻璃侧滑抽屉）
 │           ├── file_transfer_drawer.dart # 双形态双向文件管理器（会话侧滑抽屉 + 免画面全屏双栏工作台、本机/远端四态目录浏览、文件夹整棵一键收发 + 传输队列）
-│           ├── dialogs.dart              # 账号登录注册、被控授权、公钥告警、备注/密码/后台文件与局域网验证码直连、WOL 唤醒弹窗
+│           ├── dialogs.dart              # 账号登录注册、被控授权、公钥告警、备注/彩色标签编辑、密码/后台文件与局域网验证码直连、WOL 唤醒弹窗
 │           └── status_banner.dart        # 高对比状态横条、分段胶囊、桌面微光悬停容器 YqHoverCard 与卡片底座
 ├── windows/runner/
 │   ├── flutter_window.{h,cpp}            # 顶层全屏切换、WM_INPUT 零跳原始相对鼠标与 ShowCursor 配对、WM_DROPFILES 拖放、OnDestroy 优雅关停 FFI
@@ -37,7 +37,8 @@ app_flutter/
     ├── lan_discovery_test.dart           # 局域网四态发现、Mock 合并、验证码/同账号直连及 360x800 窄屏测试
     ├── rich_clipboard_sync_test.dart     # 三合一富剪贴板同步模型、顶部四态胶囊交互、拖拽挂载剪贴板及 360x800 窄屏测试
     ├── phase1_cursor_input_test.dart     # 0ms 14 态硬件光标映射、黑边防误触与拖出释放防卡键、WM_INPUT 去重/回退及退出解锁测试
-    └── phase2a_headless_files_test.dart  # 免开画面后台文件双栏工作台、无缝切回桌面、文件夹一键收发及 360x800 窄屏零溢出测试
+    ├── phase2a_headless_files_test.dart  # 免开画面后台文件双栏工作台、无缝切回桌面、文件夹一键收发及 360x800 窄屏零溢出测试
+    └── phase2b_device_tags_health_test.dart # 设备彩色标签预设/自定义编辑、动态标签筛选栏、硬件健康摘要及 360x800 窄屏零溢出测试
 ```
 
 ---
@@ -72,6 +73,27 @@ app_flutter/
 - **`YQDIR01` 安全目录归档防线（`crates/yq-core/src/file/archive.rs`）**：采用冻结魔数头 `b"YQDIR01\0"` + Gzip 流式压缩（传输层临时后缀 `.yqdir`，完整保留嵌套子目录树与空文件夹）：
   - **打包/扫描/拉取防越权与零残留**：全程强制通过 `std::fs::symlink_metadata` 拒绝根软链/重解析点并跳过所有子符号链接与 Windows NTFS Junction（`FILE_ATTRIBUTE_REPARSE_POINT`），杜绝目录环路与目录树外敏感文件泄露；限制单目录 `<= 10,000` 条目、未压缩总大小 `<= 16 GiB`，发送侧由 `TempBundleGuard` RAII 保障完成/失败/取消/断连零临时包残留。
   - **解包防穿越与防压缩炸弹**：`unpack_bundle_to_dir` 校验魔数后对根目录名及每条相对路径的**每一个 `Component`** 严格拦截 `..`、`.`、根/盘符前缀、NUL/控制字符、尾点/尾空格及 `CON`/`NUL`/`AUX`/`COM*`/`LPT*` 等 Windows 保留设备名，配合逐级 `symlink_metadata`、`OpenOptions::create_new(true)` 与 64 KiB 定长流式限额（`<= 10,000` 条目、`<= 16 GiB` 累计写出字节）防御 Zip-Slip、软链跟随覆盖与压缩炸弹；落盘遇同名目录自动避让为 `<name> (1)`..，任何异常自动回滚残缺目录并在收尾全路径清理临时 `.yqdir`。
+
+---
+
+## Windows 无人值守服务锁屏门禁、用户降权与 `owner_control.json` 实时控制同步
+
+彻底闭环 Windows `SYSTEM` 无人值守服务（`yq-service --agent`）在锁屏/安全桌面下的防提权隔离、已登录桌面用户令牌降权，以及非提权 GUI 与后台服务之间的免 UAC 实时控制联动：
+
+- **锁屏防提权硬门禁与登录桌面用户降权（`crates/yq-platform-windows/src/sysinfo.rs`, `crates/yq-ffi/src/{terminal_host,file_host,service_ipc}.rs`）**：
+  - **锁屏 / 未登录硬拒绝**：服务代理（`is_service_agent: true`）检测到当前活动输入桌面为 `Winlogon`（锁屏或 UAC 安全桌面，忽略大小写）或 `WTSQueryUserToken(console_session_id)` 无已登录交互用户时，100% 硬阻断 `TerminalOpen` 与全部文件控制帧/入站 `File` 流（进入锁屏瞬间主动取消在途文件传输并卸载 `FileEngine`），返回清晰提示 `"当前处于 Windows 锁屏或未登录状态，已保护锁定终端与文件访问，请先在桌面登录"`，仅保留画面采集与键鼠注入供合法输入锁屏密码。
+  - **已登录桌面用户令牌降权与私密目录隔离**：存在已登录交互用户时，远程终端经 `WTSQueryUserToken -> DuplicateTokenEx(SecurityImpersonation, TokenPrimary) -> CreateEnvironmentBlock -> CreateProcessAsUserW` 以当前桌面用户身份降权启动（工作目录取该用户真实 Profile 目录，永不回退 `SYSTEM`；全路径由 RAII `OwnedHandle`/`EnvBlockGuard` 保障零内核句柄泄漏，父端匿名管道清除 `HANDLE_FLAG_INHERIT` 并在派生后立即关闭子端副本防 EOF 死锁）；文件引擎按需懒加载挂载至该用户的 `Downloads\YQdesk` 与用户主目录，并通过规范化路径校验（前缀 `canonicalize`、`\\?\` 剥离、`..` 折叠、大小写与尾点/尾空格归一化）硬拦截浏览、读写或经父目录 `.yqdir` 打包拉取 `%ProgramData%\YQdesk\private`。
+- **服务态被控安全悬浮条、DLL 安全加载与重解析点 / `--owner-sid` 加固**：`run_headless_service_agent_async` 按 `settings.overlay_show`（默认 `true`）启用既有 Win32 `YQdeskOverlayPillClass` 被控安全提示胶囊（显示控制者并支持一键断开）且启动即执行 `recover_stale_mute(&private_dir)` 崩溃静音自愈；`ViGEmClient.dll` 强制采用 `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` 杜绝非受信 `PATH` DLL 劫持；`setup_program_data_layout`、`seed_user_data` 与 `write_preserving_dacl` 全程基于 `symlink_metadata` 扫描拒绝 NTFS 重解析点（`FILE_ATTRIBUTE_REPARSE_POINT`）/符号链接，且 GUI 提权安装/同步服务时自动传入非提权桌面用户 `--owner-sid <SID>`，为 `owner_code.json`（`FR`）与 `owner_control.json`（`FRFW`）写入显式受保护 DACL，防止跨管理员 UAC 授权后普通桌面用户失权。
+- **`owner_control.json` 免 UAC 实时控制同步与失效账号清理**：在 `%ProgramData%\YQdesk\owner_control.json` 建立仅限 `SYSTEM / Administrators / <OwnerSID>` 读写的控制通道，双端统一使用 `write_preserving_dacl` 原地截断覆写以完整保留显式 `<OwnerSID>` DACL；当 GUI 在服务托管期间切换“允许远程协助”（`allow_remote`）、切换“显示被控提示条”（`overlay_show`）、点击“全部断开”（`disconnect_seq`）或“退出账号”（`logout_seq`）时，服务代理每 `250ms`（`<= 500ms`）轮询即时生效并同步回写 `service_status.json`（含 `ServiceStatusFile.allow_remote` 真实状态回传）；主动退出账号或 `account_devices` 请求遭遇 `HTTP 401` 时立即清空双端 `account.json` 与 `account_peers.json`，且 `is_same_account_trusted_peer` 强制联检有效登录态与规范化 `server_url` / `username` 一致性。
+
+---
+
+## 设备彩色标签（Tags）分组与硬件健康摘要
+
+面向多设备运维场景提供轻量硬件健康画像与双主题柔和彩色标签分组过滤：
+
+- **轻量硬件健康采样与 `append-only` 协议同步**：`sysinfo::collect_local_health_summary` 实时采样本机 CPU 逻辑核心数、`GlobalMemoryStatusEx` 已用/总内存、`GetDiskFreeSpaceExW` 系统盘剩余空间与 `GetTickCount64` 运行时长（格式如 `"16核 · 内存 12/32 GB · 磁盘余 240 GB · 运行 2天"`，实时展示于本机设备卡片与「设置 › 本机信息」`Key('settings_local_device_health')`）；远控建连后经末尾 append-only 扩展的 `ControlMessage::SystemHealth { summary: String }`（wire index `55`，`<= 160` 字符安全钳制，零改动既有 `.bin` 快照）单次同步并按设备 ID 本地持久化缓存至 `settings.device_health_cache`，断开后仍可在卡片查看最近一次硬件健康状态（`Key('device_health_<id>')`）。
+- **彩色标签预设/自定义编辑与设备墙动态筛选**：支持经 `set_device_tags` FFI 指令（`{"op": "set_device_tags", "id": "<id>", "tags": [...]}`）为任意本机或远端设备绑定最多 `6` 个标签（单标签自动 trim 去重、`<= 16` 字符，持久化于 `settings.json` 并投影至 `DeviceSnapshot.tags` / `YqDeviceItem.tags`）；「我的设备」卡片右上角 `⋯` 菜单提供「编辑标签」（`Key('device_menu_tags_<id>')`），打开 `YqDeviceTagsDialog`（内置 `家里`/`公司`/`服务器`/`客户`/`开发机` 5 项快捷预设 `Key('tag_preset_<name>')` + 自定义输入 `Key('tag_custom_input')`、点击移除与明暗双主题彩色胶囊 `YqDeviceTagCapsule`），设备墙顶部筛选栏自动提取全量已用标签去重排序生成过滤芯片（`Key('device_tag_filter_<tag>')`，支持点击筛选、二次点击或切“全部”复位及标签删空自动回退），`360x800` 窄屏自适应 `Wrap` 零溢出。
 
 ---
 
