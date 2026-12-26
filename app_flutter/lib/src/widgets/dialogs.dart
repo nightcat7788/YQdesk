@@ -632,7 +632,11 @@ class _YqAccountAuthDialogState extends State<YqAccountAuthDialog> {
     super.initState();
     _isRegister = widget.initialRegisterMode;
     final st = widget.bridge.state;
-    _serverUrlController = TextEditingController(text: st.serverUrl);
+    _serverUrlController = TextEditingController(
+      text: st.serverUrl.trim().isNotEmpty
+          ? st.serverUrl
+          : kYqBuiltinServerUrl,
+    );
     _regCodeController = TextEditingController(text: st.registrationCode);
     widget.bridge.addListener(_onBridgeChanged);
   }
@@ -836,7 +840,7 @@ class _YqAccountAuthDialogState extends State<YqAccountAuthDialog> {
                 onChanged: (_) => _clearError(),
                 decoration: const InputDecoration(
                   labelText: '目录服务器地址',
-                  hintText: 'https://dir.example.com:8443',
+                  hintText: kYqBuiltinServerUrl,
                   prefixIcon: Icon(Icons.cloud_outlined, size: 19),
                 ),
               ),
@@ -849,8 +853,8 @@ class _YqAccountAuthDialogState extends State<YqAccountAuthDialog> {
                   obscureText: !_showRegCode,
                   onChanged: (_) => _clearError(),
                   decoration: InputDecoration(
-                    labelText: '服务器注册码（如服务端启用）',
-                    hintText: '团队或私有部署注册码，无要求可留空',
+                    labelText: '服务器注册码（默认服务器免填）',
+                    hintText: '默认官方服务器自动匹配，自建私有服时填写',
                     prefixIcon: const Icon(Icons.key_rounded, size: 19),
                     suffixIcon: IconButton(
                       tooltip: _showRegCode ? '隐藏注册码' : '显示注册码',

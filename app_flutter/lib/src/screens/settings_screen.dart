@@ -1165,7 +1165,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 controller: _serverUrlController,
                 decoration: const InputDecoration(
                   labelText: '服务器地址 (Server URL)',
-                  hintText: 'https://dir.example.com:8443',
+                  hintText: kYqBuiltinServerUrl,
+                  helperText: '已内置官方 HTTPS 服务器（https://desktop.homedns.net），开箱即连免填配置',
                   prefixIcon: Icon(Icons.cloud_outlined, size: 20),
                 ),
               ),
@@ -1176,7 +1177,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 obscureText: !_showRegCode,
                 decoration: InputDecoration(
                   labelText: '服务器注册码',
-                  hintText: '输入团队或私有部署注册码',
+                  hintText: '使用内置默认服务器时自动匹配，自建私有服时填写',
                   helperText: state.account.loggedIn
                       ? '已登录账号（${state.account.username}），连接时将优先通过账号会话自动完成目录鉴权'
                       : null,
@@ -1194,17 +1195,40 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ),
               const SizedBox(height: 16),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: FilledButton.icon(
-                  key: const Key('save_network_button'),
-                  onPressed: () => widget.bridge.saveNetwork(
-                    serverUrl: _serverUrlController.text.trim(),
-                    registrationCode: _regCodeController.text.trim(),
+              Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  FilledButton.icon(
+                    key: const Key('save_network_button'),
+                    onPressed: () {
+                      final nextUrl = _serverUrlController.text.trim();
+                      final nextCode = _regCodeController.text.trim();
+                      widget.bridge.saveNetwork(
+                        serverUrl: nextUrl,
+                        registrationCode: nextCode,
+                      );
+                    },
+                    icon: const Icon(Icons.link_rounded, size: 18),
+                    label: const Text('保存并连接'),
                   ),
-                  icon: const Icon(Icons.link_rounded, size: 18),
-                  label: const Text('保存并连接'),
-                ),
+                  OutlinedButton.icon(
+                    key: const Key('restore_default_server_button'),
+                    onPressed: () {
+                      setState(() {
+                        _serverUrlController.text = kYqBuiltinServerUrl;
+                        _regCodeController.clear();
+                      });
+                      widget.bridge.saveNetwork(
+                        serverUrl: kYqBuiltinServerUrl,
+                        registrationCode: '',
+                      );
+                    },
+                    icon: const Icon(Icons.auto_fix_high_rounded, size: 17),
+                    label: const Text('恢复默认服务器'),
+                  ),
+                ],
               ),
               if (state.networkStatus.isNotEmpty) ...[
                 const SizedBox(height: 14),

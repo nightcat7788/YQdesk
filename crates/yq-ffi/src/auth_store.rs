@@ -14,8 +14,9 @@ use yq_core::directory::HttpDirectory;
 use yq_core::overlay::SavedOverlayPos;
 use yq_core::protocol::permission;
 use yq_core::settings::{
-    AccountSessionStore, AuthStateFile, CodeRefresh, MAX_RECENT_DEVICES, PasswordStoreFile,
-    RecentDevice, SettingsError, SettingsFile, SettingsStore, TrustedDevices, WolBinding,
+    AccountPeersStore, AccountSessionStore, AuthStateFile, CodeRefresh, MAX_RECENT_DEVICES,
+    PasswordStoreFile, RecentDevice, SettingsError, SettingsFile, SettingsStore, TrustedDevices,
+    WolBinding,
 };
 use yq_core::transport::controlled::{PasswordAttemptError, PasswordVerifier};
 use yq_core::transport::controller::PasswordInput;
@@ -37,6 +38,106 @@ pub const PASSWORD_TOO_SHORT_HINT: &str = "至少 12 个字符：短密码会在
 pub const REGISTRATION_REFUSED_HINT: &str = "服务器拒绝了注册：检查服务器地址与注册码";
 pub const NO_SERVER_HINT: &str =
     "还没有配置服务器：在 设置 › 网络 填入服务器地址与注册码，这里会列出你的设备。";
+
+/// Built-in official HTTPS directory & WebCodecs portal URL pre-configured out
+/// of the box so end users never need to type a server address manually.
+pub const BUILTIN_SERVER_URL: &str = "https://desktop.homedns.net";
+
+/// Built-in registration code paired with [`BUILTIN_SERVER_URL`].
+pub const BUILTIN_REGISTRATION_CODE: &str = "yq-UqqHhkYq4bbpQGjmjikEtGsn";
+
+const LEGACY_BUILTIN_URLS: &[&str] = &[
+    "http://107.172.127.175:8710",
+    "https://107.172.127.175:8710",
+    "http://desktop.homedns.net",
+];
+
+/// Returns `true` when `url` points to the built-in official `desktop.homedns.net` server.
+pub fn is_builtin_server_url(url: &str) -> bool {
+    let norm = url.trim().trim_end_matches('/');
+    norm.eq_ignore_ascii_case(BUILTIN_SERVER_URL)
+        || norm.eq_ignore_ascii_case("http://desktop.homedns.net")
+}
+
+fn is_legacy_builtin_url(url: &str) -> bool {
+    let norm = url.trim().trim_end_matches('/');
+    LEGACY_BUILTIN_URLS
+        .iter()
+        .any(|legacy| norm.eq_ignore_ascii_case(legacy))
+}
+
+/// Resolves the registration code to send for `server_url`, automatically
+/// supplying [`BUILTIN_REGISTRATION_CODE`] when using [`BUILTIN_SERVER_URL`]
+/// with an empty user registration code field.
+pub fn effective_registration_code(server_url: &str, reg_code: &str) -> String {
+    let trimmed = reg_code.trim();
+    if !trimmed.is_empty() {
+        trimmed.to_owned()
+    } else if is_builtin_server_url(server_url) {
+        BUILTIN_REGISTRATION_CODE.to_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// Loads `settings.json` from `data_dir`, automatically seeding
+/// [`BUILTIN_SERVER_URL`] + [`BUILTIN_REGISTRATION_CODE`] on first launch (when
+/// `settings.json` does not exist yet) and seamlessly migrating legacy raw-IP
+/// `http://107.172.127.175:8710` installations (including `account.json` and
+/// `account_peers.json`) to `https://desktop.homedns.net`.
+pub fn load_or_seed_builtin_settings(data_dir: &Path) -> SettingsFile {
+    let _guard = lock_settings_rmw();
+    let settings_exists = data_dir.join("settings.json").exists();
+    let Ok(store) = SettingsStore::open(data_dir) else {
+        return SettingsFile {
+            server_url: BUILTIN_SERVER_URL.to_owned(),
+            registration_code: BUILTIN_REGISTRATION_CODE.to_owned(),
+            ..SettingsFile::default()
+        };
+    };
+    let mut settings = store.load().unwrap_or_default();
+    let mut changed = false;
+
+    if !settings_exists {
+        settings.server_url = BUILTIN_SERVER_URL.to_owned();
+        settings.registration_code = BUILTIN_REGISTRATION_CODE.to_owned();
+        changed = true;
+    } else if is_legacy_builtin_url(&settings.server_url) {
+        settings.server_url = BUILTIN_SERVER_URL.to_owned();
+        if settings.registration_code.trim().is_empty() {
+            settings.registration_code = BUILTIN_REGISTRATION_CODE.to_owned();
+        }
+        changed = true;
+    } else if is_builtin_server_url(&settings.server_url)
+        && settings.registration_code.trim().is_empty()
+    {
+        settings.registration_code = BUILTIN_REGISTRATION_CODE.to_owned();
+        changed = true;
+    }
+
+    if changed {
+        let _ = store.save(&settings);
+    }
+
+    // Migrate any persisted account session / trusted peers from legacy raw IP
+    // to `https://desktop.homedns.net` so logged-in accounts keep working seamlessly.
+    if let Ok(acct_store) = AccountSessionStore::open(data_dir)
+        && let Ok(mut acct) = acct_store.load()
+        && is_legacy_builtin_url(&acct.server_url)
+    {
+        acct.server_url = BUILTIN_SERVER_URL.to_owned();
+        let _ = acct_store.save(&acct);
+    }
+    if let Ok(peers_store) = AccountPeersStore::open(data_dir)
+        && let Ok(mut peers) = peers_store.load()
+        && is_legacy_builtin_url(&peers.server_url)
+    {
+        peers.server_url = BUILTIN_SERVER_URL.to_owned();
+        let _ = peers_store.save(&peers);
+    }
+
+    settings
+}
 
 static SETTINGS_RMW_LOCK: Mutex<()> = Mutex::new(());
 
@@ -451,16 +552,25 @@ pub fn save_network(
             || HttpDirectory::new(trimmed, registration_code).is_err())
     {
         return Err(
-            "服务器地址格式无效：请填写 http:// 或 https:// 开头的完整地址（例如 http://107.172.127.175:8710）"
+            "服务器地址格式无效：请填写 http:// 或 https:// 开头的完整地址（例如 https://desktop.homedns.net）"
                 .to_owned(),
         );
     }
-    let trimmed_code = registration_code.trim();
+    let final_url = if is_legacy_builtin_url(trimmed) {
+        BUILTIN_SERVER_URL
+    } else {
+        trimmed
+    };
+    let final_code = if final_url.is_empty() {
+        registration_code.trim().to_owned()
+    } else {
+        effective_registration_code(final_url, registration_code)
+    };
     let _guard = lock_settings_rmw();
     let store = SettingsStore::open(data_dir).map_err(|e| format!("设置存储：{e}"))?;
     let mut loaded = store.load().map_err(|e| format!("设置存储：{e}"))?;
-    loaded.server_url = trimmed.to_owned();
-    loaded.registration_code = trimmed_code.to_owned();
+    loaded.server_url = final_url.to_owned();
+    loaded.registration_code = final_code;
     store.save(&loaded).map_err(|e| format!("设置存储：{e}"))?;
     Ok(())
 }
@@ -663,7 +773,8 @@ impl DirectoryHandle {
                     && acct.server_url.trim().trim_end_matches('/') == url.trim_end_matches('/')
             })
             .map(|acct| acct.session_token);
-        match HttpDirectory::new(url, &settings.registration_code) {
+        let reg_code = effective_registration_code(url, &settings.registration_code);
+        match HttpDirectory::new(url, &reg_code) {
             Ok(dir) => Some(Self {
                 dir: Arc::new(dir.with_optional_account_token(token)),
                 secret,
@@ -673,5 +784,72 @@ impl DirectoryHandle {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod builtin_server_tests {
+    use super::*;
+    use yq_core::settings::{AccountPeersFile, AccountSessionFile};
+
+    #[test]
+    fn fresh_install_seeds_builtin_https_server_and_preserves_explicit_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let seeded = load_or_seed_builtin_settings(tmp.path());
+        assert_eq!(seeded.server_url, BUILTIN_SERVER_URL);
+        assert_eq!(seeded.registration_code, BUILTIN_REGISTRATION_CODE);
+
+        // User explicitly clears serverUrl -> persisted `""` is respected on next boot.
+        save_network(tmp.path(), "", "").unwrap();
+        let cleared = load_or_seed_builtin_settings(tmp.path());
+        assert_eq!(cleared.server_url, "");
+
+        // Legacy raw IP in settings + account session migrates to https://desktop.homedns.net.
+        let store = SettingsStore::open(tmp.path()).unwrap();
+        let mut legacy = store.load().unwrap();
+        legacy.server_url = "http://107.172.127.175:8710".to_owned();
+        legacy.registration_code.clear();
+        store.save(&legacy).unwrap();
+
+        AccountSessionStore::open(tmp.path())
+            .unwrap()
+            .save(&AccountSessionFile {
+                server_url: "http://107.172.127.175:8710".to_owned(),
+                username: "nightcat".to_owned(),
+                session_token: "tok_test".to_owned(),
+                expires_unix_ms: u64::MAX / 2,
+                device_bound: true,
+            })
+            .unwrap();
+        AccountPeersStore::open(tmp.path())
+            .unwrap()
+            .save(&AccountPeersFile {
+                server_url: "http://107.172.127.175:8710".to_owned(),
+                username: "nightcat".to_owned(),
+                this_device_bound: true,
+                updated_unix_ms: 1,
+                peer_endpoint_ids: Vec::new(),
+            })
+            .unwrap();
+
+        let migrated = load_or_seed_builtin_settings(tmp.path());
+        assert_eq!(migrated.server_url, BUILTIN_SERVER_URL);
+        assert_eq!(migrated.registration_code, BUILTIN_REGISTRATION_CODE);
+        assert_eq!(
+            AccountSessionStore::open(tmp.path())
+                .unwrap()
+                .load()
+                .unwrap()
+                .server_url,
+            BUILTIN_SERVER_URL
+        );
+        assert_eq!(
+            AccountPeersStore::open(tmp.path())
+                .unwrap()
+                .load()
+                .unwrap()
+                .server_url,
+            BUILTIN_SERVER_URL
+        );
     }
 }

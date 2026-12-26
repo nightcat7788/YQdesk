@@ -601,7 +601,25 @@ fn share_create_and_share_revoke_c_abi_end_to_end() {
         assert_eq!(yq_ffi_init(dir_c.as_ptr()), 0);
     }
 
-    // 1. Without configured `serverUrl`, `share_create` fails cleanly with exact guidance.
+    // 0. Fresh install pre-populates the built-in official HTTPS server out of the box.
+    let initial_state = get_state();
+    assert_eq!(initial_state["serverUrl"], "https://desktop.homedns.net");
+    assert!(
+        !initial_state["registrationCode"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty()
+    );
+
+    // 1. When `serverUrl` is explicitly cleared, `share_create` fails cleanly with exact guidance.
+    assert_eq!(
+        dispatch(&json!({
+            "op": "save_network",
+            "serverUrl": "",
+            "registrationCode": ""
+        }))["ok"],
+        true
+    );
     let no_srv = dispatch(&json!({ "op": "share_create", "ttlSecs": 900 }));
     assert_eq!(no_srv["ok"], false);
     assert_eq!(no_srv["message"], "请先在设置 › 网络配置目录服务器地址");

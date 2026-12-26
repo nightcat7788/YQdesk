@@ -15,7 +15,9 @@ use yq_core::settings::{
     WolBinding,
 };
 
-use crate::auth_store::{save_network, save_short_id};
+use crate::auth_store::{
+    BUILTIN_SERVER_URL, effective_registration_code, save_network, save_short_id,
+};
 use crate::controlled_host::ControlledBridge;
 use crate::presence_host::{LanDiscoveryCache, apply_directory_devices_with_lan};
 use crate::state::{AppState, current_platform, local_host_name, normalize_short_id, unix_ms_now};
@@ -29,16 +31,20 @@ fn normalize_url(url: &str) -> String {
 
 fn validate_server_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || (!trimmed.starts_with("http://") && !trimmed.starts_with("https://"))
-        || HttpDirectory::new(trimmed, "").is_err()
+    let candidate = if trimmed.is_empty() {
+        BUILTIN_SERVER_URL
+    } else {
+        trimmed
+    };
+    if (!candidate.starts_with("http://") && !candidate.starts_with("https://"))
+        || HttpDirectory::new(candidate, "").is_err()
     {
         return Err(
-            "服务器地址格式无效：请填写 http:// 或 https:// 开头的完整地址（例如 http://107.172.127.175:8710）"
+            "服务器地址格式无效：请填写 http:// 或 https:// 开头的完整地址（例如 https://desktop.homedns.net）"
                 .to_owned(),
         );
     }
-    Ok(trimmed.to_owned())
+    Ok(candidate.to_owned())
 }
 
 fn validate_username_input(raw: &str) -> Result<String, String> {
@@ -529,11 +535,12 @@ impl AccountHost {
             let existing_settings = SettingsStore::open(&data_dir)
                 .and_then(|s| s.load())
                 .unwrap_or_default();
-            let effective_reg_code = if registration_code.trim().is_empty() {
-                existing_settings.registration_code.clone()
+            let raw_reg = if registration_code.trim().is_empty() {
+                existing_settings.registration_code.as_str()
             } else {
-                registration_code.trim().to_owned()
+                registration_code.trim()
             };
+            let effective_reg_code = effective_registration_code(&url, raw_reg);
 
             if let Err(err) = save_network(&data_dir, &url, &effective_reg_code) {
                 state.update(|s| {

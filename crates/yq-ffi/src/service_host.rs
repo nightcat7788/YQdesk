@@ -24,7 +24,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use yq_core::auth::{RateLimitConfig, RateLimiterState};
-use yq_core::settings::{AuthStateFile, SettingsStore};
+use yq_core::settings::AuthStateFile;
 
 use crate::auth_store::{
     FfiAuthState, generate_temp_code, has_fixed_password, list_trusted_devices,
@@ -878,9 +878,7 @@ pub async fn run_headless_service_agent_async(
     let node_key = load_or_create_machine_node_key(&private_dir)?;
     let endpoint_id = node_key.key.public();
 
-    let settings = SettingsStore::open(&private_dir)
-        .and_then(|s| s.load())
-        .unwrap_or_default();
+    let settings = crate::auth_store::load_or_seed_builtin_settings(&private_dir);
     let initial_ctrl = crate::service_ipc::read_owner_control(&root_dir);
     let initial_allow = initial_ctrl
         .as_ref()

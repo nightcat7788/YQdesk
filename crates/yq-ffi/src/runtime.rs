@@ -10,7 +10,7 @@ use serde::Deserialize;
 use yq_core::auth::{RateLimitConfig, RateLimiterState};
 use yq_core::gamepad::{GamepadSnapshot, MAX_GAMEPADS};
 use yq_core::protocol::{ColorMode, QualityTier};
-use yq_core::settings::{AuthStateFile, SettingsStore, parse_share_text};
+use yq_core::settings::{AuthStateFile, parse_share_text};
 
 use crate::account_host::{AccountHost, sync_account_state_from_disk};
 use crate::auth_store::{
@@ -100,9 +100,7 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
     let node_key = load_or_create_node_key(&data_dir)?;
     let endpoint_id = node_key.key.public();
 
-    let settings = SettingsStore::open(&data_dir)
-        .and_then(|s| s.load())
-        .unwrap_or_default();
+    let settings = crate::auth_store::load_or_seed_builtin_settings(&data_dir);
     let security = load_security(&data_dir);
     let trusted_list = list_trusted_devices(&data_dir);
     let recent_list = recent_device_snapshots(&settings);

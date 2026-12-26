@@ -1,5 +1,8 @@
 import 'dart:convert';
 
+/// Built-in official HTTPS directory & WebCodecs remote portal endpoint.
+const String kYqBuiltinServerUrl = 'https://desktop.homedns.net';
+
 enum YqNetworkStatusKind { none, info, ok, error }
 
 enum YqSessionPhase { idle, connecting, connected, reconnecting, error }
