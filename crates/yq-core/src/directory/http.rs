@@ -22,11 +22,12 @@ use serde::de::DeserializeOwned;
 use super::proto::{
     ACCOUNT_TOKEN_HEADER, AccountAuthReply, AccountBindDeviceRequest, AccountDeviceMetaRequest,
     AccountLoginRequest, AccountRegisterRequest, ChallengeReply, ChallengeRequest,
-    CreateShareReply, CreateShareRequest, DeviceRow, DevicesReply, LookupReply, PublishRequest,
-    REGISTRATION_CODE_HEADER, RegisterReply, RegisterRequest, RelayReply, RevokeShareRequest,
-    SignedHeaders, sign_headers,
+    CreateShareReply, CreateShareRequest, DeviceRow, DevicesReply, GnbAccountRequest,
+    GnbRoomRequest, LookupReply, PublishRequest, REGISTRATION_CODE_HEADER, RegisterReply,
+    RegisterRequest, RelayReply, RevokeShareRequest, SignedHeaders, sign_headers,
 };
 use super::{API_PREFIX, Directory, DirectoryError};
+use crate::gnb::GnbMeshLease;
 
 /// Every request times out after ten seconds; the heartbeat retries.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -659,6 +660,36 @@ impl Directory for HttpDirectory {
             let body = serde_json::to_vec(&req).map_err(|e| DirectoryError::Http(e.to_string()))?;
             self.send_signed(&secret, "POST", &path, body).await?;
             Ok(())
+        })
+    }
+
+    fn gnb_account(
+        &self,
+        token: &str,
+        req: &GnbAccountRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<GnbMeshLease, DirectoryError>> + Send + '_>> {
+        let token = token.trim().to_string();
+        let req = req.clone();
+        Box::pin(async move {
+            let path = format!("{API_PREFIX}/gnb/account");
+            let bearer = format!("Bearer {token}");
+            self.post_json_headers(
+                &path,
+                &req,
+                &[(ACCOUNT_TOKEN_HEADER, &token), ("Authorization", &bearer)],
+            )
+            .await
+        })
+    }
+
+    fn gnb_room(
+        &self,
+        req: &GnbRoomRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<GnbMeshLease, DirectoryError>> + Send + '_>> {
+        let req = req.clone();
+        Box::pin(async move {
+            let path = format!("{API_PREFIX}/gnb/room");
+            self.post_json_headers(&path, &req, &[]).await
         })
     }
 }

@@ -56,6 +56,10 @@ pub fn mark_service_stopped(root_dir: &Path) {
     status.running = false;
     status.being_controlled = false;
     status.active_desktop.clear();
+    if let Some(ref mut gnb) = status.gnb {
+        gnb.running = false;
+        gnb.pid = 0;
+    }
     status.updated_unix_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -283,6 +287,8 @@ pub fn run_supervisor_loop(
     };
 
     let mut current: Option<AgentChild> = None;
+    let mut gnb_runner =
+        crate::gnb_runner::GnbServiceRunner::new(exe_path.to_path_buf(), root_dir.to_path_buf());
     let wait_handles = [stop_event, wake_event];
 
     loop {
@@ -290,6 +296,9 @@ pub fn run_supervisor_loop(
         if unsafe { WaitForSingleObject(stop_event, 0) } == WAIT_OBJECT_0 {
             break;
         }
+
+        // Reconcile zero-UAC OpenGNB virtual overlay in Session 0 (`<= 500ms` IPC poll, `2.5s` gnb_ctl sample).
+        gnb_runner.tick();
 
         let active_session = unsafe { WTSGetActiveConsoleSessionId() };
 
@@ -346,6 +355,7 @@ pub fn run_supervisor_loop(
         let _ = unsafe { ResetEvent(wake_event) };
     }
 
+    gnb_runner.stop_and_clear();
     if let Some(child) = current.take() {
         child.stop_and_close();
     }
@@ -423,6 +433,7 @@ mod tests {
             network_status_kind: "success".to_owned(),
             account_username: String::new(),
             account_bound: false,
+            gnb: None,
             updated_unix_ms: 100,
         };
         write_service_status(dir.path(), &initial).unwrap();

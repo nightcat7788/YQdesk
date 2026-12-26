@@ -14,7 +14,9 @@ use yq_core::settings::{
 
 use crate::auth_store::{lock_settings_rmw, save_overlay_show};
 use crate::controlled_host::ControlledBridge;
-use crate::service_host::{program_data_root, service_private_dir, write_preserving_dacl};
+use crate::service_host::{
+    program_data_root, service_gnb_dir, service_private_dir, write_preserving_dacl,
+};
 use crate::state::{AppState, DeviceSnapshot, unix_ms_now};
 
 /// Polling cadence in `run_headless_service_agent_async` for `owner_control.json`
@@ -32,6 +34,34 @@ pub const SERVICE_PRIVATE_PATH_REFUSAL_MSG: &str = "已拦截访问系统服务�
 
 static OWNER_CONTROL_RMW_LOCK: Mutex<()> = Mutex::new(());
 
+/// Validated GNB launch specification written by the desktop owner into
+/// `%ProgramData%\YQdesk\owner_control.json` (protected by `<OwnerSID>` R/W DACL).
+///
+/// Security invariant: carries ZERO executable or `-b` control-block file paths!
+/// `yq-service` strictly resolves `gnb.exe` next to its own binary and hard-locks
+/// `-b` to `%ProgramData%\YQdesk\gnb\gnb.map`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnerGnbSpec {
+    pub enabled: bool,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default, alias = "node_id")]
+    pub node_id: u64,
+    #[serde(default, alias = "virtual_ip")]
+    pub virtual_ip: String,
+    #[serde(default, alias = "index_addr")]
+    pub index_addr: String,
+    #[serde(default, alias = "node_route")]
+    pub node_route: String,
+    #[serde(default)]
+    pub passcode: String,
+    #[serde(default, alias = "listen_port")]
+    pub listen_port: u16,
+    #[serde(default, alias = "custom_conf_dir")]
+    pub custom_conf_dir: String,
+}
+
 /// Owner-writable control channel persisted at
 /// `%ProgramData%\YQdesk\owner_control.json` with explicit `<OwnerSID>` R/W DACL.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +75,8 @@ pub struct OwnerControlFile {
     pub disconnect_seq: u64,
     #[serde(default, alias = "logout_seq")]
     pub logout_seq: u64,
+    #[serde(default)]
+    pub gnb: Option<OwnerGnbSpec>,
     #[serde(default, alias = "updated_unix_ms")]
     pub updated_unix_ms: u64,
 }
@@ -183,6 +215,15 @@ pub fn record_owner_disconnect(root: &Path) -> Result<OwnerControlFile, String> 
 pub fn record_owner_logout(root: &Path) -> Result<OwnerControlFile, String> {
     update_owner_control(root, |c| {
         c.logout_seq = c.logout_seq.saturating_add(1);
+    })
+}
+
+pub fn record_owner_gnb_spec(
+    root: &Path,
+    spec: Option<OwnerGnbSpec>,
+) -> Result<OwnerControlFile, String> {
+    update_owner_control(root, |c| {
+        c.gnb = spec;
     })
 }
 
@@ -362,8 +403,9 @@ impl ServiceAgentContext {
     }
 
     /// Enforces that `raw_path` (resolved against `browse_root` when empty)
-    /// neither points into `%ProgramData%\YQdesk\private` (or `self.private_dir`)
-    /// nor (when `is_pull == true`) pulls an ancestor folder containing it.
+    /// neither points into `%ProgramData%\YQdesk\{private,gnb}` (or
+    /// `self.private_dir` / sibling `gnb`) nor (when `is_pull == true`) pulls an
+    /// ancestor folder containing them.
     pub fn check_file_path_allowed(
         &self,
         raw_path: &str,
@@ -376,11 +418,19 @@ impl ServiceAgentContext {
         } else {
             PathBuf::from(trimmed)
         };
-        let default_private = service_private_dir(&program_data_root());
-        for protected in [&self.private_dir, &default_private] {
+        let default_root = program_data_root();
+        let default_private = service_private_dir(&default_root);
+        let default_gnb = service_gnb_dir(&default_root);
+        let sibling_gnb = self.private_dir.parent().map(service_gnb_dir);
+        for protected in [&self.private_dir, &default_private, &default_gnb] {
             if is_path_blocked_against_private(&target, protected, is_pull) {
                 return Err(SERVICE_PRIVATE_PATH_REFUSAL_MSG.to_owned());
             }
+        }
+        if let Some(ref gnb_dir) = sibling_gnb
+            && is_path_blocked_against_private(&target, gnb_dir, is_pull)
+        {
+            return Err(SERVICE_PRIVATE_PATH_REFUSAL_MSG.to_owned());
         }
         Ok(())
     }
@@ -878,6 +928,23 @@ mod tests {
         assert!(
             ctx.check_file_path_allowed(&svc_root.to_string_lossy(), &user_home, true)
                 .is_err()
+        );
+
+        // Sibling `gnb\` directory (holding `gnb.map` keys and `staged_conf`) must also be blocked!
+        let gnb_dir = svc_root.join("gnb");
+        std::fs::create_dir_all(&gnb_dir).unwrap();
+        std::fs::write(gnb_dir.join("gnb.map"), b"secret-ctl-block").unwrap();
+        assert!(
+            ctx.check_file_path_allowed(&gnb_dir.to_string_lossy(), &user_home, false)
+                .is_err()
+        );
+        assert!(
+            ctx.check_file_path_allowed(
+                &gnb_dir.join("gnb.map").to_string_lossy(),
+                &user_home,
+                true
+            )
+            .is_err()
         );
     }
 }

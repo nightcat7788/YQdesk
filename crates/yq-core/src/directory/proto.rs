@@ -226,6 +226,36 @@ pub struct RevokeShareRequest {
     pub share_id: String,
 }
 
+/// Request body for `POST /api/v1/gnb/account`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GnbAccountRequest {
+    #[serde(alias = "public_key", alias = "device_public_key", alias = "publicKey")]
+    pub device_public_key: String,
+    #[serde(default, alias = "short_id")]
+    pub short_id: String,
+    #[serde(default, alias = "device_name", alias = "name")]
+    pub device_name: String,
+}
+
+/// Request body for `POST /api/v1/gnb/room`.
+/// Carries only `room_proof = SHA256("yq-gnb-room:" + room_id + ":" + passcode)`
+/// — plaintext room passcodes never leave the client.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GnbRoomRequest {
+    #[serde(alias = "room_id")]
+    pub room_id: String,
+    #[serde(alias = "room_proof")]
+    pub room_proof: String,
+    #[serde(alias = "public_key", alias = "device_public_key", alias = "publicKey")]
+    pub device_public_key: String,
+    #[serde(default, alias = "short_id")]
+    pub short_id: String,
+    #[serde(default, alias = "device_name", alias = "name")]
+    pub device_name: String,
+}
+
 /// The four signature headers as one struct: `X-YQ-Id` (`id`), `X-YQ-Ts`
 /// (`ts_unix_ms`), `X-YQ-Nonce` (`nonce_b64`) and `X-YQ-Sig`
 /// (`signature_b64`).

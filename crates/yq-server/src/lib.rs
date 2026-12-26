@@ -8,6 +8,7 @@ mod account_api;
 pub mod api;
 pub mod auth;
 pub mod db;
+mod gnb_api;
 pub mod relay;
 pub mod share_api;
 pub mod web_portal;

@@ -20,6 +20,8 @@ mod doctor_host;
 mod file_host;
 mod folder_stage;
 mod gamepad_host;
+mod gnb_dial;
+pub mod gnb_host;
 mod input_sink;
 mod port_forward_host;
 mod presence_host;
@@ -39,21 +41,25 @@ mod wol_host;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+pub use gnb_host::build_validated_gnb_cli_args;
 pub use service_host::{
     OwnerCodeFile, SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_NAME, STATUS_FRESHNESS_MS,
-    ScmQueryResult, ServiceStatusFile, build_service_action_args_with_owner, is_status_fresh,
-    owner_code_path, program_data_root, query_scm_service_status, quote_windows_arg,
-    read_owner_code, read_service_status, run_headless_service_agent,
-    run_headless_service_agent_async, service_private_dir, service_status_path, write_owner_code,
-    write_preserving_dacl, write_service_status,
+    ScmQueryResult, ServiceGnbStatus, ServiceStatusFile, build_service_action_args_with_owner,
+    is_status_fresh, owner_code_path, program_data_root, query_scm_service_status,
+    quote_windows_arg, read_owner_code, read_service_gnb_status, read_service_status,
+    run_headless_service_agent, run_headless_service_agent_async, service_gnb_dir,
+    service_gnb_status_path, service_private_dir, service_status_path, write_owner_code,
+    write_preserving_dacl, write_service_gnb_status, write_service_status,
 };
 pub use service_ipc::{
     OWNER_CONTROL_POLL_INTERVAL, OwnerControlActions, OwnerControlFile, OwnerControlTracker,
-    SERVICE_LOCKED_REFUSAL_MSG, SERVICE_PRIVATE_PATH_REFUSAL_MSG, current_process_user_sid,
-    ensure_not_reparse_point, ensure_tree_no_reparse_points, owner_control_path,
-    read_owner_control, record_owner_allow_remote, record_owner_disconnect, record_owner_logout,
-    record_owner_overlay_show, update_owner_control, write_owner_control,
+    OwnerGnbSpec, SERVICE_LOCKED_REFUSAL_MSG, SERVICE_PRIVATE_PATH_REFUSAL_MSG,
+    current_process_user_sid, ensure_not_reparse_point, ensure_tree_no_reparse_points,
+    owner_control_path, read_owner_control, record_owner_allow_remote, record_owner_disconnect,
+    record_owner_gnb_spec, record_owner_logout, record_owner_overlay_show, update_owner_control,
+    write_owner_control,
 };
+pub use state::{GnbPeerSnapshot, GnbSnapshot};
 pub use video_surface::{YqDxgiSurface, YqFrameReadyCallback};
 
 use crate::state::DispatchResponse;

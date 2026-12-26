@@ -1,6 +1,7 @@
 /target/
 /dist/
 /.agents/
+/vendor/gnb-win64/
 *.pdb
 /app_flutter/.dart_tool/
 /app_flutter/build/

@@ -14,6 +14,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod acl;
+mod gnb_runner;
 mod scm;
 mod supervisor;
 

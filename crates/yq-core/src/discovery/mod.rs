@@ -25,7 +25,7 @@ use mdns_sd::{ResolvedService, ScopedIp, ServiceDaemon, ServiceEvent, ServiceInf
 
 pub use beacon::{
     BEACON_PORT, BeaconIdentity, bind_beacon_responder, build_probe_targets, probe_lan,
-    probe_targets,
+    probe_targets, probe_unicast_addrs, probe_unicast_addrs_filtered,
 };
 
 /// The service type both sides agree on: the controlled machine announces it,

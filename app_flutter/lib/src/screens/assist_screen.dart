@@ -1312,6 +1312,17 @@ class _AssistScreenState extends State<AssistScreen> {
                                       border: p.okBorder,
                                       fg: p.okFg,
                                     ),
+                                    if (item.gnbIp.isNotEmpty)
+                                      Tooltip(
+                                        message:
+                                            'OpenGNB 虚拟专网直连：${item.gnbIp}',
+                                        child: _buildLanBadge(
+                                          label: 'GNB 直连',
+                                          bg: p.okBg,
+                                          border: p.okBorder,
+                                          fg: p.okFg,
+                                        ),
+                                      ),
                                     if (item.accountBound)
                                       _buildLanBadge(
                                         label: '同账号',

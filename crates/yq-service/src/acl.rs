@@ -16,9 +16,10 @@
 use std::path::Path;
 
 use yq_ffi::{
-    OwnerCodeFile, OwnerControlFile, ServiceStatusFile, ensure_not_reparse_point,
-    ensure_tree_no_reparse_points, owner_code_path, owner_control_path, service_private_dir,
-    service_status_path, write_owner_code, write_owner_control, write_service_status,
+    OwnerCodeFile, OwnerControlFile, ServiceGnbStatus, ServiceStatusFile, ensure_not_reparse_point,
+    ensure_tree_no_reparse_points, owner_code_path, owner_control_path, service_gnb_dir,
+    service_gnb_status_path, service_private_dir, service_status_path, write_owner_code,
+    write_owner_control, write_service_gnb_status, write_service_status,
 };
 
 /// Only `SYSTEM` (`SY`) and built-in `Administrators` (`BA`), protected with
@@ -251,6 +252,12 @@ pub fn setup_program_data_layout(
     ensure_tree_no_reparse_points(root)?;
     apply_sddl_to_path(&private_dir, PRIVATE_DIR_SDDL)?;
 
+    let gnb_dir = service_gnb_dir(root);
+    std::fs::create_dir_all(&gnb_dir)
+        .map_err(|e| format!("无法创建 {}：{e}", gnb_dir.display()))?;
+    ensure_tree_no_reparse_points(root)?;
+    apply_sddl_to_path(&gnb_dir, PRIVATE_DIR_SDDL)?;
+
     let status_file = service_status_path(root);
     ensure_not_reparse_point(&status_file)?;
     if !status_file.exists() {
@@ -258,6 +265,14 @@ pub fn setup_program_data_layout(
     }
     ensure_not_reparse_point(&status_file)?;
     apply_sddl_to_path(&status_file, STATUS_FILE_SDDL)?;
+
+    let gnb_status_file = service_gnb_status_path(root);
+    ensure_not_reparse_point(&gnb_status_file)?;
+    if !gnb_status_file.exists() {
+        write_service_gnb_status(root, &ServiceGnbStatus::default())?;
+    }
+    ensure_not_reparse_point(&gnb_status_file)?;
+    apply_sddl_to_path(&gnb_status_file, STATUS_FILE_SDDL)?;
 
     let owner_file = owner_code_path(root);
     ensure_not_reparse_point(&owner_file)?;

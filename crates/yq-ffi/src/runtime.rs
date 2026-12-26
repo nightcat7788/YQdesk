@@ -25,6 +25,7 @@ use crate::controlled_host::{
 use crate::controller_host::ControllerHost;
 use crate::doctor_host::DoctorHost;
 use crate::file_host::{self, FileHostCmd};
+use crate::gnb_host::GnbHost;
 use crate::port_forward_host;
 use crate::presence_host::LanDiscoveryCache;
 use crate::preset_host;
@@ -56,6 +57,7 @@ struct FfiRuntime {
     account: AccountHost,
     share: ShareHost,
     doctor: DoctorHost,
+    gnb: GnbHost,
 }
 
 static GLOBAL_RUNTIME: Mutex<Option<Arc<FfiRuntime>>> = Mutex::new(None);
@@ -237,6 +239,15 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
         node_key.key.clone(),
         Arc::clone(&state),
     );
+    let gnb = GnbHost::new(
+        rt_handle.clone(),
+        data_dir.clone(),
+        node_key.key.clone(),
+        Arc::clone(&state),
+        Arc::clone(&controlling_short_id),
+        Arc::clone(&lan_cache),
+        Arc::clone(&service),
+    );
     let controller = ControllerHost::new(
         rt_handle,
         data_dir.clone(),
@@ -258,6 +269,7 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
         account,
         share,
         doctor,
+        gnb,
     }));
     Ok(())
 }
@@ -271,6 +283,7 @@ pub fn shutdown() {
         return;
     };
     rt_arc.share.revoke_if_active();
+    rt_arc.gnb.shutdown();
     rt_arc.service.shutdown();
     rt_arc.controller.disconnect();
     rt_arc.controlled.request_disconnect();
@@ -651,6 +664,26 @@ enum Command {
     AiSkillInstall,
     #[serde(alias = "aiSkillRefresh")]
     AiSkillRefresh,
+    #[serde(alias = "gnbSaveAndToggle")]
+    GnbSaveAndToggle {
+        enabled: bool,
+        #[serde(default = "default_gnb_mode")]
+        mode: String,
+        #[serde(rename = "roomId", alias = "room_id", default)]
+        room_id: String,
+        #[serde(default)]
+        passcode: String,
+        #[serde(rename = "customConfDir", alias = "custom_conf_dir", default)]
+        custom_conf_dir: String,
+        #[serde(rename = "indexAddr", alias = "index_addr", default)]
+        index_addr: String,
+    },
+    #[serde(alias = "gnbRefresh")]
+    GnbRefresh,
+}
+
+fn default_gnb_mode() -> String {
+    "account".to_owned()
 }
 
 fn default_share_ttl_secs() -> u32 {
@@ -1401,6 +1434,28 @@ pub fn dispatch_json(cmd_str: &str) -> String {
                 Err(err) => DispatchResponse::err(err).to_json(),
             }
         }
+        Command::GnbSaveAndToggle {
+            enabled,
+            mode,
+            room_id,
+            passcode,
+            custom_conf_dir,
+            index_addr,
+        } => match rt.gnb.save_and_toggle(
+            enabled,
+            &mode,
+            &room_id,
+            &passcode,
+            &custom_conf_dir,
+            &index_addr,
+        ) {
+            Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::GnbRefresh => match rt.gnb.refresh() {
+            Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
     }
 }
 
@@ -1515,5 +1570,124 @@ mod tests {
             parse_command_json(r#"{"op":"ai_skill_refresh"}"#),
             Ok(Command::AiSkillRefresh)
         ));
+    }
+
+    #[test]
+    fn gnb_commands_and_snapshot_json_match_flutter_contract_verbatim() {
+        let parsed = parse_command_json(
+            r#"{"op":"gnb_save_and_toggle","enabled":false,"mode":"room","roomId":"team-42","passcode":"secret123","customConfDir":"","indexAddr":"107.172.127.175/9001"}"#,
+        )
+        .expect("parse gnb_save_and_toggle");
+        match parsed {
+            Command::GnbSaveAndToggle {
+                enabled,
+                mode,
+                room_id,
+                passcode,
+                custom_conf_dir,
+                index_addr,
+            } => {
+                assert!(!enabled);
+                assert_eq!(mode, "room");
+                assert_eq!(room_id, "team-42");
+                assert_eq!(passcode, "secret123");
+                assert!(custom_conf_dir.is_empty());
+                assert_eq!(index_addr, "107.172.127.175/9001");
+            }
+            _ => panic!("wrong command variant"),
+        }
+        assert!(matches!(
+            parse_command_json(r#"{"op":"gnb_refresh"}"#),
+            Ok(Command::GnbRefresh)
+        ));
+
+        let mut snap = AppStateSnapshot::default();
+        snap.gnb.enabled = true;
+        snap.gnb.running = true;
+        snap.gnb.passcode_set = true;
+        snap.gnb.local_node_id = 1001;
+        snap.gnb.virtual_ip = "10.199.0.1".to_owned();
+        snap.gnb.direct_peer_count = 1;
+        snap.gnb.peers.push(crate::state::GnbPeerSnapshot {
+            node_id: 1002,
+            label: "YQ-AMD".to_owned(),
+            virtual_ip: "10.199.0.2".to_owned(),
+            direct: true,
+            latency_ms: 8,
+            rx_bytes: 1024,
+            tx_bytes: 2048,
+        });
+        snap.devices.push(crate::state::DeviceSnapshot {
+            id: "123456789".to_owned(),
+            name: "YQ-AMD".to_owned(),
+            alias: String::new(),
+            hostname: "YQ-AMD".to_owned(),
+            platform: "windows".to_owned(),
+            online: true,
+            controlled: false,
+            is_self: false,
+            account_bound: true,
+            last_seen_unix_ms: 1000,
+            mac: String::new(),
+            broadcast: String::new(),
+            is_lan: true,
+            lan_addr: "10.199.0.2:54321".to_owned(),
+            lan_target: "lan:abc".to_owned(),
+            tags: Vec::new(),
+            health_summary: String::new(),
+            gnb_ip: "10.199.0.2".to_owned(),
+        });
+        snap.lan_devices.push(crate::state::LanDeviceSnapshot {
+            id: "lan:abc".to_owned(),
+            endpoint_id: "pk".to_owned(),
+            short_id: "123456789".to_owned(),
+            name: "YQ-AMD".to_owned(),
+            platform: "windows".to_owned(),
+            lan_addr: "10.199.0.2:54321".to_owned(),
+            ip: "10.199.0.2".to_owned(),
+            account_bound: true,
+            last_seen_unix_ms: 1000,
+            gnb_ip: "10.199.0.2".to_owned(),
+        });
+
+        let json_val = serde_json::to_value(&snap).expect("serialize AppStateSnapshot");
+        let gnb = &json_val["gnb"];
+        assert_eq!(gnb["supported"], serde_json::json!(cfg!(windows)));
+        assert_eq!(gnb["binaryFound"], serde_json::json!(false));
+        assert_eq!(gnb["wintunFound"], serde_json::json!(false));
+        assert_eq!(gnb["enabled"], serde_json::json!(true));
+        assert_eq!(gnb["running"], serde_json::json!(true));
+        assert_eq!(gnb["busy"], serde_json::json!(false));
+        assert_eq!(gnb["serviceManaged"], serde_json::json!(false));
+        assert_eq!(gnb["mode"], serde_json::json!("account"));
+        assert_eq!(gnb["roomId"], serde_json::json!(""));
+        assert_eq!(gnb["passcodeSet"], serde_json::json!(true));
+        assert!(
+            gnb.get("passcode").is_none(),
+            "plaintext passcode must never be serialized into AppStateSnapshot"
+        );
+        assert_eq!(gnb["customConfDir"], serde_json::json!(""));
+        assert_eq!(gnb["indexAddr"], serde_json::json!("107.172.127.175/9001"));
+        assert_eq!(gnb["localNodeId"], serde_json::json!(1001));
+        assert_eq!(gnb["virtualIp"], serde_json::json!("10.199.0.1"));
+        assert_eq!(gnb["directPeerCount"], serde_json::json!(1));
+        assert_eq!(gnb["peers"][0]["nodeId"], serde_json::json!(1002));
+        assert_eq!(gnb["peers"][0]["label"], serde_json::json!("YQ-AMD"));
+        assert_eq!(
+            gnb["peers"][0]["virtualIp"],
+            serde_json::json!("10.199.0.2")
+        );
+        assert_eq!(gnb["peers"][0]["direct"], serde_json::json!(true));
+        assert_eq!(gnb["peers"][0]["latencyMs"], serde_json::json!(8));
+        assert_eq!(gnb["peers"][0]["rxBytes"], serde_json::json!(1024));
+        assert_eq!(gnb["peers"][0]["txBytes"], serde_json::json!(2048));
+        assert_eq!(
+            json_val["devices"][0]["gnbIp"],
+            serde_json::json!("10.199.0.2")
+        );
+        assert_eq!(
+            json_val["lanDevices"][0]["gnbIp"],
+            serde_json::json!("10.199.0.2")
+        );
     }
 }

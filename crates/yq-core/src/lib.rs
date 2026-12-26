@@ -10,6 +10,7 @@ pub mod discovery;
 pub mod doctor;
 pub mod file;
 pub mod gamepad;
+pub mod gnb;
 pub mod input;
 pub mod media;
 pub mod overlay;

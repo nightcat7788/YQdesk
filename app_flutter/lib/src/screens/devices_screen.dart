@@ -298,6 +298,19 @@ class _DevicesScreenState extends State<DevicesScreen> {
     }
     final activeTag = _selectedTag;
 
+    String resolveDeviceGnbIp(YqDeviceItem d) {
+      if (d.gnbIp.trim().isNotEmpty) return d.gnbIp.trim();
+      for (final lan in state.lanDevices) {
+        if (lan.gnbIp.trim().isEmpty) continue;
+        if (lan.id == d.id ||
+            (d.lanTarget.isNotEmpty && lan.id == d.lanTarget) ||
+            (lan.shortId.isNotEmpty && lan.shortId == d.id)) {
+          return lan.gnbIp.trim();
+        }
+      }
+      return '';
+    }
+
     final filtered = visibleDevices
         .where((d) {
           if (_filter == _DeviceFilter.online && !d.online) return false;
@@ -307,11 +320,13 @@ class _DevicesScreenState extends State<DevicesScreen> {
           if (activeTag != null && !d.tags.contains(activeTag)) return false;
           if (_query.isEmpty) return true;
           final q = _query.toLowerCase();
+          final gnbIp = resolveDeviceGnbIp(d).toLowerCase();
           return d.name.toLowerCase().contains(q) ||
               d.alias.toLowerCase().contains(q) ||
               d.hostname.toLowerCase().contains(q) ||
               d.id.toLowerCase().contains(q) ||
               d.lanAddr.toLowerCase().contains(q) ||
+              gnbIp.contains(q) ||
               d.platform.toLowerCase().contains(q) ||
               d.tags.any((t) => t.toLowerCase().contains(q));
         })
@@ -638,6 +653,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
                                 width: cardW,
                                 child: _DeviceWallCard(
                                   device: device,
+                                  gnbIp: resolveDeviceGnbIp(device),
                                   isSelf: isSelfDevice(device),
                                   localDeviceHealth: state.deviceHealth,
                                   isGrid: true,
@@ -698,6 +714,7 @@ class _DevicesScreenState extends State<DevicesScreen> {
                             padding: const EdgeInsets.only(bottom: 12),
                             child: _DeviceWallCard(
                               device: device,
+                              gnbIp: resolveDeviceGnbIp(device),
                               isSelf: isSelfDevice(device),
                               localDeviceHealth: state.deviceHealth,
                               isGrid: false,
@@ -1177,6 +1194,7 @@ enum _DeviceCardMenuAction {
 class _DeviceWallCard extends StatelessWidget {
   const _DeviceWallCard({
     required this.device,
+    this.gnbIp = '',
     this.isSelf = false,
     this.localDeviceHealth = '',
     required this.isGrid,
@@ -1195,6 +1213,7 @@ class _DeviceWallCard extends StatelessWidget {
   });
 
   final YqDeviceItem device;
+  final String gnbIp;
   final bool isSelf;
   final String localDeviceHealth;
   final bool isGrid;
@@ -1469,6 +1488,18 @@ class _DeviceWallCard extends StatelessWidget {
                       bg: p.okBg,
                       border: p.okBorder,
                       fg: p.okFg,
+                    ),
+                  if ((gnbIp.isNotEmpty ? gnbIp : device.gnbIp).isNotEmpty)
+                    Tooltip(
+                      message:
+                          'OpenGNB 虚拟专网直连：${gnbIp.isNotEmpty ? gnbIp : device.gnbIp}',
+                      child: _StatusChip(
+                        key: Key('device_gnb_badge_${device.id}'),
+                        label: 'GNB 直连',
+                        bg: p.okBg,
+                        border: p.okBorder,
+                        fg: p.okFg,
+                      ),
                     ),
                   if (device.controlled)
                     _StatusChip(

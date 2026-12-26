@@ -31,6 +31,7 @@ use crate::auth::{
     parse_signed_headers, resolve_optional_account,
 };
 use crate::db::Db;
+use crate::gnb_api;
 use crate::relay::{RelayAdmission, RelayHandle, RelayOpts, spawn_relay_with_context};
 use crate::share_api::{self, ShareRegistry};
 use crate::web_portal::{self, WebPortalRegistry};
@@ -54,6 +55,10 @@ pub const WRONG_CODE_WINDOW: Duration = Duration::from_secs(600);
 pub const LOOKUP_MAX_PER_WINDOW: u32 = 60;
 /// Sliding/fixed window duration for `/lookup` enumeration throttling.
 pub const LOOKUP_WINDOW: Duration = Duration::from_secs(60);
+/// Maximum `/api/v1/gnb/room` lease requests per normalized source (IPv4 `/32`, IPv6 `/64`) per minute.
+pub const GNB_ROOM_MAX_PER_WINDOW: u32 = 60;
+/// Rate-limiting window for `/api/v1/gnb/room`.
+pub const GNB_ROOM_WINDOW: Duration = Duration::from_secs(60);
 /// Largest request body accepted on any route.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
 /// Maximum number of outstanding challenges kept in memory at once.
@@ -77,6 +82,7 @@ pub struct ApiState {
     pub(crate) challenges: Arc<Mutex<HashMap<String, Challenge>>>,
     pub(crate) wrong_codes: Arc<WrongCodeLimiter>,
     pub(crate) lookup_limiter: Arc<SourceRateLimiter>,
+    pub(crate) gnb_room_limiter: Arc<SourceRateLimiter>,
     pub(crate) shares: Arc<ShareRegistry>,
     pub(crate) web_portal: Arc<WebPortalRegistry>,
     pub(crate) relay_admission: RelayAdmission,
@@ -88,6 +94,9 @@ pub struct ApiState {
     pub(crate) dummy_password_hash: Arc<str>,
     /// Bounds concurrent Argon2id verifications across the server.
     pub(crate) argon2_permits: Arc<tokio::sync::Semaphore>,
+    /// Configured operator public host (`--public-host`), used to advertise
+    /// `<public_host>/9001` as the default GNB Public Index when present.
+    pub(crate) public_host: Option<String>,
     /// The relay address handed out as-is; `Some` when a public host is
     /// configured.
     pub(crate) relay_url: Option<String>,
@@ -161,6 +170,7 @@ impl RunningServer {
 pub async fn run_api(opts: ServerOpts) -> Result<(RunningServer, Option<String>), ServerError> {
     let db = Arc::new(Db::open(&opts.db_path)?);
     let relay_admission = RelayAdmission::new();
+    let public_host = opts.relay.as_ref().and_then(|r| r.public_host.clone());
     // The relay spawns before the HTTP API binds: a relay bind/TLS failure
     // fails `run_api` before the API serves a single request.
     let relay_handle = match opts.relay {
@@ -208,12 +218,17 @@ pub async fn run_api(opts: ServerOpts) -> Result<(RunningServer, Option<String>)
         challenges: Arc::new(Mutex::new(HashMap::new())),
         wrong_codes: Arc::new(WrongCodeLimiter::new()),
         lookup_limiter: Arc::new(SourceRateLimiter::new(LOOKUP_MAX_PER_WINDOW, LOOKUP_WINDOW)),
+        gnb_room_limiter: Arc::new(SourceRateLimiter::new(
+            GNB_ROOM_MAX_PER_WINDOW,
+            GNB_ROOM_WINDOW,
+        )),
         shares: Arc::new(ShareRegistry::new()),
         web_portal: Arc::new(WebPortalRegistry::new()),
         relay_admission,
         registration_hash: Arc::from(registration_hash),
         dummy_password_hash: Arc::from(dummy_password_hash),
         argon2_permits: Arc::new(tokio::sync::Semaphore::new(auth::MAX_CONCURRENT_ARGON2)),
+        public_host,
         relay_url,
         relay_port,
         trust_proxy: opts.trust_proxy,
@@ -292,6 +307,11 @@ pub async fn run_api(opts: ServerOpts) -> Result<(RunningServer, Option<String>)
             &format!("{API_PREFIX}/account/devices/{{short_id}}/meta"),
             post(account_api::account_device_meta),
         )
+        .route(
+            &format!("{API_PREFIX}/gnb/account"),
+            post(gnb_api::gnb_account),
+        )
+        .route(&format!("{API_PREFIX}/gnb/room"), post(gnb_api::gnb_room))
         .route("/health", get(health))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(opts.http_bind)

@@ -19,15 +19,13 @@ use yq_core::protocol::{
     Capabilities, Codec, ColorMode, ControlMessage, DisplayEntry, FEATURE_AUDIO,
     FEATURE_FILE_TRANSFER, FEATURE_GAMEPAD, FEATURE_HIGH_FPS, FEATURE_PORT_FORWARD,
     FEATURE_PRIVACY_MODE, FEATURE_QUALITY_TIER, FEATURE_TERMINAL, FEATURE_TRUE_COLOR_444,
-    FEATURE_VIRTUAL_DISPLAY, FEATURE_WOL_RELAY, QualityTier, VirtualDisplayMode, our_features,
-    permission,
+    FEATURE_VIRTUAL_DISPLAY, FEATURE_WOL_RELAY, QualityTier, VirtualDisplayMode, permission,
 };
 use yq_core::settings::{SettingsStore, parse_share_text};
 use yq_core::ticket::Ticket;
 use yq_core::transport::PathKind;
 use yq_core::transport::controller::{
-    ConnectError, ControllerSession, PasswordInput, SessionEvent, connect_controller_addr,
-    connect_controller_report, supervise_sessions,
+    ConnectError, ControllerSession, PasswordInput, SessionEvent, supervise_sessions,
 };
 use yq_core::transport::pin_alert::{PinAnswer, connect_trusting_new_key};
 
@@ -481,7 +479,7 @@ impl Drop for FlightResetGuard {
 }
 
 #[derive(Clone)]
-enum ResolvedTarget {
+pub(crate) enum ResolvedTarget {
     Ticket(Ticket),
     Directory {
         short_id: String,
@@ -606,9 +604,15 @@ async fn run_controller_task(
         }
     };
 
+    let lan_fallback_sid = match &resolved {
+        ResolvedTarget::Lan { device, .. } if directory.is_some() => {
+            ctx.lan_cache.resolve_short_id_for_lan_device(device)
+        }
+        _ => None,
+    };
     let needs_relay = match &resolved {
         ResolvedTarget::Ticket(t) => t.addr.relay_urls().next().is_some(),
-        ResolvedTarget::Lan { .. } => false,
+        ResolvedTarget::Lan { .. } => lan_fallback_sid.is_some(),
         ResolvedTarget::Directory { .. } => true,
     };
 
@@ -627,10 +631,17 @@ async fn run_controller_task(
         }
     };
 
+    let use_zero_relay = ctx.state.lock().gnb.running || lan_fallback_sid.is_some();
+    let gnb_node =
+        crate::gnb_dial::build_zero_relay_endpoint(use_zero_relay, &ctx.secret_key).await;
+
     let pins = match PinStore::open(&ctx.data_dir) {
         Ok(p) => Some(Arc::new(p)),
         Err(err) => {
             set_session_error(&ctx.state, format!("身份固定库错误：{err}"));
+            if let Some(gn) = gnb_node {
+                let _ = tokio::time::timeout(TEARDOWN_BOUND, gn.endpoint.close()).await;
+            }
             let _ = tokio::time::timeout(TEARDOWN_BOUND, node.endpoint.close()).await;
             return;
         }
@@ -641,6 +652,9 @@ async fn run_controller_task(
         Ok(g) => g,
         Err(err) => {
             set_session_error(&ctx.state, format!("显卡初始化失败：{err}"));
+            if let Some(gn) = gnb_node {
+                let _ = tokio::time::timeout(TEARDOWN_BOUND, gn.endpoint.close()).await;
+            }
             let _ = tokio::time::timeout(TEARDOWN_BOUND, node.endpoint.close()).await;
             return;
         }
@@ -660,6 +674,8 @@ async fn run_controller_task(
     supervise_sessions(
         {
             let node = node.clone();
+            let gnb_node = gnb_node.clone();
+            let lan_cache = Arc::clone(&ctx.lan_cache);
             let resolved = resolved.clone();
             let pins = pins.clone();
             let dir_arc = dir_arc.clone();
@@ -669,6 +685,8 @@ async fn run_controller_task(
             let caps = caps.clone();
             move || {
                 let node = node.clone();
+                let gnb_node = gnb_node.clone();
+                let lan_cache = Arc::clone(&lan_cache);
                 let resolved = resolved.clone();
                 let pins = pins.clone();
                 let dir_arc = dir_arc.clone();
@@ -678,6 +696,8 @@ async fn run_controller_task(
                 async move {
                     dial_once(
                         &node,
+                        gnb_node.as_ref(),
+                        &lan_cache,
                         &resolved,
                         caps,
                         requested_perm,
@@ -1531,6 +1551,9 @@ async fn run_controller_task(
     clip_host.teardown_session();
     #[cfg(windows)]
     teardown_windows_session(&mut receiver, &mut audio_handle).await;
+    if let Some(gn) = gnb_node {
+        let _ = tokio::time::timeout(TEARDOWN_BOUND, gn.endpoint.close()).await;
+    }
     let _ = tokio::time::timeout(TEARDOWN_BOUND, node.endpoint.close()).await;
 
     if let Some(tx) = pending_wol_reply.take() {
@@ -1564,6 +1587,8 @@ async fn run_controller_task(
 #[allow(clippy::too_many_arguments)]
 async fn dial_once(
     node: &yq_core::transport::endpoint::NodeEndpoint,
+    gnb_node: Option<&yq_core::transport::endpoint::NodeEndpoint>,
+    lan_cache: &LanDiscoveryCache,
     resolved: &ResolvedTarget,
     caps: Capabilities,
     requested_perm: u8,
@@ -1610,6 +1635,20 @@ async fn dial_once(
             }
         };
 
+    let gnb_direct_addr = match (resolved, &target_addr) {
+        (ResolvedTarget::Directory { short_id, .. }, Some(addr)) => {
+            crate::gnb_dial::resolve_gnb_direct_endpoint_addr(state, lan_cache, short_id, addr)
+                .await
+        }
+        _ => None,
+    };
+    let lan_fallback_sid = match resolved {
+        ResolvedTarget::Lan { device, .. } if directory.is_some() => {
+            lan_cache.resolve_short_id_for_lan_device(device)
+        }
+        _ => None,
+    };
+
     let pin_pair = pins.map(|p| (p, label.as_str()));
     let captured_keys: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
     let mut rx = pin_rx.lock().await;
@@ -1621,6 +1660,8 @@ async fn dial_once(
             let state = Arc::clone(state);
             let caps = caps.clone();
             let addr_ref = target_addr.clone();
+            let gnb_ref = gnb_direct_addr.clone();
+            let fb_sid = lan_fallback_sid.clone();
             let pw_ref = password
                 .as_ref()
                 .map(|p| PasswordInput::new(p.expose().to_owned()));
@@ -1631,33 +1672,21 @@ async fn dial_once(
                         state.update(|s| s.session.notice = "等待对方确认授权…".to_owned());
                     }
                 };
-                let out = match (resolved, addr_ref) {
-                    (ResolvedTarget::Ticket(ticket), _) => {
-                        connect_controller_report(
-                            node,
-                            ticket,
-                            caps,
-                            requested_perm,
-                            pin_pair,
-                            on_auth,
-                        )
-                        .await
-                    }
-                    (_, Some(addr)) => {
-                        connect_controller_addr(
-                            node,
-                            &addr,
-                            caps,
-                            requested_perm,
-                            pin_pair,
-                            pw_ref.as_ref(),
-                            on_auth,
-                            our_features(),
-                        )
-                        .await
-                    }
-                    _ => Err(ConnectError::Transport("连接目标地址缺失".into())),
-                };
+                let out = crate::gnb_dial::dial_resolved_target(
+                    node,
+                    gnb_node,
+                    resolved,
+                    addr_ref,
+                    gnb_ref,
+                    fb_sid,
+                    directory,
+                    caps,
+                    requested_perm,
+                    pin_pair,
+                    pw_ref.as_ref(),
+                    on_auth,
+                )
+                .await;
                 if let Err(ConnectError::IdentityChanged { pinned, presented }) = &out {
                     *captured_keys.lock().unwrap_or_else(PoisonError::into_inner) =
                         Some((pinned.clone(), presented.clone()));

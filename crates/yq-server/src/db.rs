@@ -12,9 +12,14 @@ use std::time::Duration;
 use iroh::PublicKey;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use yq_core::directory::DeviceRow;
+use yq_core::gnb::{DEFAULT_GNB_NETMASK, GnbMeshLease, GnbMeshPeer};
 
 use crate::api::{REGISTRATION_HASH_KEY, unix_ms};
 use crate::auth;
+
+/// Hard global ceiling on total active rows kept in `gnb_room_leases` across
+/// all rooms so distributed `/64` prefix churn can never bloat the SQLite file.
+pub const GNB_ROOM_GLOBAL_MAX_LEASES: i64 = 16_384;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
@@ -28,6 +33,8 @@ pub enum DbError {
     ShortIdExhausted,
     #[error("username already exists")]
     UsernameTaken,
+    #[error("gnb virtual subnet pool is full (max 250 nodes)")]
+    GnbPoolFull,
 }
 
 // `getrandom::Error` implements only `Display`, so the conversion is manual.
@@ -106,7 +113,32 @@ impl Db {
                addr_json TEXT NOT NULL,
                updated_unix_ms INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS server_config (
-               key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+               key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS gnb_account_pools (
+               account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+               passcode TEXT NOT NULL,
+               created_unix_ms INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS gnb_account_leases (
+               account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+               slot INTEGER NOT NULL CHECK(slot >= 1 AND slot <= 250),
+               public_key TEXT NOT NULL,
+               short_id TEXT NOT NULL DEFAULT '',
+               device_name TEXT NOT NULL DEFAULT '',
+               updated_unix_ms INTEGER NOT NULL,
+               PRIMARY KEY (account_id, slot),
+               UNIQUE (account_id, public_key));
+             CREATE TABLE IF NOT EXISTS gnb_room_leases (
+               room_id TEXT NOT NULL,
+               room_proof TEXT NOT NULL,
+               slot INTEGER NOT NULL CHECK(slot >= 1 AND slot <= 250),
+               public_key TEXT NOT NULL,
+               short_id TEXT NOT NULL DEFAULT '',
+               device_name TEXT NOT NULL DEFAULT '',
+               updated_unix_ms INTEGER NOT NULL,
+               PRIMARY KEY (room_id, room_proof, slot),
+               UNIQUE (room_id, room_proof, public_key));
+             CREATE INDEX IF NOT EXISTS idx_gnb_room_leases_updated
+               ON gnb_room_leases(updated_unix_ms);",
         )?;
         migrate_devices_table(&conn)?;
         Ok(Self {
@@ -569,6 +601,255 @@ impl Db {
             _ => false,
         }
     }
+
+    /// Idempotently allocates or refreshes a unique GNB virtual node lease
+    /// (`slot` `1..=250` -> `node_id = 1000 + slot`, `10.199.0.<slot>`) for
+    /// `public_key` inside `account_id`'s isolated mesh pool, generating a
+    /// persistent random 8-hex account `passcode` on first use.
+    pub fn allocate_gnb_account_lease(
+        &self,
+        account_id: i64,
+        public_key: &str,
+        short_id: &str,
+        device_name: &str,
+        index_addr: &str,
+        now_unix_ms: u64,
+    ) -> Result<GnbMeshLease, DbError> {
+        let conn = self.lock();
+        let now_i64 = now_unix_ms as i64;
+
+        let passcode = match conn
+            .query_row(
+                "SELECT passcode FROM gnb_account_pools WHERE account_id = ?1",
+                params![account_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            Some(existing) => existing,
+            None => {
+                let generated = random_gnb_passcode_hex()?;
+                conn.execute(
+                    "INSERT INTO gnb_account_pools (account_id, passcode, created_unix_ms)
+                     VALUES (?1, ?2, ?3)",
+                    params![account_id, generated, now_i64],
+                )?;
+                generated
+            }
+        };
+
+        let existing_slot: Option<u8> = conn
+            .query_row(
+                "SELECT slot FROM gnb_account_leases
+                 WHERE account_id = ?1 AND public_key = ?2",
+                params![account_id, public_key],
+                |row| row.get::<_, u8>(0),
+            )
+            .optional()?;
+
+        let slot = match existing_slot {
+            Some(s) => {
+                conn.execute(
+                    "UPDATE gnb_account_leases
+                     SET short_id = CASE WHEN ?1 != '' THEN ?1 ELSE short_id END,
+                         device_name = CASE WHEN ?2 != '' THEN ?2 ELSE device_name END,
+                         updated_unix_ms = ?3
+                     WHERE account_id = ?4 AND slot = ?5",
+                    params![short_id, device_name, now_i64, account_id, s],
+                )?;
+                s
+            }
+            None => {
+                let mut stmt = conn.prepare(
+                    "SELECT slot FROM gnb_account_leases WHERE account_id = ?1 ORDER BY slot ASC",
+                )?;
+                let used: HashSet<u8> = stmt
+                    .query_map(params![account_id], |row| row.get::<_, u8>(0))?
+                    .collect::<Result<_, _>>()?;
+                drop(stmt);
+                let next_slot = (1u8..=250u8)
+                    .find(|s| !used.contains(s))
+                    .ok_or(DbError::GnbPoolFull)?;
+                conn.execute(
+                    "INSERT INTO gnb_account_leases
+                     (account_id, slot, public_key, short_id, device_name, updated_unix_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        account_id,
+                        next_slot,
+                        public_key,
+                        short_id,
+                        device_name,
+                        now_i64
+                    ],
+                )?;
+                next_slot
+            }
+        };
+
+        let mut stmt = conn.prepare(
+            "SELECT slot, public_key, short_id, device_name
+             FROM gnb_account_leases
+             WHERE account_id = ?1
+             ORDER BY slot ASC",
+        )?;
+        let peers: Vec<GnbMeshPeer> = stmt
+            .query_map(params![account_id], |row| {
+                let s: u8 = row.get(0)?;
+                Ok(GnbMeshPeer {
+                    node_id: 1000 + u64::from(s),
+                    virtual_ip: format!("10.199.0.{s}"),
+                    public_key: row.get(1)?,
+                    short_id: row.get(2)?,
+                    name: row.get(3)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        drop(stmt);
+
+        let node_route = peers
+            .iter()
+            .map(|p| format!("{}|{}|{DEFAULT_GNB_NETMASK}", p.node_id, p.virtual_ip))
+            .collect::<Vec<_>>()
+            .join(",");
+
+        Ok(GnbMeshLease {
+            node_id: 1000 + u64::from(slot),
+            virtual_ip: format!("10.199.0.{slot}"),
+            netmask: DEFAULT_GNB_NETMASK.to_owned(),
+            node_route,
+            index_addr: index_addr.to_owned(),
+            passcode,
+            peers,
+        })
+    }
+
+    /// Idempotently allocates or refreshes a unique GNB virtual node lease
+    /// (`slot` `1..=250` -> `node_id = 1000 + slot`, `10.199.1.<slot>`) for
+    /// `public_key` inside the `(room_id, room_proof)` isolated pool after
+    /// evicting any room leases idle for more than `idle_ttl_ms` (24h).
+    #[allow(clippy::too_many_arguments)]
+    pub fn allocate_gnb_room_lease(
+        &self,
+        room_id: &str,
+        room_proof: &str,
+        public_key: &str,
+        short_id: &str,
+        device_name: &str,
+        index_addr: &str,
+        now_unix_ms: u64,
+        idle_ttl_ms: u64,
+    ) -> Result<GnbMeshLease, DbError> {
+        let conn = self.lock();
+        let cutoff = now_unix_ms.saturating_sub(idle_ttl_ms) as i64;
+        conn.execute(
+            "DELETE FROM gnb_room_leases WHERE updated_unix_ms < ?1",
+            params![cutoff],
+        )?;
+
+        let now_i64 = now_unix_ms as i64;
+        let existing_slot: Option<u8> = conn
+            .query_row(
+                "SELECT slot FROM gnb_room_leases
+                 WHERE room_id = ?1 AND room_proof = ?2 AND public_key = ?3",
+                params![room_id, room_proof, public_key],
+                |row| row.get::<_, u8>(0),
+            )
+            .optional()?;
+
+        let slot = match existing_slot {
+            Some(s) => {
+                conn.execute(
+                    "UPDATE gnb_room_leases
+                     SET short_id = CASE WHEN ?1 != '' THEN ?1 ELSE short_id END,
+                         device_name = CASE WHEN ?2 != '' THEN ?2 ELSE device_name END,
+                         updated_unix_ms = ?3
+                     WHERE room_id = ?4 AND room_proof = ?5 AND slot = ?6",
+                    params![short_id, device_name, now_i64, room_id, room_proof, s],
+                )?;
+                s
+            }
+            None => {
+                let mut stmt = conn.prepare(
+                    "SELECT slot FROM gnb_room_leases
+                     WHERE room_id = ?1 AND room_proof = ?2
+                     ORDER BY slot ASC",
+                )?;
+                let used: HashSet<u8> = stmt
+                    .query_map(params![room_id, room_proof], |row| row.get::<_, u8>(0))?
+                    .collect::<Result<_, _>>()?;
+                drop(stmt);
+                let next_slot = (1u8..=250u8)
+                    .find(|s| !used.contains(s))
+                    .ok_or(DbError::GnbPoolFull)?;
+                let total_rows: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM gnb_room_leases", [], |row| row.get(0))?;
+                if total_rows >= GNB_ROOM_GLOBAL_MAX_LEASES {
+                    let excess = (total_rows - GNB_ROOM_GLOBAL_MAX_LEASES) + 1;
+                    conn.execute(
+                        "DELETE FROM gnb_room_leases
+                         WHERE rowid IN (
+                           SELECT rowid FROM gnb_room_leases
+                           ORDER BY updated_unix_ms ASC, rowid ASC
+                           LIMIT ?1
+                         )",
+                        params![excess],
+                    )?;
+                }
+                conn.execute(
+                    "INSERT INTO gnb_room_leases
+                     (room_id, room_proof, slot, public_key, short_id, device_name, updated_unix_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        room_id,
+                        room_proof,
+                        next_slot,
+                        public_key,
+                        short_id,
+                        device_name,
+                        now_i64
+                    ],
+                )?;
+                next_slot
+            }
+        };
+
+        let mut stmt = conn.prepare(
+            "SELECT slot, public_key, short_id, device_name
+             FROM gnb_room_leases
+             WHERE room_id = ?1 AND room_proof = ?2
+             ORDER BY slot ASC",
+        )?;
+        let peers: Vec<GnbMeshPeer> = stmt
+            .query_map(params![room_id, room_proof], |row| {
+                let s: u8 = row.get(0)?;
+                Ok(GnbMeshPeer {
+                    node_id: 1000 + u64::from(s),
+                    virtual_ip: format!("10.199.1.{s}"),
+                    public_key: row.get(1)?,
+                    short_id: row.get(2)?,
+                    name: row.get(3)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        drop(stmt);
+
+        let node_route = peers
+            .iter()
+            .map(|p| format!("{}|{}|{DEFAULT_GNB_NETMASK}", p.node_id, p.virtual_ip))
+            .collect::<Vec<_>>()
+            .join(",");
+
+        Ok(GnbMeshLease {
+            node_id: 1000 + u64::from(slot),
+            virtual_ip: format!("10.199.1.{slot}"),
+            netmask: DEFAULT_GNB_NETMASK.to_owned(),
+            node_route,
+            index_addr: index_addr.to_owned(),
+            passcode: String::new(),
+            peers,
+        })
+    }
 }
 
 /// Adds the account & cloud metadata columns and index to an existing
@@ -678,6 +959,24 @@ fn build_device_row(
         last_seen_unix_ms,
         account_bound: account_id.is_some(),
     })
+}
+
+/// A random non-zero 32-bit passcode encoded as 8 lowercase hex characters.
+fn random_gnb_passcode_hex() -> Result<String, DbError> {
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut bytes = [0u8; 4];
+    loop {
+        getrandom::getrandom(&mut bytes)?;
+        if bytes != [0, 0, 0, 0] {
+            break;
+        }
+    }
+    let mut out = String::with_capacity(8);
+    for b in bytes {
+        out.push(LUT[(b >> 4) as usize] as char);
+        out.push(LUT[(b & 0x0f) as usize] as char);
+    }
+    Ok(out)
 }
 
 /// A random short ID in 100000000..=999999999, as text.

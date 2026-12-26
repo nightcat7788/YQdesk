@@ -14,7 +14,7 @@ use yq_core::directory::{DeviceRow, DirectoryError};
 use yq_core::discovery::{
     self, BEACON_PORT, BeaconIdentity, LanDevice, LanMetadata, SERVICE_PORT_FALLBACK,
     bind_beacon_responder, id_from_txt, id_hex_prefix, merge_lan_device_in_place,
-    pick_preferred_addr, probe_lan,
+    pick_preferred_addr, probe_lan, probe_unicast_addrs_filtered,
 };
 use yq_core::settings::{AccountPeersStore, SettingsStore};
 
@@ -160,6 +160,29 @@ impl LanDiscoveryCache {
         discovery::resolve_input(input, &known)
     }
 
+    /// Resolves the 9-digit directory `short_id` for a discovered [`LanDevice`]
+    /// (from the beacon's `short_id` field, falling back to matching its Ed25519
+    /// `EndpointId` against the cached directory device table).
+    pub fn resolve_short_id_for_lan_device(&self, device: &LanDevice) -> Option<String> {
+        let sid = normalize_short_id(&device.short_id);
+        if !sid.is_empty() {
+            return Some(sid);
+        }
+        let peer_pk = id_from_txt(&device.id_b64)?.to_string();
+        let base = self
+            .directory_base
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        base.iter().find_map(|(snap, pk)| {
+            if !pk.is_empty() && pk.eq_ignore_ascii_case(&peer_pk) {
+                let norm = normalize_short_id(&snap.id);
+                (!norm.is_empty()).then_some(norm)
+            } else {
+                None
+            }
+        })
+    }
+
     pub fn snapshot_lan_devices(&self, data_dir: &Path) -> Vec<LanDeviceSnapshot> {
         let settings = SettingsStore::open(data_dir)
             .and_then(|s| s.load())
@@ -204,6 +227,7 @@ impl LanDiscoveryCache {
                     ip: entry.device.addr.ip().to_string(),
                     account_bound,
                     last_seen_unix_ms: entry.last_seen_unix_ms,
+                    gnb_ip: String::new(),
                 }
             })
             .collect();
@@ -222,7 +246,7 @@ impl LanDiscoveryCache {
         state: &Arc<AppState>,
         controlling_short_id: &Arc<Mutex<Option<String>>>,
     ) {
-        let lan_snaps = self.snapshot_lan_devices(data_dir);
+        let mut lan_snaps = self.snapshot_lan_devices(data_dir);
         let dir_base = self
             .directory_base
             .lock()
@@ -234,6 +258,13 @@ impl LanDiscoveryCache {
             .clone();
         let mut merged =
             merge_directory_and_lan_devices(&dir_base, &lan_snaps, active_target.as_deref());
+        crate::gnb_host::enrich_gnb_ips_on_snapshots(
+            state,
+            self,
+            &dir_base,
+            &mut lan_snaps,
+            &mut merged,
+        );
         let local_health = crate::service_ipc::collect_local_health();
         crate::service_ipc::enrich_devices_tags_and_health(
             Some(data_dir),
@@ -309,6 +340,9 @@ pub(crate) fn merge_directory_and_lan_devices(
             dev.online = true;
             dev.lan_addr = lan.lan_addr.clone();
             dev.lan_target = lan.id.clone();
+            if !lan.gnb_ip.is_empty() {
+                dev.gnb_ip = lan.gnb_ip.clone();
+            }
             if active_target == Some(lan.id.as_str()) {
                 dev.controlled = true;
             }
@@ -339,6 +373,7 @@ pub(crate) fn merge_directory_and_lan_devices(
                     lan_target: lan.id.clone(),
                     tags: Vec::new(),
                     health_summary: String::new(),
+                    gnb_ip: lan.gnb_ip.clone(),
                 },
                 lan.endpoint_id.clone(),
             ));
@@ -697,30 +732,39 @@ pub(crate) fn apply_directory_devices_with_lan(
                 lan_target: String::new(),
                 tags: Vec::new(),
                 health_summary: String::new(),
+                gnb_ip: String::new(),
             },
             public_key,
         ));
     }
 
-    let lan_snaps = if let (Some(cache), Some(dir)) = (lan_cache, data_dir) {
+    let mut lan_list = if let (Some(cache), Some(dir)) = (lan_cache, data_dir) {
         cache.set_directory_base(base_rows.clone());
-        Some(cache.snapshot_lan_devices(dir))
+        cache.snapshot_lan_devices(dir)
     } else {
         if let Some(cache) = lan_cache {
             cache.set_directory_base(base_rows.clone());
         }
-        None
+        state.lock().lan_devices.clone()
     };
 
+    let mut merged =
+        merge_directory_and_lan_devices(&base_rows, &lan_list, active_target.as_deref());
+    if let Some(cache) = lan_cache {
+        crate::gnb_host::enrich_gnb_ips_on_snapshots(
+            state,
+            cache,
+            &base_rows,
+            &mut lan_list,
+            &mut merged,
+        );
+    }
     let local_health = crate::service_ipc::collect_local_health();
+    crate::service_ipc::enrich_devices_tags_and_health(data_dir, &local_health, &mut merged);
+
     state.update(|s| {
-        s.device_health = local_health.clone();
-        if let Some(snaps) = lan_snaps {
-            s.lan_devices = snaps;
-        }
-        let mut merged =
-            merge_directory_and_lan_devices(&base_rows, &s.lan_devices, active_target.as_deref());
-        crate::service_ipc::enrich_devices_tags_and_health(data_dir, &local_health, &mut merged);
+        s.device_health = local_health;
+        s.lan_devices = lan_list;
         apply_wol_bindings_to_devices(&mut merged, &s.wol_targets);
         s.devices = merged;
         for rec in &mut s.recent_devices {
@@ -775,7 +819,9 @@ pub(crate) async fn run_lan_announcer(
         let delegated = *service_delegated.borrow_and_update();
         let allow_remote = *allow_remote_rx.borrow_and_update();
         let loaded = SettingsStore::open(&data_dir).and_then(|s| s.load());
-        let lan_enabled = loaded.as_ref().map(|f| f.lan_discovery).unwrap_or(false);
+        let physical_lan_enabled = loaded.as_ref().map(|f| f.lan_discovery).unwrap_or(false);
+        let gnb_running = state.lock().gnb.running;
+        let lan_enabled = physical_lan_enabled || gnb_running;
         let file = loaded.unwrap_or_default();
 
         if delegated || !lan_enabled || !allow_remote {
@@ -827,9 +873,15 @@ pub(crate) async fn run_lan_announcer(
                         short_id: short_id.clone(),
                     };
 
-                    // 1. mDNS announcer (best effort, upgraded TXT metadata).
+                    // 1. mDNS announcer (only when physical LAN discovery is enabled).
                     let mut mdns_err: Option<String> = None;
-                    if announced.as_ref() != Some(&(instance.clone(), direct, meta.clone())) {
+                    if !physical_lan_enabled {
+                        if let Some(old) = announcer.take() {
+                            let _ = tokio::task::spawn_blocking(move || old.stop()).await;
+                        }
+                        announced = None;
+                    } else if announced.as_ref() != Some(&(instance.clone(), direct, meta.clone()))
+                    {
                         if let Some(old) = announcer.take() {
                             let _ = tokio::task::spawn_blocking(move || old.stop()).await;
                         }
@@ -972,7 +1024,8 @@ pub(crate) async fn run_lan_scanner(
             break;
         }
         let lan_enabled = state.lock().lan_discovery;
-        if !lan_enabled {
+        let gnb_peer_ips = crate::gnb_host::active_gnb_peer_ips(&state);
+        if !lan_enabled && gnb_peer_ips.is_empty() {
             lan_cache.clear_lan_devices();
             state.update(|s| s.lan_scanning = false);
             lan_cache.sync_to_state(&data_dir, &state, &controlling_short_id);
@@ -980,25 +1033,52 @@ pub(crate) async fn run_lan_scanner(
             state.update(|s| s.lan_scanning = true);
             let local_ips: Vec<IpAddr> = watcher.get().ip_addrs().map(|a| a.ip()).collect();
 
-            let udp_fut = probe_lan(
-                &local_ips,
+            let udp_fut = async {
+                if lan_enabled {
+                    probe_lan(
+                        &local_ips,
+                        BEACON_PORT,
+                        LAN_UDP_PROBE_WINDOW,
+                        Some(&local_id),
+                    )
+                    .await
+                    .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            };
+            let gnb_fut = probe_unicast_addrs_filtered(
+                &gnb_peer_ips,
                 BEACON_PORT,
                 LAN_UDP_PROBE_WINDOW,
                 Some(&local_id),
             );
-            let mdns_fut =
-                tokio::task::spawn_blocking(|| discovery::browse(LAN_MDNS_BROWSE_WINDOW));
-            let (udp_res, mdns_res) = tokio::join!(udp_fut, mdns_fut);
+            let mdns_fut = async {
+                if lan_enabled {
+                    tokio::task::spawn_blocking(|| discovery::browse(LAN_MDNS_BROWSE_WINDOW))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            };
+            let (udp_list, gnb_list, mdns_list) = tokio::join!(udp_fut, gnb_fut, mdns_fut);
 
-            let still_enabled = state.lock().lan_discovery;
-            if still_enabled {
+            let still_active = state.lock().lan_discovery
+                || !crate::gnb_host::active_gnb_peer_ips(&state).is_empty();
+            if still_active {
                 let now_inst = Instant::now();
                 let now_ms = unix_ms_now();
-                if let Ok(mdns_list) = mdns_res.unwrap_or_else(|_| Ok(Vec::new())) {
+                if !mdns_list.is_empty() {
                     lan_cache.upsert_batch(mdns_list, Some(&local_id), now_inst, now_ms);
                 }
-                if let Ok(udp_list) = udp_res {
+                if !udp_list.is_empty() {
                     lan_cache.upsert_batch(udp_list, Some(&local_id), now_inst, now_ms);
+                }
+                if !gnb_list.is_empty() {
+                    lan_cache.upsert_batch(gnb_list, Some(&local_id), now_inst, now_ms);
                 }
                 lan_cache.evict_stale(now_inst, LAN_DEVICE_TTL);
             } else {

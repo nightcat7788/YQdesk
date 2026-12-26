@@ -934,6 +934,27 @@ class YqFfiBridge extends ChangeNotifier {
 
   YqCommandResult refreshAiSkill() => dispatch({'op': 'ai_skill_refresh'});
 
+  // ---- v4 OpenGNB P2P Virtual Overlay Network commands ----
+
+  YqCommandResult saveAndToggleGnb({
+    required bool enabled,
+    required String mode,
+    String roomId = '',
+    String passcode = '',
+    String customConfDir = '',
+    String indexAddr = '',
+  }) => dispatch({
+    'op': 'gnb_save_and_toggle',
+    'enabled': enabled,
+    'mode': mode,
+    'roomId': roomId,
+    'passcode': passcode,
+    'customConfDir': customConfDir,
+    'indexAddr': indexAddr,
+  });
+
+  YqCommandResult refreshGnb() => dispatch({'op': 'gnb_refresh'});
+
   YqCommandResult connect({
     required String target,
     required String code,
@@ -1334,6 +1355,26 @@ class YqFfiBridge extends ChangeNotifier {
         statusKind: 'none',
         lastAuditSummary: '',
       ),
+      gnb: const YqGnbState(
+        supported: true,
+        binaryFound: true,
+        wintunFound: true,
+        enabled: false,
+        running: false,
+        busy: false,
+        serviceManaged: false,
+        mode: 'account',
+        roomId: '',
+        passcodeSet: false,
+        customConfDir: '',
+        indexAddr: kYqDefaultGnbIndexAddr,
+        localNodeId: 0,
+        virtualIp: '',
+        directPeerCount: 0,
+        statusMessage: '',
+        statusKind: 'none',
+        peers: [],
+      ),
       devices: const [
         YqDeviceItem(
           id: '619204831',
@@ -1530,8 +1571,9 @@ class YqFfiBridge extends ChangeNotifier {
           );
           return const YqCommandResult(ok: false, message: '请先开启局域网自动发现');
         }
-        const mockLan = <YqLanDeviceItem>[
-          YqLanDeviceItem(
+        final gnbPeerIp = _state.gnb.running ? '10.199.0.2' : '';
+        final mockLan = <YqLanDeviceItem>[
+          const YqLanDeviceItem(
             id: 'lan:bGFuLW1lZXRpbmctNGs',
             endpointId:
                 'aa11bb22cc33dd44ee55ff6600112233aa11bb22cc33dd44ee55ff6600112233',
@@ -1554,6 +1596,7 @@ class YqFfiBridge extends ChangeNotifier {
             ip: '192.168.31.93',
             accountBound: true,
             lastSeenUnixMs: 1766680001000,
+            gnbIp: gnbPeerIp,
           ),
         ];
         final mergedDevices = _mergeMockLanDevices(_state.devices, mockLan);
@@ -3225,6 +3268,12 @@ class YqFfiBridge extends ChangeNotifier {
         );
         return const YqCommandResult(ok: true, message: installMsg);
 
+      case 'gnb_save_and_toggle':
+        return _handleMockGnbSaveAndToggle(cmd);
+
+      case 'gnb_refresh':
+        return _handleMockGnbRefresh();
+
       default:
         return YqCommandResult(ok: false, message: '未知指令：$op');
     }
@@ -3558,6 +3607,7 @@ class YqFfiBridge extends ChangeNotifier {
           lastSeenUnixMs: lan.lastSeenUnixMs > 0
               ? lan.lastSeenUnixMs
               : prev.lastSeenUnixMs,
+          gnbIp: lan.gnbIp.isNotEmpty ? lan.gnbIp : prev.gnbIp,
         );
       } else {
         result.add(lan.toDeviceItem());
@@ -3598,6 +3648,257 @@ class YqFfiBridge extends ChangeNotifier {
       6,
       (i) => cleaned.substring(i * 2, i * 2 + 2),
     ).join(':');
+  }
+
+  YqCommandResult _handleMockGnbSaveAndToggle(Map<String, dynamic> cmd) {
+    final gnb = _state.gnb;
+    if (gnb.busy) {
+      return const YqCommandResult(
+        ok: false,
+        message: 'OpenGNB 组网操作正在执行中，请勿重复点击',
+      );
+    }
+    final enabled = cmd['enabled'] == true;
+    final rawMode = (cmd['mode'] ?? gnb.mode).toString().trim().toLowerCase();
+    final mode = switch (rawMode) {
+      'room' => 'room',
+      'custom_conf' || 'customconf' => 'custom_conf',
+      'account' || '' => 'account',
+      _ => '',
+    };
+    if (mode.isEmpty) {
+      const badModeMsg = '不支持的 OpenGNB 组网模式';
+      _state = _state.copyWith(
+        gnb: gnb.copyWith(
+          busy: false,
+          statusMessage: badModeMsg,
+          statusKind: 'error',
+        ),
+      );
+      return const YqCommandResult(ok: false, message: badModeMsg);
+    }
+
+    final roomId = (cmd['roomId'] ?? '').toString().trim();
+    final passcode = (cmd['passcode'] ?? '').toString().trim();
+    final customConfDir = (cmd['customConfDir'] ?? '').toString().trim();
+    final rawIndexAddr = (cmd['indexAddr'] ?? '').toString().trim();
+    final indexAddr = rawIndexAddr.isEmpty
+        ? kYqDefaultGnbIndexAddr
+        : rawIndexAddr;
+    final nextPasscodeSet = passcode.isNotEmpty || gnb.passcodeSet;
+
+    if (!enabled) {
+      final clearedDevices = _state.devices
+          .map((d) => d.gnbIp.isEmpty ? d : d.copyWith(gnbIp: ''))
+          .toList(growable: false);
+      final clearedLan = _state.lanDevices
+          .map((d) => d.gnbIp.isEmpty ? d : d.copyWith(gnbIp: ''))
+          .toList(growable: false);
+      const stopMsg = 'OpenGNB 虚拟专网已关闭';
+      _state = _state.copyWith(
+        devices: clearedDevices,
+        lanDevices: clearedLan,
+        gnb: gnb.copyWith(
+          enabled: false,
+          running: false,
+          busy: false,
+          mode: mode,
+          roomId: roomId.isNotEmpty || mode == 'room' ? roomId : gnb.roomId,
+          passcodeSet: nextPasscodeSet,
+          customConfDir: customConfDir.isNotEmpty || mode == 'custom_conf'
+              ? customConfDir
+              : gnb.customConfDir,
+          indexAddr: indexAddr,
+          localNodeId: 0,
+          virtualIp: '',
+          directPeerCount: 0,
+          statusMessage: stopMsg,
+          statusKind: 'info',
+          peers: const [],
+        ),
+      );
+      return const YqCommandResult(ok: true, message: stopMsg);
+    }
+
+    if (!gnb.supported || !gnb.binaryFound || !gnb.wintunFound) {
+      const missingMsg = '未检测到完整的 OpenGNB (gnb.exe) 或 WinTun 签名驱动组件';
+      _state = _state.copyWith(
+        gnb: gnb.copyWith(
+          enabled: false,
+          running: false,
+          busy: false,
+          mode: mode,
+          indexAddr: indexAddr,
+          statusMessage: missingMsg,
+          statusKind: 'error',
+        ),
+      );
+      return const YqCommandResult(ok: false, message: missingMsg);
+    }
+
+    if (mode == 'room' && roomId.isEmpty) {
+      const roomErr = '房间号不能为空，请填写 1~32 位房间标识后再启用组网';
+      final clearedDevices = _state.devices
+          .map((d) => d.gnbIp.isEmpty ? d : d.copyWith(gnbIp: ''))
+          .toList(growable: false);
+      final clearedLan = _state.lanDevices
+          .map((d) => d.gnbIp.isEmpty ? d : d.copyWith(gnbIp: ''))
+          .toList(growable: false);
+      _state = _state.copyWith(
+        devices: clearedDevices,
+        lanDevices: clearedLan,
+        gnb: gnb.copyWith(
+          enabled: false,
+          running: false,
+          busy: false,
+          mode: mode,
+          roomId: '',
+          passcodeSet: nextPasscodeSet,
+          indexAddr: indexAddr,
+          localNodeId: 0,
+          virtualIp: '',
+          directPeerCount: 0,
+          statusMessage: roomErr,
+          statusKind: 'error',
+          peers: const [],
+        ),
+      );
+      return const YqCommandResult(ok: false, message: roomErr);
+    }
+
+    if (mode == 'custom_conf' && customConfDir.isEmpty) {
+      const confErr = '请填写包含 node.conf 与 route.conf 的自定义配置目录路径';
+      final clearedDevices = _state.devices
+          .map((d) => d.gnbIp.isEmpty ? d : d.copyWith(gnbIp: ''))
+          .toList(growable: false);
+      final clearedLan = _state.lanDevices
+          .map((d) => d.gnbIp.isEmpty ? d : d.copyWith(gnbIp: ''))
+          .toList(growable: false);
+      _state = _state.copyWith(
+        devices: clearedDevices,
+        lanDevices: clearedLan,
+        gnb: gnb.copyWith(
+          enabled: false,
+          running: false,
+          busy: false,
+          mode: mode,
+          customConfDir: '',
+          indexAddr: indexAddr,
+          localNodeId: 0,
+          virtualIp: '',
+          directPeerCount: 0,
+          statusMessage: confErr,
+          statusKind: 'error',
+          peers: const [],
+        ),
+      );
+      return const YqCommandResult(ok: false, message: confErr);
+    }
+
+    const mockPeers = <YqGnbPeer>[
+      YqGnbPeer(
+        nodeId: 1002,
+        label: 'YQ-AMD',
+        virtualIp: '10.199.0.2',
+        direct: true,
+        latencyMs: 8,
+        rxBytes: 184320,
+        txBytes: 96256,
+      ),
+    ];
+
+    final selfId = _state.deviceId.replaceAll(RegExp(r'[\s\u2009\u00A0]+'), '');
+    var assignedOnlinePeer = false;
+    final linkedDevices = _state.devices
+        .map((d) {
+          final cleanId = d.id.replaceAll(RegExp(r'[\s\u2009\u00A0]+'), '');
+          final isSelf = d.isSelf || (selfId.isNotEmpty && cleanId == selfId);
+          if (d.online && !isSelf && !assignedOnlinePeer) {
+            assignedOnlinePeer = true;
+            return d.copyWith(gnbIp: '10.199.0.2');
+          }
+          return d.gnbIp.isEmpty ? d : d.copyWith(gnbIp: '');
+        })
+        .toList(growable: false);
+
+    var assignedLanPeer = false;
+    final linkedLan = _state.lanDevices
+        .map((lan) {
+          if (!assignedLanPeer &&
+              (lan.shortId == '619204831' || lan.accountBound)) {
+            assignedLanPeer = true;
+            return lan.copyWith(gnbIp: '10.199.0.2');
+          }
+          return lan.gnbIp.isEmpty ? lan : lan.copyWith(gnbIp: '');
+        })
+        .toList(growable: false);
+
+    final modeDesc = switch (mode) {
+      'room' => '房间「$roomId」',
+      'custom_conf' => '自定义配置目录',
+      _ => '同账号自动组网',
+    };
+    final okMsg =
+        'OpenGNB $modeDesc已启动：本机 10.199.0.1 (Node 1001)，已与 1 台对端建立 P2P 直连';
+
+    _state = _state.copyWith(
+      devices: linkedDevices,
+      lanDevices: linkedLan,
+      gnb: gnb.copyWith(
+        enabled: true,
+        running: true,
+        busy: false,
+        serviceManaged: _state.service.running || gnb.serviceManaged,
+        mode: mode,
+        roomId: mode == 'room' ? roomId : gnb.roomId,
+        passcodeSet: mode == 'account' ? true : nextPasscodeSet,
+        customConfDir: mode == 'custom_conf'
+            ? customConfDir
+            : gnb.customConfDir,
+        indexAddr: indexAddr,
+        localNodeId: 1001,
+        virtualIp: '10.199.0.1',
+        directPeerCount: 1,
+        statusMessage: okMsg,
+        statusKind: 'ok',
+        peers: mockPeers,
+      ),
+    );
+    return YqCommandResult(ok: true, message: okMsg);
+  }
+
+  YqCommandResult _handleMockGnbRefresh() {
+    final gnb = _state.gnb;
+    if (gnb.busy) {
+      return const YqCommandResult(
+        ok: false,
+        message: 'OpenGNB 组网操作正在执行中，请稍候',
+      );
+    }
+    if (gnb.running) {
+      final directCount = gnb.peers.where((p) => p.direct).length;
+      final msg =
+          '已刷新 OpenGNB 节点状态：本机 ${gnb.virtualIp} (Node ${gnb.localNodeId}) · 直连 $directCount 台';
+      _state = _state.copyWith(
+        gnb: gnb.copyWith(
+          directPeerCount: directCount,
+          statusMessage: msg,
+          statusKind: 'ok',
+        ),
+      );
+      return YqCommandResult(ok: true, message: msg);
+    }
+    final ready = gnb.supported && gnb.binaryFound && gnb.wintunFound;
+    final msg = ready
+        ? 'OpenGNB 与 WinTun 签名驱动已就绪，开启后即可建立虚拟专网直连'
+        : '未检测到完整的 OpenGNB 或 WinTun 驱动组件';
+    _state = _state.copyWith(
+      gnb: gnb.copyWith(
+        statusMessage: msg,
+        statusKind: ready ? 'info' : 'error',
+      ),
+    );
+    return YqCommandResult(ok: ready, message: msg);
   }
 
   static String _defaultMockCliPath() => Platform.isWindows

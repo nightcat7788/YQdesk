@@ -54,6 +54,67 @@ pub struct AppStateSnapshot {
     pub shortcut_macros: Vec<ShortcutMacroSnapshot>,
     pub doctor: NetworkDoctorSnapshot,
     pub ai_skill: AiSkillSnapshot,
+    pub gnb: GnbSnapshot,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GnbPeerSnapshot {
+    pub node_id: u64,
+    pub label: String,
+    pub virtual_ip: String,
+    pub direct: bool,
+    pub latency_ms: u32,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GnbSnapshot {
+    pub supported: bool,
+    pub binary_found: bool,
+    pub wintun_found: bool,
+    pub enabled: bool,
+    pub running: bool,
+    pub busy: bool,
+    pub service_managed: bool,
+    pub mode: String,
+    pub room_id: String,
+    pub passcode_set: bool,
+    pub custom_conf_dir: String,
+    pub index_addr: String,
+    pub local_node_id: u64,
+    pub virtual_ip: String,
+    pub direct_peer_count: u32,
+    pub status_message: String,
+    pub status_kind: String,
+    pub peers: Vec<GnbPeerSnapshot>,
+}
+
+impl Default for GnbSnapshot {
+    fn default() -> Self {
+        Self {
+            supported: cfg!(windows),
+            binary_found: false,
+            wintun_found: false,
+            enabled: false,
+            running: false,
+            busy: false,
+            service_managed: false,
+            mode: "account".to_owned(),
+            room_id: String::new(),
+            passcode_set: false,
+            custom_conf_dir: String::new(),
+            index_addr: yq_core::gnb::DEFAULT_GNB_INDEX_ADDR.to_owned(),
+            local_node_id: 0,
+            virtual_ip: String::new(),
+            direct_peer_count: 0,
+            status_message: String::new(),
+            status_kind: "none".to_owned(),
+            peers: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -375,6 +436,8 @@ pub struct LanDeviceSnapshot {
     pub ip: String,
     pub account_bound: bool,
     pub last_seen_unix_ms: u64,
+    #[serde(default)]
+    pub gnb_ip: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -397,6 +460,8 @@ pub struct DeviceSnapshot {
     pub lan_target: String,
     pub tags: Vec<String>,
     pub health_summary: String,
+    #[serde(default)]
+    pub gnb_ip: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -733,6 +798,7 @@ impl Default for AppStateSnapshot {
             shortcut_macros: Vec::new(),
             doctor: NetworkDoctorSnapshot::default(),
             ai_skill: AiSkillSnapshot::default(),
+            gnb: GnbSnapshot::default(),
         }
     }
 }

@@ -219,6 +219,7 @@ mod tests {
                 lan_target: String::new(),
                 tags: Vec::new(),
                 health_summary: String::new(),
+                gnb_ip: String::new(),
             });
         });
 

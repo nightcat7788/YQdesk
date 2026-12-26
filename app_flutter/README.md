@@ -216,6 +216,21 @@ yq-cli skill install
 
 ---
 
+## OpenGNB (`gnb`) 内网穿透虚拟专网与零中继直连加速（V4 Overlay）
+
+通过独立外部进程集成 OpenGNB（`2026.12.25`，GPLv3 进程边界隔离）与微软 WHQL 签名 WireGuard `wintun.dll`，在对称 NAT / 跨运营商环境下打通三层点对点虚拟内网以绕过中继带宽瓶颈：
+
+- **云端零流量寻址与零冲突网段协调（`yq-gnb-index.service` + `crates/yq-server/src/gnb_api.rs`）**：
+  - 云端 `107.172.127.175` 双栈运行 `gnb -P -l 9001 -q`（`UDP 9001` 零流量坐标寻址与 `-E` 5 端口对称 NAT 穿透，零画面流量过服务器）；
+  - `POST /api/v1/gnb/account` 为同账号设备持久分配 `Node 1001..1250` 与 `10.199.0.<slot>/16` 虚拟 IP 及账号专属口令，一键自动组网；`POST /api/v1/gnb/room` 基于 `SHA256("yq-gnb-room:" + roomId + ":" + passcode)` 零知识证明（零明文口令上云 + IPv4 `/32` / IPv6 `/64` 限流）分配 `10.199.1.<slot>/16` 房间网段；同时支持加载本地 `conf/<NodeID>` Ed25519 配置目录。
+- **`YQdeskService` 零 UAC 托管与 `SYSTEM` 安全隔离（`crates/yq-service/src/gnb_runner.rs`, `crates/yq-ffi/src/gnb_host.rs`）**：
+  - 已启用系统服务时经 `owner_control.json` 免弹窗自动拉起 `<service_dir>\gnb\gnb.exe`，`%ProgramData%\YQdesk\gnb` 强制施加 `PRIVATE_DIR_SDDL` 保护 `gnb.map` 共享内存密钥（运行状态外置至 `gnb_status.json`），`custom_conf` 模式拦截 `ctl-block`/`log-file-path`/`pid-file` 覆写指令并原子暂存至 `staged_conf` 二次校验消除 TOCTOU；每 `2.5s` 采样 `gnb_ctl.exe -b <map> -s --address-secure=off` 更新对端 `Direct Point to Point` 状态与微秒级 RTT。
+- **跨 `WinTun` 三层单播发现与 `2.5s` 零中继优先直拨（`crates/yq-core/src/discovery/beacon.rs`, `crates/yq-ffi/src/gnb_dial.rs`）**：
+  - 针对 `WinTun` 三层网卡无二层广播特性，扫描周期主动向活跃 GNB 对端 `tun_ipv4:48710` 发送 Ed25519 签名挑战单播包，命中设备在 `DevicesScreen` / `AssistScreen` 点亮翡翠绿 **`GNB 直连`** 徽标；
+  - 主控发起连接（含目录目标与 `lan:<id_b64>` 合并目标）时优先以 `2.5s` 超时走 `RelayOpt::Disabled` 零中继直拨 GNB 虚拟 IP，若隧道闪断或超时自动无缝回退目录 + `:8711` 中继兜底。
+
+---
+
 ## 原生通道契约（`com.yqdesk/video_texture`）
 
 为保持 `pubspec.yaml` 零冗余第三方原生插件依赖，桌面原生能力统一收敛于 `com.yqdesk/video_texture` `MethodChannel`：

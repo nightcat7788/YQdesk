@@ -45,10 +45,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final TextEditingController _newPasswordController = TextEditingController();
   final TextEditingController _confirmPasswordController =
       TextEditingController();
+  late final TextEditingController _gnbRoomIdController;
+  final TextEditingController _gnbPasscodeController = TextEditingController();
+  late final TextEditingController _gnbConfDirController;
+  late final TextEditingController _gnbIndexAddrController;
 
   bool _showRegCode = false;
   bool _showNewPassword = false;
+  bool _showGnbPasscode = false;
   bool _securityDirty = false;
+  bool _gnbDirty = false;
+  late String _gnbMode;
   late bool _authCode;
   late bool _authPrompt;
   late bool _authDual;
@@ -66,6 +73,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
     _serverUrlController = TextEditingController(text: st.serverUrl);
     _regCodeController = TextEditingController(text: st.registrationCode);
+    _gnbMode = st.gnb.mode;
+    _gnbRoomIdController = TextEditingController(text: st.gnb.roomId);
+    _gnbConfDirController = TextEditingController(text: st.gnb.customConfDir);
+    _gnbIndexAddrController = TextEditingController(
+      text: st.gnb.indexAddr.isNotEmpty
+          ? st.gnb.indexAddr
+          : kYqDefaultGnbIndexAddr,
+    );
     _syncSecurityFromState(st.security);
   }
 
@@ -74,6 +89,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
     super.didUpdateWidget(oldWidget);
     if (!_securityDirty) {
       _syncSecurityFromState(widget.bridge.state.security);
+    }
+    if (!_gnbDirty) {
+      _syncGnbFromState(widget.bridge.state.gnb);
+    }
+  }
+
+  void _syncGnbFromState(YqGnbState gnb) {
+    _gnbMode = gnb.mode;
+    if (_gnbRoomIdController.text != gnb.roomId) {
+      _gnbRoomIdController.text = gnb.roomId;
+    }
+    if (_gnbConfDirController.text != gnb.customConfDir) {
+      _gnbConfDirController.text = gnb.customConfDir;
+    }
+    final nextIndex = gnb.indexAddr.isNotEmpty
+        ? gnb.indexAddr
+        : kYqDefaultGnbIndexAddr;
+    if (_gnbIndexAddrController.text != nextIndex) {
+      _gnbIndexAddrController.text = nextIndex;
     }
   }
 
@@ -94,6 +128,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _regCodeController.dispose();
     _newPasswordController.dispose();
     _confirmPasswordController.dispose();
+    _gnbRoomIdController.dispose();
+    _gnbPasscodeController.dispose();
+    _gnbConfDirController.dispose();
+    _gnbIndexAddrController.dispose();
     super.dispose();
   }
 
@@ -1617,8 +1655,525 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         ),
         const SizedBox(height: 16),
+        _buildGnbCard(context, state),
+        const SizedBox(height: 16),
         _buildNetworkDoctorCard(context, state.doctor),
       ],
+    );
+  }
+
+  void _submitGnb({required bool enabled}) {
+    final submittedPasscode = _gnbPasscodeController.text.trim();
+    final res = widget.bridge.saveAndToggleGnb(
+      enabled: enabled,
+      mode: _gnbMode,
+      roomId: _gnbRoomIdController.text.trim(),
+      passcode: submittedPasscode,
+      customConfDir: _gnbConfDirController.text.trim(),
+      indexAddr: _gnbIndexAddrController.text.trim(),
+    );
+    if (res.ok) {
+      setState(() {
+        _gnbDirty = false;
+        if (submittedPasscode.isNotEmpty) {
+          _gnbPasscodeController.clear();
+        }
+      });
+    }
+  }
+
+  static String _formatGnbBytes(int bytes) {
+    if (bytes <= 0) return '0 B';
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) {
+      return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    }
+    if (bytes < 1024 * 1024 * 1024) {
+      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+    }
+    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+  }
+
+  Widget _buildGnbCard(BuildContext context, YqState state) {
+    final p = YqTheme.paletteOf(context);
+    final gnb = state.gnb;
+    final widePills = MediaQuery.sizeOf(context).width >= 720;
+
+    late final Color topBadgeBg;
+    late final Color topBadgeBorder;
+    late final Color topBadgeFg;
+    late final IconData topBadgeIcon;
+    late final String topBadgeLabel;
+
+    if (gnb.running) {
+      final ipLabel = gnb.virtualIp.isNotEmpty ? gnb.virtualIp : '分配中';
+      topBadgeBg = p.okBg;
+      topBadgeBorder = p.okBorder;
+      topBadgeFg = p.okFg;
+      topBadgeIcon = Icons.hub_rounded;
+      topBadgeLabel =
+          '已启用 · 本机 $ipLabel (Node ${gnb.localNodeId}) · 直连 ${gnb.directPeerCount} 台';
+    } else if (!gnb.supported) {
+      topBadgeBg = p.warnBg;
+      topBadgeBorder = p.warnBorder;
+      topBadgeFg = p.warnFg;
+      topBadgeIcon = Icons.warning_amber_rounded;
+      topBadgeLabel = '当前平台暂不支持 OpenGNB 虚拟网卡';
+    } else if (!gnb.binaryFound || !gnb.wintunFound) {
+      topBadgeBg = p.errorBg;
+      topBadgeBorder = p.errorBorder;
+      topBadgeFg = p.errorFg;
+      topBadgeIcon = Icons.error_outline_rounded;
+      topBadgeLabel = !gnb.binaryFound && !gnb.wintunFound
+          ? '组件缺失：未检测到 gnb.exe 与 wintun.dll'
+          : (!gnb.binaryFound
+                ? '组件缺失：未检测到 gnb.exe 组件'
+                : '组件缺失：未检测到 wintun.dll 签名驱动');
+    } else {
+      topBadgeBg = p.okBg;
+      topBadgeBorder = p.okBorder;
+      topBadgeFg = p.okFg;
+      topBadgeIcon = Icons.verified_rounded;
+      topBadgeLabel = 'WinTun 签名驱动就绪';
+    }
+
+    return YqSectionCard(
+      key: const Key('network_gnb_card'),
+      title: 'OpenGNB 内网直连 (P2P 虚拟专网)',
+      subtitle:
+          '基于 OpenGNB 多端口对称 NAT 打洞与微软 WHQL 签名 WinTun 虚拟网卡组建三层虚拟内网，远控优先走零中继直连，不通时 2.5s 自动回退中继',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Container(
+                key: const Key('gnb_top_status_badge'),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 7,
+                ),
+                decoration: BoxDecoration(
+                  color: topBadgeBg,
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: topBadgeBorder, width: 1.3),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(topBadgeIcon, size: 16, color: topBadgeBorder),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        topBadgeLabel,
+                        style: TextStyle(
+                          color: topBadgeFg,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (gnb.serviceManaged)
+                Container(
+                  key: const Key('gnb_service_managed_badge'),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 11,
+                    vertical: 6.5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: p.infoBg,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: p.infoBorder, width: 1.25),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.shield_outlined,
+                        size: 14,
+                        color: p.infoBorder,
+                      ),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
+                          '服务免 UAC 托管',
+                          style: TextStyle(
+                            color: p.infoFg,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+              color: p.cardSubtleBg,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: p.border),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '启用 OpenGNB 虚拟专网直连',
+                        style: TextStyle(
+                          color: p.textPrimary,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        gnb.serviceManaged
+                            ? '当前由 YQdesk 系统服务免弹窗零 UAC 自动守护虚拟网卡进程'
+                            : '开启后自动挂载虚拟内网地址，优先以零中继 P2P 通道发起远控连接',
+                        style: TextStyle(
+                          color: p.textSecondary,
+                          fontSize: 12.5,
+                          height: 1.35,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Switch(
+                  key: const Key('gnb_enable_switch'),
+                  value: gnb.enabled,
+                  onChanged: gnb.busy
+                      ? null
+                      : (next) => _submitGnb(enabled: next),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
+          Text(
+            '组网模式',
+            style: TextStyle(
+              color: p.textSecondary,
+              fontSize: 12.5,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 8),
+          YqSegmentedPills<String>(
+            key: const Key('gnb_mode_selector'),
+            expand: widePills,
+            value: _gnbMode,
+            onChanged: (nextMode) {
+              if (gnb.busy) return;
+              setState(() {
+                _gnbMode = nextMode;
+                _gnbDirty = true;
+              });
+            },
+            options: const [
+              YqPillOption(
+                value: 'account',
+                label: '同账号自动组网',
+                icon: Icons.verified_user_outlined,
+              ),
+              YqPillOption(
+                value: 'room',
+                label: '房间号组网',
+                icon: Icons.meeting_room_outlined,
+              ),
+              YqPillOption(
+                value: 'custom_conf',
+                label: '自定义 conf 目录',
+                icon: Icons.folder_open_rounded,
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          if (_gnbMode == 'account')
+            Container(
+              key: const Key('gnb_account_mode_info'),
+              padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 12),
+              decoration: BoxDecoration(
+                color: p.cardSubtleBg,
+                borderRadius: BorderRadius.circular(11),
+                border: Border.all(color: p.border),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(
+                    Icons.auto_awesome_rounded,
+                    size: 18,
+                    color: p.navActiveBorder,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      state.account.loggedIn
+                          ? '零配置说明：已登录账号（${state.account.username}），开启后自动同步当前登录账号下所有设备的虚拟网段 10.199.0.x 与节点路由，无需手动填写房间或密钥。'
+                          : '零配置说明：自动同步当前登录账号下所有设备虚拟网段 10.199.0.x 并自动协调唯一节点 ID；建议先在「我的设备」登录账号，或改用「房间号组网」。',
+                      style: TextStyle(
+                        color: p.textSecondary,
+                        fontSize: 12.5,
+                        height: 1.45,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            )
+          else if (_gnbMode == 'room') ...[
+            TextField(
+              key: const Key('gnb_room_id_field'),
+              controller: _gnbRoomIdController,
+              enabled: !gnb.busy,
+              onChanged: (_) => _gnbDirty = true,
+              decoration: const InputDecoration(
+                labelText: '组网房间号 (Room ID)',
+                hintText: '例如：team-studio-01（1~32 位字母/数字/连字符）',
+                helperMaxLines: 3,
+                prefixIcon: Icon(Icons.tag_rounded, size: 20),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              key: const Key('gnb_passcode_field'),
+              controller: _gnbPasscodeController,
+              enabled: !gnb.busy,
+              obscureText: !_showGnbPasscode,
+              onChanged: (_) => _gnbDirty = true,
+              decoration: InputDecoration(
+                labelText: '组网口令 (Passcode)',
+                hintText: gnb.passcodeSet
+                    ? '已设置口令，留空保持原口令'
+                    : '输入房间组网口令（仅本地派生 SHA-256 凭证）',
+                helperText: gnb.passcodeSet
+                    ? '已设置口令，留空保持原口令；口令仅用于本地派生房间摘要与端到端加密，明文永不上云'
+                    : '相同房间号与口令的设备将自动分配 10.199.1.x 虚拟内网地址，服务端不存储明文口令',
+                helperMaxLines: 3,
+                prefixIcon: const Icon(Icons.lock_outline_rounded, size: 20),
+                suffixIcon: IconButton(
+                  tooltip: _showGnbPasscode ? '隐藏口令' : '显示口令',
+                  onPressed: () =>
+                      setState(() => _showGnbPasscode = !_showGnbPasscode),
+                  icon: Icon(
+                    _showGnbPasscode
+                        ? Icons.visibility_off_rounded
+                        : Icons.visibility_rounded,
+                  ),
+                ),
+              ),
+            ),
+          ] else if (_gnbMode == 'custom_conf') ...[
+            TextField(
+              key: const Key('gnb_conf_dir_field'),
+              controller: _gnbConfDirController,
+              enabled: !gnb.busy,
+              onChanged: (_) => _gnbDirty = true,
+              decoration: const InputDecoration(
+                labelText: '自定义配置目录 (conf/<NodeID>)',
+                hintText: r'例如：C:\YQdesk\gnb\conf\1001',
+                helperText: '目录内需包含合法的 node.conf 与 route.conf 节点配置文件',
+                helperMaxLines: 3,
+                prefixIcon: Icon(Icons.folder_outlined, size: 20),
+              ),
+            ),
+          ],
+          const SizedBox(height: 12),
+          TextField(
+            key: const Key('gnb_index_addr_field'),
+            controller: _gnbIndexAddrController,
+            enabled: !gnb.busy,
+            onChanged: (_) => _gnbDirty = true,
+            decoration: const InputDecoration(
+              labelText: 'Public Index 寻址服务器',
+              hintText: kYqDefaultGnbIndexAddr,
+              helperText:
+                  '仅协助多端口对称 NAT 打洞寻址（零业务流量中转），默认 107.172.127.175/9001',
+              helperMaxLines: 3,
+              prefixIcon: Icon(Icons.public_rounded, size: 20),
+            ),
+          ),
+          const SizedBox(height: 16),
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              _buildPrimaryActionBtn(
+                context,
+                key: const Key('gnb_apply_btn'),
+                label: gnb.busy
+                    ? '正在应用组网…'
+                    : (gnb.enabled ? '保存并应用' : '保存并启用'),
+                icon: Icons.hub_rounded,
+                busy: gnb.busy,
+                onPressed: () => _submitGnb(enabled: true),
+              ),
+              OutlinedButton(
+                key: const Key('gnb_refresh_btn'),
+                onPressed: gnb.busy ? null : () => widget.bridge.refreshGnb(),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.refresh_rounded, size: 17),
+                    SizedBox(width: 8),
+                    Flexible(child: Text('刷新状态', softWrap: true)),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (gnb.statusMessage.trim().isNotEmpty &&
+              gnb.resolvedStatusKind != YqNetworkStatusKind.none) ...[
+            const SizedBox(height: 14),
+            YqStatusBanner(
+              key: const Key('gnb_status_banner'),
+              kind: gnb.resolvedStatusKind,
+              message: gnb.statusMessage,
+            ),
+          ],
+          if (gnb.peers.isNotEmpty) ...[
+            const SizedBox(height: 16),
+            Text(
+              '在线组网节点 (${gnb.peers.length})',
+              style: TextStyle(
+                color: p.textPrimary,
+                fontSize: 13.5,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 8),
+            for (var i = 0; i < gnb.peers.length; i++) ...[
+              if (i > 0) const SizedBox(height: 8),
+              _buildGnbPeerRow(context, gnb.peers[i]),
+            ],
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildGnbPeerRow(BuildContext context, YqGnbPeer peer) {
+    final p = YqTheme.paletteOf(context);
+    final hasLabel = peer.label.trim().isNotEmpty;
+    final badgeBg = peer.direct ? p.okBg : p.warnBg;
+    final badgeBorder = peer.direct ? p.okBorder : p.warnBorder;
+    final badgeFg = peer.direct ? p.okFg : p.warnFg;
+    final badgeText = peer.direct ? 'P2P 直连' : '打洞寻址中';
+    final latencyText = peer.latencyMs > 0 ? '${peer.latencyMs} ms' : '-- ms';
+    final trafficText =
+        '↓ ${_formatGnbBytes(peer.rxBytes)} · ↑ ${_formatGnbBytes(peer.txBytes)}';
+
+    return Container(
+      key: Key('gnb_peer_row_${peer.nodeId}'),
+      padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 11),
+      decoration: BoxDecoration(
+        color: p.cardSubtleBg,
+        borderRadius: BorderRadius.circular(11),
+        border: Border.all(color: p.border),
+      ),
+      child: Wrap(
+        spacing: 10,
+        runSpacing: 8,
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (hasLabel)
+                Text(
+                  peer.label.trim(),
+                  style: TextStyle(
+                    color: p.textPrimary,
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(
+                  color: p.cardBg,
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(color: p.border),
+                ),
+                child: Text(
+                  'Node ${peer.nodeId}',
+                  style: YqTheme.monoStyle(
+                    color: p.textSecondary,
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              if (peer.virtualIp.isNotEmpty)
+                Text(
+                  peer.virtualIp,
+                  style: YqTheme.monoStyle(
+                    color: p.okFg,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+            ],
+          ),
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: badgeBg,
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: badgeBorder),
+                ),
+                child: Text(
+                  badgeText,
+                  style: TextStyle(
+                    color: badgeFg,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              Text(
+                latencyText,
+                style: YqTheme.monoStyle(
+                  color: peer.direct ? p.okFg : p.textSecondary,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              Text(
+                trafficText,
+                style: YqTheme.monoStyle(
+                  color: p.textMuted,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 

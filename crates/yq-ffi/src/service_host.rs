@@ -52,6 +52,26 @@ fn default_true() -> bool {
     true
 }
 
+/// Zero-secret live GNB status sampled by `yq-service` every 2.5s via
+/// `gnb_ctl.exe -b %ProgramData%\YQdesk\gnb\gnb.map -s --address-secure=off`
+/// and published inside `service_status.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceGnbStatus {
+    pub binary_found: bool,
+    pub wintun_found: bool,
+    pub running: bool,
+    pub pid: u32,
+    pub wan4_port: u16,
+    pub local_node_id: u64,
+    pub virtual_ip: String,
+    pub direct_peer_count: u32,
+    pub status_message: String,
+    pub status_kind: String,
+    pub peers: Vec<crate::state::GnbPeerSnapshot>,
+    pub updated_unix_ms: u64,
+}
+
 /// Public status file written by `yq-service --agent` to
 /// `%ProgramData%\YQdesk\service_status.json`.
 ///
@@ -74,6 +94,8 @@ pub struct ServiceStatusFile {
     pub account_username: String,
     #[serde(default)]
     pub account_bound: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gnb: Option<ServiceGnbStatus>,
     pub updated_unix_ms: u64,
 }
 
@@ -92,6 +114,7 @@ impl Default for ServiceStatusFile {
             network_status_kind: String::new(),
             account_username: String::new(),
             account_bound: false,
+            gnb: None,
             updated_unix_ms: 0,
         }
     }
@@ -189,6 +212,17 @@ pub fn service_private_dir(root: &Path) -> PathBuf {
     root.join("private")
 }
 
+pub fn service_gnb_dir(root: &Path) -> PathBuf {
+    root.join("gnb")
+}
+
+/// Zero-secret GNB status file at `%ProgramData%\YQdesk\gnb_status.json`
+/// (kept outside the `SYSTEM`-only `gnb\` directory so unelevated GUI can read
+/// it with `STATUS_FILE_SDDL`, while `gnb\gnb.map` stays `PRIVATE_DIR_SDDL`).
+pub fn service_gnb_status_path(root: &Path) -> PathBuf {
+    root.join("gnb_status.json")
+}
+
 pub fn service_status_path(root: &Path) -> PathBuf {
     root.join("service_status.json")
 }
@@ -271,6 +305,34 @@ fn read_json_with_retry<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T
 
 pub fn read_service_status(root: &Path) -> Option<ServiceStatusFile> {
     read_json_with_retry(&service_status_path(root))
+}
+
+pub fn write_service_gnb_status(root: &Path, gnb: &ServiceGnbStatus) -> Result<(), String> {
+    crate::service_ipc::ensure_not_reparse_point(root)?;
+    std::fs::create_dir_all(root)
+        .map_err(|e| format!("无法创建服务状态目录 {}：{e}", root.display()))?;
+    crate::service_ipc::ensure_not_reparse_point(root)?;
+    let status_path = service_gnb_status_path(root);
+    crate::service_ipc::ensure_not_reparse_point(&status_path)?;
+    let json =
+        serde_json::to_vec_pretty(gnb).map_err(|e| format!("序列化 gnb_status.json 失败：{e}"))?;
+    write_preserving_dacl(&status_path, &json)?;
+
+    // Propagate into `service_status.json` immediately so GUI polling observes
+    // updates even when no interactive console `--agent` is active.
+    let mut svc_status = read_service_status(root).unwrap_or_default();
+    svc_status.gnb = Some(gnb.clone());
+    if svc_status.updated_unix_ms == 0 {
+        svc_status.updated_unix_ms = gnb.updated_unix_ms;
+    }
+    write_service_status(root, &svc_status)
+}
+
+pub fn read_service_gnb_status(root: &Path) -> Option<ServiceGnbStatus> {
+    crate::service_ipc::ensure_not_reparse_point(root).ok()?;
+    let path = service_gnb_status_path(root);
+    crate::service_ipc::ensure_not_reparse_point(&path).ok()?;
+    read_json_with_retry(&path).or_else(|| read_service_status(root).and_then(|s| s.gnb))
 }
 
 pub fn read_owner_code(root: &Path) -> Option<OwnerCodeFile> {
@@ -580,6 +642,10 @@ impl ServiceCoordinator {
 
     pub fn is_delegated(&self) -> bool {
         self.delegated_flag.load(Ordering::Acquire)
+    }
+
+    pub fn status_root(&self) -> &Path {
+        &self.status_root
     }
 
     /// Records the user's preferred GUI `allow_remote` toggle without clobbering
@@ -999,6 +1065,12 @@ pub async fn run_headless_service_agent_async(
             }
         }
 
+        let svc_gnb = read_service_gnb_status(&root_dir);
+        let gnb_running = svc_gnb.as_ref().is_some_and(|g| g.running);
+        if state.lock().gnb.running != gnb_running {
+            state.update(|s| s.gnb.running = gnb_running);
+        }
+
         let now_ms = unix_ms_now();
         let active_desktop = current_active_desktop_name();
         let snap = state.snapshot();
@@ -1015,6 +1087,7 @@ pub async fn run_headless_service_agent_async(
             network_status_kind: snap.network_status_kind,
             account_username: snap.account.username,
             account_bound: snap.account.this_device_bound,
+            gnb: svc_gnb,
             updated_unix_ms: now_ms,
         };
         if let Err(err) = write_service_status(&root_dir, &status) {
@@ -1068,6 +1141,7 @@ pub async fn run_headless_service_agent_async(
         network_status_kind: snap.network_status_kind,
         account_username: snap.account.username,
         account_bound: snap.account.this_device_bound,
+        gnb: read_service_gnb_status(&root_dir),
         updated_unix_ms: unix_ms_now(),
     };
     let _ = write_service_status(&root_dir, &stopped);
@@ -1106,6 +1180,7 @@ mod tests {
             network_status_kind: "success".to_owned(),
             account_username: "alice".to_owned(),
             account_bound: true,
+            gnb: None,
             updated_unix_ms: 100_000,
         };
         write_service_status(dir.path(), &status).unwrap();
@@ -1256,6 +1331,7 @@ mod tests {
             network_status_kind: "success".to_owned(),
             account_username: String::new(),
             account_bound: false,
+            gnb: None,
             updated_unix_ms: 50_000,
         };
         let owner_code = OwnerCodeFile {

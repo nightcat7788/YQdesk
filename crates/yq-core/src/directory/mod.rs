@@ -12,14 +12,16 @@ use std::pin::Pin;
 
 use iroh::{EndpointAddr, SecretKey};
 
+pub use crate::gnb::{GnbMeshLease, GnbMeshPeer};
 pub use fake::FakeDirectory;
 pub use http::HttpDirectory;
 pub use proto::{
     ACCOUNT_TOKEN_HEADER, AccountAuthReply, AccountBindDeviceRequest, AccountDeviceMetaRequest,
     AccountLoginRequest, AccountRegisterRequest, ChallengeReply, ChallengeRequest,
-    CreateShareReply, CreateShareRequest, DeviceRow, DevicesReply, LookupReply, NonceCache,
-    PublishRequest, REGISTRATION_CODE_HEADER, RegisterReply, RegisterRequest, RelayReply,
-    RevokeShareRequest, SignedHeaders, VerifyError, sign_headers, signature_input, verify_headers,
+    CreateShareReply, CreateShareRequest, DeviceRow, DevicesReply, GnbAccountRequest,
+    GnbRoomRequest, LookupReply, NonceCache, PublishRequest, REGISTRATION_CODE_HEADER,
+    RegisterReply, RegisterRequest, RelayReply, RevokeShareRequest, SignedHeaders, VerifyError,
+    sign_headers, signature_input, verify_headers,
 };
 
 /// Every route sits under this prefix on the server.
@@ -154,6 +156,21 @@ pub trait Directory: Send + Sync {
         _secret: &SecretKey,
         _req: &RevokeShareRequest,
     ) -> Pin<Box<dyn Future<Output = Result<(), DirectoryError>> + Send + '_>> {
+        Box::pin(std::future::ready(Err(DirectoryError::Status(501))))
+    }
+
+    fn gnb_account(
+        &self,
+        _token: &str,
+        _req: &GnbAccountRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<GnbMeshLease, DirectoryError>> + Send + '_>> {
+        Box::pin(std::future::ready(Err(DirectoryError::Status(501))))
+    }
+
+    fn gnb_room(
+        &self,
+        _req: &GnbRoomRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<GnbMeshLease, DirectoryError>> + Send + '_>> {
         Box::pin(std::future::ready(Err(DirectoryError::Status(501))))
     }
 }

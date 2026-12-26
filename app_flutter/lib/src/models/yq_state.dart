@@ -1066,6 +1066,298 @@ class YqAiSkillState {
   );
 }
 
+const String kYqDefaultGnbIndexAddr = '107.172.127.175/9001';
+
+String _parseGnbMode(Object? raw) {
+  switch (_asString(raw).trim().toLowerCase()) {
+    case 'room':
+      return 'room';
+    case 'custom_conf':
+    case 'customconf':
+      return 'custom_conf';
+    case 'account':
+    default:
+      return 'account';
+  }
+}
+
+class YqGnbPeer {
+  const YqGnbPeer({
+    this.nodeId = 0,
+    this.label = '',
+    this.virtualIp = '',
+    this.direct = false,
+    this.latencyMs = 0,
+    this.rxBytes = 0,
+    this.txBytes = 0,
+  });
+
+  final int nodeId;
+  final String label;
+  final String virtualIp;
+  final bool direct;
+  final int latencyMs;
+  final int rxBytes;
+  final int txBytes;
+
+  factory YqGnbPeer.fromJson(Map<String, dynamic> json) {
+    final rawNodeId = _asInt(json['nodeId']);
+    final rawLatency = _asInt(json['latencyMs']);
+    final rawRx = _asInt(json['rxBytes']);
+    final rawTx = _asInt(json['txBytes']);
+    return YqGnbPeer(
+      nodeId: rawNodeId < 0 ? 0 : rawNodeId,
+      label: _asString(json['label']),
+      virtualIp: _asString(json['virtualIp']).trim(),
+      direct: _asBool(json['direct']),
+      latencyMs: rawLatency < 0 ? 0 : rawLatency,
+      rxBytes: rawRx < 0 ? 0 : rawRx,
+      txBytes: rawTx < 0 ? 0 : rawTx,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'nodeId': nodeId,
+    'label': label,
+    'virtualIp': virtualIp,
+    'direct': direct,
+    'latencyMs': latencyMs,
+    'rxBytes': rxBytes,
+    'txBytes': txBytes,
+  };
+
+  YqGnbPeer copyWith({
+    int? nodeId,
+    String? label,
+    String? virtualIp,
+    bool? direct,
+    int? latencyMs,
+    int? rxBytes,
+    int? txBytes,
+  }) {
+    return YqGnbPeer(
+      nodeId: nodeId ?? this.nodeId,
+      label: label ?? this.label,
+      virtualIp: virtualIp ?? this.virtualIp,
+      direct: direct ?? this.direct,
+      latencyMs: latencyMs ?? this.latencyMs,
+      rxBytes: rxBytes ?? this.rxBytes,
+      txBytes: txBytes ?? this.txBytes,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is YqGnbPeer &&
+        other.nodeId == nodeId &&
+        other.label == label &&
+        other.virtualIp == virtualIp &&
+        other.direct == direct &&
+        other.latencyMs == latencyMs &&
+        other.rxBytes == rxBytes &&
+        other.txBytes == txBytes;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    nodeId,
+    label,
+    virtualIp,
+    direct,
+    latencyMs,
+    rxBytes,
+    txBytes,
+  );
+}
+
+class YqGnbState {
+  const YqGnbState({
+    this.supported = false,
+    this.binaryFound = false,
+    this.wintunFound = false,
+    this.enabled = false,
+    this.running = false,
+    this.busy = false,
+    this.serviceManaged = false,
+    this.mode = 'account',
+    this.roomId = '',
+    this.passcodeSet = false,
+    this.customConfDir = '',
+    this.indexAddr = kYqDefaultGnbIndexAddr,
+    this.localNodeId = 0,
+    this.virtualIp = '',
+    this.directPeerCount = 0,
+    this.statusMessage = '',
+    this.statusKind = 'none',
+    this.peers = const [],
+  });
+
+  final bool supported;
+  final bool binaryFound;
+  final bool wintunFound;
+  final bool enabled;
+  final bool running;
+  final bool busy;
+  final bool serviceManaged;
+
+  /// `'account' | 'room' | 'custom_conf'`
+  final String mode;
+  final String roomId;
+  final bool passcodeSet;
+  final String customConfDir;
+  final String indexAddr;
+  final int localNodeId;
+  final String virtualIp;
+  final int directPeerCount;
+  final String statusMessage;
+
+  /// `'none' | 'info' | 'ok' | 'error'`
+  final String statusKind;
+  final List<YqGnbPeer> peers;
+
+  YqNetworkStatusKind get resolvedStatusKind =>
+      _parseNetworkKind(statusKind, statusMessage.trim());
+
+  factory YqGnbState.fromJson(Map<String, dynamic> json) {
+    final statusMsg = _asString(json['statusMessage']);
+    final rawIndex = _asString(json['indexAddr']).trim();
+    final rawNodeId = _asInt(json['localNodeId']);
+    final rawDirectCount = _asInt(json['directPeerCount']);
+    return YqGnbState(
+      supported: _asBool(json['supported']),
+      binaryFound: _asBool(json['binaryFound']),
+      wintunFound: _asBool(json['wintunFound']),
+      enabled: _asBool(json['enabled']),
+      running: _asBool(json['running']),
+      busy: _asBool(json['busy']),
+      serviceManaged: _asBool(json['serviceManaged']),
+      mode: _parseGnbMode(json['mode']),
+      roomId: _asString(json['roomId']).trim(),
+      passcodeSet: _asBool(json['passcodeSet']),
+      customConfDir: _asString(json['customConfDir']).trim(),
+      indexAddr: rawIndex.isNotEmpty ? rawIndex : kYqDefaultGnbIndexAddr,
+      localNodeId: rawNodeId < 0 ? 0 : rawNodeId,
+      virtualIp: _asString(json['virtualIp']).trim(),
+      directPeerCount: rawDirectCount < 0 ? 0 : rawDirectCount,
+      statusMessage: statusMsg,
+      statusKind: _parseStatusKindString(json['statusKind'], statusMsg.trim()),
+      peers: List<YqGnbPeer>.unmodifiable(
+        _asList(json['peers']).map((e) => YqGnbPeer.fromJson(_asMap(e))),
+      ),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'supported': supported,
+    'binaryFound': binaryFound,
+    'wintunFound': wintunFound,
+    'enabled': enabled,
+    'running': running,
+    'busy': busy,
+    'serviceManaged': serviceManaged,
+    'mode': mode,
+    'roomId': roomId,
+    'passcodeSet': passcodeSet,
+    'customConfDir': customConfDir,
+    'indexAddr': indexAddr,
+    'localNodeId': localNodeId,
+    'virtualIp': virtualIp,
+    'directPeerCount': directPeerCount,
+    'statusMessage': statusMessage,
+    'statusKind': statusKind,
+    'peers': peers.map((e) => e.toJson()).toList(growable: false),
+  };
+
+  YqGnbState copyWith({
+    bool? supported,
+    bool? binaryFound,
+    bool? wintunFound,
+    bool? enabled,
+    bool? running,
+    bool? busy,
+    bool? serviceManaged,
+    String? mode,
+    String? roomId,
+    bool? passcodeSet,
+    String? customConfDir,
+    String? indexAddr,
+    int? localNodeId,
+    String? virtualIp,
+    int? directPeerCount,
+    String? statusMessage,
+    String? statusKind,
+    List<YqGnbPeer>? peers,
+  }) {
+    return YqGnbState(
+      supported: supported ?? this.supported,
+      binaryFound: binaryFound ?? this.binaryFound,
+      wintunFound: wintunFound ?? this.wintunFound,
+      enabled: enabled ?? this.enabled,
+      running: running ?? this.running,
+      busy: busy ?? this.busy,
+      serviceManaged: serviceManaged ?? this.serviceManaged,
+      mode: mode ?? this.mode,
+      roomId: roomId ?? this.roomId,
+      passcodeSet: passcodeSet ?? this.passcodeSet,
+      customConfDir: customConfDir ?? this.customConfDir,
+      indexAddr: indexAddr ?? this.indexAddr,
+      localNodeId: localNodeId ?? this.localNodeId,
+      virtualIp: virtualIp ?? this.virtualIp,
+      directPeerCount: directPeerCount ?? this.directPeerCount,
+      statusMessage: statusMessage ?? this.statusMessage,
+      statusKind: statusKind ?? this.statusKind,
+      peers: peers != null ? List<YqGnbPeer>.unmodifiable(peers) : this.peers,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is YqGnbState &&
+        other.supported == supported &&
+        other.binaryFound == binaryFound &&
+        other.wintunFound == wintunFound &&
+        other.enabled == enabled &&
+        other.running == running &&
+        other.busy == busy &&
+        other.serviceManaged == serviceManaged &&
+        other.mode == mode &&
+        other.roomId == roomId &&
+        other.passcodeSet == passcodeSet &&
+        other.customConfDir == customConfDir &&
+        other.indexAddr == indexAddr &&
+        other.localNodeId == localNodeId &&
+        other.virtualIp == virtualIp &&
+        other.directPeerCount == directPeerCount &&
+        other.statusMessage == statusMessage &&
+        other.statusKind == statusKind &&
+        _listEquals(other.peers, peers);
+  }
+
+  @override
+  int get hashCode => Object.hashAll([
+    supported,
+    binaryFound,
+    wintunFound,
+    enabled,
+    running,
+    busy,
+    serviceManaged,
+    mode,
+    roomId,
+    passcodeSet,
+    customConfDir,
+    indexAddr,
+    localNodeId,
+    virtualIp,
+    directPeerCount,
+    statusMessage,
+    statusKind,
+    Object.hashAll(peers),
+  ]);
+}
+
 class YqTerminalState {
   const YqTerminalState({
     this.phase = YqTerminalPhase.closed,
@@ -1648,6 +1940,7 @@ class YqLanDeviceItem {
     this.ip = '',
     this.accountBound = false,
     this.lastSeenUnixMs = 0,
+    this.gnbIp = '',
   });
 
   final String id;
@@ -1659,6 +1952,7 @@ class YqLanDeviceItem {
   final String ip;
   final bool accountBound;
   final int lastSeenUnixMs;
+  final String gnbIp;
 
   String get displayIp => ip.isNotEmpty ? ip : _extractHostFromAddr(lanAddr);
 
@@ -1674,6 +1968,7 @@ class YqLanDeviceItem {
       isLan: true,
       lanAddr: lanAddr,
       lanTarget: id,
+      gnbIp: gnbIp,
     );
   }
 
@@ -1690,8 +1985,22 @@ class YqLanDeviceItem {
       ip: rawIp.isNotEmpty ? rawIp : _extractHostFromAddr(lanAddr),
       accountBound: _asBool(json['accountBound']),
       lastSeenUnixMs: _asInt(json['lastSeenUnixMs']),
+      gnbIp: _asString(json['gnbIp']).trim(),
     );
   }
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'endpointId': endpointId,
+    'shortId': shortId,
+    'name': name,
+    'platform': platform,
+    'lanAddr': lanAddr,
+    'ip': ip,
+    'accountBound': accountBound,
+    'lastSeenUnixMs': lastSeenUnixMs,
+    'gnbIp': gnbIp,
+  };
 
   YqLanDeviceItem copyWith({
     String? id,
@@ -1703,6 +2012,7 @@ class YqLanDeviceItem {
     String? ip,
     bool? accountBound,
     int? lastSeenUnixMs,
+    String? gnbIp,
   }) {
     return YqLanDeviceItem(
       id: id ?? this.id,
@@ -1714,9 +2024,42 @@ class YqLanDeviceItem {
       ip: ip ?? this.ip,
       accountBound: accountBound ?? this.accountBound,
       lastSeenUnixMs: lastSeenUnixMs ?? this.lastSeenUnixMs,
+      gnbIp: gnbIp ?? this.gnbIp,
     );
   }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is YqLanDeviceItem &&
+        other.id == id &&
+        other.endpointId == endpointId &&
+        other.shortId == shortId &&
+        other.name == name &&
+        other.platform == platform &&
+        other.lanAddr == lanAddr &&
+        other.ip == ip &&
+        other.accountBound == accountBound &&
+        other.lastSeenUnixMs == lastSeenUnixMs &&
+        other.gnbIp == gnbIp;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    id,
+    endpointId,
+    shortId,
+    name,
+    platform,
+    lanAddr,
+    ip,
+    accountBound,
+    lastSeenUnixMs,
+    gnbIp,
+  );
 }
+
+typedef YqLanDevice = YqLanDeviceItem;
 
 String _extractHostFromAddr(String addr) {
   final trimmed = addr.trim();
@@ -1755,6 +2098,7 @@ class YqDeviceItem {
     this.lanTarget = '',
     this.tags = const [],
     this.healthSummary = '',
+    this.gnbIp = '',
   });
 
   final String id;
@@ -1774,6 +2118,7 @@ class YqDeviceItem {
   final String lanTarget;
   final List<String> tags;
   final String healthSummary;
+  final String gnbIp;
 
   String get effectiveTarget => lanTarget.isNotEmpty ? lanTarget : id;
   String get lanIp => _extractHostFromAddr(lanAddr);
@@ -1805,6 +2150,7 @@ class YqDeviceItem {
       lanTarget: _asString(json['lanTarget']),
       tags: List<String>.unmodifiable(parsedTags),
       healthSummary: _asString(json['healthSummary']),
+      gnbIp: _asString(json['gnbIp']).trim(),
     );
   }
 
@@ -1826,6 +2172,7 @@ class YqDeviceItem {
     'lanTarget': lanTarget,
     'tags': List<String>.unmodifiable(tags),
     'healthSummary': healthSummary,
+    'gnbIp': gnbIp,
   };
 
   YqDeviceItem copyWith({
@@ -1845,6 +2192,7 @@ class YqDeviceItem {
     String? lanTarget,
     List<String>? tags,
     String? healthSummary,
+    String? gnbIp,
   }) {
     return YqDeviceItem(
       id: id,
@@ -1864,6 +2212,7 @@ class YqDeviceItem {
       lanTarget: lanTarget ?? this.lanTarget,
       tags: tags != null ? List<String>.unmodifiable(tags) : this.tags,
       healthSummary: healthSummary ?? this.healthSummary,
+      gnbIp: gnbIp ?? this.gnbIp,
     );
   }
 
@@ -1887,7 +2236,8 @@ class YqDeviceItem {
         other.lanAddr == lanAddr &&
         other.lanTarget == lanTarget &&
         _listEquals(other.tags, tags) &&
-        other.healthSummary == healthSummary;
+        other.healthSummary == healthSummary &&
+        other.gnbIp == gnbIp;
   }
 
   @override
@@ -1909,8 +2259,11 @@ class YqDeviceItem {
     lanTarget,
     Object.hashAll(tags),
     healthSummary,
+    gnbIp,
   ]);
 }
+
+typedef YqDevice = YqDeviceItem;
 
 class YqRecentDevice {
   const YqRecentDevice({
@@ -2618,6 +2971,7 @@ class YqState {
     this.share = const YqShareLinkState(),
     this.doctor = const YqNetworkDoctorState(),
     this.aiSkill = const YqAiSkillState(),
+    this.gnb = const YqGnbState(),
     this.devices = const [],
     this.recentDevices = const [],
     this.wolTargets = const [],
@@ -2658,6 +3012,7 @@ class YqState {
   final YqShareLinkState share;
   final YqNetworkDoctorState doctor;
   final YqAiSkillState aiSkill;
+  final YqGnbState gnb;
   final List<YqDeviceItem> devices;
   final List<YqRecentDevice> recentDevices;
   final List<YqWolTarget> wolTargets;
@@ -2713,6 +3068,7 @@ class YqState {
       share: YqShareLinkState.fromJson(_asMap(json['share'])),
       doctor: YqNetworkDoctorState.fromJson(_asMap(json['doctor'])),
       aiSkill: YqAiSkillState.fromJson(_asMap(json['aiSkill'])),
+      gnb: YqGnbState.fromJson(_asMap(json['gnb'])),
       devices: _asList(json['devices'])
           .map((e) => YqDeviceItem.fromJson(_asMap(e)))
           .toList(growable: false),
@@ -2769,6 +3125,7 @@ class YqState {
     YqShareLinkState? share,
     YqNetworkDoctorState? doctor,
     YqAiSkillState? aiSkill,
+    YqGnbState? gnb,
     List<YqDeviceItem>? devices,
     List<YqRecentDevice>? recentDevices,
     List<YqWolTarget>? wolTargets,
@@ -2810,6 +3167,7 @@ class YqState {
       share: share ?? this.share,
       doctor: doctor ?? this.doctor,
       aiSkill: aiSkill ?? this.aiSkill,
+      gnb: gnb ?? this.gnb,
       devices: devices ?? this.devices,
       recentDevices: recentDevices ?? this.recentDevices,
       wolTargets: wolTargets ?? this.wolTargets,

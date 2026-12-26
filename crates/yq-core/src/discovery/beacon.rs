@@ -358,6 +358,99 @@ pub async fn probe_targets(
     Ok(devices)
 }
 
+/// Active unicast UDP probe helper for Layer-3 point-to-point virtual adapters
+/// (such as OpenGNB `WinTun` interfaces that do not forward L2 broadcast):
+/// sends signed-challenge `UDP 48710` probes directly to each peer `tun_ipv4`,
+/// verifies Ed25519 signatures and echoed nonces, and returns discovered [`LanDevice`]s.
+pub async fn probe_unicast_addrs(
+    addrs: &[Ipv4Addr],
+    port: u16,
+    timeout: Duration,
+) -> Vec<LanDevice> {
+    probe_unicast_addrs_filtered(addrs, port, timeout, None).await
+}
+
+/// Like [`probe_unicast_addrs`], additionally filtering out `local_id` when known.
+pub async fn probe_unicast_addrs_filtered(
+    addrs: &[Ipv4Addr],
+    port: u16,
+    timeout: Duration,
+    local_id: Option<&EndpointId>,
+) -> Vec<LanDevice> {
+    if port == 0 || addrs.is_empty() {
+        return Vec::new();
+    }
+    let mut targets: Vec<SocketAddr> = Vec::with_capacity(addrs.len());
+    for &ip in addrs {
+        if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+            continue;
+        }
+        let target = SocketAddr::V4(SocketAddrV4::new(ip, port));
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    if targets.is_empty() {
+        return Vec::new();
+    }
+
+    let bind_ip = if targets.iter().all(|t| t.ip().is_loopback()) {
+        Ipv4Addr::LOCALHOST
+    } else {
+        Ipv4Addr::UNSPECIFIED
+    };
+    let Ok(socket) = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(bind_ip, 0))).await else {
+        return Vec::new();
+    };
+
+    let mut nonce_bytes = [0u8; 16];
+    if getrandom::getrandom(&mut nonce_bytes).is_err() {
+        return Vec::new();
+    }
+    let nonce = URL_SAFE_NO_PAD.encode(nonce_bytes);
+    let probe = ProbePacket {
+        magic: BEACON_MAGIC.to_owned(),
+        kind: "probe".to_owned(),
+        nonce: nonce.clone(),
+        ts: unix_ms_now(),
+    };
+    let Ok(wire) = serde_json::to_vec(&probe) else {
+        return Vec::new();
+    };
+
+    for &target in &targets {
+        let _ = socket.send_to(&wire, target).await;
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut devices: Vec<LanDevice> = Vec::new();
+    let mut replied_targets: Vec<SocketAddr> = Vec::with_capacity(targets.len());
+    let mut buf = [0u8; MAX_PACKET_BYTES];
+
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        match tokio::time::timeout(remaining, socket.recv_from(&mut buf)).await {
+            Ok(Ok((len, src))) => {
+                if let Some(device) = verify_beacon_reply(&buf[..len], src, &nonce, local_id) {
+                    if let Some(existing) = devices.iter_mut().find(|d| d.id_b64 == device.id_b64) {
+                        merge_lan_device_in_place(existing, device);
+                    } else {
+                        devices.push(device);
+                    }
+                    if targets.contains(&src) && !replied_targets.contains(&src) {
+                        replied_targets.push(src);
+                        if replied_targets.len() >= targets.len() {
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
+
+    devices
+}
+
 /// Active LAN UDP probe helper: broadcasts to `255.255.255.255:<port>` and
 /// every usable local IPv4 `/24` broadcast derived from `local_ips`.
 pub async fn probe_lan(
@@ -533,5 +626,56 @@ mod tests {
                 "10.0.5.255:48710".parse::<SocketAddr>().unwrap(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn probe_unicast_addrs_verifies_ed25519_signature_over_loopback() {
+        let peer_secret = SecretKey::from([55u8; 32]);
+        let peer_id = peer_secret.public();
+        let (_id_tx, id_rx) = watch::channel(Some(BeaconIdentity {
+            quic_port: 61234,
+            name: "GNB-Peer-PC".to_owned(),
+            platform: "windows".to_owned(),
+            short_id: "555666777".to_owned(),
+        }));
+        let (shut_tx, shut_rx) = watch::channel(false);
+
+        let (resp_addr, handle) =
+            bind_beacon_responder("127.0.0.1:0".parse().unwrap(), peer_secret, id_rx, shut_rx)
+                .await
+                .expect("responder bind");
+
+        let found = probe_unicast_addrs(
+            &[
+                Ipv4Addr::LOCALHOST,
+                Ipv4Addr::UNSPECIFIED,
+                Ipv4Addr::BROADCAST,
+            ],
+            resp_addr.port(),
+            Duration::from_millis(400),
+        )
+        .await;
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id_b64, txt_id(&peer_id));
+        assert_eq!(
+            found[0].addr,
+            "127.0.0.1:61234".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(found[0].name, "GNB-Peer-PC");
+        assert_eq!(found[0].short_id, "555666777");
+
+        // Self-filtering variant filters own EndpointId.
+        let self_filtered = probe_unicast_addrs_filtered(
+            &[Ipv4Addr::LOCALHOST],
+            resp_addr.port(),
+            Duration::from_millis(120),
+            Some(&peer_id),
+        )
+        .await;
+        assert!(self_filtered.is_empty());
+
+        let _ = shut_tx.send(true);
+        let _ = handle.await;
     }
 }
