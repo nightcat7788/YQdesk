@@ -697,6 +697,109 @@ class YqVddState {
       Object.hash(supported, installed, backend, statusMessage);
 }
 
+class YqShareLinkState {
+  const YqShareLinkState({
+    this.active = false,
+    this.busy = false,
+    this.shareId = '',
+    this.shareUrl = '',
+    this.expiresUnixMs = 0,
+    this.statusMessage = '',
+    this.statusKind = 'none',
+  });
+
+  final bool active;
+  final bool busy;
+  final String shareId;
+  final String shareUrl;
+  final int expiresUnixMs;
+  final String statusMessage;
+
+  /// `'none' | 'info' | 'ok' | 'error'`
+  final String statusKind;
+
+  YqNetworkStatusKind get resolvedStatusKind =>
+      _parseNetworkKind(statusKind, statusMessage);
+
+  int remainingMinutes({int? nowUnixMs}) {
+    if (expiresUnixMs <= 0) {
+      return active ? 15 : 0;
+    }
+    final now = nowUnixMs ?? DateTime.now().millisecondsSinceEpoch;
+    final diffMs = expiresUnixMs - now;
+    if (diffMs <= 0) return 0;
+    return (diffMs / 60000).ceil();
+  }
+
+  factory YqShareLinkState.fromJson(Map<String, dynamic> json) {
+    final statusMsg = _asString(json['statusMessage']);
+    final rawExpires = _asInt(json['expiresUnixMs']);
+    return YqShareLinkState(
+      active: _asBool(json['active']),
+      busy: _asBool(json['busy']),
+      shareId: _asString(json['shareId']),
+      shareUrl: _asString(json['shareUrl']),
+      expiresUnixMs: rawExpires < 0 ? 0 : rawExpires,
+      statusMessage: statusMsg,
+      statusKind: _parseStatusKindString(json['statusKind'], statusMsg),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'active': active,
+    'busy': busy,
+    'shareId': shareId,
+    'shareUrl': shareUrl,
+    'expiresUnixMs': expiresUnixMs,
+    'statusMessage': statusMessage,
+    'statusKind': statusKind,
+  };
+
+  YqShareLinkState copyWith({
+    bool? active,
+    bool? busy,
+    String? shareId,
+    String? shareUrl,
+    int? expiresUnixMs,
+    String? statusMessage,
+    String? statusKind,
+  }) {
+    return YqShareLinkState(
+      active: active ?? this.active,
+      busy: busy ?? this.busy,
+      shareId: shareId ?? this.shareId,
+      shareUrl: shareUrl ?? this.shareUrl,
+      expiresUnixMs: expiresUnixMs ?? this.expiresUnixMs,
+      statusMessage: statusMessage ?? this.statusMessage,
+      statusKind: statusKind ?? this.statusKind,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is YqShareLinkState &&
+        other.active == active &&
+        other.busy == busy &&
+        other.shareId == shareId &&
+        other.shareUrl == shareUrl &&
+        other.expiresUnixMs == expiresUnixMs &&
+        other.statusMessage == statusMessage &&
+        other.statusKind == statusKind;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    active,
+    busy,
+    shareId,
+    shareUrl,
+    expiresUnixMs,
+    statusMessage,
+    statusKind,
+  );
+}
+
 class YqTerminalState {
   const YqTerminalState({
     this.phase = YqTerminalPhase.closed,
@@ -2245,6 +2348,7 @@ class YqState {
     this.security = const YqSecurityState(),
     this.service = const YqServiceState(),
     this.vdd = const YqVddState(),
+    this.share = const YqShareLinkState(),
     this.devices = const [],
     this.recentDevices = const [],
     this.wolTargets = const [],
@@ -2282,6 +2386,7 @@ class YqState {
   final YqSecurityState security;
   final YqServiceState service;
   final YqVddState vdd;
+  final YqShareLinkState share;
   final List<YqDeviceItem> devices;
   final List<YqRecentDevice> recentDevices;
   final List<YqWolTarget> wolTargets;
@@ -2334,6 +2439,7 @@ class YqState {
       security: YqSecurityState.fromJson(_asMap(json['security'])),
       service: YqServiceState.fromJson(_asMap(json['service'])),
       vdd: YqVddState.fromJson(_asMap(json['vdd'])),
+      share: YqShareLinkState.fromJson(_asMap(json['share'])),
       devices: _asList(json['devices'])
           .map((e) => YqDeviceItem.fromJson(_asMap(e)))
           .toList(growable: false),
@@ -2387,6 +2493,7 @@ class YqState {
     YqSecurityState? security,
     YqServiceState? service,
     YqVddState? vdd,
+    YqShareLinkState? share,
     List<YqDeviceItem>? devices,
     List<YqRecentDevice>? recentDevices,
     List<YqWolTarget>? wolTargets,
@@ -2425,6 +2532,7 @@ class YqState {
       security: security ?? this.security,
       service: service ?? this.service,
       vdd: vdd ?? this.vdd,
+      share: share ?? this.share,
       devices: devices ?? this.devices,
       recentDevices: recentDevices ?? this.recentDevices,
       wolTargets: wolTargets ?? this.wolTargets,
@@ -2580,6 +2688,21 @@ Map<String, dynamic> _asMap(Object? value) {
 List<dynamic> _asList(Object? value) {
   if (value is List) return value;
   return const [];
+}
+
+String _parseStatusKindString(Object? raw, String text) {
+  final s = _asString(raw).toLowerCase().trim();
+  if (s == 'none') return 'none';
+  switch (_parseNetworkKind(raw, text)) {
+    case YqNetworkStatusKind.ok:
+      return 'ok';
+    case YqNetworkStatusKind.error:
+      return 'error';
+    case YqNetworkStatusKind.info:
+      return 'info';
+    case YqNetworkStatusKind.none:
+      return 'none';
+  }
 }
 
 YqNetworkStatusKind _parseNetworkKind(Object? raw, String text) {

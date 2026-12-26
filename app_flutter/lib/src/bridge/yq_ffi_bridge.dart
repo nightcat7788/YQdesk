@@ -473,6 +473,7 @@ class YqFfiBridge extends ChangeNotifier {
   int _cursorLockSeq = 0;
   bool _appliedDefaultsForSession = false;
   int _mockReleaseAllCount = 0;
+  bool _mockServerExplicitlyCleared = false;
   YqColorMode _defaultColorMode = YqColorMode.yuv420;
   int _defaultTargetFps = 60;
   bool _defaultGamepadAutoEnable = false;
@@ -869,6 +870,13 @@ class YqFfiBridge extends ChangeNotifier {
     'height': height,
     'refreshHz': refreshHz,
   });
+
+  // ---- v3 Phase 4 Time-Limited Read-Only Web Share commands ----
+
+  YqCommandResult shareCreate({int ttlSecs = 900}) =>
+      dispatch({'op': 'share_create', 'ttlSecs': ttlSecs});
+
+  YqCommandResult shareRevoke() => dispatch({'op': 'share_revoke'});
 
   YqCommandResult connect({
     required String target,
@@ -1311,6 +1319,17 @@ class YqFfiBridge extends ChangeNotifier {
         _state = _state.copyWith(
           allowRemote: next,
           assistHint: next ? '已允许远程控制本机' : '已暂停接收远程协助连接',
+          share: (!next && _state.share.active)
+              ? const YqShareLinkState(
+                  active: false,
+                  busy: false,
+                  shareId: '',
+                  shareUrl: '',
+                  expiresUnixMs: 0,
+                  statusMessage: '已关闭允许远控，网页分享链接已自动撤回',
+                  statusKind: 'info',
+                )
+              : _state.share,
         );
         return const YqCommandResult(ok: true);
 
@@ -1361,6 +1380,7 @@ class YqFfiBridge extends ChangeNotifier {
         final serverUrl = (cmd['serverUrl'] ?? '').toString().trim();
         final regCode = (cmd['registrationCode'] ?? '').toString().trim();
         if (serverUrl.isEmpty) {
+          _mockServerExplicitlyCleared = true;
           _state = _state.copyWith(
             serverUrl: '',
             registrationCode: regCode,
@@ -1399,6 +1419,7 @@ class YqFfiBridge extends ChangeNotifier {
           );
           return const YqCommandResult(ok: false, message: '注册码无效');
         }
+        _mockServerExplicitlyCleared = false;
         _state = _state.copyWith(
           serverUrl: serverUrl,
           registrationCode: regCode,
@@ -2679,6 +2700,88 @@ class YqFfiBridge extends ChangeNotifier {
         );
         return const YqCommandResult(ok: true);
 
+      case 'share_create':
+        if (!_state.allowRemote) {
+          const msg = '请先开启「允许远控」后再生成网页分享链接';
+          _state = _state.copyWith(
+            share: const YqShareLinkState(
+              active: false,
+              busy: false,
+              statusMessage: msg,
+              statusKind: 'error',
+            ),
+          );
+          return const YqCommandResult(ok: false, message: msg);
+        }
+        final trimmedServer = _state.serverUrl.trim().replaceAll(
+          RegExp(r'/+$'),
+          '',
+        );
+        final isOfflineDemo =
+            !_mockServerExplicitlyCleared &&
+            (_state.footerStatus.contains('离线演示') ||
+                _state.deviceId.trim().isNotEmpty);
+        if (trimmedServer.isEmpty && !isOfflineDemo) {
+          const msg = '尚未配置目录服务器地址，无法生成网页分享链接';
+          _state = _state.copyWith(
+            share: const YqShareLinkState(
+              active: false,
+              busy: false,
+              statusMessage: msg,
+              statusKind: 'error',
+            ),
+          );
+          return const YqCommandResult(ok: false, message: msg);
+        }
+        final rawTtl = (cmd['ttlSecs'] is num)
+            ? (cmd['ttlSecs'] as num).toInt()
+            : 900;
+        final ttlSecs = rawTtl.clamp(60, 3600);
+        final mins = (ttlSecs / 60).round();
+        final baseUrl = trimmedServer.isNotEmpty
+            ? trimmedServer
+            : 'https://demo.yqdesk.local:8710';
+        final shareId = 'yq_demo_share_${mins}m';
+        final shareUrl = '$baseUrl/s/$shareId';
+        final expiresUnixMs =
+            DateTime.now().millisecondsSinceEpoch + ttlSecs * 1000;
+        _state = _state.copyWith(
+          share: YqShareLinkState(
+            active: true,
+            busy: false,
+            shareId: shareId,
+            shareUrl: shareUrl,
+            expiresUnixMs: expiresUnixMs,
+            statusMessage: '限时只读网页分享链接已生效',
+            statusKind: 'ok',
+          ),
+        );
+        return YqCommandResult(
+          ok: true,
+          message: '已生成限时只读网页分享链接',
+          raw: {
+            'ok': true,
+            'shareId': shareId,
+            'shareUrl': shareUrl,
+            'expiresUnixMs': expiresUnixMs,
+          },
+        );
+
+      case 'share_revoke':
+        const revokeMsg = '已撤回网页分享链接，访客画面已立即断开';
+        _state = _state.copyWith(
+          share: const YqShareLinkState(
+            active: false,
+            busy: false,
+            shareId: '',
+            shareUrl: '',
+            expiresUnixMs: 0,
+            statusMessage: revokeMsg,
+            statusKind: 'info',
+          ),
+        );
+        return const YqCommandResult(ok: true, message: revokeMsg);
+
       case 'send_shortcut':
         return const YqCommandResult(ok: true);
       case 'send_text':
@@ -3014,6 +3117,7 @@ class YqFfiBridge extends ChangeNotifier {
     final okMsg = isRegister
         ? (bindThisDevice ? '账号注册成功，已自动绑定本机' : '账号注册并登录成功')
         : (bindThisDevice ? '登录成功，已自动绑定本机' : '账号登录成功');
+    _mockServerExplicitlyCleared = false;
     _state = _state.copyWith(
       serverUrl: serverUrl,
       registrationCode: isRegister && regCode.isNotEmpty

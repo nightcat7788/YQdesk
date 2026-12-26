@@ -37,12 +37,14 @@ class _AssistScreenState extends State<AssistScreen> {
     if (value.isEmpty) return;
     Clipboard.setData(ClipboardData(text: value));
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text('已复制$label'),
-        duration: const Duration(seconds: 2),
-      ),
-    );
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text('已复制$label'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
   }
 
   void _trySmartSplit(String rawText) {
@@ -156,6 +158,13 @@ class _AssistScreenState extends State<AssistScreen> {
 
   @override
   Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: widget.bridge,
+      builder: (context, _) => _buildContent(context),
+    );
+  }
+
+  Widget _buildContent(BuildContext context) {
     final state = widget.bridge.state;
     final p = YqTheme.paletteOf(context);
     final isWide = MediaQuery.sizeOf(context).width >= 940;
@@ -367,7 +376,10 @@ class _AssistScreenState extends State<AssistScreen> {
                   children: [
                     Container(
                       width: double.infinity,
-                      padding: const EdgeInsets.all(16),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 14,
+                      ),
                       decoration: BoxDecoration(
                         gradient: YqTheme.uuHeroGradient(
                           Theme.of(context).brightness == Brightness.dark,
@@ -446,7 +458,7 @@ class _AssistScreenState extends State<AssistScreen> {
                               ),
                             ],
                           ),
-                          const Divider(height: 22),
+                          const Divider(height: 18),
                           if (state.service.running && state.deviceCode.isEmpty)
                             Container(
                               key: const Key('service_managed_code_hint'),
@@ -570,57 +582,164 @@ class _AssistScreenState extends State<AssistScreen> {
             ],
           ),
           Padding(
-            padding: const EdgeInsets.only(top: 14),
-            child: AnimatedOpacity(
-              duration: const Duration(milliseconds: 180),
-              opacity: allow ? 1.0 : 0.52,
-              child: Container(
-                width: double.infinity,
+            padding: const EdgeInsets.only(top: 10),
+            child: _buildBottomShareAndTicketBar(context, state),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBottomShareAndTicketBar(BuildContext context, YqState state) {
+    final p = YqTheme.paletteOf(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final isNarrow = MediaQuery.sizeOf(context).width < 480;
+    final allow = state.allowRemote;
+    final share = state.share;
+    final isShareActive = share.active && share.shareUrl.isNotEmpty;
+
+    final ticketRow = Wrap(
+      spacing: 8,
+      runSpacing: 6,
+      alignment: WrapAlignment.spaceBetween,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+          decoration: BoxDecoration(
+            color: p.infoBg,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: p.infoBorder.withAlpha(140)),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.verified_user_outlined,
+                size: 14,
+                color: p.infoBorder,
+              ),
+              const SizedBox(width: 5),
+              Flexible(
+                child: Text(
+                  state.authSummary.isNotEmpty
+                      ? state.authSummary
+                      : '验证码或弹窗确认',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: p.infoFg,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: [
+            OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 padding: const EdgeInsets.symmetric(
                   horizontal: 10,
-                  vertical: 8,
+                  vertical: 7,
                 ),
-                decoration: BoxDecoration(
-                  color: p.cardSubtleBg,
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: p.border),
+              ),
+              onPressed: allow && state.ticket.isNotEmpty
+                  ? () => _copyText(state.ticket, '直连票据')
+                  : null,
+              icon: const Icon(Icons.link_rounded, size: 15),
+              label: const Text('复制票据'),
+            ),
+            OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 7,
                 ),
-                child: Wrap(
+              ),
+              onPressed: allow ? () => widget.bridge.newTicket() : null,
+              icon: const Icon(Icons.refresh_rounded, size: 15),
+              label: const Text('刷新票据'),
+            ),
+          ],
+        ),
+      ],
+    );
+
+    if (isShareActive) {
+      final remainingMins = share.remainingMinutes();
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          AnimatedOpacity(
+            duration: const Duration(milliseconds: 180),
+            opacity: allow ? 1.0 : 0.52,
+            child: Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              decoration: BoxDecoration(
+                color: p.cardSubtleBg,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: p.border),
+              ),
+              child: ticketRow,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Container(
+            key: const Key('assist_share_active_card'),
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+            decoration: BoxDecoration(
+              gradient: YqTheme.uuHeroGradient(isDark),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: p.navActiveBorder, width: 1.35),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
                   spacing: 8,
-                  runSpacing: 8,
+                  runSpacing: 6,
                   alignment: WrapAlignment.spaceBetween,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     Container(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 9,
-                        vertical: 5,
+                        vertical: 4,
                       ),
                       decoration: BoxDecoration(
-                        color: p.infoBg,
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: p.infoBorder.withAlpha(140)),
+                        color: p.okBg,
+                        borderRadius: BorderRadius.circular(999),
+                        border: Border.all(color: p.okBorder.withAlpha(170)),
                       ),
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Icon(
-                            Icons.verified_user_outlined,
-                            size: 14,
-                            color: p.infoBorder,
+                            Icons.visibility_outlined,
+                            size: 13.5,
+                            color: p.okBorder,
                           ),
                           const SizedBox(width: 5),
                           Flexible(
                             child: Text(
-                              state.authSummary.isNotEmpty
-                                  ? state.authSummary
-                                  : '验证码或弹窗确认',
+                              '仅观看 · 剩余 $remainingMins 分钟',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                color: p.infoFg,
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600,
+                                color: p.okFg,
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
                               ),
                             ),
                           ),
@@ -632,37 +751,247 @@ class _AssistScreenState extends State<AssistScreen> {
                       runSpacing: 6,
                       children: [
                         OutlinedButton.icon(
+                          key: const Key('assist_share_copy_btn'),
                           style: OutlinedButton.styleFrom(
                             visualDensity: VisualDensity.compact,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            backgroundColor: p.cardBg,
+                            foregroundColor: p.navActiveFg,
+                            side: BorderSide(
+                              color: p.navActiveBorder.withAlpha(170),
+                            ),
                             padding: const EdgeInsets.symmetric(
                               horizontal: 10,
-                              vertical: 8,
+                              vertical: 6,
+                            ),
+                            textStyle: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
                             ),
                           ),
-                          onPressed: allow && state.ticket.isNotEmpty
-                              ? () => _copyText(state.ticket, '直连票据')
-                              : null,
-                          icon: const Icon(Icons.link_rounded, size: 15),
-                          label: const Text('复制票据'),
+                          onPressed: () =>
+                              _copyText(share.shareUrl, '网页分享链接'),
+                          icon: const Icon(Icons.copy_rounded, size: 14),
+                          label: const Text('复制链接'),
                         ),
                         OutlinedButton.icon(
+                          key: const Key('assist_share_revoke_btn'),
                           style: OutlinedButton.styleFrom(
                             visualDensity: VisualDensity.compact,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            backgroundColor: p.errorBg,
+                            foregroundColor: p.errorFg,
+                            side: BorderSide(color: p.errorBorder, width: 1.2),
                             padding: const EdgeInsets.symmetric(
                               horizontal: 10,
-                              vertical: 8,
+                              vertical: 6,
+                            ),
+                            textStyle: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
                             ),
                           ),
-                          onPressed: allow
-                              ? () => widget.bridge.newTicket()
-                              : null,
-                          icon: const Icon(Icons.refresh_rounded, size: 15),
-                          label: const Text('刷新票据'),
+                          onPressed: share.busy
+                              ? null
+                              : () => widget.bridge.shareRevoke(),
+                          icon: const Icon(Icons.link_off_rounded, size: 14),
+                          label: const Text('撤回'),
                         ),
                       ],
                     ),
                   ],
                 ),
+                const SizedBox(height: 7),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: p.cardBg,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: p.border),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.public_rounded,
+                        size: 14,
+                        color: p.navActiveFg,
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          share.shareUrl,
+                          key: const Key('assist_share_url_text'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: YqTheme.monoStyle(
+                            color: p.textPrimary,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      );
+    }
+
+    final descText = Text(
+      '生成 15 分钟只读网页观看链接，对方用浏览器打开即看',
+      style: TextStyle(
+        color: p.textSecondary,
+        fontSize: 11,
+        height: 1.25,
+      ),
+    );
+
+    final createBtn = OutlinedButton.icon(
+      key: const Key('assist_share_create_btn'),
+      style: OutlinedButton.styleFrom(
+        visualDensity: VisualDensity.compact,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        backgroundColor: allow ? p.navActiveBg : p.cardSubtleBg,
+        foregroundColor: p.navActiveFg,
+        side: BorderSide(
+          color: allow ? p.navActiveBorder.withAlpha(170) : p.border,
+          width: 1.2,
+        ),
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+        textStyle: const TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+      onPressed: (!allow || share.busy)
+          ? null
+          : () => widget.bridge.shareCreate(),
+      icon: Icon(
+        share.busy ? Icons.hourglass_top_rounded : Icons.ios_share_rounded,
+        size: 14,
+      ),
+      label: const Text('分享观看链接'),
+    );
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        AnimatedOpacity(
+          duration: const Duration(milliseconds: 180),
+          opacity: allow ? 1.0 : 0.52,
+          child: Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+            decoration: BoxDecoration(
+              color: p.cardSubtleBg,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: p.border),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                ticketRow,
+                const Divider(height: 12),
+                if (isNarrow)
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.only(top: 1),
+                            child: Icon(
+                              Icons.public_rounded,
+                              size: 14,
+                              color: p.navActiveFg,
+                            ),
+                          ),
+                          const SizedBox(width: 5),
+                          Expanded(child: descText),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      createBtn,
+                    ],
+                  )
+                else
+                  Row(
+                    children: [
+                      Icon(
+                        Icons.public_rounded,
+                        size: 14,
+                        color: p.navActiveFg,
+                      ),
+                      const SizedBox(width: 5),
+                      Expanded(child: descText),
+                      const SizedBox(width: 6),
+                      createBtn,
+                    ],
+                  ),
+              ],
+            ),
+          ),
+        ),
+        if (share.statusMessage.isNotEmpty) ...[
+          const SizedBox(height: 6),
+          _buildShareStatusLine(context, share),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildShareStatusLine(BuildContext context, YqShareLinkState share) {
+    final p = YqTheme.paletteOf(context);
+    final (Color bg, Color border, Color fg, IconData icon) =
+        switch (share.resolvedStatusKind) {
+          YqNetworkStatusKind.error => (
+            p.errorBg,
+            p.errorBorder,
+            p.errorFg,
+            Icons.error_outline_rounded,
+          ),
+          YqNetworkStatusKind.ok => (
+            p.okBg,
+            p.okBorder,
+            p.okFg,
+            Icons.check_circle_outline_rounded,
+          ),
+          YqNetworkStatusKind.info || YqNetworkStatusKind.none => (
+            p.infoBg,
+            p.infoBorder,
+            p.infoFg,
+            Icons.info_outline_rounded,
+          ),
+        };
+    return Container(
+      key: const Key('assist_share_status_line'),
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: border.withAlpha(150)),
+      ),
+      child: Row(
+        children: [
+          Icon(icon, size: 14, color: border),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              share.statusMessage,
+              style: TextStyle(
+                color: fg,
+                fontSize: 12,
+                height: 1.3,
+                fontWeight: FontWeight.w600,
               ),
             ),
           ),
