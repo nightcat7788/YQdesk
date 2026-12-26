@@ -20,11 +20,12 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, warn};
 
+use crate::file::{is_symlink_or_reparse, scan_directory_stats};
 use crate::platform::{Clipboard, ClipboardContent, ClipboardImage, PlatformError};
 use crate::protocol::{
     CLIPBOARD_FILES_MAX_ITEMS, CLIPBOARD_IMAGE_CHUNK_MAX, CLIPBOARD_IMAGE_MAX_DIM,
-    CLIPBOARD_IMAGE_MAX_LEN, CLIPBOARD_MAX_LEN, ClipboardFileItem, ClipboardMessage,
-    encode_clipboard, read_clipboard,
+    CLIPBOARD_IMAGE_MAX_LEN, CLIPBOARD_MAX_LEN, ClipboardFileItem, ClipboardFsEntry,
+    ClipboardMessage, encode_clipboard, read_clipboard,
 };
 use crate::transport::controlled::ControlledSession;
 use crate::transport::controller::ControllerSession;
@@ -134,6 +135,11 @@ pub enum RichClipboardEvent {
     RemoteFilesCopied {
         batch_id: u64,
         files: Vec<ClipboardFileItem>,
+    },
+    /// Remote peer announced copied file/folder metadata (`ClipboardMessage::Entries`).
+    RemoteEntriesCopied {
+        batch_id: u64,
+        entries: Vec<ClipboardFsEntry>,
     },
     /// Multi-chunk PNG screenshot transfer progress.
     ImageProgress {
@@ -362,7 +368,8 @@ impl ImageAssembler {
 }
 
 /// Filters local filesystem paths into at most [`CLIPBOARD_FILES_MAX_ITEMS`]
-/// regular file items, also reporting whether any directory was present.
+/// regular file items (skipping symlinks/reparse points), also reporting
+/// whether any real directory was present.
 pub fn collect_regular_file_items(paths: &[PathBuf]) -> (Vec<ClipboardFileItem>, bool) {
     let mut items = Vec::new();
     let mut saw_dir = false;
@@ -371,7 +378,8 @@ pub fn collect_regular_file_items(paths: &[PathBuf]) -> (Vec<ClipboardFileItem>,
         if pb.as_os_str().is_empty() {
             continue;
         }
-        match std::fs::metadata(pb) {
+        match std::fs::symlink_metadata(pb) {
+            Ok(md) if is_symlink_or_reparse(&md) => {}
             Ok(md) if md.is_dir() => {
                 saw_dir = true;
             }
@@ -395,6 +403,53 @@ pub fn collect_regular_file_items(paths: &[PathBuf]) -> (Vec<ClipboardFileItem>,
         }
     }
     (items, saw_dir)
+}
+
+/// Scans local `CF_HDROP` paths (regular files AND real directories, skipping
+/// symlinks and Windows reparse points) into at most [`CLIPBOARD_FILES_MAX_ITEMS`]
+/// [`ClipboardFsEntry`] records, computing each directory's recursive
+/// uncompressed byte size via [`scan_directory_stats`].
+pub fn collect_clipboard_entries(paths: &[PathBuf]) -> Result<Vec<ClipboardFsEntry>, String> {
+    let mut entries = Vec::new();
+    let mut seen = Vec::new();
+    for pb in paths {
+        if pb.as_os_str().is_empty() || seen.contains(pb) {
+            continue;
+        }
+        if entries.len() >= CLIPBOARD_FILES_MAX_ITEMS {
+            break;
+        }
+        let Ok(md) = std::fs::symlink_metadata(pb) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&md) {
+            continue;
+        }
+        let name = pb
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| pb.to_string_lossy().into_owned());
+        if md.is_file() {
+            seen.push(pb.clone());
+            entries.push(ClipboardFsEntry {
+                path: pb.to_string_lossy().into_owned(),
+                name,
+                size: md.len(),
+                is_dir: false,
+            });
+        } else if md.is_dir() {
+            let stats =
+                scan_directory_stats(pb).map_err(|e| format!("无法同步文件夹「{name}」：{e}"))?;
+            seen.push(pb.clone());
+            entries.push(ClipboardFsEntry {
+                path: pb.to_string_lossy().into_owned(),
+                name,
+                size: stats.total_bytes,
+                is_dir: true,
+            });
+        }
+    }
+    Ok(entries)
 }
 
 /// [`run_clipboard_sync_with`] at the production poll interval.
@@ -725,6 +780,19 @@ pub async fn run_rich_clipboard_sync_with<F>(
                         continue;
                     }
                     emit(RichClipboardEvent::RemoteFilesCopied { batch_id, files });
+                }
+                Some(ClipboardMessage::Entries { batch_id, entries }) => {
+                    if !sync_on {
+                        continue;
+                    }
+                    if entries.len() > CLIPBOARD_FILES_MAX_ITEMS {
+                        warn!(
+                            count = entries.len(),
+                            "dropping remote clipboard entry batch exceeding CLIPBOARD_FILES_MAX_ITEMS"
+                        );
+                        continue;
+                    }
+                    emit(RichClipboardEvent::RemoteEntriesCopied { batch_id, entries });
                 }
                 None => return,
             },

@@ -395,6 +395,23 @@ fn clipboard_frames_take_broken_and_lying_input() {
                 size: 4096,
             }],
         },
+        ClipboardMessage::Entries {
+            batch_id: 3,
+            entries: vec![
+                yq_core::protocol::ClipboardFsEntry {
+                    path: r"C:\Users\Alice\Project".into(),
+                    name: "Project".into(),
+                    size: 16_384,
+                    is_dir: true,
+                },
+                yq_core::protocol::ClipboardFsEntry {
+                    path: r"C:\Users\Alice\note.txt".into(),
+                    name: "note.txt".into(),
+                    size: 128,
+                    is_dir: false,
+                },
+            ],
+        },
     ];
     let honest: Vec<Vec<u8>> = messages
         .iter()

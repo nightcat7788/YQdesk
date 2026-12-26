@@ -52,6 +52,7 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 iroh-relay = { version = "1.7", features = ["server"] }
 pollster = "0.4"
 png = "0.18.1"
+flate2 = "1.1.11"
 tempfile = "3"
 yq-core = { path = "crates/yq-core" }
 yq-platform-windows = { path = "crates/yq-platform-windows" }

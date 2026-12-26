@@ -116,6 +116,15 @@ pub struct ClipboardFileItem {
     pub size: u64,
 }
 
+/// Metadata for one regular file or directory copied into the remote clipboard (`CF_HDROP`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardFsEntry {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    pub is_dir: bool,
+}
+
 /// Append-only: never renumber, only add at the end.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClipboardMessage {
@@ -134,6 +143,13 @@ pub enum ClipboardMessage {
     Files {
         batch_id: u64,
         files: Vec<ClipboardFileItem>,
+    },
+    /// Mixed file and directory metadata copied on the sender (`<= 128` items);
+    /// gated on [`super::FEATURE_FOLDER_TRANSFER`] while [`Self::Files`] stays
+    /// for older peers.
+    Entries {
+        batch_id: u64,
+        entries: Vec<ClipboardFsEntry>,
     },
 }
 

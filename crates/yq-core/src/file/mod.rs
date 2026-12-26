@@ -3,12 +3,21 @@
 //! directory browser, and the engine that joins them to the wire. Nothing
 //! here writes outside the receive directory.
 
+pub mod archive;
 pub mod browse;
 pub mod engine;
 pub mod names;
 pub mod sink;
 pub mod source;
 
+pub use archive::{
+    ArchiveError, DirectoryStats, FOLDER_BUNDLE_EXT, FOLDER_BUNDLE_MAGIC, FOLDER_MAX_ENTRIES,
+    TempBundleGuard, bundle_file_name_for_dir, bundle_file_name_for_name, is_folder_bundle_name,
+    is_real_directory, is_symlink_or_reparse, pack_directory_to_bundle,
+    pack_directory_to_bundle_with_limits, safe_bundle_stem, scan_directory_stats,
+    scan_directory_stats_with_limits, stage_directory_bundle, unpack_bundle_to_dir,
+    unpack_bundle_to_dir_with_limits, validate_archive_component, validate_archive_rel_path,
+};
 pub use browse::{list_dir, make_dir};
 pub use engine::{
     Direction, FileEngine, FileEngineConfig, FileError, FileEvent, FileTransport, TransferState,

@@ -1775,3 +1775,84 @@ async fn local_cancel_on_failed_inbound_transfer_deletes_part_and_sidecar() {
         "cancel on Failed inbound must delete sidecar"
     );
 }
+
+#[tokio::test]
+async fn folder_offer_and_pull_pack_transfer_unpack_and_clean_temp_bundles() {
+    use yq_core::protocol::FEATURE_FOLDER_TRANSFER;
+
+    let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !controlled.peer_features().has(FEATURE_FOLDER_TRANSFER)
+        || !controller.peer_features().has(FEATURE_FOLDER_TRANSFER)
+    {
+        assert!(Instant::now() < deadline, "FEATURE_FOLDER_TRANSFER missing");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let tmp = tempdir().unwrap();
+    let ctrl_recv = tmp.path().join("ctrl_recv");
+    let rem_recv = tmp.path().join("rem_recv");
+    std::fs::create_dir_all(&ctrl_recv).unwrap();
+    std::fs::create_dir_all(&rem_recv).unwrap();
+
+    // Build a nested folder with an empty subdir and binary payload.
+    let src_folder = tmp.path().join("ReleasePkg");
+    std::fs::create_dir_all(src_folder.join("empty_logs")).unwrap();
+    std::fs::create_dir_all(src_folder.join("sub")).unwrap();
+    std::fs::write(src_folder.join("manifest.json"), b"{\"v\":3}").unwrap();
+    let body = synthetic_bytes(130_000);
+    std::fs::write(src_folder.join("sub").join("app.bin"), &body).unwrap();
+
+    let (c_engine, _c_seen, mut c_events, _c_pumps) =
+        attach_controller(&controller, ctrl_recv.clone());
+    let (_r_engine, _r_seen, mut r_events, _r_pumps) =
+        attach_controlled(&controlled, rem_recv.clone());
+
+    // 1. Controller -> Controlled (`offer_directory`).
+    let id = c_engine.offer_directory(src_folder.clone()).await.unwrap();
+    let r_done = wait_update(&mut r_events, id, TransferState::Done, 5).await;
+    let c_done = wait_update(&mut c_events, id, TransferState::Done, 5).await;
+    assert_eq!(c_done.local_path.as_deref(), src_folder.to_str());
+
+    let landed_remote = rem_recv.join("ReleasePkg");
+    assert_eq!(r_done.local_path.as_deref(), landed_remote.to_str());
+    assert!(landed_remote.join("empty_logs").is_dir());
+    assert_eq!(
+        std::fs::read(landed_remote.join("manifest.json")).unwrap(),
+        b"{\"v\":3}"
+    );
+    assert_eq!(
+        std::fs::read(landed_remote.join("sub").join("app.bin")).unwrap(),
+        body
+    );
+    // No `.yqdir` remnant in `rem_recv`!
+    assert!(
+        std::fs::read_dir(&rem_recv)
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(|e| !e.file_name().to_string_lossy().ends_with(".yqdir"))
+    );
+
+    // 2. Controlled -> Controller (`FilePull` on a remote directory, plus collision avoidance `(1)`).
+    std::fs::create_dir_all(ctrl_recv.join("ReleasePkg")).unwrap();
+    c_engine
+        .pull(landed_remote.to_string_lossy().into_owned())
+        .await
+        .unwrap();
+    wait_snapshot(&c_engine, 5, "pulled folder bundle Done", |v| {
+        v.dir == Direction::Recv && v.name == "ReleasePkg.yqdir" && v.state == TransferState::Done
+    })
+    .await;
+    let pulled_folder = ctrl_recv.join("ReleasePkg (1)");
+    assert!(pulled_folder.join("empty_logs").is_dir());
+    assert_eq!(
+        std::fs::read(pulled_folder.join("sub").join("app.bin")).unwrap(),
+        body
+    );
+    assert!(
+        std::fs::read_dir(&ctrl_recv)
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(|e| !e.file_name().to_string_lossy().ends_with(".yqdir"))
+    );
+}

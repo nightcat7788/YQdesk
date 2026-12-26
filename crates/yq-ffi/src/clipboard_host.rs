@@ -4,29 +4,37 @@
 //!   `file_send(mountClipboard: true)`, real-time batch progress aggregation,
 //!   cancellation, and race-free zero-echo `CF_HDROP` mounting on both ends.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, watch};
 use yq_core::clipboard::{
     ClipboardLocalWrite, RichClipboardDirection, RichClipboardEndpoints, RichClipboardEvent,
-    collect_regular_file_items, receive_controller_clipboard, run_rich_clipboard_sync,
-    send_controlled_clipboard, send_controller_clipboard,
+    receive_controller_clipboard, run_rich_clipboard_sync, send_controller_clipboard,
 };
 use yq_core::file::{Direction, FileEngine, FileTransport, TransferState, TransferView};
 use yq_core::protocol::{
-    CLIPBOARD_FILES_MAX_ITEMS, CLIPBOARD_MAX_LEN, ClipboardFileItem, ClipboardMessage,
-    ControlMessage, FEATURE_RICH_CLIPBOARD, TransferId, encode_clipboard, permission,
+    CLIPBOARD_FILES_MAX_ITEMS, ClipboardFileItem, ClipboardFsEntry, ControlMessage,
+    FEATURE_FOLDER_TRANSFER, FEATURE_RICH_CLIPBOARD, TransferId, permission,
 };
-use yq_core::transport::controlled::ControlledSession;
 use yq_core::transport::controller::ControllerSession;
 
 #[cfg(windows)]
 use yq_platform_windows::clipboard::WinClipboard;
 
+pub use crate::folder_stage::ControlledClipboardStageCoordinator;
+#[cfg(windows)]
+pub use crate::folder_stage::spawn_controlled_rich_clipboard_windows;
+#[cfg(test)]
+use crate::folder_stage::{ControlledStageTracker, StageOutcome};
+use crate::folder_stage::{
+    LocalClipboardItem, LocalScanOutcome, expected_offer_name, files_to_fs_entries,
+    mount_files_via_loop, offer_local_clipboard_item, paths_contain_real_directory,
+    scan_local_clipboard_items,
+};
 use crate::state::{AppState, ClipboardSyncSnapshot};
 
 /// Files up to `50 MiB` (`52_428_800` B) sync automatically; larger batches
@@ -39,7 +47,6 @@ pub const CLIPBOARD_DIR_ONLY_ERROR: &str = "暂不支持直接复制文件夹，
 
 const CLIPBOARD_CHANNEL_CAP: usize = 64;
 const LOCAL_WRITE_CAP: usize = 16;
-const MAX_REMEMBERED_INBOUND: usize = 512;
 const MOUNT_ACK_FALLBACK: Duration = Duration::from_millis(1500);
 
 /// Formats a byte size into a concise human-readable label (`KB` / `MB` / `GB`).
@@ -156,15 +163,9 @@ fn tally_views(
 }
 
 #[derive(Clone, Debug)]
-struct LocalRegularFile {
-    path: PathBuf,
-    size: u64,
-}
-
-#[derive(Clone, Debug)]
 struct RemotePullSlot {
     remote_path: String,
-    name: String,
+    expected_name: String,
     size: u64,
     transfer_id: Option<TransferId>,
 }
@@ -173,12 +174,12 @@ enum CoordinatorPhase {
     Idle,
     ConfirmRemoteToLocal {
         batch_id: u64,
-        files: Vec<ClipboardFileItem>,
+        entries: Vec<ClipboardFsEntry>,
         total_bytes: u64,
     },
     ConfirmLocalToRemote {
         batch_id: u64,
-        files: Vec<LocalRegularFile>,
+        items: Vec<LocalClipboardItem>,
         total_bytes: u64,
     },
     SyncingRemoteToLocal {
@@ -231,6 +232,7 @@ impl Default for CoordinatorInner {
 pub struct ControllerClipboardCoordinator {
     state: Arc<AppState>,
     next_batch_id: AtomicU64,
+    local_scan_gen: AtomicU64,
     inner: Mutex<CoordinatorInner>,
 }
 
@@ -239,6 +241,7 @@ impl ControllerClipboardCoordinator {
         Arc::new(Self {
             state,
             next_batch_id: AtomicU64::new(1),
+            local_scan_gen: AtomicU64::new(0),
             inner: Mutex::new(CoordinatorInner::default()),
         })
     }
@@ -287,7 +290,15 @@ impl ControllerClipboardCoordinator {
         f.is_some_and(|check| check())
     }
 
+    pub fn peer_supports_folder(&self) -> bool {
+        match &self.lock().engine {
+            Some(eng) => eng.peer_features().has(FEATURE_FOLDER_TRANSFER),
+            None => false,
+        }
+    }
+
     pub fn detach_and_reset(&self) {
+        self.local_scan_gen.fetch_add(1, Ordering::AcqRel);
         self.abort_active_transfers();
         {
             let mut guard = self.lock();
@@ -303,6 +314,7 @@ impl ControllerClipboardCoordinator {
     }
 
     pub fn cancel_sync(&self) {
+        self.local_scan_gen.fetch_add(1, Ordering::AcqRel);
         self.abort_active_transfers();
         self.lock().phase = CoordinatorPhase::Idle;
         self.set_snapshot(ClipboardSyncSnapshot::default());
@@ -331,22 +343,22 @@ impl ControllerClipboardCoordinator {
     pub fn confirm_sync(self: &Arc<Self>) {
         enum Action {
             None,
-            Remote(u64, Vec<ClipboardFileItem>, u64),
-            Local(u64, Vec<LocalRegularFile>, u64),
+            Remote(u64, Vec<ClipboardFsEntry>, u64),
+            Local(u64, Vec<LocalClipboardItem>, u64),
         }
         let action = {
             let mut guard = self.lock();
             match std::mem::replace(&mut guard.phase, CoordinatorPhase::Idle) {
                 CoordinatorPhase::ConfirmRemoteToLocal {
                     batch_id,
-                    files,
+                    entries,
                     total_bytes,
-                } => Action::Remote(batch_id, files, total_bytes),
+                } => Action::Remote(batch_id, entries, total_bytes),
                 CoordinatorPhase::ConfirmLocalToRemote {
                     batch_id,
-                    files,
+                    items,
                     total_bytes,
-                } => Action::Local(batch_id, files, total_bytes),
+                } => Action::Local(batch_id, items, total_bytes),
                 other => {
                     guard.phase = other;
                     Action::None
@@ -354,8 +366,10 @@ impl ControllerClipboardCoordinator {
             }
         };
         match action {
-            Action::Remote(bid, files, total) => self.begin_remote_to_local_sync(bid, files, total),
-            Action::Local(bid, files, total) => self.begin_local_to_remote_sync(bid, files, total),
+            Action::Remote(bid, entries, total) => {
+                self.begin_remote_to_local_sync(bid, entries, total)
+            }
+            Action::Local(bid, items, total) => self.begin_local_to_remote_sync(bid, items, total),
             Action::None => {}
         }
     }
@@ -367,6 +381,9 @@ impl ControllerClipboardCoordinator {
             }
             RichClipboardEvent::RemoteFilesCopied { batch_id, files } => {
                 self.on_remote_files_copied(batch_id, files);
+            }
+            RichClipboardEvent::RemoteEntriesCopied { batch_id, entries } => {
+                self.on_remote_entries_copied(batch_id, entries);
             }
             RichClipboardEvent::ImageProgress {
                 direction,
@@ -429,17 +446,38 @@ impl ControllerClipboardCoordinator {
     }
 
     pub fn on_local_files_copied(self: &Arc<Self>, paths: Vec<PathBuf>, bypass_confirm: bool) {
-        let (items, saw_dir) = collect_regular_file_items(&paths);
-        let regular_files: Vec<LocalRegularFile> = items
-            .into_iter()
-            .map(|f| LocalRegularFile {
-                path: PathBuf::from(f.path),
-                size: f.size,
-            })
-            .collect();
+        let folder_supported = self.peer_supports_folder();
+        let scan_id = self.local_scan_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        if folder_supported && paths_contain_real_directory(&paths) {
+            let coord = Arc::clone(self);
+            tokio::spawn(async move {
+                let Ok(outcome) =
+                    tokio::task::spawn_blocking(move || scan_local_clipboard_items(&paths, true))
+                        .await
+                else {
+                    return;
+                };
+                if coord.local_scan_gen.load(Ordering::Acquire) != scan_id {
+                    return;
+                }
+                coord.apply_local_scan_outcome(outcome, bypass_confirm);
+            });
+        } else {
+            let outcome = scan_local_clipboard_items(&paths, folder_supported);
+            self.apply_local_scan_outcome(outcome, bypass_confirm);
+        }
+    }
 
-        if regular_files.is_empty() {
-            if saw_dir {
+    fn apply_local_scan_outcome(self: &Arc<Self>, outcome: LocalScanOutcome, bypass_confirm: bool) {
+        if let Some(err) = outcome.hard_error {
+            self.abort_active_transfers();
+            let batch_id = self.alloc_batch_id();
+            self.lock().phase = CoordinatorPhase::Terminal;
+            self.set_snapshot(error_snap("local_to_remote", "files", batch_id, 0, 0, err));
+            return;
+        }
+        if outcome.items.is_empty() {
+            if outcome.saw_unsupported_dir {
                 self.report_local_dir_only_error();
             }
             return;
@@ -447,15 +485,16 @@ impl ControllerClipboardCoordinator {
 
         self.abort_active_transfers();
         let batch_id = self.alloc_batch_id();
-        let total_bytes = regular_files
+        let total_bytes = outcome
+            .items
             .iter()
-            .fold(0u64, |acc, f| acc.saturating_add(f.size));
-        let count = regular_files.len() as u32;
+            .fold(0u64, |acc, item| acc.saturating_add(item.size()));
+        let count = outcome.items.len() as u32;
 
         if !bypass_confirm && total_bytes > CLIPBOARD_AUTO_SYNC_MAX_BYTES {
             self.lock().phase = CoordinatorPhase::ConfirmLocalToRemote {
                 batch_id,
-                files: regular_files,
+                items: outcome.items,
                 total_bytes,
             };
             let msg = format!(
@@ -471,7 +510,7 @@ impl ControllerClipboardCoordinator {
                 msg,
             ));
         } else {
-            self.begin_local_to_remote_sync(batch_id, regular_files, total_bytes);
+            self.begin_local_to_remote_sync(batch_id, outcome.items, total_bytes);
         }
     }
 
@@ -492,11 +531,19 @@ impl ControllerClipboardCoordinator {
     pub fn on_remote_files_copied(
         self: &Arc<Self>,
         remote_batch_id: u64,
-        mut files: Vec<ClipboardFileItem>,
+        files: Vec<ClipboardFileItem>,
+    ) {
+        self.on_remote_entries_copied(remote_batch_id, files_to_fs_entries(files));
+    }
+
+    pub fn on_remote_entries_copied(
+        self: &Arc<Self>,
+        remote_batch_id: u64,
+        mut entries: Vec<ClipboardFsEntry>,
     ) {
         self.abort_active_transfers();
         let batch_id = self.alloc_batch_id_at_least(remote_batch_id);
-        if files.is_empty() {
+        if entries.is_empty() {
             self.lock().phase = CoordinatorPhase::Terminal;
             self.set_snapshot(error_snap(
                 "remote_to_local",
@@ -508,16 +555,18 @@ impl ControllerClipboardCoordinator {
             ));
             return;
         }
-        if files.len() > CLIPBOARD_FILES_MAX_ITEMS {
-            files.truncate(CLIPBOARD_FILES_MAX_ITEMS);
+        if entries.len() > CLIPBOARD_FILES_MAX_ITEMS {
+            entries.truncate(CLIPBOARD_FILES_MAX_ITEMS);
         }
-        let total_bytes = files.iter().fold(0u64, |acc, f| acc.saturating_add(f.size));
-        let count = files.len() as u32;
+        let total_bytes = entries
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.size));
+        let count = entries.len() as u32;
 
         if total_bytes > CLIPBOARD_AUTO_SYNC_MAX_BYTES {
             self.lock().phase = CoordinatorPhase::ConfirmRemoteToLocal {
                 batch_id,
-                files,
+                entries,
                 total_bytes,
             };
             let msg = format!(
@@ -533,7 +582,7 @@ impl ControllerClipboardCoordinator {
                 msg,
             ));
         } else {
-            self.begin_remote_to_local_sync(batch_id, files, total_bytes);
+            self.begin_remote_to_local_sync(batch_id, entries, total_bytes);
         }
     }
 
@@ -686,7 +735,7 @@ impl ControllerClipboardCoordinator {
                         }
                         if let Some(slot) = slots
                             .iter_mut()
-                            .find(|s| s.transfer_id.is_none() && s.name == v.name)
+                            .find(|s| s.transfer_id.is_none() && s.expected_name == v.name)
                         {
                             slot.transfer_id = Some(v.id);
                             *pull_in_flight = false;
@@ -889,10 +938,10 @@ impl ControllerClipboardCoordinator {
     fn begin_remote_to_local_sync(
         self: &Arc<Self>,
         batch_id: u64,
-        files: Vec<ClipboardFileItem>,
+        entries: Vec<ClipboardFsEntry>,
         total_bytes: u64,
     ) {
-        let count = files.len() as u32;
+        let count = entries.len() as u32;
         let Some(engine) = self.lock().engine.clone() else {
             self.lock().phase = CoordinatorPhase::Terminal;
             self.set_snapshot(error_snap(
@@ -912,14 +961,17 @@ impl ControllerClipboardCoordinator {
             .filter(|v| v.dir == Direction::Recv)
             .map(|v| v.id)
             .collect();
-        let first_remote = files[0].path.clone();
-        let slots = files
+        let first_remote = entries[0].path.clone();
+        let slots = entries
             .into_iter()
-            .map(|f| RemotePullSlot {
-                remote_path: f.path,
-                name: f.name,
-                size: f.size,
-                transfer_id: None,
+            .map(|entry| {
+                let expected_name = expected_offer_name(&entry);
+                RemotePullSlot {
+                    remote_path: entry.path,
+                    expected_name,
+                    size: entry.size,
+                    transfer_id: None,
+                }
             })
             .collect();
 
@@ -990,10 +1042,10 @@ impl ControllerClipboardCoordinator {
     fn begin_local_to_remote_sync(
         self: &Arc<Self>,
         batch_id: u64,
-        files: Vec<LocalRegularFile>,
+        items: Vec<LocalClipboardItem>,
         total_bytes: u64,
     ) {
-        let count = files.len() as u32;
+        let count = items.len() as u32;
         let (engine, transport) = {
             let guard = self.lock();
             (guard.engine.clone(), guard.transport.clone())
@@ -1014,7 +1066,7 @@ impl ControllerClipboardCoordinator {
         self.lock().phase = CoordinatorPhase::SyncingLocalToRemote {
             batch_id,
             file_count: count,
-            offered_ids: Vec::with_capacity(files.len()),
+            offered_ids: Vec::with_capacity(items.len()),
             offers_complete: false,
             all_done_since: None,
             total_bytes,
@@ -1030,11 +1082,11 @@ impl ControllerClipboardCoordinator {
 
         let coord = Arc::clone(self);
         tokio::spawn(async move {
-            for item in files {
+            for item in items {
                 if !coord.is_active_local_batch(batch_id) {
                     return;
                 }
-                match engine.offer(item.path).await {
+                match offer_local_clipboard_item(&engine, item).await {
                     Ok(tid) => {
                         if !coord.record_offered_id(batch_id, tid) {
                             engine.cancel(tid);
@@ -1301,280 +1353,20 @@ impl Drop for ControllerClipboardHost {
     }
 }
 
-// ===========================================================================
-// Controlled-side file staging & rich clipboard wiring
-// ===========================================================================
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum StageOutcome {
-    Pending,
-    Ready { batch_id: u64, paths: Vec<PathBuf> },
-    Failed { batch_id: u64, error: String },
-}
-
-struct StagedBatch {
-    batch_id: u64,
-    transfer_ids: Vec<TransferId>,
-}
-
-/// Pure, race-free tracker correlating inbound `FileEngine` completions with
-/// `ControlMessage::ClipboardStageFiles` regardless of arrival order.
-#[derive(Default)]
-pub struct ControlledStageTracker {
-    done_order: VecDeque<TransferId>,
-    done_paths: HashMap<TransferId, PathBuf>,
-    failed_errors: HashMap<TransferId, String>,
-    staged: Option<StagedBatch>,
-}
-
-impl ControlledStageTracker {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn record_view(&mut self, view: &TransferView) -> StageOutcome {
-        self.ingest_view(view);
-        self.evaluate()
-    }
-
-    fn ingest_view(&mut self, view: &TransferView) {
-        if view.dir != Direction::Recv {
-            return;
-        }
-        match (&view.state, &view.local_path) {
-            (TransferState::Done, Some(lp)) if !self.done_paths.contains_key(&view.id) => {
-                if self.done_order.len() >= MAX_REMEMBERED_INBOUND
-                    && let Some(old) = self.done_order.pop_front()
-                {
-                    self.done_paths.remove(&old);
-                }
-                self.done_order.push_back(view.id);
-                self.done_paths.insert(view.id, PathBuf::from(lp));
-            }
-            (TransferState::Failed, _) => {
-                self.failed_errors
-                    .entry(view.id)
-                    .or_insert_with(|| view.error.clone().unwrap_or_else(|| "文件接收失败".into()));
-            }
-            _ => {}
-        }
-    }
-
-    pub fn stage_batch(
-        &mut self,
-        batch_id: u64,
-        transfer_ids: Vec<TransferId>,
-        current_views: &[TransferView],
-    ) -> StageOutcome {
-        if transfer_ids.is_empty() || transfer_ids.len() > CLIPBOARD_FILES_MAX_ITEMS {
-            return StageOutcome::Failed {
-                batch_id,
-                error: "无效的剪贴板文件批次".to_owned(),
-            };
-        }
-        for v in current_views {
-            self.ingest_view(v);
-        }
-        self.staged = Some(StagedBatch {
-            batch_id,
-            transfer_ids,
-        });
-        self.evaluate()
-    }
-
-    fn evaluate(&mut self) -> StageOutcome {
-        let Some(staged) = &self.staged else {
-            return StageOutcome::Pending;
-        };
-        for tid in &staged.transfer_ids {
-            if let Some(err) = self.failed_errors.get(tid) {
-                let batch_id = staged.batch_id;
-                let error = err.clone();
-                self.staged = None;
-                return StageOutcome::Failed { batch_id, error };
-            }
-        }
-        if staged
-            .transfer_ids
-            .iter()
-            .all(|tid| self.done_paths.contains_key(tid))
-        {
-            let batch_id = staged.batch_id;
-            let paths = staged
-                .transfer_ids
-                .iter()
-                .filter_map(|tid| self.done_paths.get(tid).cloned())
-                .collect();
-            self.staged = None;
-            StageOutcome::Ready { batch_id, paths }
-        } else {
-            StageOutcome::Pending
-        }
-    }
-}
-
-pub struct ControlledClipboardStageCoordinator {
-    transport: Arc<dyn FileTransport>,
-    local_write_tx: mpsc::Sender<ClipboardLocalWrite>,
-    tracker: Mutex<ControlledStageTracker>,
-}
-
-impl ControlledClipboardStageCoordinator {
-    pub fn new(
-        transport: Arc<dyn FileTransport>,
-        local_write_tx: mpsc::Sender<ClipboardLocalWrite>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            transport,
-            local_write_tx,
-            tracker: Mutex::new(ControlledStageTracker::new()),
-        })
-    }
-
-    pub async fn on_transfer_update(&self, view: &TransferView) {
-        let outcome = self
-            .tracker
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .record_view(view);
-        self.apply_outcome(outcome).await;
-    }
-
-    pub async fn on_stage_files(
-        &self,
-        batch_id: u64,
-        transfer_ids: Vec<TransferId>,
-        engine: &FileEngine,
-    ) {
-        let views = engine.snapshot();
-        let outcome = self
-            .tracker
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .stage_batch(batch_id, transfer_ids, &views);
-        self.apply_outcome(outcome).await;
-    }
-
-    async fn apply_outcome(&self, outcome: StageOutcome) {
-        let (batch_id, ok, message) = match outcome {
-            StageOutcome::Pending => return,
-            StageOutcome::Ready { batch_id, paths } => {
-                match mount_files_via_loop(&self.local_write_tx, paths).await {
-                    Ok(()) => (batch_id, true, String::new()),
-                    Err(err) => (batch_id, false, err),
-                }
-            }
-            StageOutcome::Failed { batch_id, error } => (batch_id, false, error),
-        };
-        let _ = self
-            .transport
-            .send_control(ControlMessage::ClipboardFilesMounted {
-                batch_id,
-                ok,
-                message,
-            })
-            .await;
-    }
-}
-
-async fn mount_files_via_loop(
-    tx: &mpsc::Sender<ClipboardLocalWrite>,
-    paths: Vec<PathBuf>,
-) -> Result<(), String> {
-    let (ack_tx, ack_rx) = oneshot::channel();
-    tx.send(ClipboardLocalWrite::Files {
-        paths,
-        reply: Some(ack_tx),
-    })
-    .await
-    .map_err(|_| "剪贴板同步通道已关闭".to_owned())?;
-    ack_rx
-        .await
-        .unwrap_or_else(|_| Err("剪贴板同步通道已关闭".to_owned()))
-}
-
-async fn pump_controlled_local_files(
-    mut ev_rx: mpsc::UnboundedReceiver<RichClipboardEvent>,
-    out_tx: mpsc::Sender<ClipboardMessage>,
-) {
-    while let Some(ev) = ev_rx.recv().await {
-        if let RichClipboardEvent::LocalFilesCopied { batch_id, paths } = ev {
-            let (files, saw_dir) = collect_regular_file_items(&paths);
-            if files.is_empty() && !saw_dir {
-                continue;
-            }
-            let msg = ClipboardMessage::Files { batch_id, files };
-            if let Ok(frame) = encode_clipboard(&msg)
-                && frame.len() <= CLIPBOARD_MAX_LEN + 4
-                && out_tx.send(msg).await.is_err()
-            {
-                break;
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-pub fn spawn_controlled_rich_clipboard_windows(
-    session: Arc<ControlledSession>,
-    mut control: tokio::sync::broadcast::Receiver<ControlMessage>,
-) -> (
-    mpsc::Sender<ClipboardMessage>,
-    Arc<ControlledClipboardStageCoordinator>,
-) {
-    let (sync_tx, sync_rx) = watch::channel(false);
-    let (out_tx, out_rx) = mpsc::channel(CLIPBOARD_CHANNEL_CAP);
-    let (in_tx, in_rx) = mpsc::channel(CLIPBOARD_CHANNEL_CAP);
-    let (lw_tx, lw_rx) = mpsc::channel(LOCAL_WRITE_CAP);
-    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-
-    let out_tx_files = out_tx.clone();
-    let peer_session = Arc::clone(&session);
-    tokio::spawn(run_rich_clipboard_sync(
-        Box::new(WinClipboard::new()),
-        RichClipboardEndpoints {
-            outgoing: out_tx,
-            incoming: in_rx,
-            enabled: sync_rx,
-            local_writes: Some(lw_rx),
-            events: Some(ev_tx),
-        },
-        move || peer_session.peer_features().has(FEATURE_RICH_CLIPBOARD),
-    ));
-    tokio::spawn(send_controlled_clipboard(out_rx, Arc::clone(&session)));
-    tokio::spawn(pump_controlled_local_files(ev_rx, out_tx_files));
-
-    tokio::spawn(async move {
-        loop {
-            match control.recv().await {
-                Ok(ControlMessage::SetClipboardSync { enabled }) => {
-                    let _ = sync_tx.send(enabled);
-                }
-                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
-
-    let stage_coord = ControlledClipboardStageCoordinator::new(
-        Arc::new(Arc::clone(&session)) as Arc<dyn FileTransport>,
-        lw_tx,
-    );
-    (in_tx, stage_coord)
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use yq_core::clipboard::run_rich_clipboard_sync_with;
+    use crate::folder_stage::pump_controlled_local_files;
+    use yq_core::clipboard::{run_rich_clipboard_sync_with, send_controlled_clipboard};
     use yq_core::file::{FileEngineConfig, FileEvent};
+    use yq_core::protocol::ClipboardMessage;
     use yq_core::testutil::{FakeClipboard, connected_pair_with_permission};
 
-    struct LoopbackHarness {
-        state: Arc<AppState>,
-        coord: Arc<ControllerClipboardCoordinator>,
-        controller_clip: Arc<FakeClipboard>,
-        controlled_clip: Arc<FakeClipboard>,
+    pub(crate) struct LoopbackHarness {
+        pub(crate) state: Arc<AppState>,
+        pub(crate) coord: Arc<ControllerClipboardCoordinator>,
+        pub(crate) controller_clip: Arc<FakeClipboard>,
+        pub(crate) controlled_clip: Arc<FakeClipboard>,
         _controller_engine: Arc<FileEngine>,
         _tasks: Vec<tokio::task::JoinHandle<()>>,
     }
@@ -1633,7 +1425,7 @@ mod tests {
         (FileEngine::new(transport, peer, cfg, tx).unwrap(), rx)
     }
 
-    async fn build_loopback_harness(
+    pub(crate) async fn build_loopback_harness(
         ctrl_recv_dir: PathBuf,
         rem_recv_dir: PathBuf,
     ) -> LoopbackHarness {
@@ -1730,9 +1522,11 @@ mod tests {
             rem_node.out_rx,
             Arc::clone(&controlled_sess),
         )));
+        let peer_folder_chk = Arc::clone(&controlled_sess);
         tasks.push(tokio::spawn(pump_controlled_local_files(
             rem_node.ev_rx,
             rem_node.out_tx,
+            move || peer_folder_chk.peer_features().has(FEATURE_FOLDER_TRANSFER),
         )));
 
         let rem_tp = Arc::new(Arc::clone(&controlled_sess)) as Arc<dyn FileTransport>;
@@ -1791,7 +1585,7 @@ mod tests {
         }
     }
 
-    async fn wait_phase(state: &AppState, expected: &str) -> ClipboardSyncSnapshot {
+    pub(crate) async fn wait_phase(state: &AppState, expected: &str) -> ClipboardSyncSnapshot {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let snap = state.snapshot().session.clipboard_sync;
@@ -1841,7 +1635,7 @@ mod tests {
         );
     }
 
-    fn setup_dirs(root: &std::path::Path) -> (PathBuf, PathBuf, PathBuf) {
+    pub(crate) fn setup_dirs(root: &std::path::Path) -> (PathBuf, PathBuf, PathBuf) {
         let (a, b, c) = (
             root.join("ctrl_recv"),
             root.join("rem_recv"),

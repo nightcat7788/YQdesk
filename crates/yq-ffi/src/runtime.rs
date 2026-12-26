@@ -342,8 +342,10 @@ enum Command {
         code: Option<String>,
         #[serde(default)]
         permission: Option<String>,
-        #[serde(rename = "headlessTerminal", default)]
+        #[serde(rename = "headlessTerminal", alias = "headless_terminal", default)]
         headless_terminal: bool,
+        #[serde(rename = "headlessFiles", alias = "headless_files", default)]
+        headless_files: bool,
     },
     DisconnectSession,
     PinAnswer {
@@ -831,10 +833,14 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             code,
             permission,
             headless_terminal,
-        } => match rt
-            .controller
-            .connect(&target, code, permission.as_deref(), headless_terminal)
-        {
+            headless_files,
+        } => match rt.controller.connect(
+            &target,
+            code,
+            permission.as_deref(),
+            headless_terminal,
+            headless_files,
+        ) {
             Ok(()) => DispatchResponse::ok().to_json(),
             Err(err) => DispatchResponse::err(err).to_json(),
         },

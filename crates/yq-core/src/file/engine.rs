@@ -36,14 +36,18 @@ use tracing::debug;
 
 use crate::clock::monotonic_ns;
 use crate::protocol::{
-    CONTROL_MAX_LEN, ControlMessage, FEATURE_FILE_TRANSFER, FILE_CHUNK_HEADER_LEN,
-    FILE_CHUNK_MAX_LEN, FileListing, FileReject, PeerFeatures, StreamKind, TransferId,
-    decode_chunk_header, encode_chunk_header, encode_control,
+    CONTROL_MAX_LEN, ControlMessage, FEATURE_FILE_TRANSFER, FEATURE_FOLDER_TRANSFER,
+    FILE_CHUNK_HEADER_LEN, FILE_CHUNK_MAX_LEN, FileListing, FileReject, PeerFeatures, StreamKind,
+    TransferId, decode_chunk_header, encode_chunk_header, encode_control,
 };
 use crate::transport::controlled::{ControlledSession, SessionError};
 use crate::transport::controller::ControllerSession;
 use crate::transport::priority;
 
+use super::archive::{
+    ArchiveError, TempBundleGuard, is_folder_bundle_name, is_symlink_or_reparse,
+    stage_directory_bundle, unpack_bundle_to_dir,
+};
 use super::browse::{list_dir, make_dir};
 use super::sink::{OfferMeta, Sink, SinkError};
 use super::source::{plan_transfer, send_stream_into};
@@ -227,8 +231,12 @@ pub enum FileError {
 /// `FilePull`. The path never goes to the logs.
 struct Outbound {
     meta: OfferMeta,
-    /// The local source path; never logged, never Debug-printed.
+    /// The on-disk file streamed over `File` streams (for folders, the staged `.yqdir`).
     path: PathBuf,
+    /// User-facing local path reported in [`TransferView::local_path`].
+    display_path: PathBuf,
+    /// Optional RAII cleanup guard for a staged `.yqdir` folder bundle.
+    cleanup_temp: Option<Arc<TempBundleGuard>>,
     /// The engine's enqueue order at the moment this record joined the
     /// outbound side (ruling R-2B-14): pushed offers and pulled offers
     /// alike draw the next number from the one per-engine counter.
@@ -357,6 +365,11 @@ impl FileEngine {
         Ok(engine)
     }
 
+    /// Returns the peer's negotiated feature flags captured by this engine.
+    pub fn peer_features(&self) -> PeerFeatures {
+        self.peer
+    }
+
     /// Offers one local file: hash it, register the transfer, send the
     /// `FileOffer`. The feature gate comes first — a peer that never
     /// announced the bit gets nothing, not even a read of the file. One
@@ -376,13 +389,52 @@ impl FileEngine {
             .map_err(|e| FileError::Io(std::io::Error::other(e.to_string())))?
             .map_err(FileError::Io)?;
         debug!(name = %meta.name, "offering a file");
+        self.enqueue_outbound_offer(id, meta, path.clone(), path, None)
+            .await
+    }
+
+    /// Recursively packs `dir_path` into a staged `YQDIR01` `.yqdir` bundle
+    /// (skipping symlinks/reparse points, enforcing `<= 10,000` entries and
+    /// `<= 16 GiB`) and offers it over the file streams; the staged `.yqdir`
+    /// is automatically deleted once the transfer finishes, fails, or cancels.
+    pub async fn offer_directory(&self, dir_path: PathBuf) -> Result<TransferId, FileError> {
+        if !self.peer.has(FEATURE_FILE_TRANSFER) || !self.peer.has(FEATURE_FOLDER_TRANSFER) {
+            debug!("directory offer refused: peer lacks file or folder transfer feature");
+            return Err(FileError::FeatureOff);
+        }
+        let id = self.new_transfer_id();
+        let pack_dir = dir_path.clone();
+        let (guard, meta) = tokio::task::spawn_blocking(move || -> io::Result<_> {
+            let (guard, _stats) = stage_directory_bundle(&pack_dir).map_err(io::Error::from)?;
+            let meta = plan_transfer(guard.bundle_path(), id)?;
+            Ok((guard, meta))
+        })
+        .await
+        .map_err(|e| FileError::Io(io::Error::other(e.to_string())))?
+        .map_err(FileError::Io)?;
+        let stream_path = guard.bundle_path().to_path_buf();
+        debug!(name = %meta.name, "offering a packed directory bundle");
+        self.enqueue_outbound_offer(id, meta, stream_path, dir_path, Some(Arc::new(guard)))
+            .await
+    }
+
+    async fn enqueue_outbound_offer(
+        &self,
+        id: TransferId,
+        meta: OfferMeta,
+        stream_path: PathBuf,
+        display_path: PathBuf,
+        cleanup_temp: Option<Arc<TempBundleGuard>>,
+    ) -> Result<TransferId, FileError> {
         let (paused_tx, paused_rx) = watch::channel(false);
         let (cancelled_tx, cancelled_rx) = watch::channel(false);
         let view = {
             let mut out = self.lock_out();
             let record = Outbound {
                 meta: meta.clone(),
-                path: path.clone(),
+                path: stream_path,
+                display_path,
+                cleanup_temp,
                 queue_seq: self.next_queue_seq(),
                 state: TransferState::Waiting,
                 error: None,
@@ -508,6 +560,7 @@ impl FileEngine {
                 record.state = TransferState::Done;
                 record.error = None;
                 record.supervisor = None;
+                record.cleanup_temp = None;
                 let view = out_view(record);
                 record.done_notify.notify_one();
                 drop(out);
@@ -592,6 +645,7 @@ impl FileEngine {
                 );
                 record.state = TransferState::Failed;
                 record.error = Some(CANCELLED_ERROR.into());
+                record.cleanup_temp = None;
                 self.emit(FileEvent::Update(out_view(record)));
             }
         }
@@ -897,6 +951,7 @@ impl FileEngine {
             transport: Arc::clone(&self.transport),
             id,
             path: record.path.clone(),
+            _cleanup_temp: record.cleanup_temp.clone(),
             meta: record.meta.clone(),
             start_offset,
             paused: record.paused_tx.subscribe(),
@@ -1040,6 +1095,7 @@ impl FileEngine {
             );
             record.state = TransferState::Failed;
             record.error = Some(CANCELLED_ERROR.into());
+            record.cleanup_temp = None;
             let view = out_view(record);
             drop(out);
             self.emit(FileEvent::Update(view));
@@ -1137,6 +1193,7 @@ impl FileEngine {
             Ok(file) => file,
         };
         let engine = self.weak_engine();
+        let peer_has_folder = self.peer.has(FEATURE_FOLDER_TRANSFER);
         // The transfer id is minted here, on the pump: the hash below runs
         // without a strong engine handle, so the engine stays droppable
         // while a large hash runs (Task 6 review Nit-2). The handle is
@@ -1146,19 +1203,37 @@ impl FileEngine {
         let id = self.new_transfer_id();
         tokio::spawn(async move {
             let hash_file = file.clone();
-            let planned =
-                match tokio::task::spawn_blocking(move || plan_transfer(&hash_file, id)).await {
-                    Ok(result) => result,
-                    Err(e) => Err(std::io::Error::other(e.to_string())),
-                };
+            let planned = match tokio::task::spawn_blocking(move || -> io::Result<_> {
+                let md = std::fs::symlink_metadata(&hash_file)?;
+                if is_symlink_or_reparse(&md) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "拒绝读取符号链接或重解析点",
+                    ));
+                }
+                if md.is_dir() && peer_has_folder {
+                    let (guard, _stats) =
+                        stage_directory_bundle(&hash_file).map_err(io::Error::from)?;
+                    let stream_path = guard.bundle_path().to_path_buf();
+                    let meta = plan_transfer(&stream_path, id)?;
+                    Ok((meta, stream_path, Some(Arc::new(guard))))
+                } else {
+                    let meta = plan_transfer(&hash_file, id)?;
+                    Ok((meta, hash_file, None))
+                }
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(e) => Err(std::io::Error::other(e.to_string())),
+            };
             let Some(engine) = engine.upgrade() else {
                 return;
             };
-            let meta = match planned {
-                Ok(meta) => meta,
-                // Gone, unreadable, a directory, above the cap: the
-                // failure is the answer, exactly as the inline path gave
-                // it.
+            let (meta, stream_path, cleanup_temp) = match planned {
+                Ok(triple) => triple,
+                // Gone, unreadable, a directory (for older peers), symlink, above the cap:
+                // the failure is the answer, exactly as the inline path gave it.
                 Err(e) => {
                     engine.send_now(ControlMessage::FileOpResult {
                         request_id,
@@ -1172,7 +1247,9 @@ impl FileEngine {
             let (cancelled_tx, cancelled_rx) = watch::channel(false);
             let record = Outbound {
                 meta: meta.clone(),
-                path: file,
+                path: stream_path,
+                display_path: file,
+                cleanup_temp,
                 queue_seq: engine.next_queue_seq(),
                 state: TransferState::Waiting,
                 error: None,
@@ -1213,6 +1290,7 @@ impl FileEngine {
         debug!(name = %record.meta.name, state = ?state, "outgoing transfer");
         record.state = state;
         record.error = error;
+        record.cleanup_temp = None;
         let _ = record.cancelled_tx.send(true);
         record.done_notify.notify_waiters();
         if let Some(supervisor) = record.supervisor.take() {
@@ -1255,6 +1333,7 @@ struct ReadyJob {
     transport: Arc<dyn FileTransport>,
     id: TransferId,
     path: PathBuf,
+    _cleanup_temp: Option<Arc<TempBundleGuard>>,
     meta: OfferMeta,
     start_offset: u64,
     paused: watch::Receiver<bool>,
@@ -1270,6 +1349,7 @@ impl ReadyJob {
             transport,
             id,
             path,
+            _cleanup_temp,
             meta,
             start_offset,
             paused,
@@ -1528,7 +1608,7 @@ async fn run_incoming_stream(engine: Weak<FileEngine>, mut recv: RecvStream) {
 /// verify reads every byte, so it runs on the blocking pool: a 16 GiB
 /// check must never sit on a runtime worker thread (Task 5 review N-3).
 async fn finalize_incoming(engine: Arc<FileEngine>, id: TransferId) {
-    let sink = {
+    let (sink, should_unpack, receive_dir) = {
         let mut inc = engine.lock_inc();
         let Some(record) = inc.get_mut(&id) else {
             return;
@@ -1537,12 +1617,42 @@ async fn finalize_incoming(engine: Arc<FileEngine>, id: TransferId) {
             return;
         }
         record.finalizing = true;
-        record.sink.take()
+        let should_unpack =
+            engine.peer.has(FEATURE_FOLDER_TRANSFER) && is_folder_bundle_name(&record.meta.name);
+        (
+            record.sink.take(),
+            should_unpack,
+            engine.cfg.receive_dir.clone(),
+        )
     };
     let Some(sink) = sink else {
         return;
     };
-    let outcome = match tokio::task::spawn_blocking(move || sink.finalize()).await {
+    let outcome = match tokio::task::spawn_blocking(move || {
+        let published = sink.finalize()?;
+        if should_unpack {
+            match unpack_bundle_to_dir(&published, &receive_dir) {
+                Ok(unpacked_dir) => Ok(unpacked_dir),
+                Err(err) => {
+                    let _ = std::fs::remove_file(&published);
+                    let mapped = match err {
+                        ArchiveError::UnsafePath(_) | ArchiveError::SymlinkRefused => {
+                            SinkError::Rejected(FileReject::NameRejected)
+                        }
+                        ArchiveError::TooLarge(_) | ArchiveError::TooManyEntries(_) => {
+                            SinkError::Rejected(FileReject::TooLarge)
+                        }
+                        other => SinkError::Io(io::Error::from(other)),
+                    };
+                    Err(mapped)
+                }
+            }
+        } else {
+            Ok(published)
+        }
+    })
+    .await
+    {
         Ok(outcome) => outcome,
         // The blocking task itself failed to run (runtime shutting down):
         // an honest io error, same shape as a disk failure.
@@ -1551,12 +1661,16 @@ async fn finalize_incoming(engine: Arc<FileEngine>, id: TransferId) {
     match outcome {
         Ok(final_path) => {
             // Re-check terminal state: a cancel racing finalize must not be
-            // revived back into `Done`, and the published file is cleaned up.
+            // revived back into `Done`, and the published file/folder is cleaned up.
             let mut inc = engine.lock_inc();
             if let Some(record) = inc.get_mut(&id) {
                 if terminal(record.state) {
                     drop(inc);
-                    let _ = std::fs::remove_file(&final_path);
+                    if final_path.is_dir() {
+                        let _ = std::fs::remove_dir_all(&final_path);
+                    } else {
+                        let _ = std::fs::remove_file(&final_path);
+                    }
                     return;
                 }
                 debug!(
@@ -1656,7 +1770,7 @@ fn out_view(record: &Outbound) -> TransferView {
         done: record.done.load(Ordering::Relaxed),
         state: record.state,
         error: record.error.clone(),
-        local_path: Some(record.path.to_string_lossy().into_owned()),
+        local_path: Some(record.display_path.to_string_lossy().into_owned()),
         queue_seq: record.queue_seq,
     }
 }

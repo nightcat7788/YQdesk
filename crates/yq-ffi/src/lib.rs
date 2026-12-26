@@ -14,6 +14,7 @@ mod clipboard_host;
 mod controlled_host;
 mod controller_host;
 mod file_host;
+mod folder_stage;
 mod gamepad_host;
 mod input_sink;
 mod port_forward_host;
@@ -510,6 +511,8 @@ mod tests {
             "privacySupported",
             "fileSupported",
             "fileTransfer",
+            "headlessTerminal",
+            "headlessFiles",
             "displays",
             "pinAlert",
         ] {
@@ -831,6 +834,7 @@ mod tests {
         assert_eq!(stage2["session"]["touchMode"], "direct");
         assert_eq!(stage2["session"]["macKeySwap"], true);
         assert_eq!(stage2["session"]["headlessTerminal"], false);
+        assert_eq!(stage2["session"]["headlessFiles"], false);
         assert_eq!(stage2["session"]["terminalSupported"], false);
         assert_eq!(stage2["session"]["terminal"]["phase"], "closed");
         assert_eq!(stage2["wolTargets"].as_array().unwrap().len(), 1);
@@ -1365,5 +1369,170 @@ mod tests {
         app_state.update(|s| controller_host::reset_remote_cursor_state(&mut s.session));
         assert_eq!(app_state.snapshot().session.cursor_shape, "default");
         assert!(!app_state.snapshot().session.remote_cursor_locked);
+    }
+
+    #[test]
+    fn v3_phase2a_headless_files_session_forces_control_pauses_video_and_switches_to_desktop() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        use yq_core::protocol::{Codec, ControlMessage, DisplayInfo, our_features};
+        use yq_core::ticket::{TICKET_TTL, new_ticket};
+        use yq_core::transport::controlled::{AcceptOutcome, VideoOffer, accept_controller_within};
+        use yq_core::transport::{EndpointConfig, build_endpoint};
+
+        let _guard = TEST_LOCK.lock().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_clone = Arc::clone(&stop_srv);
+        let saw_pause_true = Arc::new(AtomicBool::new(false));
+        let saw_pause_false = Arc::new(AtomicBool::new(false));
+        let saw_pause_true_c = Arc::clone(&saw_pause_true);
+        let saw_pause_false_c = Arc::clone(&saw_pause_false);
+        let (ticket_tx, ticket_rx) = std::sync::mpsc::channel::<String>();
+
+        let srv = rt.spawn(async move {
+            let ep = build_endpoint(&EndpointConfig {
+                bind: Some("127.0.0.1:0".parse().unwrap()),
+                accept: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let token = [0x7Au8; 32];
+            let ticket = new_ticket(ep.addr.clone(), token, TICKET_TTL).unwrap();
+            ticket_tx.send(ticket.encode_to_string()).unwrap();
+            let offer = VideoOffer {
+                display: DisplayInfo {
+                    display_id: 0,
+                    width: 1280,
+                    height: 720,
+                },
+                codec: Codec::H264,
+                width: 1280,
+                height: 720,
+            };
+            let mut sessions = Vec::new();
+            while !stop_srv_clone.load(Ordering::Relaxed) {
+                if let Ok(Ok(AcceptOutcome::Session(s))) = tokio::time::timeout(
+                    Duration::from_millis(100),
+                    accept_controller_within(
+                        &ep,
+                        token,
+                        offer.clone(),
+                        false,
+                        Duration::from_secs(5),
+                        our_features(),
+                    ),
+                )
+                .await
+                {
+                    let sess = Arc::new(s);
+                    let mut sub = sess.subscribe_control();
+                    let p_true = Arc::clone(&saw_pause_true_c);
+                    let p_false = Arc::clone(&saw_pause_false_c);
+                    tokio::spawn(async move {
+                        while let Ok(msg) = sub.recv().await {
+                            match msg {
+                                ControlMessage::SetVideoPaused { paused: true } => {
+                                    p_true.store(true, Ordering::Release);
+                                }
+                                ControlMessage::SetVideoPaused { paused: false } => {
+                                    p_false.store(true, Ordering::Release);
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                    sessions.push(sess);
+                }
+            }
+            let _ = ep.endpoint.close().await;
+        });
+
+        let ticket = ticket_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_c = CString::new(tmp.path().to_str().unwrap()).unwrap();
+        unsafe {
+            yq_ffi_shutdown();
+            assert_eq!(yq_ffi_init(dir_c.as_ptr()), 0);
+        }
+
+        // Even when permission: "view" is passed, headlessFiles: true forces CONTROL!
+        assert_eq!(
+            dispatch_val(&serde_json::json!({
+                "op": "connect",
+                "target": ticket,
+                "permission": "view",
+                "headlessFiles": true
+            }))["ok"],
+            true
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let st: serde_json::Value =
+                serde_json::from_str(&take_c_string(unsafe { yq_ffi_get_state_json() })).unwrap();
+            if st["session"]["phase"] == "connected"
+                && st["session"]["fileSupported"] == true
+                && saw_pause_true.load(Ordering::Acquire)
+            {
+                assert_eq!(st["session"]["headlessFiles"], true);
+                assert_eq!(st["session"]["readOnly"], false);
+                assert_ne!(
+                    st["session"]["notice"].as_str().unwrap_or(""),
+                    "画面中断，等待恢复…"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "headlessFiles session connect timed out"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Switching to remote desktop (`set_video_paused(false)`) clears `headlessFiles` and unpauses video.
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "set_video_paused", "paused": false }))["ok"],
+            true
+        );
+        let resume_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let st: serde_json::Value =
+                serde_json::from_str(&take_c_string(unsafe { yq_ffi_get_state_json() })).unwrap();
+            if st["session"]["headlessFiles"] == false && saw_pause_false.load(Ordering::Acquire) {
+                assert_eq!(st["session"]["headlessTerminal"], false);
+                break;
+            }
+            assert!(
+                Instant::now() < resume_deadline,
+                "set_video_paused(false) never cleared headlessFiles"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "disconnect_session" }))["ok"],
+            true
+        );
+        let dc_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let st: serde_json::Value =
+                serde_json::from_str(&take_c_string(unsafe { yq_ffi_get_state_json() })).unwrap();
+            if st["session"]["phase"] == "idle" {
+                assert_eq!(st["session"]["headlessFiles"], false);
+                break;
+            }
+            assert!(Instant::now() < dc_deadline, "disconnect_session timed out");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        unsafe { yq_ffi_shutdown() };
+        stop_srv.store(true, Ordering::Relaxed);
+        let _ = rt.block_on(srv);
     }
 }

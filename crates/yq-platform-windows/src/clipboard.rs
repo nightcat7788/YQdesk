@@ -877,6 +877,7 @@ mod tests {
         assert_eq!(DROPEFFECT_COPY.0, 1u32);
         let paths = vec![
             PathBuf::from(r"C:\Users\Alice\Downloads\YQdesk\项目报告 2026.pdf"),
+            PathBuf::from(r"C:\Users\Alice\Downloads\YQdesk\嵌套文件夹_2026"),
             PathBuf::from(r"D:\截图\screen_01.png"),
         ];
         let raw = build_dropfiles_bytes(&paths).unwrap();

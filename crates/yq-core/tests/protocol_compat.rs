@@ -1116,3 +1116,53 @@ fn cursor_state_variant_appends_after_clipboard_and_round_trips() {
     }
     assert_eq!(CursorShape::from_name("unknown_cursor"), None);
 }
+
+#[test]
+fn folder_transfer_feature_and_clipboard_entries_variant_append_and_round_trip() {
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    enum PreFolderClipboardMessage {
+        Text(String),
+        ImageChunk {
+            image_id: u64,
+            width: u32,
+            height: u32,
+            total_len: u32,
+            offset: u32,
+            data: Vec<u8>,
+        },
+        Files {
+            batch_id: u64,
+            files: Vec<ClipboardFileItem>,
+        },
+    }
+
+    assert_eq!(FEATURE_FOLDER_TRANSFER, 1 << 14);
+    assert_ne!(our_features() & FEATURE_FOLDER_TRANSFER, 0);
+
+    let msg = ClipboardMessage::Entries {
+        batch_id: 88,
+        entries: vec![
+            ClipboardFsEntry {
+                path: r"C:\Work\ProjectA".into(),
+                name: "ProjectA".into(),
+                size: 1024 * 64,
+                is_dir: true,
+            },
+            ClipboardFsEntry {
+                path: r"C:\Work\readme.md".into(),
+                name: "readme.md".into(),
+                size: 512,
+                is_dir: false,
+            },
+        ],
+    };
+    let frame = encode_clipboard(&msg).unwrap();
+    // Variant 3 strictly after Text (0), ImageChunk (1), Files (2).
+    assert_eq!(&frame[4..8], &3u32.to_le_bytes());
+    assert!(
+        decode::<CLIPBOARD_MAX_LEN, PreFolderClipboardMessage>(&frame[4..]).is_err(),
+        "an older clipboard decoder without Entries must reject variant 3 as unknown"
+    );
+    assert_eq!(decode_clipboard(&frame).unwrap(), msg);
+}

@@ -42,6 +42,7 @@ hmac.workspace = true
 reqwest.workspace = true
 mdns-sd.workspace = true
 reed-solomon-erasure.workspace = true
+flate2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

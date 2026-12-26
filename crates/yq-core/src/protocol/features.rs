@@ -37,6 +37,8 @@ pub const FEATURE_HIGH_FPS: u64 = 1 << 11;
 pub const FEATURE_RICH_CLIPBOARD: u64 = 1 << 12;
 /// This build supports 0ms local hardware cursor shape & lock-state sync.
 pub const FEATURE_CURSOR_SHAPE: u64 = 1 << 13;
+/// This build supports recursive `YQDIR01` folder transfer, pull, drag-drop, and clipboard sync.
+pub const FEATURE_FOLDER_TRANSFER: u64 = 1 << 14;
 
 /// The features this build speaks. Every bit stays off until its own feature
 /// plan turns it on — and a plan does so only once its feature works end to
@@ -68,6 +70,7 @@ pub fn our_features() -> u64 {
         | FEATURE_HIGH_FPS
         | FEATURE_RICH_CLIPBOARD
         | FEATURE_CURSOR_SHAPE
+        | FEATURE_FOLDER_TRANSFER
 }
 
 /// Read-only view of the flags a peer announced in its `Features` message;

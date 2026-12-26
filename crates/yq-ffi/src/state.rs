@@ -6,7 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use yq_core::discovery;
+use yq_core::protocol::DisplayEntry;
 use yq_core::settings::CodeRefresh;
+use yq_core::transport::controller::ConnectError;
 
 /// Top-level JSON snapshot returned by `yq_ffi_get_state_json`.
 #[derive(Clone, Debug, Serialize)]
@@ -352,6 +354,7 @@ pub struct SessionSnapshot {
     pub file_supported: bool,
     pub file_transfer: FileTransferSnapshot,
     pub headless_terminal: bool,
+    pub headless_files: bool,
     /// `"pointer" | "direct"`.
     pub touch_mode: String,
     pub mac_key_swap: bool,
@@ -531,6 +534,7 @@ impl Default for SessionSnapshot {
             file_supported: false,
             file_transfer: FileTransferSnapshot::default(),
             headless_terminal: false,
+            headless_files: false,
             touch_mode: "pointer".to_owned(),
             mac_key_swap: false,
             terminal_supported: false,
@@ -875,4 +879,41 @@ pub fn format_elapsed(start_ns: u64, now_ns: u64) -> String {
         (secs / 60) % 60,
         secs % 60
     )
+}
+
+pub fn friendly_connect_error(err: &ConnectError) -> String {
+    match err {
+        ConnectError::Expired => "连接票据已过期，请重新获取".to_owned(),
+        ConnectError::Busy => "对方当前正忙或未开启允许远程协助".to_owned(),
+        ConnectError::PasswordRequired => "对方需要验证码或访问密码，请填写后再试".to_owned(),
+        ConnectError::AuthorizeTimeout => "对方长时间未响应授权请求".to_owned(),
+        ConnectError::IdentityChanged { .. } => {
+            "对方设备公钥已变更且未被信任，已中止连接".to_owned()
+        }
+        ConnectError::Timeout => "连接超时，请检查网络或服务器状态".to_owned(),
+        other => format!("连接失败：{other}"),
+    }
+}
+
+pub fn map_displays(entries: &[DisplayEntry], active_id: u8) -> Vec<DisplaySnapshot> {
+    entries
+        .iter()
+        .enumerate()
+        .map(|(idx, d)| {
+            let id = d.info.display_id;
+            let name = if d.name.trim().is_empty() {
+                format!("显示屏 {}", u16::from(id) + 1)
+            } else {
+                d.name.clone()
+            };
+            DisplaySnapshot {
+                id,
+                name,
+                width: d.info.width,
+                height: d.info.height,
+                primary: (d.x == 0 && d.y == 0) || idx == 0,
+                active: id == active_id,
+            }
+        })
+        .collect()
 }

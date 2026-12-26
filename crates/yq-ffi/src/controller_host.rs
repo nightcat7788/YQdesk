@@ -42,9 +42,9 @@ use crate::port_forward_host::PortForwardCoordinator;
 use crate::presence_host::LanDiscoveryCache;
 use crate::preset_host::MacroReplayCoordinator;
 use crate::state::{
-    AppState, DisplaySnapshot, PinAlertSnapshot, SessionSnapshot, TargetKind, classify_target,
-    format_elapsed, normalize_share_whitespace, normalize_short_id, short_id, signal_for,
-    unix_ms_now,
+    AppState, PinAlertSnapshot, SessionSnapshot, TargetKind, classify_target, format_elapsed,
+    friendly_connect_error, map_displays, normalize_share_whitespace, normalize_short_id, short_id,
+    signal_for, unix_ms_now,
 };
 use crate::terminal_host::{
     ControllerTerminalState, REFUSE_READ_ONLY, TERMINAL_CHUNK_MAX, split_utf8_chunks,
@@ -168,6 +168,7 @@ impl ControllerHost {
         raw_code: Option<String>,
         perm_str: Option<&str>,
         headless_terminal: bool,
+        headless_files: bool,
     ) -> Result<(), String> {
         // Support pasting full share text (including thin/non-breaking spaces) directly.
         let normalized_raw = normalize_share_whitespace(raw_target);
@@ -199,7 +200,7 @@ impl ControllerHost {
             return Err(msg);
         }
 
-        let requested_perm = if headless_terminal {
+        let requested_perm = if headless_terminal || headless_files {
             permission::CONTROL
         } else {
             match perm_str {
@@ -242,6 +243,7 @@ impl ControllerHost {
                 peer_label: peer_label.clone(),
                 notice: "正在连接…".to_owned(),
                 headless_terminal,
+                headless_files,
                 touch_mode,
                 mac_key_swap,
                 ..SessionSnapshot::default()
@@ -266,6 +268,7 @@ impl ControllerHost {
             requested_perm,
             peer_label,
             headless_terminal,
+            headless_files,
         };
         self.runtime.spawn(run_controller_task(ctx, cmd_rx, pin_rx));
         Ok(())
@@ -429,6 +432,7 @@ struct SessionTaskCtx {
     requested_perm: u8,
     peer_label: String,
     headless_terminal: bool,
+    headless_files: bool,
 }
 
 struct FlightResetGuard {
@@ -688,6 +692,7 @@ async fn run_controller_task(
     let mut file_host: Option<ControllerFileHost> = None;
     let mut gamepad_host: Option<ControllerGamepadHost> = None;
     let mut headless_terminal = ctx.headless_terminal;
+    let mut headless_files = ctx.headless_files;
     let mut pending_headless_open = false;
     let mut connected_at_ns: u64 = 0;
     let mut term_state = ControllerTerminalState::default();
@@ -804,6 +809,7 @@ async fn run_controller_task(
                         s.session.privacy_supported = privacy_supported;
                         s.session.file_supported = file_supported;
                         s.session.headless_terminal = headless_terminal;
+                        s.session.headless_files = headless_files;
                         s.session.terminal_supported = terminal_supported;
                         s.session.terminal = term_state.snapshot();
                         s.session.width = u32::from(welcome.width);
@@ -830,10 +836,12 @@ async fn run_controller_task(
                     }
                     ctx.port_forward.attach_session(&session);
 
-                    if headless_terminal {
+                    if headless_terminal || headless_files {
                         let _ = session
                             .send_control(ControlMessage::SetVideoPaused { paused: true })
                             .await;
+                    }
+                    if headless_terminal {
                         if !can_control {
                             term_state.set_error(REFUSE_READ_ONLY.to_owned());
                             term_state.sync_to_state(&ctx.state);
@@ -1259,7 +1267,11 @@ async fn run_controller_task(
                 Some(SessionControlCmd::SetVideoPaused(paused)) => {
                     if !paused {
                         headless_terminal = false;
-                        ctx.state.update(|s| s.session.headless_terminal = false);
+                        headless_files = false;
+                        ctx.state.update(|s| {
+                            s.session.headless_terminal = false;
+                            s.session.headless_files = false;
+                        });
                     }
                     if let Some(session) = current_session.as_ref() {
                         let _ = session
@@ -1426,7 +1438,7 @@ async fn run_controller_task(
                         s.session.height = h;
                         s.session.frame_seq = seq;
                         if s.session.phase == "connected" {
-                            if awaiting_kf && !headless_terminal {
+                            if awaiting_kf && !headless_terminal && !headless_files {
                                 s.session.notice = KEYFRAME_WAIT_NOTICE.to_owned();
                             } else if s.session.notice == KEYFRAME_WAIT_NOTICE {
                                 s.session.notice.clear();
@@ -1665,6 +1677,8 @@ fn set_session_error(state: &Arc<AppState>, error: String) {
         s.session.error = error;
         s.session.notice.clear();
         s.session.pin_alert = None;
+        s.session.headless_terminal = false;
+        s.session.headless_files = false;
         reset_remote_cursor_state(&mut s.session);
     });
 }
@@ -1680,20 +1694,6 @@ pub(crate) fn apply_remote_cursor_state(state: &AppState, shape: CursorShape, lo
         s.session.cursor_shape = shape_str;
         s.session.remote_cursor_locked = locked;
     });
-}
-
-fn friendly_connect_error(err: &ConnectError) -> String {
-    match err {
-        ConnectError::Expired => "连接票据已过期，请重新获取".to_owned(),
-        ConnectError::Busy => "对方当前正忙或未开启允许远程协助".to_owned(),
-        ConnectError::PasswordRequired => "对方需要验证码或访问密码，请填写后再试".to_owned(),
-        ConnectError::AuthorizeTimeout => "对方长时间未响应授权请求".to_owned(),
-        ConnectError::IdentityChanged { .. } => {
-            "对方设备公钥已变更且未被信任，已中止连接".to_owned()
-        }
-        ConnectError::Timeout => "连接超时，请检查网络或服务器状态".to_owned(),
-        other => format!("连接失败：{other}"),
-    }
 }
 
 async fn recv_control_opt(
@@ -1712,29 +1712,6 @@ async fn recv_control_opt(
             }
         }
     }
-}
-
-fn map_displays(entries: &[DisplayEntry], active_id: u8) -> Vec<DisplaySnapshot> {
-    entries
-        .iter()
-        .enumerate()
-        .map(|(idx, d)| {
-            let id = d.info.display_id;
-            let name = if d.name.trim().is_empty() {
-                format!("显示屏 {}", u16::from(id) + 1)
-            } else {
-                d.name.clone()
-            };
-            DisplaySnapshot {
-                id,
-                name,
-                width: d.info.width,
-                height: d.info.height,
-                primary: (d.x == 0 && d.y == 0) || idx == 0,
-                active: id == active_id,
-            }
-        })
-        .collect()
 }
 
 fn empty_panel_numbers(info: &ConnectionInfo) -> PanelNumbers {

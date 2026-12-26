@@ -16,10 +16,11 @@ use tokio::sync::mpsc;
 use yq_core::file::browse::list_dir;
 use yq_core::file::{
     Direction, FileEngine, FileEngineConfig, FileEvent, FileTransport, TransferState, TransferView,
+    is_symlink_or_reparse,
 };
 use yq_core::protocol::{
-    ControlMessage, FEATURE_FILE_TRANSFER, FEATURE_RICH_CLIPBOARD, FileEntry, FileListing,
-    TransferId, permission,
+    ControlMessage, FEATURE_FILE_TRANSFER, FEATURE_FOLDER_TRANSFER, FEATURE_RICH_CLIPBOARD,
+    FileEntry, FileListing, TransferId, permission,
 };
 use yq_core::transport::controlled::ControlledSession;
 use yq_core::transport::controller::ControllerSession;
@@ -677,7 +678,11 @@ impl ControllerFileHost {
     }
 
     fn handle_send_paths(&self, paths: &[String], mount_clipboard: bool) {
-        let mut seen_files: Vec<PathBuf> = Vec::new();
+        let folder_supported = self
+            .engine
+            .as_ref()
+            .is_some_and(|e| e.peer_features().has(FEATURE_FOLDER_TRANSFER));
+        let mut seen_targets: Vec<(PathBuf, bool)> = Vec::new();
         let mut dir_notice_recorded = false;
 
         for raw in paths {
@@ -686,9 +691,28 @@ impl ControllerFileHost {
                 continue;
             }
             let pb = PathBuf::from(trimmed);
-            match std::fs::metadata(&pb) {
+            match std::fs::symlink_metadata(&pb) {
+                Ok(md) if is_symlink_or_reparse(&md) => {
+                    let label = pb
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| trimmed.to_owned());
+                    let msg = format!("无法发送「{label}」：不支持发送符号链接或重解析点");
+                    push_notice(
+                        &self.state,
+                        &self.shared,
+                        &self.notice_seq,
+                        self.engine.as_deref(),
+                        msg.clone(),
+                        msg,
+                    );
+                }
                 Ok(md) if md.is_dir() => {
-                    if !dir_notice_recorded {
+                    if folder_supported {
+                        if !seen_targets.iter().any(|(existing, _)| existing == &pb) {
+                            seen_targets.push((pb, true));
+                        }
+                    } else if !dir_notice_recorded {
                         dir_notice_recorded = true;
                         push_notice(
                             &self.state,
@@ -701,8 +725,8 @@ impl ControllerFileHost {
                     }
                 }
                 Ok(md) if md.is_file() => {
-                    if !seen_files.contains(&pb) {
-                        seen_files.push(pb);
+                    if !seen_targets.iter().any(|(existing, _)| existing == &pb) {
+                        seen_targets.push((pb, false));
                     }
                 }
                 _ => {
@@ -723,7 +747,7 @@ impl ControllerFileHost {
             }
         }
 
-        if seen_files.is_empty() {
+        if seen_targets.is_empty() {
             if mount_clipboard
                 && dir_notice_recorded
                 && self.state.lock().session.clipboard_on
@@ -738,7 +762,8 @@ impl ControllerFileHost {
             && let Some(cb) = &self.clipboard
             && cb.peer_supports_rich()
         {
-            cb.on_local_files_copied(seen_files, true);
+            let all_paths: Vec<PathBuf> = seen_targets.into_iter().map(|(p, _)| p).collect();
+            cb.on_local_files_copied(all_paths, true);
             return;
         }
         let Some(engine) = self.engine.as_ref().map(Arc::clone) else {
@@ -753,14 +778,23 @@ impl ControllerFileHost {
             return;
         };
 
-        for file_path in seen_files {
+        for (target_path, is_dir) in seen_targets {
             let engine = Arc::clone(&engine);
             let state = Arc::clone(&self.state);
             let shared = Arc::clone(&self.shared);
             let notice_seq = Arc::clone(&self.notice_seq);
             tokio::spawn(async move {
-                if let Err(err) = engine.offer(file_path).await {
-                    let msg = format!("发送文件失败：{err}");
+                let res = if is_dir {
+                    engine.offer_directory(target_path).await
+                } else {
+                    engine.offer(target_path).await
+                };
+                if let Err(err) = res {
+                    let msg = if is_dir {
+                        format!("发送文件夹失败：{err}")
+                    } else {
+                        format!("发送文件失败：{err}")
+                    };
                     push_notice(
                         &state,
                         &shared,
@@ -1103,13 +1137,32 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_directory_records_clear_notice_row() {
+        use yq_core::testutil::connected_pair_announcing;
+
         let tmp = tempfile::tempdir().unwrap();
+        let recv_override = tmp.path().join("ctrl_recv");
+        std::fs::create_dir_all(&recv_override).unwrap();
         let sub_dir = tmp.path().join("folder_to_drop");
         std::fs::create_dir(&sub_dir).unwrap();
         assert!(path_is_dir(&sub_dir));
 
+        // Connect against an older peer announcing `FEATURE_FILE_TRANSFER` WITHOUT `FEATURE_FOLDER_TRANSFER`.
+        let (_controlled, controller) = connected_pair_announcing(
+            permission::CONTROL,
+            FEATURE_FILE_TRANSFER | FEATURE_FOLDER_TRANSFER,
+            FEATURE_FILE_TRANSFER,
+        )
+        .await;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !controller.peer_features().has(FEATURE_FILE_TRANSFER) {
+            assert!(Instant::now() < deadline, "peer features timed out");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!controller.peer_features().has(FEATURE_FOLDER_TRANSFER));
+
         let state = Arc::new(AppState::default());
         let mut host = ControllerFileHost::new(Arc::clone(&state));
+        host.attach_if_ready(&controller);
         host.handle_cmd(FileHostCmd::Send {
             paths: vec![sub_dir.to_string_lossy().into_owned()],
             mount_clipboard: false,
@@ -1123,6 +1176,103 @@ mod tests {
         assert_eq!(transfers[0].state, "failed");
         assert_eq!(transfers[0].state_label, "失败");
         assert!(!transfers[0].can_cancel);
+    }
+
+    #[tokio::test]
+    async fn sending_directory_to_modern_peer_packs_transfers_and_unpacks_on_controlled() {
+        use yq_core::testutil::connected_pair_with_permission;
+        use yq_core::transport::Incoming;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rem_recv = tmp.path().join("rem_recv");
+        std::fs::create_dir_all(&rem_recv).unwrap();
+
+        let src_dir = tmp.path().join("PanelSentFolder");
+        std::fs::create_dir_all(src_dir.join("empty_child")).unwrap();
+        std::fs::create_dir_all(src_dir.join("sub")).unwrap();
+        std::fs::write(src_dir.join("sub").join("hello.txt"), b"panel folder send").unwrap();
+
+        let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !controller.peer_features().has(FEATURE_FOLDER_TRANSFER)
+            || !controlled.peer_features().has(FEATURE_FOLDER_TRANSFER)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "folder feature negotiation timed out"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Attach controlled side engine with `rem_recv`.
+        let (ev_tx, _ev_rx) = mpsc::channel(64);
+        let rem_engine = FileEngine::new(
+            Arc::new(Arc::clone(&controlled)) as Arc<dyn FileTransport>,
+            controlled.peer_features(),
+            FileEngineConfig {
+                receive_dir: rem_recv.clone(),
+                browse_root: rem_recv.clone(),
+                granted_control: true,
+            },
+            ev_tx,
+        )
+        .unwrap();
+        let mut rem_ctrl = controlled.subscribe_control();
+        let rem_eng_ctrl = Arc::clone(&rem_engine);
+        let t1 = tokio::spawn(async move {
+            while let Ok(msg) = rem_ctrl.recv().await {
+                rem_eng_ctrl.on_control(&msg);
+            }
+        });
+        let rem_sess_inc = Arc::clone(&controlled);
+        let rem_eng_inc = Arc::clone(&rem_engine);
+        let t2 = tokio::spawn(async move {
+            while let Ok(Some(inc)) = rem_sess_inc.next_incoming().await {
+                if let Incoming::File(recv) = inc {
+                    rem_eng_inc.on_stream(recv);
+                }
+            }
+        });
+
+        let state = Arc::new(AppState::default());
+        let mut host = ControllerFileHost::new(Arc::clone(&state));
+        host.attach_if_ready(&controller);
+        host.handle_cmd(FileHostCmd::Send {
+            paths: vec![src_dir.to_string_lossy().into_owned()],
+            mount_clipboard: false,
+        })
+        .await;
+
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let rows = state.snapshot().session.file_transfer.transfers;
+            if rows
+                .iter()
+                .any(|r| r.state == "done" && r.direction == "send")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < wait_deadline,
+                "folder send never completed: {rows:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let unpacked = rem_recv.join("PanelSentFolder");
+        assert!(unpacked.join("empty_child").is_dir());
+        assert_eq!(
+            std::fs::read(unpacked.join("sub").join("hello.txt")).unwrap(),
+            b"panel folder send"
+        );
+        assert!(
+            std::fs::read_dir(&rem_recv)
+                .unwrap()
+                .filter_map(Result::ok)
+                .all(|e| !e.file_name().to_string_lossy().ends_with(".yqdir"))
+        );
+        t1.abort();
+        t2.abort();
     }
 
     #[tokio::test]
