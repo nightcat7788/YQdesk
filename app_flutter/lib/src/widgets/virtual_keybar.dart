@@ -241,7 +241,7 @@ class _YqVirtualKeybarState extends State<YqVirtualKeybar> {
           padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
           child: Material(
             key: const Key('virtual_keybar'),
-            color: const Color(0xF20D1526),
+            color: const Color(0xF217181B),
             borderRadius: BorderRadius.circular(14),
             elevation: 14,
             child: Container(
@@ -249,7 +249,7 @@ class _YqVirtualKeybarState extends State<YqVirtualKeybar> {
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: const Color(0xFF2D3E5B), width: 1.2),
+                border: Border.all(color: const Color(0xFF2A2C32), width: 1.2),
               ),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -275,7 +275,7 @@ class _YqVirtualKeybarState extends State<YqVirtualKeybar> {
                           height: 22,
                           child: VerticalDivider(
                             width: 8,
-                            color: Color(0xFF2D3E5B),
+                            color: Color(0xFF2A2C32),
                           ),
                         ),
                         const SizedBox(width: 4),
@@ -304,7 +304,7 @@ class _YqVirtualKeybarState extends State<YqVirtualKeybar> {
                           key: const Key('keybar_mac_swap_toggle'),
                           label: 'Mac 键位',
                           active: widget.macKeySwap,
-                          accent: const Color(0xFF4F8BFF),
+                          accent: const Color(0xFFEA580C),
                           tooltip: '互换 Ctrl 与 Win/Cmd 键位映射',
                           onTap: () {
                             // Release any held modifiers BEFORE flipping swap so
@@ -326,16 +326,16 @@ class _YqVirtualKeybarState extends State<YqVirtualKeybar> {
                             child: Container(
                               padding: const EdgeInsets.all(6),
                               decoration: BoxDecoration(
-                                color: const Color(0xFF162033),
+                                color: const Color(0xFF1B1C20),
                                 borderRadius: BorderRadius.circular(8),
                                 border: Border.all(
-                                  color: const Color(0xFF2D3E5B),
+                                  color: const Color(0xFF2A2C32),
                                 ),
                               ),
                               child: const Icon(
                                 Icons.keyboard_hide_rounded,
                                 size: 15,
-                                color: Color(0xFFCBD5E1),
+                                color: Color(0xFFD4D4D8),
                               ),
                             ),
                           ),
@@ -424,13 +424,13 @@ class _ModifierKeyChip extends StatelessWidget {
     final String suffix;
     switch (state) {
       case YqModifierState.idle:
-        bg = const Color(0xFF162033);
-        border = const Color(0xFF2D3E5B);
-        fg = const Color(0xFFE2E8F0);
+        bg = const Color(0xFF1B1C20);
+        border = const Color(0xFF2A2C32);
+        fg = const Color(0xFFF4F4F5);
         suffix = '';
       case YqModifierState.latched:
-        bg = const Color(0xFF1D4ED8);
-        border = const Color(0xFF60A5FA);
+        bg = const Color(0xFFEA580C);
+        border = const Color(0xFFFDBA74);
         fg = Colors.white;
         suffix = '·单次';
       case YqModifierState.locked:
@@ -443,7 +443,7 @@ class _ModifierKeyChip extends StatelessWidget {
     return Tooltip(
       message: '单击单次锁定，双击常驻锁定，再次点击释放',
       child: Material(
-        color: enabled ? bg : const Color(0xFF101827),
+        color: enabled ? bg : const Color(0xFF141518),
         borderRadius: BorderRadius.circular(8),
         child: InkWell(
           borderRadius: BorderRadius.circular(8),
@@ -453,14 +453,14 @@ class _ModifierKeyChip extends StatelessWidget {
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(8),
               border: Border.all(
-                color: enabled ? border : const Color(0xFF1E293B),
+                color: enabled ? border : const Color(0xFF23252B),
                 width: state == YqModifierState.idle ? 1.0 : 1.4,
               ),
             ),
             child: Text(
               '$label$suffix',
               style: TextStyle(
-                color: enabled ? fg : const Color(0xFF475569),
+                color: enabled ? fg : const Color(0xFF52525B),
                 fontSize: 12,
                 fontWeight: FontWeight.w700,
               ),
@@ -487,7 +487,7 @@ class _ActionKeyChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Material(
-      color: enabled ? const Color(0xFF152036) : const Color(0xFF101827),
+      color: enabled ? const Color(0xFF1B1C20) : const Color(0xFF141518),
       borderRadius: BorderRadius.circular(8),
       child: InkWell(
         borderRadius: BorderRadius.circular(8),
@@ -496,14 +496,14 @@ class _ActionKeyChip extends StatelessWidget {
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: const Color(0xFF26354F)),
+            border: Border.all(color: const Color(0xFF2A2C32)),
           ),
           child: Text(
             label,
             style: TextStyle(
               color: enabled
-                  ? const Color(0xFFE2E8F0)
-                  : const Color(0xFF475569),
+                  ? const Color(0xFFF4F4F5)
+                  : const Color(0xFF52525B),
               fontSize: 12,
               fontWeight: FontWeight.w600,
             ),
@@ -520,7 +520,7 @@ class _TogglePillChip extends StatelessWidget {
     required this.label,
     required this.active,
     required this.onTap,
-    this.accent = const Color(0xFF3370FF),
+    this.accent = const Color(0xFFEA580C),
     this.tooltip,
   });
 
@@ -533,7 +533,7 @@ class _TogglePillChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final child = Material(
-      color: active ? accent.withAlpha(64) : const Color(0xFF162033),
+      color: active ? accent.withAlpha(64) : const Color(0xFF1B1C20),
       borderRadius: BorderRadius.circular(8),
       child: InkWell(
         borderRadius: BorderRadius.circular(8),
@@ -543,14 +543,14 @@ class _TogglePillChip extends StatelessWidget {
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(8),
             border: Border.all(
-              color: active ? accent : const Color(0xFF2D3E5B),
+              color: active ? accent : const Color(0xFF2A2C32),
               width: active ? 1.3 : 1.0,
             ),
           ),
           child: Text(
             label,
             style: TextStyle(
-              color: active ? Colors.white : const Color(0xFFCBD5E1),
+              color: active ? Colors.white : const Color(0xFFD4D4D8),
               fontSize: 11.5,
               fontWeight: FontWeight.w700,
             ),

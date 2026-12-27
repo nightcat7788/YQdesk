@@ -144,7 +144,7 @@ class _YqGamepadOverlayState extends State<YqGamepadOverlay> {
               final compact = maxW < 420.0;
               return Material(
                 key: const Key('gamepad_overlay'),
-                color: const Color(0xEB0B1222),
+                color: const Color(0xEE17181B),
                 borderRadius: BorderRadius.circular(18),
                 elevation: 16,
                 child: Container(
@@ -154,8 +154,8 @@ class _YqGamepadOverlayState extends State<YqGamepadOverlay> {
                     borderRadius: BorderRadius.circular(18),
                     border: Border.all(
                       color: session.gamepadEnabled
-                          ? const Color(0xFF3370FF)
-                          : const Color(0xFF283752),
+                          ? const Color(0xFFEA580C)
+                          : const Color(0xFF2A2C32),
                       width: 1.3,
                     ),
                   ),
@@ -174,7 +174,7 @@ class _YqGamepadOverlayState extends State<YqGamepadOverlay> {
                               const Icon(
                                 Icons.sports_esports_rounded,
                                 size: 17,
-                                color: Color(0xFF60A5FA),
+                                color: Color(0xFFF97316),
                               ),
                               const SizedBox(width: 6),
                               const Text(
@@ -224,7 +224,7 @@ class _YqGamepadOverlayState extends State<YqGamepadOverlay> {
                                 style: TextStyle(
                                   color: session.gamepadEnabled
                                       ? const Color(0xFF4ADE80)
-                                      : const Color(0xFF94A3B8),
+                                      : const Color(0xFFA1A1AA),
                                   fontSize: 11.5,
                                   fontWeight: FontWeight.w600,
                                 ),
@@ -253,7 +253,7 @@ class _YqGamepadOverlayState extends State<YqGamepadOverlay> {
                                 icon: const Icon(
                                   Icons.close_rounded,
                                   size: 16,
-                                  color: Color(0xFF94A3B8),
+                                  color: Color(0xFFA1A1AA),
                                 ),
                               ),
                             ],
@@ -425,19 +425,19 @@ class _PadButton extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
         decoration: BoxDecoration(
           color: !enabled
-              ? const Color(0xFF101827)
-              : (active ? const Color(0xFF3370FF) : const Color(0xFF162136)),
+              ? const Color(0xFF141518)
+              : (active ? const Color(0xFFEA580C) : const Color(0xFF1B1C20)),
           borderRadius: BorderRadius.circular(8),
           border: Border.all(
             color: !enabled
-                ? const Color(0xFF1E293B)
-                : (active ? const Color(0xFF93C5FD) : const Color(0xFF334155)),
+                ? const Color(0xFF23252B)
+                : (active ? const Color(0xFFFDBA74) : const Color(0xFF2A2C32)),
           ),
         ),
         child: Text(
           label,
           style: TextStyle(
-            color: enabled ? Colors.white : const Color(0xFF475569),
+            color: enabled ? Colors.white : const Color(0xFF52525B),
             fontSize: 11,
             fontWeight: FontWeight.w700,
           ),
@@ -532,16 +532,16 @@ class _DpadBtn extends StatelessWidget {
         width: 26,
         height: 26,
         decoration: BoxDecoration(
-          color: active ? const Color(0xFF3370FF) : const Color(0xFF162136),
+          color: active ? const Color(0xFFEA580C) : const Color(0xFF1B1C20),
           borderRadius: BorderRadius.circular(6),
           border: Border.all(
-            color: active ? const Color(0xFF93C5FD) : const Color(0xFF2D3E5B),
+            color: active ? const Color(0xFFFDBA74) : const Color(0xFF2A2C32),
           ),
         ),
         child: Icon(
           icon,
           size: 18,
-          color: enabled ? Colors.white : const Color(0xFF475569),
+          color: enabled ? Colors.white : const Color(0xFF52525B),
         ),
       ),
     );
@@ -581,7 +581,7 @@ class _AbxyCluster extends StatelessWidget {
               _FaceButton(
                 key: const Key('gamepad_btn_x'),
                 label: 'X',
-                accent: const Color(0xFF60A5FA),
+                accent: const Color(0xFFF97316),
                 active: (buttons & YqXInputButtons.x) != 0,
                 enabled: enabled,
                 onChanged: (d) => onButtonChanged(YqXInputButtons.x, d),
@@ -639,17 +639,17 @@ class _FaceButton extends StatelessWidget {
         alignment: Alignment.center,
         decoration: BoxDecoration(
           shape: BoxShape.circle,
-          color: active ? accent : const Color(0xFF162136),
+          color: active ? accent : const Color(0xFF1B1C20),
           border: Border.all(
-            color: enabled ? accent.withAlpha(180) : const Color(0xFF334155),
+            color: enabled ? accent.withAlpha(180) : const Color(0xFF2A2C32),
           ),
         ),
         child: Text(
           label,
           style: TextStyle(
             color: active
-                ? const Color(0xFF06101F)
-                : (enabled ? accent : const Color(0xFF475569)),
+                ? const Color(0xFF111214)
+                : (enabled ? accent : const Color(0xFF52525B)),
             fontSize: 12,
             fontWeight: FontWeight.w800,
           ),
@@ -702,9 +702,9 @@ class _AnalogStickPad extends StatelessWidget {
         height: size,
         decoration: BoxDecoration(
           shape: BoxShape.circle,
-          color: const Color(0xFF0F172A),
+          color: const Color(0xFF141518),
           border: Border.all(
-            color: enabled ? const Color(0xFF3B527A) : const Color(0xFF1E293B),
+            color: enabled ? const Color(0xFF3F424B) : const Color(0xFF23252B),
             width: 1.5,
           ),
         ),
@@ -718,12 +718,12 @@ class _AnalogStickPad extends StatelessWidget {
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
                 color: enabled
-                    ? const Color(0xFF2563EB)
-                    : const Color(0xFF1E293B),
+                    ? const Color(0xFFEA580C)
+                    : const Color(0xFF23252B),
                 border: Border.all(
                   color: enabled
-                      ? const Color(0xFF93C5FD)
-                      : const Color(0xFF334155),
+                      ? const Color(0xFFFDBA74)
+                      : const Color(0xFF2A2C32),
                 ),
               ),
               child: Text(

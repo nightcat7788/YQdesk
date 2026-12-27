@@ -417,6 +417,10 @@ class _YqRadarRipplePainter extends CustomPainter {
   final Paint _guidePaint = Paint()
     ..style = PaintingStyle.stroke
     ..strokeWidth = 1.0;
+  final Paint _sweepPaint = Paint()
+    ..style = PaintingStyle.stroke
+    ..strokeCap = StrokeCap.round
+    ..strokeWidth = 2.0;
   final Paint _wavePaint = Paint()..style = PaintingStyle.stroke;
   final Paint _burstPaint = Paint()..style = PaintingStyle.stroke;
 
@@ -429,14 +433,17 @@ class _YqRadarRipplePainter extends CustomPainter {
     final span = maxRadius - minRadius;
 
     // 1. Soft inner ambient core halo around the brand mark.
-    _haloPaint.color = color.withAlpha(isDark ? 34 : 24);
+    _haloPaint.color = color.withAlpha(isDark ? 30 : 22);
     canvas.drawCircle(center, minRadius + span * 0.24, _haloPaint);
 
-    // 2. Precision static reference orbit & cardinal radar ticks.
-    final guideAlpha = isDark ? 38 : 44;
+    // 2. Precision machined static reference orbits & cardinal radar ticks.
+    final guideAlpha = isDark ? 46 : 48;
     _guidePaint.color = color.withAlpha(guideAlpha);
     final midOrbit = minRadius + span * 0.56;
     canvas.drawCircle(center, midOrbit, _guidePaint);
+    _guidePaint.color = color.withAlpha(isDark ? 24 : 26);
+    canvas.drawCircle(center, maxRadius, _guidePaint);
+    _guidePaint.color = color.withAlpha(guideAlpha + 18);
     canvas.drawLine(
       Offset(cx - maxRadius, cy),
       Offset(cx - maxRadius + 5.0, cy),
@@ -458,8 +465,19 @@ class _YqRadarRipplePainter extends CustomPainter {
       _guidePaint,
     );
 
-    // 3. Three concentric expanding sonar ripples spaced by 1/3 period.
+    // 3. Machined radar sweep arc tracking the sonar phase along midOrbit.
     final basePhase = staticPhase ?? radarAnimation.value;
+    final sweepStart = -math.pi * 0.5 + basePhase * math.pi * 2.0;
+    _sweepPaint.color = color.withAlpha(isDark ? 195 : 175);
+    canvas.drawArc(
+      Rect.fromCircle(center: center, radius: midOrbit),
+      sweepStart,
+      math.pi * 0.42,
+      false,
+      _sweepPaint,
+    );
+
+    // 4. Three concentric expanding sonar ripples spaced by 1/3 period.
     final peakAlpha = isDark ? 185 : 165;
     for (var i = 0; i < 3; i++) {
       var phase = basePhase + i * (1.0 / 3.0);

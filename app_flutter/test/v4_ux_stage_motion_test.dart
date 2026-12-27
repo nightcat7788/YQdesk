@@ -48,7 +48,7 @@ void main() {
                 ),
                 const YqRadarRipple(
                   key: Key('standalone_radar'),
-                  color: YqTheme.primaryDark,
+                  color: Color(0xFFF97316),
                   stagePulseToken: 1,
                   child: YqBrandMark(size: 36),
                 ),
@@ -158,6 +158,23 @@ void main() {
         expect(find.text('身份鉴权'), findsOneWidget);
         expect(find.text('硬解管线就绪'), findsOneWidget);
 
+        // Verify Titanium Graphite & Signal Amber radar palette in QUIC mode.
+        final quicRadar = tester.widget<YqRadarRipple>(
+          find.byKey(const Key('connect_radar_ripple')),
+        );
+        expect(
+          quicRadar.color,
+          theme.brightness == Brightness.dark
+              ? const Color(0xFFF97316)
+              : const Color(0xFFEA580C),
+        );
+        if (theme.brightness == Brightness.dark) {
+          final scrimBox = tester.widget<ColoredBox>(
+            find.byKey(const Key('connect_transition_overlay')),
+          );
+          expect(scrimBox.color, const Color(0xCC111214));
+        }
+
         // Inspect all Container/ColoredBox colors in overlay to verify 0 purple/indigo residue.
         for (final box in tester.widgetList<ColoredBox>(
           find.byType(ColoredBox),
@@ -171,6 +188,26 @@ void main() {
         expect(cancelCount, 1);
 
         // LAN / 10.199.x target renders emerald GNB / LAN direct capsule & reconnecting amber mode.
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: theme,
+            home: Scaffold(
+              body: YqConnectTransitionOverlay(
+                session: const YqSessionState(
+                  phase: YqSessionPhase.connecting,
+                  peerLabel: 'YQ-AMD (10.199.0.2)',
+                ),
+                onCancel: () => cancelCount++,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final gnbRadar = tester.widget<YqRadarRipple>(
+          find.byKey(const Key('connect_radar_ripple')),
+        );
+        expect(gnbRadar.color, YqTheme.emerald);
+
         await tester.pumpWidget(
           MaterialApp(
             theme: theme,

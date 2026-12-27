@@ -48,8 +48,8 @@ class YqTerminalPanel extends StatefulWidget {
 }
 
 class _YqTerminalPanelState extends State<YqTerminalPanel> {
-  static const Color _viewportObsidianBg = Color(0xFF080C14);
-  static const Color _viewportObsidianBorder = Color(0xFF223047);
+  static const Color _viewportObsidianBg = Color(0xFF111214);
+  static const Color _viewportObsidianBorder = Color(0xFF2A2C32);
 
   final TextEditingController _inputController = TextEditingController();
   final FocusNode _inputFocusNode = FocusNode(debugLabel: 'TerminalCmdInput');
@@ -241,8 +241,8 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
         : const BorderRadius.vertical(top: Radius.circular(18));
     final specular = YqTheme.glassSpecularHighlight(isDark);
     final surfaceFill = isDark
-        ? const Color(0xEB0C1322)
-        : const Color(0xF2FFFFFF);
+        ? const Color(0xF017181B)
+        : const Color(0xF5FCFBF9);
 
     final drawer = ClipRRect(
       borderRadius: radius,
@@ -342,7 +342,9 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
     bool isDark,
   ) {
     final shellLabel = term.shell.isNotEmpty ? term.shell : 'Remote Shell';
-    final skyFg = isDark ? const Color(0xFF38BDF8) : const Color(0xFF0284C7);
+    final accentFg = isDark
+        ? const Color(0xFFF97316)
+        : const Color(0xFFEA580C);
 
     return ClipRect(
       child: BackdropFilter(
@@ -367,14 +369,14 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
                     width: 28,
                     height: 28,
                     decoration: BoxDecoration(
-                      color: skyFg.withAlpha(isDark ? 34 : 24),
+                      color: accentFg.withAlpha(isDark ? 34 : 24),
                       borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: skyFg.withAlpha(110)),
+                      border: Border.all(color: accentFg.withAlpha(110)),
                     ),
                     child: Icon(
                       Icons.terminal_rounded,
                       size: 16,
-                      color: skyFg,
+                      color: accentFg,
                     ),
                   ),
                   ConstrainedBox(
@@ -471,9 +473,7 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
                     FilledButton.icon(
                       key: const Key('terminal_upgrade_desktop_btn'),
                       style: FilledButton.styleFrom(
-                        backgroundColor: isDark
-                            ? const Color(0xFF2F6FED)
-                            : YqTheme.primary,
+                        backgroundColor: const Color(0xFFEA580C),
                         foregroundColor: Colors.white,
                         padding: const EdgeInsets.symmetric(
                           horizontal: 12,
@@ -555,7 +555,9 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
                   height: 30,
                   child: CircularProgressIndicator(
                     strokeWidth: 2.8,
-                    color: isDark ? YqTheme.primaryDark : YqTheme.primary,
+                    color: isDark
+                        ? const Color(0xFFF97316)
+                        : const Color(0xFFEA580C),
                   ),
                 ),
                 const SizedBox(height: 14),
@@ -691,7 +693,7 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
   }
 
   Widget _buildConsoleToolbar(YqPalette p, bool isDark) {
-    final skyFg = isDark ? const Color(0xFF38BDF8) : const Color(0xFF0284C7);
+    final lockFg = isDark ? const Color(0xFF34D399) : const Color(0xFF059669);
     final warnAccent = isDark
         ? const Color(0xFFF59E0B)
         : const Color(0xFFD97706);
@@ -711,7 +713,7 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
           Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(Icons.lock_outline_rounded, size: 12.5, color: skyFg),
+              Icon(Icons.lock_outline_rounded, size: 12.5, color: lockFg),
               const SizedBox(width: 5),
               Text(
                 '端到端加密通道 · UTF-8',
@@ -774,7 +776,9 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
     final amberFg = isDark
         ? const Color(0xFFFBBF24)
         : const Color(0xFFB45309);
-    final skyFg = isDark ? const Color(0xFF38BDF8) : const Color(0xFF0284C7);
+    final signalAmberFg = isDark
+        ? const Color(0xFFF97316)
+        : const Color(0xFFEA580C);
 
     return Container(
       key: const Key('terminal_quick_bar'),
@@ -790,7 +794,7 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
             Icon(
               Icons.bolt_rounded,
               size: 14,
-              color: p.navActiveFg,
+              color: signalAmberFg,
             ),
             const SizedBox(width: 4),
             Text(
@@ -821,7 +825,7 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
               key: const Key('terminal_quick_net'),
               icon: Icons.hub_outlined,
               label: '网络状态',
-              accent: skyFg,
+              accent: signalAmberFg,
               onTap: enabled ? _sendQuickNetworkSnapshot : null,
             ),
             const SizedBox(width: 6),
@@ -869,7 +873,7 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
                     term.output.isNotEmpty ? term.output : '等待远端终端输出...',
                     key: const Key('terminal_output_text'),
                     style: YqTheme.monoStyle(
-                      color: const Color(0xFFE2E8F0),
+                      color: const Color(0xFFF4F4F5),
                       fontSize: 12.5,
                       fontWeight: FontWeight.w500,
                       height: 1.5,
@@ -884,7 +888,7 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
                     child: _isScrolledAwayFromBottom
                         ? Material(
                             key: const Key('terminal_scroll_bottom_btn'),
-                            color: const Color(0xE615284B),
+                            color: const Color(0xEC2B190E),
                             borderRadius: BorderRadius.circular(999),
                             elevation: 6,
                             child: InkWell(
@@ -898,13 +902,13 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
                                 decoration: BoxDecoration(
                                   borderRadius: BorderRadius.circular(999),
                                   border: Border.all(
-                                    color: const Color(0xFF4F8BFF),
+                                    color: const Color(0xFFEA580C),
                                   ),
                                 ),
                                 child: const Text(
                                   '↓ 最新输出',
                                   style: TextStyle(
-                                    color: Color(0xFFDBEAFE),
+                                    color: Color(0xFFFDBA74),
                                     fontSize: 11,
                                     fontWeight: FontWeight.w700,
                                   ),
@@ -924,7 +928,7 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
   }
 
   Widget _buildCommandInputBar(YqPalette p, bool isDark) {
-    final brand = isDark ? YqTheme.primaryDark : YqTheme.primary;
+    final brand = isDark ? const Color(0xFFF97316) : const Color(0xFFEA580C);
     return Container(
       color: p.sidebarBg,
       padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
@@ -981,9 +985,7 @@ class _YqTerminalPanelState extends State<YqTerminalPanel> {
           FilledButton(
             key: const Key('terminal_send_btn'),
             style: FilledButton.styleFrom(
-              backgroundColor: isDark
-                  ? const Color(0xFF2F6FED)
-                  : YqTheme.primary,
+              backgroundColor: const Color(0xFFEA580C),
               foregroundColor: Colors.white,
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
               minimumSize: Size.zero,
