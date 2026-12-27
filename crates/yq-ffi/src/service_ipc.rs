@@ -66,6 +66,54 @@ pub struct OwnerGnbSpec {
     pub custom_conf_dir: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Zero-UAC same-account login & bound peer trust payload synced from the
+/// desktop owner's GUI into `%ProgramData%\YQdesk\owner_control.json`
+/// (protected by explicit `<OwnerSID>` R/W DACL).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnerAccountSync {
+    pub seq: u64,
+    #[serde(default, alias = "server_url")]
+    pub server_url: String,
+    #[serde(default, alias = "registration_code")]
+    pub registration_code: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default, alias = "session_token")]
+    pub session_token: String,
+    #[serde(default, alias = "expires_unix_ms")]
+    pub expires_unix_ms: u64,
+    #[serde(default, alias = "this_device_bound")]
+    pub this_device_bound: bool,
+    #[serde(default = "default_true", alias = "account_auto_trust")]
+    pub account_auto_trust: bool,
+    #[serde(default, alias = "account_require_password")]
+    pub account_require_password: bool,
+    #[serde(default, alias = "auth_dual")]
+    pub auth_dual: bool,
+    #[serde(default, alias = "peer_endpoint_ids")]
+    pub peer_endpoint_ids: Vec<String>,
+}
+
+impl OwnerAccountSync {
+    fn same_payload(&self, other: &Self) -> bool {
+        self.server_url == other.server_url
+            && self.registration_code == other.registration_code
+            && self.username == other.username
+            && self.session_token == other.session_token
+            && self.expires_unix_ms == other.expires_unix_ms
+            && self.this_device_bound == other.this_device_bound
+            && self.account_auto_trust == other.account_auto_trust
+            && self.account_require_password == other.account_require_password
+            && self.auth_dual == other.auth_dual
+            && self.peer_endpoint_ids == other.peer_endpoint_ids
+    }
+}
+
 /// Owner-writable control channel persisted at
 /// `%ProgramData%\YQdesk\owner_control.json` with explicit `<OwnerSID>` R/W DACL.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +129,8 @@ pub struct OwnerControlFile {
     pub logout_seq: u64,
     #[serde(default)]
     pub gnb: Option<OwnerGnbSpec>,
+    #[serde(default, alias = "account_sync")]
+    pub account_sync: Option<OwnerAccountSync>,
     #[serde(default, alias = "updated_unix_ms")]
     pub updated_unix_ms: u64,
 }
@@ -219,6 +269,7 @@ pub fn record_owner_disconnect(root: &Path) -> Result<OwnerControlFile, String> 
 pub fn record_owner_logout(root: &Path) -> Result<OwnerControlFile, String> {
     update_owner_control(root, |c| {
         c.logout_seq = c.logout_seq.saturating_add(1);
+        c.account_sync = None;
     })
 }
 
@@ -231,6 +282,93 @@ pub fn record_owner_gnb_spec(
     })
 }
 
+/// Syncs the desktop owner's logged-in account session, same-account bound peer
+/// Ed25519 keys, and server/auto-trust settings into `owner_control.json`
+/// without UAC whenever `owner_control.json` already exists in `status_root`.
+pub fn sync_owner_account_from_user_dir(user_data_dir: &Path, status_root: &Path) {
+    if ensure_not_reparse_point(status_root).is_err() {
+        return;
+    }
+    let ctrl_path = owner_control_path(status_root);
+    if ensure_not_reparse_point(&ctrl_path).is_err() || !ctrl_path.is_file() {
+        return;
+    }
+    let private_dir = service_private_dir(status_root);
+    if user_data_dir == private_dir {
+        return;
+    }
+
+    let settings = SettingsStore::open(user_data_dir)
+        .and_then(|s| s.load())
+        .unwrap_or_default();
+    let session = AccountSessionStore::open(user_data_dir)
+        .and_then(|s| s.load())
+        .unwrap_or_default();
+    let peers = AccountPeersStore::open(user_data_dir)
+        .and_then(|s| s.load())
+        .unwrap_or_default();
+
+    let logged_in = session.is_logged_in();
+    let this_device_bound = logged_in && (session.device_bound || peers.this_device_bound);
+    let mut peer_ids = if this_device_bound {
+        peers.peer_endpoint_ids
+    } else {
+        Vec::new()
+    };
+    peer_ids.sort();
+    peer_ids.dedup();
+
+    let effective_url = if logged_in && !session.server_url.trim().is_empty() {
+        session.server_url.trim().to_owned()
+    } else {
+        settings.server_url.trim().to_owned()
+    };
+    let effective_reg =
+        crate::auth_store::effective_registration_code(&effective_url, &settings.registration_code);
+
+    let mut candidate = OwnerAccountSync {
+        seq: 0,
+        server_url: effective_url,
+        registration_code: effective_reg,
+        username: if logged_in {
+            session.username
+        } else {
+            String::new()
+        },
+        session_token: if logged_in {
+            session.session_token
+        } else {
+            String::new()
+        },
+        expires_unix_ms: if logged_in {
+            session.expires_unix_ms
+        } else {
+            0
+        },
+        this_device_bound,
+        account_auto_trust: settings.account_auto_trust,
+        account_require_password: settings.account_require_password,
+        auth_dual: settings.auth_dual,
+        peer_endpoint_ids: peer_ids,
+    };
+
+    let _guard = OWNER_CONTROL_RMW_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut current = read_owner_control(status_root).unwrap_or_default();
+    if let Some(ref existing) = current.account_sync
+        && existing.same_payload(&candidate)
+    {
+        return;
+    }
+    let prev_seq = current.account_sync.as_ref().map_or(0, |a| a.seq);
+    let now_ms = unix_ms_now();
+    candidate.seq = now_ms.max(prev_seq.saturating_add(1)).max(1);
+    current.account_sync = Some(candidate);
+    current.updated_unix_ms = now_ms;
+    let _ = write_owner_control(status_root, &current);
+}
+
 /// Edge-triggered actions computed by [`OwnerControlTracker::diff`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OwnerControlActions {
@@ -238,6 +376,7 @@ pub struct OwnerControlActions {
     pub set_overlay_show: Option<bool>,
     pub disconnect: bool,
     pub logout: bool,
+    pub account_sync: Option<OwnerAccountSync>,
 }
 
 impl OwnerControlActions {
@@ -246,6 +385,7 @@ impl OwnerControlActions {
             || self.set_overlay_show.is_some()
             || self.disconnect
             || self.logout
+            || self.account_sync.is_some()
     }
 }
 
@@ -256,6 +396,7 @@ pub struct OwnerControlTracker {
     last_overlay_show: Option<bool>,
     last_disconnect_seq: u64,
     last_logout_seq: u64,
+    last_account_sync_seq: u64,
 }
 
 impl OwnerControlTracker {
@@ -269,6 +410,9 @@ impl OwnerControlTracker {
             last_overlay_show: Some(current_overlay_show),
             last_disconnect_seq: initial.map_or(0, |c| c.disconnect_seq),
             last_logout_seq: initial.map_or(0, |c| c.logout_seq),
+            // Start at 0 so any pre-existing `account_sync` written by GUI
+            // before `--agent` launched is applied immediately on the first poll.
+            last_account_sync_seq: 0,
         }
     }
 
@@ -293,6 +437,12 @@ impl OwnerControlTracker {
         if incoming.logout_seq > self.last_logout_seq {
             self.last_logout_seq = incoming.logout_seq;
             out.logout = true;
+        }
+        if let Some(ref sync) = incoming.account_sync
+            && sync.seq > self.last_account_sync_seq
+        {
+            self.last_account_sync_seq = sync.seq;
+            out.account_sync = Some(sync.clone());
         }
         out
     }
@@ -340,6 +490,86 @@ pub fn apply_owner_control_actions(
             s.account.this_device_bound = false;
             s.account.peer_count = 0;
         });
+        controlled.reload_presence();
+    }
+    if let Some(ref sync) = actions.account_sync {
+        {
+            let _rmw = lock_settings_rmw();
+            if let Ok(store) = SettingsStore::open(private_dir) {
+                let mut settings = store.load().unwrap_or_default();
+                let mut changed = false;
+                if !sync.server_url.trim().is_empty() && settings.server_url != sync.server_url {
+                    settings.server_url = sync.server_url.clone();
+                    changed = true;
+                }
+                if !sync.registration_code.trim().is_empty()
+                    && settings.registration_code != sync.registration_code
+                {
+                    settings.registration_code = sync.registration_code.clone();
+                    changed = true;
+                }
+                if settings.account_auto_trust != sync.account_auto_trust {
+                    settings.account_auto_trust = sync.account_auto_trust;
+                    changed = true;
+                }
+                if settings.account_require_password != sync.account_require_password {
+                    settings.account_require_password = sync.account_require_password;
+                    changed = true;
+                }
+                if settings.auth_dual != sync.auth_dual {
+                    settings.auth_dual = sync.auth_dual;
+                    changed = true;
+                }
+                if changed {
+                    let _ = store.save(&settings);
+                }
+            }
+        }
+
+        let logged_in = !sync.session_token.trim().is_empty() && !sync.username.trim().is_empty();
+        if logged_in {
+            if let Ok(store) = AccountSessionStore::open(private_dir) {
+                let _ = store.save(&yq_core::settings::AccountSessionFile {
+                    server_url: sync.server_url.clone(),
+                    username: sync.username.clone(),
+                    session_token: sync.session_token.clone(),
+                    expires_unix_ms: sync.expires_unix_ms,
+                    device_bound: sync.this_device_bound,
+                });
+            }
+            if let Ok(peers_store) = AccountPeersStore::open(private_dir) {
+                let next_peers = if sync.this_device_bound {
+                    yq_core::settings::AccountPeersFile {
+                        server_url: sync.server_url.clone(),
+                        username: sync.username.clone(),
+                        this_device_bound: true,
+                        updated_unix_ms: unix_ms_now(),
+                        peer_endpoint_ids: sync.peer_endpoint_ids.clone(),
+                    }
+                } else {
+                    yq_core::settings::AccountPeersFile::default()
+                };
+                let _ = peers_store.save(&next_peers);
+            }
+        } else {
+            if let Ok(store) = AccountSessionStore::open(private_dir) {
+                let _ = store.clear();
+            }
+            if let Ok(peers) = AccountPeersStore::open(private_dir) {
+                let _ = peers.clear();
+            }
+        }
+
+        state.update(|s| {
+            if !sync.server_url.trim().is_empty() {
+                s.server_url = sync.server_url.clone();
+            }
+            if !sync.registration_code.trim().is_empty() {
+                s.registration_code = sync.registration_code.clone();
+            }
+            s.security.auth_dual = sync.auth_dual;
+        });
+        crate::account_host::sync_account_state_from_disk(private_dir, state);
         controlled.reload_presence();
     }
 }
@@ -987,6 +1217,7 @@ mod tests {
                 set_overlay_show: Some(false),
                 disconnect: true,
                 logout: true,
+                account_sync: None,
             }
         );
 
@@ -1116,5 +1347,81 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn owner_control_account_sync_propagates_same_account_trust_without_uac() {
+        let root = tempfile::tempdir().unwrap();
+        let user_dir = tempfile::tempdir().unwrap();
+        let private_dir = service_private_dir(root.path());
+        std::fs::create_dir_all(&private_dir).unwrap();
+
+        // Pre-existing owner_control.json created during service install.
+        write_owner_control(root.path(), &OwnerControlFile::default()).unwrap();
+
+        // Service private dir starts with legacy server URL and zero account files.
+        let svc_settings_store = SettingsStore::open(&private_dir).unwrap();
+        let mut svc_settings = svc_settings_store.load().unwrap();
+        svc_settings.server_url = "http://107.172.127.175:8710".to_owned();
+        svc_settings_store.save(&svc_settings).unwrap();
+
+        // GUI user dir is logged into `nightcat` with bound peer `YQ-AMD`.
+        let peer_key = iroh::SecretKey::generate();
+        let peer_id = peer_key.public();
+        let user_settings_store = SettingsStore::open(user_dir.path()).unwrap();
+        let mut user_settings = user_settings_store.load().unwrap();
+        user_settings.server_url = "https://desktop.homedns.net".to_owned();
+        user_settings.registration_code = "reg-live".to_owned();
+        user_settings.account_auto_trust = true;
+        user_settings.account_require_password = false;
+        user_settings.auth_dual = false;
+        user_settings_store.save(&user_settings).unwrap();
+
+        AccountSessionStore::open(user_dir.path())
+            .unwrap()
+            .save(&yq_core::settings::AccountSessionFile {
+                server_url: "https://desktop.homedns.net".to_owned(),
+                username: "nightcat".to_owned(),
+                session_token: "tok-nightcat".to_owned(),
+                expires_unix_ms: 9_999_999_999,
+                device_bound: true,
+            })
+            .unwrap();
+        AccountPeersStore::open(user_dir.path())
+            .unwrap()
+            .save(&yq_core::settings::AccountPeersFile {
+                server_url: "https://desktop.homedns.net".to_owned(),
+                username: "nightcat".to_owned(),
+                this_device_bound: true,
+                updated_unix_ms: 12_345,
+                peer_endpoint_ids: vec![peer_id.to_string()],
+            })
+            .unwrap();
+
+        // Sync from GUI user_dir -> owner_control.json (zero UAC).
+        sync_owner_account_from_user_dir(user_dir.path(), root.path());
+        let ctrl = read_owner_control(root.path()).unwrap();
+
+        // Service agent starts up AFTER owner_control.json was written and applies diff.
+        let state = Arc::new(AppState::default());
+        let (controlled, _allow_rx, _cmd_rx, mut reload_rx) = dummy_controlled_bridge();
+        let mut tracker = OwnerControlTracker::from_initial(Some(&ctrl), true, true);
+        let actions = tracker.diff(&ctrl);
+        assert!(
+            actions.any(),
+            "startup tracker must apply pre-existing owner account sync"
+        );
+        apply_owner_control_actions(&actions, &private_dir, &state, &controlled);
+
+        assert!(
+            crate::account_host::is_same_account_trusted_peer(&private_dir, &peer_id),
+            "service private_dir must admit bound same-account peer passwordlessly"
+        );
+        let snap = state.snapshot();
+        assert!(snap.account.logged_in);
+        assert_eq!(snap.account.username, "nightcat");
+        assert!(snap.account.this_device_bound);
+        assert_eq!(snap.account.peer_count, 1);
+        assert!(*reload_rx.borrow_and_update() > 0);
     }
 }

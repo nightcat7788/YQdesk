@@ -1,9 +1,11 @@
 //! Account authentication, multi-device binding, cloud metadata/WOL sync, and
 //! same-account Ed25519 peer mutual trust (`account.json` & `account_peers.json`).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use iroh::{EndpointId, SecretKey};
 use yq_core::directory::{
@@ -24,6 +26,10 @@ use crate::state::{AppState, current_platform, local_host_name, normalize_short_
 use crate::wol_host;
 
 const MAX_ALIAS_CHARS: usize = 64;
+const ON_DEMAND_PEER_REFRESH_COOLDOWN: Duration = Duration::from_secs(5);
+const ON_DEMAND_PEER_REFRESH_TIMEOUT: Duration = Duration::from_millis(1_800);
+
+static ON_DEMAND_PEER_REFRESH_GATE: Mutex<Option<HashMap<PathBuf, Instant>>> = Mutex::new(None);
 
 fn normalize_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_owned()
@@ -186,6 +192,10 @@ pub(crate) fn clear_invalid_account_session(
         cache.clear_directory_base();
         cache.sync_to_state(data_dir, state, controlling_short_id);
     }
+    crate::service_ipc::sync_owner_account_from_user_dir(
+        data_dir,
+        &crate::service_host::program_data_root(),
+    );
 }
 
 /// Evaluates whether `remote` is admitted for passwordless `permission::CONTROL`
@@ -198,7 +208,16 @@ pub(crate) fn clear_invalid_account_session(
 /// - `account.json` is still actively logged in and its normalized `server_url`
 ///   matches `settings.json` (and `account_peers.json`)
 /// - `account_peers.json` records `this_device_bound == true` AND lists `remote`
+#[cfg(test)]
 pub fn is_same_account_trusted_peer(data_dir: &Path, remote: &EndpointId) -> bool {
+    is_same_account_trusted_peer_with_local(data_dir, None, remote)
+}
+
+pub fn is_same_account_trusted_peer_with_local(
+    data_dir: &Path,
+    local_id: Option<&EndpointId>,
+    remote: &EndpointId,
+) -> bool {
     let settings = match SettingsStore::open(data_dir).and_then(|s| s.load()) {
         Ok(s) => s,
         Err(_) => return false,
@@ -210,14 +229,168 @@ pub fn is_same_account_trusted_peer(data_dir: &Path, remote: &EndpointId) -> boo
         Ok(s) => s,
         Err(_) => return false,
     };
-    let peers = match AccountPeersStore::open(data_dir).and_then(|s| s.load()) {
-        Ok(p) => p,
-        Err(_) => return false,
-    };
-    if !has_valid_account_peer_context(&settings, &session, &peers) {
+    if !session.is_logged_in() {
         return false;
     }
-    peers.contains_peer(remote)
+    let acct_url = normalize_url(&session.server_url);
+    let settings_url = normalize_url(&settings.server_url);
+    if acct_url.is_empty()
+        || settings_url.is_empty()
+        || !acct_url.eq_ignore_ascii_case(&settings_url)
+    {
+        return false;
+    }
+
+    let peers = AccountPeersStore::open(data_dir)
+        .and_then(|s| s.load())
+        .unwrap_or_default();
+    if has_valid_account_peer_context(&settings, &session, &peers) && peers.contains_peer(remote) {
+        return true;
+    }
+
+    // Rate-limited on-demand `/api/v1/account/devices` refresh when a newly
+    // bound same-account peer dials in before the 30s background poll fires.
+    if !try_acquire_on_demand_refresh_slot(data_dir) {
+        return false;
+    }
+    let Some(refreshed) = refresh_account_peers_on_demand(data_dir, &settings, &session, local_id)
+    else {
+        return false;
+    };
+    has_valid_account_peer_context(&settings, &session, &refreshed)
+        && refreshed.contains_peer(remote)
+}
+
+fn try_acquire_on_demand_refresh_slot(data_dir: &Path) -> bool {
+    let key = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let now = Instant::now();
+    let mut guard = ON_DEMAND_PEER_REFRESH_GATE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() > 64 {
+        map.retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(60));
+    }
+    if let Some(last) = map.get(&key)
+        && now.saturating_duration_since(*last) < ON_DEMAND_PEER_REFRESH_COOLDOWN
+    {
+        return false;
+    }
+    map.insert(key, now);
+    true
+}
+
+fn refresh_account_peers_on_demand(
+    data_dir: &Path,
+    settings: &yq_core::settings::SettingsFile,
+    session: &AccountSessionFile,
+    local_id: Option<&EndpointId>,
+) -> Option<AccountPeersFile> {
+    let server_url = session.server_url.trim().to_owned();
+    let reg_code = effective_registration_code(&server_url, &settings.registration_code);
+    let token = session.session_token.clone();
+    let local_pk = local_id.map(ToString::to_string);
+    let local_sid = settings
+        .short_id
+        .as_deref()
+        .map(normalize_short_id)
+        .filter(|s| !s.is_empty());
+    if local_pk.is_none() && local_sid.is_none() {
+        return None;
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("yq-acct-peer-refresh".into())
+        .spawn(move || {
+            let outcome = (|| -> Result<Vec<DeviceRow>, DirectoryError> {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| DirectoryError::Config(e.to_string()))?;
+                let dir = HttpDirectory::new(&server_url, &reg_code)?;
+                rt.block_on(async {
+                    tokio::time::timeout(
+                        ON_DEMAND_PEER_REFRESH_TIMEOUT,
+                        dir.account_devices(&token),
+                    )
+                    .await
+                    .map_err(|_| DirectoryError::Config("on-demand peer refresh timeout".into()))?
+                })
+            })();
+            let _ = tx.send(outcome);
+        });
+    if spawned.is_err() {
+        return None;
+    }
+
+    let rows = match rx.recv_timeout(Duration::from_millis(2_100)) {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(DirectoryError::Status(401))) => {
+            if let Ok(store) = AccountSessionStore::open(data_dir) {
+                let _ = store.clear();
+            }
+            if let Ok(peers_store) = AccountPeersStore::open(data_dir) {
+                let _ = peers_store.clear();
+            }
+            return None;
+        }
+        _ => return None,
+    };
+
+    let self_row = rows.iter().find(|r| {
+        local_pk
+            .as_deref()
+            .is_some_and(|pk| !r.public_key.is_empty() && r.public_key == pk)
+            || local_sid
+                .as_deref()
+                .is_some_and(|sid| normalize_short_id(&r.short_id) == sid)
+    });
+    let this_device_bound = self_row.is_some_and(|r| r.account_bound);
+    let self_row_pk = self_row.map(|r| r.public_key.as_str()).unwrap_or("");
+    let self_row_sid = self_row
+        .map(|r| normalize_short_id(&r.short_id))
+        .unwrap_or_default();
+
+    let mut peer_ids: Vec<String> = if this_device_bound {
+        rows.iter()
+            .filter(|r| {
+                r.account_bound
+                    && !r.public_key.is_empty()
+                    && r.public_key != self_row_pk
+                    && (self_row_sid.is_empty() || normalize_short_id(&r.short_id) != self_row_sid)
+            })
+            .map(|r| r.public_key.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    peer_ids.sort();
+    peer_ids.dedup();
+
+    let next = if this_device_bound {
+        AccountPeersFile {
+            server_url: if settings.server_url.trim().is_empty() {
+                session.server_url.clone()
+            } else {
+                settings.server_url.clone()
+            },
+            username: session.username.clone(),
+            this_device_bound: true,
+            updated_unix_ms: unix_ms_now(),
+            peer_endpoint_ids: peer_ids,
+        }
+    } else {
+        AccountPeersFile::default()
+    };
+    if let Ok(peers_store) = AccountPeersStore::open(data_dir) {
+        let _ = peers_store.save(&next);
+    }
+    crate::service_ipc::sync_owner_account_from_user_dir(
+        data_dir,
+        &crate::service_host::program_data_root(),
+    );
+    Some(next)
 }
 
 /// Projects server `DeviceRow`s into `AppState`, refreshes `account_peers.json`
@@ -380,6 +553,10 @@ pub(crate) fn apply_account_devices_and_peers_with_lan(
         s.account.this_device_bound = this_device_bound;
         s.account.peer_count = peer_count;
     });
+    crate::service_ipc::sync_owner_account_from_user_dir(
+        data_dir,
+        &crate::service_host::program_data_root(),
+    );
 }
 
 /// Manages asynchronous account commands from `yq_ffi_dispatch_json`.
@@ -1133,6 +1310,10 @@ fn revoke_local_binding(data_dir: &Path, state: &Arc<AppState>) {
         s.account.this_device_bound = false;
         s.account.peer_count = 0;
     });
+    crate::service_ipc::sync_owner_account_from_user_dir(
+        data_dir,
+        &crate::service_host::program_data_root(),
+    );
 }
 
 /// Ensures this device is registered on the directory server (ONLY `register`,
@@ -1438,5 +1619,107 @@ mod tests {
             "http://127.0.0.1:8710/",
             "http://127.0.0.1:8710"
         ));
+    }
+
+    #[test]
+    fn same_account_cache_miss_refreshes_peers_on_demand_and_grants_control() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let srv_dir = tempfile::tempdir().unwrap();
+        let local_dir = tempfile::tempdir().unwrap();
+        let local_key = SecretKey::generate();
+        let peer_key = SecretKey::generate();
+        let stranger_key = SecretKey::generate();
+
+        let (base_url, token, local_sid) = rt.block_on(async {
+            let (srv, _) = yq_server::run_api(yq_server::ServerOpts {
+                http_bind: "127.0.0.1:0".parse().unwrap(),
+                db_path: srv_dir.path().join("acct_on_demand.sqlite"),
+                registration_code: Some("reg-od".to_owned()),
+                relay: None,
+                trust_proxy: false,
+            })
+            .await
+            .unwrap();
+            let url = format!("http://{}", srv.http_addr);
+            let dir = HttpDirectory::new(&url, "reg-od").unwrap();
+            let auth = dir
+                .account_register("nightcat", "CorrectHorse99!", "reg-od")
+                .await
+                .unwrap();
+            let authed = dir.with_account_token(auth.session_token.clone());
+
+            let sid_a = authed
+                .register(&local_key, "YQ-NB", "windows", "reg-od")
+                .await
+                .unwrap();
+            authed
+                .account_bind_device(
+                    &local_key,
+                    &auth.session_token,
+                    &AccountBindDeviceRequest {
+                        alias: Some("YQ-NB".into()),
+                        wol_mac: None,
+                        wol_broadcast: None,
+                    },
+                )
+                .await
+                .unwrap();
+
+            let _sid_b = authed
+                .register(&peer_key, "YQ-AMD", "windows", "reg-od")
+                .await
+                .unwrap();
+            authed
+                .account_bind_device(
+                    &peer_key,
+                    &auth.session_token,
+                    &AccountBindDeviceRequest {
+                        alias: Some("YQ-AMD".into()),
+                        wol_mac: None,
+                        wol_broadcast: None,
+                    },
+                )
+                .await
+                .unwrap();
+
+            // Keep `srv` alive on the runtime by leaking its handle inside this test scope.
+            std::mem::forget(srv);
+            (url, auth.session_token, sid_a)
+        });
+
+        let settings_store = SettingsStore::open(local_dir.path()).unwrap();
+        let mut s = settings_store.load().unwrap();
+        s.server_url = base_url.clone();
+        s.registration_code = "reg-od".to_owned();
+        s.short_id = Some(local_sid);
+        settings_store.save(&s).unwrap();
+
+        AccountSessionStore::open(local_dir.path())
+            .unwrap()
+            .save(&AccountSessionFile {
+                server_url: base_url,
+                username: "nightcat".to_owned(),
+                session_token: token,
+                expires_unix_ms: u64::MAX / 2,
+                device_bound: true,
+            })
+            .unwrap();
+
+        // Intentionally leave `account_peers.json` EMPTY to simulate `YQ-AMD`
+        // dialing `YQ-NB` right after binding before the 30s presence poll!
+        let trusted = Arc::new(TrustedDevices::open(local_dir.path()).unwrap());
+        let grace = Arc::new(GraceTrust::new());
+        let closure = trusted_closure(local_dir.path().to_path_buf(), trusted, grace);
+
+        assert_eq!(
+            closure(&peer_key.public()),
+            Some(permission::CONTROL),
+            "cache miss on bound same-account peer must refresh on demand and grant CONTROL"
+        );
+        assert_eq!(closure(&stranger_key.public()), None);
     }
 }

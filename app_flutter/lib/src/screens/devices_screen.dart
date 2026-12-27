@@ -440,6 +440,29 @@ class _DevicesScreenState extends State<DevicesScreen> {
                   compact: isCompact,
                 ),
               ),
+              if (state.service.running &&
+                  state.account.loggedIn &&
+                  state.account.thisDeviceBound &&
+                  !state.service.accountBound) ...[
+                SizedBox(height: isCompact ? 10 : 14),
+                YqStatusBanner(
+                  kind: YqNetworkStatusKind.info,
+                  title: '后台系统服务尚未同步账号免密授权',
+                  message: '当前由无人值守系统服务托管被控连接，点击一键同步即可完成账号免密直连授权与服务升级。',
+                  trailing: FilledButton.tonal(
+                    key: const Key('devices_service_sync_account_btn'),
+                    onPressed: state.service.busy
+                        ? null
+                        : () {
+                            final res = widget.bridge.serviceSync();
+                            if (res.message.isNotEmpty) {
+                              _showSnack(res.message);
+                            }
+                          },
+                    child: const Text('一键同步服务'),
+                  ),
+                ),
+              ],
               if (state.networkStatusKind == YqNetworkStatusKind.error &&
                   state.networkStatus.isNotEmpty) ...[
                 SizedBox(height: isCompact ? 10 : 16),

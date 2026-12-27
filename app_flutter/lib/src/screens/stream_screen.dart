@@ -45,6 +45,11 @@ class _StreamScreenState extends State<StreamScreen>
   );
 
   final FocusNode _canvasFocusNode = FocusNode(debugLabel: 'StreamCanvasFocus');
+  final TextEditingController _errorRetryCodeController =
+      TextEditingController();
+  final FocusNode _errorRetryFocusNode = FocusNode(
+    debugLabel: 'StreamErrorRetryCodeFocus',
+  );
   final YqVirtualKeybarController _keybarController =
       YqVirtualKeybarController();
   final Set<(int, bool)> _activeDownKeys = <(int, bool)>{};
@@ -306,6 +311,8 @@ class _StreamScreenState extends State<StreamScreen>
       unawaited(widget.bridge.videoTexture.setFullscreen(false));
     }
     unawaited(widget.bridge.videoTexture.disposeTexture());
+    _errorRetryCodeController.dispose();
+    _errorRetryFocusNode.dispose();
     _canvasFocusNode.dispose();
     super.dispose();
   }
@@ -374,6 +381,16 @@ class _StreamScreenState extends State<StreamScreen>
       if (mounted) {
         _showToast('已退出游戏鼠标锁定 (Ctrl+Alt+M)');
       }
+      return true;
+    }
+
+    // Pressing Escape on the terminal error overlay immediately dismisses back
+    // to HomeShell even when no canvas or retry field currently holds focus.
+    if (event is KeyDownEvent &&
+        event.logicalKey == LogicalKeyboardKey.escape &&
+        widget.bridge.state.session.phase == YqSessionPhase.error) {
+      _errorRetryCodeController.clear();
+      widget.bridge.disconnectSession();
       return true;
     }
 
@@ -2335,13 +2352,28 @@ class _StreamScreenState extends State<StreamScreen>
     );
   }
 
+  void _submitErrorRetryCode() {
+    final code = _errorRetryCodeController.text.trim();
+    if (code.isEmpty) {
+      _errorRetryFocusNode.requestFocus();
+      return;
+    }
+    _errorRetryCodeController.clear();
+    widget.bridge.retryLastConnectWithCode(code);
+  }
+
   Widget _buildErrorOverlay(YqSessionState session) {
+    final errText = session.error.isNotEmpty ? session.error : '连接超时或被远端拒绝';
+    final needsAuthCode =
+        (errText.contains('验证码') || errText.contains('密码')) &&
+        widget.bridge.lastConnectTarget.trim().isNotEmpty;
+
     return Container(
       color: const Color(0xDF111214),
       padding: const EdgeInsets.all(16),
       child: Center(
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 400),
+          constraints: const BoxConstraints(maxWidth: 420),
           child: Container(
             padding: const EdgeInsets.all(24),
             decoration: BoxDecoration(
@@ -2368,7 +2400,7 @@ class _StreamScreenState extends State<StreamScreen>
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  session.error.isNotEmpty ? session.error : '连接超时或被远端拒绝',
+                  errText,
                   textAlign: TextAlign.center,
                   style: const TextStyle(
                     color: Color(0xFFFCA5A5),
@@ -2376,12 +2408,90 @@ class _StreamScreenState extends State<StreamScreen>
                     height: 1.45,
                   ),
                 ),
-                const SizedBox(height: 18),
-                FilledButton.icon(
-                  onPressed: widget.bridge.disconnectSession,
-                  icon: const Icon(Icons.arrow_back_rounded, size: 17),
-                  label: const Text('返回主界面'),
-                ),
+                if (needsAuthCode) ...[
+                  const SizedBox(height: 16),
+                  TextField(
+                    key: const Key('stream_error_retry_code_input'),
+                    controller: _errorRetryCodeController,
+                    focusNode: _errorRetryFocusNode,
+                    autofocus: true,
+                    textInputAction: TextInputAction.done,
+                    onSubmitted: (_) => _submitErrorRetryCode(),
+                    style: const TextStyle(
+                      color: Color(0xFFF4F4F5),
+                      fontSize: 13.5,
+                    ),
+                    decoration: InputDecoration(
+                      hintText: '输入对方临时验证码或固定访问密码',
+                      hintStyle: const TextStyle(
+                        color: Color(0xFF9A9BA3),
+                        fontSize: 13,
+                      ),
+                      prefixIcon: const Icon(
+                        Icons.key_rounded,
+                        size: 18,
+                        color: Color(0xFFEA580C),
+                      ),
+                      filled: true,
+                      fillColor: const Color(0xFF111214),
+                      isDense: true,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 12,
+                      ),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                        borderSide: const BorderSide(color: Color(0xFF282A30)),
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                        borderSide: const BorderSide(
+                          color: Color(0xFFEA580C),
+                          width: 1.4,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Wrap(
+                    spacing: 10,
+                    runSpacing: 8,
+                    alignment: WrapAlignment.center,
+                    children: [
+                      OutlinedButton.icon(
+                        key: const Key('stream_error_back_home_btn'),
+                        onPressed: () {
+                          _errorRetryCodeController.clear();
+                          widget.bridge.disconnectSession();
+                        },
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: const Color(0xFFF4F4F5),
+                          side: const BorderSide(color: Color(0xFF343740)),
+                        ),
+                        icon: const Icon(Icons.arrow_back_rounded, size: 17),
+                        label: const Text('返回主界面'),
+                      ),
+                      FilledButton.icon(
+                        key: const Key('stream_error_retry_connect_btn'),
+                        onPressed: _submitErrorRetryCode,
+                        style: FilledButton.styleFrom(
+                          backgroundColor: const Color(0xFFEA580C),
+                          foregroundColor: Colors.white,
+                        ),
+                        icon: const Icon(Icons.bolt_rounded, size: 17),
+                        label: const Text('验证并重连'),
+                      ),
+                    ],
+                  ),
+                ] else ...[
+                  const SizedBox(height: 18),
+                  FilledButton.icon(
+                    key: const Key('stream_error_back_home_btn'),
+                    onPressed: widget.bridge.disconnectSession,
+                    icon: const Icon(Icons.arrow_back_rounded, size: 17),
+                    label: const Text('返回主界面'),
+                  ),
+                ],
               ],
             ),
           ),

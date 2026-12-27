@@ -351,9 +351,12 @@ pub fn find_service_binary() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         let exe = std::env::current_exe().ok()?;
-        let candidate = exe.parent()?.join("yq-service.exe");
-        if candidate.is_file() {
-            return Some(candidate);
+        let dir = exe.parent()?;
+        for name in ["yq-service-update.exe", "yq-service.exe"] {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
         None
     }
@@ -692,6 +695,12 @@ impl ServiceCoordinator {
         }
     }
 
+    /// Syncs GUI account login, same-account peer keys, and auto-trust settings
+    /// into `owner_control.json` without UAC whenever `owner_control.json` exists.
+    pub fn notify_account_sync(&self) {
+        crate::service_ipc::sync_owner_account_from_user_dir(&self.data_dir, &self.status_root);
+    }
+
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
     }
@@ -770,6 +779,8 @@ impl ServiceCoordinator {
             if delegated && let Some(ref st) = fresh_status {
                 s.service.active_desktop = st.active_desktop.clone();
                 s.service.console_session_id = st.console_session_id;
+                s.service.account_username = st.account_username.clone();
+                s.service.account_bound = st.account_bound;
                 if !st.device_id.is_empty() {
                     s.device_id = st.device_id.clone();
                 }
@@ -799,6 +810,8 @@ impl ServiceCoordinator {
             } else {
                 s.service.active_desktop.clear();
                 s.service.console_session_id = 0;
+                s.service.account_username.clear();
+                s.service.account_bound = false;
                 if prev_delegated {
                     s.device_code = local_code;
                     s.being_controlled = false;

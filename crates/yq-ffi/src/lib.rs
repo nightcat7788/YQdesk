@@ -56,11 +56,12 @@ pub use service_host::{
     write_preserving_dacl, write_service_gnb_status, write_service_status,
 };
 pub use service_ipc::{
-    OWNER_CONTROL_POLL_INTERVAL, OwnerControlActions, OwnerControlFile, OwnerControlTracker,
-    OwnerGnbSpec, SERVICE_LOCKED_REFUSAL_MSG, SERVICE_PRIVATE_PATH_REFUSAL_MSG,
-    current_process_user_sid, ensure_not_reparse_point, ensure_tree_no_reparse_points,
-    owner_control_path, read_owner_control, record_owner_allow_remote, record_owner_disconnect,
-    record_owner_gnb_spec, record_owner_logout, record_owner_overlay_show, update_owner_control,
+    OWNER_CONTROL_POLL_INTERVAL, OwnerAccountSync, OwnerControlActions, OwnerControlFile,
+    OwnerControlTracker, OwnerGnbSpec, SERVICE_LOCKED_REFUSAL_MSG,
+    SERVICE_PRIVATE_PATH_REFUSAL_MSG, current_process_user_sid, ensure_not_reparse_point,
+    ensure_tree_no_reparse_points, owner_control_path, read_owner_control,
+    record_owner_allow_remote, record_owner_disconnect, record_owner_gnb_spec, record_owner_logout,
+    record_owner_overlay_show, sync_owner_account_from_user_dir, update_owner_control,
     write_owner_control,
 };
 pub use state::{GnbPeerSnapshot, GnbSnapshot};

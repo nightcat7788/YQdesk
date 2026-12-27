@@ -575,6 +575,11 @@ class YqFfiBridge extends ChangeNotifier {
 
   final List<String> mockSentTexts = <String>[];
   int _lastNativeRevision = 0;
+  String _lastConnectTarget = '';
+  String _lastConnectPermission = 'control';
+  bool _lastConnectHeadlessTerminal = false;
+  bool _lastConnectHeadlessFiles = false;
+  String get lastConnectTarget => _lastConnectTarget;
   @visibleForTesting
   final List<Map<String, dynamic>> mockDispatchedCommands = [];
   @visibleForTesting
@@ -1012,14 +1017,40 @@ class YqFfiBridge extends ChangeNotifier {
     required String permission,
     bool headlessTerminal = false,
     bool headlessFiles = false,
-  }) => dispatch({
-    'op': 'connect',
-    'target': target,
-    'code': code,
-    'permission': (headlessTerminal || headlessFiles) ? 'control' : permission,
-    'headlessTerminal': headlessTerminal,
-    'headlessFiles': headlessFiles,
-  });
+  }) {
+    final trimmedTarget = target.trim();
+    final effectivePermission = (headlessTerminal || headlessFiles)
+        ? 'control'
+        : permission;
+    if (trimmedTarget.isNotEmpty) {
+      _lastConnectTarget = trimmedTarget;
+      _lastConnectPermission = effectivePermission;
+      _lastConnectHeadlessTerminal = headlessTerminal;
+      _lastConnectHeadlessFiles = headlessFiles;
+    }
+    return dispatch({
+      'op': 'connect',
+      'target': target,
+      'code': code,
+      'permission': effectivePermission,
+      'headlessTerminal': headlessTerminal,
+      'headlessFiles': headlessFiles,
+    });
+  }
+
+  YqCommandResult retryLastConnectWithCode(String code) {
+    final target = _lastConnectTarget.trim();
+    if (target.isEmpty) {
+      return const YqCommandResult(ok: false, message: '未找到最近连接目标，请返回主界面重新发起');
+    }
+    return connect(
+      target: target,
+      code: code.trim(),
+      permission: _lastConnectPermission,
+      headlessTerminal: _lastConnectHeadlessTerminal,
+      headlessFiles: _lastConnectHeadlessFiles,
+    );
+  }
 
   YqCommandResult setVideoPaused(bool paused) =>
       dispatch({'op': 'set_video_paused', 'paused': paused});
@@ -1072,7 +1103,18 @@ class YqFfiBridge extends ChangeNotifier {
   YqCommandResult disconnectSession() {
     _cursorLockedSynced = false;
     unawaited(_applyNativeCursorLock(false));
-    return dispatch({'op': 'disconnect_session'});
+    final res = dispatch({'op': 'disconnect_session'});
+    if (_state.session.phase == YqSessionPhase.error) {
+      _state = _state.copyWith(
+        session: _state.session.copyWith(
+          phase: YqSessionPhase.idle,
+          error: '',
+          notice: '',
+        ),
+      );
+      notifyListeners();
+    }
+    return res;
   }
 
   YqCommandResult answerPin({required bool trust}) =>

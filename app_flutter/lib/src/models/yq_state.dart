@@ -583,6 +583,8 @@ class YqServiceState {
     this.activeDesktop = '',
     this.consoleSessionId = 0,
     this.binaryFound = false,
+    this.accountUsername = '',
+    this.accountBound = false,
     this.statusMessage = '',
     this.statusKind = YqNetworkStatusKind.none,
   });
@@ -595,6 +597,8 @@ class YqServiceState {
   final String activeDesktop;
   final int consoleSessionId;
   final bool binaryFound;
+  final String accountUsername;
+  final bool accountBound;
   final String statusMessage;
   final YqNetworkStatusKind statusKind;
 
@@ -610,6 +614,8 @@ class YqServiceState {
       activeDesktop: _asString(json['activeDesktop']),
       consoleSessionId: _asInt(json['consoleSessionId']),
       binaryFound: _asBool(json['binaryFound']),
+      accountUsername: _asString(json['accountUsername']),
+      accountBound: _asBool(json['accountBound']),
       statusMessage: statusMsg,
       statusKind: _parseNetworkKind(json['statusKind'], statusMsg),
     );
@@ -624,6 +630,8 @@ class YqServiceState {
     String? activeDesktop,
     int? consoleSessionId,
     bool? binaryFound,
+    String? accountUsername,
+    bool? accountBound,
     String? statusMessage,
     YqNetworkStatusKind? statusKind,
   }) {
@@ -636,6 +644,8 @@ class YqServiceState {
       activeDesktop: activeDesktop ?? this.activeDesktop,
       consoleSessionId: consoleSessionId ?? this.consoleSessionId,
       binaryFound: binaryFound ?? this.binaryFound,
+      accountUsername: accountUsername ?? this.accountUsername,
+      accountBound: accountBound ?? this.accountBound,
       statusMessage: statusMessage ?? this.statusMessage,
       statusKind: statusKind ?? this.statusKind,
     );

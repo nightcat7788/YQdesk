@@ -27,7 +27,7 @@ use yq_core::transport::endpoint::NodeEndpoint;
 
 use crate::auth_store::{
     FfiAuthState, list_trusted_devices, load_security, password_verifier, rotate_temp_code,
-    save_overlay_pos, trust_current, trusted_closure,
+    save_overlay_pos, trust_current, trusted_closure_with_local,
 };
 #[cfg(test)]
 pub(crate) use crate::presence_host::apply_directory_devices;
@@ -433,7 +433,12 @@ async fn run_controlled_host(
         }
     };
     let grace = Arc::new(GraceTrust::new());
-    let trusted_fn = trusted_closure(data_dir.clone(), trusted_devices, Arc::clone(&grace));
+    let trusted_fn = trusted_closure_with_local(
+        data_dir.clone(),
+        Some(node.addr.id),
+        trusted_devices,
+        Arc::clone(&grace),
+    );
     let tokens = TicketTokens::default();
 
     // Presence supervisor task.

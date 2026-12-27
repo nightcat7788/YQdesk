@@ -254,9 +254,20 @@ pub fn rotate_temp_code(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::type_complexity)]
 pub fn trusted_closure(
     data_dir: PathBuf,
+    trusted: Arc<TrustedDevices>,
+    grace: Arc<GraceTrust>,
+) -> Arc<dyn Fn(&EndpointId) -> Option<u8> + Send + Sync> {
+    trusted_closure_with_local(data_dir, None, trusted, grace)
+}
+
+#[allow(clippy::type_complexity)]
+pub fn trusted_closure_with_local(
+    data_dir: PathBuf,
+    local_id: Option<EndpointId>,
     trusted: Arc<TrustedDevices>,
     grace: Arc<GraceTrust>,
 ) -> Arc<dyn Fn(&EndpointId) -> Option<u8> + Send + Sync> {
@@ -271,7 +282,11 @@ pub fn trusted_closure(
         if let Some(perm) = grace.granted(remote) {
             return Some(perm);
         }
-        if crate::account_host::is_same_account_trusted_peer(&data_dir, remote) {
+        if crate::account_host::is_same_account_trusted_peer_with_local(
+            &data_dir,
+            local_id.as_ref(),
+            remote,
+        ) {
             return Some(permission::CONTROL);
         }
         None

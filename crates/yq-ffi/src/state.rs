@@ -281,6 +281,8 @@ pub struct ServiceSnapshot {
     pub active_desktop: String,
     pub console_session_id: u32,
     pub binary_found: bool,
+    pub account_username: String,
+    pub account_bound: bool,
     pub status_message: String,
     /// `"none" | "info" | "ok" | "error"`.
     pub status_kind: String,
@@ -301,6 +303,8 @@ impl Default for ServiceSnapshot {
             active_desktop: String::new(),
             console_session_id: 0,
             binary_found: false,
+            account_username: String::new(),
+            account_bound: false,
             status_message: String::new(),
             status_kind: "none".to_owned(),
         }

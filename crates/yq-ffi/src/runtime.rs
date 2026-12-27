@@ -183,6 +183,7 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
     let rt_handle = rt.handle().clone();
 
     let status_root = program_data_root();
+    crate::service_ipc::sync_owner_account_from_user_dir(&data_dir, &status_root);
     let initial_scm = query_scm_service_status();
     let initial_delegated = initial_scm.supported
         && initial_scm.running
@@ -873,6 +874,7 @@ pub fn dispatch_json(cmd_str: &str) -> String {
                     }
                 });
                 rt.controlled.reload_presence();
+                rt.service.notify_account_sync();
                 DispatchResponse::ok_msg(status_msg).to_json()
             }
             Err(err) => {
@@ -977,6 +979,7 @@ pub fn dispatch_json(cmd_str: &str) -> String {
                         s.account.require_password = effective_require_pw;
                         s.auth_summary = summary;
                     });
+                    rt.service.notify_account_sync();
                     DispatchResponse::ok().to_json()
                 }
                 Err(err) => DispatchResponse::err(err).to_json(),

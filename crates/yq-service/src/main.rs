@@ -197,8 +197,15 @@ fn run(action: Action) -> Result<(), String> {
             data_dir,
             owner_sid,
         } => {
+            let custom = data_dir.is_some();
             let root = data_dir.unwrap_or_else(yq_ffi::program_data_root);
-            scm::sync_service(&root, seed_from.as_deref(), owner_sid.as_deref())
+            scm::sync_service(
+                &exe_path,
+                &root,
+                seed_from.as_deref(),
+                owner_sid.as_deref(),
+                custom,
+            )
         }
         Action::Status { data_dir } => {
             let root = data_dir.unwrap_or_else(yq_ffi::program_data_root);

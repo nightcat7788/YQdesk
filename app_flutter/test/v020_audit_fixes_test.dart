@@ -601,4 +601,117 @@ void main() {
       expect(find.textContaining('(Phase 1)'), findsNothing);
     },
   );
+
+  testWidgets(
+    'v0.2.0 Post-Release Fix: StreamScreen error overlay supports Esc, Back button, and inline verification code retry',
+    (WidgetTester tester) async {
+      final bridge = YqFfiBridge.mock(
+        initialState: const YqState(
+          deviceId: '310031137',
+        ),
+      );
+      addTearDown(bridge.dispose);
+
+      tester.view.physicalSize = const Size(1280, 760);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(YqDeskApp(bridge: bridge));
+      await tester.pumpAndSettle();
+
+      // Initiate connection to target 730534867 without code, then simulate
+      // native PasswordRequired error overlay.
+      bridge.connect(
+        target: '730534867',
+        code: '',
+        permission: 'control',
+      );
+      bridge.setMockState(
+        bridge.state.copyWith(
+          session: const YqSessionState(
+            phase: YqSessionPhase.error,
+            peerLabel: '730 534 867',
+            error: '对方需要验证码或访问密码，请填写后再试',
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('远程连接已中断'), findsOneWidget);
+      expect(
+        find.byKey(const Key('stream_error_retry_code_input')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const Key('stream_error_retry_connect_btn')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const Key('stream_error_back_home_btn')),
+        findsOneWidget,
+      );
+
+      // 1) Inline verification code retry reconnects directly to 730534867.
+      await tester.enterText(
+        find.byKey(const Key('stream_error_retry_code_input')),
+        'ABCD2345',
+      );
+      await tester.tap(find.byKey(const Key('stream_error_retry_connect_btn')));
+      await tester.pumpAndSettle();
+      expect(bridge.mockLastConnectTarget, '730534867');
+      expect(bridge.mockLastConnectCode, 'ABCD2345');
+      expect(bridge.state.session.phase, YqSessionPhase.connected);
+
+      // 2) Pressing Escape on the error overlay immediately returns to HomeShell.
+      bridge.setMockState(
+        bridge.state.copyWith(
+          session: const YqSessionState(
+            phase: YqSessionPhase.error,
+            peerLabel: '730 534 867',
+            error: '对方需要验证码或访问密码，请填写后再试',
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.escape);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(bridge.state.session.phase, YqSessionPhase.idle);
+
+      // 3) Clicking Back button on error overlay also returns to HomeShell,
+      // and DevicesScreen surfaces 1-click service sync when service lacks account binding.
+      bridge.setMockState(
+        bridge.state.copyWith(
+          account: const YqAccountState(
+            loggedIn: true,
+            username: 'nightcat',
+            thisDeviceBound: true,
+          ),
+          service: const YqServiceState(
+            supported: true,
+            installed: true,
+            running: true,
+            state: YqServicePhase.running,
+            accountBound: false,
+          ),
+          session: const YqSessionState(
+            phase: YqSessionPhase.error,
+            peerLabel: '730 534 867',
+            error: '对方需要验证码或访问密码，请填写后再试',
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('stream_error_back_home_btn')));
+      await tester.pumpAndSettle();
+      expect(bridge.state.session.phase, YqSessionPhase.idle);
+
+      await tester.tap(find.text('我的设备'));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('devices_service_sync_account_btn')),
+        findsOneWidget,
+      );
+    },
+  );
 }

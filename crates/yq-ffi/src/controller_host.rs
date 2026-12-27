@@ -5,7 +5,7 @@
 //! multi-display switching, and zero-JSON low-latency input forwarding.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -112,6 +112,8 @@ enum SessionControlCmd {
 }
 
 struct ActiveControllerHandle {
+    run_id: u64,
+    cancelled: Arc<AtomicBool>,
     cmd_tx: mpsc::UnboundedSender<SessionControlCmd>,
     pin_tx: mpsc::UnboundedSender<PinAnswer>,
 }
@@ -125,6 +127,7 @@ pub struct ControllerHost {
     controlling_short_id: Arc<Mutex<Option<String>>>,
     lan_cache: Arc<LanDiscoveryCache>,
     flight: Arc<AtomicBool>,
+    next_run_id: AtomicU64,
     active: Arc<Mutex<Option<ActiveControllerHandle>>>,
     pub input: Arc<LiveInputSink>,
     pub port_forward: Arc<PortForwardCoordinator>,
@@ -154,6 +157,7 @@ impl ControllerHost {
             controlling_short_id,
             lan_cache,
             flight: Arc::new(AtomicBool::new(false)),
+            next_run_id: AtomicU64::new(0),
             active: Arc::new(Mutex::new(None)),
             input: Arc::new(LiveInputSink::default()),
             port_forward,
@@ -208,10 +212,17 @@ impl ControllerHost {
             }
         };
 
+        let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let cancelled = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (pin_tx, pin_rx) = mpsc::unbounded_channel();
         *self.active.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some(ActiveControllerHandle { cmd_tx, pin_tx });
+            Some(ActiveControllerHandle {
+                run_id,
+                cancelled: Arc::clone(&cancelled),
+                cmd_tx,
+                pin_tx,
+            });
 
         let peer_label = if kind == TargetKind::ShortId {
             normalize_short_id(&target_str)
@@ -261,6 +272,8 @@ impl ControllerHost {
             input: Arc::clone(&self.input),
             port_forward: Arc::clone(&self.port_forward),
             macro_replay: Arc::clone(&self.macro_replay),
+            run_id,
+            cancelled,
             target_str,
             kind,
             code,
@@ -276,10 +289,29 @@ impl ControllerHost {
     pub fn disconnect(&self) {
         self.macro_replay.cancel_and_release(&self.input);
         self.port_forward.teardown();
-        let guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(handle) = guard.as_ref() {
-            let _ = handle.cmd_tx.send(SessionControlCmd::Disconnect);
+        let handle = self
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(h) = handle {
+            h.cancelled.store(true, Ordering::Release);
+            let _ = h.cmd_tx.send(SessionControlCmd::Disconnect);
+            let _ = h.pin_tx.send(PinAnswer::Cancel);
         }
+        *self
+            .controlling_short_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.state.update(|s| {
+            let touch_mode = s.session.touch_mode.clone();
+            let mac_key_swap = s.session.mac_key_swap;
+            s.session = SessionSnapshot {
+                touch_mode,
+                mac_key_swap,
+                ..SessionSnapshot::default()
+            };
+        });
     }
 
     pub fn pin_answer(&self, trust: bool) {
@@ -446,6 +478,8 @@ struct SessionTaskCtx {
     input: Arc<LiveInputSink>,
     port_forward: Arc<PortForwardCoordinator>,
     macro_replay: Arc<MacroReplayCoordinator>,
+    run_id: u64,
+    cancelled: Arc<AtomicBool>,
     target_str: String,
     kind: TargetKind,
     code: Option<String>,
@@ -456,6 +490,7 @@ struct SessionTaskCtx {
 }
 
 struct FlightResetGuard {
+    run_id: u64,
     flight: Arc<AtomicBool>,
     active: Arc<Mutex<Option<ActiveControllerHandle>>>,
     controlling_short_id: Arc<Mutex<Option<String>>>,
@@ -466,7 +501,12 @@ impl Drop for FlightResetGuard {
     fn drop(&mut self) {
         self.input.release_all();
         self.input.set(None);
-        *self.active.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        {
+            let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+            if active.as_ref().is_some_and(|h| h.run_id == self.run_id) {
+                *active = None;
+            }
+        }
         *self
             .controlling_short_id
             .lock()
@@ -495,6 +535,7 @@ async fn run_controller_task(
     pin_rx: mpsc::UnboundedReceiver<PinAnswer>,
 ) {
     let _guard = FlightResetGuard {
+        run_id: ctx.run_id,
         flight: Arc::clone(&ctx.flight),
         active: Arc::clone(&ctx.active),
         controlling_short_id: Arc::clone(&ctx.controlling_short_id),
@@ -632,6 +673,13 @@ async fn run_controller_task(
     let use_zero_relay = ctx.state.lock().gnb.running || lan_fallback_sid.is_some();
     let gnb_node =
         crate::gnb_dial::build_zero_relay_endpoint(use_zero_relay, &ctx.secret_key).await;
+    if ctx.cancelled.load(Ordering::Acquire) {
+        if let Some(gn) = gnb_node {
+            let _ = tokio::time::timeout(TEARDOWN_BOUND, gn.endpoint.close()).await;
+        }
+        let _ = tokio::time::timeout(TEARDOWN_BOUND, node.endpoint.close()).await;
+        return;
+    }
 
     let pins = match PinStore::open(&ctx.data_dir) {
         Ok(p) => Some(Arc::new(p)),
@@ -1578,7 +1626,8 @@ async fn run_controller_task(
     if let Some(tx) = pending_wol_reply.take() {
         let _ = tx.send(Err("远控会话已断开".to_owned()));
     }
-    if user_disconnected {
+    drop(_guard);
+    if user_disconnected || ctx.cancelled.load(Ordering::Acquire) {
         ctx.state.update(|s| {
             let touch_mode = s.session.touch_mode.clone();
             let mac_key_swap = s.session.mac_key_swap;
@@ -1589,7 +1638,9 @@ async fn run_controller_task(
             };
         });
     } else if let Some(err) = terminal_error {
-        set_session_error(&ctx.state, err);
+        if !ctx.cancelled.load(Ordering::Acquire) {
+            set_session_error(&ctx.state, err);
+        }
     } else {
         ctx.state.update(|s| {
             let touch_mode = s.session.touch_mode.clone();
@@ -1777,6 +1828,9 @@ fn sync_peer_capabilities(
 
 fn set_session_error(state: &Arc<AppState>, error: String) {
     state.update(|s| {
+        if s.session.phase == "idle" {
+            return;
+        }
         s.session.phase = "error".to_owned();
         s.session.error = error;
         s.session.notice.clear();
@@ -1803,5 +1857,57 @@ async fn recv_control_opt(
                 return None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disconnect_resets_error_and_orphaned_session_to_idle_immediately() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::default());
+        let controlling = Arc::new(Mutex::new(Some("730534867".to_owned())));
+        let lan_cache = Arc::new(LanDiscoveryCache::new());
+        let host = ControllerHost::new(
+            rt.handle().clone(),
+            dir.path().to_path_buf(),
+            SecretKey::generate(),
+            Arc::clone(&state),
+            Arc::clone(&controlling),
+            lan_cache,
+        );
+
+        // Simulate run_controller_task having exited with PasswordRequired error
+        // (`FlightResetGuard` already cleared `active` and dropped `cmd_rx`).
+        state.update(|s| {
+            s.session.phase = "error".to_owned();
+            s.session.peer_label = "730 534 867".to_owned();
+            s.session.error = "对方需要验证码或访问密码，请填写后再试".to_owned();
+            s.session.touch_mode = "direct".to_owned();
+            s.session.mac_key_swap = true;
+        });
+
+        host.disconnect();
+
+        let snap = state.snapshot();
+        assert_eq!(
+            snap.session.phase, "idle",
+            "disconnect() on error overlay must immediately return session phase to idle"
+        );
+        assert!(snap.session.error.is_empty());
+        assert_eq!(snap.session.touch_mode, "direct");
+        assert!(snap.session.mac_key_swap);
+        assert!(
+            controlling
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+        );
     }
 }

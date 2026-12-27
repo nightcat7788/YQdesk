@@ -395,10 +395,18 @@ mod win_impl {
     }
 
     pub fn sync_service(
+        exe_path: &Path,
         root_dir: &Path,
         seed_from: Option<&Path>,
         owner_sid: Option<&str>,
+        custom_data_dir: bool,
     ) -> Result<(), String> {
+        let scm_status = yq_ffi::query_scm_service_status();
+        let was_running = scm_status.installed && scm_status.running;
+        if was_running {
+            stop_service(root_dir)?;
+        }
+
         setup_program_data_layout(root_dir, owner_sid)?;
         if let Some(seed_dir) = seed_from {
             let private_dir = service_private_dir(root_dir);
@@ -408,9 +416,41 @@ mod win_impl {
             apply_sddl_to_path(&private_dir, &priv_sddl)?;
         }
 
-        let scm_status = yq_ffi::query_scm_service_status();
-        if scm_status.installed && scm_status.running {
-            stop_service(root_dir)?;
+        if scm_status.installed && !custom_data_dir {
+            let target_dir = default_program_files_install_dir();
+            let effective_exe = stage_service_binaries_to_dir(exe_path, &target_dir, true)?;
+            let scm = ScmGuard(
+                unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS) }
+                    .map_err(|e| format!("打开服务管理器失败：{e}"))?,
+            );
+            let name_wide = to_wide_nul(yq_ffi::SERVICE_NAME);
+            let display_wide = to_wide_nul(yq_ffi::SERVICE_DISPLAY_NAME);
+            let bin_cmd = build_service_binary_path(&effective_exe, None);
+            let bin_wide = to_wide_nul(&bin_cmd);
+            if let Ok(svc) =
+                unsafe { OpenServiceW(scm.0, PCWSTR(name_wide.as_ptr()), SERVICE_ALL_ACCESS) }
+            {
+                let svc = ScmGuard(svc);
+                let _ = unsafe {
+                    ChangeServiceConfigW(
+                        svc.0,
+                        SERVICE_WIN32_OWN_PROCESS,
+                        SERVICE_AUTO_START,
+                        SERVICE_ERROR_NORMAL,
+                        PCWSTR(bin_wide.as_ptr()),
+                        PCWSTR::null(),
+                        None,
+                        PCWSTR::null(),
+                        PCWSTR::null(),
+                        PCWSTR::null(),
+                        PCWSTR(display_wide.as_ptr()),
+                    )
+                };
+                configure_service_metadata(svc.0);
+            }
+        }
+
+        if was_running {
             start_service()?;
         }
         Ok(())
@@ -618,9 +658,11 @@ pub fn install_service(
 
 #[cfg(not(windows))]
 pub fn sync_service(
+    _exe_path: &Path,
     _root_dir: &Path,
     _seed_from: Option<&Path>,
     _owner_sid: Option<&str>,
+    _custom_data_dir: bool,
 ) -> Result<(), String> {
     Err("仅支持 Windows 平台".to_owned())
 }
