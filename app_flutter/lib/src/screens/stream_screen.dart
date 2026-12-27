@@ -53,14 +53,19 @@ class _StreamScreenState extends State<StreamScreen>
   final YqVirtualKeybarController _keybarController =
       YqVirtualKeybarController();
   final Set<(int, bool)> _activeDownKeys = <(int, bool)>{};
+  final Set<int> _imeSwallowedHidUsages = <int>{};
+  final List<({String ch, DateTime at})> _recentHardwareChars =
+      <({String ch, DateTime at})>[];
   TextInputConnection? _imeConnection;
   TextEditingValue _imeValue = _kImeSentinelValue;
+  int _imeCommittedEnd = _kImeSentinel.length;
+  String _imeComposingText = '';
+  Timer? _imeCompactTimer;
   bool _isImeComposing = false;
   Offset _lastPointerLocalPos = const Offset(320, 240);
-  String? _lastHardwareChar;
-  DateTime? _lastHardwareCharAt;
   DateTime? _lastHardwareBackspaceAt;
   DateTime? _lastHardwareEnterAt;
+  YqSessionPhase _lastSessionPhase = YqSessionPhase.idle;
 
   StreamSubscription<List<String>>? _dropSub;
   AppLifecycleListener? _appLifecycleListener;
@@ -94,6 +99,7 @@ class _StreamScreenState extends State<StreamScreen>
     HardwareKeyboard.instance.addHandler(_handleGlobalKeyEvent);
     _canvasFocusNode.addListener(_handleCanvasFocusChanged);
     final initialSession = widget.bridge.state.session;
+    _lastSessionPhase = initialSession.phase;
     _lastSeenNotice = initialSession.notice;
     _lastRemoteCursorLocked =
         initialSession.phase == YqSessionPhase.connected &&
@@ -102,7 +108,11 @@ class _StreamScreenState extends State<StreamScreen>
         initialSession.headlessTerminal || initialSession.headlessFiles;
     _dropSub = widget.bridge.onFilesDropped.listen(_handleFilesDropped);
     unawaited(_ensureTexture());
-    WidgetsBinding.instance.addPostFrameCallback((_) => _syncImeConnection());
+    if (initialSession.phase == YqSessionPhase.connected) {
+      _restoreCanvasFocusIfIdle();
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _syncImeConnection());
+    }
   }
 
   @override
@@ -124,8 +134,13 @@ class _StreamScreenState extends State<StreamScreen>
 
   void _syncOverlayVisibilityWithSession() {
     final session = widget.bridge.state.session;
+    final becameConnected =
+        session.phase == YqSessionPhase.connected &&
+        _lastSessionPhase != YqSessionPhase.connected;
+    _lastSessionPhase = session.phase;
     final isHeadless = session.headlessTerminal || session.headlessFiles;
-    if (_wasHeadlessWorkbench && !isHeadless) {
+    if ((_wasHeadlessWorkbench && !isHeadless) ||
+        (becameConnected && !isHeadless)) {
       if (!_hasAnyTextOverlayOpen) {
         _hudTextFocused = false;
         _restoreCanvasFocusIfIdle();
@@ -136,6 +151,8 @@ class _StreamScreenState extends State<StreamScreen>
         session.phase == YqSessionPhase.reconnecting && !session.readOnly;
     if (session.phase != YqSessionPhase.connected || session.readOnly) {
       _activeDownKeys.clear();
+      _imeSwallowedHidUsages.clear();
+      _imeComposingText = '';
       _isKeymapOpen = false;
       _isGamepadOpen = false;
       _isKeybarOpen = false;
@@ -189,19 +206,46 @@ class _StreamScreenState extends State<StreamScreen>
 
   void _recordHardwareKeyDedup(KeyEvent event, YqScancode mapped) {
     final now = DateTime.now();
+    _recentHardwareChars.removeWhere(
+      (item) => now.difference(item.at).inMilliseconds > 300,
+    );
     if (!HardwareKeyboard.instance.isControlPressed &&
         !HardwareKeyboard.instance.isAltPressed &&
         !HardwareKeyboard.instance.isMetaPressed &&
         event.character != null &&
         event.character!.isNotEmpty) {
-      _lastHardwareChar = event.character;
-      _lastHardwareCharAt = now;
+      if (event is KeyRepeatEvent &&
+          _recentHardwareChars.isNotEmpty &&
+          _recentHardwareChars.last.ch == event.character!) {
+        _recentHardwareChars[_recentHardwareChars.length - 1] = (
+          ch: event.character!,
+          at: now,
+        );
+      } else {
+        if (_recentHardwareChars.length >= 16) {
+          _recentHardwareChars.removeAt(0);
+        }
+        _recentHardwareChars.add((ch: event.character!, at: now));
+      }
     }
     if (mapped.code == 0x0E && !mapped.extended) {
       _lastHardwareBackspaceAt = now;
     } else if (mapped.code == 0x1C) {
       _lastHardwareEnterAt = now;
     }
+  }
+
+  bool _consumeMatchingHardwareChar(String committed, DateTime now) {
+    _recentHardwareChars.removeWhere(
+      (item) => now.difference(item.at).inMilliseconds > 300,
+    );
+    for (var i = 0; i < _recentHardwareChars.length; i++) {
+      if (_recentHardwareChars[i].ch == committed) {
+        _recentHardwareChars.removeAt(i);
+        return true;
+      }
+    }
+    return false;
   }
 
   Future<AppExitResponse> _handleExitRequested() async {
@@ -296,7 +340,7 @@ class _StreamScreenState extends State<StreamScreen>
 
   @override
   void dispose() {
-    _detachImeConnection();
+    _detachImeConnection(fromDispose: true);
     _canvasFocusNode.removeListener(_handleCanvasFocusChanged);
     HardwareKeyboard.instance.removeHandler(_handleGlobalKeyEvent);
     widget.bridge.removeListener(_handleBridgeChanged);
@@ -305,6 +349,7 @@ class _StreamScreenState extends State<StreamScreen>
     WidgetsBinding.instance.removeObserver(this);
     _dropSub?.cancel();
     _toastTimer?.cancel();
+    _imeCompactTimer?.cancel();
     _releaseAllRemoteInput();
     unawaited(widget.bridge.unlockCursor());
     if (_isFullscreen) {
@@ -453,6 +498,15 @@ class _StreamScreenState extends State<StreamScreen>
             inputAction: TextInputAction.newline,
           ),
         );
+        _imeConnection!.updateStyle(
+          const TextInputStyle(
+            fontFamily: 'Segoe UI',
+            fontSize: 14.0,
+            fontWeight: FontWeight.w500,
+            textDirection: TextDirection.ltr,
+            textAlign: TextAlign.left,
+          ),
+        );
         _resetImeEditingState();
         _updateImeGeometry(_lastPointerLocalPos);
         if (_isDesktopPlatform) {
@@ -460,14 +514,30 @@ class _StreamScreenState extends State<StreamScreen>
           // on the desktop canvas without popping an on-screen touch keyboard.
           _imeConnection!.show();
         }
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) {
+            _updateImeGeometry(_lastPointerLocalPos);
+          }
+        });
       }
     } else {
       _detachImeConnection();
     }
   }
 
-  void _detachImeConnection() {
+  void _detachImeConnection({bool fromDispose = false}) {
+    _imeCompactTimer?.cancel();
     _isImeComposing = false;
+    if (_imeComposingText.isNotEmpty) {
+      if (!fromDispose &&
+          mounted &&
+          SchedulerBinding.instance.schedulerPhase !=
+              SchedulerPhase.persistentCallbacks) {
+        setState(() => _imeComposingText = '');
+      } else {
+        _imeComposingText = '';
+      }
+    }
     final conn = _imeConnection;
     _imeConnection = null;
     if (conn != null && conn.attached) {
@@ -476,12 +546,23 @@ class _StreamScreenState extends State<StreamScreen>
   }
 
   void _resetImeEditingState() {
+    _imeCompactTimer?.cancel();
     _imeValue = _kImeSentinelValue;
+    _imeCommittedEnd = _kImeSentinel.length;
     _isImeComposing = false;
+    _imeComposingText = '';
     final conn = _imeConnection;
     if (conn != null && conn.attached) {
       conn.setEditingState(_kImeSentinelValue);
     }
+  }
+
+  void _scheduleIdleImeCompaction() {
+    _imeCompactTimer?.cancel();
+    _imeCompactTimer = Timer(const Duration(milliseconds: 350), () {
+      if (!mounted || _isImeComposing) return;
+      _resetImeEditingState();
+    });
   }
 
   void _updateImeGeometry(Offset localPos) {
@@ -526,58 +607,93 @@ class _StreamScreenState extends State<StreamScreen>
       _resetImeEditingState();
       return;
     }
+    _imeCompactTimer?.cancel();
 
     final wasComposing = _isImeComposing;
-    final composing = value.composing.isValid && !value.composing.isCollapsed;
+    final composing =
+        value.composing.isValid &&
+        !value.composing.isCollapsed &&
+        value.composing.start >= 0 &&
+        value.composing.end <= value.text.length &&
+        value.composing.start < value.composing.end;
     _isImeComposing = composing;
     if (!wasComposing && composing) {
       _releaseActiveNonModifierKeys();
     }
-    if (composing) {
-      // Keep uncommitted Pinyin/IME preedit string untouched until candidate commit.
-      _imeValue = value;
-      return;
+
+    final nextPreedit = composing
+        ? value.text.substring(value.composing.start, value.composing.end)
+        : '';
+    if (_imeComposingText != nextPreedit) {
+      setState(() => _imeComposingText = nextPreedit);
     }
 
     final now = DateTime.now();
+    final prevCommittedPrefix = _imeValue.text.substring(
+      0,
+      _imeCommittedEnd.clamp(0, _imeValue.text.length),
+    );
 
-    // Soft-keyboard Backspace deletes into our 2-space sentinel prefix.
-    if (value.text.length < _kImeSentinel.length && value.text.trim().isEmpty) {
-      _resetImeEditingState();
+    // Soft-keyboard / IME Backspace deleting into the already-committed prefix.
+    if (!composing &&
+        value.text.length < prevCommittedPrefix.length &&
+        prevCommittedPrefix.startsWith(value.text)) {
+      final deletedCount = prevCommittedPrefix.length - value.text.length;
+      _imeValue = value;
+      _imeCommittedEnd = value.text.length;
+      if (_imeCommittedEnd < _kImeSentinel.length) {
+        _resetImeEditingState();
+      }
       final recentHwBs =
           _lastHardwareBackspaceAt != null &&
-          now.difference(_lastHardwareBackspaceAt!).inMilliseconds <= 80;
+          now.difference(_lastHardwareBackspaceAt!).inMilliseconds <= 120;
       if (!recentHwBs) {
-        widget.bridge.sendKey(0x0E, false, true);
-        widget.bridge.sendKey(0x0E, false, false);
+        final presses = deletedCount.clamp(1, 8);
+        for (var i = 0; i < presses; i++) {
+          widget.bridge.sendKey(0x0E, false, true);
+          widget.bridge.sendKey(0x0E, false, false);
+        }
         _keybarController.consumeLatchedModifiers();
       }
       return;
     }
 
-    final String committed;
-    if (value.text.startsWith(_kImeSentinel)) {
-      committed = value.text.substring(_kImeSentinel.length);
-    } else {
-      committed = value.text.trimLeft();
+    // Rebase if the platform or a test replaced the buffer from sentinel '  '
+    // instead of appending onto `prevCommittedPrefix`.
+    if (!value.text.startsWith(prevCommittedPrefix)) {
+      if (value.text.startsWith(_kImeSentinel)) {
+        _imeCommittedEnd = _kImeSentinel.length;
+      } else if (value.text.startsWith(' ')) {
+        _imeCommittedEnd = 1;
+      } else {
+        _imeCommittedEnd = 0;
+      }
     }
 
-    _resetImeEditingState();
+    final commitLimit = composing ? value.composing.start : value.text.length;
+    String committed = '';
+    if (commitLimit > _imeCommittedEnd &&
+        _imeCommittedEnd <= value.text.length) {
+      committed = value.text.substring(_imeCommittedEnd, commitLimit);
+      _imeCommittedEnd = commitLimit;
+    }
+    _imeValue = value;
+
+    if (!composing && _imeValue.text.length > 64) {
+      _scheduleIdleImeCompaction();
+    }
+
     if (committed.isEmpty) return;
 
-    // Deduplicate single ASCII characters already dispatched as hardware scancodes.
-    if (_lastHardwareChar != null &&
-        _lastHardwareCharAt != null &&
-        committed == _lastHardwareChar &&
-        now.difference(_lastHardwareCharAt!).inMilliseconds <= 80) {
-      _lastHardwareChar = null;
+    // Deduplicate single characters already dispatched as hardware scancodes.
+    if (_consumeMatchingHardwareChar(committed, now)) {
       return;
     }
 
     if (committed == '\n' || committed == '\r\n') {
       final recentHwEnter =
           _lastHardwareEnterAt != null &&
-          now.difference(_lastHardwareEnterAt!).inMilliseconds <= 80;
+          now.difference(_lastHardwareEnterAt!).inMilliseconds <= 120;
       if (!recentHwEnter) {
         widget.bridge.sendKey(0x1C, false, true);
         widget.bridge.sendKey(0x1C, false, false);
@@ -647,32 +763,80 @@ class _StreamScreenState extends State<StreamScreen>
   @override
   void performSelector(String selectorName) {}
 
+  bool _isImeInterceptedKey(KeyEvent event) {
+    final key = event.logicalKey;
+    final keyId = key.keyId;
+    return key == LogicalKeyboardKey.process ||
+        keyId == 0x0010000070f ||
+        keyId == (LogicalKeyboardKey.windowsPlane | 0xE5) || // VK_PROCESSKEY
+        keyId == (LogicalKeyboardKey.windowsPlane | 0xE7) || // VK_PACKET
+        key == LogicalKeyboardKey.kanjiMode ||
+        key == LogicalKeyboardKey.convert ||
+        key == LogicalKeyboardKey.nonConvert ||
+        key == LogicalKeyboardKey.modeChange ||
+        key == LogicalKeyboardKey.hangulMode ||
+        key == LogicalKeyboardKey.hanjaMode;
+  }
+
+  bool _shouldConsumeKeyForFocusLock(KeyEvent event) {
+    if (HardwareKeyboard.instance.isControlPressed ||
+        HardwareKeyboard.instance.isAltPressed ||
+        HardwareKeyboard.instance.isMetaPressed) {
+      return true;
+    }
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.tab ||
+        key == LogicalKeyboardKey.escape ||
+        key == LogicalKeyboardKey.arrowUp ||
+        key == LogicalKeyboardKey.arrowDown ||
+        key == LogicalKeyboardKey.arrowLeft ||
+        key == LogicalKeyboardKey.arrowRight ||
+        key == LogicalKeyboardKey.altLeft ||
+        key == LogicalKeyboardKey.altRight ||
+        key == LogicalKeyboardKey.metaLeft ||
+        key == LogicalKeyboardKey.metaRight) {
+      return true;
+    }
+    final hid = event.physicalKey.usbHidUsage & 0xFFFF;
+    if ((hid >= 0x3A && hid <= 0x45) || (hid >= 0x68 && hid <= 0x73)) {
+      return true;
+    }
+    // Leave printable/character/IME keys as ignored so flutter_windows.dll
+    // KeyboardManager always delivers WM_CHAR / VK_PACKET to TextInputPlugin.
+    return false;
+  }
+
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
     final session = widget.bridge.state.session;
-    final mapped = YqScancodeMap.fromUsbHidUsage(event.physicalKey.usbHidUsage);
-    if (mapped == null) {
+    final hidUsage = event.physicalKey.usbHidUsage;
+    if (event is KeyUpEvent && _imeSwallowedHidUsages.remove(hidUsage)) {
       return KeyEventResult.ignored;
     }
 
-    final keyTuple = (mapped.code, mapped.extended);
-    // Always forward KeyUp for keys we previously sent down, even if local IME
-    // composition, HUD text focus, or a workbench drawer became active in the
-    // meantime, so the remote host never gets stuck keys.
-    if (event is KeyUpEvent && _activeDownKeys.remove(keyTuple)) {
-      if (session.phase == YqSessionPhase.connected && !session.readOnly) {
-        widget.bridge.sendKey(mapped.code, mapped.extended, false);
+    final mapped = YqScancodeMap.fromUsbHidUsage(hidUsage);
+    if (mapped != null) {
+      final keyTuple = (mapped.code, mapped.extended);
+      // Always forward KeyUp for keys we previously sent down, even if local IME
+      // composition, HUD text focus, or a workbench drawer became active in the
+      // meantime, so the remote host never gets stuck keys.
+      if (event is KeyUpEvent && _activeDownKeys.remove(keyTuple)) {
+        if (session.phase == YqSessionPhase.connected && !session.readOnly) {
+          widget.bridge.sendKey(mapped.code, mapped.extended, false);
+        }
+        if (!_isModifierUsage(hidUsage)) {
+          _keybarController.consumeLatchedModifiers();
+        }
+        if (session.readOnly ||
+            _hudTextFocused ||
+            _hasAnyTextOverlayOpen ||
+            _isImeComposing ||
+            session.phase != YqSessionPhase.connected) {
+          return KeyEventResult.ignored;
+        }
+        return _shouldConsumeKeyForFocusLock(event)
+            ? KeyEventResult.handled
+            : KeyEventResult.ignored;
       }
-      if (!_isModifierUsage(event.physicalKey.usbHidUsage)) {
-        _keybarController.consumeLatchedModifiers();
-      }
-      if (session.readOnly ||
-          _hudTextFocused ||
-          _hasAnyTextOverlayOpen ||
-          _isImeComposing ||
-          session.phase != YqSessionPhase.connected) {
-        return KeyEventResult.ignored;
-      }
-      return KeyEventResult.handled;
     }
 
     if (session.readOnly ||
@@ -682,32 +846,46 @@ class _StreamScreenState extends State<StreamScreen>
       return KeyEventResult.ignored;
     }
 
-    // While local CJK IME is actively composing candidates (e.g. Pinyin "nihao"),
-    // leave all keys (1-9, Space, Enter, Backspace, Esc, Arrows) to the OS IME.
-    if (_isImeComposing) {
+    // While local CJK IME is composing OR Win32 marks WM_KEYDOWN with
+    // VK_PROCESSKEY / VK_PACKET (including the very first Pinyin letter and
+    // direct full-width Chinese punctuation), leave all keys strictly to OS IME.
+    if (_isImeComposing || _isImeInterceptedKey(event)) {
+      if (event is KeyDownEvent) {
+        _releaseActiveNonModifierKeys();
+        _imeSwallowedHidUsages.add(hidUsage);
+      }
       return KeyEventResult.ignored;
     }
+
+    if (mapped == null) {
+      return KeyEventResult.ignored;
+    }
+
+    final keyTuple = (mapped.code, mapped.extended);
+    final result = _shouldConsumeKeyForFocusLock(event)
+        ? KeyEventResult.handled
+        : KeyEventResult.ignored;
 
     // Remote OS already generates typematic auto-repeat while a key stays down;
     // swallowing local KeyRepeatEvent avoids double-speed repeat while still
     // refreshing hardware char/backspace/enter dedup timestamps for WM_CHAR.
     if (event is KeyRepeatEvent) {
       _recordHardwareKeyDedup(event, mapped);
-      return KeyEventResult.handled;
+      return result;
     }
 
     if (event is KeyDownEvent) {
       _recordHardwareKeyDedup(event, mapped);
       _activeDownKeys.add(keyTuple);
       widget.bridge.sendKey(mapped.code, mapped.extended, true);
-      return KeyEventResult.handled;
+      return result;
     }
     if (event is KeyUpEvent) {
       widget.bridge.sendKey(mapped.code, mapped.extended, false);
-      if (!_isModifierUsage(event.physicalKey.usbHidUsage)) {
+      if (!_isModifierUsage(hidUsage)) {
         _keybarController.consumeLatchedModifiers();
       }
-      return KeyEventResult.handled;
+      return result;
     }
     return KeyEventResult.ignored;
   }
@@ -793,7 +971,16 @@ class _StreamScreenState extends State<StreamScreen>
   void _restoreCanvasFocusIfIdle() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _hudTextFocused || _hasAnyTextOverlayOpen) return;
-      _canvasFocusNode.requestFocus();
+      final session = widget.bridge.state.session;
+      if (session.phase != YqSessionPhase.connected ||
+          session.headlessTerminal ||
+          session.headlessFiles) {
+        return;
+      }
+      if (!_canvasFocusNode.hasFocus) {
+        _canvasFocusNode.requestFocus();
+      }
+      _syncImeConnection();
     });
   }
 
@@ -1046,6 +1233,10 @@ class _StreamScreenState extends State<StreamScreen>
         fit: StackFit.expand,
         children: [
           _buildVideoStage(context, session),
+          if (_imeComposingText.isNotEmpty &&
+              !session.readOnly &&
+              session.phase == YqSessionPhase.connected)
+            _buildImePreeditOverlay(context),
           if (_isKeymapOpen &&
               !session.readOnly &&
               session.phase == YqSessionPhase.connected)
@@ -2275,6 +2466,73 @@ class _StreamScreenState extends State<StreamScreen>
               style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 12.5),
             ),
           ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildImePreeditOverlay(BuildContext context) {
+    final size = MediaQuery.sizeOf(context);
+    final maxLeft = (size.width - 220.0).clamp(12.0, 99999.0);
+    final maxTop = (size.height - 56.0).clamp(12.0, 99999.0);
+    final left = (_lastPointerLocalPos.dx + 8.0).clamp(12.0, maxLeft);
+    final top = (_lastPointerLocalPos.dy - 36.0).clamp(12.0, maxTop);
+
+    return Positioned(
+      left: left,
+      top: top,
+      child: IgnorePointer(
+        child: Container(
+          key: const Key('stream_ime_preedit_pill'),
+          constraints: const BoxConstraints(maxWidth: 260),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          decoration: BoxDecoration(
+            color: const Color(0xEE17181B),
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: const Color(0xFFEA580C), width: 1.2),
+            boxShadow: const [
+              BoxShadow(
+                color: Color(0x66000000),
+                blurRadius: 12,
+                offset: Offset(0, 4),
+              ),
+            ],
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                decoration: BoxDecoration(
+                  color: const Color(0x33EA580C),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: const Text(
+                  '拼',
+                  style: TextStyle(
+                    color: Color(0xFFF97316),
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  _imeComposingText,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Color(0xFFF4F4F5),
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    decoration: TextDecoration.underline,
+                    decorationColor: Color(0xFFEA580C),
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

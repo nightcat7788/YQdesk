@@ -271,6 +271,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
   }
 
   void _collapsePanel() {
+    final hadTextFocus = _textFocusNode.hasFocus;
     _textFocusNode.unfocus();
     setState(() {
       _expanded = false;
@@ -278,6 +279,9 @@ class _YqStreamHudState extends State<YqStreamHud> {
       _showTextBar = false;
       _showShortcutsBar = false;
     });
+    if (!hadTextFocus) {
+      widget.onTextInputFocusChanged(false);
+    }
     _scheduleIdleFade();
   }
 

@@ -714,4 +714,212 @@ void main() {
       );
     },
   );
+
+  testWidgets(
+    'v0.2.0 Chinese IME Deep Fix: connecting->connected auto-attaches IME, blocks VK_PROCESSKEY leak, passes WM_CHAR via KeyEventResult.ignored, deduplicates double-commit & rapid keys, and shows preedit pill',
+    (WidgetTester tester) async {
+      final bridge = YqFfiBridge.mock(
+        initialState: const YqState(
+          deviceId: '310031137',
+          session: YqSessionState(
+            phase: YqSessionPhase.connecting,
+            peerLabel: 'YQ-AMD',
+            notice: '正在建立 QUIC 握手…',
+          ),
+        ),
+      );
+      addTearDown(bridge.dispose);
+
+      tester.view.physicalSize = const Size(1280, 760);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(YqDeskApp(bridge: bridge));
+      await tester.pump(const Duration(milliseconds: 100));
+
+      // 1) Transition connecting -> connected (YqConnectTransitionOverlay unmounts
+      // after holding ConnectOverlayFocus): canvas MUST auto-reclaim focus and
+      // attach TextInputClient without requiring a mouse click first!
+      bridge.setMockState(
+        bridge.state.copyWith(
+          session: const YqSessionState(
+            phase: YqSessionPhase.connected,
+            peerLabel: 'YQ-AMD',
+            width: 1920,
+            height: 1080,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 2) Canvas MUST already hold focus and have attached TextInputClient
+      // immediately after connecting -> connected without requiring a click!
+      final canvasFocusWidget = tester.widget<Focus>(
+        find
+            .ancestor(
+              of: find.byKey(const Key('touch_trackpad_layer')),
+              matching: find.byType(Focus),
+            )
+            .first,
+      );
+      expect(
+        canvasFocusWidget.focusNode!.hasFocus,
+        isTrue,
+        reason: 'Canvas must reclaim focus automatically when connecting overlay unmounts',
+      );
+
+      // First letter of Pinyin ("n"): Win32 sends KeyDownEvent with VK_PROCESSKEY
+      // (LogicalKeyboardKey.process) BEFORE _isImeComposing turns true, followed
+      // by KeyUpEvent with normal logicalKey. ZERO raw scancodes may leak!
+      bridge.clearMockInputLogs();
+      final procDownResult = canvasFocusWidget.onKeyEvent!(
+        canvasFocusWidget.focusNode!,
+        const KeyDownEvent(
+          physicalKey: PhysicalKeyboardKey.keyN,
+          logicalKey: LogicalKeyboardKey.process,
+          timeStamp: Duration.zero,
+        ),
+      );
+      expect(procDownResult, KeyEventResult.ignored);
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: "  ni'hao",
+          selection: TextSelection.collapsed(offset: 8),
+          composing: TextRange(start: 2, end: 8),
+        ),
+      );
+      await tester.pump();
+      canvasFocusWidget.onKeyEvent!(
+        canvasFocusWidget.focusNode!,
+        const KeyUpEvent(
+          physicalKey: PhysicalKeyboardKey.keyN,
+          logicalKey: LogicalKeyboardKey.keyN,
+          timeStamp: Duration.zero,
+        ),
+      );
+      await tester.pump();
+
+      expect(
+        bridge.mockKeys,
+        isEmpty,
+        reason: 'VK_PROCESSKEY first Pinyin key must never leak raw scancode',
+      );
+      expect(find.byKey(const Key('stream_ime_preedit_pill')), findsOneWidget);
+      expect(find.text("ni'hao"), findsOneWidget);
+
+      // 3) Win32 FlutterWindowsView sends OnComposeCommit ("  你好") followed
+      // immediately by OnComposeEnd ("  你好") with identical buffer before any
+      // setEditingState round-trip: must emit "你好" ONCE, not twice!
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: '  你好',
+          selection: TextSelection.collapsed(offset: 4),
+          composing: TextRange.empty,
+        ),
+      );
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: '  你好',
+          selection: TextSelection.collapsed(offset: 4),
+          composing: TextRange.empty,
+        ),
+      );
+      await tester.pump();
+      expect(find.byKey(const Key('stream_ime_preedit_pill')), findsNothing);
+      expect(bridge.mockSentTexts, ['你好']);
+
+      // Typing a second "你好" appends to C++ active_model_ ("  你好你好") -> emits second "你好"!
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: '  你好你好',
+          selection: TextSelection.collapsed(offset: 6),
+          composing: TextRange.empty,
+        ),
+      );
+      await tester.pump();
+      expect(bridge.mockSentTexts, ['你好', '你好']);
+
+      // Continuous multi-phrase Pinyin partial lock ("  你好你好世界shijie", composing 8..14):
+      // immediately commits "世界" while keeping "shijie" in live preedit!
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: '  你好你好世界shijie',
+          selection: TextSelection.collapsed(offset: 14),
+          composing: TextRange(start: 8, end: 14),
+        ),
+      );
+      await tester.pump();
+      expect(bridge.mockSentTexts, ['你好', '你好', '世界']);
+      expect(find.text('shijie'), findsOneWidget);
+
+      // Commit remaining "世界" ("  你好你好世界世界", composing empty).
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: '  你好你好世界世界',
+          selection: TextSelection.collapsed(offset: 10),
+          composing: TextRange.empty,
+        ),
+      );
+      await tester.pump();
+      expect(bridge.mockSentTexts, ['你好', '你好', '世界', '世界']);
+
+      // 4) Character key onKeyEvent MUST return KeyEventResult.ignored so
+      // flutter_windows.dll KeyboardManager never drops WM_CHAR / VK_PACKET,
+      // while Tab returns KeyEventResult.handled to keep focus locked on canvas,
+      // and rapid 'a' + 'b' before delayed WM_CHAR echoes never double-types!
+      bridge.clearMockInputLogs();
+      expect(canvasFocusWidget.focusNode!.hasFocus, isTrue);
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyA, character: 'a');
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyA);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyB, character: 'b');
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyB);
+      // Delayed async WM_CHAR echoes for 'a' then 'b' arrive after both KeyDowns:
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: '  你好你好世界世界a',
+          selection: TextSelection.collapsed(offset: 11),
+          composing: TextRange.empty,
+        ),
+      );
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: '  你好你好世界世界ab',
+          selection: TextSelection.collapsed(offset: 12),
+          composing: TextRange.empty,
+        ),
+      );
+      await tester.pump();
+      expect(
+        bridge.mockSentTexts,
+        isEmpty,
+        reason: 'FIFO hardware char dedup must prevent delayed WM_CHAR double-typing',
+      );
+      expect(bridge.mockKeys.where((k) => k.down).length, 2);
+
+      final keyAResult = canvasFocusWidget.onKeyEvent!(
+        canvasFocusWidget.focusNode!,
+        const KeyDownEvent(
+          physicalKey: PhysicalKeyboardKey.keyC,
+          logicalKey: LogicalKeyboardKey.keyC,
+          character: 'c',
+          timeStamp: Duration.zero,
+        ),
+      );
+      expect(
+        keyAResult,
+        KeyEventResult.ignored,
+        reason: 'Character keys must return ignored so Win32 KeyboardManager delivers WM_CHAR',
+      );
+      final tabResult = canvasFocusWidget.onKeyEvent!(
+        canvasFocusWidget.focusNode!,
+        const KeyDownEvent(
+          physicalKey: PhysicalKeyboardKey.tab,
+          logicalKey: LogicalKeyboardKey.tab,
+          timeStamp: Duration.zero,
+        ),
+      );
+      expect(tabResult, KeyEventResult.handled);
+    },
+  );
 }
