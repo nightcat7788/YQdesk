@@ -1696,6 +1696,10 @@ mod tests {
 
     #[test]
     fn shutdown_deterministically_shuts_down_runtime_even_with_concurrent_arc_clone() {
+        let _guard = crate::tests::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        shutdown();
         let dir = tempfile::tempdir().unwrap();
         init(Some(&dir.path().to_string_lossy())).unwrap();
 

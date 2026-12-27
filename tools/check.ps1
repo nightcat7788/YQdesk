@@ -67,7 +67,9 @@ Invoke-Step "cargo fmt --all -- --check" { cargo fmt --all -- --check }
 Invoke-Step "cargo clippy -p yq-core -p yq-server -p yq-platform-windows -p yq-bench -p yq-app-desktop -p yq-ffi -p yq-service -p yq-cli --all-targets -- -D warnings" { cargo clippy -p yq-core -p yq-server -p yq-platform-windows -p yq-bench -p yq-app-desktop -p yq-ffi -p yq-service -p yq-cli --all-targets -- -D warnings }
 Invoke-Step "cargo clippy -p yq-core -p yq-server --all-targets --features testutil -- -D warnings" { cargo clippy -p yq-core -p yq-server --all-targets --features testutil -- -D warnings }
 Invoke-Step "cargo clippy -p yq-core --all-targets --features opus -- -D warnings" { cargo clippy -p yq-core --all-targets --features opus -- -D warnings }
-Invoke-Step "cargo test --workspace" { cargo test --workspace }
+# Avoid MSVC link.exe LNK1102 PDB OOM when linking 40+ workspace test binaries in parallel.
+$env:CARGO_PROFILE_TEST_DEBUG = if ($env:CARGO_PROFILE_TEST_DEBUG) { $env:CARGO_PROFILE_TEST_DEBUG } else { "0" }
+Invoke-Step "cargo test --workspace" { cargo test -j 4 --workspace }
 Invoke-Step "cargo test -p yq-core --features opus" { cargo test -p yq-core --no-fail-fast --features opus }
 Invoke-Step "cargo test --release -p yq-core (the suites whose bounds are release-only)" { cargo test --release -p yq-core --no-fail-fast --test end_to_end_loopback --test impaired_stream --test adaptation --test keyframe_patience --test fec_stream }
 Invoke-Step "cargo test --release -p yq-core --features testutil --lib (the lib's release-only link bound)" { cargo test --release -p yq-core --features testutil --lib }

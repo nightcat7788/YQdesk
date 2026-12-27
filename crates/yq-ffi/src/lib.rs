@@ -381,12 +381,12 @@ pub unsafe extern "C" fn yq_ffi_release_dxgi_surface(slot_id: u32, submitted_ns:
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
 
     // Serialize tests that touch the process-wide `GLOBAL_RUNTIME` singleton.
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn take_c_string(ptr: *mut c_char) -> String {
         assert!(!ptr.is_null(), "returned C string must not be null");
