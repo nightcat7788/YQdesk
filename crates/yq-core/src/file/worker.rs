@@ -206,10 +206,9 @@ pub(crate) async fn run_incoming_stream(engine_weak: Weak<FileEngine>, mut recv:
     let Some(engine) = engine_weak.upgrade() else {
         return;
     };
-    let timeout = engine.inbound_timeout();
     let mut id_buf = [0u8; 16];
     if !matches!(
-        tokio::time::timeout(timeout, recv.read_exact(&mut id_buf)).await,
+        tokio::time::timeout(engine.inbound_timeout(), recv.read_exact(&mut id_buf)).await,
         Ok(Ok(()))
     ) {
         let _ = recv.stop(0u32.into());
@@ -260,12 +259,13 @@ pub(crate) async fn run_incoming_stream(engine_weak: Weak<FileEngine>, mut recv:
         }
         AttachedKind::Tree { tree, paused } => {
             let eng_prog = Arc::downgrade(&engine);
+            let eng_timeout = Arc::clone(&engine);
             let outcome = run_tree_incoming_stream(
                 Arc::clone(&engine.transport),
                 id,
                 tree,
                 recv,
-                timeout,
+                move || eng_timeout.inbound_timeout(),
                 paused,
                 move |new_done| {
                     if let Some(eng) = eng_prog.upgrade() {
@@ -323,7 +323,7 @@ pub(crate) async fn run_incoming_stream(engine_weak: Weak<FileEngine>, mut recv:
             mut paused,
             ultra_fast,
         } => {
-            run_single_file_stream(engine, id, recv, timeout, &mut paused, ultra_fast).await;
+            run_single_file_stream(engine, id, recv, &mut paused, ultra_fast).await;
         }
     }
 }
@@ -332,14 +332,19 @@ async fn run_single_file_stream(
     engine: Arc<FileEngine>,
     id: TransferId,
     mut recv: RecvStream,
-    timeout: std::time::Duration,
     paused: &mut watch::Receiver<bool>,
     ultra_fast: bool,
 ) {
     let mut header = [0u8; FILE_CHUNK_HEADER_LEN];
     let mut data = vec![0u8; FILE_CHUNK_MAX_LEN as usize];
     loop {
-        let clean_end = match read_exact_pause_aware(&mut recv, &mut header, timeout, paused).await
+        let clean_end = match read_exact_pause_aware(
+            &mut recv,
+            &mut header,
+            || engine.inbound_timeout(),
+            paused,
+        )
+        .await
         {
             Ok(()) => false,
             Err(ReadExactError::FinishedEarly(_)) => true,
@@ -371,9 +376,14 @@ async fn run_single_file_stream(
         if len == 0 {
             continue;
         }
-        if read_exact_pause_aware(&mut recv, &mut data[..len as usize], timeout, paused)
-            .await
-            .is_err()
+        if read_exact_pause_aware(
+            &mut recv,
+            &mut data[..len as usize],
+            || engine.inbound_timeout(),
+            paused,
+        )
+        .await
+        .is_err()
         {
             let _ = recv.stop(0u32.into());
             engine.send_now(ControlMessage::FileError {

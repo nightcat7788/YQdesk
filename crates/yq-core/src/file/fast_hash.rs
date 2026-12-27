@@ -249,13 +249,14 @@ pub fn plan_ultra_transfer(path: &Path, id: TransferId) -> io::Result<OfferMeta>
     })
 }
 
-/// Cancellation-safe `read_exact` that suspends its `timeout` whenever
+/// Cancellation-safe `read_exact` that suspends its active timeout whenever
 /// `*paused` is `true` so a paused transfer never trips
-/// `INBOUND_CHUNK_READ_TIMEOUT`.
+/// `INBOUND_CHUNK_READ_TIMEOUT`. Evaluates `timeout_fn()` dynamically every
+/// time an unpaused read window starts (including right after resuming).
 pub(crate) async fn read_exact_pause_aware(
     recv: &mut RecvStream,
     buf: &mut [u8],
-    timeout: Duration,
+    timeout_fn: impl Fn() -> Duration,
     paused: &mut watch::Receiver<bool>,
 ) -> Result<(), ReadExactError> {
     let read_fut = recv.read_exact(buf);
@@ -271,7 +272,7 @@ pub(crate) async fn read_exact_pause_aware(
                 }
             }
         } else {
-            let sleep = tokio::time::sleep(timeout);
+            let sleep = tokio::time::sleep(timeout_fn());
             tokio::pin!(sleep);
             tokio::select! {
                 res = &mut read_fut => return res,
