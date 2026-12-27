@@ -80,6 +80,7 @@ fn to_wide_nul(s: &str) -> Vec<u16> {
 struct AgentChild {
     process: windows::Win32::Foundation::HANDLE,
     stop_event: windows::Win32::Foundation::HANDLE,
+    _job: Option<yq_platform_windows::job_object::KillOnCloseJob>,
     pid: u32,
     session_id: u32,
 }
@@ -258,6 +259,21 @@ fn spawn_agent_in_session(
     unsafe {
         let _ = CloseHandle(proc_info.hThread);
     }
+    let job = match yq_platform_windows::job_object::KillOnCloseJob::new() {
+        Ok(j) => {
+            // SAFETY: `proc_info.hProcess` is a live process handle we own.
+            if let Err(err) = unsafe { j.assign_raw_process_handle(proc_info.hProcess.0) } {
+                tracing::warn!(pid = proc_info.dwProcessId, error = %err, "绑定 --agent 至 Job Object 失败");
+                None
+            } else {
+                Some(j)
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "创建 --agent Job Object 失败");
+            None
+        }
+    };
     tracing::info!(
         pid = proc_info.dwProcessId,
         session_id,
@@ -266,6 +282,7 @@ fn spawn_agent_in_session(
     Ok(AgentChild {
         process: proc_info.hProcess,
         stop_event,
+        _job: job,
         pid: proc_info.dwProcessId,
         session_id,
     })

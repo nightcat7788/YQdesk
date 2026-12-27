@@ -306,9 +306,11 @@ fn apply_wol_bindings_to_devices(
 
 /// Losslessly merges directory/account devices (carrying optional 64-hex
 /// `public_key`) with discovered LAN devices:
-/// - Matches by `public_key == endpoint_id` (case-insensitive) or non-empty
-///   normalized `short_id`, upgrading the directory row in-place (`is_lan = true`,
-///   `online = true`, `lan_addr`, `lan_target`).
+/// - When a directory row carries a non-empty `public_key`, ONLY matches
+///   `public_key == lan.endpoint_id` (case-insensitive) — NEVER falls back to
+///   self-reported `short_id` (prevents LAN beacon spoofing).
+/// - Only when a directory row has an empty `public_key` may it match by
+///   normalized `short_id`.
 /// - Appends non-matching LAN peers as pure-LAN online devices (`id = lan:<id_b64>`).
 pub(crate) fn merge_directory_and_lan_devices(
     directory_base: &[(DeviceSnapshot, String)],
@@ -332,8 +334,12 @@ pub(crate) fn merge_directory_and_lan_devices(
     for lan in lan_devices {
         let lan_sid_norm = normalize_short_id(&lan.short_id);
         let matched = rows.iter_mut().find(|(dev, pk)| {
-            (!pk.is_empty() && pk.eq_ignore_ascii_case(&lan.endpoint_id))
-                || (!lan_sid_norm.is_empty() && normalize_short_id(&dev.id) == lan_sid_norm)
+            let pk_trimmed = pk.trim();
+            if !pk_trimmed.is_empty() {
+                pk_trimmed.eq_ignore_ascii_case(&lan.endpoint_id)
+            } else {
+                !lan_sid_norm.is_empty() && normalize_short_id(&dev.id) == lan_sid_norm
+            }
         });
         if let Some((dev, _)) = matched {
             dev.is_lan = true;
@@ -1257,6 +1263,58 @@ mod tests {
         assert!(!reverted_a.online);
         assert!(reverted_a.lan_addr.is_empty());
         assert!(reverted_a.lan_target.is_empty());
+    }
+
+    #[test]
+    fn lan_beacon_spoofed_short_id_cannot_hijack_directory_row_with_public_key() {
+        let victim_pk = SecretKey::generate().public().to_string();
+        let attacker_id = SecretKey::generate().public();
+        let attacker_pk = attacker_id.to_string();
+        let attacker_lan_id = format!("lan:{}", discovery::txt_id(&attacker_id));
+
+        let dir_rows = vec![(
+            DeviceSnapshot {
+                id: "222222222".into(),
+                name: "VictimOfficePC".into(),
+                alias: String::new(),
+                hostname: String::new(),
+                platform: "windows".into(),
+                online: false,
+                controlled: false,
+                is_self: false,
+                account_bound: true,
+                last_seen_unix_ms: 0,
+                mac: String::new(),
+                broadcast: String::new(),
+                is_lan: false,
+                lan_addr: String::new(),
+                lan_target: String::new(),
+                tags: Vec::new(),
+                health_summary: String::new(),
+                gnb_ip: String::new(),
+            },
+            victim_pk,
+        )];
+        let spoofed_lan = vec![LanDeviceSnapshot {
+            id: attacker_lan_id.clone(),
+            endpoint_id: attacker_pk,
+            short_id: "222222222".into(),
+            name: "Spoofer".into(),
+            platform: "windows".into(),
+            lan_addr: "192.168.1.99:48700".into(),
+            ip: "192.168.1.99".into(),
+            account_bound: false,
+            last_seen_unix_ms: 1_000,
+            gnb_ip: String::new(),
+        }];
+
+        let merged = merge_directory_and_lan_devices(&dir_rows, &spoofed_lan, None);
+        assert_eq!(merged.len(), 2, "spoofer must NOT merge into victim row");
+        let victim = merged.iter().find(|d| d.id == "222222222").unwrap();
+        assert!(!victim.is_lan);
+        assert!(!victim.online);
+        assert!(victim.lan_target.is_empty());
+        assert!(merged.iter().any(|d| d.id == attacker_lan_id && d.is_lan));
     }
 
     #[tokio::test]

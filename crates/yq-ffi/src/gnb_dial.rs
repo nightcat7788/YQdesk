@@ -50,6 +50,7 @@ pub(crate) async fn resolve_gnb_direct_endpoint_addr(
     lan_cache: &LanDiscoveryCache,
     short_id: &str,
     directory_addr: &EndpointAddr,
+    local_id: Option<&EndpointId>,
 ) -> Option<EndpointAddr> {
     let peer_ips: HashSet<Ipv4Addr> = active_gnb_peer_ips(state).into_iter().collect();
     if peer_ips.is_empty() {
@@ -82,7 +83,7 @@ pub(crate) async fn resolve_gnb_direct_endpoint_addr(
         && peer_ips.contains(&v4)
     {
         let probed =
-            probe_unicast_addrs_filtered(&[v4], BEACON_PORT, GNB_ON_DEMAND_PROBE_WINDOW, None)
+            probe_unicast_addrs_filtered(&[v4], BEACON_PORT, GNB_ON_DEMAND_PROBE_WINDOW, local_id)
                 .await;
         for dev in &probed {
             if dev.id_b64 == id_b64 {
@@ -94,7 +95,7 @@ pub(crate) async fn resolve_gnb_direct_endpoint_addr(
             }
         }
         if !probed.is_empty() {
-            lan_cache.upsert_batch(probed, None, Instant::now(), unix_ms_now());
+            lan_cache.upsert_batch(probed, local_id, Instant::now(), unix_ms_now());
         }
     }
 

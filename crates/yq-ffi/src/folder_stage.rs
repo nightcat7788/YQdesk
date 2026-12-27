@@ -23,10 +23,13 @@ use yq_core::file::{
     Direction, FileEngine, FileError, FileTransport, TransferState, TransferView,
     bundle_file_name_for_name, is_real_directory, is_symlink_or_reparse, scan_directory_stats,
 };
+use yq_core::platform::{Clipboard, ClipboardContent, ClipboardImage, PlatformError};
 use yq_core::protocol::{
     CLIPBOARD_FILES_MAX_ITEMS, CLIPBOARD_MAX_LEN, ClipboardFileItem, ClipboardFsEntry,
     ClipboardMessage, ControlMessage, TransferId, encode_clipboard,
 };
+
+use crate::service_ipc::{ServiceAgentContext, ensure_not_reparse_point};
 #[cfg(windows)]
 use yq_core::protocol::{
     FEATURE_FOLDER_TRANSFER, FEATURE_RICH_CLIPBOARD, FEATURE_VIRTUAL_CLIPBOARD,
@@ -309,20 +312,141 @@ impl ControlledStageTracker {
     }
 }
 
+/// Filters clipboard file/folder paths under `SYSTEM` service mode:
+/// - Rejects everything when on `Winlogon` / lock screen via
+///   [`ServiceAgentContext::ensure_unlocked_user_desktop`].
+/// - Drops any NTFS reparse point / symlink or path touching
+///   `%ProgramData%\YQdesk\{private,gnb}` (or an ancestor pull containing them).
+pub fn filter_service_clipboard_paths(
+    paths: Vec<PathBuf>,
+    service_ctx: Option<&ServiceAgentContext>,
+) -> Result<Vec<PathBuf>, String> {
+    let Some(svc) = service_ctx else {
+        return Ok(paths);
+    };
+    let profile_dir = svc.ensure_unlocked_user_desktop()?;
+    let mut allowed = Vec::with_capacity(paths.len());
+    for p in paths {
+        if ensure_not_reparse_point(&p).is_err() {
+            continue;
+        }
+        let raw = p.to_string_lossy();
+        if svc
+            .check_file_path_allowed(&raw, &profile_dir, true)
+            .is_err()
+        {
+            continue;
+        }
+        allowed.push(p);
+    }
+    Ok(allowed)
+}
+
+/// [`Clipboard`] decorator for Windows `SYSTEM` service `--agent` mode:
+/// gates every read/write on [`ServiceAgentContext::ensure_unlocked_user_desktop`]
+/// and filters `CF_HDROP` path lists against `check_file_path_allowed` and
+/// reparse-point checks.
+pub struct ServiceGatedClipboard {
+    inner: Box<dyn Clipboard>,
+    service_ctx: ServiceAgentContext,
+}
+
+impl ServiceGatedClipboard {
+    pub fn new(inner: Box<dyn Clipboard>, service_ctx: ServiceAgentContext) -> Self {
+        Self { inner, service_ctx }
+    }
+}
+
+impl Clipboard for ServiceGatedClipboard {
+    fn sequence(&self) -> Result<u64, PlatformError> {
+        self.inner.sequence()
+    }
+
+    fn text(&self) -> Result<Option<String>, PlatformError> {
+        if self.service_ctx.ensure_unlocked_user_desktop().is_err() {
+            return Ok(None);
+        }
+        self.inner.text()
+    }
+
+    fn set_text(&self, text: &str) -> Result<(), PlatformError> {
+        self.service_ctx
+            .ensure_unlocked_user_desktop()
+            .map_err(PlatformError::Other)?;
+        self.inner.set_text(text)
+    }
+
+    fn read_content(&self) -> Result<Option<ClipboardContent>, PlatformError> {
+        if self.service_ctx.ensure_unlocked_user_desktop().is_err() {
+            return Ok(None);
+        }
+        match self.inner.read_content()? {
+            Some(ClipboardContent::Files(paths)) => {
+                let Ok(filtered) = filter_service_clipboard_paths(paths, Some(&self.service_ctx))
+                else {
+                    return Ok(None);
+                };
+                if filtered.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(ClipboardContent::Files(filtered)))
+                }
+            }
+            other => Ok(other),
+        }
+    }
+
+    fn set_image(&self, image: &ClipboardImage) -> Result<(), PlatformError> {
+        self.service_ctx
+            .ensure_unlocked_user_desktop()
+            .map_err(PlatformError::Other)?;
+        self.inner.set_image(image)
+    }
+
+    fn set_files(&self, paths: &[PathBuf]) -> Result<(), PlatformError> {
+        let profile_dir = self
+            .service_ctx
+            .ensure_unlocked_user_desktop()
+            .map_err(PlatformError::Other)?;
+        for p in paths {
+            ensure_not_reparse_point(p).map_err(PlatformError::Other)?;
+            self.service_ctx
+                .check_file_path_allowed(&p.to_string_lossy(), &profile_dir, false)
+                .map_err(PlatformError::Other)?;
+        }
+        self.inner.set_files(paths)
+    }
+
+    fn image_fingerprint(&self, image: &ClipboardImage) -> [u8; 32] {
+        self.inner.image_fingerprint(image)
+    }
+}
+
 pub struct ControlledClipboardStageCoordinator {
     transport: Arc<dyn FileTransport>,
     local_write_tx: mpsc::Sender<ClipboardLocalWrite>,
+    service_ctx: Option<ServiceAgentContext>,
     tracker: Mutex<ControlledStageTracker>,
 }
 
 impl ControlledClipboardStageCoordinator {
+    #[cfg(test)]
     pub fn new(
         transport: Arc<dyn FileTransport>,
         local_write_tx: mpsc::Sender<ClipboardLocalWrite>,
     ) -> Arc<Self> {
+        Self::new_with_service(transport, local_write_tx, None)
+    }
+
+    pub fn new_with_service(
+        transport: Arc<dyn FileTransport>,
+        local_write_tx: mpsc::Sender<ClipboardLocalWrite>,
+        service_ctx: Option<ServiceAgentContext>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             transport,
             local_write_tx,
+            service_ctx,
             tracker: Mutex::new(ControlledStageTracker::new()),
         })
     }
@@ -355,6 +479,27 @@ impl ControlledClipboardStageCoordinator {
         let (batch_id, ok, message) = match outcome {
             StageOutcome::Pending => return,
             StageOutcome::Ready { batch_id, paths } => {
+                if let Some(ref svc) = self.service_ctx {
+                    let gate = (|| -> Result<(), String> {
+                        let profile_dir = svc.ensure_unlocked_user_desktop()?;
+                        for p in &paths {
+                            ensure_not_reparse_point(p)?;
+                            svc.check_file_path_allowed(&p.to_string_lossy(), &profile_dir, false)?;
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = gate {
+                        let _ = self
+                            .transport
+                            .send_control(ControlMessage::ClipboardFilesMounted {
+                                batch_id,
+                                ok: false,
+                                message: err,
+                            })
+                            .await;
+                        return;
+                    }
+                }
                 match mount_files_via_loop(&self.local_write_tx, paths).await {
                     Ok(()) => (batch_id, true, String::new()),
                     Err(err) => (batch_id, false, err),
@@ -431,7 +576,7 @@ pub fn spawn_controlled_rich_clipboard_windows_with_service(
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
 
     let (vhost, _vhost_pump) = crate::clipboard_stream_host::VirtualClipboardHost::new_controlled(
-        service_ctx,
+        service_ctx.clone(),
         out_tx.clone(),
         Some(lw_tx.clone()),
         sync_rx.clone(),
@@ -446,8 +591,17 @@ pub fn spawn_controlled_rich_clipboard_windows_with_service(
     let out_tx_files = out_tx.clone();
     let peer_session = Arc::clone(&session);
     let peer_file_sess = Arc::clone(&session);
+    let legacy_svc_ctx = service_ctx.clone();
+    let stage_svc_ctx = service_ctx.clone();
+    let clipboard_backend: Box<dyn Clipboard> = match service_ctx {
+        Some(svc) => Box::new(ServiceGatedClipboard::new(
+            Box::new(WinClipboard::new()),
+            svc,
+        )),
+        None => Box::new(WinClipboard::new()),
+    };
     tokio::spawn(run_rich_clipboard_sync(
-        Box::new(WinClipboard::new()),
+        clipboard_backend,
         RichClipboardEndpoints {
             outgoing: out_tx,
             incoming: in_rx,
@@ -466,6 +620,10 @@ pub fn spawn_controlled_rich_clipboard_windows_with_service(
                     vhost.on_local_files_copied(paths);
                     continue;
                 }
+                let paths = match filter_service_clipboard_paths(paths, legacy_svc_ctx.as_ref()) {
+                    Ok(p) if !p.is_empty() => p,
+                    _ => continue,
+                };
                 let msg = if peer.has(FEATURE_FOLDER_TRANSFER) {
                     let scanned =
                         tokio::task::spawn_blocking(move || collect_clipboard_entries(&paths))
@@ -506,9 +664,10 @@ pub fn spawn_controlled_rich_clipboard_windows_with_service(
         }
     });
 
-    let stage_coord = ControlledClipboardStageCoordinator::new(
+    let stage_coord = ControlledClipboardStageCoordinator::new_with_service(
         Arc::new(Arc::clone(&session)) as Arc<dyn FileTransport>,
         lw_tx,
+        stage_svc_ctx,
     );
     (wire_in_tx, stage_coord)
 }
@@ -698,5 +857,57 @@ mod tests {
             b"dataset bytes"
         );
         assert_eq!(h.controller_clip.files(), Some(vec![landed_dir]));
+    }
+
+    #[test]
+    fn service_gated_clipboard_blocks_lock_screen_private_gnb_and_reparse_points() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc_root = tmp.path().join("YQdesk");
+        let priv_dir = svc_root.join("private");
+        let gnb_dir = svc_root.join("gnb");
+        let user_home = tmp.path().join("Users").join("Alice");
+        std::fs::create_dir_all(&priv_dir).unwrap();
+        std::fs::create_dir_all(&gnb_dir).unwrap();
+        std::fs::create_dir_all(&user_home).unwrap();
+        let ok_file = user_home.join("doc.txt");
+        std::fs::write(&ok_file, b"ok").unwrap();
+        let secret_file = priv_dir.join("node.key");
+        std::fs::write(&secret_file, b"secret").unwrap();
+        let gnb_file = gnb_dir.join("gnb.map");
+        std::fs::write(&gnb_file, b"gnb-key").unwrap();
+
+        // 1. Locked desktop -> refuses all paths and hides clipboard content.
+        let locked_ctx = ServiceAgentContext::with_fake_probe(priv_dir.clone(), || {
+            Err(crate::service_ipc::SERVICE_LOCKED_REFUSAL_MSG.to_owned())
+        });
+        assert!(filter_service_clipboard_paths(vec![ok_file.clone()], Some(&locked_ctx)).is_err());
+
+        // 2. Unlocked desktop -> keeps normal user file, drops private/gnb/parent-root/junctions.
+        let unlocked_home = user_home.clone();
+        let unlocked_ctx =
+            ServiceAgentContext::with_fake_probe(priv_dir, move || Ok(unlocked_home.clone()));
+
+        let mut candidates = vec![ok_file.clone(), secret_file, gnb_file, svc_root];
+        #[cfg(windows)]
+        let junc = {
+            let j = user_home.join("junc_dir");
+            let out = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&j)
+                .arg(&user_home)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            candidates.push(j.clone());
+            j
+        };
+
+        let filtered = filter_service_clipboard_paths(candidates, Some(&unlocked_ctx)).unwrap();
+        assert_eq!(filtered, vec![ok_file]);
+
+        #[cfg(windows)]
+        {
+            let _ = std::fs::remove_dir(junc);
+        }
     }
 }

@@ -307,7 +307,7 @@ pub async fn download_and_extract_vdd_driver_async(
     let client = reqwest::Client::builder()
         .connect_timeout(spec.connect_timeout)
         .timeout(spec.total_timeout)
-        .user_agent("YQdesk-VDD-Installer/4.2")
+        .user_agent(concat!("YQdesk-VDD-Installer/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| format!("初始化 HTTPS 下载客户端失败：{e}"))?;
 

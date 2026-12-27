@@ -22,6 +22,19 @@ use yq_ffi::{
     write_owner_control, write_service_gnb_status, write_service_status,
 };
 
+/// Protected SDDL for `%ProgramData%\YQdesk` root directory:
+/// Owner = Built-in `Administrators` (`BA`), `SYSTEM` (`SY`) and `BA` Full
+/// Control, `Users` (`BU`) Read & Execute only (`0x1200a9`), blocking standard
+/// users from creating child files/directories (eliminates `>512` DoS).
+pub const PROGRAM_DATA_ROOT_SDDL: &str =
+    "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+
+/// Protected SDDL for `%ProgramFiles%\YQdesk` service binary staging directory:
+/// Owner = Built-in `Administrators` (`BA`), only `SYSTEM` (`SY`) and `BA`
+/// may write/modify binaries; `Users` (`BU`) have Read & Execute (`0x1200a9`).
+pub const PROGRAM_FILES_BIN_SDDL: &str =
+    "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+
 /// Only `SYSTEM` (`SY`) and built-in `Administrators` (`BA`), protected with
 /// object/container inheritance (`OICI`) and no inherited ACEs (`D:P`).
 pub const PRIVATE_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
@@ -143,8 +156,75 @@ pub fn current_user_sid_string() -> Result<String, String> {
     Err("仅支持 Windows 平台".to_owned())
 }
 
+/// Prepends or updates the explicit SDDL owner (`O:BA` or `O:SY`) on `sddl`.
+pub fn with_protected_owner_sddl(sddl: &str, owner_code: &str) -> String {
+    if let Some(rest) = sddl
+        .strip_prefix("O:BA")
+        .or_else(|| sddl.strip_prefix("O:SY"))
+    {
+        format!("O:{owner_code}{rest}")
+    } else if sddl.starts_with("O:") {
+        sddl.to_owned()
+    } else {
+        format!("O:{owner_code}{sddl}")
+    }
+}
+
+/// Chooses `"SY"` when running as `LocalSystem` (`S-1-5-18`), otherwise `"BA"`
+/// (built-in `Administrators`).
+pub fn preferred_service_owner_code() -> &'static str {
+    match current_user_sid_string() {
+        Ok(sid) if sid == "S-1-5-18" => "SY",
+        _ => "BA",
+    }
+}
+
+#[cfg(windows)]
+fn enable_process_privilege(privilege_name: &str) {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+    use windows::Win32::Security::{
+        AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::core::PCWSTR;
+
+    let mut token = HANDLE::default();
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+    }
+    .is_err()
+    {
+        return;
+    }
+
+    let priv_wide = to_wide_nul(privilege_name);
+    let mut luid = LUID::default();
+    if unsafe { LookupPrivilegeValueW(PCWSTR::null(), PCWSTR(priv_wide.as_ptr()), &mut luid) }
+        .is_ok()
+    {
+        let tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        let _ = unsafe { AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None) };
+    }
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+}
+
 /// Parses `sddl` via `ConvertStringSecurityDescriptorToSecurityDescriptorW` and
-/// applies its protected DACL onto `path` via `SetNamedSecurityInfoW`.
+/// applies its protected DACL (plus explicit `O:` NTFS Owner when present in
+/// `sddl`, after enabling `SeTakeOwnershipPrivilege`/`SeRestorePrivilege`) onto
+/// `path` via `SetNamedSecurityInfoW`.
 #[cfg(windows)]
 pub fn apply_sddl_to_path(path: &Path, sddl: &str) -> Result<(), String> {
     use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
@@ -153,8 +233,9 @@ pub fn apply_sddl_to_path(path: &Path, sddl: &str) -> Result<(), String> {
         SetNamedSecurityInfoW,
     };
     use windows::Win32::Security::{
-        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID,
     };
     use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -191,16 +272,34 @@ pub fn apply_sddl_to_path(path: &Path, sddl: &str) -> Result<(), String> {
         return Err(format!("SDDL `{sddl}` 未包含有效 DACL"));
     }
 
+    let mut owner_sid = PSID::default();
+    let mut owner_defaulted = BOOL(0);
+    let has_owner = unsafe {
+        GetSecurityDescriptorOwner(sd, &mut owner_sid, &mut owner_defaulted).is_ok()
+            && !owner_sid.is_invalid()
+            && !owner_sid.0.is_null()
+    };
+
+    let mut sec_info = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+    let owner_opt = if has_owner {
+        enable_process_privilege("SeTakeOwnershipPrivilege");
+        enable_process_privilege("SeRestorePrivilege");
+        sec_info |= OWNER_SECURITY_INFORMATION;
+        Some(owner_sid)
+    } else {
+        None
+    };
+
     let path_str = path.to_string_lossy();
     let mut path_wide = to_wide_nul(&path_str);
-    // SAFETY: `path_wide` is mutable NUL-terminated UTF-16 and `dacl_ptr` lives
-    // inside `sd` until `LocalFree` below.
+    // SAFETY: `path_wide` is mutable NUL-terminated UTF-16; `dacl_ptr` and
+    // optional `owner_sid` live inside `sd` until `LocalFree` below.
     let status = unsafe {
         SetNamedSecurityInfoW(
             PWSTR(path_wide.as_mut_ptr()),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            None,
+            sec_info,
+            owner_opt,
             None,
             Some(dacl_ptr),
             None,
@@ -212,7 +311,7 @@ pub fn apply_sddl_to_path(path: &Path, sddl: &str) -> Result<(), String> {
 
     if status != ERROR_SUCCESS {
         return Err(format!(
-            "为 {} 应用 DACL 失败（错误码 {}）",
+            "为 {} 应用 DACL/Owner 失败（错误码 {}）",
             path.display(),
             status.0
         ));
@@ -239,24 +338,31 @@ pub fn setup_program_data_layout(
         }
         _ => current_user_sid_string()?,
     };
-    let code_sddl = owner_code_sddl(&owner_sid)?;
-    let control_sddl = owner_control_sddl(&owner_sid)?;
+    let owner_code = preferred_service_owner_code();
+    let root_sddl = with_protected_owner_sddl(PROGRAM_DATA_ROOT_SDDL, owner_code);
+    let private_sddl = with_protected_owner_sddl(PRIVATE_DIR_SDDL, owner_code);
+    let status_sddl = with_protected_owner_sddl(STATUS_FILE_SDDL, owner_code);
+    let code_sddl = with_protected_owner_sddl(&owner_code_sddl(&owner_sid)?, owner_code);
+    let control_sddl = with_protected_owner_sddl(&owner_control_sddl(&owner_sid)?, owner_code);
 
     // Reject pre-planted NTFS junctions / symlinks on `root` or any existing child
     // BEFORE creating directories or invoking `SetNamedSecurityInfoW`.
     ensure_tree_no_reparse_points(root)?;
+    std::fs::create_dir_all(root).map_err(|e| format!("无法创建 {}：{e}", root.display()))?;
+    ensure_tree_no_reparse_points(root)?;
+    apply_sddl_to_path(root, &root_sddl)?;
 
     let private_dir = service_private_dir(root);
     std::fs::create_dir_all(&private_dir)
         .map_err(|e| format!("无法创建 {}：{e}", private_dir.display()))?;
     ensure_tree_no_reparse_points(root)?;
-    apply_sddl_to_path(&private_dir, PRIVATE_DIR_SDDL)?;
+    apply_sddl_to_path(&private_dir, &private_sddl)?;
 
     let gnb_dir = service_gnb_dir(root);
     std::fs::create_dir_all(&gnb_dir)
         .map_err(|e| format!("无法创建 {}：{e}", gnb_dir.display()))?;
     ensure_tree_no_reparse_points(root)?;
-    apply_sddl_to_path(&gnb_dir, PRIVATE_DIR_SDDL)?;
+    apply_sddl_to_path(&gnb_dir, &private_sddl)?;
 
     let status_file = service_status_path(root);
     ensure_not_reparse_point(&status_file)?;
@@ -264,7 +370,7 @@ pub fn setup_program_data_layout(
         write_service_status(root, &ServiceStatusFile::default())?;
     }
     ensure_not_reparse_point(&status_file)?;
-    apply_sddl_to_path(&status_file, STATUS_FILE_SDDL)?;
+    apply_sddl_to_path(&status_file, &status_sddl)?;
 
     let gnb_status_file = service_gnb_status_path(root);
     ensure_not_reparse_point(&gnb_status_file)?;
@@ -272,7 +378,7 @@ pub fn setup_program_data_layout(
         write_service_gnb_status(root, &ServiceGnbStatus::default())?;
     }
     ensure_not_reparse_point(&gnb_status_file)?;
-    apply_sddl_to_path(&gnb_status_file, STATUS_FILE_SDDL)?;
+    apply_sddl_to_path(&gnb_status_file, &status_sddl)?;
 
     let owner_file = owner_code_path(root);
     ensure_not_reparse_point(&owner_file)?;
@@ -369,6 +475,54 @@ mod tests {
         assert!(owner_code_sddl("invalid").is_err());
         assert!(owner_control_sddl("S-1-5-21;inject").is_err());
         assert!(owner_code_sddl("").is_err());
+
+        assert!(PROGRAM_DATA_ROOT_SDDL.starts_with("O:BAD:P"));
+        assert!(PROGRAM_DATA_ROOT_SDDL.contains("0x1200a9;;;BU"));
+        assert!(PROGRAM_FILES_BIN_SDDL.starts_with("O:BAD:P"));
+        assert_eq!(
+            with_protected_owner_sddl(PRIVATE_DIR_SDDL, "BA"),
+            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        );
+        assert_eq!(
+            with_protected_owner_sddl(PROGRAM_DATA_ROOT_SDDL, "SY"),
+            "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn root_sddl_and_owner_sddl_parse_with_win32_sddl_parser() {
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+        use windows::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows::Win32::Security::{GetSecurityDescriptorOwner, PSECURITY_DESCRIPTOR, PSID};
+        use windows::core::{BOOL, PCWSTR};
+
+        for sddl in [
+            PROGRAM_DATA_ROOT_SDDL,
+            PROGRAM_FILES_BIN_SDDL,
+            &with_protected_owner_sddl(PRIVATE_DIR_SDDL, "SY"),
+        ] {
+            let wide = to_wide_nul(sddl);
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    PCWSTR(wide.as_ptr()),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    None,
+                )
+            }
+            .unwrap_or_else(|e| panic!("SDDL `{sddl}` must parse cleanly: {e}"));
+            let mut owner = PSID::default();
+            let mut defaulted = BOOL(0);
+            unsafe { GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted) }.unwrap();
+            assert!(!owner.is_invalid() && !owner.0.is_null());
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(sd.0)));
+            }
+        }
     }
 
     #[cfg(windows)]

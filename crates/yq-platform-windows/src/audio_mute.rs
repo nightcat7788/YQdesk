@@ -20,6 +20,9 @@ use crate::audio_capture::wasapi_error;
 /// an abnormal exit / crash can restore the user's pre-session speaker state on
 /// the next `yq_ffi_init`.
 pub const MUTE_RECOVERY_FILENAME: &str = "mute_recovery.json";
+/// Maximum consecutive failed startup self-healing attempts before retiring a
+/// permanently unrecoverable `mute_recovery.json`.
+pub const MUTE_RECOVERY_MAX_ATTEMPTS: u32 = 5;
 
 /// Independent reasons capable of holding the controlled machine's speakers muted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -40,37 +43,59 @@ impl MuteReason {
 }
 
 /// On-disk JSON payload persisted in `<data_dir>/mute_recovery.json`
-/// (`{"originalMuted": false}` / `{"originalMuted": true}`).
+/// (`{"originalMuted": false}` / `{"originalMuted": true}` with optional
+/// `"failedAttempts": N`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MuteRecoveryRecord {
     pub original_muted: bool,
+    pub failed_attempts: u32,
 }
 
 impl MuteRecoveryRecord {
     pub fn to_json_bytes(self) -> Vec<u8> {
-        if self.original_muted {
-            br#"{"originalMuted":true}"#.to_vec()
+        if self.failed_attempts == 0 {
+            if self.original_muted {
+                br#"{"originalMuted":true}"#.to_vec()
+            } else {
+                br#"{"originalMuted":false}"#.to_vec()
+            }
         } else {
-            br#"{"originalMuted":false}"#.to_vec()
+            format!(
+                r#"{{"originalMuted":{},"failedAttempts":{}}}"#,
+                self.original_muted, self.failed_attempts
+            )
+            .into_bytes()
         }
     }
 
     pub fn from_json_str(raw: &str) -> Option<Self> {
         let inner = raw.trim().strip_prefix('{')?.strip_suffix('}')?.trim();
-        let inner = inner.strip_suffix(',').unwrap_or(inner).trim();
-        let (key, val) = inner.split_once(':')?;
-        if key.trim() != r#""originalMuted""# {
-            return None;
+        let mut original_muted: Option<bool> = None;
+        let mut failed_attempts: u32 = 0;
+        for part in inner.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (key, val) = trimmed.split_once(':')?;
+            match key.trim() {
+                r#""originalMuted""# => {
+                    original_muted = match val.trim() {
+                        "true" => Some(true),
+                        "false" => Some(false),
+                        _ => return None,
+                    };
+                }
+                r#""failedAttempts""# => {
+                    failed_attempts = val.trim().parse::<u32>().ok()?;
+                }
+                _ => return None,
+            }
         }
-        match val.trim() {
-            "true" => Some(Self {
-                original_muted: true,
-            }),
-            "false" => Some(Self {
-                original_muted: false,
-            }),
-            _ => None,
-        }
+        Some(Self {
+            original_muted: original_muted?,
+            failed_attempts,
+        })
     }
 }
 
@@ -183,10 +208,10 @@ fn recovery_file_path(data_dir: &Path) -> PathBuf {
     data_dir.join(MUTE_RECOVERY_FILENAME)
 }
 
-fn write_recovery_file(data_dir: &Path, original_muted: bool) -> Result<(), PlatformError> {
+fn write_recovery_record(data_dir: &Path, record: MuteRecoveryRecord) -> Result<(), PlatformError> {
     std::fs::create_dir_all(data_dir)
         .map_err(|e| PlatformError::Other(format!("create mute recovery dir: {e}")))?;
-    let payload = MuteRecoveryRecord { original_muted }.to_json_bytes();
+    let payload = record.to_json_bytes();
     let final_path = recovery_file_path(data_dir);
     let tmp_path = data_dir.join("mute_recovery.json.tmp");
 
@@ -211,6 +236,16 @@ fn write_recovery_file(data_dir: &Path, original_muted: bool) -> Result<(), Plat
         }
     }
     Ok(())
+}
+
+fn write_recovery_file(data_dir: &Path, original_muted: bool) -> Result<(), PlatformError> {
+    write_recovery_record(
+        data_dir,
+        MuteRecoveryRecord {
+            original_muted,
+            failed_attempts: 0,
+        },
+    )
 }
 
 fn remove_recovery_file(data_dir: &Path) {
@@ -334,7 +369,9 @@ impl SpeakerMuteCoordinator {
             } else {
                 Ok(())
             };
-            remove_recovery_file(&self.data_dir);
+            if res.is_ok() {
+                remove_recovery_file(&self.data_dir);
+            }
             res
         }
     }
@@ -350,13 +387,20 @@ impl SpeakerMuteCoordinator {
         let should_restore = guard.restore_on_end;
         guard.restore_on_end = true;
         if had_active {
+            let mut restore_ok = true;
             if should_restore
                 && let Some(orig_val) = orig
                 && let Err(err) = guard.set_muted_with_retry(&self.factory, orig_val)
             {
-                tracing::warn!(error = %err, "会话结束恢复被控端扬声器音量状态失败");
+                restore_ok = false;
+                tracing::warn!(
+                    error = %err,
+                    "会话结束恢复被控端扬声器音量状态失败，保留 mute_recovery.json 待下次启动自愈"
+                );
             }
-            remove_recovery_file(&self.data_dir);
+            if restore_ok {
+                remove_recovery_file(&self.data_dir);
+            }
         }
     }
 }
@@ -409,28 +453,45 @@ where
         .ok()
         .and_then(|raw| MuteRecoveryRecord::from_json_str(&raw))
     {
-        Some(record) => match open_device() {
-            Ok(mut dev) => match dev.set_muted(record.original_muted) {
+        Some(mut record) => {
+            let outcome = open_device().and_then(|mut dev| dev.set_muted(record.original_muted));
+            match outcome {
                 Ok(()) => {
                     tracing::info!(
                         original_muted = record.original_muted,
                         "检测到残留 mute_recovery.json，已自愈恢复扬声器静音状态"
                     );
+                    remove_recovery_file(data_dir);
+                    true
                 }
                 Err(err) => {
-                    tracing::warn!(error = %err, "执行 mute_recovery.json 扬声器静音自愈失败");
+                    record.failed_attempts = record.failed_attempts.saturating_add(1);
+                    if record.failed_attempts >= MUTE_RECOVERY_MAX_ATTEMPTS {
+                        tracing::warn!(
+                            error = %err,
+                            attempts = record.failed_attempts,
+                            "执行 mute_recovery.json 扬声器静音自愈超过重试上限，已清理残留文件"
+                        );
+                        remove_recovery_file(data_dir);
+                        true
+                    } else {
+                        tracing::warn!(
+                            error = %err,
+                            attempts = record.failed_attempts,
+                            "执行 mute_recovery.json 扬声器静音自愈失败，保留恢复文件以待重试"
+                        );
+                        let _ = write_recovery_record(data_dir, record);
+                        false
+                    }
                 }
-            },
-            Err(err) => {
-                tracing::warn!(error = %err, "无可用音频输出设备执行 mute_recovery.json 自愈");
             }
-        },
+        }
         None => {
             tracing::warn!("检测到损坏的 mute_recovery.json，已自动清理");
+            remove_recovery_file(data_dir);
+            true
         }
     }
-    remove_recovery_file(data_dir);
-    true
 }
 
 #[cfg(test)]
@@ -608,6 +669,55 @@ mod tests {
         let recovered = recover_stale_mute_with(dir.path(), || Ok(Box::new(fake2)));
         assert!(recovered);
         assert!(!state2.lock().unwrap().muted);
+        assert!(!rec_path.exists());
+    }
+
+    #[test]
+    fn stale_mute_recovery_keeps_file_on_transient_err_and_deletes_on_ok_corrupt_or_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec_path = dir.path().join(MUTE_RECOVERY_FILENAME);
+        std::fs::write(&rec_path, r#"{"originalMuted":false}"#).unwrap();
+
+        // 1. Transient open/set failure keeps mute_recovery.json on disk.
+        assert!(!recover_stale_mute_with(dir.path(), || {
+            Err(PlatformError::DeviceLost("audio endpoint busy".into()))
+        }));
+        assert!(
+            rec_path.exists(),
+            "transient error must keep mute_recovery.json"
+        );
+        let parsed =
+            MuteRecoveryRecord::from_json_str(&std::fs::read_to_string(&rec_path).unwrap())
+                .unwrap();
+        assert!(!parsed.original_muted);
+        assert_eq!(parsed.failed_attempts, 1);
+
+        // 2. Next attempt succeeds -> restores and deletes mute_recovery.json.
+        let (fake_ok, state_ok) = FakeSpeakerMute::new(true, rec_path.clone());
+        assert!(recover_stale_mute_with(dir.path(), || Ok(Box::new(
+            fake_ok
+        ))));
+        assert!(!state_ok.lock().unwrap().muted);
+        assert!(!rec_path.exists());
+
+        // 3. Corrupt JSON is deleted without invoking device.
+        std::fs::write(&rec_path, b"not-json").unwrap();
+        assert!(recover_stale_mute_with(dir.path(), || {
+            panic!("corrupt json must not open audio device")
+        }));
+        assert!(!rec_path.exists());
+
+        // 4. Exceeding MUTE_RECOVERY_MAX_ATTEMPTS retires the stale file.
+        std::fs::write(&rec_path, r#"{"originalMuted":false}"#).unwrap();
+        for _ in 1..MUTE_RECOVERY_MAX_ATTEMPTS {
+            assert!(!recover_stale_mute_with(dir.path(), || {
+                Err(PlatformError::Other("transient".into()))
+            }));
+            assert!(rec_path.exists());
+        }
+        assert!(recover_stale_mute_with(dir.path(), || {
+            Err(PlatformError::Other("transient".into()))
+        }));
         assert!(!rec_path.exists());
     }
 }

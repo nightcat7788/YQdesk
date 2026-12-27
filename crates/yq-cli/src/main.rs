@@ -241,18 +241,32 @@ enum SkillSubcommand {
     },
 }
 
+fn format_json_error(err: &str) -> String {
+    serde_json::json!({
+        "ok": false,
+        "error": err,
+    })
+    .to_string()
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+    let json_mode = cli.json;
     match dispatch(cli).await {
         Ok(code) => ExitCode::from((code.clamp(0, 255)) as u8),
         Err(err) => {
-            if err.is_empty() {
-                ExitCode::from(1)
-            } else {
+            if json_mode {
+                let msg = if err.is_empty() {
+                    "命令执行失败".to_owned()
+                } else {
+                    err
+                };
+                println!("{}", format_json_error(&msg));
+            } else if !err.is_empty() {
                 eprintln!("错误: {err}");
-                ExitCode::from(1)
             }
+            ExitCode::from(1)
         }
     }
 }
@@ -275,10 +289,7 @@ async fn dispatch(cli: Cli) -> Result<i32, String> {
             run_devices_command(&ctx, lan, cli.json).await?;
             Ok(0)
         }
-        Commands::Doctor => {
-            run_doctor_command(&ctx, cli.json).await?;
-            Ok(0)
-        }
+        Commands::Doctor => run_doctor_command(&ctx, cli.json).await,
         Commands::Exec {
             target,
             cmd,
@@ -571,6 +582,17 @@ mod tests {
         assert_eq!(
             inspect_installed_skills_in_home(tmp_home.path()),
             vec!["Claude Code", "Codex", "Antigravity"]
+        );
+    }
+
+    #[test]
+    fn json_error_formatter_emits_structured_error_object() {
+        let rendered = format_json_error("连接超时");
+        let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(parsed["ok"], serde_json::Value::Bool(false));
+        assert_eq!(
+            parsed["error"],
+            serde_json::Value::String("连接超时".into())
         );
     }
 }

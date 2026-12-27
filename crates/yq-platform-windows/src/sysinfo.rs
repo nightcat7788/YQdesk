@@ -28,8 +28,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{
-    DuplicateTokenEx, GetTokenInformation, SECURITY_ATTRIBUTES, SecurityImpersonation,
-    TOKEN_ALL_ACCESS, TOKEN_QUERY, TOKEN_USER, TokenPrimary, TokenUser,
+    DuplicateTokenEx, GetTokenInformation, ImpersonateLoggedOnUser, RevertToSelf,
+    SECURITY_ATTRIBUTES, SecurityImpersonation, TOKEN_ALL_ACCESS, TOKEN_QUERY, TOKEN_USER,
+    TokenPrimary, TokenUser,
 };
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
@@ -389,6 +390,63 @@ fn resolve_token_profile_dir(
     }
 
     Err("无法解析已登录桌面用户的 Profile 主目录".to_owned())
+}
+
+/// RAII guard that impersonates the logged-in interactive console user on the
+/// current OS thread (`WTSQueryUserToken` -> `ImpersonateLoggedOnUser`) and
+/// unconditionally reverts to the process token (`RevertToSelf`) + closes the
+/// user token handle on [`Drop`].
+///
+/// Must NEVER be sent across threads (`!Send`) because Win32 thread
+/// impersonation is strictly bound to the calling OS thread.
+pub struct ConsoleUserImpersonationGuard {
+    _token: OwnedHandle,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl ConsoleUserImpersonationGuard {
+    /// Verifies that the active console desktop is unlocked (`!= Winlogon`),
+    /// queries the interactive user's token via `WTSQueryUserToken`, and begins
+    /// thread-level impersonation via `ImpersonateLoggedOnUser`.
+    pub fn enter(console_session_id: u32) -> Result<Self, String> {
+        if console_session_id == NO_ACTIVE_CONSOLE_SESSION {
+            return Err(SERVICE_LOCKED_REFUSAL_MSG.to_owned());
+        }
+        let active_desktop = crate::desktop_switch::query_input_desktop_name();
+        evaluate_service_session_gate(active_desktop.as_deref(), true).map_err(str::to_owned)?;
+
+        let mut raw_user_token = HANDLE::default();
+        // SAFETY: queries logged-in user token for `console_session_id`; wrapped
+        // immediately in `OwnedHandle` so `CloseHandle` always runs.
+        if unsafe { WTSQueryUserToken(console_session_id, &mut raw_user_token) }.is_err() {
+            return Err(SERVICE_LOCKED_REFUSAL_MSG.to_owned());
+        }
+        let user_token = OwnedHandle::new(raw_user_token)
+            .ok_or_else(|| SERVICE_LOCKED_REFUSAL_MSG.to_owned())?;
+        Self::from_token(user_token)
+    }
+
+    /// Begins thread-level impersonation using an already-opened token handle.
+    pub fn from_token(token: OwnedHandle) -> Result<Self, String> {
+        // SAFETY: `token.raw()` is a valid token handle kept alive by `_token`
+        // until after `RevertToSelf` executes in `Drop`.
+        unsafe { ImpersonateLoggedOnUser(token.raw()) }
+            .map_err(|e| format!("ImpersonateLoggedOnUser 失败：{e}"))?;
+        Ok(Self {
+            _token: token,
+            _not_send: std::marker::PhantomData,
+        })
+    }
+}
+
+impl Drop for ConsoleUserImpersonationGuard {
+    fn drop(&mut self) {
+        // SAFETY: paired with `ImpersonateLoggedOnUser` on the same thread;
+        // `_token` is closed automatically right after this `drop` body finishes.
+        unsafe {
+            let _ = RevertToSelf();
+        }
+    }
 }
 
 /// Queries the active console session's lock-screen state and logged-in user
@@ -1010,5 +1068,46 @@ mod tests {
                 "child pipe handle MUST be inheritable"
             );
         }
+    }
+
+    #[test]
+    fn console_user_impersonation_guard_impersonates_and_reverts_cleanly_on_drop() {
+        use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+        // Invalid console session must fail fast with SERVICE_LOCKED_REFUSAL_MSG.
+        assert_eq!(
+            ConsoleUserImpersonationGuard::enter(NO_ACTIVE_CONSOLE_SESSION).err(),
+            Some(SERVICE_LOCKED_REFUSAL_MSG.to_owned())
+        );
+
+        // Exercise real `ImpersonateLoggedOnUser` + `RevertToSelf` on Drop using
+        // a duplicated token of the current user (safe without SYSTEM privilege).
+        let mut raw_proc_tok = HANDLE::default();
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut raw_proc_tok) }
+            .unwrap();
+        let proc_tok = OwnedHandle::new(raw_proc_tok).unwrap();
+        let dup_tok = duplicate_to_primary_token(proc_tok.raw()).unwrap();
+
+        {
+            let _guard = ConsoleUserImpersonationGuard::from_token(dup_tok)
+                .expect("ImpersonateLoggedOnUser on duplicated current-user token");
+            let mut thread_tok = HANDLE::default();
+            let opened =
+                unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut thread_tok) };
+            assert!(
+                opened.is_ok(),
+                "thread must hold active impersonation token while guard is alive"
+            );
+            let _owned_thread_tok = OwnedHandle::new(thread_tok);
+        }
+
+        // After Drop (`RevertToSelf`), thread must no longer have an impersonation token.
+        let mut after_tok = HANDLE::default();
+        let after =
+            unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut after_tok) };
+        assert!(
+            after.is_err(),
+            "RevertToSelf on Drop must clear the thread impersonation token"
+        );
     }
 }

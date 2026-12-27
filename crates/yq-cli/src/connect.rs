@@ -201,62 +201,100 @@ pub async fn collect_devices(ctx: &CliContext, include_lan: bool) -> Vec<CliDevi
         }
     });
 
-    let mut out: Vec<CliDeviceEntry> = Vec::new();
+    merge_cli_devices(
+        dir_rows,
+        from_account,
+        &local_pk,
+        &ctx.account_peers.peer_endpoint_ids,
+        lan_list,
+        &ctx.settings.recent_devices,
+    )
+}
+
+/// Merges directory/account rows with discovered LAN peers without allowing
+/// spoofed LAN `short_id` values to hijack rows that carry a non-empty
+/// Ed25519 `public_key`.
+pub(crate) fn merge_cli_devices(
+    dir_rows: Vec<DeviceRow>,
+    from_account: bool,
+    local_pk: &str,
+    account_peer_ids: &[String],
+    lan_list: Vec<LanDevice>,
+    recent_devices: &[yq_core::settings::RecentDevice],
+) -> Vec<CliDeviceEntry> {
+    let mut rows: Vec<(CliDeviceEntry, String)> = Vec::new();
     for row in dir_rows {
-        if row.public_key == local_pk {
+        if row.public_key.eq_ignore_ascii_case(local_pk) {
             continue;
         }
         let same_acct = from_account
-            || ctx
-                .account_peers
-                .peer_endpoint_ids
+            || account_peer_ids
                 .iter()
-                .any(|p| p == &row.public_key);
-        out.push(CliDeviceEntry {
-            id: row.short_id,
-            name: row.name,
-            alias: row.alias,
-            platform: row.platform,
-            online: row.online,
-            same_account: same_acct,
-            source: if from_account {
-                "account".to_owned()
-            } else {
-                "directory".to_owned()
+                .any(|p| p.eq_ignore_ascii_case(&row.public_key));
+        let pk = row.public_key;
+        rows.push((
+            CliDeviceEntry {
+                id: row.short_id,
+                name: row.name,
+                alias: row.alias,
+                platform: row.platform,
+                online: row.online,
+                same_account: same_acct,
+                source: if from_account {
+                    "account".to_owned()
+                } else {
+                    "directory".to_owned()
+                },
+                lan_addr: String::new(),
             },
-            lan_addr: String::new(),
-        });
+            pk,
+        ));
     }
 
     for lan in lan_list {
-        if !lan.short_id.is_empty()
-            && let Some(existing) = out.iter_mut().find(|d| d.id == lan.short_id)
-        {
+        let lan_pk = discovery::id_from_txt(&lan.id_b64)
+            .map(|id| id.to_string())
+            .unwrap_or_default();
+        let matched = rows.iter_mut().find(|(entry, pk)| {
+            let pk_trimmed = pk.trim();
+            if !pk_trimmed.is_empty() {
+                !lan_pk.is_empty() && pk_trimmed.eq_ignore_ascii_case(&lan_pk)
+            } else {
+                !lan.short_id.is_empty() && entry.id == lan.short_id
+            }
+        });
+        if let Some((existing, _)) = matched {
             existing.online = true;
             existing.lan_addr = lan.addr.to_string();
             continue;
         }
-        out.push(CliDeviceEntry {
-            id: if lan.short_id.is_empty() {
-                format!("lan:{}", lan.id_b64)
-            } else {
-                lan.short_id
+        let collides_existing_id =
+            !lan.short_id.is_empty() && rows.iter().any(|(d, _)| d.id == lan.short_id);
+        rows.push((
+            CliDeviceEntry {
+                id: if lan.short_id.is_empty() || collides_existing_id {
+                    format!("lan:{}", lan.id_b64)
+                } else {
+                    lan.short_id
+                },
+                name: if lan.name.is_empty() {
+                    lan.addr.ip().to_string()
+                } else {
+                    lan.name
+                },
+                alias: String::new(),
+                platform: lan.platform,
+                online: true,
+                same_account: false,
+                source: "lan".to_owned(),
+                lan_addr: lan.addr.to_string(),
             },
-            name: if lan.name.is_empty() {
-                lan.addr.ip().to_string()
-            } else {
-                lan.name
-            },
-            alias: String::new(),
-            platform: lan.platform,
-            online: true,
-            same_account: false,
-            source: "lan".to_owned(),
-            lan_addr: lan.addr.to_string(),
-        });
+            lan_pk,
+        ));
     }
 
-    for recent in &ctx.settings.recent_devices {
+    let mut out: Vec<CliDeviceEntry> = rows.into_iter().map(|(e, _)| e).collect();
+    for recent in recent_devices {
         if !out.iter().any(|d| d.id == recent.id) {
             out.push(CliDeviceEntry {
                 id: recent.id.clone(),
@@ -512,7 +550,22 @@ pub async fn run_devices_command(
     Ok(())
 }
 
-pub async fn run_doctor_command(ctx: &CliContext, json_out: bool) -> Result<(), String> {
+/// Returns `true` when a directory server was configured (`!server_url.is_empty()`)
+/// and the diagnostic report shows that server is unreachable.
+pub(crate) fn doctor_report_server_unreachable(
+    server_url: &str,
+    report: &yq_core::doctor::DoctorReport,
+) -> bool {
+    if server_url.trim().is_empty() {
+        return false;
+    }
+    report
+        .items
+        .iter()
+        .any(|item| item.id == "directory" && item.status.eq_ignore_ascii_case("error"))
+}
+
+pub async fn run_doctor_command(ctx: &CliContext, json_out: bool) -> Result<i32, String> {
     let cfg = DoctorConfig {
         server_url: ctx.server_url.clone(),
         registration_code: ctx.registration_code.clone(),
@@ -524,12 +577,17 @@ pub async fn run_doctor_command(ctx: &CliContext, json_out: bool) -> Result<(), 
         ..DoctorConfig::default()
     };
     let report = run_network_doctor(cfg).await;
+    let exit_code = if doctor_report_server_unreachable(&ctx.server_url, &report) {
+        1
+    } else {
+        0
+    };
     if json_out {
         println!(
             "{}",
             serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
         );
-        return Ok(());
+        return Ok(exit_code);
     }
     println!(
         "诊断评级: {} — {}",
@@ -548,5 +606,92 @@ pub async fn run_doctor_command(ctx: &CliContext, json_out: bool) -> Result<(), 
     if !report.advice.is_empty() {
         println!("建议: {}", report.advice);
     }
-    Ok(())
+    Ok(exit_code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::SecretKey;
+    use yq_core::doctor::{DoctorItem, DoctorReport};
+
+    #[test]
+    fn merge_cli_devices_rejects_short_id_spoofing_when_directory_has_public_key() {
+        let local_pk = SecretKey::generate().public().to_string();
+        let victim_id = SecretKey::generate().public();
+        let attacker_id = SecretKey::generate().public();
+
+        let dir_rows = vec![DeviceRow {
+            short_id: "222222222".into(),
+            public_key: victim_id.to_string(),
+            name: "VictimOffice".into(),
+            online: false,
+            ..Default::default()
+        }];
+        let spoofed = LanDevice {
+            id_b64: discovery::txt_id(&attacker_id),
+            name: "Attacker".into(),
+            platform: "windows".into(),
+            short_id: "222222222".into(),
+            addr: "192.168.1.99:48700".parse().unwrap(),
+            addrs: vec!["192.168.1.99:48700".parse().unwrap()],
+        };
+        let real_victim = LanDevice {
+            id_b64: discovery::txt_id(&victim_id),
+            name: "VictimOffice".into(),
+            platform: "windows".into(),
+            short_id: String::new(),
+            addr: "192.168.1.20:48700".parse().unwrap(),
+            addrs: vec!["192.168.1.20:48700".parse().unwrap()],
+        };
+
+        // 1. Spoofed beacon with victim's short_id MUST NOT overwrite victim row.
+        let out1 = merge_cli_devices(dir_rows.clone(), true, &local_pk, &[], vec![spoofed], &[]);
+        assert_eq!(out1.len(), 2);
+        let victim_row = out1.iter().find(|d| d.id == "222222222").unwrap();
+        assert!(!victim_row.online);
+        assert!(victim_row.lan_addr.is_empty());
+        assert!(
+            out1.iter()
+                .any(|d| d.id == format!("lan:{}", discovery::txt_id(&attacker_id)))
+        );
+
+        // 2. Genuine beacon matching public_key merges even if short_id is empty.
+        let out2 = merge_cli_devices(dir_rows, true, &local_pk, &[], vec![real_victim], &[]);
+        assert_eq!(out2.len(), 1);
+        assert!(out2[0].online);
+        assert_eq!(out2[0].lan_addr, "192.168.1.20:48700");
+    }
+
+    #[test]
+    fn doctor_report_server_unreachable_flags_error_when_server_configured() {
+        let unreachable_report = DoctorReport {
+            grade: "poor".into(),
+            items: vec![DoctorItem {
+                id: "directory".into(),
+                status: "error".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(doctor_report_server_unreachable(
+            "https://desktop.homedns.net",
+            &unreachable_report
+        ));
+        assert!(!doctor_report_server_unreachable("", &unreachable_report));
+
+        let ok_report = DoctorReport {
+            grade: "good".into(),
+            items: vec![DoctorItem {
+                id: "directory".into(),
+                status: "ok".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(!doctor_report_server_unreachable(
+            "https://desktop.homedns.net",
+            &ok_report
+        ));
+    }
 }
