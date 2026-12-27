@@ -109,6 +109,7 @@ pub struct Sink {
     part_path: PathBuf,
     sidecar_path: PathBuf,
     file: Option<File>,
+    sidecar_file: Option<File>,
     /// Covered ranges, merged, non-overlapping, sorted by start.
     ranges: Vec<(u64, u64)>,
     /// Verified segment index ranges `[start, end)` for `ultra_fast` transfers.
@@ -206,6 +207,7 @@ impl Sink {
             if file.metadata()?.len() > meta.size {
                 file.set_len(meta.size)?;
             }
+            let sidecar_file = open_sidecar_file(&resumed.sidecar_path)?;
             return Ok(Sink {
                 meta: meta.clone(),
                 ultra_fast,
@@ -214,6 +216,7 @@ impl Sink {
                 part_path: resumed.part_path,
                 sidecar_path: resumed.sidecar_path,
                 file: Some(file),
+                sidecar_file: Some(sidecar_file),
                 ranges,
                 verified_segments,
                 done,
@@ -235,7 +238,8 @@ impl Sink {
             .truncate(false)
             .open(&part_path)?;
         file.set_len(0)?;
-        write_sidecar(&sidecar_path, meta, &[], ultra_fast, &[])?;
+        let mut sidecar_file = open_sidecar_file(&sidecar_path)?;
+        write_sidecar_into(&mut sidecar_file, meta, &[], ultra_fast, &[])?;
         Ok(Sink {
             meta: meta.clone(),
             ultra_fast,
@@ -244,6 +248,7 @@ impl Sink {
             part_path,
             sidecar_path,
             file: Some(file),
+            sidecar_file: Some(sidecar_file),
             ranges: Vec::new(),
             verified_segments: Vec::new(),
             done: 0,
@@ -301,17 +306,29 @@ impl Sink {
             || self.last_sidecar_flush.elapsed() >= SIDECAR_FLUSH_INTERVAL
             || self.complete()
         {
-            write_sidecar(
-                &self.sidecar_path,
-                &self.meta,
-                &self.ranges,
-                self.ultra_fast,
-                &self.verified_segments,
-            )?;
-            self.dirty_chunks = 0;
-            self.sidecar_dirty = false;
-            self.last_sidecar_flush = Instant::now();
+            self.flush_sidecar()?;
         }
+        Ok(())
+    }
+
+    fn flush_sidecar(&mut self) -> std::io::Result<()> {
+        let sidecar_file = match self.sidecar_file.as_mut() {
+            Some(f) => f,
+            None => {
+                let f = open_sidecar_file(&self.sidecar_path)?;
+                self.sidecar_file.insert(f)
+            }
+        };
+        write_sidecar_into(
+            sidecar_file,
+            &self.meta,
+            &self.ranges,
+            self.ultra_fast,
+            &self.verified_segments,
+        )?;
+        self.dirty_chunks = 0;
+        self.sidecar_dirty = false;
+        self.last_sidecar_flush = Instant::now();
         Ok(())
     }
 
@@ -356,16 +373,7 @@ impl Sink {
     /// the updated sidecar so a disconnect preserves the verified checkpoint.
     pub fn mark_segment_verified(&mut self, segment_index: u32) -> Result<(), SinkError> {
         merge_segment_range(&mut self.verified_segments, segment_index);
-        write_sidecar(
-            &self.sidecar_path,
-            &self.meta,
-            &self.ranges,
-            self.ultra_fast,
-            &self.verified_segments,
-        )?;
-        self.dirty_chunks = 0;
-        self.sidecar_dirty = false;
-        self.last_sidecar_flush = Instant::now();
+        self.flush_sidecar()?;
         Ok(())
     }
 
@@ -431,11 +439,13 @@ impl Sink {
             if actual_len != self.meta.size {
                 debug!(name = %self.meta.name, actual_len, expected = self.meta.size, "ultra part file length mismatch");
                 drop(file);
+                drop(self.sidecar_file.take());
                 let _ = fs::remove_file(&self.part_path);
                 let _ = fs::remove_file(&self.sidecar_path);
                 return Err(SinkError::Rejected(FileReject::HashMismatch));
             }
             drop(file);
+            drop(self.sidecar_file.take());
             let final_path = publish_noclobber(&self.part_path, &self.dir, &self.meta.name)?;
             let _ = fs::remove_file(&self.sidecar_path);
             debug!(name = %self.meta.name, "ultra file received and published without re-read");
@@ -460,13 +470,15 @@ impl Sink {
         if digest.as_slice() != self.meta.sha256.as_slice() {
             debug!(name = %self.meta.name, "hash mismatch, deleting the part file");
             drop(file); // close the handle so Windows allows the delete
+            drop(self.sidecar_file.take());
             let _ = fs::remove_file(&self.part_path);
             let _ = fs::remove_file(&self.sidecar_path);
             return Err(SinkError::Rejected(FileReject::HashMismatch));
         }
-        // Release our own handle first: hard_link works on an open file,
-        // but removing the temp name afterwards does not.
+        // Release our own handles first: hard_link works on an open file,
+        // but removing the temp name / sidecar on Windows requires closed handles.
         drop(file);
+        drop(self.sidecar_file.take());
         let final_path = publish_noclobber(&self.part_path, &self.dir, &self.meta.name)?;
         // The file is in place; losing the sidecar's removal must not fail
         // the finished transfer (a leftover sidecar without a part file
@@ -482,7 +494,8 @@ impl Sink {
     pub fn discard(mut self) {
         self.sidecar_dirty = false;
         debug!(name = %self.meta.name, "part file discarded");
-        drop(self.file.take()); // close the handle so Windows allows the delete
+        drop(self.file.take()); // close handles so Windows allows the delete
+        drop(self.sidecar_file.take());
         let _ = fs::remove_file(&self.part_path);
         let _ = fs::remove_file(&self.sidecar_path);
     }
@@ -491,13 +504,7 @@ impl Sink {
 impl Drop for Sink {
     fn drop(&mut self) {
         if self.sidecar_dirty {
-            let _ = write_sidecar(
-                &self.sidecar_path,
-                &self.meta,
-                &self.ranges,
-                self.ultra_fast,
-                &self.verified_segments,
-            );
+            let _ = self.flush_sidecar();
         }
     }
 }
@@ -616,11 +623,22 @@ fn find_resumable(
     Ok(None)
 }
 
-/// Rewrites the sidecar from scratch: seek to zero, write, truncate to the
-/// new length. A crash mid-write can leave a truncated JSON; the tolerant
-/// read in [`find_resumable`] treats that as "start over".
-fn write_sidecar(
-    path: &Path,
+fn open_sidecar_file(path: &Path) -> std::io::Result<File> {
+    // No truncate: `write_sidecar_into` seeks to zero, writes, and sets the
+    // length itself, so a failed write cannot silently empty the sidecar.
+    File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
+/// Rewrites the sidecar in place via a persistent handle: seek to zero,
+/// write, truncate to the new length. Avoids repeated Windows CreateFileW /
+/// CloseHandle churn across multi-hundred-GB transfers.
+fn write_sidecar_into(
+    file: &mut File,
     meta: &OfferMeta,
     ranges: &[(u64, u64)],
     ultra_fast: bool,
@@ -635,14 +653,6 @@ fn write_sidecar(
         verified_segments: verified_segments.to_vec(),
     };
     let bytes = serde_json::to_vec(&sidecar).map_err(std::io::Error::other)?;
-    // No truncate: the rewrite below seeks to zero, writes, and sets the
-    // length itself, so a failed write cannot silently empty the sidecar.
-    let mut file = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
     file.seek(SeekFrom::Start(0))?;
     file.write_all(&bytes)?;
     file.set_len(bytes.len() as u64)?;

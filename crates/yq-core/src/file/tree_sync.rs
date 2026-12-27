@@ -734,12 +734,12 @@ pub(crate) async fn run_tree_incoming_stream(
     id: TransferId,
     tree: Arc<TreeInboundState>,
     mut recv: RecvStream,
-    timeout: Duration,
+    timeout_fn: impl Fn() -> Duration,
     mut paused: watch::Receiver<bool>,
     on_progress: impl Fn(u64) + Send + Sync + 'static,
 ) -> TreeStreamOutcome {
     let mut role = [0u8; 1];
-    if read_exact_pause_aware(&mut recv, &mut role, timeout, &mut paused)
+    if read_exact_pause_aware(&mut recv, &mut role, &timeout_fn, &mut paused)
         .await
         .is_err()
     {
@@ -752,9 +752,9 @@ pub(crate) async fn run_tree_incoming_stream(
                 let _ = recv.stop(0u32.into());
                 return TreeStreamOutcome::Continue;
             }
-            run_manifest_recv(transport, id, tree, recv, timeout, paused, on_progress).await
+            run_manifest_recv(transport, id, tree, recv, timeout_fn, paused, on_progress).await
         }
-        TREE_STREAM_DATA => run_data_recv(tree, recv, timeout, paused, on_progress).await,
+        TREE_STREAM_DATA => run_data_recv(tree, recv, timeout_fn, paused, on_progress).await,
         _ => {
             let _ = recv.stop(0u32.into());
             TreeStreamOutcome::Failed(FileReject::Incomplete, "invalid tree stream role".into())
@@ -767,12 +767,12 @@ async fn run_manifest_recv(
     id: TransferId,
     tree: Arc<TreeInboundState>,
     mut recv: RecvStream,
-    timeout: Duration,
+    timeout_fn: impl Fn() -> Duration,
     mut paused: watch::Receiver<bool>,
     on_progress: impl Fn(u64) + Send + Sync + 'static,
 ) -> TreeStreamOutcome {
     let mut mhdr = [0u8; 12];
-    if read_exact_pause_aware(&mut recv, &mut mhdr, timeout, &mut paused)
+    if read_exact_pause_aware(&mut recv, &mut mhdr, &timeout_fn, &mut paused)
         .await
         .is_err()
     {
@@ -793,7 +793,7 @@ async fn run_manifest_recv(
 
     for idx in 0..count {
         let mut ehdr = [0u8; 3];
-        if read_exact_pause_aware(&mut recv, &mut ehdr, timeout, &mut paused)
+        if read_exact_pause_aware(&mut recv, &mut ehdr, &timeout_fn, &mut paused)
             .await
             .is_err()
         {
@@ -805,7 +805,7 @@ async fn run_manifest_recv(
             return TreeStreamOutcome::Failed(FileReject::NameRejected, "NameRejected".into());
         }
         let mut path_buf = vec![0u8; path_len];
-        if read_exact_pause_aware(&mut recv, &mut path_buf, timeout, &mut paused)
+        if read_exact_pause_aware(&mut recv, &mut path_buf, &timeout_fn, &mut paused)
             .await
             .is_err()
         {
@@ -818,7 +818,7 @@ async fn run_manifest_recv(
             return TreeStreamOutcome::Failed(FileReject::NameRejected, "NameRejected".into());
         }
         let mut tail = [0u8; 40];
-        if read_exact_pause_aware(&mut recv, &mut tail, timeout, &mut paused)
+        if read_exact_pause_aware(&mut recv, &mut tail, &timeout_fn, &mut paused)
             .await
             .is_err()
         {
@@ -1042,6 +1042,7 @@ struct LargeFileReceiver {
     fast_id: [u8; 32],
     segment_bytes: u64,
     file: Option<File>,
+    sidecar_file: Option<File>,
     ranges: Vec<(u64, u64)>,
     verified_segments: Vec<(u32, u32)>,
     dirty_chunks: u32,
@@ -1086,6 +1087,13 @@ impl LargeFileReceiver {
         } else {
             Vec::new()
         };
+        let sidecar_file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&sidecar_path)
+            .map_err(|_| FileReject::IoFailed)?;
         let mut rec = Self {
             target_path,
             part_path,
@@ -1094,6 +1102,7 @@ impl LargeFileReceiver {
             fast_id: entry.fingerprint,
             segment_bytes: segment_bytes.max(1),
             file: Some(file),
+            sidecar_file: Some(sidecar_file),
             ranges,
             verified_segments,
             dirty_chunks: 0,
@@ -1169,6 +1178,7 @@ impl LargeFileReceiver {
         let file = self.file.take().ok_or(FileReject::IoFailed)?;
         let len = file.metadata().map_err(|_| FileReject::IoFailed)?.len();
         drop(file);
+        drop(self.sidecar_file.take());
         if len != self.size {
             let _ = fs::remove_file(&self.part_path);
             let _ = fs::remove_file(&self.sidecar_path);
@@ -1183,6 +1193,7 @@ impl LargeFileReceiver {
     fn discard(&mut self) {
         self.dirty = false;
         drop(self.file.take());
+        drop(self.sidecar_file.take());
         let _ = fs::remove_file(&self.part_path);
         let _ = fs::remove_file(&self.sidecar_path);
     }
@@ -1195,12 +1206,18 @@ impl LargeFileReceiver {
             verified_segments: self.verified_segments.clone(),
         };
         let bytes = serde_json::to_vec(&sc).map_err(io::Error::other)?;
-        let mut f = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&self.sidecar_path)?;
+        let f = match self.sidecar_file.as_mut() {
+            Some(file) => file,
+            None => {
+                let opened = File::options()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&self.sidecar_path)?;
+                self.sidecar_file.insert(opened)
+            }
+        };
         f.seek(SeekFrom::Start(0))?;
         f.write_all(&bytes)?;
         f.set_len(bytes.len() as u64)?;
@@ -1222,12 +1239,12 @@ impl Drop for LargeFileReceiver {
 async fn run_data_recv(
     tree: Arc<TreeInboundState>,
     mut recv: RecvStream,
-    timeout: Duration,
+    timeout_fn: impl Fn() -> Duration,
     mut paused: watch::Receiver<bool>,
     on_progress: impl Fn(u64) + Send + Sync + 'static,
 ) -> TreeStreamOutcome {
     let mut total_buf = [0u8; 1];
-    if read_exact_pause_aware(&mut recv, &mut total_buf, timeout, &mut paused)
+    if read_exact_pause_aware(&mut recv, &mut total_buf, &timeout_fn, &mut paused)
         .await
         .is_err()
     {
@@ -1257,7 +1274,7 @@ async fn run_data_recv(
 
     loop {
         let mut kind = [0u8; 1];
-        match read_exact_pause_aware(&mut recv, &mut kind, timeout, &mut paused).await {
+        match read_exact_pause_aware(&mut recv, &mut kind, &timeout_fn, &mut paused).await {
             Ok(()) => {}
             Err(ReadExactError::FinishedEarly(_)) => {
                 // Unexpected EOF without DATA_FRAME_END -> incomplete disconnect.
@@ -1272,7 +1289,7 @@ async fn run_data_recv(
             DATA_FRAME_END => break,
             DATA_FRAME_SMALL_FILE => {
                 let mut hdr = [0u8; 8];
-                if read_exact_pause_aware(&mut recv, &mut hdr, timeout, &mut paused)
+                if read_exact_pause_aware(&mut recv, &mut hdr, &timeout_fn, &mut paused)
                     .await
                     .is_err()
                 {
@@ -1308,7 +1325,7 @@ async fn run_data_recv(
                     return TreeStreamOutcome::Failed(FileReject::TooLarge, "TooLarge".into());
                 }
                 let mut payload = vec![0u8; len as usize];
-                if read_exact_pause_aware(&mut recv, &mut payload, timeout, &mut paused)
+                if read_exact_pause_aware(&mut recv, &mut payload, &timeout_fn, &mut paused)
                     .await
                     .is_err()
                 {
@@ -1359,7 +1376,7 @@ async fn run_data_recv(
             }
             DATA_FRAME_LARGE_CHUNK => {
                 let mut hdr = [0u8; 16];
-                if read_exact_pause_aware(&mut recv, &mut hdr, timeout, &mut paused)
+                if read_exact_pause_aware(&mut recv, &mut hdr, &timeout_fn, &mut paused)
                     .await
                     .is_err()
                 {
@@ -1374,7 +1391,7 @@ async fn run_data_recv(
                 if read_exact_pause_aware(
                     &mut recv,
                     &mut chunk_buf[..len as usize],
-                    timeout,
+                    &timeout_fn,
                     &mut paused,
                 )
                 .await
@@ -1444,7 +1461,7 @@ async fn run_data_recv(
             }
             DATA_FRAME_LARGE_SEG_VERIFY => {
                 let mut vhdr = [0u8; 40];
-                if read_exact_pause_aware(&mut recv, &mut vhdr, timeout, &mut paused)
+                if read_exact_pause_aware(&mut recv, &mut vhdr, &timeout_fn, &mut paused)
                     .await
                     .is_err()
                 {

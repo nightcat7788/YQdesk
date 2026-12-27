@@ -667,7 +667,9 @@ async fn bidirectional_pause_survives_past_inbound_read_timeout_and_resumes() {
         "receiver must not receive FileError while paused"
     );
 
-    // Resume from the RECEIVER side -> sends FileSetPaused(false) to sender -> transfer moves & finishes!
+    // Restore normal active read timeout before resuming under unoptimized debug builds,
+    // then resume from the RECEIVER side -> sends FileSetPaused(false) -> completes cleanly!
+    r_eng.set_inbound_read_timeout_for_test(Duration::from_secs(10));
     r_eng.set_paused(Some(id), false);
     wait_snapshot(&c_eng, 10, "sender Done after receiver resume", |v| {
         v.id == id && v.state == TransferState::Done
