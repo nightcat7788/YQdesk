@@ -3,7 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
 
-/// High-contrast semantic feedback banner (emerald = ok, red = error, sapphire = info).
+/// High-contrast semantic feedback banner (emerald = ok, red = error, amber = info).
 class YqStatusBanner extends StatelessWidget {
   const YqStatusBanner({
     super.key,
@@ -108,7 +108,7 @@ class YqStatusBanner extends StatelessWidget {
 }
 
 /// Custom high-contrast checkbox row with unmistakable active state in both
-/// Frosted Porcelain and Obsidian Liquid Glass themes.
+/// Warm Sandstone and Titanium Graphite themes.
 class YqCheckTile extends StatelessWidget {
   const YqCheckTile({
     super.key,
@@ -126,8 +126,7 @@ class YqCheckTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final checkFill = isDark ? const Color(0xFF2F6FED) : YqTheme.primary;
+    const checkFill = YqTheme.primary;
     return Material(
       color: value ? p.navActiveBg : p.cardSubtleBg,
       borderRadius: BorderRadius.circular(12),
@@ -228,7 +227,7 @@ class YqSegmentedPills<T> extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final activeFill = isDark ? const Color(0xFF2F6FED) : YqTheme.primary;
+    const activeFill = YqTheme.primary;
 
     final children = options
         .map((opt) {
@@ -242,16 +241,16 @@ class YqSegmentedPills<T> extends StatelessWidget {
               border: Border.all(
                 color: selected
                     ? (isDark
-                          ? const Color(0x5593C5FD)
-                          : const Color(0x26FFFFFF))
+                          ? const Color(0x55FDBA74)
+                          : const Color(0x2EFFFFFF))
                     : Colors.transparent,
                 width: 1.0,
               ),
               boxShadow: selected
                   ? [
                       BoxShadow(
-                        color: activeFill.withAlpha(isDark ? 70 : 45),
-                        blurRadius: 8,
+                        color: p.cardShadow.withAlpha(isDark ? 90 : 32),
+                        blurRadius: 6,
                         offset: const Offset(0, 2),
                       ),
                     ]
@@ -483,9 +482,7 @@ class YqSectionCard extends StatelessWidget {
     final p = YqTheme.paletteOf(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final radius = BorderRadius.circular(14);
-    final specular = isDark
-        ? const Color(0x12FFFFFF) // rgba(255, 255, 255, 0.07)
-        : const Color(0xE6FFFFFF); // rgba(255, 255, 255, 0.90)
+    final specular = YqTheme.glassSpecularHighlight(isDark);
 
     final content = Material(
       color: Colors.transparent,

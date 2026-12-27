@@ -193,88 +193,114 @@ class _AssistScreenState extends State<AssistScreen> {
   Widget _buildContent(BuildContext context) {
     final state = widget.bridge.state;
     final p = YqTheme.paletteOf(context);
+    final isDesktop =
+        MediaQuery.sizeOf(context).width >= YqTheme.desktopBreakpoint;
     final isWide = MediaQuery.sizeOf(context).width >= 940;
     final isCompact = MediaQuery.sizeOf(context).width < 600;
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
+    final capabilityPill = Container(
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5.5),
+      decoration: BoxDecoration(
+        gradient: YqTheme.uuHeroGradient(isDark),
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(
+          color: p.navActiveBorder.withAlpha(isDark ? 140 : 110),
+          width: 1.0,
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.bolt_rounded, size: 14.5, color: p.navActiveFg),
+          const SizedBox(width: 5),
+          Flexible(
+            child: Text(
+              'QUIC · 4:4:4 真彩 · 144Hz 就绪',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: YqTheme.monoStyle(
+                color: p.navActiveFg,
+                fontSize: 11.2,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+
     return SingleChildScrollView(
-      padding: EdgeInsets.all(isCompact ? 14 : 24),
+      padding: isCompact
+          ? const EdgeInsets.all(14)
+          : (isDesktop
+                ? const EdgeInsets.fromLTRB(24, 14, 24, 20)
+                : const EdgeInsets.all(20)),
       child: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 1080),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Wrap(
-                spacing: 12,
-                runSpacing: 8,
-                alignment: WrapAlignment.spaceBetween,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '远程协助',
-                        style: TextStyle(
-                          color: p.textPrimary,
-                          fontSize: isCompact ? 20 : 22,
-                          fontWeight: FontWeight.w800,
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        '分享本机设备 ID 与临时验证码以接受协助，或输入伙伴 ID 建立零拷贝低延迟远控。',
-                        style: TextStyle(color: p.textSecondary, fontSize: 13.5),
-                      ),
-                    ],
-                  ),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 11,
-                      vertical: 6,
-                    ),
-                    decoration: BoxDecoration(
-                      gradient: YqTheme.uuHeroGradient(isDark),
-                      borderRadius: BorderRadius.circular(999),
-                      border: Border.all(
-                        color: p.navActiveBorder.withAlpha(isDark ? 140 : 110),
-                        width: 1.0,
-                      ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
+              if (!isDesktop) ...[
+                Wrap(
+                  spacing: 12,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Icon(
-                          Icons.bolt_rounded,
-                          size: 15,
-                          color: p.navActiveFg,
+                        Text(
+                          '远程协助',
+                          style: TextStyle(
+                            color: p.textPrimary,
+                            fontSize: isCompact ? 20 : 22,
+                            fontWeight: FontWeight.w800,
+                          ),
                         ),
-                        const SizedBox(width: 5),
-                        Flexible(
-                          child: Text(
-                            'QUIC · 4:4:4 真彩 · 144Hz 就绪',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: YqTheme.monoStyle(
-                              color: p.navActiveFg,
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w700,
-                            ),
+                        const SizedBox(height: 6),
+                        Text(
+                          '分享本机设备 ID 与临时验证码以接受协助，或输入伙伴 ID 建立零拷贝低延迟远控。',
+                          style: TextStyle(
+                            color: p.textSecondary,
+                            fontSize: 13.5,
                           ),
                         ),
                       ],
                     ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 20),
+                    capabilityPill,
+                  ],
+                ),
+                const SizedBox(height: 16),
+              ] else ...[
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '分享本机识别码以接受协助，或输入伙伴 ID / 票据建立低延迟远控。',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: p.textSecondary,
+                          fontSize: 12.8,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    capabilityPill,
+                  ],
+                ),
+                const SizedBox(height: 14),
+              ],
               if (isWide)
                 IntrinsicHeight(
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       Expanded(
+                        flex: 11,
                         child: YqWaterfallItem(
                           index: 0,
                           child: _buildLocalDeviceCard(
@@ -286,6 +312,7 @@ class _AssistScreenState extends State<AssistScreen> {
                       ),
                       const SizedBox(width: 20),
                       Expanded(
+                        flex: 9,
                         child: YqWaterfallItem(
                           index: 1,
                           child: _buildPartnerConnectCard(
@@ -317,7 +344,7 @@ class _AssistScreenState extends State<AssistScreen> {
                   ),
                 ),
               ],
-              const SizedBox(height: 20),
+              SizedBox(height: isDesktop ? 14 : 20),
               YqWaterfallItem(
                 index: 2,
                 child: _buildLanDiscoverySection(
@@ -326,7 +353,7 @@ class _AssistScreenState extends State<AssistScreen> {
                   isCompact: isCompact,
                 ),
               ),
-              const SizedBox(height: 20),
+              SizedBox(height: isDesktop ? 14 : 20),
               YqWaterfallItem(
                 index: 3,
                 child: _buildRecentDevicesSection(context, state),
@@ -553,78 +580,117 @@ class _AssistScreenState extends State<AssistScreen> {
                                     ],
                                   ),
                                   const SizedBox(height: 6),
-                                  Row(
-                                    children: [
-                                      Expanded(
-                                        child: SelectableText(
-                                          state.formattedDeviceId,
-                                          style: YqTheme.monoStyle(
-                                            color: p.textPrimary,
-                                            fontSize: 30,
-                                            fontWeight: FontWeight.w800,
-                                            letterSpacing: 1.8,
-                                          ),
+                                  Container(
+                                    key: const Key('assist_device_id_well'),
+                                    padding: const EdgeInsets.fromLTRB(
+                                      12,
+                                      6,
+                                      6,
+                                      6,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: p.cardSubtleBg,
+                                      borderRadius: BorderRadius.circular(11),
+                                      border: Border.all(
+                                        color: p.borderStrong.withAlpha(
+                                          Theme.of(context).brightness ==
+                                                  Brightness.dark
+                                              ? 170
+                                              : 130,
                                         ),
+                                        width: 1.0,
                                       ),
-                                      IconButton(
-                                        key: const Key(
-                                          'copy_device_id_button',
-                                        ),
-                                        style: _activeCopiedSlot == 'device_id'
-                                            ? IconButton.styleFrom(
-                                                backgroundColor: p.okBg,
-                                                foregroundColor: p.okFg,
-                                                side: BorderSide(
-                                                  color: p.okBorder,
-                                                ),
-                                                padding:
-                                                    const EdgeInsets.symmetric(
-                                                      horizontal: 8,
-                                                      vertical: 6,
-                                                    ),
-                                              )
-                                            : null,
-                                        tooltip: hasRegisteredId
-                                            ? (_activeCopiedSlot == 'device_id'
-                                                  ? '✓ 已复制'
-                                                  : '复制设备 ID')
-                                            : '尚未注册设备 ID',
-                                        onPressed: allow && hasRegisteredId
-                                            ? () => _copyText(
-                                                compactId,
-                                                '设备 ID',
-                                                slot: 'device_id',
-                                                showSnackBar: false,
-                                              )
-                                            : null,
-                                        icon: AnimatedSwitcher(
-                                          duration: const Duration(
-                                            milliseconds: 180,
+                                    ),
+                                    child: Row(
+                                      children: [
+                                        Expanded(
+                                          child: SelectableText(
+                                            state.formattedDeviceId,
+                                            style: YqTheme.monoStyle(
+                                              color: p.textPrimary,
+                                              fontSize: 30,
+                                              fontWeight: FontWeight.w800,
+                                              letterSpacing: 1.8,
+                                            ),
                                           ),
-                                          switchInCurve: Curves.easeOutBack,
-                                          child:
+                                        ),
+                                        IconButton(
+                                          key: const Key(
+                                            'copy_device_id_button',
+                                          ),
+                                          style:
                                               _activeCopiedSlot == 'device_id'
-                                              ? Text(
-                                                  '✓ 已复制',
-                                                  key: const ValueKey<String>(
-                                                    'id_copied',
+                                              ? IconButton.styleFrom(
+                                                  backgroundColor: p.okBg,
+                                                  foregroundColor: p.okFg,
+                                                  side: BorderSide(
+                                                    color: p.okBorder,
                                                   ),
-                                                  style: TextStyle(
-                                                    color: p.okFg,
-                                                    fontSize: 11.5,
-                                                    fontWeight: FontWeight.w700,
-                                                  ),
+                                                  padding:
+                                                      const EdgeInsets.symmetric(
+                                                        horizontal: 8,
+                                                        vertical: 6,
+                                                      ),
                                                 )
-                                              : const Icon(
-                                                  Icons.copy_rounded,
-                                                  key: ValueKey<String>(
-                                                    'id_idle',
+                                              : IconButton.styleFrom(
+                                                  backgroundColor: p.cardBg,
+                                                  foregroundColor:
+                                                      p.textSecondary,
+                                                  side: BorderSide(
+                                                    color: p.border,
                                                   ),
-                                                  size: 19,
+                                                  shape: RoundedRectangleBorder(
+                                                    borderRadius:
+                                                        BorderRadius.circular(
+                                                          9,
+                                                        ),
+                                                  ),
                                                 ),
+                                          tooltip: hasRegisteredId
+                                              ? (_activeCopiedSlot ==
+                                                        'device_id'
+                                                    ? '✓ 已复制'
+                                                    : '复制设备 ID')
+                                              : '尚未注册设备 ID',
+                                          onPressed: allow && hasRegisteredId
+                                              ? () => _copyText(
+                                                  compactId,
+                                                  '设备 ID',
+                                                  slot: 'device_id',
+                                                  showSnackBar: false,
+                                                )
+                                              : null,
+                                          icon: AnimatedSwitcher(
+                                            duration: const Duration(
+                                              milliseconds: 180,
+                                            ),
+                                            switchInCurve: Curves.easeOutBack,
+                                            child:
+                                                _activeCopiedSlot == 'device_id'
+                                                ? Text(
+                                                    '✓ 已复制',
+                                                    key:
+                                                        const ValueKey<String>(
+                                                          'id_copied',
+                                                        ),
+                                                    style: TextStyle(
+                                                      color: p.okFg,
+                                                      fontSize: 11.5,
+                                                      fontWeight:
+                                                          FontWeight.w700,
+                                                    ),
+                                                  )
+                                                : const Icon(
+                                                    Icons.copy_rounded,
+                                                    key: ValueKey<String>(
+                                                      'id_idle',
+                                                    ),
+                                                    size: 18,
+                                                  ),
+                                          ),
                                         ),
-                                      ),
-                                    ],
+                                      ],
+                                    ),
                                   ),
                                   Divider(
                                     height: 18,
@@ -1438,10 +1504,8 @@ class _AssistScreenState extends State<AssistScreen> {
                   borderRadius: BorderRadius.circular(11),
                   boxShadow: [
                     BoxShadow(
-                      color: const Color(
-                        0xFF2563EB,
-                      ).withAlpha(isDark ? 68 : 42),
-                      blurRadius: 16,
+                      color: p.cardShadow.withAlpha(isDark ? 110 : 38),
+                      blurRadius: 12,
                       offset: const Offset(0, 4),
                     ),
                   ],
@@ -1457,7 +1521,7 @@ class _AssistScreenState extends State<AssistScreen> {
                       borderRadius: BorderRadius.circular(11),
                       side: BorderSide(
                         color: isDark
-                            ? const Color(0x6693C5FD)
+                            ? const Color(0x55FDBA74)
                             : const Color(0x33FFFFFF),
                         width: 1.0,
                       ),

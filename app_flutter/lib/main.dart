@@ -15,7 +15,7 @@ class YqDeskApp extends StatefulWidget {
   const YqDeskApp({
     super.key,
     this.bridge,
-    this.initialThemeMode = ThemeMode.system,
+    this.initialThemeMode = ThemeMode.dark,
   });
 
   final YqFfiBridge? bridge;
@@ -141,7 +141,7 @@ class _ModalScrim extends StatelessWidget {
       child: FocusScope(
         autofocus: true,
         child: ColoredBox(
-          color: const Color(0x99020617),
+          color: const Color(0xA60B0C0E),
           child: Center(child: child),
         ),
       ),

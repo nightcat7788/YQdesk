@@ -210,26 +210,74 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       SizedBox(
-                        width: 196,
+                        width: 204,
                         child: SingleChildScrollView(
-                          child: YqSectionCard(
-                            padding: const EdgeInsets.all(10),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: YqSettingsSection.values
-                                  .map(
-                                    (sec) => Padding(
-                                      padding: const EdgeInsets.only(bottom: 4),
-                                      child: _SectionTabButton(
-                                        section: sec,
-                                        selected: widget.section == sec,
-                                        compact: false,
-                                        onTap: () =>
-                                            widget.onSectionChanged(sec),
+                          child: Container(
+                            key: const Key('settings_subnav_island'),
+                            decoration: BoxDecoration(
+                              color: p.cardBg,
+                              gradient: YqTheme.glassCardGradient(
+                                Theme.of(context).brightness == Brightness.dark,
+                              ),
+                              borderRadius: BorderRadius.circular(16),
+                              border: Border.all(color: p.border, width: 1.0),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: p.cardShadow.withAlpha(
+                                    Theme.of(context).brightness ==
+                                            Brightness.dark
+                                        ? 90
+                                        : 20,
+                                  ),
+                                  blurRadius: 16,
+                                  offset: const Offset(0, 4),
+                                ),
+                              ],
+                            ),
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(16),
+                              child: Stack(
+                                children: [
+                                  Padding(
+                                    padding: const EdgeInsets.all(10),
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: YqSettingsSection.values
+                                          .map(
+                                            (sec) => Padding(
+                                              padding: const EdgeInsets.only(
+                                                bottom: 4,
+                                              ),
+                                              child: _SectionTabButton(
+                                                section: sec,
+                                                selected: widget.section == sec,
+                                                compact: false,
+                                                onTap: () =>
+                                                    widget.onSectionChanged(
+                                                      sec,
+                                                    ),
+                                              ),
+                                            ),
+                                          )
+                                          .toList(growable: false),
+                                    ),
+                                  ),
+                                  Positioned(
+                                    top: 0,
+                                    left: 0,
+                                    right: 0,
+                                    child: IgnorePointer(
+                                      child: Container(
+                                        height: 1,
+                                        color: YqTheme.glassSpecularHighlight(
+                                          Theme.of(context).brightness ==
+                                              Brightness.dark,
+                                        ),
                                       ),
                                     ),
-                                  )
-                                  .toList(growable: false),
+                                  ),
+                                ],
+                              ),
                             ),
                           ),
                         ),
@@ -2773,15 +2821,6 @@ class _SectionTabButtonState extends State<_SectionTabButton> {
                 : borderColor,
             width: 1.0,
           ),
-          boxShadow: selected
-              ? [
-                  BoxShadow(
-                    color: p.navActiveBorder.withAlpha(36),
-                    blurRadius: 10,
-                    offset: const Offset(0, 2),
-                  ),
-                ]
-              : null,
         ),
         child: Material(
           color: Colors.transparent,
@@ -2802,20 +2841,12 @@ class _SectionTabButtonState extends State<_SectionTabButton> {
                   if (!compact)
                     AnimatedContainer(
                       duration: const Duration(milliseconds: 150),
-                      width: 2.5,
+                      width: 3.0,
                       height: selected ? 16 : 0,
                       margin: EdgeInsets.only(right: selected ? 9 : 0),
                       decoration: BoxDecoration(
                         color: p.navActiveBorder,
                         borderRadius: BorderRadius.circular(99),
-                        boxShadow: selected
-                            ? [
-                                BoxShadow(
-                                  color: p.navActiveBorder.withAlpha(180),
-                                  blurRadius: 5,
-                                ),
-                              ]
-                            : null,
                       ),
                     ),
                   Icon(

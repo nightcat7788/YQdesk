@@ -1,7 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
-/// Semantic Liquid-Glass & Precision Industrial palette tokens shared across
-/// Frosted Porcelain (Light) and Obsidian Liquid Glass (Dark) themes.
+/// Semantic Titanium Graphite & Signal Amber palette tokens shared across
+/// Warm Sandstone (Light) and Titanium Graphite (Dark) themes.
 @immutable
 class YqPalette extends ThemeExtension<YqPalette> {
   const YqPalette({
@@ -60,61 +60,61 @@ class YqPalette extends ThemeExtension<YqPalette> {
   final Color warnBorder;
   final Color warnFg;
 
-  /// Frosted Porcelain light palette — crisp cool-white surfaces, zero purple.
+  /// Warm Sandstone light palette — crisp tactile sandstone surfaces, zero purple.
   static const YqPalette light = YqPalette(
-    canvasBg: Color(0xFFF4F7FB),
-    sidebarBg: Color(0xFFFAFCFF),
+    canvasBg: Color(0xFFF6F5F2),
+    sidebarBg: Color(0xFFFCFBF9),
     cardBg: Color(0xFFFFFFFF),
-    cardSubtleBg: Color(0xFFF7FAFF),
-    cardHoverBg: Color(0xFFEDF3FC),
-    cardShadow: Color(0x140F172A),
-    border: Color(0xFFDCE4F0),
-    borderStrong: Color(0xFF94A3B8),
-    textPrimary: Color(0xFF0F172A),
-    textSecondary: Color(0xFF334155),
-    textMuted: Color(0xFF64748B),
-    navActiveBg: Color(0xFFEAF1FF),
-    navActiveBorder: Color(0xFF2563EB),
-    navActiveFg: Color(0xFF1D4ED8),
+    cardSubtleBg: Color(0xFFF1EFEA),
+    cardHoverBg: Color(0xFFEAE7E0),
+    cardShadow: Color(0x1418181B),
+    border: Color(0xFFE4E2DC),
+    borderStrong: Color(0xFFC8C5BC),
+    textPrimary: Color(0xFF18181B),
+    textSecondary: Color(0xFF52525B),
+    textMuted: Color(0xFF71717A),
+    navActiveBg: Color(0xFFFFF3EB),
+    navActiveBorder: Color(0xFFEA580C),
+    navActiveFg: Color(0xFFC2410C),
     okBg: Color(0xFFECFDF5),
     okBorder: Color(0xFF10B981),
     okFg: Color(0xFF047857),
     errorBg: Color(0xFFFEF2F2),
     errorBorder: Color(0xFFDC2626),
     errorFg: Color(0xFF7F1D1D),
-    infoBg: Color(0xFFEAF1FF),
-    infoBorder: Color(0xFF2563EB),
-    infoFg: Color(0xFF1E3A8A),
+    infoBg: Color(0xFFFFF3EB),
+    infoBorder: Color(0xFFEA580C),
+    infoFg: Color(0xFF9A3412),
     warnBg: Color(0xFFFFFBEB),
     warnBorder: Color(0xFFD97706),
     warnFg: Color(0xFF78350F),
   );
 
-  /// Obsidian Liquid Glass dark palette — deep midnight slate, zero purple.
+  /// Titanium Graphite dark palette — machined carbon-zinc surfaces + Signal Amber, zero purple.
   static const YqPalette dark = YqPalette(
-    canvasBg: Color(0xFF080C14),
-    sidebarBg: Color(0xFF0C121E),
-    cardBg: Color(0xFF111927),
-    cardSubtleBg: Color(0xFF162032),
-    cardHoverBg: Color(0xFF1B283E),
-    cardShadow: Color(0x56000000),
-    border: Color(0xFF223047),
-    borderStrong: Color(0xFF3B4F6E),
-    textPrimary: Color(0xFFF8FAFC),
-    textSecondary: Color(0xFFCBD5E1),
-    textMuted: Color(0xFF94A3B8),
-    navActiveBg: Color(0xFF15284B),
-    navActiveBorder: Color(0xFF4F8BFF),
-    navActiveFg: Color(0xFF93C5FD),
-    okBg: Color(0xFF08271C),
+    canvasBg: Color(0xFF111214),
+    sidebarBg: Color(0xFF17181B),
+    cardBg: Color(0xFF1B1C20),
+    cardSubtleBg: Color(0xFF141518),
+    cardHoverBg: Color(0xFF23252B),
+    cardShadow: Color(0x52000000),
+    border: Color(0xFF2A2C32),
+    borderStrong: Color(0xFF3F424B),
+    textPrimary: Color(0xFFF4F4F5),
+    textSecondary: Color(0xFFA1A1AA),
+    textMuted: Color(0xFF71717A),
+    navActiveBg: Color(0xFF2B190E),
+    navActiveBorder: Color(0xFFEA580C),
+    navActiveFg: Color(0xFFFDBA74),
+    okBg: Color(0xFF0A2118),
     okBorder: Color(0xFF10B981),
     okFg: Color(0xFF6EE7B7),
     errorBg: Color(0xFF2E1218),
     errorBorder: Color(0xFFF87171),
     errorFg: Color(0xFFFCA5A5),
-    infoBg: Color(0xFF0E2342),
-    infoBorder: Color(0xFF4F8BFF),
-    infoFg: Color(0xFFBFDBFE),
+    infoBg: Color(0xFF26180E),
+    infoBorder: Color(0xFFF97316),
+    infoFg: Color(0xFFFED7AA),
     warnBg: Color(0xFF2E200A),
     warnBorder: Color(0xFFF59E0B),
     warnFg: Color(0xFFFDE68A),
@@ -233,8 +233,8 @@ class YqBrandMark extends StatelessWidget {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final radius = BorderRadius.circular(borderRadius ?? (size * 0.27));
     final rimColor = isDark
-        ? const Color(0x33FFFFFF)
-        : const Color(0x220F172A);
+        ? const Color(0x2EFFFFFF)
+        : const Color(0x1F18181B);
 
     return Container(
       width: size,
@@ -244,9 +244,9 @@ class YqBrandMark extends StatelessWidget {
         boxShadow: [
           BoxShadow(
             color: isDark
-                ? const Color(0x4D000000)
-                : const Color(0x1F1E3A8A),
-            blurRadius: size * 0.28,
+                ? const Color(0x4A000000)
+                : const Color(0x1A18181B),
+            blurRadius: size * 0.24,
             offset: const Offset(0, 2),
           ),
         ],
@@ -286,12 +286,13 @@ class YqBrandMark extends StatelessWidget {
 class YqTheme {
   YqTheme._();
 
-  static const Color primary = Color(0xFF2563EB);
-  static const Color primaryDark = Color(0xFF4F8BFF);
+  static const Color primary = Color(0xFFEA580C);
+  static const Color primaryDark = Color(0xFFC2410C);
+  static const Color primaryHover = Color(0xFFF97316);
   static const Color emerald = Color(0xFF10B981);
   static const Color emeraldBright = Color(0xFF34D399);
-  static const Color uuDeepSurface = Color(0xFF080C14);
-  static const Color uuPanelSurface = Color(0xFF0C121E);
+  static const Color uuDeepSurface = Color(0xFF111214);
+  static const Color uuPanelSurface = Color(0xFF17181B);
   static const double desktopBreakpoint = 760;
 
   /// High-clarity CJK + desktop UI font fallback stack.
@@ -333,33 +334,33 @@ class YqTheme {
     );
   }
 
-  /// Restrained royal-sapphire micro-highlight gradient (strictly zero purple).
+  /// Anodized Signal Amber hardware-accent gradient (strictly zero purple/neon).
   static const LinearGradient uuAccentGradient = LinearGradient(
     begin: Alignment.topLeft,
     end: Alignment.bottomRight,
-    colors: [Color(0xFF3B82F6), Color(0xFF2563EB)],
+    colors: [Color(0xFFEA580C), Color(0xFFD97706)],
   );
 
-  /// Liquid-glass elevated card surface gradient.
+  /// Brushed titanium / sandstone elevated card surface gradient.
   static LinearGradient glassCardGradient(bool isDark) => LinearGradient(
     begin: Alignment.topCenter,
     end: Alignment.bottomCenter,
     colors: isDark
-        ? const [Color(0xFF152033), Color(0xFF101826)]
-        : const [Color(0xFFFFFFFF), Color(0xFFFAFBFD)],
+        ? const [Color(0xFF1E2025), Color(0xFF191A1E)]
+        : const [Color(0xFFFFFFFF), Color(0xFFFAF9F6)],
   );
 
-  /// Top 1px specular inner highlight color for liquid-glass surfaces.
+  /// Top 1px brushed-chamfer inner highlight color for floating titanium surfaces.
   static Color glassSpecularHighlight(bool isDark) =>
-      isDark ? const Color(0x12FFFFFF) : const Color(0xE6FFFFFF);
+      isDark ? const Color(0x14FFFFFF) : const Color(0xE6FFFFFF);
 
-  /// Restrained sapphire glass chamber gradient for hero device-ID pods.
+  /// Recessed machined-titanium / warm-sandstone chamber gradient for hero pods.
   static LinearGradient uuHeroGradient(bool isDark) => LinearGradient(
     begin: Alignment.topLeft,
     end: Alignment.bottomRight,
     colors: isDark
-        ? const [Color(0xFF15233B), Color(0xFF0F1829)]
-        : const [Color(0xFFF2F7FF), Color(0xFFFFFFFF)],
+        ? const [Color(0xFF18191D), Color(0xFF141518)]
+        : const [Color(0xFFF7F5F0), Color(0xFFFFFFFF)],
   );
 
   static YqPalette paletteOf(BuildContext context) {
@@ -375,13 +376,15 @@ class YqTheme {
 
   static ThemeData _build(Brightness brightness, YqPalette palette) {
     final isDark = brightness == Brightness.dark;
-    final brand = isDark ? primaryDark : primary;
-    final buttonFill = isDark ? const Color(0xFF2F6FED) : primary;
-    final colorScheme = ColorScheme(
+    const brand = primary;
+    final buttonFill = primary;
+    final colorScheme = ColorScheme.fromSeed(
+      seedColor: const Color(0xFFEA580C),
       brightness: brightness,
+    ).copyWith(
       primary: brand,
       onPrimary: Colors.white,
-      secondary: isDark ? const Color(0xFF38BDF8) : const Color(0xFF0284C7),
+      secondary: isDark ? primaryHover : const Color(0xFFD97706),
       onSecondary: Colors.white,
       error: isDark ? const Color(0xFFF87171) : const Color(0xFFDC2626),
       onError: isDark ? const Color(0xFF2D0707) : Colors.white,
@@ -427,10 +430,10 @@ class YqTheme {
       ),
       tooltipTheme: TooltipThemeData(
         decoration: BoxDecoration(
-          color: isDark ? const Color(0xFF162032) : const Color(0xFF0F172A),
+          color: isDark ? const Color(0xFF23252B) : const Color(0xFF18181B),
           borderRadius: BorderRadius.circular(8),
           border: Border.all(
-            color: isDark ? palette.borderStrong : const Color(0xFF1E293B),
+            color: isDark ? palette.borderStrong : const Color(0xFF27272A),
           ),
         ),
         textStyle: const TextStyle(
@@ -517,18 +520,31 @@ class YqTheme {
             borderRadius: BorderRadius.circular(10),
             side: BorderSide(
               color: isDark
-                  ? const Color(0x5593C5FD)
-                  : const Color(0x26FFFFFF),
+                  ? const Color(0x55FDBA74)
+                  : const Color(0x2EFFFFFF),
               width: 1.0,
             ),
           ),
+        ).copyWith(
+          backgroundColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.disabled)) {
+              return palette.cardHoverBg;
+            }
+            if (states.contains(WidgetState.pressed)) {
+              return primaryDark;
+            }
+            if (states.contains(WidgetState.hovered)) {
+              return primaryHover;
+            }
+            return buttonFill;
+          }),
         ),
       ),
       outlinedButtonTheme: OutlinedButtonThemeData(
         style: OutlinedButton.styleFrom(
           foregroundColor: palette.textPrimary,
           backgroundColor: isDark
-              ? const Color(0x66162032)
+              ? const Color(0x991B1C20)
               : const Color(0xCCFFFFFF),
           side: BorderSide(color: palette.border, width: 1.0),
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
@@ -564,13 +580,13 @@ class YqTheme {
           if (states.contains(WidgetState.selected)) {
             return Colors.white;
           }
-          return isDark ? const Color(0xFFCBD5E1) : const Color(0xFF64748B);
+          return isDark ? const Color(0xFFA1A1AA) : const Color(0xFF71717A);
         }),
         trackColor: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.selected)) {
             return buttonFill;
           }
-          return isDark ? const Color(0xFF1E2B3E) : const Color(0xFFE2E8F0);
+          return isDark ? const Color(0xFF23252B) : const Color(0xFFE4E2DC);
         }),
         trackOutlineColor: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.selected)) {
@@ -590,13 +606,13 @@ class YqTheme {
       snackBarTheme: SnackBarThemeData(
         behavior: SnackBarBehavior.floating,
         backgroundColor: isDark
-            ? const Color(0xFF162032)
-            : const Color(0xFF0F172A),
+            ? const Color(0xFF23252B)
+            : const Color(0xFF18181B),
         contentTextStyle: const TextStyle(color: Colors.white, fontSize: 13),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(10),
           side: BorderSide(
-            color: isDark ? palette.border : const Color(0xFF1E293B),
+            color: isDark ? palette.borderStrong : const Color(0xFF27272A),
           ),
         ),
       ),

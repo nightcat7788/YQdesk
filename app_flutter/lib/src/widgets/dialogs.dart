@@ -1416,32 +1416,32 @@ class YqTagColorSpec {
     if (isDark) {
       return switch (slot) {
         0 => const YqTagColorSpec(
-          bg: Color(0xFF072E22),
+          bg: Color(0xFF0A2118),
           border: Color(0xFF10B981),
           fg: Color(0xFF6EE7B7),
         ),
         1 => const YqTagColorSpec(
-          bg: Color(0xFF12284C),
-          border: Color(0xFF3B82F6),
-          fg: Color(0xFF93C5FD),
+          bg: Color(0xFF2B190E),
+          border: Color(0xFFEA580C),
+          fg: Color(0xFFFDBA74),
         ),
         2 => const YqTagColorSpec(
-          bg: Color(0xFF132236),
-          border: Color(0xFF60A5FA),
-          fg: Color(0xFFBAE6FD),
+          bg: Color(0xFF22242A),
+          border: Color(0xFF71717A),
+          fg: Color(0xFFE4E4E7),
         ),
         3 => const YqTagColorSpec(
-          bg: Color(0xFF36250B),
+          bg: Color(0xFF2E220B),
           border: Color(0xFFF59E0B),
           fg: Color(0xFFFDE68A),
         ),
         4 => const YqTagColorSpec(
-          bg: Color(0xFF082F38),
-          border: Color(0xFF06B6D4),
-          fg: Color(0xFF67E8F9),
+          bg: Color(0xFF0C261F),
+          border: Color(0xFF14B8A6),
+          fg: Color(0xFF5EEAD4),
         ),
         _ => const YqTagColorSpec(
-          bg: Color(0xFF3B121E),
+          bg: Color(0xFF33131C),
           border: Color(0xFFF43F5E),
           fg: Color(0xFFFDA4AF),
         ),
@@ -1455,14 +1455,14 @@ class YqTagColorSpec {
         fg: Color(0xFF047857),
       ),
       1 => const YqTagColorSpec(
-        bg: Color(0xFFEFF6FF),
-        border: Color(0xFF93C5FD),
-        fg: Color(0xFF1D4ED8),
+        bg: Color(0xFFFFF3EB),
+        border: Color(0xFFFB923C),
+        fg: Color(0xFFC2410C),
       ),
       2 => const YqTagColorSpec(
-        bg: Color(0xFFF1F5F9),
-        border: Color(0xFF94A3B8),
-        fg: Color(0xFF334155),
+        bg: Color(0xFFF4F3EF),
+        border: Color(0xFFA1A1AA),
+        fg: Color(0xFF3F3F46),
       ),
       3 => const YqTagColorSpec(
         bg: Color(0xFFFFFBEB),
@@ -1470,9 +1470,9 @@ class YqTagColorSpec {
         fg: Color(0xFFB45309),
       ),
       4 => const YqTagColorSpec(
-        bg: Color(0xFFECFEFF),
-        border: Color(0xFF67E8F9),
-        fg: Color(0xFF0E7490),
+        bg: Color(0xFFF0FDFA),
+        border: Color(0xFF5EEAD4),
+        fg: Color(0xFF0F766E),
       ),
       _ => const YqTagColorSpec(
         bg: Color(0xFFFFF1F2),
@@ -1905,6 +1905,752 @@ class _YqDeviceTagsDialogState extends State<YqDeviceTagsDialog> {
           child: const Text('保存标签'),
         ),
       ],
+    );
+  }
+}
+
+class _QuickConnectEntry {
+  const _QuickConnectEntry({
+    required this.id,
+    required this.target,
+    required this.title,
+    required this.subtitle,
+    required this.sourceLabel,
+    required this.platform,
+    required this.online,
+    required this.searchBlob,
+    this.gnbIp = '',
+  });
+
+  final String id;
+  final String target;
+  final String title;
+  final String subtitle;
+  final String sourceLabel;
+  final String platform;
+  final bool online;
+  final String searchBlob;
+  final String gnbIp;
+}
+
+/// Spotlight-style `Ctrl+K` quick-connect command palette for fuzzy searching
+/// bound devices, LAN beacons, recent peers, or dispatching a 9-digit ID /
+/// `YQ1.` ticket straight into a remote session.
+class YqQuickConnectDialog extends StatefulWidget {
+  const YqQuickConnectDialog({
+    super.key,
+    required this.bridge,
+  });
+
+  final YqFfiBridge bridge;
+
+  @override
+  State<YqQuickConnectDialog> createState() => _YqQuickConnectDialogState();
+}
+
+class _YqQuickConnectDialogState extends State<YqQuickConnectDialog> {
+  final TextEditingController _queryController = TextEditingController();
+  final FocusNode _inputFocusNode = FocusNode();
+  int _selectedIndex = 0;
+  ({String target, String code, String label})? _directTarget;
+
+  @override
+  void dispose() {
+    _queryController.dispose();
+    _inputFocusNode.dispose();
+    super.dispose();
+  }
+
+  void _onQueryChanged(String raw) {
+    final nextDirect = _resolveDirectTarget(raw);
+    setState(() {
+      _selectedIndex = 0;
+      _directTarget = nextDirect;
+    });
+  }
+
+  List<_QuickConnectEntry> _buildEntries(YqState state) {
+    final entries = <_QuickConnectEntry>[];
+    final seenIds = <String>{};
+    final selfCompact = state.deviceId.replaceAll(RegExp(r'\s+'), '');
+
+    String normKey(String raw) => raw.replaceAll(RegExp(r'\s+'), '').toLowerCase();
+
+    for (final d in state.devices) {
+      final compact = normKey(d.id);
+      if (compact.isEmpty || compact == 'local') continue;
+      if (d.isSelf || (selfCompact.isNotEmpty && compact == selfCompact)) {
+        continue;
+      }
+      if (!seenIds.add(compact)) continue;
+      final displayId = d.isLan && d.id.startsWith('lan:') && d.lanIp.isNotEmpty
+          ? d.lanIp
+          : formatGroupedDeviceId(d.id);
+      entries.add(
+        _QuickConnectEntry(
+          id: d.id,
+          target: d.effectiveTarget,
+          title: d.name.isNotEmpty ? d.name : displayId,
+          subtitle: displayId,
+          sourceLabel: d.isLan ? '局域网' : '我的设备',
+          platform: d.platform,
+          online: d.online,
+          gnbIp: d.gnbIp,
+          searchBlob: [
+            d.name,
+            d.alias,
+            d.hostname,
+            d.id,
+            displayId,
+            d.lanAddr,
+            d.gnbIp,
+            d.platform,
+            ...d.tags,
+          ].join(' ').toLowerCase(),
+        ),
+      );
+    }
+
+    for (final lan in state.lanDevices) {
+      final compactId = normKey(lan.id);
+      final compactShort = normKey(lan.shortId);
+      if (compactId.isEmpty) continue;
+      if (seenIds.contains(compactId) ||
+          (compactShort.isNotEmpty && seenIds.contains(compactShort))) {
+        continue;
+      }
+      seenIds.add(compactId);
+      if (compactShort.isNotEmpty) seenIds.add(compactShort);
+      final sub = lan.displayIp.isNotEmpty
+          ? lan.displayIp
+          : (lan.shortId.isNotEmpty
+                ? formatGroupedDeviceId(lan.shortId)
+                : lan.lanAddr);
+      entries.add(
+        _QuickConnectEntry(
+          id: lan.id,
+          target: lan.id,
+          title: lan.name.isNotEmpty ? lan.name : sub,
+          subtitle: sub,
+          sourceLabel: '局域网',
+          platform: lan.platform,
+          online: true,
+          gnbIp: lan.gnbIp,
+          searchBlob: [
+            lan.name,
+            lan.id,
+            lan.shortId,
+            lan.lanAddr,
+            lan.displayIp,
+            lan.gnbIp,
+            lan.platform,
+          ].join(' ').toLowerCase(),
+        ),
+      );
+    }
+
+    for (final rec in state.recentDevices) {
+      final compact = normKey(rec.id);
+      if (compact.isEmpty || !seenIds.add(compact)) continue;
+      entries.add(
+        _QuickConnectEntry(
+          id: rec.id,
+          target: rec.id,
+          title: rec.name.isNotEmpty ? rec.name : rec.displayId,
+          subtitle: rec.displayId.isNotEmpty
+              ? rec.displayId
+              : formatGroupedDeviceId(rec.id),
+          sourceLabel: '最近连接',
+          platform: rec.platform,
+          online: rec.online,
+          searchBlob: [
+            rec.name,
+            rec.id,
+            rec.displayId,
+            rec.platform,
+          ].join(' ').toLowerCase(),
+        ),
+      );
+    }
+
+    entries.sort((a, b) {
+      if (a.online != b.online) return a.online ? -1 : 1;
+      return a.title.toLowerCase().compareTo(b.title.toLowerCase());
+    });
+    return entries;
+  }
+
+  ({String target, String code, String label})? _resolveDirectTarget(
+    String raw,
+  ) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
+
+    if (trimmed.startsWith('YQ1.') || trimmed.startsWith('yq1://')) {
+      final parsed = widget.bridge.parseShareText(trimmed);
+      if (parsed.ok && parsed.id != null && parsed.id!.isNotEmpty) {
+        return (
+          target: parsed.id!,
+          code: parsed.code ?? '',
+          label: '直连票据 ${formatGroupedDeviceId(parsed.id!)}',
+        );
+      }
+      return (target: trimmed, code: '', label: '使用直连票据发起连接');
+    }
+
+    final compactDigits = trimmed.replaceAll(RegExp(r'[\s\-]+'), '');
+    if (RegExp(r'^\d{9}$').hasMatch(compactDigits)) {
+      return (
+        target: compactDigits,
+        code: '',
+        label: '直连设备 ${formatGroupedDeviceId(compactDigits)}',
+      );
+    }
+
+    final looksStructured =
+        trimmed.length >= 10 &&
+        (trimmed.contains('\n') ||
+            trimmed.contains('验证码') ||
+            trimmed.contains('密码') ||
+            trimmed.contains('code=') ||
+            trimmed.contains('：') ||
+            trimmed.contains(':'));
+    if (looksStructured) {
+      final parsed = widget.bridge.parseShareText(trimmed);
+      if (parsed.ok && parsed.id != null && parsed.id!.isNotEmpty) {
+        return (
+          target: parsed.id!,
+          code: parsed.code ?? '',
+          label: '智能解析并直连 ${formatGroupedDeviceId(parsed.id!)}',
+        );
+      }
+    }
+    return null;
+  }
+
+  List<_QuickConnectEntry> _filterEntries(
+    List<_QuickConnectEntry> all,
+    String query,
+  ) {
+    final trimmed = query.trim().toLowerCase();
+    if (trimmed.isEmpty) return all;
+    final compactQuery = trimmed.replaceAll(RegExp(r'[\s\-]+'), '');
+    return all
+        .where((e) {
+          if (e.searchBlob.contains(trimmed)) return true;
+          final compactBlob = e.searchBlob.replaceAll(RegExp(r'[\s\-]+'), '');
+          return compactQuery.isNotEmpty && compactBlob.contains(compactQuery);
+        })
+        .toList(growable: false);
+  }
+
+  void _dispatchConnect({required String target, String code = ''}) {
+    final res = widget.bridge.connect(
+      target: target,
+      code: code,
+      permission: 'control',
+    );
+    if (mounted) {
+      Navigator.of(context).pop(res);
+    }
+  }
+
+  void _submitCurrent(
+    List<_QuickConnectEntry> filtered,
+    ({String target, String code, String label})? direct,
+  ) {
+    if (filtered.isNotEmpty) {
+      final idx = _selectedIndex.clamp(0, filtered.length - 1);
+      _dispatchConnect(target: filtered[idx].target);
+      return;
+    }
+    if (direct != null) {
+      _dispatchConnect(target: direct.target, code: direct.code);
+    }
+  }
+
+  IconData _platformIcon(String platform) {
+    final lower = platform.toLowerCase();
+    if (lower.contains('mac') || lower.contains('ios')) {
+      return Icons.laptop_mac_rounded;
+    }
+    if (lower.contains('linux')) return Icons.terminal_rounded;
+    if (lower.contains('android')) return Icons.phone_android_rounded;
+    return Icons.desktop_windows_rounded;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = YqTheme.paletteOf(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final specular = YqTheme.glassSpecularHighlight(isDark);
+    final allEntries = _buildEntries(widget.bridge.state);
+    final query = _queryController.text;
+    final filtered = _filterEntries(allEntries, query);
+    final direct = _directTarget;
+    final clampedIndex = filtered.isEmpty
+        ? 0
+        : _selectedIndex.clamp(0, filtered.length - 1);
+
+    return Dialog(
+      key: const Key('quick_connect_palette_dialog'),
+      backgroundColor: Colors.transparent,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 540, maxHeight: 500),
+        child: Container(
+          decoration: BoxDecoration(
+            color: p.cardBg,
+            gradient: YqTheme.glassCardGradient(isDark),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: p.borderStrong, width: 1.0),
+            boxShadow: [
+              BoxShadow(
+                color: p.cardShadow,
+                blurRadius: 28,
+                offset: const Offset(0, 14),
+              ),
+            ],
+          ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(18),
+            child: Stack(
+              children: [
+                Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 14, 14, 12),
+                      child: Row(
+                        children: [
+                          Container(
+                            width: 30,
+                            height: 30,
+                            decoration: BoxDecoration(
+                              color: p.navActiveBg,
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(
+                                color: p.navActiveBorder.withAlpha(150),
+                              ),
+                            ),
+                            child: Icon(
+                              Icons.bolt_rounded,
+                              size: 17,
+                              color: p.navActiveFg,
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: TextField(
+                              key: const Key('quick_connect_search_field'),
+                              controller: _queryController,
+                              focusNode: _inputFocusNode,
+                              autofocus: true,
+                              onChanged: _onQueryChanged,
+                              onSubmitted: (_) =>
+                                  _submitCurrent(filtered, direct),
+                              style: TextStyle(
+                                color: p.textPrimary,
+                                fontSize: 14.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                              decoration: InputDecoration(
+                                isDense: true,
+                                filled: true,
+                                fillColor: p.cardSubtleBg,
+                                hintText: '搜索设备名、9 位 ID 或粘贴 YQ1. 票据直连…',
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 10,
+                                ),
+                                suffixIcon: query.isNotEmpty
+                                    ? IconButton(
+                                        tooltip: '清空',
+                                        onPressed: () {
+                                          _queryController.clear();
+                                          _onQueryChanged('');
+                                        },
+                                        icon: const Icon(
+                                          Icons.close_rounded,
+                                          size: 16,
+                                        ),
+                                      )
+                                    : null,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 4,
+                            ),
+                            decoration: BoxDecoration(
+                              color: p.cardSubtleBg,
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(color: p.border),
+                            ),
+                            child: Text(
+                              'ESC',
+                              style: YqTheme.monoStyle(
+                                color: p.textMuted,
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Divider(height: 1, color: p.border),
+                    if (direct != null) ...[
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+                        child: Material(
+                          color: p.navActiveBg,
+                          borderRadius: BorderRadius.circular(11),
+                          child: InkWell(
+                            key: const Key('quick_connect_direct_action'),
+                            borderRadius: BorderRadius.circular(11),
+                            onTap: () => _dispatchConnect(
+                              target: direct.target,
+                              code: direct.code,
+                            ),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 10,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(11),
+                                border: Border.all(
+                                  color: p.navActiveBorder.withAlpha(170),
+                                ),
+                              ),
+                              child: Row(
+                                children: [
+                                  const Icon(
+                                    Icons.rocket_launch_rounded,
+                                    size: 17,
+                                    color: YqTheme.primary,
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Text(
+                                      direct.label,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        color: p.navActiveFg,
+                                        fontSize: 13.2,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ),
+                                  Text(
+                                    'Enter 直连',
+                                    style: YqTheme.monoStyle(
+                                      color: p.navActiveFg,
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                    Flexible(
+                      child: filtered.isEmpty
+                          ? Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 20,
+                                vertical: 28,
+                              ),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    Icons.search_off_rounded,
+                                    size: 26,
+                                    color: p.textMuted,
+                                  ),
+                                  const SizedBox(height: 8),
+                                  Text(
+                                    direct != null
+                                        ? '按 Enter 立即直连上方识别到的目标'
+                                        : '未找到匹配设备，可直接输入 9 位设备 ID 或 YQ1. 票据',
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(
+                                      color: p.textSecondary,
+                                      fontSize: 12.8,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            )
+                          : ListView.separated(
+                              shrinkWrap: true,
+                              padding: const EdgeInsets.fromLTRB(
+                                12,
+                                8,
+                                12,
+                                10,
+                              ),
+                              itemCount: filtered.length,
+                              separatorBuilder: (_, _) =>
+                                  const SizedBox(height: 5),
+                              itemBuilder: (context, index) {
+                                final item = filtered[index];
+                                final active = index == clampedIndex;
+                                return Material(
+                                  color: active
+                                      ? p.navActiveBg
+                                      : p.cardSubtleBg,
+                                  borderRadius: BorderRadius.circular(11),
+                                  child: InkWell(
+                                    key: Key('quick_connect_item_${item.id}'),
+                                    borderRadius: BorderRadius.circular(11),
+                                    onTap: () => _dispatchConnect(
+                                      target: item.target,
+                                    ),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 12,
+                                        vertical: 9.5,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        borderRadius: BorderRadius.circular(11),
+                                        border: Border.all(
+                                          color: active
+                                              ? p.navActiveBorder.withAlpha(150)
+                                              : p.border,
+                                        ),
+                                      ),
+                                      child: Row(
+                                        children: [
+                                          Stack(
+                                            clipBehavior: Clip.none,
+                                            children: [
+                                              Container(
+                                                width: 34,
+                                                height: 34,
+                                                decoration: BoxDecoration(
+                                                  color: p.cardBg,
+                                                  borderRadius:
+                                                      BorderRadius.circular(9),
+                                                  border: Border.all(
+                                                    color: p.border,
+                                                  ),
+                                                ),
+                                                child: Icon(
+                                                  _platformIcon(item.platform),
+                                                  size: 17,
+                                                  color: item.online
+                                                      ? p.navActiveFg
+                                                      : p.textMuted,
+                                                ),
+                                              ),
+                                              Positioned(
+                                                right: -2,
+                                                bottom: -2,
+                                                child: Container(
+                                                  width: 9,
+                                                  height: 9,
+                                                  decoration: BoxDecoration(
+                                                    shape: BoxShape.circle,
+                                                    color: item.online
+                                                        ? YqTheme.emerald
+                                                        : p.borderStrong,
+                                                    border: Border.all(
+                                                      color: p.cardBg,
+                                                      width: 1.5,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                          const SizedBox(width: 10),
+                                          Expanded(
+                                            child: Column(
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.start,
+                                              children: [
+                                                Row(
+                                                  children: [
+                                                    Flexible(
+                                                      child: Text(
+                                                        item.title,
+                                                        maxLines: 1,
+                                                        overflow: TextOverflow
+                                                            .ellipsis,
+                                                        style: TextStyle(
+                                                          color: p.textPrimary,
+                                                          fontSize: 13.5,
+                                                          fontWeight:
+                                                              FontWeight.w700,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                    const SizedBox(width: 6),
+                                                    Container(
+                                                      padding:
+                                                          const EdgeInsets.symmetric(
+                                                            horizontal: 6,
+                                                            vertical: 1.5,
+                                                          ),
+                                                      decoration: BoxDecoration(
+                                                        color: p.cardBg,
+                                                        borderRadius:
+                                                            BorderRadius.circular(
+                                                              999,
+                                                            ),
+                                                        border: Border.all(
+                                                          color: p.border,
+                                                        ),
+                                                      ),
+                                                      child: Text(
+                                                        item.sourceLabel,
+                                                        style: TextStyle(
+                                                          color:
+                                                              p.textSecondary,
+                                                          fontSize: 10,
+                                                          fontWeight:
+                                                              FontWeight.w600,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                    if (item
+                                                        .gnbIp
+                                                        .isNotEmpty) ...[
+                                                      const SizedBox(width: 5),
+                                                      Container(
+                                                        padding:
+                                                            const EdgeInsets.symmetric(
+                                                              horizontal: 6,
+                                                              vertical: 1.5,
+                                                            ),
+                                                        decoration: BoxDecoration(
+                                                          color: p.okBg,
+                                                          borderRadius:
+                                                              BorderRadius.circular(
+                                                                999,
+                                                              ),
+                                                          border: Border.all(
+                                                            color: p.okBorder
+                                                                .withAlpha(170),
+                                                          ),
+                                                        ),
+                                                        child: Text(
+                                                          'GNB',
+                                                          style:
+                                                              YqTheme.monoStyle(
+                                                                color: p.okFg,
+                                                                fontSize: 9.8,
+                                                                fontWeight:
+                                                                    FontWeight
+                                                                        .w700,
+                                                              ),
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ],
+                                                ),
+                                                const SizedBox(height: 2),
+                                                Text(
+                                                  item.subtitle,
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style: YqTheme.monoStyle(
+                                                    color: p.textSecondary,
+                                                    fontSize: 11.5,
+                                                    fontWeight: FontWeight.w500,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                          const SizedBox(width: 8),
+                                          Icon(
+                                            Icons.arrow_forward_rounded,
+                                            size: 16,
+                                            color: active
+                                                ? p.navActiveFg
+                                                : p.textMuted,
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                    ),
+                    Divider(height: 1, color: p.border),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 9,
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.keyboard_return_rounded,
+                            size: 14,
+                            color: p.textMuted,
+                          ),
+                          const SizedBox(width: 5),
+                          Expanded(
+                            child: Text(
+                              '回车直连选中设备，或粘贴 9 位 ID / YQ1. 票据即刻发起远控',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: p.textMuted,
+                                fontSize: 11.5,
+                              ),
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: () => Navigator.of(context).pop(),
+                            child: const Text('关闭'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  child: IgnorePointer(
+                    child: Container(
+                      height: 1,
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          colors: [
+                            specular.withAlpha(0),
+                            specular,
+                            specular,
+                            specular.withAlpha(0),
+                          ],
+                          stops: const [0.0, 0.08, 0.92, 1.0],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

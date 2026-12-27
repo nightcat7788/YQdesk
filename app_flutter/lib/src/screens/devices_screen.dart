@@ -1424,41 +1424,54 @@ class _DeviceWallCard extends StatelessWidget {
       ],
     );
 
-    final identityBlock = Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: isGrid ? MainAxisSize.max : MainAxisSize.min,
-      children: [
-        Stack(
-          clipBehavior: Clip.none,
-          children: [
-            Container(
-              width: 42,
-              height: 42,
-              decoration: BoxDecoration(
-                gradient: device.online
-                    ? LinearGradient(
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                        colors: isDark
-                            ? const [Color(0xFF19325E), Color(0xFF12213E)]
-                            : const [Color(0xFFEAF2FF), Color(0xFFDCE8FF)],
-                      )
-                    : null,
-                color: device.online ? null : p.cardSubtleBg,
-                borderRadius: BorderRadius.circular(11),
-                border: Border.all(
-                  color: device.online
-                      ? p.navActiveBorder.withAlpha(isDark ? 155 : 115)
-                      : p.border,
-                  width: 1.0,
+    final identityBlock = GestureDetector(
+      key: Key('device_card_identity_${device.id}'),
+      behavior: HitTestBehavior.opaque,
+      onDoubleTap: (!isSelf && device.online)
+          ? () {
+              final isPureLan = device.isLan && !device.accountBound;
+              if (isPureLan) {
+                onPasswordConnect();
+              } else {
+                onConnect('control', headlessTerminal: false);
+              }
+            }
+          : null,
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: isGrid ? MainAxisSize.max : MainAxisSize.min,
+        children: [
+          Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Container(
+                width: 42,
+                height: 42,
+                decoration: BoxDecoration(
+                  gradient: device.online
+                      ? LinearGradient(
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                          colors: isDark
+                              ? const [Color(0xFF2B190E), Color(0xFF1F150E)]
+                              : const [Color(0xFFFFF3EB), Color(0xFFFDE6D4)],
+                        )
+                      : null,
+                  color: device.online ? null : p.cardSubtleBg,
+                  borderRadius: BorderRadius.circular(11),
+                  border: Border.all(
+                    color: device.online
+                        ? p.navActiveBorder.withAlpha(isDark ? 155 : 125)
+                        : p.border,
+                    width: 1.0,
+                  ),
+                ),
+                child: Icon(
+                  _iconForPlatform(device.platform),
+                  color: device.online ? p.navActiveFg : p.textMuted,
+                  size: 21,
                 ),
               ),
-              child: Icon(
-                _iconForPlatform(device.platform),
-                color: device.online ? p.navActiveFg : p.textMuted,
-                size: 21,
-              ),
-            ),
             Positioned(
               right: -2,
               bottom: -2,
@@ -1676,6 +1689,7 @@ class _DeviceWallCard extends StatelessWidget {
           ),
         ),
       ],
+      ),
     );
 
     final outlinedStyle = OutlinedButton.styleFrom(
@@ -1763,6 +1777,7 @@ class _DeviceWallCard extends StatelessWidget {
     }
 
     return YqHoverCard(
+      key: Key('device_card_${device.id}'),
       elevated: true,
       borderRadius: 14,
       padding: EdgeInsets.symmetric(

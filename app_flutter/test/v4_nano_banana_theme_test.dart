@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:yqdesk_flutter/main.dart';
@@ -20,41 +21,72 @@ bool _isForbiddenPurpleOrIndigo(Color color) {
   };
   if (bannedExact.contains(color.toARGB32())) return true;
   final hsl = HSLColor.fromColor(color);
-  // Hue 248°..318° covers indigo / violet / purple when noticeably saturated.
-  return hsl.saturation > 0.22 && hsl.hue >= 248.0 && hsl.hue <= 318.0;
+  // Hue 246°..322° covers indigo / violet / purple when noticeably saturated.
+  return hsl.saturation > 0.22 && hsl.hue >= 246.0 && hsl.hue <= 322.0;
+}
+
+bool _isForbiddenLegacyBlueOrCyan(Color color) {
+  const bannedBlueCyan = <int>{
+    0xFF2563EB,
+    0xFF3B82F6,
+    0xFF1D4ED8,
+    0xFF4F8BFF,
+    0xFF60A5FA,
+    0xFF06B6D4,
+    0xFF0891B2,
+    0xFF2F6FED,
+    0xFF38BDF8,
+    0xFF0EA5E9,
+  };
+  return bannedBlueCyan.contains(color.toARGB32());
 }
 
 void main() {
   test(
-    'YqPalette.dark (Obsidian Liquid Glass) and YqPalette.light (Frosted Porcelain) match exact tokens and ban purple/indigo gradients',
+    'YqPalette.dark (Titanium Graphite) and YqPalette.light (Warm Sandstone) match exact Signal Amber tokens and ban legacy blue/cyan/purple',
     () {
+      expect(YqTheme.primary, const Color(0xFFEA580C));
+      expect(YqTheme.primaryDark, const Color(0xFFC2410C));
+
       const dark = YqPalette.dark;
-      expect(dark.canvasBg, const Color(0xFF080C14));
+      expect(dark.canvasBg, const Color(0xFF111214));
       expect(dark.canvasBg, isNot(const Color(0xFF000000)));
-      expect(dark.sidebarBg, const Color(0xFF0C121E));
-      expect(dark.cardBg, const Color(0xFF111927));
-      expect(dark.cardSubtleBg, const Color(0xFF162032));
-      expect(dark.cardHoverBg, const Color(0xFF1B283E));
-      expect(dark.border, const Color(0xFF223047));
-      expect(dark.borderStrong, const Color(0xFF3B4F6E));
-      expect(dark.navActiveBg, const Color(0xFF15284B));
-      expect(dark.navActiveBorder, const Color(0xFF4F8BFF));
-      expect(dark.navActiveFg, const Color(0xFF93C5FD));
-      expect(dark.okBg, const Color(0xFF08271C));
+      expect(dark.sidebarBg, const Color(0xFF17181B));
+      expect(dark.cardBg, const Color(0xFF1B1C20));
+      expect(dark.cardSubtleBg, const Color(0xFF141518));
+      expect(dark.cardHoverBg, const Color(0xFF23252B));
+      expect(dark.border, const Color(0xFF2A2C32));
+      expect(dark.borderStrong, const Color(0xFF3F424B));
+      expect(dark.textPrimary, const Color(0xFFF4F4F5));
+      expect(dark.textSecondary, const Color(0xFFA1A1AA));
+      expect(dark.textMuted, const Color(0xFF71717A));
+      expect(dark.navActiveBg, const Color(0xFF2B190E));
+      expect(dark.navActiveBorder, const Color(0xFFEA580C));
+      expect(dark.navActiveFg, const Color(0xFFFDBA74));
+      expect(dark.infoBg, const Color(0xFF26180E));
+      expect(dark.infoBorder, const Color(0xFFF97316));
+      expect(dark.infoFg, const Color(0xFFFED7AA));
+      expect(dark.okBg, const Color(0xFF0A2118));
       expect(dark.okBorder, const Color(0xFF10B981));
       expect(dark.okFg, const Color(0xFF6EE7B7));
 
       const light = YqPalette.light;
-      expect(light.canvasBg, const Color(0xFFF4F7FB));
-      expect(light.sidebarBg, const Color(0xFFFAFCFF));
+      expect(light.canvasBg, const Color(0xFFF6F5F2));
+      expect(light.sidebarBg, const Color(0xFFFCFBF9));
       expect(light.cardBg, const Color(0xFFFFFFFF));
-      expect(light.cardSubtleBg, const Color(0xFFF7FAFF));
-      expect(light.cardHoverBg, const Color(0xFFEDF3FC));
-      expect(light.border, const Color(0xFFDCE4F0));
-      expect(light.borderStrong, const Color(0xFF94A3B8));
-      expect(light.navActiveBg, const Color(0xFFEAF1FF));
-      expect(light.navActiveBorder, const Color(0xFF2563EB));
-      expect(light.navActiveFg, const Color(0xFF1D4ED8));
+      expect(light.cardSubtleBg, const Color(0xFFF1EFEA));
+      expect(light.cardHoverBg, const Color(0xFFEAE7E0));
+      expect(light.border, const Color(0xFFE4E2DC));
+      expect(light.borderStrong, const Color(0xFFC8C5BC));
+      expect(light.textPrimary, const Color(0xFF18181B));
+      expect(light.textSecondary, const Color(0xFF52525B));
+      expect(light.textMuted, const Color(0xFF71717A));
+      expect(light.navActiveBg, const Color(0xFFFFF3EB));
+      expect(light.navActiveBorder, const Color(0xFFEA580C));
+      expect(light.navActiveFg, const Color(0xFFC2410C));
+      expect(light.infoBg, const Color(0xFFFFF3EB));
+      expect(light.infoBorder, const Color(0xFFEA580C));
+      expect(light.infoFg, const Color(0xFF9A3412));
 
       final inspectedColors = <Color>[
         YqTheme.primary,
@@ -106,6 +138,12 @@ void main() {
           isFalse,
           reason:
               'Color 0x${c.toARGB32().toRadixString(16).toUpperCase()} violates anti-purple rule',
+        );
+        expect(
+          _isForbiddenLegacyBlueOrCyan(c),
+          isFalse,
+          reason:
+              'Color 0x${c.toARGB32().toRadixString(16).toUpperCase()} violates zero-legacy-blue/cyan rule',
         );
       }
     },
@@ -430,4 +468,165 @@ void main() {
       },
     );
   }
+
+  testWidgets(
+    'YqDeskApp defaults to ThemeMode.dark, renders Floating Capsule Rail + 11:9 Bento Hero + Settings Island, and Ctrl+K Quick-Connect Palette searches and dispatches connect',
+    (WidgetTester tester) async {
+      final base = YqFfiBridge.mock().state;
+      final bridge = YqFfiBridge.mock(
+        initialState: base.copyWith(
+          lanDiscovery: true,
+          lanDevices: const [
+            YqLanDevice(
+              id: 'lan:d29ya3N0YXRpb24tMQ',
+              endpointId: 'aabbccddeeff0011',
+              shortId: '777888999',
+              name: '渲染节点 Alpha',
+              platform: 'Windows',
+              lanAddr: '192.168.10.22:65057',
+              ip: '192.168.10.22',
+              accountBound: true,
+              gnbIp: '10.199.0.8',
+            ),
+          ],
+          recentDevices: const [
+            YqRecentDevice(
+              id: '555666777',
+              displayId: '555 666 777',
+              name: 'Mac Studio 剪辑台',
+              platform: 'macOS',
+              online: true,
+            ),
+          ],
+        ),
+      );
+      addTearDown(bridge.dispose);
+      addTearDown(tester.view.reset);
+
+      tester.view.physicalSize = const Size(1280, 820);
+      tester.view.devicePixelRatio = 1.0;
+
+      // Default startup theme must be Titanium Graphite dark mode.
+      await tester.pumpWidget(YqDeskApp(bridge: bridge));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+
+      final sidebarFinder = find.byKey(const Key('desktop_sidebar'));
+      expect(sidebarFinder, findsOneWidget);
+      expect(
+        Theme.of(tester.element(sidebarFinder)).brightness,
+        Brightness.dark,
+      );
+      expect(find.byKey(const Key('desktop_precision_top_bar')), findsOneWidget);
+      expect(find.byKey(const Key('global_quick_connect_btn')), findsOneWidget);
+
+      // Asymmetric 11:9 Bento dual hero keeps equal bottom & height while local card is wider.
+      final localRect = tester.getRect(
+        find.byKey(const Key('assist_local_device_card')),
+      );
+      final partnerRect = tester.getRect(
+        find.byKey(const Key('assist_partner_connect_card')),
+      );
+      expect(localRect.width, greaterThan(partnerRect.width + 20));
+      expect(localRect.height, closeTo(partnerRect.height, 0.5));
+      expect(localRect.bottom, closeTo(partnerRect.bottom, 0.5));
+      expect(find.byKey(const Key('assist_device_id_well')), findsOneWidget);
+
+      // Open Ctrl+K Quick-Connect Palette via keyboard shortcut.
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyK);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyK);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('quick_connect_palette_dialog')),
+        findsOneWidget,
+      );
+
+      // Fuzzy search filters LAN + recent entries and tapping connects immediately.
+      await tester.enterText(
+        find.byKey(const Key('quick_connect_search_field')),
+        '渲染节点',
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('quick_connect_item_lan:d29ya3N0YXRpb24tMQ')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(const Key('quick_connect_item_lan:d29ya3N0YXRpb24tMQ')),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        bridge.mockDispatchedCommands.any(
+          (c) =>
+              c['op'] == 'connect' &&
+              c['target'] == 'lan:d29ya3N0YXRpb24tMQ',
+        ),
+        isTrue,
+      );
+
+      // Return to idle and test top-bar button + direct 9-digit ID Enter dispatch.
+      bridge.setMockState(
+        bridge.state.copyWith(session: const YqSessionState()),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('global_quick_connect_btn')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('quick_connect_palette_dialog')),
+        findsOneWidget,
+      );
+      await tester.enterText(
+        find.byKey(const Key('quick_connect_search_field')),
+        '310 031 137',
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('quick_connect_direct_action')),
+        findsOneWidget,
+      );
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pumpAndSettle();
+      expect(
+        bridge.mockDispatchedCommands.any(
+          (c) => c['op'] == 'connect' && c['target'] == '310031137',
+        ),
+        isTrue,
+      );
+
+      // Return to idle, verify Settings floating subnav island & Devices double-click connect.
+      bridge.setMockState(
+        bridge.state.copyWith(session: const YqSessionState()),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('nav_item_settings')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('settings_subnav_island')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('nav_item_devices')));
+      await tester.pumpAndSettle();
+      final onlineDevice = bridge.state.devices.firstWhere(
+        (d) => d.online && !d.isSelf,
+      );
+      final identityFinder = find.byKey(
+        Key('device_card_identity_${onlineDevice.id}'),
+      );
+      expect(identityFinder, findsOneWidget);
+      await tester.tap(identityFinder);
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.tap(identityFinder);
+      await tester.pumpAndSettle();
+      expect(
+        bridge.mockDispatchedCommands.any(
+          (c) =>
+              c['op'] == 'connect' &&
+              c['target'] == onlineDevice.effectiveTarget,
+        ),
+        isTrue,
+      );
+    },
+  );
 }

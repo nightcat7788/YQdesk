@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../bridge/yq_ffi_bridge.dart';
@@ -11,12 +12,13 @@ import 'devices_screen.dart';
 import 'settings_screen.dart';
 
 enum YqNavTab {
-  assist('远程协助', Icons.connect_without_contact_rounded),
-  devices('我的设备', Icons.devices_rounded),
-  settings('设置', Icons.settings_rounded);
+  assist('远程协助', '本机识别码与伙伴远控驾驶舱', Icons.connect_without_contact_rounded),
+  devices('我的设备', '目录与局域网受控设备矩阵', Icons.devices_rounded),
+  settings('设置', '安全策略、网络与 OpenGNB 参数', Icons.settings_rounded);
 
-  const YqNavTab(this.label, this.icon);
+  const YqNavTab(this.label, this.subtitle, this.icon);
   final String label;
+  final String subtitle;
   final IconData icon;
 }
 
@@ -39,6 +41,60 @@ class HomeShell extends StatefulWidget {
 class _HomeShellState extends State<HomeShell> {
   YqNavTab _currentTab = YqNavTab.assist;
   YqSettingsSection _settingsSection = YqSettingsSection.general;
+  bool _quickConnectOpen = false;
+
+  @override
+  void initState() {
+    super.initState();
+    HardwareKeyboard.instance.addHandler(_handleGlobalKeyEvent);
+  }
+
+  @override
+  void dispose() {
+    HardwareKeyboard.instance.removeHandler(_handleGlobalKeyEvent);
+    super.dispose();
+  }
+
+  bool _handleGlobalKeyEvent(KeyEvent event) {
+    if (!mounted || _quickConnectOpen) return false;
+    if (event is! KeyDownEvent) return false;
+    if (event.logicalKey != LogicalKeyboardKey.keyK) return false;
+    final primaryModifier =
+        HardwareKeyboard.instance.isControlPressed ||
+        HardwareKeyboard.instance.isMetaPressed;
+    if (!primaryModifier || HardwareKeyboard.instance.isAltPressed) {
+      return false;
+    }
+    final state = widget.bridge.state;
+    if (state.session.isActive ||
+        state.prompt != null ||
+        state.session.pinAlert != null) {
+      return false;
+    }
+    final route = ModalRoute.of(context);
+    if (route != null && !route.isCurrent) return false;
+
+    _openQuickConnectPalette();
+    return true;
+  }
+
+  Future<void> _openQuickConnectPalette() async {
+    if (!mounted || _quickConnectOpen) return;
+    _quickConnectOpen = true;
+    try {
+      final res = await showDialog<YqCommandResult>(
+        context: context,
+        builder: (_) => YqQuickConnectDialog(bridge: widget.bridge),
+      );
+      if (res != null && mounted && !res.ok && res.message.isNotEmpty) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(SnackBar(content: Text(res.message)));
+      }
+    } finally {
+      _quickConnectOpen = false;
+    }
+  }
 
   void _openNetworkSettings() {
     setState(() {
@@ -117,15 +173,15 @@ class _HomeShellState extends State<HomeShell> {
                   radius: 1.25,
                   colors: isDark
                       ? const [
-                          Color(0x1C3B82F6),
-                          Color(0x091D4ED8),
+                          Color(0x14EA580C),
+                          Color(0x06C2410C),
                           Colors.transparent,
                         ]
                       : const [
-                          Color(0x0D2563EB),
+                          Color(0x0AEA580C),
                           Colors.transparent,
                         ],
-                  stops: isDark ? const [0.0, 0.46, 1.0] : const [0.0, 1.0],
+                  stops: isDark ? const [0.0, 0.44, 1.0] : const [0.0, 1.0],
                 ),
               ),
             ),
@@ -134,6 +190,16 @@ class _HomeShellState extends State<HomeShell> {
         Column(
           children: [
             controlledBanner,
+            if (isDesktop)
+              _DesktopPrecisionTopBar(
+                key: const Key('desktop_precision_top_bar'),
+                currentTab: _currentTab,
+                footerOnline: state.footerOnline,
+                footerStatus: state.footerStatus,
+                gnbRunning: state.gnb.running,
+                gnbVirtualIp: state.gnb.virtualIp,
+                onOpenQuickConnect: _openQuickConnectPalette,
+              ),
             Expanded(child: body),
           ],
         ),
@@ -156,7 +222,6 @@ class _HomeShellState extends State<HomeShell> {
               onToggleTheme: _cycleThemeMode,
               onAccountTap: _handleAccountAction,
             ),
-            VerticalDivider(width: 1, thickness: 1, color: p.border),
             Expanded(child: canvasStack),
           ],
         ),
@@ -265,149 +330,387 @@ class _DesktopSidebar extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    return Container(
-      width: 228,
-      decoration: BoxDecoration(
-        color: p.sidebarBg,
-        gradient: LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: isDark
-              ? const [Color(0xFF0E1624), Color(0xFF0B111C)]
-              : const [Color(0xFFFAFCFF), Color(0xFFF6F9FE)],
+    final specular = YqTheme.glassSpecularHighlight(isDark);
+    const radius = BorderRadius.all(Radius.circular(20));
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 12, 4, 12),
+      child: Container(
+        width: 224,
+        decoration: BoxDecoration(
+          color: p.sidebarBg,
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: isDark
+                ? const [Color(0xFF1A1B1F), Color(0xFF151619)]
+                : const [Color(0xFFFCFBF9), Color(0xFFF6F4EE)],
+          ),
+          borderRadius: radius,
+          border: Border.all(color: p.border, width: 1.0),
+          boxShadow: [
+            BoxShadow(
+              color: p.cardShadow.withAlpha(isDark ? 95 : 22),
+              blurRadius: isDark ? 20 : 14,
+              offset: const Offset(0, 6),
+            ),
+          ],
         ),
-      ),
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          return SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(14, 20, 14, 16),
-            child: ConstrainedBox(
-              constraints: BoxConstraints(
-                minHeight: math.max(0.0, constraints.maxHeight - 36.0),
-              ),
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Row(
+        child: ClipRRect(
+          borderRadius: radius,
+          child: Stack(
+            children: [
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  return SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(13, 18, 13, 14),
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        minHeight: math.max(0.0, constraints.maxHeight - 32.0),
+                      ),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          const YqBrandMark(
-                            key: Key('sidebar_brand_mark'),
-                            size: 36,
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
-                                  children: [
-                                    Flexible(
-                                      child: Text(
-                                        'YQdesk',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          color: p.textPrimary,
-                                          fontSize: 16.5,
-                                          fontWeight: FontWeight.w800,
-                                          letterSpacing: 0.25,
+                          Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Row(
+                                children: [
+                                  const YqBrandMark(
+                                    key: Key('sidebar_brand_mark'),
+                                    size: 36,
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Row(
+                                          children: [
+                                            Flexible(
+                                              child: Text(
+                                                'YQdesk',
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  color: p.textPrimary,
+                                                  fontSize: 16.5,
+                                                  fontWeight: FontWeight.w800,
+                                                  letterSpacing: 0.25,
+                                                ),
+                                              ),
+                                            ),
+                                            const SizedBox(width: 6),
+                                            Container(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    horizontal: 5.5,
+                                                    vertical: 1.5,
+                                                  ),
+                                              decoration: BoxDecoration(
+                                                color: p.navActiveBg,
+                                                borderRadius:
+                                                    BorderRadius.circular(5),
+                                                border: Border.all(
+                                                  color: p.navActiveBorder
+                                                      .withAlpha(140),
+                                                  width: 1.0,
+                                                ),
+                                              ),
+                                              child: Text(
+                                                'PRO',
+                                                style: YqTheme.monoStyle(
+                                                  color: p.navActiveFg,
+                                                  fontSize: 9.5,
+                                                  fontWeight: FontWeight.w800,
+                                                  letterSpacing: 0.4,
+                                                ),
+                                              ),
+                                            ),
+                                          ],
                                         ),
-                                      ),
-                                    ),
-                                    const SizedBox(width: 6),
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 5.5,
-                                        vertical: 1.5,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: p.navActiveBg,
-                                        borderRadius: BorderRadius.circular(5),
-                                        border: Border.all(
-                                          color: p.navActiveBorder.withAlpha(
-                                            135,
+                                        const SizedBox(height: 1),
+                                        Text(
+                                          '4:4:4 · 144Hz',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: YqTheme.monoStyle(
+                                            color: p.textMuted,
+                                            fontSize: 10.8,
+                                            fontWeight: FontWeight.w600,
                                           ),
-                                          width: 1.0,
                                         ),
-                                      ),
-                                      child: Text(
-                                        'PRO',
-                                        style: YqTheme.monoStyle(
-                                          color: p.navActiveFg,
-                                          fontSize: 9.5,
-                                          fontWeight: FontWeight.w800,
-                                          letterSpacing: 0.4,
-                                        ),
-                                      ),
+                                      ],
                                     ),
-                                  ],
-                                ),
-                                const SizedBox(height: 1),
-                                Text(
-                                  '4:4:4 · 144Hz',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: YqTheme.monoStyle(
-                                    color: p.textMuted,
-                                    fontSize: 10.8,
-                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 22),
+                              ...YqNavTab.values.map(
+                                (tab) => Padding(
+                                  padding: const EdgeInsets.only(bottom: 6),
+                                  child: _SidebarNavItem(
+                                    tab: tab,
+                                    selected: tab == currentTab,
+                                    onTap: () => onSelectTab(tab),
                                   ),
                                 ),
-                              ],
-                            ),
+                              ),
+                            ],
+                          ),
+                          Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              const SizedBox(height: 12),
+                              Divider(
+                                height: 18,
+                                color: p.border.withAlpha(190),
+                              ),
+                              _SidebarThemeToggle(
+                                key: const Key('sidebar_theme_toggle'),
+                                themeMode: themeMode,
+                                onTap: onToggleTheme,
+                              ),
+                              const SizedBox(height: 8),
+                              _AccountSidebarCard(
+                                key: const Key('account_sidebar_card'),
+                                account: account,
+                                onTap: onAccountTap,
+                              ),
+                              const SizedBox(height: 8),
+                              _FooterStatusPill(
+                                online: footerOnline,
+                                label: footerStatus.isNotEmpty
+                                    ? footerStatus
+                                    : (footerOnline ? '服务运行正常' : '离线模式'),
+                                fullWidth: true,
+                              ),
+                            ],
                           ),
                         ],
                       ),
-                      const SizedBox(height: 24),
-                      ...YqNavTab.values.map(
-                        (tab) => Padding(
-                          padding: const EdgeInsets.only(bottom: 6),
-                          child: _SidebarNavItem(
-                            tab: tab,
-                            selected: tab == currentTab,
-                            onTap: () => onSelectTab(tab),
+                    ),
+                  );
+                },
+              ),
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: IgnorePointer(
+                  child: Container(
+                    height: 1,
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        colors: [
+                          specular.withAlpha(0),
+                          specular,
+                          specular,
+                          specular.withAlpha(0),
+                        ],
+                        stops: const [0.0, 0.08, 0.92, 1.0],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _DesktopPrecisionTopBar extends StatefulWidget {
+  const _DesktopPrecisionTopBar({
+    super.key,
+    required this.currentTab,
+    required this.footerOnline,
+    required this.footerStatus,
+    required this.gnbRunning,
+    required this.gnbVirtualIp,
+    required this.onOpenQuickConnect,
+  });
+
+  final YqNavTab currentTab;
+  final bool footerOnline;
+  final String footerStatus;
+  final bool gnbRunning;
+  final String gnbVirtualIp;
+  final VoidCallback onOpenQuickConnect;
+
+  @override
+  State<_DesktopPrecisionTopBar> createState() =>
+      _DesktopPrecisionTopBarState();
+}
+
+class _DesktopPrecisionTopBarState extends State<_DesktopPrecisionTopBar> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = YqTheme.paletteOf(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final showSubtitle = MediaQuery.sizeOf(context).width >= 1060;
+    final telemetryLabel = widget.gnbRunning && widget.gnbVirtualIp.isNotEmpty
+        ? 'GNB · ${widget.gnbVirtualIp}'
+        : (widget.footerOnline ? '通道在线' : '离线模式');
+    final telemetryOnline = widget.gnbRunning || widget.footerOnline;
+
+    return Container(
+      height: 46,
+      padding: const EdgeInsets.symmetric(horizontal: 20),
+      decoration: BoxDecoration(
+        color: p.canvasBg.withAlpha(isDark ? 225 : 235),
+        border: Border(bottom: BorderSide(color: p.border, width: 1.0)),
+      ),
+      child: Row(
+        children: [
+          Icon(widget.currentTab.icon, size: 17, color: p.navActiveFg),
+          const SizedBox(width: 8),
+          Text(
+            widget.currentTab.label,
+            style: TextStyle(
+              color: p.textPrimary,
+              fontSize: 13.8,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 0.15,
+            ),
+          ),
+          if (showSubtitle) ...[
+            const SizedBox(width: 10),
+            Container(width: 1, height: 13, color: p.border),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                widget.currentTab.subtitle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: p.textMuted,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+          ] else
+            const Spacer(),
+          const SizedBox(width: 12),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4.5),
+            decoration: BoxDecoration(
+              color: telemetryOnline
+                  ? p.okBg.withAlpha(isDark ? 160 : 210)
+                  : p.cardSubtleBg,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(
+                color: telemetryOnline
+                    ? p.okBorder.withAlpha(isDark ? 150 : 130)
+                    : p.border,
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 6,
+                  height: 6,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: telemetryOnline
+                        ? YqTheme.emerald
+                        : const Color(0xFFF59E0B),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  telemetryLabel,
+                  style: YqTheme.monoStyle(
+                    color: telemetryOnline ? p.okFg : p.textSecondary,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 10),
+          MouseRegion(
+            cursor: SystemMouseCursors.click,
+            onEnter: (_) => setState(() => _hovered = true),
+            onExit: (_) => setState(() => _hovered = false),
+            child: Material(
+              color: _hovered ? p.cardHoverBg : p.cardSubtleBg,
+              borderRadius: BorderRadius.circular(999),
+              child: InkWell(
+                key: const Key('global_quick_connect_btn'),
+                borderRadius: BorderRadius.circular(999),
+                hoverColor: Colors.transparent,
+                onTap: widget.onOpenQuickConnect,
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 140),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 11,
+                    vertical: 5.5,
+                  ),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(
+                      color: _hovered
+                          ? p.navActiveBorder.withAlpha(180)
+                          : p.borderStrong,
+                      width: 1.0,
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.search_rounded,
+                        size: 14.5,
+                        color: _hovered ? p.navActiveFg : p.textSecondary,
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        '速连搜索',
+                        style: TextStyle(
+                          color: _hovered ? p.textPrimary : p.textSecondary,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 5.5,
+                          vertical: 1.5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: p.cardBg,
+                          borderRadius: BorderRadius.circular(5),
+                          border: Border.all(color: p.border),
+                        ),
+                        child: Text(
+                          'Ctrl+K',
+                          style: YqTheme.monoStyle(
+                            color: p.textMuted,
+                            fontSize: 10.2,
+                            fontWeight: FontWeight.w700,
                           ),
                         ),
                       ),
                     ],
                   ),
-                  Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      const SizedBox(height: 12),
-                      Divider(height: 20, color: p.border.withAlpha(180)),
-                      _SidebarThemeToggle(
-                        key: const Key('sidebar_theme_toggle'),
-                        themeMode: themeMode,
-                        onTap: onToggleTheme,
-                      ),
-                      const SizedBox(height: 8),
-                      _AccountSidebarCard(
-                        key: const Key('account_sidebar_card'),
-                        account: account,
-                        onTap: onAccountTap,
-                      ),
-                      const SizedBox(height: 8),
-                      _FooterStatusPill(
-                        online: footerOnline,
-                        label: footerStatus.isNotEmpty
-                            ? footerStatus
-                            : (footerOnline ? '服务运行正常' : '离线模式'),
-                        fullWidth: true,
-                      ),
-                    ],
-                  ),
-                ],
+                ),
               ),
             ),
-          );
-        },
+          ),
+        ],
       ),
     );
   }
@@ -463,15 +766,6 @@ class _SidebarNavItemState extends State<_SidebarNavItem> {
               : null,
           borderRadius: BorderRadius.circular(11),
           border: Border.all(color: borderColor, width: 1.0),
-          boxShadow: selected
-              ? [
-                  BoxShadow(
-                    color: p.navActiveBorder.withAlpha(isDark ? 42 : 24),
-                    blurRadius: 12,
-                    offset: const Offset(0, 2),
-                  ),
-                ]
-              : null,
         ),
         child: Material(
           color: Colors.transparent,
@@ -487,21 +781,12 @@ class _SidebarNavItemState extends State<_SidebarNavItem> {
                 children: [
                   AnimatedContainer(
                     duration: const Duration(milliseconds: 160),
-                    width: 2.5,
+                    width: 3.0,
                     height: selected ? 18 : 0,
                     margin: EdgeInsets.only(right: selected ? 10 : 0),
                     decoration: BoxDecoration(
                       color: p.navActiveBorder,
                       borderRadius: BorderRadius.circular(99),
-                      boxShadow: selected
-                          ? [
-                              BoxShadow(
-                                color: p.navActiveBorder.withAlpha(190),
-                                blurRadius: 6,
-                                spreadRadius: 0.4,
-                              ),
-                            ]
-                          : null,
                     ),
                   ),
                   Icon(
