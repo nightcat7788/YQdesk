@@ -763,7 +763,7 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
                 left: 14,
                 child: SafeArea(
                   child: Material(
-                    color: const Color(0xE60D1526),
+                    color: const Color(0xE617181B),
                     borderRadius: BorderRadius.circular(999),
                     elevation: 8,
                     child: InkWell(
