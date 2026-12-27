@@ -32,6 +32,18 @@ fn same_canonical_path(a: &Path, b: &Path) -> bool {
         .eq_ignore_ascii_case(&cb.to_string_lossy())
 }
 
+/// Returns `true` when overwriting `%ProgramFiles%\YQdesk\yq-service.exe`
+/// from a different source binary while the Windows service is currently
+/// running, so `install_service` must stop the service first to release image
+/// locks on `yq-service.exe` and its Job-Object children (`--agent`, `gnb.exe`).
+pub(crate) fn should_stop_service_before_staging(
+    exe_path: &Path,
+    target_exe: &Path,
+    service_running: bool,
+) -> bool {
+    service_running && !same_canonical_path(exe_path, target_exe)
+}
+
 fn copy_regular_non_reparse_file(src: &Path, dst: &Path) -> Result<(), String> {
     ensure_not_reparse_point(src)?;
     ensure_not_reparse_point(dst)?;
@@ -294,7 +306,16 @@ mod win_impl {
         }
 
         let effective_exe = if !custom_data_dir {
-            stage_service_binaries_to_dir(exe_path, &default_program_files_install_dir(), true)?
+            let target_dir = default_program_files_install_dir();
+            let target_exe = target_dir.join("yq-service.exe");
+            if should_stop_service_before_staging(
+                exe_path,
+                &target_exe,
+                yq_ffi::query_scm_service_status().running,
+            ) {
+                stop_service(root_dir)?;
+            }
+            stage_service_binaries_to_dir(exe_path, &target_dir, true)?
         } else {
             ensure_not_reparse_point(exe_path)?;
             exe_path.to_path_buf()
@@ -675,6 +696,24 @@ mod tests {
         // Idempotent re-staging from the already-staged location succeeds cleanly.
         let staged_again = stage_service_binaries_to_dir(&staged_exe, &target_dir, false).unwrap();
         assert_eq!(staged_again, staged_exe);
+
+        // Stopping before staging is required only when upgrading from a
+        // different source binary while the service is currently running.
+        assert!(should_stop_service_before_staging(
+            &src_svc,
+            &staged_exe,
+            true
+        ));
+        assert!(!should_stop_service_before_staging(
+            &src_svc,
+            &staged_exe,
+            false
+        ));
+        assert!(!should_stop_service_before_staging(
+            &staged_exe,
+            &staged_exe,
+            true
+        ));
 
         #[cfg(windows)]
         {

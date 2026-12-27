@@ -32,7 +32,8 @@ use yq_core::protocol::{
 };
 
 use super::{
-    bstr_to_string, extract_node_info, hwnd_from_u64, hwnd_to_u64, read_window_title, run_with_uia,
+    UiaImpersonation, bstr_to_string, extract_node_info, hwnd_from_u64, hwnd_to_u64,
+    read_window_title, run_with_uia_impersonated,
 };
 use crate::input::{DisplayMap, SendInputInjector, YQ_INJECT_TAG, virtual_desktop_bounds};
 
@@ -413,8 +414,23 @@ fn send_foreground_keys(keys: &[ParsedKey]) -> Result<(), PlatformError> {
 
 /// Executes a foreground or `--bg` background UI Automation operation.
 pub fn perform_ui_action(req: &UiActionRequest) -> Result<UiActionResponse, PlatformError> {
+    perform_ui_action_with_impersonation(req, None)
+}
+
+/// Executes a foreground or `--bg` background UI Automation operation,
+/// optionally impersonating the logged-in console user (`console_session_id`)
+/// inside the `yq-uia-worker` OS thread before `CoInitializeEx` and any
+/// UIA/Win32 calls.
+pub fn perform_ui_action_with_impersonation(
+    req: &UiActionRequest,
+    console_session_id: Option<u32>,
+) -> Result<UiActionResponse, PlatformError> {
     let req_owned = req.clone();
-    run_with_uia(move |uia, walker| {
+    let impersonation = match console_session_id {
+        Some(sid) => UiaImpersonation::ConsoleSession(sid),
+        None => UiaImpersonation::None,
+    };
+    run_with_uia_impersonated(impersonation, move |uia, walker| {
         let resolved = resolve_target(uia, walker, req_owned.hwnd, &req_owned.selector)?;
         let resolved_hwnd = hwnd_to_u64(resolved.root_hwnd);
 
