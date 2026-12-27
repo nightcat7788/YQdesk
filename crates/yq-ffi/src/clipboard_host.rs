@@ -48,11 +48,12 @@ const CLIPBOARD_CHANNEL_CAP: usize = 64;
 const LOCAL_WRITE_CAP: usize = 16;
 const MOUNT_ACK_FALLBACK: Duration = Duration::from_millis(1500);
 
-/// Formats a byte size into a concise human-readable label (`KB` / `MB` / `GB`).
+/// Formats a byte size into a concise human-readable label (`KB` / `MB` / `GB` / `TB`).
 pub fn format_byte_size(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
     const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
     let b = bytes as f64;
     if bytes < 1024 {
         format!("{bytes} B")
@@ -60,8 +61,10 @@ pub fn format_byte_size(bytes: u64) -> String {
         format!("{:.1} KB", b / KB)
     } else if b < GB {
         format!("{:.1} MB", b / MB)
-    } else {
+    } else if b < TB {
         format!("{:.2} GB", b / GB)
+    } else {
+        format!("{:.2} TB", b / TB)
     }
 }
 
