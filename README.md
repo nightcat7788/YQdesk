@@ -1,8 +1,8 @@
 # YQdesk (v0.2.0)
 
-**YQdesk** 是一款基于 **Rust 核心 + `iroh` (QUIC) P2P 直连/自建中继 + GPU 零拷贝硬件编解码 + Flutter 液态玻璃五端界面 + AI Agent CLI** 的高性能、可私有化部署远程桌面与远程运维套件。
+**YQdesk** 是一款基于 **Rust 核心 + `iroh` (QUIC) P2P 直连/自建中继 + GPU 零拷贝硬件编解码 + Flutter 钛金暖碳 Bento 五端界面 + AI Agent CLI** 的高性能、可私有化部署远程桌面与远程运维套件。
 
-设计目标聚焦四件事：**连得上**（P2P 打洞优先、局域网 Ed25519 签名信标发现、OpenGNB 虚拟专网直连与自托管中继无缝兜底）、**传得快**（全链路 GPU 显存零拷贝四槽纹理池、17 字节裸鼠标 Datagram、多流 SHA-256 断点续传与 COM `IDataObject` 流式剪贴板）、**操控顺**（液态玻璃 UI、磁吸悬浮球控制中心、流畅/高清/原画三档热切、YUV 4:4:4 无损文字模式、144Hz 高刷、MttVDD 虚拟屏与防采集穿透隐私屏）、**可编排**（原生 `yq-cli` 与 Windows `IUIAutomation` 后台无打扰 GUI 自动化，一键接入 Claude Code / Codex / Antigravity）。
+设计目标聚焦四件事：**连得上**（P2P 打洞优先、局域网 Ed25519 签名信标发现、OpenGNB 虚拟专网直连与自托管中继无缝兜底）、**传得快**（全链路 GPU 显存零拷贝四槽纹理池、17 字节裸鼠标 Datagram、多流 SHA-256 断点续传与 COM `IDataObject` 流式剪贴板）、**操控顺**（Titanium Graphite & Signal Amber 钛金暖碳 Bento UI、悬浮胶囊侧导岛、全局 `Ctrl+K` 速连命令面板、非对称 Bento 驾驶舱、磁吸悬浮球控制中心、流畅/高清/原画三档热切、YUV 4:4:4 无损文字模式、144Hz 高刷、MttVDD 虚拟屏与防采集穿透隐私屏）、**可编排**（原生 `yq-cli` 与 Windows `IUIAutomation` 后台无打扰 GUI 自动化，一键接入 Claude Code / Codex / Antigravity）。
 
 ---
 
@@ -11,7 +11,7 @@
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │                     主控终端 / 浏览器门户 / AI Agent CLI                      │
-│  app_flutter/ (五端液态玻璃 UI) · yq-cli (AI 自动化/运维 CLI) · WebCodecs SPA  │
+│  app_flutter/ (五端钛金暖碳 Bento UI) · yq-cli (AI 自动化/运维 CLI) · WebCodecs SPA │
 │  crates/yq-app-desktop/ (Windows Slint 原生轻量客户端，并存维护)               │
 └───────────────────┬─────────────────────────────────────┬────────────────────┘
                     │ dart:ffi (C-ABI) + DXGI 四槽纹理桥   │ Rust 直接调用
@@ -39,7 +39,7 @@
 | `crates/yq-service` | `0.2.0` | Windows `SYSTEM` 无人值守系统服务（`yq-service.exe`）：Session 0 守护、`Default ↔ Winlogon` 安全桌面跟随（穿透 UAC 与锁屏）、`%ProgramFiles%\YQdesk` 受保护二进制托管、NTFS Owner/SDDL 加固、Job Object 子进程防孤儿回收与心跳失活无感回退。 |
 | `crates/yq-cli` | `0.2.0` | 跨平台 CLI 与 AI Agent 远程操控客户端（`yq-cli`）：免画面视频暂停直连，支持设备发现、五维网络诊断、远程命令/交互终端、递归文件/文件夹传输、窗口枚举/定向截屏、Windows UIA 控件树探测与 `--bg` 后台无打扰操作。 |
 | `crates/yq-server` | `0.2.0` | Linux / Windows 单二进制自托管服务端（SQLite WAL）：账号与设备多租户隔离、9 位设备短 ID、OpenGNB 账号/房间虚拟专网协调、内置 WebCodecs 浏览器门户、15 分钟限时可撤回分享与内嵌 `iroh-relay` 中继。 |
-| `app_flutter` | `0.2.0+2` | 五端自适应 Flutter 客户端（Windows / Linux / macOS / Android / iOS）：液态玻璃高对比浅色/深色主题、磁吸悬浮球控制中心、FPS 相对游戏鼠标锁定、三抽屉互斥工作台与原生 Win32 拖拽/选文件桥。 |
+| `app_flutter` | `0.2.0+2` | 五端自适应 Flutter 客户端（Windows / Linux / macOS / Android / iOS）：Titanium Graphite & Signal Amber 深色旗舰与 Warm Sandstone 浅色双主题、悬浮胶囊侧导岛、`Ctrl+K` 速连命令面板、非对称 Bento 驾驶舱、磁吸悬浮球控制中心、FPS 相对游戏鼠标锁定、三抽屉互斥工作台与原生 Win32 拖拽/选文件桥。 |
 | `crates/yq-app-desktop` | `0.2.0` | Windows Slint 原生轻量客户端（支持双击启动 GUI 及命令行子模式）。 |
 | `crates/yq-bench` | `0.2.0` | 端到端延迟、首帧、弱网损伤链路（丢包/限速/抖动）、FEC 与拥塞控制基准测试工具。 |
 
@@ -60,14 +60,14 @@
 - **COM `IDataObject` 智能双模剪贴板与 1 TiB / 25 万文件免临时盘断点续传**：
   - Windows 主控/被控之间直接 `Ctrl+C` / `Ctrl+V` 复制粘贴文本、PNG 截图以及文件/文件夹：常规批量走 STA COM `IDataObject` + `IStream` 零预占按需流式拉取（自带私有回声隔离标记与重解析点拦截）；当复制内容超过 `2 GiB` 或目录超出 `2,048` 项单包上限时，智能展示「断点续传拉取」一键转入 `FileEngine` 续传并自动挂载本地 `CF_HDROP`。
   - 支持资源管理器拖入画面一键发送、侧滑双目录文件管理器与 `yq-cli cp`：**单文件上限 1 TiB**（`>= 64 MiB` 采用 O(1) 采样指纹秒级开传 + `16 MiB` 分段 SHA-256 流式校验 + `.part.yq` 断点续传）、**超大文件夹免临时盘目录树同步**（最高 250,000 条目、原位跳过已完好子文件、小文件合并流）、**双向暂停 / 继续 / 失败重试**以及网络闪断重连自动续传（100% 向后兼容旧版 `YQDIR01` 对端）。
-- **液态玻璃 UI、游戏鼠标与移动触控双擎**：
-  - 全新液态玻璃（Liquid Glass）视觉语言，支持浅色/深色主题、设备墙网格/列表视图、磁吸贴边悬浮球控制中心、FPS 相对鼠标（`WM_INPUT` 原始位移 + 安全弹窗/最小化自动解锁）及 XInput 手柄透传、云键位预设与宏录制。
+- **钛金暖碳 Bento UI、游戏鼠标与移动触控双擎**：
+  - 全新 **Titanium Graphite (`#111214`/`#17181B`/`#1B1C20`) & Signal Amber (`#EA580C`/`#F97316`)** 深色旗舰视觉体系（搭配 Warm Sandstone 浅色主题），采用桌面悬浮胶囊侧导岛（Floating Capsule Rail）、顶部仪器状态栏 + 全局 `Ctrl+K` 速连命令面板、非对称 `11:9` Bento 远程协助驾驶舱、设备墙网格/列表视图、磁吸贴边悬浮球控制中心、FPS 相对鼠标（`WM_INPUT` 原始位移 + 安全弹窗/最小化自动解锁）及 XInput 手柄透传、云键位预设与宏录制。
   - 移动端/平板内置虚拟触控板与 `1x–4x` 双指捏合直点双模式、锁态修饰键条与 `Windows ↔ macOS (Ctrl ↔ Cmd)` 键位互换。
 - **AI Agent GUI 操控与 `yq-cli`**：
   - 通过 `yq-cli` 自动化驱动远程 Windows 设备（自动暂停视频流，极低带宽开销）：支持 `devices`、`doctor`、`exec`、`shell`、`cp`、`windows`、`shot` 以及 `ui tree / invoke / set-value / click / type / key / scroll --bg`（基于 `IUIAutomation` 后台操作，不抢占被控端鼠标光标与前台焦点）。
   - 支持在客户端「设置 › 常规」或 `yq-cli skill install` 一键为 **Claude Code**、**Codex**、**Antigravity** 写入 `yqdesk-remote/SKILL.md`。
 - **WebCodecs 浏览器门户与 15 分钟限时分享**：
-  - `yq-server` 内置零安装 WebCodecs (`VideoDecoder`) 单页工作台（`GET /`），支持免登录 9 位 ID + 验证码直连远程桌面或轻量终端，含客户端解码队列背压自愈与服务端零拷贝关键帧缓存。
+  - `yq-server` 内置零安装 WebCodecs (`VideoDecoder`) 单页工作台（`GET /`），采用 Titanium Graphite & Signal Amber 悬浮顶栏与精密 Bento 卡片设计，支持免登录 9 位 ID + 验证码直连远程桌面或轻量终端，含客户端解码队列背压自愈与服务端零拷贝关键帧缓存。
   - 支持生成 15 分钟限时只读分享链接（`GET /s/{share_token}`）：临时验证码纯内存零落盘、硬锁 `permission::VIEW`、`POST /action` 恒返 `403`、多访客复用同一共享只读会话并发观看、主持人一键撤回秒级掐断所有活跃流。
 - **五维网络诊断、隐私屏与 `SYSTEM` 无人值守服务**：
   - 内置五维网络诊断（`doctor`）：一键检测本地网卡、DNS 解析、目录服务 API、中继 TLS 通道与 UDP/QUIC 直连/打洞状态。

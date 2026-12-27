@@ -14,10 +14,10 @@ app_flutter/
 │       ├── bridge/yq_ffi_bridge.dart     # dart:ffi 动态库绑定、状态轮询、refreshLan/runNetworkDoctor 探测、headlessFiles 建连、标签管理、富剪贴板与 IDataObject 流式同步、虚拟屏/VDD 自动安装、限时分享、AI Skill 一键安装与无 DLL Mock 模式
 │       ├── input/scancode_map.dart       # Flutter PhysicalKeyboardKey -> PC AT Set-1 硬件扫描码映射
 │       ├── models/yq_state.dart          # 不可变状态模型（设备、彩色标签与硬件健康摘要、局域网设备、网络诊断 doctor、安全、会话遥测、headlessFiles、光标形态、画质、虚拟屏与 VDD busy 状态、限时分享、文件传输、virtual_ready 流式剪贴板、AI Skill 状态）
-│       ├── theme/yq_theme.dart           # 高对比浅色/深色双主题 Token、中文字体回退栈与等宽样式助手
+│       ├── theme/yq_theme.dart           # Titanium Graphite & Signal Amber 深色旗舰 / Warm Sandstone 浅色双主题 Token、中文字体回退栈与等宽样式助手
 │       ├── screens/
-│       │   ├── home_shell.dart           # 响应式主框架（桌面侧边栏/移动端底栏 + 一键三态主题切换）
-│       │   ├── assist_screen.dart        # 远程协助页（宽屏双主卡等高对齐、智能粘贴拆分、15 分钟限时只读网页分享生成/复制/撤回胶囊、四态局域网发现与最近连接网格）
+│       │   ├── home_shell.dart           # 响应式主框架（桌面悬浮胶囊侧导岛 Floating Capsule Rail + 顶部仪器状态栏 + 全局 Ctrl+K 速连快捷键 / 移动端底栏 + 一键三态主题切换）
+│       │   ├── assist_screen.dart        # 远程协助页（非对称 11:9 Bento 驾驶舱双主卡严格等高对齐、下沉式 ID 读数槽、智能粘贴拆分、15 分钟限时只读网页分享生成/复制/撤回胶囊、四态局域网发现与最近连接网格）
 │       │   ├── devices_screen.dart       # 我的设备页（全量在线/离线设备墙、局域网与动态彩色标签筛选、硬件健康摘要、双高频按钮 +「⋯」更多菜单）
 │       │   ├── settings_screen.dart      # 二级设置页（本机信息含硬件健康状态 / 常规含 VDD 自动下载安装与 AI Agent Skill 集成 / 安全未保存提示 / 网络含五维「网络诊断」 / 关于）
 │       │   └── stream_screen.dart        # 远控串流画布（零拷贝 Texture、免画面后台文件双栏工作台、自适应虚拟屏/扩展副屏联动、原生中文 IME、键鼠捕获、远端锁鼠提示、拖拽挂载剪贴板与顶部四态同步胶囊）
@@ -27,7 +27,7 @@ app_flutter/
 │           ├── virtual_keybar.dart       # 底部可折叠锁定态修饰键条（Ctrl/Alt/Shift/Win/F1-F12/Mac映射/中文键盘）
 │           ├── terminal_panel.dart       # 双形态复用加密终端（免桌面全屏模式 + 会话内深色毛玻璃侧滑抽屉）
 │           ├── file_transfer_drawer.dart # 双形态双向文件管理器（会话侧滑抽屉 + 免画面全屏双栏工作台、本机/远端四态目录浏览、文件夹整棵一键收发 + 传输队列）
-│           ├── dialogs.dart              # 账号登录注册、被控授权、公钥告警、备注/彩色标签编辑、密码/后台文件与局域网验证码直连、WOL 唤醒弹窗
+│           ├── dialogs.dart              # 全局 Ctrl+K 速连命令面板（YqQuickConnectDialog）、账号登录注册、被控授权、公钥告警、备注/彩色标签编辑、密码/后台文件与局域网验证码直连、WOL 唤醒弹窗
 │           └── status_banner.dart        # 高对比状态横条、分段胶囊、桌面微光悬停容器 YqHoverCard 与卡片底座
 ├── windows/runner/
 │   ├── flutter_window.{h,cpp}            # 顶层全屏切换、WM_INPUT 零跳原始相对鼠标与 ShowCursor 配对、WM_DROPFILES 拖放、OnDestroy 优雅关停 FFI
