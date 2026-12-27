@@ -84,6 +84,9 @@ pub fn is_transient_disconnect_error(err: Option<&str>) -> bool {
         || lower.contains("connection")
         || lower.contains("stream")
         || lower.contains("transport")
+        || lower.contains("incomplete")
+        || lower.contains("stopped")
+        || lower.contains("lost")
         || raw.contains("断开")
         || raw.contains("超时")
         || raw.contains("连接")
@@ -318,11 +321,19 @@ mod tests {
     }
 
     #[test]
-    fn registry_collects_incomplete_and_excludes_user_cancelled_on_reconnect() {
+    fn registry_collects_incomplete_and_excludes_user_cancelled_and_permanent_errors_on_reconnect()
+    {
         let mut reg = TransferResumeRegistry::default();
         reg.record_send([1; 16], PathBuf::from("C:/a.iso"), false, false);
         reg.record_send([2; 16], PathBuf::from("C:/b.iso"), false, false);
         reg.record_send([3; 16], PathBuf::from("C:/done.iso"), false, false);
+        reg.record_send([5; 16], PathBuf::from("C:/corrupt.iso"), false, false);
+        reg.record_send(
+            [6; 16],
+            PathBuf::from("C:/peer_cancelled.iso"),
+            false,
+            false,
+        );
         reg.record_pending_pull(r"C:\Remote\BigFolder".to_owned());
         reg.mark_cancelled([2; 16]);
 
@@ -340,19 +351,54 @@ mod tests {
                 Direction::Send,
                 "b.iso",
                 TransferState::Failed,
-                Some("cancelled"),
+                Some("Cancelled"),
                 2,
             ),
             mk_view(3, Direction::Send, "done.iso", TransferState::Done, None, 3),
+            // Real `yq-core` worker/tree_sync error on transient stream drop: `Some("Incomplete")`.
             mk_view(
                 4,
                 Direction::Recv,
                 "BigFolder",
                 TransferState::Failed,
-                Some("transport connection closed"),
+                Some("Incomplete"),
                 4,
             ),
+            // Permanent errors must NEVER auto-resume on reconnect.
+            mk_view(
+                5,
+                Direction::Send,
+                "corrupt.iso",
+                TransferState::Failed,
+                Some("HashMismatch"),
+                5,
+            ),
+            mk_view(
+                6,
+                Direction::Send,
+                "peer_cancelled.iso",
+                TransferState::Failed,
+                Some("Cancelled"),
+                6,
+            ),
         ];
+
+        assert!(is_transient_disconnect_error(Some("Incomplete")));
+        assert!(is_transient_disconnect_error(Some("stream stopped")));
+        assert!(is_transient_disconnect_error(Some("connection lost")));
+        for perm in [
+            "HashMismatch",
+            "Cancelled",
+            "Busy",
+            "TooLarge",
+            "NameRejected",
+            "IoFailed",
+        ] {
+            assert!(
+                !is_transient_disconnect_error(Some(perm)),
+                "permanent error {perm:?} must not auto-resume"
+            );
+        }
 
         let resume = reg.collect_incomplete_for_reconnect(&views);
         assert_eq!(

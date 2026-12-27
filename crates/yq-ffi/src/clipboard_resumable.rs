@@ -12,13 +12,23 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use yq_core::file::{FileEngine, FileTransport, is_symlink_or_reparse};
-use yq_core::protocol::{ControlMessage, FOLDER_ULTRA_MAX_ENTRIES, TransferId};
+use yq_core::protocol::{
+    CLIPBOARD_FILES_MAX_ITEMS, CONTROL_MAX_LEN, ControlMessage, FOLDER_ULTRA_MAX_ENTRIES,
+    TransferId, encode_control,
+};
 
 use crate::service_ipc::{ServiceAgentContext, ensure_not_reparse_point};
 
 /// Default threshold (`2 GiB`) above which a virtual clipboard offer also
 /// advertises `VirtualResumableHint` for one-click resumable `FileEngine` pull.
 pub const CLIPBOARD_RESUMABLE_HINT_MIN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Maximum number of top-level root entries allowed in a single
+/// `ClipboardPullResumable` batch (`128`, matching `CLIPBOARD_FILES_MAX_ITEMS`).
+/// Keeps `ControlMessage::ClipboardStageFiles` (`<= 2,068 B`) strictly far below
+/// `CONTROL_MAX_LEN` (`64 KiB`), while 1..=128 copied folders containing up to
+/// `250,000` nested files each still transfer cleanly via `tree_sync`.
+pub const MAX_RESUMABLE_CLIPBOARD_ROOTS: usize = CLIPBOARD_FILES_MAX_ITEMS;
 
 /// Upper bound when continuing a lightweight count/size walk past the 2,048
 /// virtual-clipboard wire cap so the UI shows accurate total counts up to
@@ -69,6 +79,12 @@ pub fn large_virtual_hint_message(formatted_size: &str) -> String {
     format!("按 Ctrl+V 流式粘贴（{formatted_size}），或点击断点续传拉取")
 }
 
+/// Guidance message when the user copies more than `MAX_RESUMABLE_CLIPBOARD_ROOTS`
+/// (`128`) top-level items directly instead of copying their parent directory.
+pub fn too_many_roots_message() -> String {
+    format!("单次断点续传最多支持 {MAX_RESUMABLE_CLIPBOARD_ROOTS} 个顶层项目，请直接复制其父文件夹")
+}
+
 /// Validates and serves an incoming `ControlMessage::ClipboardPullResumable`
 /// request against the active whitelisted `source_roots` for `batch_id`.
 ///
@@ -116,6 +132,17 @@ pub async fn handle_controlled_clipboard_pull_resumable(
             .await;
         return;
     };
+
+    if roots.len() > MAX_RESUMABLE_CLIPBOARD_ROOTS {
+        let _ = transport
+            .send_control(ControlMessage::ClipboardFilesMounted {
+                batch_id,
+                ok: false,
+                message: too_many_roots_message(),
+            })
+            .await;
+        return;
+    }
 
     let mut validated: Vec<(PathBuf, bool)> = Vec::with_capacity(roots.len());
     for root in roots {
@@ -218,17 +245,34 @@ pub async fn handle_controlled_clipboard_pull_resumable(
         }
     }
 
-    let _ = transport
-        .send_control(ControlMessage::ClipboardStageFiles {
-            batch_id,
-            transfer_ids,
-        })
-        .await;
+    let stage_msg = ControlMessage::ClipboardStageFiles {
+        batch_id,
+        transfer_ids: transfer_ids.clone(),
+    };
+    let within_control_limit = encode_control(&stage_msg).is_ok_and(|f| f.len() <= CONTROL_MAX_LEN);
+    if !within_control_limit {
+        for tid in transfer_ids {
+            engine.cancel(tid);
+        }
+        let _ = transport
+            .send_control(ControlMessage::ClipboardFilesMounted {
+                batch_id,
+                ok: false,
+                message: too_many_roots_message(),
+            })
+            .await;
+        return;
+    }
+
+    let _ = transport.send_control(stage_msg).await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::mpsc;
+    use yq_core::file::{FileEngineConfig, FileEvent};
+    use yq_core::testutil::connected_pair_with_permission;
 
     #[test]
     fn resumable_hint_threshold_triggers_for_over_2gib_or_truncated() {
@@ -251,6 +295,82 @@ mod tests {
         assert_eq!(
             truncated_hint_message(3500),
             "远端已复制超大目录（共 3500 项）· 点击断点续传拉取"
+        );
+    }
+
+    #[test]
+    fn max_roots_stage_frame_stays_strictly_within_control_max_len() {
+        let ids: Vec<TransferId> = (0..MAX_RESUMABLE_CLIPBOARD_ROOTS)
+            .map(|i| [i as u8; 16])
+            .collect();
+        let frame = encode_control(&ControlMessage::ClipboardStageFiles {
+            batch_id: u64::MAX,
+            transfer_ids: ids,
+        })
+        .expect("max-roots ClipboardStageFiles must encode");
+        assert!(
+            frame.len() <= CONTROL_MAX_LEN,
+            "stage frame {} exceeds CONTROL_MAX_LEN {}",
+            frame.len(),
+            CONTROL_MAX_LEN
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_pull_resumable_hard_refuses_over_128_top_level_roots_without_offering() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (controlled, controller) =
+            connected_pair_with_permission(yq_core::protocol::permission::CONTROL).await;
+        let (ev_tx, _ev_rx) = mpsc::channel::<FileEvent>(16);
+        let engine = FileEngine::new(
+            Arc::new(Arc::clone(&controlled)) as Arc<dyn FileTransport>,
+            controlled.peer_features(),
+            FileEngineConfig {
+                receive_dir: tmp.path().to_path_buf(),
+                browse_root: tmp.path().to_path_buf(),
+                granted_control: true,
+            },
+            ev_tx,
+        )
+        .unwrap();
+
+        let mut ctrl_rx = controller.subscribe_control();
+        let roots: Vec<PathBuf> = (0..=MAX_RESUMABLE_CLIPBOARD_ROOTS)
+            .map(|i| tmp.path().join(format!("top_{i}.txt")))
+            .collect();
+
+        handle_controlled_clipboard_pull_resumable(
+            77,
+            Some(roots),
+            Arc::clone(&engine),
+            Arc::new(Arc::clone(&controlled)) as Arc<dyn FileTransport>,
+            None,
+        )
+        .await;
+
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Ok(ControlMessage::ClipboardFilesMounted {
+                    batch_id: 77,
+                    ok,
+                    message,
+                }) = ctrl_rx.recv().await
+                {
+                    break (ok, message);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!reply.0, "over-limit roots must be rejected");
+        assert!(
+            reply.1.contains("父文件夹"),
+            "rejection should guide user to copy parent folder: {}",
+            reply.1
+        );
+        assert!(
+            engine.snapshot().is_empty(),
+            "engine must not enqueue any offers when roots exceed MAX_RESUMABLE_CLIPBOARD_ROOTS"
         );
     }
 }

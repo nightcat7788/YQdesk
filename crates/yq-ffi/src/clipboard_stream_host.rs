@@ -40,8 +40,9 @@ use yq_platform_windows::clipboard_stream::{
 
 use crate::clipboard_host::format_byte_size;
 use crate::clipboard_resumable::{
-    CLIPBOARD_RESUMABLE_HINT_MIN_BYTES, MAX_RESUMABLE_SCAN_ENTRIES, ResumableClipboardHint,
-    large_virtual_hint_message, should_emit_resumable_hint_with_threshold, truncated_hint_message,
+    CLIPBOARD_RESUMABLE_HINT_MIN_BYTES, MAX_RESUMABLE_CLIPBOARD_ROOTS, MAX_RESUMABLE_SCAN_ENTRIES,
+    ResumableClipboardHint, large_virtual_hint_message, should_emit_resumable_hint_with_threshold,
+    too_many_roots_message, truncated_hint_message,
 };
 use crate::service_ipc::ServiceAgentContext;
 use crate::state::{AppState, ClipboardSyncSnapshot};
@@ -158,7 +159,9 @@ pub fn scan_virtual_clipboard_offer(
             continue;
         }
         seen_roots.push(root.clone());
-        source_roots.push(root.clone());
+        if source_roots.len() <= MAX_RESUMABLE_CLIPBOARD_ROOTS {
+            source_roots.push(root.clone());
+        }
 
         if total_entries >= MAX_RESUMABLE_SCAN_ENTRIES {
             truncated = true;
@@ -922,19 +925,37 @@ impl VirtualClipboardHost {
             }
 
             let peer_ultra = host.peer_supports_ultra();
+            let too_many_roots = scanned.source_roots.len() > MAX_RESUMABLE_CLIPBOARD_ROOTS;
             let min_bytes = host.resumable_hint_min_bytes.load(Ordering::Acquire);
-            let emit_hint = should_emit_resumable_hint_with_threshold(
-                peer_ultra,
-                scanned.total_bytes,
-                scanned.truncated,
-                min_bytes,
-            );
+            let emit_hint = !too_many_roots
+                && should_emit_resumable_hint_with_threshold(
+                    peer_ultra,
+                    scanned.total_bytes,
+                    scanned.truncated,
+                    min_bytes,
+                );
             let batch_id = host.next_batch_id.fetch_add(1, Ordering::Relaxed);
             let display_count = if scanned.streamable_files > 0 {
                 scanned.streamable_files
             } else {
                 scanned.entries.len() as u32
             };
+
+            if scanned.truncated && peer_ultra && too_many_roots {
+                host.notify_controller_takeover();
+                let mut snap = virtual_snap(
+                    "error",
+                    "local_to_remote",
+                    batch_id,
+                    (0, scanned.total_entries.min(u32::MAX as u64) as u32),
+                    (0, scanned.total_bytes),
+                    too_many_roots_message(),
+                );
+                snap.truncated = true;
+                snap.can_pull_resumable = false;
+                host.update_controller_snapshot(snap);
+                return;
+            }
 
             let send_entries_offer = !(scanned.truncated && peer_ultra);
             let offer_msg = if send_entries_offer {
@@ -1268,18 +1289,28 @@ impl VirtualClipboardHost {
                     slot.queue.fail(message.clone());
                     let snap_opt = {
                         let inb = self.lock_in();
+                        let hint_match = inb
+                            .resumable_hint
+                            .as_ref()
+                            .filter(|h| h.batch_id == slot.batch_id)
+                            .cloned();
                         inb.active_offer
                             .as_ref()
                             .filter(|o| o.batch_id == slot.batch_id)
                             .map(|o| {
-                                virtual_snap(
+                                let mut snap = virtual_snap(
                                     "error",
                                     "remote_to_local",
                                     o.batch_id,
                                     (o.completed_any.len() as u32, o.display_count),
                                     (o.read_bytes.min(o.total_bytes), o.total_bytes),
                                     format!("按需流式粘贴失败：{message}"),
-                                )
+                                );
+                                if let Some(h) = hint_match {
+                                    snap.can_pull_resumable = true;
+                                    snap.truncated = h.truncated;
+                                }
+                                snap
                             })
                     };
                     if let Some(snap) = snap_opt {
@@ -1643,13 +1674,18 @@ impl VirtualStreamCallbacks for VirtualClipboardHost {
         let revert_snap = {
             let mut inb = self.lock_in();
             inb.streams.remove(&stream_id);
+            let hint_match = inb
+                .resumable_hint
+                .as_ref()
+                .filter(|h| h.batch_id == batch_id)
+                .cloned();
             if let Some(offer) = inb.active_offer.as_mut().filter(|o| o.batch_id == batch_id) {
                 offer.open_streams = offer.open_streams.saturating_sub(1);
                 if notify_peer_cancel && offer.open_streams == 0 && !offer.is_completed() {
                     offer.completed_non_empty.clear();
                     offer.completed_any.clear();
                     offer.read_bytes = 0;
-                    Some(virtual_snap(
+                    let mut snap = virtual_snap(
                         "virtual_ready",
                         "remote_to_local",
                         batch_id,
@@ -1659,7 +1695,12 @@ impl VirtualStreamCallbacks for VirtualClipboardHost {
                             "已取消本次粘贴，仍可随时按 Ctrl+V 重新流式粘贴（{}）",
                             format_byte_size(offer.total_bytes)
                         ),
-                    ))
+                    );
+                    if let Some(h) = hint_match {
+                        snap.can_pull_resumable = true;
+                        snap.truncated = h.truncated;
+                    }
+                    Some(snap)
                 } else if !notify_peer_cancel
                     && offer.non_empty_files == 0
                     && offer.open_streams == 0

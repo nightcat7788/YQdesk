@@ -758,3 +758,52 @@ async fn smart_dual_mode_virtual_resumable_hint_and_clipboard_pull_resumable_mou
         h.abort();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copying_over_128_top_level_files_suppresses_resumable_hint_and_tb_formatting_matches() {
+    assert_eq!(format_byte_size(2 * 1024 * 1024 * 1024 * 1024), "2.00 TB");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut many_roots = Vec::with_capacity(130);
+    for i in 0..130u32 {
+        let p = tmp.path().join(format!("flat_{i:03}.bin"));
+        std::fs::write(&p, vec![0x11u8; 32]).unwrap();
+        many_roots.push(p);
+    }
+
+    let state = Arc::new(AppState::default());
+    let (out_tx, mut out_rx) = mpsc::channel::<ClipboardMessage>(16);
+    let (_en_tx, en_rx) = watch::channel(true);
+    let mounter = Arc::new(InMemoryTestMounter::default());
+    let (host, pump) = VirtualClipboardHost::new_controller(
+        Arc::clone(&state),
+        out_tx,
+        None,
+        en_rx,
+        mounter,
+        None,
+    );
+    host.set_peer_ultra_fn(Arc::new(|| true));
+    // Set tiny threshold (64 B) so 130 * 32 = 4160 B WOULD emit a hint if roots <= 128.
+    host.set_resumable_hint_min_bytes_for_test(64);
+
+    host.on_local_files_copied(many_roots);
+
+    let first = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+        .await
+        .expect("VirtualEntriesOffer timed out")
+        .expect("channel closed");
+    assert!(
+        matches!(first, ClipboardMessage::VirtualEntriesOffer { ref entries, .. } if entries.len() == 130),
+        "130 top-level files <= 2048 should still send VirtualEntriesOffer for Explorer Ctrl+V"
+    );
+    // Must NOT emit VirtualResumableHint because top-level roots (130) > MAX_RESUMABLE_CLIPBOARD_ROOTS (128).
+    let second = tokio::time::timeout(Duration::from_millis(120), out_rx.recv()).await;
+    assert!(
+        second.is_err(),
+        "must not emit VirtualResumableHint when top-level roots exceed 128: {second:?}"
+    );
+    assert!(!state.snapshot().session.clipboard_sync.can_pull_resumable);
+
+    pump.abort();
+}
