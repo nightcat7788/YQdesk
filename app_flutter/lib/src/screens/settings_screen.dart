@@ -211,22 +211,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     children: [
                       SizedBox(
                         width: 196,
-                        child: YqSectionCard(
-                          padding: const EdgeInsets.all(10),
-                          child: Column(
-                            children: YqSettingsSection.values
-                                .map(
-                                  (sec) => Padding(
-                                    padding: const EdgeInsets.only(bottom: 4),
-                                    child: _SectionTabButton(
-                                      section: sec,
-                                      selected: widget.section == sec,
-                                      compact: false,
-                                      onTap: () => widget.onSectionChanged(sec),
+                        child: SingleChildScrollView(
+                          child: YqSectionCard(
+                            padding: const EdgeInsets.all(10),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: YqSettingsSection.values
+                                  .map(
+                                    (sec) => Padding(
+                                      padding: const EdgeInsets.only(bottom: 4),
+                                      child: _SectionTabButton(
+                                        section: sec,
+                                        selected: widget.section == sec,
+                                        compact: false,
+                                        onTap: () =>
+                                            widget.onSectionChanged(sec),
+                                      ),
                                     ),
-                                  ),
-                                )
-                                .toList(growable: false),
+                                  )
+                                  .toList(growable: false),
+                            ),
                           ),
                         ),
                       ),
@@ -2629,7 +2633,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     return YqSectionCard(
       title: '关于 YQdesk',
-      subtitle: '多端自适应高性能远程桌面客户端 (Phase 1)',
+      subtitle: '多端自适应高性能远程桌面客户端',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -2704,7 +2708,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SizedBox(height: 16),
           const _AboutRow(
             label: '客户端版本',
-            value: 'v0.1.0-flutter',
+            value: 'v0.2.0-flutter',
             mono: true,
           ),
           const Divider(height: 20),

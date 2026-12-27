@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -646,7 +648,10 @@ class _DevicesScreenState extends State<DevicesScreen> {
                     builder: (context, c) {
                       final cols = c.maxWidth >= 720 ? 2 : 1;
                       final spacing = isCompact ? 10.0 : 14.0;
-                      final cardW = (c.maxWidth - spacing * (cols - 1)) / cols;
+                      final cardW = math.max(
+                        1.0,
+                        (c.maxWidth - spacing * (cols - 1)) / cols,
+                      );
                       return Wrap(
                         key: const Key('devices_grid_view'),
                         spacing: spacing,

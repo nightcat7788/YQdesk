@@ -26,9 +26,11 @@ class YqDeskApp extends StatefulWidget {
 }
 
 class _YqDeskAppState extends State<YqDeskApp> {
+  final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
   late final YqFfiBridge _bridge;
   late final bool _ownsBridge;
   late ThemeMode _themeMode;
+  bool _lastSessionActive = false;
 
   @override
   void initState() {
@@ -36,10 +38,28 @@ class _YqDeskAppState extends State<YqDeskApp> {
     _ownsBridge = widget.bridge == null;
     _bridge = widget.bridge ?? YqFfiBridge.create();
     _themeMode = widget.initialThemeMode;
+    _lastSessionActive = _bridge.state.session.isActive;
+    _bridge.addListener(_onBridgeChanged);
+  }
+
+  void _onBridgeChanged() {
+    final isActive = _bridge.state.session.isActive;
+    if (_lastSessionActive != isActive) {
+      _lastSessionActive = isActive;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final nav = _navigatorKey.currentState;
+        if (nav == null) return;
+        nav.popUntil(
+          (route) => route is! DialogRoute && route is! RawDialogRoute,
+        );
+      });
+    }
   }
 
   @override
   void dispose() {
+    _bridge.removeListener(_onBridgeChanged);
     if (_ownsBridge) {
       _bridge.dispose();
     }
@@ -49,6 +69,7 @@ class _YqDeskAppState extends State<YqDeskApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      navigatorKey: _navigatorKey,
       title: 'YQdesk',
       debugShowCheckedModeBanner: false,
       theme: YqTheme.light(),
@@ -58,6 +79,8 @@ class _YqDeskAppState extends State<YqDeskApp> {
         animation: _bridge,
         builder: (context, _) {
           final state = _bridge.state;
+          final hasModal =
+              state.prompt != null || state.session.pinAlert != null;
           final activeScreen = state.session.isActive
               ? StreamScreen(bridge: _bridge)
               : HomeShell(
@@ -70,7 +93,19 @@ class _YqDeskAppState extends State<YqDeskApp> {
           return Stack(
             fit: StackFit.expand,
             children: [
-              activeScreen,
+              IgnorePointer(
+                ignoring: hasModal,
+                child: ExcludeFocus(
+                  excluding: hasModal,
+                  child: BlockSemantics(
+                    blocking: hasModal,
+                    child: ExcludeSemantics(
+                      excluding: hasModal,
+                      child: activeScreen,
+                    ),
+                  ),
+                ),
+              ),
               if (state.prompt != null)
                 _ModalScrim(
                   child: YqPromptApprovalDialog(
@@ -102,9 +137,14 @@ class _ModalScrim extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ColoredBox(
-      color: const Color(0x99020617),
-      child: Center(child: child),
+    return BlockSemantics(
+      child: FocusScope(
+        autofocus: true,
+        child: ColoredBox(
+          color: const Color(0x99020617),
+          child: Center(child: child),
+        ),
+      ),
     );
   }
 }

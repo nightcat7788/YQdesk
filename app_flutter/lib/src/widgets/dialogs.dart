@@ -656,14 +656,6 @@ class _YqAccountAuthDialogState extends State<YqAccountAuthDialog> {
     if (!mounted || _closed) return;
     final acct = widget.bridge.state.account;
     if (_submitted && !acct.busy) {
-      if (acct.statusKind == YqNetworkStatusKind.error &&
-          acct.statusMessage.isNotEmpty) {
-        setState(() {
-          _submitted = false;
-          _errorMessage = acct.statusMessage;
-        });
-        return;
-      }
       if (acct.loggedIn) {
         _closed = true;
         final msg = acct.statusMessage;
@@ -674,6 +666,14 @@ class _YqAccountAuthDialogState extends State<YqAccountAuthDialog> {
         });
         return;
       }
+      setState(() {
+        _submitted = false;
+        if (acct.statusKind == YqNetworkStatusKind.error &&
+            acct.statusMessage.isNotEmpty) {
+          _errorMessage = acct.statusMessage;
+        }
+      });
+      return;
     }
     setState(() {});
   }

@@ -130,6 +130,21 @@ class _YqStreamHudState extends State<YqStreamHud> {
     _scheduleIdleFade();
   }
 
+  @override
+  void didUpdateWidget(covariant YqStreamHud oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!oldWidget.session.relativeMouse &&
+        widget.session.relativeMouse &&
+        _expanded) {
+      _textFocusNode.unfocus();
+      _expanded = false;
+      _collapseEpoch++;
+      _showTextBar = false;
+      _showShortcutsBar = false;
+      _scheduleIdleFade();
+    }
+  }
+
   void _handleTextFocus() {
     widget.onTextInputFocusChanged(_textFocusNode.hasFocus);
   }
@@ -1416,7 +1431,13 @@ class _YqStreamHudState extends State<YqStreamHud> {
             : '相对位移鼠标锁定（按 Ctrl+Alt+M 秒速解锁）',
         onTap: session.readOnly
             ? null
-            : () => widget.onToggleRelativeMouse(!session.relativeMouse),
+            : () {
+                final nextEnabled = !session.relativeMouse;
+                if (nextEnabled) {
+                  _collapsePanel();
+                }
+                widget.onToggleRelativeMouse(nextEnabled);
+              },
       ),
       (compact) => _ActionTile(
         key: const Key('hud_action_gamepad'),
@@ -1546,7 +1567,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
         final isNarrow = c.maxWidth < 380;
         final cols = isNarrow ? narrowCols : wideCols;
         final spacing = isNarrow ? 6.0 : 8.0;
-        final tileW = (c.maxWidth - spacing * (cols - 1)) / cols;
+        final tileW = math.max(1.0, (c.maxWidth - spacing * (cols - 1)) / cols);
         final compact = isNarrow && compactOnNarrow;
         return Wrap(
           spacing: spacing,

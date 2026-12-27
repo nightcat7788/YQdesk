@@ -446,7 +446,9 @@ class YqFfiBridge extends ChangeNotifier {
         // Pass NULL when no explicit override is provided so Rust's
         // `default_data_dir()` (`YQDESK_DATA_DIR` -> `%LOCALAPPDATA%\YQdesk`)
         // stays the single source of truth across desktop clients.
-        final dirPtr = dataDir != null ? dataDir.toNativeUtf8() : ffi.nullptr;
+        final dirPtr = dataDir != null
+            ? dataDir.toNativeUtf8(allocator: calloc)
+            : ffi.nullptr;
         int rc;
         try {
           rc = native.init(dirPtr);
@@ -495,7 +497,10 @@ class YqFfiBridge extends ChangeNotifier {
   bool _disposed = false;
   bool _cursorLockedSynced = false;
   bool _nativeRawMouseActive = false;
+  bool _hadBlockingModal = false;
+  bool _refreshingFromNative = false;
   int _cursorLockSeq = 0;
+  int _sessionEpoch = 0;
   bool _appliedDefaultsForSession = false;
   int _mockReleaseAllCount = 0;
   bool _mockServerExplicitlyCleared = false;
@@ -594,27 +599,50 @@ class YqFfiBridge extends ChangeNotifier {
         notifyListeners();
       }
     }
-    await videoTexture.setCursorLocked(shouldLock);
+    final lockedResult = await videoTexture.setCursorLocked(shouldLock);
     if (_disposed || seq != _cursorLockSeq) return;
+    if (shouldLock && !lockedResult) {
+      _cursorLockedSynced = false;
+    }
     final nextActive =
-        shouldLock && _cursorLockedSynced && videoTexture.nativeRawMouseActive;
+        shouldLock &&
+        lockedResult &&
+        _cursorLockedSynced &&
+        videoTexture.nativeRawMouseActive;
     if (_nativeRawMouseActive != nextActive) {
       _nativeRawMouseActive = nextActive;
       notifyListeners();
     }
   }
 
+  void _updateSessionEpoch(YqSessionState prev, YqSessionState next) {
+    if (prev.isActive != next.isActive ||
+        (next.isActive && prev.peerLabel != next.peerLabel)) {
+      _sessionEpoch++;
+    }
+  }
+
   void _syncCursorLockFromState({bool forceUnlock = false}) {
     final session = _state.session;
+    final hasBlockingModal =
+        _state.prompt != null || session.pinAlert != null;
+    final enteredBlockingModal = hasBlockingModal && !_hadBlockingModal;
+    _hadBlockingModal = hasBlockingModal;
+
     final shouldLock =
         !forceUnlock &&
+        !hasBlockingModal &&
         session.isActive &&
         session.phase == YqSessionPhase.connected &&
         session.relativeMouse &&
         !session.headlessTerminal &&
         !session.headlessFiles &&
         !session.readOnly;
-    if (!shouldLock && (_cursorLockedSynced || forceUnlock)) {
+    if (enteredBlockingModal) {
+      releaseAllInput();
+    }
+    if (!shouldLock &&
+        (_cursorLockedSynced || forceUnlock || enteredBlockingModal)) {
       _cursorLockedSynced = false;
       unawaited(_applyNativeCursorLock(false));
     } else if (shouldLock && !_cursorLockedSynced) {
@@ -624,8 +652,10 @@ class YqFfiBridge extends ChangeNotifier {
   }
 
   void setMockState(YqState next, {bool? isLoading}) {
-    final prevPhase = _state.session.phase;
+    final prevSession = _state.session;
+    final prevPhase = prevSession.phase;
     _state = next;
+    _updateSessionEpoch(prevSession, _state.session);
     if (isLoading != null) {
       _isLoading = isLoading;
     }
@@ -644,47 +674,56 @@ class YqFfiBridge extends ChangeNotifier {
 
   void _refreshFromNative() {
     final native = _native;
-    if (native == null || _disposed) return;
+    if (native == null || _disposed || _refreshingFromNative) return;
+    _refreshingFromNative = true;
 
-    ffi.Pointer<Utf8> ptr = ffi.nullptr;
-    int nextRevision = _lastNativeRevision;
-    final sinceFn = native.getStateJsonSince;
-    if (sinceFn != null) {
-      final revPtr = calloc<ffi.Uint64>();
+    try {
+      ffi.Pointer<Utf8> ptr = ffi.nullptr;
+      int nextRevision = _lastNativeRevision;
+      final sinceFn = native.getStateJsonSince;
+      if (sinceFn != null) {
+        final revPtr = calloc<ffi.Uint64>();
+        try {
+          revPtr.value = _lastNativeRevision;
+          ptr = sinceFn(_lastNativeRevision, revPtr);
+          nextRevision = revPtr.value;
+        } finally {
+          calloc.free(revPtr);
+        }
+        if (ptr == ffi.nullptr) {
+          _lastNativeRevision = nextRevision;
+          return;
+        }
+      } else {
+        ptr = native.getStateJson();
+        if (ptr == ffi.nullptr) return;
+      }
+
+      String jsonText;
       try {
-        revPtr.value = _lastNativeRevision;
-        ptr = sinceFn(_lastNativeRevision, revPtr);
-        nextRevision = revPtr.value;
-      } finally {
-        calloc.free(revPtr);
-      }
-      if (ptr == ffi.nullptr) {
-        _lastNativeRevision = nextRevision;
+        jsonText = ptr.toDartString();
+      } catch (_) {
         return;
+      } finally {
+        native.freeString(ptr);
       }
-    } else {
-      ptr = native.getStateJson();
-      if (ptr == ffi.nullptr) return;
-    }
 
-    String jsonText;
-    try {
-      jsonText = ptr.toDartString();
+      if (jsonText.isEmpty) return;
+      try {
+        final prevSession = _state.session;
+        final prevPhase = prevSession.phase;
+        _state = YqState.fromJsonString(jsonText);
+        _updateSessionEpoch(prevSession, _state.session);
+        _lastNativeRevision = nextRevision;
+        _isLoading = false;
+        _syncCursorLockFromState();
+        _applyDefaultStreamPreferencesIfConnected(prevPhase);
+        notifyListeners();
+      } catch (_) {
+        // Keep last known good state on malformed snapshot.
+      }
     } finally {
-      native.freeString(ptr);
-    }
-
-    if (jsonText.isEmpty) return;
-    try {
-      final prevPhase = _state.session.phase;
-      _state = YqState.fromJsonString(jsonText);
-      _lastNativeRevision = nextRevision;
-      _isLoading = false;
-      _syncCursorLockFromState();
-      _applyDefaultStreamPreferencesIfConnected(prevPhase);
-      notifyListeners();
-    } catch (_) {
-      // Keep last known good state on malformed snapshot.
+      _refreshingFromNative = false;
     }
   }
 
@@ -720,29 +759,41 @@ class YqFfiBridge extends ChangeNotifier {
   }
 
   YqCommandResult dispatch(Map<String, dynamic> command) {
+    if (_disposed) {
+      return const YqCommandResult(ok: false, message: '桥接已释放');
+    }
     final native = _native;
     if (native == null) {
+      final prevSession = _state.session;
       final result = _handleMockDispatch(command);
+      _updateSessionEpoch(prevSession, _state.session);
+      _syncCursorLockFromState();
       notifyListeners();
       return result;
     }
 
     final payload = jsonEncode(command);
-    final cmdPtr = payload.toNativeUtf8();
+    final cmdPtr = payload.toNativeUtf8(allocator: calloc);
     ffi.Pointer<Utf8> resPtr = ffi.nullptr;
     try {
       resPtr = native.dispatchJson(cmdPtr);
       if (resPtr == ffi.nullptr) {
         return const YqCommandResult(ok: false, message: '原生桥接返回空响应');
       }
-      final resJson = resPtr.toDartString();
-      return YqCommandResult.fromJsonString(resJson);
+      try {
+        final resJson = resPtr.toDartString();
+        return YqCommandResult.fromJsonString(resJson);
+      } catch (_) {
+        return const YqCommandResult(ok: false, message: '原生桥接响应解码失败');
+      }
     } finally {
       calloc.free(cmdPtr);
       if (resPtr != ffi.nullptr) {
         native.freeString(resPtr);
       }
-      _refreshFromNative();
+      if (!_disposed) {
+        _refreshFromNative();
+      }
     }
   }
 
@@ -1041,10 +1092,16 @@ class YqFfiBridge extends ChangeNotifier {
     final shouldLock =
         enabled &&
         res.ok &&
+        _state.prompt == null &&
+        _state.session.pinAlert == null &&
         _state.session.phase == YqSessionPhase.connected &&
+        !_state.session.headlessTerminal &&
+        !_state.session.headlessFiles &&
         !_state.session.readOnly;
-    _cursorLockedSynced = shouldLock;
-    unawaited(_applyNativeCursorLock(shouldLock));
+    if (shouldLock != _cursorLockedSynced || !shouldLock) {
+      _cursorLockedSynced = shouldLock;
+      unawaited(_applyNativeCursorLock(shouldLock));
+    }
     return res;
   }
 
@@ -1154,8 +1211,24 @@ class YqFfiBridge extends ChangeNotifier {
       dispatch({'op': 'file_open_location', 'path': path});
 
   Future<YqCommandResult?> pickAndSendFiles() async {
+    if (_disposed) return null;
+    final beforeSession = _state.session;
+    if (beforeSession.phase != YqSessionPhase.connected ||
+        beforeSession.readOnly) {
+      return null;
+    }
+    final beforeEpoch = _sessionEpoch;
+    final beforePeer = beforeSession.peerLabel;
+
     final paths = await videoTexture.pickFiles();
-    if (paths.isEmpty) {
+    if (_disposed || paths.isEmpty) {
+      return null;
+    }
+    final afterSession = _state.session;
+    if (_sessionEpoch != beforeEpoch ||
+        afterSession.phase != YqSessionPhase.connected ||
+        afterSession.readOnly ||
+        afterSession.peerLabel != beforePeer) {
       return null;
     }
     return fileSend(paths);

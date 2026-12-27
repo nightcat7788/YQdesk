@@ -1,5 +1,6 @@
 #include "flutter_window.h"
 
+#include <flutter_windows.h>
 #include <shellapi.h>
 
 #include <memory>
@@ -79,11 +80,19 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (destroyed_) {
+    return;
+  }
+  destroyed_ = true;
+
   ReleaseCursorClip();
 
   HWND hwnd = GetHandle();
   if (hwnd != nullptr) {
     ::DragAcceptFiles(hwnd, FALSE);
+    // Hide the window immediately so the user never sees a frozen frame while
+    // `ShutdownFfi()` flushes disconnect frames and restores host state.
+    ::ShowWindow(hwnd, SW_HIDE);
   }
 
   // Unregister external GPU textures and detach MethodChannel callbacks while
@@ -388,7 +397,8 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       (wparam == 0 || !::IsChild(hwnd, reinterpret_cast<HWND>(wparam)));
   if (lost_focus_outside ||
       (message == WM_ACTIVATEAPP && wparam == FALSE) ||
-      (message == WM_ACTIVATE && LOWORD(wparam) == WA_INACTIVE)) {
+      (message == WM_ACTIVATE && LOWORD(wparam) == WA_INACTIVE) ||
+      (message == WM_SIZE && wparam == SIZE_MINIMIZED)) {
     const bool was_locked = cursor_locked_;
     ReleaseCursorClip();
     if (was_locked && video_texture_bridge_) {
@@ -407,10 +417,42 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   switch (message) {
-    case WM_FONTCHANGE:
-      flutter_controller_->engine()->ReloadSystemFonts();
+    case WM_DESTROY: {
+      ReleaseCursorClip();
+      if (hwnd != nullptr) {
+        ::DragAcceptFiles(hwnd, FALSE);
+        ::ShowWindow(hwnd, SW_HIDE);
+      }
       break;
-    case WM_SIZE:
+    }
+    case WM_GETMINMAXINFO: {
+      auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
+      if (mmi != nullptr) {
+        HMONITOR monitor = ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        UINT dpi =
+            monitor != nullptr ? FlutterDesktopGetDpiForMonitor(monitor) : 96;
+        if (dpi == 0) {
+          dpi = 96;
+        }
+        const double scale = static_cast<double>(dpi) / 96.0;
+        mmi->ptMinTrackSize.x = static_cast<LONG>(360.0 * scale + 0.5);
+        mmi->ptMinTrackSize.y = static_cast<LONG>(480.0 * scale + 0.5);
+      }
+      return 0;
+    }
+    case WM_FONTCHANGE:
+      if (flutter_controller_) {
+        flutter_controller_->engine()->ReloadSystemFonts();
+      }
+      break;
+    case WM_SIZE: {
+      LRESULT res = Win32Window::MessageHandler(hwnd, message, wparam, lparam);
+      if (cursor_locked_ && wparam != SIZE_MINIMIZED) {
+        UpdateCursorClip();
+        CenterCursorInClient();
+      }
+      return res;
+    }
     case WM_MOVE: {
       LRESULT res = Win32Window::MessageHandler(hwnd, message, wparam, lparam);
       if (cursor_locked_) {

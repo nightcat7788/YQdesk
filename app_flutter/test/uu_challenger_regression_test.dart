@@ -110,15 +110,46 @@ void main() {
       await tester.pumpAndSettle();
       expect(bridge.state.session.relativeMouse, isTrue);
       expect(cursorLockCalls.last, isTrue);
+      // Enabling Game Mouse auto-collapses the HUD panel and ignores pointer
+      // events on the floating HUD while cursor-locked.
+      expect(find.byKey(const Key('hud_action_port_forward')), findsNothing);
+      final hudIgnore = tester.widget<IgnorePointer>(
+        find
+            .ancestor(
+              of: find.byKey(const Key('stream_hud')),
+              matching: find.byType(IgnorePointer),
+            )
+            .first,
+      );
+      expect(hudIgnore.ignoring, isTrue);
 
-      // Opening PortForwardDrawer while relativeMouse is active must release cursor lock,
-      // and Ctrl+Alt+M must still unlock even when a drawer TextField is focused.
+      // Emergency Ctrl+Alt+M unlocks relativeMouse and restores HUD hit-testing.
       cursorLockCalls.clear();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.keyM);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.keyM);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pumpAndSettle();
+      expect(bridge.state.session.relativeMouse, isFalse);
+      expect(cursorLockCalls, contains(false));
+
+      // Open PortForwardDrawer, focus its TextField, re-enable relativeMouse,
+      // and verify Ctrl+Alt+M still unlocks even while a drawer TextField is focused.
+      await tester.tap(find.byKey(const Key('hud_floating_ball')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('hud_action_port_forward')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('pf_local_port_field')));
       await tester.pumpAndSettle();
 
+      cursorLockCalls.clear();
+      bridge.setRelativeMouse(true);
+      await tester.pumpAndSettle();
+      expect(bridge.state.session.relativeMouse, isTrue);
+
+      cursorLockCalls.clear();
       await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
       await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
       await tester.sendKeyDownEvent(LogicalKeyboardKey.keyM);

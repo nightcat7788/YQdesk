@@ -109,6 +109,8 @@ class YqVideoTextureBridge {
 
   std::shared_ptr<std::atomic<bool>> alive_ =
       std::make_shared<std::atomic<bool>>(true);
+  std::shared_ptr<std::atomic<bool>> pick_in_flight_ =
+      std::make_shared<std::atomic<bool>>(false);
   std::mutex pick_mutex_;
   uint64_t next_pick_request_id_ = 1;
   std::unordered_map<

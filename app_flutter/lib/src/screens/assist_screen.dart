@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -1582,7 +1583,10 @@ class _AssistScreenState extends State<AssistScreen> {
         builder: (context, c) {
           final cols = c.maxWidth >= 820 ? 3 : (c.maxWidth >= 500 ? 2 : 1);
           const spacing = 12.0;
-          final cardW = (c.maxWidth - spacing * (cols - 1)) / cols;
+          final cardW = math.max(
+            1.0,
+            (c.maxWidth - spacing * (cols - 1)) / cols,
+          );
           return Wrap(
             key: const Key('assist_lan_grid'),
             spacing: spacing,
@@ -1832,7 +1836,10 @@ class _AssistScreenState extends State<AssistScreen> {
                     ? 3
                     : (c.maxWidth >= 500 ? 2 : 1);
                 const spacing = 12.0;
-                final cardW = (c.maxWidth - spacing * (cols - 1)) / cols;
+                final cardW = math.max(
+                  1.0,
+                  (c.maxWidth - spacing * (cols - 1)) / cols,
+                );
                 return Wrap(
                   key: const Key('recent_devices_grid'),
                   spacing: spacing,

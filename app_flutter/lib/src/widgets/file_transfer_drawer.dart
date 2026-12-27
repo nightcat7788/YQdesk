@@ -587,51 +587,56 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
                     : BorderSide(color: p.borderStrong, width: 1.0),
               ),
             ),
-            child: Stack(
-              children: [
-                Column(
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final queueHeight = isDesktop
+                    ? math.min(206.0, constraints.maxHeight * 0.30)
+                    : math.min(180.0, constraints.maxHeight * 0.27);
+                return Stack(
                   children: [
-                    _buildHeader(context, ft, p, isDark),
-                    if (!_canTransfer) _buildCapabilityBanner(p),
-                    _buildTabAndToolbar(context, ft, p, isDark),
-                    if (_isRemoteTab && _showMkdirBar && _canTransfer)
-                      _buildMkdirBar(p, isDark),
-                    Divider(height: 1, thickness: 1, color: p.border),
-                    Expanded(
-                      flex: 6,
-                      child: _buildDirectoryBrowser(context, ft),
+                    Column(
+                      children: [
+                        _buildHeader(context, ft, p, isDark),
+                        if (!_canTransfer) _buildCapabilityBanner(p),
+                        _buildTabAndToolbar(context, ft, p, isDark),
+                        if (_isRemoteTab && _showMkdirBar && _canTransfer)
+                          _buildMkdirBar(p, isDark),
+                        Divider(height: 1, thickness: 1, color: p.border),
+                        Expanded(
+                          flex: 6,
+                          child: _buildDirectoryBrowser(context, ft),
+                        ),
+                        Divider(height: 1, thickness: 1, color: p.border),
+                        SizedBox(
+                          height: queueHeight,
+                          child: _buildTransferQueue(context, ft, p, isDark),
+                        ),
+                      ],
                     ),
-                    Divider(height: 1, thickness: 1, color: p.border),
-                    SizedBox(
-                      height: isDesktop
-                          ? 206
-                          : math.min(180, screenSize.height * 0.27),
-                      child: _buildTransferQueue(context, ft, p, isDark),
-                    ),
-                  ],
-                ),
-                Positioned(
-                  top: 0,
-                  left: 0,
-                  right: 0,
-                  child: IgnorePointer(
-                    child: Container(
-                      height: 1,
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          colors: [
-                            specular.withAlpha(0),
-                            specular,
-                            specular,
-                            specular.withAlpha(0),
-                          ],
-                          stops: const [0.0, 0.08, 0.92, 1.0],
+                    Positioned(
+                      top: 0,
+                      left: 0,
+                      right: 0,
+                      child: IgnorePointer(
+                        child: Container(
+                          height: 1,
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              colors: [
+                                specular.withAlpha(0),
+                                specular,
+                                specular,
+                                specular.withAlpha(0),
+                              ],
+                              stops: const [0.0, 0.08, 0.92, 1.0],
+                            ),
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                ),
-              ],
+                  ],
+                );
+              },
             ),
           ),
         ),
@@ -642,7 +647,7 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
       return Align(
         alignment: Alignment.centerRight,
         child: SizedBox(
-          width: math.min(468.0, screenSize.width - 24.0),
+          width: math.max(1.0, math.min(468.0, screenSize.width - 24.0)),
           height: double.infinity,
           child: panel,
         ),
