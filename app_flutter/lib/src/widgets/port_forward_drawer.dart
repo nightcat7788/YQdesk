@@ -214,12 +214,15 @@ class _YqPortForwardDrawerState extends State<YqPortForwardDrawer> {
   }
 
   String _formatBytes(int bytes) {
-    if (bytes < 1024) return '${bytes}B';
-    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)}KB';
-    if (bytes < 1024 * 1024 * 1024) {
-      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)}MB';
-    }
-    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)}GB';
+    const int kKiB = 1024;
+    const int kMiB = 1024 * 1024;
+    const int kGiB = 1024 * 1024 * 1024;
+    const int kTiB = 1024 * 1024 * 1024 * 1024;
+    if (bytes < kKiB) return '${bytes}B';
+    if (bytes < kMiB) return '${(bytes / kKiB).toStringAsFixed(1)}KB';
+    if (bytes < kGiB) return '${(bytes / kMiB).toStringAsFixed(1)}MB';
+    if (bytes < kTiB) return '${(bytes / kGiB).toStringAsFixed(2)}GB';
+    return '${(bytes / kTiB).toStringAsFixed(2)}TB';
   }
 
   @override

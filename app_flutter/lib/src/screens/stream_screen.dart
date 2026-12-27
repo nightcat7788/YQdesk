@@ -1006,6 +1006,9 @@ class _StreamScreenState extends State<StreamScreen>
               onSendFiles: widget.bridge.fileSend,
               onPullFiles: widget.bridge.filePull,
               onCancelTransfer: widget.bridge.fileCancel,
+              onPauseTransfer: widget.bridge.filePause,
+              onResumeTransfer: widget.bridge.fileResume,
+              onRetryTransfer: widget.bridge.fileRetry,
               onTextInputFocusChanged: _handleTextInputFocusChanged,
               onSwitchToDesktop: _handleSwitchHeadlessToDesktop,
               onRequestDisconnect: _confirmDisconnect,
@@ -1285,6 +1288,9 @@ class _StreamScreenState extends State<StreamScreen>
             onSendFiles: widget.bridge.fileSend,
             onPullFiles: widget.bridge.filePull,
             onCancelTransfer: widget.bridge.fileCancel,
+            onPauseTransfer: widget.bridge.filePause,
+            onResumeTransfer: widget.bridge.fileResume,
+            onRetryTransfer: widget.bridge.fileRetry,
             onTextInputFocusChanged: _handleTextInputFocusChanged,
           ),
         );
@@ -1667,6 +1673,8 @@ class _StreamScreenState extends State<StreamScreen>
         isReady &&
         sync.direction == 'remote_to_local' &&
         sync.primaryPath.trim().isNotEmpty;
+    final showResumablePull =
+        sync.canPullResumable && (isVirtualReady || isConfirm || isError);
     final confirmLabel = sync.direction == 'remote_to_local'
         ? '拉取到本地剪贴板'
         : '同步到远端剪贴板';
@@ -1771,6 +1779,39 @@ class _StreamScreenState extends State<StreamScreen>
                       )
                     : null;
 
+                final resumablePullBtn = showResumablePull
+                    ? FilledButton.tonalIcon(
+                        key: const Key('clipboard_sync_resumable_pull_btn'),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: const Color(0x2E06B6D4),
+                          foregroundColor: const Color(0xFF67E8F9),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 5,
+                          ),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(999),
+                            side: const BorderSide(
+                              color: Color(0x8810B981),
+                              width: 1,
+                            ),
+                          ),
+                        ),
+                        onPressed: () =>
+                            widget.bridge.clipboardPullResumable(),
+                        icon: const Icon(Icons.downloading_rounded, size: 14),
+                        label: const Text(
+                          '断点续传拉取',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      )
+                    : null;
+
                 final openLocBtn = showOpenLoc
                     ? TextButton.icon(
                         key: const Key('clipboard_sync_open_loc_btn'),
@@ -1838,7 +1879,15 @@ class _StreamScreenState extends State<StreamScreen>
                   ],
                 );
 
-                final secondaryAction = confirmBtn ?? openLocBtn;
+                final secondaryActions = <Widget>[
+                  ?resumablePullBtn,
+                  ?confirmBtn,
+                  ?openLocBtn,
+                ];
+                final showInlineSecondary =
+                    !isCompact && secondaryActions.length == 1;
+                final showWrappedSecondary =
+                    secondaryActions.isNotEmpty && !showInlineSecondary;
 
                 return DecoratedBox(
                   decoration: BoxDecoration(
@@ -1889,10 +1938,9 @@ class _StreamScreenState extends State<StreamScreen>
                                   leading,
                                   const SizedBox(width: 10),
                                   Expanded(child: textColumn),
-                                  if (!isCompact &&
-                                      secondaryAction != null) ...[
+                                  if (showInlineSecondary) ...[
                                     const SizedBox(width: 8),
-                                    secondaryAction,
+                                    secondaryActions.first,
                                   ],
                                   if (cancelBtn != null) ...[
                                     const SizedBox(width: 8),
@@ -1904,13 +1952,13 @@ class _StreamScreenState extends State<StreamScreen>
                                   ],
                                 ],
                               ),
-                              if (isCompact && secondaryAction != null) ...[
+                              if (showWrappedSecondary) ...[
                                 const SizedBox(height: 8),
                                 Wrap(
                                   alignment: WrapAlignment.end,
                                   spacing: 8,
                                   runSpacing: 6,
-                                  children: [secondaryAction],
+                                  children: secondaryActions,
                                 ),
                               ],
                               if (isSyncing) ...[
@@ -2075,9 +2123,26 @@ class _StreamScreenState extends State<StreamScreen>
       if (raw.isNotEmpty) {
         return raw;
       }
+      if (sync.truncated) {
+        return '条目超过 2,048 项上限，建议使用「断点续传拉取」完整同步';
+      }
+      if (sync.canPullResumable) {
+        return sync.direction == 'local_to_remote'
+            ? '在远端按 Ctrl+V 即可按需流式粘贴，零预占远端空间'
+            : '按 Ctrl+V 流式粘贴，或点击「断点续传拉取」稳定续传大文件';
+      }
       return sync.direction == 'local_to_remote'
           ? '在远端按 Ctrl+V 即可按需流式粘贴，零预占远端空间'
           : '按 Ctrl+V 即可按需流式粘贴，零预占本地空间';
+    }
+    if (sync.isError && sync.truncated) {
+      if (sync.fileCount > 0) {
+        final sizeSuffix = sync.totalBytes > 0
+            ? ' · ${_formatClipboardBytes(sync.totalBytes)}'
+            : '';
+        return '共 ${sync.fileCount} 项$sizeSuffix · 支持目录级断点续传拉取';
+      }
+      return '条目超过 2,048 项上限 · 支持目录级断点续传拉取';
     }
     if (sync.isSyncing) {
       final pct = '${(sync.progress * 100).round()}%';
@@ -2097,17 +2162,7 @@ class _StreamScreenState extends State<StreamScreen>
     return '';
   }
 
-  static String _formatClipboardBytes(int bytes) {
-    if (bytes <= 0) return '0 B';
-    if (bytes < 1024) return '$bytes B';
-    if (bytes < 1024 * 1024) {
-      return '${(bytes / 1024).toStringAsFixed(1)} KB';
-    }
-    if (bytes < 1024 * 1024 * 1024) {
-      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
-    }
-    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
-  }
+  static String _formatClipboardBytes(int bytes) => formatYqBytes(bytes);
 
   Widget _buildVideoStage(BuildContext context, YqSessionState session) {
     return LayoutBuilder(
