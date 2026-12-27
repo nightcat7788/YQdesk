@@ -28,6 +28,9 @@ pub const MAX_PORT_FORWARD_CONNS: usize = 64;
 /// Upper bound on reading a port-forward stream header before dropping it.
 pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Upper bound on writing a port-forward handshake status/error reply.
+pub const FORWARD_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Upper bound on dialing the target TCP endpoint on the controlled host.
 pub const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -138,7 +141,7 @@ async fn write_error_reply(send: &mut SendStream, msg: &str) {
     frame.push(1u8);
     frame.extend_from_slice(&len.to_le_bytes());
     frame.extend_from_slice(bytes);
-    let _ = send.write_all(&frame).await;
+    let _ = tokio::time::timeout(FORWARD_HANDSHAKE_TIMEOUT, send.write_all(&frame)).await;
     let _ = send.finish();
 }
 
@@ -370,7 +373,10 @@ async fn handle_controlled_bi_stream(
             }
         };
 
-    if send.write_all(&[0u8]).await.is_err() {
+    if !matches!(
+        tokio::time::timeout(FORWARD_HANDSHAKE_TIMEOUT, send.write_all(&[0u8])).await,
+        Ok(Ok(()))
+    ) {
         return;
     }
 

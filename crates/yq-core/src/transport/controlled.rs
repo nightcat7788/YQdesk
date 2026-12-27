@@ -1079,11 +1079,11 @@ fn tokens_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
 /// Control receive loop: answers `Ping` immediately, records the peer's
 /// `Features` announcement for [`ControlledSession::peer_features`], and
 /// fans everything else out to subscribers. A session whose grant is not
-/// [`permission::CONTROL`] does not broadcast `SetClipboardSync` or
-/// `SetSpeakerMute` — the generic control path must not become the way
-/// around the core's view-only refusals (Task 8's review SF-C: the mute
-/// joins the clipboard's rule) — and counts the message with the refused
-/// streams. Ends with a log line on any stream error.
+/// [`permission::CONTROL`] enforces an explicit read-only allowlist — only
+/// `KeyframeRequest`, `ReceiverReport`, and `StreamReport` (in addition to
+/// `Ping` and `Features` handled above) are accepted; all other inbound
+/// control messages are refused and counted with the refused streams. Ends
+/// with a log line on any stream error.
 async fn read_task(
     mut recv: RecvStream,
     control_tx: mpsc::Sender<ControlMessage>,
@@ -1115,15 +1115,16 @@ async fn read_task(
             // Send errors only mean nobody subscribed; keep reading.
             Ok(msg) => {
                 if granted != permission::CONTROL
-                    && matches!(
+                    && !matches!(
                         msg,
-                        ControlMessage::SetClipboardSync { .. }
-                            | ControlMessage::SetSpeakerMute { .. }
+                        ControlMessage::KeyframeRequest { .. }
+                            | ControlMessage::ReceiverReport(_)
+                            | ControlMessage::StreamReport(_)
                     )
                 {
                     warn!(
-                        "a view-only controller sent SetClipboardSync or SetSpeakerMute; \
-                         refusing it"
+                        ?msg,
+                        "a view-only controller sent a non-allowlisted control message; refusing it"
                     );
                     refused.fetch_add(1, Ordering::Relaxed);
                     continue;

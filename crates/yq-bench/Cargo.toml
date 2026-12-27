@@ -1,6 +1,6 @@
 [package]
 name = "yq-bench"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 publish = false
 
@@ -27,10 +27,8 @@ serde.workspace = true
 serde_json.workspace = true
 slint.workspace = true
 windows = { workspace = true, features = [
-    # collect_env 的注册表/电源/内存探测需要的特性（工作区表外）。
-    "Win32_System_Power",
+    # collect_env 鐨勬敞鍐岃〃/鐢垫簮/鍐呭瓨鎺㈡祴闇€瑕佺殑鐗规€э紙宸ヤ綔鍖鸿〃澶栵級銆?    "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
-    # 控制器窗口隐匿（capture_exclude.rs）。
-    "Win32_Graphics_Dwm",
+    # 鎺у埗鍣ㄧ獥鍙ｉ殣鍖匡紙capture_exclude.rs锛夈€?    "Win32_Graphics_Dwm",
 ] }

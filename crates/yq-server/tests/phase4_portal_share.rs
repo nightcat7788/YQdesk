@@ -380,6 +380,34 @@ async fn share_guest_session_enforces_view_only_403_no_sqlite_leak_and_instant_r
             "share gateway MUST dial controlled peer with hard-locked permission::VIEW"
         );
 
+        // 3b. Second guest joining the SAME active share_token reuses the shared
+        // read-only WebSession (same sessionId, distinct guest bearer secret)
+        // without needing a second QUIC connection to the controlled peer!
+        let guest2_resp = client
+            .post(format!(
+                "{base}{API_PREFIX}/share/{}/session",
+                share.share_token
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(guest2_resp.status().as_u16(), 200);
+        let guest2_json: serde_json::Value = guest2_resp.json().await.unwrap();
+        assert_eq!(guest2_json["sessionId"].as_str().unwrap(), sid);
+        let secret2 = guest2_json["sessionSecret"].as_str().unwrap().to_owned();
+        assert_ne!(secret2, secret);
+        let guest2_stream = client
+            .get(format!("{base}{API_PREFIX}/web/sessions/{sid}/stream"))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {secret2}"),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(guest2_stream.status().as_u16(), 200);
+        drop(guest2_stream);
+
         // 4. Bearer token isolation: missing or forged Bearer token -> 401 Unauthorized.
         let no_auth_stream = client
             .get(format!("{base}{API_PREFIX}/web/sessions/{sid}/stream"))
@@ -585,6 +613,61 @@ async fn restrict_relay_admits_registered_devices_and_denies_unknown_endpoints()
             rogue_attempt.is_err() || rogue_attempt.unwrap().is_err(),
             "unregistered endpoint must not be admitted to restricted relay"
         );
+
+        server.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_login_and_register_reject_empty_credentials_400_without_burning_rate_limit() {
+    in_timeout(async {
+        let (server, base, _dir) = start_server(false, None).await;
+        let client = Client::new();
+        let login_url = format!("{base}{API_PREFIX}/account/login");
+        let reg_url = format!("{base}{API_PREFIX}/account/register");
+
+        // Send 15 empty login + 15 empty register requests (> WRONG_CODE_MAX_FAILURES = 10).
+        // All must return 400 and NEVER lock out the source IP.
+        for _ in 0..15 {
+            let r_login = client
+                .post(&login_url)
+                .json(&serde_json::json!({ "username": "", "password": "" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r_login.status().as_u16(), 400);
+
+            let r_reg = client
+                .post(&reg_url)
+                .header(REGISTRATION_CODE_HEADER, WRONG_REG_CODE)
+                .json(&serde_json::json!({ "username": "", "password": "" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r_reg.status().as_u16(), 400);
+        }
+
+        // Source IP must STILL be unlocked and able to register cleanly with valid REG_CODE!
+        let ok_reg = client
+            .post(&reg_url)
+            .header(REGISTRATION_CODE_HEADER, REG_CODE)
+            .json(&serde_json::json!({ "username": "valid_user", "password": "StrongPassword123" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_reg.status().as_u16(), 200);
+        let auth_json: serde_json::Value = ok_reg.json().await.unwrap();
+        let token = auth_json["session_token"].as_str().unwrap();
+
+        // AccountAuth must accept Authorization: Bearer <token> as well as X-YQ-Account.
+        let bearer_devices = client
+            .get(format!("{base}{API_PREFIX}/account/devices"))
+            .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bearer_devices.status().as_u16(), 200);
 
         server.shutdown().await;
     })

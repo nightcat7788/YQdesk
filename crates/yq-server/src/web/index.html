@@ -1217,6 +1217,12 @@
             sess.waitingKeyframe = false;
           } else if (sess.waitingKeyframe || !sess.decoder || sess.decoder.state !== 'configured') {
             return;
+          } else if (sess.decoder.decodeQueueSize > 8) {
+            sess.waitingKeyframe = true;
+            if (!sess.readOnly) {
+              sendAction({ type: 'keyframe' });
+            }
+            return;
           }
           try {
             const chunk = new EncodedVideoChunk({

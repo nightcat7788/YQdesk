@@ -57,7 +57,8 @@ pub use input::{
     ClipboardFsEntry, ClipboardMessage, ClipboardVirtualEntry, FrameError, INPUT_BODY_READ_BOUND,
     INPUT_MAX_LEN, InputEvent, InputKind, MOVE_DATAGRAM_LEN, MOVE_MARKER, MouseButton,
     MoveDatagram, decode_clipboard, decode_input, decode_move_datagram, encode_clipboard,
-    encode_input, encode_move_datagram, read_clipboard, read_input, write_clipboard, write_input,
+    encode_input, encode_move_datagram, read_clipboard, read_clipboard_within, read_input,
+    write_clipboard, write_input,
 };
 pub use shard::{
     FEC_RATIO_DEN, FramePlan, MAX_DATA_SHARDS, MAX_TOTAL_SHARDS, SHARD_HEADER_LEN,

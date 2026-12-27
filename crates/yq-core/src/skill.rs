@@ -116,18 +116,21 @@ pub fn detect_yq_cli_binary(data_dir: Option<&Path>) -> Option<PathBuf> {
             if sibling.is_file() {
                 return Some(sibling);
             }
-            let mut ancestor = Some(dir);
-            for _ in 0..6 {
-                let Some(cur) = ancestor else { break };
-                for sub in [
-                    cur.join("target").join("release").join(bin),
-                    cur.join("target").join("debug").join(bin),
-                ] {
-                    if sub.is_file() {
-                        return Some(sub);
+            #[cfg(debug_assertions)]
+            {
+                let mut ancestor = Some(dir);
+                for _ in 0..6 {
+                    let Some(cur) = ancestor else { break };
+                    for sub in [
+                        cur.join("target").join("release").join(bin),
+                        cur.join("target").join("debug").join(bin),
+                    ] {
+                        if sub.is_file() {
+                            return Some(sub);
+                        }
                     }
+                    ancestor = cur.parent();
                 }
-                ancestor = cur.parent();
             }
         }
     }
@@ -188,12 +191,27 @@ pub fn probe_ai_skill_environment(
     }
 }
 
-/// Formats `cli_path` for shell invocation inside `SKILL.md`.
+/// Validates and formats `cli_path` for shell invocation inside `SKILL.md`.
+/// Rejects control characters or shell/markdown metacharacters and safely
+/// quotes paths containing whitespace.
 fn format_cli_invocation(cli_path: Option<&str>) -> String {
-    match cli_path.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(p) if p.contains(' ') => format!("\"{p}\""),
-        Some(p) => p.to_owned(),
-        None => cli_binary_name().to_owned(),
+    let Some(p) = cli_path.map(str::trim).filter(|s| !s.is_empty()) else {
+        return cli_binary_name().to_owned();
+    };
+    let unsafe_char = p.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '"' | '\'' | '`' | '$' | ';' | '|' | '&' | '<' | '>' | '\n' | '\r'
+            )
+    });
+    if unsafe_char {
+        return cli_binary_name().to_owned();
+    }
+    if p.chars().any(char::is_whitespace) {
+        format!("\"{p}\"")
+    } else {
+        p.to_owned()
     }
 }
 
@@ -362,6 +380,30 @@ mod tests {
         assert_eq!(
             inspect_installed_skills_in_home(tmp.path()),
             vec!["Claude Code", "Codex", "Antigravity"]
+        );
+    }
+
+    #[test]
+    fn format_cli_invocation_rejects_shell_metacharacters_and_quotes_spaces() {
+        assert_eq!(
+            format_cli_invocation(Some(r"C:\Program Files\YQdesk\yq-cli.exe")),
+            r#""C:\Program Files\YQdesk\yq-cli.exe""#
+        );
+        assert_eq!(
+            format_cli_invocation(Some("/usr/local/bin/yq-cli")),
+            "/usr/local/bin/yq-cli"
+        );
+        assert_eq!(
+            format_cli_invocation(Some("yq-cli; rm -rf /")),
+            cli_binary_name()
+        );
+        assert_eq!(
+            format_cli_invocation(Some("C:\\bad`whoami`\\yq-cli.exe")),
+            cli_binary_name()
+        );
+        assert_eq!(
+            format_cli_invocation(Some("C:\\bad\"quote\\yq-cli.exe")),
+            cli_binary_name()
         );
     }
 }

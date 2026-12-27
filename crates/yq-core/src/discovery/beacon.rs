@@ -31,6 +31,24 @@ use super::{
 /// Default UDP port for signed LAN discovery probes and responder binding.
 pub const BEACON_PORT: u16 = 48710;
 
+/// Maximum signed beacon replies sent per second to mitigate UDP amplification.
+const MAX_BEACON_REPLIES_PER_SEC: u32 = 30;
+
+/// Returns `true` only for RFC1918 private, link-local, IPv6 ULA (`fc00::/7`),
+/// or loopback source addresses (never responding to public Internet probes).
+pub(crate) fn is_allowed_beacon_source(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                mapped.is_loopback() || mapped.is_private() || mapped.is_link_local()
+            } else {
+                v6.is_loopback() || v6.is_unicast_link_local() || v6.is_unique_local()
+            }
+        }
+    }
+}
+
 /// Protocol magic tag carried on probe and reply frames.
 const BEACON_MAGIC: &str = "yq-lan-v1";
 
@@ -257,6 +275,8 @@ pub async fn bind_beacon_responder(
 
     let handle = tokio::spawn(async move {
         let mut buf = [0u8; MAX_PACKET_BYTES];
+        let mut window_start = Instant::now();
+        let mut replies_in_window = 0u32;
         loop {
             if *shutdown_rx.borrow_and_update() {
                 break;
@@ -273,6 +293,14 @@ pub async fn bind_beacon_responder(
             let Ok((len, src)) = recv else {
                 continue;
             };
+            // Drop reflection loops (source port == BEACON_PORT or our own
+            // listener port) and non-LAN/non-private source IPs.
+            if src.port() == BEACON_PORT
+                || src.port() == local_addr.port()
+                || !is_allowed_beacon_source(src.ip())
+            {
+                continue;
+            }
             if len == 0 || len > MAX_PACKET_BYTES {
                 continue;
             }
@@ -292,6 +320,15 @@ pub async fn bind_beacon_responder(
             if identity.quic_port == SERVICE_PORT_FALLBACK {
                 continue;
             }
+            let now = Instant::now();
+            if now.duration_since(window_start) >= Duration::from_secs(1) {
+                window_start = now;
+                replies_in_window = 0;
+            }
+            if replies_in_window >= MAX_BEACON_REPLIES_PER_SEC {
+                continue;
+            }
+            replies_in_window += 1;
             let reply = build_signed_reply(&secret, &identity, &probe.nonce, unix_ms_now());
             if let Ok(payload) = serde_json::to_vec(&reply) {
                 let _ = socket.send_to(&payload, src).await;

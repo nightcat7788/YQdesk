@@ -9,7 +9,7 @@
 //! [`Clipboard::sequence`] and the content's SHA-256 [`ClipboardFingerprint`]
 //! so no self-authored clipboard change is ever echoed back to the peer.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -26,7 +26,7 @@ use crate::platform::{Clipboard, ClipboardContent, ClipboardImage, PlatformError
 use crate::protocol::{
     CLIPBOARD_FILES_MAX_ITEMS, CLIPBOARD_IMAGE_CHUNK_MAX, CLIPBOARD_IMAGE_MAX_DIM,
     CLIPBOARD_IMAGE_MAX_LEN, CLIPBOARD_MAX_LEN, ClipboardFileItem, ClipboardFsEntry,
-    ClipboardMessage, encode_clipboard, read_clipboard,
+    ClipboardMessage, encode_clipboard, read_clipboard_within,
 };
 use crate::transport::controlled::ControlledSession;
 use crate::transport::controller::ControllerSession;
@@ -46,6 +46,15 @@ const MAX_CONCURRENT_ASSEMBLIES: usize = 2;
 /// Maximum recently completed `image_id`s remembered so late duplicate chunks
 /// from an already-applied screenshot are ignored cleanly.
 const MAX_COMPLETED_IMAGE_IDS: usize = 8;
+
+/// Maximum incremental `Vec::reserve` step when growing an assembled PNG buffer.
+const IMAGE_ASSEMBLER_RESERVE_STEP: usize = 256 * 1024;
+
+/// Maximum non-contiguous (out-of-order) fragments buffered per in-flight image.
+pub const IMAGE_ASSEMBLER_MAX_PENDING_CHUNKS: usize = 64;
+
+/// Upper bound on reading one inbound clipboard stream before stopping it.
+const CLIPBOARD_STREAM_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How often the local clipboard's sequence number is polled in production.
 pub const CLIPBOARD_POLL: Duration = Duration::from_millis(250);
@@ -240,14 +249,26 @@ pub enum ChunkAssemblyOutcome {
     Invalid(String),
 }
 
+fn append_incremental(buf: &mut Vec<u8>, bytes: &[u8]) {
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let step = (bytes.len() - offset).min(IMAGE_ASSEMBLER_RESERVE_STEP);
+        buf.reserve(step);
+        buf.extend_from_slice(&bytes[offset..offset + step]);
+        offset += step;
+    }
+}
+
 struct PartialImage {
     image_id: u64,
     width: u32,
     height: u32,
     total_len: usize,
-    buf: Vec<u8>,
-    /// Sorted, disjoint half-open byte intervals `[start, end)` already written.
-    covered: Vec<(usize, usize)>,
+    /// Contiguously assembled prefix `[0, contiguous.len())`, grown
+    /// incrementally in `<= 256 KiB` steps without pre-allocating `total_len`.
+    contiguous: Vec<u8>,
+    /// Bounded out-of-order non-contiguous fragments keyed by byte offset.
+    pending: BTreeMap<usize, Vec<u8>>,
 }
 
 /// Out-of-order and duplicate-tolerant reassembler for chunked PNG clipboard
@@ -326,29 +347,45 @@ impl ImageAssembler {
                 width,
                 height,
                 total_len: total,
-                buf: vec![0u8; total],
-                covered: Vec::with_capacity(4),
+                contiguous: Vec::new(),
+                pending: BTreeMap::new(),
             });
             self.entries.len() - 1
         };
 
         let entry = &mut self.entries[idx];
-        entry.buf[start..end].copy_from_slice(data);
-        entry.covered.push((start, end));
-        entry.covered.sort_unstable_by_key(|r| r.0);
-        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(entry.covered.len());
-        for (s, e) in entry.covered.drain(..) {
-            if let Some(last) = merged.last_mut()
-                && s <= last.1
-            {
-                last.1 = last.1.max(e);
-            } else {
-                merged.push((s, e));
+        if end <= entry.contiguous.len() {
+            // Duplicate of already-assembled prefix.
+        } else if start <= entry.contiguous.len() {
+            let skip = entry.contiguous.len() - start;
+            append_incremental(&mut entry.contiguous, &data[skip..]);
+            while let Some((&p_start, _)) = entry.pending.first_key_value() {
+                if p_start > entry.contiguous.len() {
+                    break;
+                }
+                let p_data = entry.pending.remove(&p_start).expect("first pending chunk");
+                let p_end = p_start + p_data.len();
+                if p_end > entry.contiguous.len() {
+                    let p_skip = entry.contiguous.len() - p_start;
+                    append_incremental(&mut entry.contiguous, &p_data[p_skip..]);
+                }
+            }
+        } else {
+            let replace_existing = entry.pending.contains_key(&start);
+            if !replace_existing && entry.pending.len() >= IMAGE_ASSEMBLER_MAX_PENDING_CHUNKS {
+                self.entries.remove(idx);
+                return ChunkAssemblyOutcome::Invalid("远端截图非连续分片数量超出上限".to_owned());
+            }
+            let keep_new = entry
+                .pending
+                .get(&start)
+                .is_none_or(|existing| data.len() > existing.len());
+            if keep_new {
+                entry.pending.insert(start, data.to_vec());
             }
         }
-        entry.covered = merged;
 
-        if entry.covered.len() == 1 && entry.covered[0] == (0, total) {
+        if entry.contiguous.len() == total {
             let finished = self.entries.remove(idx).expect("entry at idx");
             if self.completed_ids.len() >= MAX_COMPLETED_IMAGE_IDS {
                 self.completed_ids.pop_front();
@@ -357,10 +394,18 @@ impl ImageAssembler {
             ChunkAssemblyOutcome::Complete(ClipboardImage {
                 width: finished.width,
                 height: finished.height,
-                png: finished.buf,
+                png: finished.contiguous,
             })
         } else {
-            let covered_bytes: usize = entry.covered.iter().map(|(s, e)| e - s).sum();
+            let mut covered_bytes = entry.contiguous.len();
+            let mut cursor = covered_bytes;
+            for (&p_start, p_data) in &entry.pending {
+                let p_end = p_start + p_data.len();
+                if p_end > cursor {
+                    covered_bytes += p_end - p_start.max(cursor);
+                    cursor = p_end;
+                }
+            }
             ChunkAssemblyOutcome::Partial {
                 covered_bytes,
                 total_bytes: total,
@@ -986,14 +1031,23 @@ pub async fn receive_controller_clipboard(
 /// (oversized, unknown, truncated) is stopped and logged — the session goes
 /// on, and the peer's next copy arrives on its own stream.
 pub async fn read_clipboard_stream(mut recv: RecvStream, incoming: mpsc::Sender<ClipboardMessage>) {
-    match read_clipboard(&mut recv).await {
-        Ok(msg) => {
+    match tokio::time::timeout(
+        CLIPBOARD_STREAM_READ_TIMEOUT,
+        read_clipboard_within(&mut recv, Some(CLIPBOARD_STREAM_READ_TIMEOUT)),
+    )
+    .await
+    {
+        Ok(Ok(msg)) => {
             if incoming.send(msg).await.is_err() {
                 debug!("the clipboard sync loop is gone; dropping the message");
             }
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             warn!(error = %e, "stopping a clipboard stream that could not be read");
+            let _ = recv.stop(0u32.into());
+        }
+        Err(_) => {
+            warn!("stopping a clipboard stream that stalled past 60s timeout");
             let _ = recv.stop(0u32.into());
         }
     }
@@ -1241,5 +1295,39 @@ mod tests {
             .unwrap();
         assert_eq!(msg, ClipboardMessage::Text("recovered".to_owned()));
         assert_eq!(clip.reads.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn image_assembler_grows_incrementally_and_caps_non_contiguous_fragments() {
+        let mut assembler = ImageAssembler::new();
+        let total_16m = CLIPBOARD_IMAGE_MAX_LEN as u32;
+
+        // A single 64-byte chunk claiming 16 MiB total MUST NOT pre-allocate 16 MiB!
+        let outcome = assembler.push_chunk(77, 1920, 1080, total_16m, 0, &[0xAB; 64]);
+        assert_eq!(
+            outcome,
+            ChunkAssemblyOutcome::Partial {
+                covered_bytes: 64,
+                total_bytes: CLIPBOARD_IMAGE_MAX_LEN,
+            }
+        );
+        assert!(
+            assembler.entries[0].contiguous.capacity() <= IMAGE_ASSEMBLER_RESERVE_STEP * 2,
+            "contiguous capacity {} must grow incrementally instead of preallocating 16 MiB",
+            assembler.entries[0].contiguous.capacity()
+        );
+
+        // Sending > 64 non-contiguous out-of-order fragments must be rejected.
+        for i in 1..=IMAGE_ASSEMBLER_MAX_PENDING_CHUNKS {
+            let off = (i as u32) * 1024;
+            let res = assembler.push_chunk(77, 1920, 1080, total_16m, off, &[0xCD; 16]);
+            assert!(matches!(res, ChunkAssemblyOutcome::Partial { .. }));
+        }
+        let overflow_off = ((IMAGE_ASSEMBLER_MAX_PENDING_CHUNKS + 1) as u32) * 1024;
+        let rejected = assembler.push_chunk(77, 1920, 1080, total_16m, overflow_off, &[0xCD; 16]);
+        assert!(
+            matches!(rejected, ChunkAssemblyOutcome::Invalid(_)),
+            "65th non-contiguous fragment must be rejected"
+        );
     }
 }

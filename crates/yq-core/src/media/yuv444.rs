@@ -404,21 +404,97 @@ impl Yuv444Decoder {
             ));
         }
 
+        let tile_sz = tile_size as usize;
+        let stride = width as usize * 4;
+        let max_tile_raw = 5 * tile_sz * tile_sz;
+
+        // Pre-scan all dirty-tile headers (bounds, duplicates, codec tag,
+        // payload lengths, and exact framing) BEFORE resizing or mutating
+        // `self.fb_bgra`, so a forged frame cannot allocate a huge framebuffer
+        // or leave partial pixel writes behind.
+        {
+            let mut seen_tiles = vec![false; total_tiles as usize];
+            let mut scan_cursor = FRAME_HEADER_LEN;
+            for _ in 0..changed_tiles {
+                if scan_cursor + TILE_HEADER_LEN > data.len() {
+                    return Err(PlatformError::Other("yuv444 truncated tile header".into()));
+                }
+                let tx = u16::from_le_bytes([data[scan_cursor], data[scan_cursor + 1]]);
+                let ty = u16::from_le_bytes([data[scan_cursor + 2], data[scan_cursor + 3]]);
+                let codec_tag = data[scan_cursor + 4];
+                let payload_len = u32::from_le_bytes([
+                    data[scan_cursor + 5],
+                    data[scan_cursor + 6],
+                    data[scan_cursor + 7],
+                    data[scan_cursor + 8],
+                ]) as usize;
+                scan_cursor += TILE_HEADER_LEN;
+
+                if tx >= tiles_x || ty >= tiles_y {
+                    return Err(PlatformError::Other(format!(
+                        "yuv444 tile index ({tx}, {ty}) out of bounds ({tiles_x}x{tiles_y})"
+                    )));
+                }
+                let flat_tile_idx = (ty as usize) * (tiles_x as usize) + (tx as usize);
+                if seen_tiles[flat_tile_idx] {
+                    return Err(PlatformError::Other(format!(
+                        "yuv444 duplicate dirty tile ({tx}, {ty}) in frame"
+                    )));
+                }
+                seen_tiles[flat_tile_idx] = true;
+
+                if payload_len > max_tile_raw || scan_cursor + payload_len > data.len() {
+                    return Err(PlatformError::Other(
+                        "yuv444 tile payload length out of bounds".into(),
+                    ));
+                }
+
+                let x0 = (tx as u32).saturating_mul(tile_size as u32);
+                let y0 = (ty as u32).saturating_mul(tile_size as u32);
+                let tw_u32 = u32::from(width)
+                    .saturating_sub(x0)
+                    .min(u32::from(tile_size));
+                let th_u32 = u32::from(height)
+                    .saturating_sub(y0)
+                    .min(u32::from(tile_size));
+                validate_dirty_rect(x0, y0, tw_u32, th_u32, width, height)?;
+
+                let expected_raw = 5 * (tw_u32 as usize) * (th_u32 as usize);
+                match codec_tag {
+                    TILE_CODEC_RAW => {
+                        if payload_len != expected_raw {
+                            return Err(PlatformError::Other(format!(
+                                "yuv444 raw tile len {payload_len} != {expected_raw}"
+                            )));
+                        }
+                    }
+                    TILE_CODEC_PACKBITS => {}
+                    _ => {
+                        return Err(PlatformError::Other(format!(
+                            "yuv444 unknown tile codec tag {codec_tag}"
+                        )));
+                    }
+                }
+                scan_cursor += payload_len;
+            }
+            if scan_cursor != data.len() {
+                return Err(PlatformError::Other(
+                    "yuv444 trailing bytes after changed tiles".into(),
+                ));
+            }
+        }
+
+        // Invalidate `has_frame` before resizing or mutating pixel storage so a
+        // mid-frame decode error can never expose a torn framebuffer.
+        self.has_frame = false;
         let fb_len = width as usize * height as usize * 4;
         if self.fb_bgra.len() != fb_len {
             self.fb_bgra.resize(fb_len, 0);
         }
 
-        let tile_sz = tile_size as usize;
-        let stride = width as usize * 4;
-        let max_tile_raw = 5 * tile_sz * tile_sz;
-        let mut seen_tiles = vec![false; total_tiles as usize];
         let mut cursor = FRAME_HEADER_LEN;
 
         for _ in 0..changed_tiles {
-            if cursor + TILE_HEADER_LEN > data.len() {
-                return Err(PlatformError::Other("yuv444 truncated tile header".into()));
-            }
             let tx = u16::from_le_bytes([data[cursor], data[cursor + 1]]);
             let ty = u16::from_le_bytes([data[cursor + 2], data[cursor + 3]]);
             let codec_tag = data[cursor + 4];
@@ -430,52 +506,18 @@ impl Yuv444Decoder {
             ]) as usize;
             cursor += TILE_HEADER_LEN;
 
-            if tx >= tiles_x || ty >= tiles_y {
-                return Err(PlatformError::Other(format!(
-                    "yuv444 tile index ({tx}, {ty}) out of bounds ({tiles_x}x{tiles_y})"
-                )));
-            }
-            let flat_tile_idx = (ty as usize) * (tiles_x as usize) + (tx as usize);
-            if seen_tiles[flat_tile_idx] {
-                return Err(PlatformError::Other(format!(
-                    "yuv444 duplicate dirty tile ({tx}, {ty}) in frame"
-                )));
-            }
-            seen_tiles[flat_tile_idx] = true;
-
-            if payload_len > max_tile_raw || cursor + payload_len > data.len() {
-                return Err(PlatformError::Other(
-                    "yuv444 tile payload length out of bounds".into(),
-                ));
-            }
             let tile_bytes = &data[cursor..cursor + payload_len];
             cursor += payload_len;
 
-            let x0 = (tx as u32).saturating_mul(tile_size as u32);
-            let y0 = (ty as u32).saturating_mul(tile_size as u32);
-            let tw_u32 = u32::from(width)
-                .saturating_sub(x0)
-                .min(u32::from(tile_size));
-            let th_u32 = u32::from(height)
-                .saturating_sub(y0)
-                .min(u32::from(tile_size));
-            validate_dirty_rect(x0, y0, tw_u32, th_u32, width, height)?;
-
-            let x0 = x0 as usize;
-            let y0 = y0 as usize;
-            let tw = tw_u32 as usize;
-            let th = th_u32 as usize;
+            let x0 = (tx as usize) * tile_sz;
+            let y0 = (ty as usize) * tile_sz;
+            let tw = (width as usize - x0).min(tile_sz);
+            let th = (height as usize - y0).min(tile_sz);
             let n = tw * th;
             let expected_raw = 5 * n;
 
             match codec_tag {
                 TILE_CODEC_RAW => {
-                    if tile_bytes.len() != expected_raw {
-                        return Err(PlatformError::Other(format!(
-                            "yuv444 raw tile len {} != {expected_raw}",
-                            tile_bytes.len()
-                        )));
-                    }
                     self.tile_raw.clear();
                     self.tile_raw.extend_from_slice(tile_bytes);
                 }
@@ -680,5 +722,66 @@ mod tests {
         bad_tile.extend_from_slice(&2u32.to_le_bytes());
         bad_tile.extend_from_slice(&[128, 0]);
         assert!(dec.decode_to_bgra(&bad_tile).is_err());
+        // Pre-scan rejected the bad delta BEFORE touching fb_bgra or clearing has_frame.
+        assert!(dec.has_frame);
+    }
+
+    #[test]
+    fn decoder_prescans_tile_headers_before_resize_and_clears_has_frame_on_corrupt_packbits() {
+        // 1. A forged 4096x4096 keyframe whose total bytes pass min_bytes_needed
+        //    but has a bad tile header MUST be rejected before resizing fb_bgra.
+        let mut dec = Yuv444Decoder::new();
+        let w: u16 = 128;
+        let h: u16 = 128;
+        let mut bad_kf = Vec::new();
+        bad_kf.extend_from_slice(&YUV444_MAGIC);
+        bad_kf.push(YUV444_VERSION);
+        bad_kf.push(YUV444_FLAG_KEYFRAME);
+        bad_kf.extend_from_slice(&w.to_le_bytes());
+        bad_kf.extend_from_slice(&h.to_le_bytes());
+        bad_kf.extend_from_slice(&YUV444_TILE_SIZE.to_le_bytes());
+        bad_kf.extend_from_slice(&4u32.to_le_bytes());
+        // Four tiles where the 4th tile duplicates (0,0) -> fails pre-scan before resize.
+        for (tx, ty) in [(0u16, 0u16), (1, 0), (0, 1), (0, 0)] {
+            bad_kf.extend_from_slice(&tx.to_le_bytes());
+            bad_kf.extend_from_slice(&ty.to_le_bytes());
+            bad_kf.push(TILE_CODEC_PACKBITS);
+            bad_kf.extend_from_slice(&2u32.to_le_bytes());
+            bad_kf.extend_from_slice(&[128, 0]);
+        }
+        assert!(dec.decode_to_bgra(&bad_kf).is_err());
+        assert_eq!(
+            dec.fb_bgra.capacity(),
+            0,
+            "fb_bgra must not be resized before tile-header pre-scan succeeds"
+        );
+        assert!(!dec.has_frame);
+
+        // 2. Seed valid frame, then send a delta with valid tile headers but corrupt
+        //    PackBits payload -> must clear `has_frame` so torn state cannot be reused.
+        let mut enc = Yuv444Encoder::new();
+        let frame = vec![100u8; 64 * 64 * 4];
+        let (kf, _) = enc.encode_bgra(&frame, 64, 64, true).unwrap();
+        assert!(dec.decode_to_bgra(&kf).is_ok());
+        assert!(dec.has_frame);
+
+        let mut corrupt_delta = Vec::new();
+        corrupt_delta.extend_from_slice(&YUV444_MAGIC);
+        corrupt_delta.push(YUV444_VERSION);
+        corrupt_delta.push(0); // delta
+        corrupt_delta.extend_from_slice(&64u16.to_le_bytes());
+        corrupt_delta.extend_from_slice(&64u16.to_le_bytes());
+        corrupt_delta.extend_from_slice(&YUV444_TILE_SIZE.to_le_bytes());
+        corrupt_delta.extend_from_slice(&1u32.to_le_bytes());
+        corrupt_delta.extend_from_slice(&0u16.to_le_bytes());
+        corrupt_delta.extend_from_slice(&0u16.to_le_bytes());
+        corrupt_delta.push(TILE_CODEC_PACKBITS);
+        corrupt_delta.extend_from_slice(&2u32.to_le_bytes());
+        corrupt_delta.extend_from_slice(&[128, 0]); // decodes only 2 bytes != 20480
+        assert!(dec.decode_to_bgra(&corrupt_delta).is_err());
+        assert!(
+            !dec.has_frame,
+            "mid-decode pixel failure must leave has_frame = false"
+        );
     }
 }

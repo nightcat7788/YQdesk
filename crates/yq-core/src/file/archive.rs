@@ -692,7 +692,7 @@ fn unpack_stream<R: Read>(
                     .create_new(true)
                     .open(&target)?;
                 let mut out_w = BufWriter::with_capacity(
-                    STREAM_IO_BUF_LEN.min(file_len.max(1) as usize),
+                    file_len.clamp(1, STREAM_IO_BUF_LEN as u64) as usize,
                     out_f,
                 );
                 let mut remaining = file_len;

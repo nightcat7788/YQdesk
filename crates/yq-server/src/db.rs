@@ -21,6 +21,9 @@ use crate::auth;
 /// all rooms so distributed `/64` prefix churn can never bloat the SQLite file.
 pub const GNB_ROOM_GLOBAL_MAX_LEASES: i64 = 16_384;
 
+/// Maximum number of concurrent active sessions retained per user account.
+pub const MAX_ACCOUNT_SESSIONS_PER_ACCOUNT: i64 = 32;
+
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
     #[error("sqlite: {0}")]
@@ -35,6 +38,10 @@ pub enum DbError {
     UsernameTaken,
     #[error("gnb virtual subnet pool is full (max 250 nodes)")]
     GnbPoolFull,
+    #[error("device is not bound to this account")]
+    GnbDeviceNotOwned,
+    #[error("too many new gnb rooms created from this source")]
+    GnbNewRoomRateLimited,
 }
 
 // `getrandom::Error` implements only `Display`, so the conversion is manual.
@@ -100,6 +107,8 @@ impl Db {
                expires_unix_ms INTEGER NOT NULL);
              CREATE INDEX IF NOT EXISTS idx_account_sessions_account_id
                ON account_sessions(account_id);
+             CREATE INDEX IF NOT EXISTS idx_account_sessions_expires
+               ON account_sessions(expires_unix_ms);
              CREATE TABLE IF NOT EXISTS devices (
                id INTEGER PRIMARY KEY,
                short_id TEXT NOT NULL UNIQUE,
@@ -404,8 +413,9 @@ impl Db {
         Ok(row)
     }
 
-    /// Stores a new account session's SHA-256 token hash (never the raw token)
-    /// and prunes expired sessions.
+    /// Stores a new account session's SHA-256 token hash (never the raw token),
+    /// prunes expired sessions, and caps each account to at most the most
+    /// recent [`MAX_ACCOUNT_SESSIONS_PER_ACCOUNT`] active sessions.
     pub fn create_account_session(
         &self,
         account_id: i64,
@@ -413,12 +423,13 @@ impl Db {
         now_unix_ms: u64,
         expires_unix_ms: u64,
     ) -> Result<(), DbError> {
-        let conn = self.lock();
-        let _ = conn.execute(
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let _ = tx.execute(
             "DELETE FROM account_sessions WHERE expires_unix_ms <= ?1",
             params![now_unix_ms as i64],
         );
-        conn.execute(
+        tx.execute(
             "INSERT INTO account_sessions (account_id, token_hash, created_unix_ms, expires_unix_ms)
              VALUES (?1, ?2, ?3, ?4)",
             params![
@@ -428,6 +439,18 @@ impl Db {
                 expires_unix_ms as i64
             ],
         )?;
+        tx.execute(
+            "DELETE FROM account_sessions
+             WHERE account_id = ?1
+               AND id NOT IN (
+                 SELECT id FROM account_sessions
+                 WHERE account_id = ?1
+                 ORDER BY created_unix_ms DESC, id DESC
+                 LIMIT ?2
+               )",
+            params![account_id, MAX_ACCOUNT_SESSIONS_PER_ACCOUNT],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -514,20 +537,63 @@ impl Db {
             .transpose()
     }
 
-    /// Unbinds `short_id` only if it belongs to `account_id`. Returns `false`
-    /// when not found or owned by another account.
+    /// Unbinds `short_id` only if it belongs to `account_id`, revoking that
+    /// device's `gnb_account_leases` entry and rotating `gnb_account_pools.passcode`
+    /// atomically in one SQLite transaction. Returns `false` when not found or
+    /// owned by another account.
     pub fn unbind_device_from_account(
         &self,
         account_id: i64,
         short_id: &str,
     ) -> Result<bool, DbError> {
-        let conn = self.lock();
-        let changed = conn.execute(
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let pk_blob: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT public_key FROM devices WHERE short_id = ?1 AND account_id = ?2",
+                params![short_id, account_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(pk_blob) = pk_blob else {
+            return Ok(false);
+        };
+        let changed = tx.execute(
             "UPDATE devices SET account_id = NULL, bound_unix_ms = NULL
              WHERE short_id = ?1 AND account_id = ?2",
             params![short_id, account_id],
         )?;
-        Ok(changed > 0)
+        if changed == 0 {
+            return Ok(false);
+        }
+        let pk_bytes = key_from_blob(pk_blob)?;
+        let canonical_pk = PublicKey::from_bytes(&pk_bytes)
+            .map_err(|_| DbError::Corrupt("invalid Ed25519 public_key bytes".to_string()))?
+            .to_string();
+        tx.execute(
+            "DELETE FROM gnb_account_leases
+             WHERE account_id = ?1 AND lower(public_key) = lower(?2)",
+            params![account_id, canonical_pk],
+        )?;
+        let existing_passcode: Option<String> = tx
+            .query_row(
+                "SELECT passcode FROM gnb_account_pools WHERE account_id = ?1",
+                params![account_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(old_passcode) = existing_passcode {
+            let mut new_passcode = random_gnb_passcode_hex()?;
+            while new_passcode == old_passcode {
+                new_passcode = random_gnb_passcode_hex()?;
+            }
+            tx.execute(
+                "UPDATE gnb_account_pools SET passcode = ?1 WHERE account_id = ?2",
+                params![new_passcode, account_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Updates cloud metadata (`alias`, `wol_mac`, `wol_broadcast`) for
@@ -606,6 +672,12 @@ impl Db {
     /// (`slot` `1..=250` -> `node_id = 1000 + slot`, `10.199.0.<slot>`) for
     /// `public_key` inside `account_id`'s isolated mesh pool, generating a
     /// persistent random 8-hex account `passcode` on first use.
+    ///
+    /// Runs in a single SQLite transaction:
+    /// - Verifies that `public_key` is registered in `devices` and bound to
+    ///   `account_id` (returning [`DbError::GnbDeviceNotOwned`] otherwise).
+    /// - When all 250 slots are occupied, evicts the stalest (`updated_unix_ms`)
+    ///   lease so an account pool never deadlocks permanently.
     pub fn allocate_gnb_account_lease(
         &self,
         account_id: i64,
@@ -615,10 +687,23 @@ impl Db {
         index_addr: &str,
         now_unix_ms: u64,
     ) -> Result<GnbMeshLease, DbError> {
-        let conn = self.lock();
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
         let now_i64 = now_unix_ms as i64;
 
-        let passcode = match conn
+        let owned: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM devices
+                 WHERE lower(hex(public_key)) = lower(?1) AND account_id = ?2",
+                params![public_key, account_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if owned.is_none() {
+            return Err(DbError::GnbDeviceNotOwned);
+        }
+
+        let passcode = match tx
             .query_row(
                 "SELECT passcode FROM gnb_account_pools WHERE account_id = ?1",
                 params![account_id],
@@ -629,7 +714,7 @@ impl Db {
             Some(existing) => existing,
             None => {
                 let generated = random_gnb_passcode_hex()?;
-                conn.execute(
+                tx.execute(
                     "INSERT INTO gnb_account_pools (account_id, passcode, created_unix_ms)
                      VALUES (?1, ?2, ?3)",
                     params![account_id, generated, now_i64],
@@ -638,10 +723,10 @@ impl Db {
             }
         };
 
-        let existing_slot: Option<u8> = conn
+        let existing_slot: Option<u8> = tx
             .query_row(
                 "SELECT slot FROM gnb_account_leases
-                 WHERE account_id = ?1 AND public_key = ?2",
+                 WHERE account_id = ?1 AND lower(public_key) = lower(?2)",
                 params![account_id, public_key],
                 |row| row.get::<_, u8>(0),
             )
@@ -649,7 +734,7 @@ impl Db {
 
         let slot = match existing_slot {
             Some(s) => {
-                conn.execute(
+                tx.execute(
                     "UPDATE gnb_account_leases
                      SET short_id = CASE WHEN ?1 != '' THEN ?1 ELSE short_id END,
                          device_name = CASE WHEN ?2 != '' THEN ?2 ELSE device_name END,
@@ -660,17 +745,32 @@ impl Db {
                 s
             }
             None => {
-                let mut stmt = conn.prepare(
+                let mut stmt = tx.prepare(
                     "SELECT slot FROM gnb_account_leases WHERE account_id = ?1 ORDER BY slot ASC",
                 )?;
                 let used: HashSet<u8> = stmt
                     .query_map(params![account_id], |row| row.get::<_, u8>(0))?
                     .collect::<Result<_, _>>()?;
                 drop(stmt);
-                let next_slot = (1u8..=250u8)
-                    .find(|s| !used.contains(s))
-                    .ok_or(DbError::GnbPoolFull)?;
-                conn.execute(
+                let next_slot = match (1u8..=250u8).find(|s| !used.contains(s)) {
+                    Some(free) => free,
+                    None => {
+                        let oldest_slot: u8 = tx.query_row(
+                            "SELECT slot FROM gnb_account_leases
+                             WHERE account_id = ?1
+                             ORDER BY updated_unix_ms ASC, slot ASC
+                             LIMIT 1",
+                            params![account_id],
+                            |row| row.get(0),
+                        )?;
+                        tx.execute(
+                            "DELETE FROM gnb_account_leases WHERE account_id = ?1 AND slot = ?2",
+                            params![account_id, oldest_slot],
+                        )?;
+                        oldest_slot
+                    }
+                };
+                tx.execute(
                     "INSERT INTO gnb_account_leases
                      (account_id, slot, public_key, short_id, device_name, updated_unix_ms)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -687,7 +787,7 @@ impl Db {
             }
         };
 
-        let mut stmt = conn.prepare(
+        let mut stmt = tx.prepare(
             "SELECT slot, public_key, short_id, device_name
              FROM gnb_account_leases
              WHERE account_id = ?1
@@ -706,6 +806,7 @@ impl Db {
             })?
             .collect::<Result<_, _>>()?;
         drop(stmt);
+        tx.commit()?;
 
         let node_route = peers
             .iter()
@@ -727,7 +828,7 @@ impl Db {
     /// Idempotently allocates or refreshes a unique GNB virtual node lease
     /// (`slot` `1..=250` -> `node_id = 1000 + slot`, `10.199.1.<slot>`) for
     /// `public_key` inside the `(room_id, room_proof)` isolated pool after
-    /// evicting any room leases idle for more than `idle_ttl_ms` (24h).
+    /// evicting expired room leases (`updated_unix_ms + idle_ttl_ms <= now`).
     #[allow(clippy::too_many_arguments)]
     pub fn allocate_gnb_room_lease(
         &self,
@@ -740,15 +841,80 @@ impl Db {
         now_unix_ms: u64,
         idle_ttl_ms: u64,
     ) -> Result<GnbMeshLease, DbError> {
-        let conn = self.lock();
+        self.allocate_gnb_room_lease_inner(
+            room_id,
+            room_proof,
+            public_key,
+            short_id,
+            device_name,
+            index_addr,
+            now_unix_ms,
+            idle_ttl_ms,
+            GNB_ROOM_GLOBAL_MAX_LEASES,
+            || true,
+        )
+    }
+
+    /// Like [`Self::allocate_gnb_room_lease`], additionally checking
+    /// `allow_new_room` inside the SQLite transaction whenever this request
+    /// would create a brand-new `(room_id, room_proof)` room.
+    #[allow(clippy::too_many_arguments)]
+    pub fn allocate_gnb_room_lease_checked<F>(
+        &self,
+        room_id: &str,
+        room_proof: &str,
+        public_key: &str,
+        short_id: &str,
+        device_name: &str,
+        index_addr: &str,
+        now_unix_ms: u64,
+        idle_ttl_ms: u64,
+        allow_new_room: F,
+    ) -> Result<GnbMeshLease, DbError>
+    where
+        F: FnOnce() -> bool,
+    {
+        self.allocate_gnb_room_lease_inner(
+            room_id,
+            room_proof,
+            public_key,
+            short_id,
+            device_name,
+            index_addr,
+            now_unix_ms,
+            idle_ttl_ms,
+            GNB_ROOM_GLOBAL_MAX_LEASES,
+            allow_new_room,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn allocate_gnb_room_lease_inner<F>(
+        &self,
+        room_id: &str,
+        room_proof: &str,
+        public_key: &str,
+        short_id: &str,
+        device_name: &str,
+        index_addr: &str,
+        now_unix_ms: u64,
+        idle_ttl_ms: u64,
+        global_max_leases: i64,
+        allow_new_room: F,
+    ) -> Result<GnbMeshLease, DbError>
+    where
+        F: FnOnce() -> bool,
+    {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
         let cutoff = now_unix_ms.saturating_sub(idle_ttl_ms) as i64;
-        conn.execute(
-            "DELETE FROM gnb_room_leases WHERE updated_unix_ms < ?1",
+        tx.execute(
+            "DELETE FROM gnb_room_leases WHERE updated_unix_ms <= ?1",
             params![cutoff],
         )?;
 
         let now_i64 = now_unix_ms as i64;
-        let existing_slot: Option<u8> = conn
+        let existing_slot: Option<u8> = tx
             .query_row(
                 "SELECT slot FROM gnb_room_leases
                  WHERE room_id = ?1 AND room_proof = ?2 AND public_key = ?3",
@@ -759,7 +925,7 @@ impl Db {
 
         let slot = match existing_slot {
             Some(s) => {
-                conn.execute(
+                tx.execute(
                     "UPDATE gnb_room_leases
                      SET short_id = CASE WHEN ?1 != '' THEN ?1 ELSE short_id END,
                          device_name = CASE WHEN ?2 != '' THEN ?2 ELSE device_name END,
@@ -770,7 +936,7 @@ impl Db {
                 s
             }
             None => {
-                let mut stmt = conn.prepare(
+                let mut stmt = tx.prepare(
                     "SELECT slot FROM gnb_room_leases
                      WHERE room_id = ?1 AND room_proof = ?2
                      ORDER BY slot ASC",
@@ -779,24 +945,21 @@ impl Db {
                     .query_map(params![room_id, room_proof], |row| row.get::<_, u8>(0))?
                     .collect::<Result<_, _>>()?;
                 drop(stmt);
+                if used.is_empty() && !allow_new_room() {
+                    return Err(DbError::GnbNewRoomRateLimited);
+                }
                 let next_slot = (1u8..=250u8)
                     .find(|s| !used.contains(s))
                     .ok_or(DbError::GnbPoolFull)?;
+                // Expired rows (`updated_unix_ms + idle_ttl_ms <= now`) were
+                // already pruned above; never evict an active room lease when
+                // the global ceiling is reached.
                 let total_rows: i64 =
-                    conn.query_row("SELECT COUNT(*) FROM gnb_room_leases", [], |row| row.get(0))?;
-                if total_rows >= GNB_ROOM_GLOBAL_MAX_LEASES {
-                    let excess = (total_rows - GNB_ROOM_GLOBAL_MAX_LEASES) + 1;
-                    conn.execute(
-                        "DELETE FROM gnb_room_leases
-                         WHERE rowid IN (
-                           SELECT rowid FROM gnb_room_leases
-                           ORDER BY updated_unix_ms ASC, rowid ASC
-                           LIMIT ?1
-                         )",
-                        params![excess],
-                    )?;
+                    tx.query_row("SELECT COUNT(*) FROM gnb_room_leases", [], |row| row.get(0))?;
+                if total_rows >= global_max_leases {
+                    return Err(DbError::GnbPoolFull);
                 }
-                conn.execute(
+                tx.execute(
                     "INSERT INTO gnb_room_leases
                      (room_id, room_proof, slot, public_key, short_id, device_name, updated_unix_ms)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -814,7 +977,7 @@ impl Db {
             }
         };
 
-        let mut stmt = conn.prepare(
+        let mut stmt = tx.prepare(
             "SELECT slot, public_key, short_id, device_name
              FROM gnb_room_leases
              WHERE room_id = ?1 AND room_proof = ?2
@@ -833,6 +996,7 @@ impl Db {
             })?
             .collect::<Result<_, _>>()?;
         drop(stmt);
+        tx.commit()?;
 
         let node_route = peers
             .iter()
@@ -1122,5 +1286,245 @@ mod tests {
         assert_eq!(rows[0].name, "LegacyPC");
         assert_eq!(rows[0].hostname, "LegacyPC");
         assert!(!rows[0].account_bound);
+    }
+
+    #[test]
+    fn account_sessions_capped_at_32_per_account() {
+        let dir = TempDir::new().expect("temp dir");
+        let db = open_db(&dir);
+        let acct = db
+            .create_account("sess_user", "$argon2id$stub", 1_000)
+            .expect("create account");
+        for i in 0..40u64 {
+            let mut hash = [0u8; 32];
+            hash[0..8].copy_from_slice(&i.to_le_bytes());
+            db.create_account_session(acct.id, &hash, 1_000 + i, 9_000_000)
+                .expect("create session");
+        }
+        // Oldest 8 sessions (0..8) were evicted; newest 32 (8..40) remain valid.
+        let mut old_hash = [0u8; 32];
+        old_hash[0..8].copy_from_slice(&0u64.to_le_bytes());
+        assert!(
+            db.account_by_session_token_hash(&old_hash, 2_000)
+                .unwrap()
+                .is_none()
+        );
+        let mut kept_hash = [0u8; 32];
+        kept_hash[0..8].copy_from_slice(&39u64.to_le_bytes());
+        assert!(
+            db.account_by_session_token_hash(&kept_hash, 2_000)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn gnb_account_enforces_ownership_evicts_oldest_at_250_and_revokes_on_unbind() {
+        let dir = TempDir::new().expect("temp dir");
+        let db = open_db(&dir);
+        let acct = db
+            .create_account("gnb_owner", "$argon2id$stub", 1_000)
+            .expect("account");
+        let other_acct = db
+            .create_account("gnb_other", "$argon2id$stub", 1_000)
+            .expect("other account");
+
+        // Unbound key is refused with GnbDeviceNotOwned.
+        let unbound_sk = iroh::SecretKey::from_bytes(&[0xAA; 32]);
+        let unbound_pk = unbound_sk.public().to_string();
+        assert!(matches!(
+            db.allocate_gnb_account_lease(
+                acct.id,
+                &unbound_pk,
+                "100000001",
+                "Rogue",
+                "107.172.127.175/9001",
+                1_000
+            ),
+            Err(DbError::GnbDeviceNotOwned)
+        ));
+
+        // Register and bind 251 distinct devices to acct, allocating 250 slots first.
+        let mut first_short = String::new();
+        let mut first_pk = String::new();
+        let mut second_short = String::new();
+        let mut first_passcode = String::new();
+        for idx in 1u16..=251u16 {
+            let mut seed = [0u8; 32];
+            seed[0..2].copy_from_slice(&idx.to_le_bytes());
+            let sk = iroh::SecretKey::from_bytes(&seed);
+            let pk_bytes = *sk.public().as_bytes();
+            let pk_str = sk.public().to_string();
+            let (short_id, _) = db
+                .register(&pk_bytes, &format!("Dev-{idx}"), "windows")
+                .expect("register");
+            let dev = db.device_by_key(&pk_bytes).unwrap().unwrap();
+            db.bind_device_to_account(
+                dev.id,
+                acct.id,
+                None,
+                None,
+                None,
+                10_000 + u64::from(idx),
+                Duration::from_secs(90),
+            )
+            .expect("bind");
+            if idx == 1 {
+                first_short = short_id.clone();
+                first_pk = pk_str.clone();
+            } else if idx == 2 {
+                second_short = short_id.clone();
+            }
+            if idx <= 250 {
+                let lease = db
+                    .allocate_gnb_account_lease(
+                        acct.id,
+                        &pk_str,
+                        &short_id,
+                        &format!("Dev-{idx}"),
+                        "107.172.127.175/9001",
+                        20_000 + u64::from(idx),
+                    )
+                    .expect("allocate within 250");
+                assert_eq!(lease.node_id, 1000 + u64::from(idx));
+                if idx == 1 {
+                    first_passcode = lease.passcode;
+                }
+            } else {
+                // 251st device MUST evict oldest lease (slot 1, updated_unix_ms = 20_001)
+                // instead of failing with GnbPoolFull!
+                let lease = db
+                    .allocate_gnb_account_lease(
+                        acct.id,
+                        &pk_str,
+                        &short_id,
+                        "Dev-251",
+                        "107.172.127.175/9001",
+                        30_000,
+                    )
+                    .expect("251st device evicts oldest slot 1");
+                assert_eq!(lease.node_id, 1001);
+                assert_eq!(lease.virtual_ip, "10.199.0.1");
+                assert_eq!(lease.peers.len(), 250);
+                assert!(
+                    !lease.peers.iter().any(|p| p.public_key == first_pk),
+                    "evicted device must be gone from peers"
+                );
+            }
+        }
+
+        // Another account cannot lease acct's device.
+        assert!(matches!(
+            db.allocate_gnb_account_lease(
+                other_acct.id,
+                &first_pk,
+                &first_short,
+                "Stolen",
+                "107.172.127.175/9001",
+                31_000
+            ),
+            Err(DbError::GnbDeviceNotOwned)
+        ));
+
+        // Unbinding Dev-2 removes its GNB lease AND rotates the account passcode!
+        assert!(
+            db.unbind_device_from_account(acct.id, &second_short)
+                .unwrap()
+        );
+        let seed3 = {
+            let mut s = [0u8; 32];
+            s[0..2].copy_from_slice(&3u16.to_le_bytes());
+            s
+        };
+        let pk3 = iroh::SecretKey::from_bytes(&seed3).public().to_string();
+        let refreshed = db
+            .allocate_gnb_account_lease(acct.id, &pk3, "", "", "107.172.127.175/9001", 32_000)
+            .expect("refresh remaining bound device");
+        assert_ne!(
+            refreshed.passcode, first_passcode,
+            "unbinding a device must rotate gnb_account_pools.passcode"
+        );
+        assert_eq!(
+            refreshed.peers.len(),
+            249,
+            "unbound device lease must be deleted immediately"
+        );
+    }
+
+    #[test]
+    fn gnb_room_global_cap_only_evicts_expired_leases_never_active() {
+        let dir = TempDir::new().expect("temp dir");
+        let db = open_db(&dir);
+        let ttl = 60_000u64;
+        let t0 = 1_000_000u64;
+        let proof_a = yq_core::gnb::compute_gnb_room_proof("room-a", "p");
+        let proof_b = yq_core::gnb::compute_gnb_room_proof("room-b", "p");
+        let proof_c = yq_core::gnb::compute_gnb_room_proof("room-c", "p");
+        let pk1 = iroh::SecretKey::from_bytes(&[1u8; 32]).public().to_string();
+        let pk2 = iroh::SecretKey::from_bytes(&[2u8; 32]).public().to_string();
+        let pk3 = iroh::SecretKey::from_bytes(&[3u8; 32]).public().to_string();
+
+        // Fill global cap = 2 with two active rooms.
+        db.allocate_gnb_room_lease_inner(
+            "room-a",
+            &proof_a,
+            &pk1,
+            "",
+            "A",
+            "107.172.127.175/9001",
+            t0,
+            ttl,
+            2,
+            || true,
+        )
+        .unwrap();
+        db.allocate_gnb_room_lease_inner(
+            "room-b",
+            &proof_b,
+            &pk2,
+            "",
+            "B",
+            "107.172.127.175/9001",
+            t0 + 10_000,
+            ttl,
+            2,
+            || true,
+        )
+        .unwrap();
+
+        // While both are active (t0 + 20_000 < t0 + ttl), room-c MUST be rejected
+        // instead of evicting active room-a!
+        assert!(matches!(
+            db.allocate_gnb_room_lease_inner(
+                "room-c",
+                &proof_c,
+                &pk3,
+                "",
+                "C",
+                "107.172.127.175/9001",
+                t0 + 20_000,
+                ttl,
+                2,
+                || true,
+            ),
+            Err(DbError::GnbPoolFull)
+        ));
+
+        // Once room-a expires (t0 + ttl), room-a is pruned and room-c succeeds while room-b stays intact.
+        let lc = db
+            .allocate_gnb_room_lease_inner(
+                "room-c",
+                &proof_c,
+                &pk3,
+                "",
+                "C",
+                "107.172.127.175/9001",
+                t0 + ttl,
+                ttl,
+                2,
+                || true,
+            )
+            .unwrap();
+        assert_eq!(lc.node_id, 1001);
     }
 }

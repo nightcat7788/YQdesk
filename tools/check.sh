@@ -7,9 +7,9 @@
 # names the step that failed:
 #   1. cargo fmt --all -- --check
 #   2. cargo clippy -p yq-core --all-targets --features testutil -- -D warnings
-#   3. cargo clippy -p yq-server --all-targets -- -D warnings
+#   3. cargo clippy -p yq-server -p yq-cli --all-targets -- -D warnings
 #   4. cargo test -p yq-core
-#   5. cargo test -p yq-server
+#   5. cargo test -p yq-server -p yq-cli
 #   6. cargo test --release -p yq-core --test end_to_end_loopback
 #      --test impaired_stream --test adaptation --test keyframe_patience
 #      --test fec_stream
@@ -53,10 +53,10 @@ function step {
 step "cargo fmt --all -- --check" cargo fmt --all -- --check
 step "cargo clippy -p yq-core --all-targets --features testutil -- -D warnings" \
     cargo clippy -p yq-core --all-targets --features testutil -- -D warnings
-step "cargo clippy -p yq-server --all-targets -- -D warnings" \
-    cargo clippy -p yq-server --all-targets -- -D warnings
+step "cargo clippy -p yq-server -p yq-cli --all-targets -- -D warnings" \
+    cargo clippy -p yq-server -p yq-cli --all-targets -- -D warnings
 step "cargo test -p yq-core" cargo test -p yq-core
-step "cargo test -p yq-server" cargo test -p yq-server
+step "cargo test -p yq-server -p yq-cli" cargo test -p yq-server -p yq-cli
 step "cargo test --release -p yq-core (the suites whose bounds are release-only)" \
     cargo test --release -p yq-core --no-fail-fast \
     --test end_to_end_loopback --test impaired_stream --test adaptation --test keyframe_patience --test fec_stream

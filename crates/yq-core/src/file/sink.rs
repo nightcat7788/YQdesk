@@ -82,6 +82,11 @@ struct Resumable {
 const SIDECAR_FLUSH_STRIDE: u32 = 16;
 const SIDECAR_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Maximum number of disjoint covered byte ranges tracked in memory and
+/// persisted to the resume sidecar. Rejecting sparse out-of-order patterns
+/// above this ceiling prevents O(N^2) sidecar rewrite amplification.
+pub const MAX_DISCRETE_RANGES: usize = 64;
+
 pub struct Sink {
     meta: OfferMeta,
     /// The receive directory; also the parent of the final rename target.
@@ -187,6 +192,11 @@ impl Sink {
         if data.is_empty() {
             return Ok(());
         }
+        let mut next_ranges = self.ranges.clone();
+        merge_range(&mut next_ranges, offset, end);
+        if next_ranges.len() > MAX_DISCRETE_RANGES {
+            return Err(SinkError::Rejected(FileReject::Incomplete));
+        }
         let file = self
             .file
             .as_mut()
@@ -200,7 +210,7 @@ impl Sink {
             .iter()
             .map(|&(s, e)| e.min(end).saturating_sub(s.max(offset)))
             .sum();
-        merge_range(&mut self.ranges, offset, end);
+        self.ranges = next_ranges;
         self.done += end - offset - overlap;
         self.dirty_chunks += 1;
         self.sidecar_dirty = true;
@@ -394,6 +404,9 @@ fn find_resumable(dir: &Path, meta: &OfferMeta) -> Result<Option<Resumable>, Sin
                 .map(|(s, e)| (s, e.min(ceiling)))
                 .collect(),
         );
+        if ranges.len() > MAX_DISCRETE_RANGES {
+            continue;
+        }
         return Ok(Some(Resumable {
             part_path,
             sidecar_path,
@@ -464,4 +477,38 @@ fn merge_range(ranges: &mut Vec<(u64, u64)>, mut start: u64, mut end: u64) {
     merged.sort_unstable();
     debug_assert!(merged.windows(2).all(|w| w[0].1 < w[1].0));
     *ranges = merged;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_chunk_rejects_more_than_64_discrete_ranges() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let meta = OfferMeta {
+            id: [7u8; 16],
+            name: "sparse.bin".to_owned(),
+            size: 1024 * 1024,
+            sha256: [0u8; 32],
+            chunk_len: FILE_CHUNK_LEN,
+            streams: 4,
+        };
+        let mut sink = Sink::open(dir.path(), &meta).expect("open sink");
+        for i in 0..MAX_DISCRETE_RANGES {
+            // Non-touching 1-byte chunks at offsets 0, 2, 4, ..., 126.
+            sink.write_chunk((i as u64) * 2, &[0xAA])
+                .expect("up to 64 discrete ranges allowed");
+        }
+        assert_eq!(sink.ranges.len(), MAX_DISCRETE_RANGES);
+        // 65th discrete range MUST be rejected!
+        let err = sink
+            .write_chunk((MAX_DISCRETE_RANGES as u64) * 2, &[0xBB])
+            .expect_err("65th discrete range must be rejected");
+        assert!(matches!(err, SinkError::Rejected(FileReject::Incomplete)));
+        // A chunk that bridges two existing ranges (offset 1) reduces range count and succeeds.
+        sink.write_chunk(1, &[0xCC])
+            .expect("coalescing chunk succeeds");
+        assert_eq!(sink.ranges.len(), MAX_DISCRETE_RANGES - 1);
+    }
 }

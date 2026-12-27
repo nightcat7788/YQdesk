@@ -317,8 +317,14 @@ impl WrongCodeLimiter {
         while entries.len() >= max_entries {
             let victim = entries
                 .iter()
-                .filter(|(_, w)| w.in_flight == 0)
+                .filter(|(_, w)| w.in_flight == 0 && w.failures < WRONG_CODE_MAX_FAILURES)
                 .min_by_key(|(_, w)| w.start)
+                .or_else(|| {
+                    entries
+                        .iter()
+                        .filter(|(_, w)| w.in_flight == 0)
+                        .min_by_key(|(_, w)| w.start)
+                })
                 .or_else(|| entries.iter().min_by_key(|(_, w)| w.start))
                 .map(|(&k, _)| k);
             let Some(victim) = victim else {
@@ -476,6 +482,77 @@ impl Default for WrongCodeLimiter {
     }
 }
 
+/// Verifies `X-YQ-Reg` against the cached Argon2id hash under `WrongCodeLimiter`
+/// and `argon2_permits`. Shared by `RegistrationGuard` and `account_register`
+/// (which validates non-empty credentials before touching `WrongCodeLimiter`).
+pub(crate) async fn verify_registration_guard(
+    parts: &Parts,
+    peer: IpAddr,
+    state: &ApiState,
+) -> Result<(), Response> {
+    let source = client_ip(parts, peer, state.trust_proxy);
+    let now = Instant::now();
+    let Some(attempt) = state.wrong_codes.try_begin(source, now) else {
+        return Err(unauthorized());
+    };
+    let code = parts
+        .headers
+        .get(REGISTRATION_CODE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|code| !code.is_empty() && code.len() <= MAX_REGISTRATION_CODE_LEN)
+        .map(str::to_owned);
+    let Some(code) = code else {
+        attempt.fail();
+        return Err(unauthorized());
+    };
+    let Ok(permit) = Arc::clone(&state.argon2_permits).acquire_owned().await else {
+        return Err(internal());
+    };
+    let hash = Arc::clone(&state.registration_hash);
+    let checked = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let ok = verify_registration_code(&hash, &code);
+        if ok {
+            attempt.succeed();
+        } else {
+            attempt.fail();
+        }
+        ok
+    })
+    .await
+    .unwrap_or(false);
+    if !checked {
+        return Err(unauthorized());
+    }
+    Ok(())
+}
+
+/// Extracts an account session token from `X-YQ-Account` or
+/// `Authorization: Bearer <token>`.
+pub(crate) fn extract_account_token(headers: &HeaderMap) -> Option<&str> {
+    if let Some(tok) = headers
+        .get(ACCOUNT_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && t.len() <= MAX_ACCOUNT_TOKEN_LEN)
+    {
+        return Some(tok);
+    }
+    if let Some(raw_auth) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = raw_auth.trim();
+        if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+            let tok = trimmed[7..].trim();
+            if !tok.is_empty() && tok.len() <= MAX_ACCOUNT_TOKEN_LEN {
+                return Some(tok);
+            }
+        }
+    }
+    None
+}
+
 /// The challenge route's guard: refuses a source that is locked for wrong
 /// codes, then checks the `X-YQ-Reg` header against the cached Argon2id hash
 /// under the server's concurrency bound. A missing, oversized, wrong or
@@ -491,59 +568,22 @@ impl FromRequestParts<ApiState> for RegistrationGuard {
             // `run_api` always builds it with.
             return Err(internal());
         };
-        let source = client_ip(parts, peer.ip(), state.trust_proxy);
-        let now = Instant::now();
-        let Some(attempt) = state.wrong_codes.try_begin(source, now) else {
-            return Err(unauthorized());
-        };
-        let code = parts
-            .headers
-            .get(REGISTRATION_CODE_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .filter(|code| !code.is_empty() && code.len() <= MAX_REGISTRATION_CODE_LEN)
-            .map(str::to_owned);
-        let Some(code) = code else {
-            attempt.fail();
-            return Err(unauthorized());
-        };
-        let Ok(permit) = Arc::clone(&state.argon2_permits).acquire_owned().await else {
-            return Err(internal());
-        };
-        let hash = Arc::clone(&state.registration_hash);
-        let checked = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let ok = verify_registration_code(&hash, &code);
-            if ok {
-                attempt.succeed();
-            } else {
-                attempt.fail();
-            }
-            ok
-        })
-        .await
-        .unwrap_or(false);
-        if !checked {
-            return Err(unauthorized());
-        }
+        verify_registration_guard(parts, peer.ip(), state).await?;
         Ok(Self)
     }
 }
 
-/// Challenge route guard: accepts either a valid live `X-YQ-Account` session
-/// token (so new devices can register using only server URL + account login)
-/// or a valid `X-YQ-Reg` registration code (rate-limited via `RegistrationGuard`).
+/// Challenge route guard: accepts either a valid live `X-YQ-Account` /
+/// `Authorization: Bearer` session token (so new devices can register using
+/// only server URL + account login) or a valid `X-YQ-Reg` registration code
+/// (rate-limited via `RegistrationGuard`).
 pub struct ChallengeGuard;
 
 impl FromRequestParts<ApiState> for ChallengeGuard {
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, state: &ApiState) -> Result<Self, Response> {
-        if let Some(token) = parts
-            .headers
-            .get(ACCOUNT_TOKEN_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .filter(|t| !t.is_empty() && t.len() <= MAX_ACCOUNT_TOKEN_LEN)
-        {
+        if let Some(token) = extract_account_token(&parts.headers) {
             let hash = hash_session_token(token);
             let db = Arc::clone(&state.db);
             let now = unix_ms();
@@ -560,7 +600,8 @@ impl FromRequestParts<ApiState> for ChallengeGuard {
     }
 }
 
-/// Authenticated account session extracted from `X-YQ-Account`.
+/// Authenticated account session extracted from `X-YQ-Account` or
+/// `Authorization: Bearer <token>`.
 pub struct AccountAuth {
     pub account: AccountRecord,
     pub token_hash: [u8; 32],
@@ -570,12 +611,7 @@ impl FromRequestParts<ApiState> for AccountAuth {
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, state: &ApiState) -> Result<Self, Response> {
-        let Some(token) = parts
-            .headers
-            .get(ACCOUNT_TOKEN_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .filter(|t| !t.is_empty() && t.len() <= MAX_ACCOUNT_TOKEN_LEN)
-        else {
+        let Some(token) = extract_account_token(&parts.headers) else {
             return Err(unauthorized());
         };
         let token_hash = hash_session_token(token);
@@ -596,22 +632,26 @@ impl FromRequestParts<ApiState> for AccountAuth {
     }
 }
 
-/// Resolves an optional `X-YQ-Account` header. Returns:
-/// - `Ok(None)` when the header is absent
+/// Resolves an optional `X-YQ-Account` / `Authorization: Bearer` header. Returns:
+/// - `Ok(None)` when neither header is present
 /// - `Ok(Some(account))` when the header carries a valid live session token
 /// - `Err(401)` when the header is present but invalid or expired
 pub(crate) async fn resolve_optional_account(
     headers: &HeaderMap,
     state: &ApiState,
 ) -> Result<Option<AccountRecord>, Response> {
-    let Some(raw) = headers.get(ACCOUNT_TOKEN_HEADER) else {
+    let has_account_hdr = headers.contains_key(ACCOUNT_TOKEN_HEADER);
+    let has_bearer_hdr = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| {
+            let t = raw.trim();
+            t.len() >= 6 && t[..6].eq_ignore_ascii_case("bearer")
+        });
+    if !has_account_hdr && !has_bearer_hdr {
         return Ok(None);
-    };
-    let Some(token) = raw
-        .to_str()
-        .ok()
-        .filter(|t| !t.is_empty() && t.len() <= MAX_ACCOUNT_TOKEN_LEN)
-    else {
+    }
+    let Some(token) = extract_account_token(headers) else {
         return Err(unauthorized());
     };
     let hash = hash_session_token(token);
@@ -962,5 +1002,57 @@ mod tests {
         assert!(lookup.check_and_record(newest, t_now));
         assert!(lookup.check_and_record(newest, t_now));
         assert!(!lookup.check_and_record(newest, t_now));
+    }
+
+    #[test]
+    fn wrong_code_lockout_survives_flood_of_unlocked_sources() {
+        let wrong = WrongCodeLimiter::with_max_entries(8);
+        let t0 = Instant::now();
+        let attacker = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        for _ in 0..WRONG_CODE_MAX_FAILURES {
+            wrong.record_failure(attacker, t0);
+        }
+        assert!(!wrong.allows(attacker, t0));
+
+        // Flood 64 distinct unlocked sources (1 failure each) after attacker is locked.
+        for i in 1..=64u16 {
+            let decoy: IpAddr = format!("2001:db8:beef:{i:x}::1").parse().unwrap();
+            wrong.record_failure(decoy, t0 + Duration::from_millis(u64::from(i)));
+            assert!(wrong.len() <= 8);
+        }
+
+        // Attacker's locked bucket MUST NOT have been evicted by unlocked decoys!
+        assert!(
+            !wrong.allows(attacker, t0 + Duration::from_secs(1)),
+            "locked bucket must survive flood of unlocked sources"
+        );
+    }
+
+    #[test]
+    fn extract_account_token_accepts_x_yq_account_and_bearer() {
+        let mut h_custom = HeaderMap::new();
+        h_custom.insert(ACCOUNT_TOKEN_HEADER, "tok-custom-123".parse().unwrap());
+        assert_eq!(extract_account_token(&h_custom), Some("tok-custom-123"));
+
+        let mut h_bearer = HeaderMap::new();
+        h_bearer.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer tok-bearer-456".parse().unwrap(),
+        );
+        assert_eq!(extract_account_token(&h_bearer), Some("tok-bearer-456"));
+
+        let mut h_lower = HeaderMap::new();
+        h_lower.insert(
+            axum::http::header::AUTHORIZATION,
+            "bearer   tok-lower-789  ".parse().unwrap(),
+        );
+        assert_eq!(extract_account_token(&h_lower), Some("tok-lower-789"));
+
+        let mut h_bad = HeaderMap::new();
+        h_bad.insert(
+            axum::http::header::AUTHORIZATION,
+            "Basic dXNlcjpwYXNz".parse().unwrap(),
+        );
+        assert_eq!(extract_account_token(&h_bad), None);
     }
 }

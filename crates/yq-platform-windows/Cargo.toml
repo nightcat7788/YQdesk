@@ -1,6 +1,6 @@
 [package]
 name = "yq-platform-windows"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 publish = false
 
@@ -22,9 +22,8 @@ name = "present"
 required-features = ["legacy-slint"]
 
 [dependencies]
-# 2C：计划文件结构给本 crate 的 yq-core 依赖带 `opus` 特性（Task 7 在分支上
-# 时特性还不存在；Task 8 随应用接线一并补上，与 yq-app-desktop 的行相同）。
-yq-core = { workspace = true, features = ["opus"] }
+# 2C锛氳鍒掓枃浠剁粨鏋勭粰鏈?crate 鐨?yq-core 渚濊禆甯?`opus` 鐗规€э紙Task 7 鍦ㄥ垎鏀笂
+# 鏃剁壒鎬ц繕涓嶅瓨鍦紱Task 8 闅忓簲鐢ㄦ帴绾夸竴骞惰ˉ涓婏紝涓?yq-app-desktop 鐨勮鐩稿悓锛夈€?yq-core = { workspace = true, features = ["opus"] }
 # `dpapi.rs` implements `SecretStore`, which hands over `iroh::SecretKey`
 # keys, and `yq-core` does not re-export iroh.
 iroh.workspace = true

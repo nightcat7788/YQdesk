@@ -52,7 +52,7 @@ use crate::api::{
     ApiState, HEARTBEAT_WINDOW, bad_request, internal, not_found, read_body, too_many_requests,
     unauthorized, unix_ms,
 };
-use crate::auth::client_ip;
+use crate::auth::{RateLimitKey, WrongCodeAttempt, client_ip};
 use crate::relay::EphemeralRelayKeyGuard;
 use crate::share_api::ShareEntry;
 
@@ -60,6 +60,14 @@ const INDEX_HTML: &str = include_str!("web/index.html");
 
 /// Maximum concurrent active Web gateway sessions across the server.
 pub const MAX_WEB_SESSIONS: usize = 32;
+/// Maximum concurrent in-flight `/api/v1/web/sessions` connect attempts per source.
+pub const MAX_CONCURRENT_CONNECTS_PER_SOURCE: usize = 2;
+/// Maximum concurrent `/stream` subscribers per normal Web session.
+pub const MAX_STREAMS_PER_SESSION: usize = 4;
+/// Maximum concurrent `/stream` subscribers per shared read-only guest session.
+pub const MAX_STREAMS_PER_SHARE_SESSION: usize = 16;
+/// Maximum distinct guest bearer secrets tracked on one shared guest session.
+const MAX_SHARE_GUEST_SECRETS: usize = 64;
 /// Idle timeout after which a Web session with no active stream or heartbeat is reaped.
 pub const WEB_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 /// Per-subscriber outbound chunk queue capacity (bounds memory for slow browsers).
@@ -160,7 +168,9 @@ struct SessionMetaState {
 /// Live server-managed Web remote session.
 pub struct WebSession {
     pub session_id: String,
-    secret_hash: [u8; 32],
+    secret_hashes: Mutex<Vec<[u8; 32]>>,
+    share_token: Option<String>,
+    pub codec: String,
     pub read_only: bool,
     pub is_share_guest: bool,
     pub device_name: String,
@@ -178,7 +188,7 @@ pub struct WebSession {
     active_streams: AtomicUsize,
     meta: Mutex<SessionMetaState>,
     latest_cursor: Mutex<String>,
-    latest_keyframe: Mutex<Option<(u32, Bytes)>>,
+    latest_keyframe: Mutex<Option<Bytes>>,
     terminal_backlog: Mutex<String>,
     subscribers: Mutex<Vec<mpsc::Sender<Bytes>>>,
     _permit: OwnedSemaphorePermit,
@@ -191,7 +201,69 @@ impl WebSession {
             return false;
         };
         let got = hash_secret(token);
-        ct_eq_32(&self.secret_hash, &got)
+        let hashes = self
+            .secret_hashes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        hashes.iter().any(|h| ct_eq_32(h, &got))
+    }
+
+    fn revoke_bearer_hash(&self, headers: &HeaderMap) -> usize {
+        let Some(token) = extract_bearer_token(headers) else {
+            return self
+                .secret_hashes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len();
+        };
+        let got = hash_secret(token);
+        let mut hashes = self
+            .secret_hashes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        hashes.retain(|h| !ct_eq_32(h, &got));
+        hashes.len()
+    }
+
+    fn add_guest_secret(&self) -> Result<String, getrandom::Error> {
+        let secret = random_b64_token::<32>()?;
+        let hash = hash_secret(&secret);
+        let mut hashes = self
+            .secret_hashes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if hashes.len() >= MAX_SHARE_GUEST_SECRETS {
+            hashes.remove(0);
+        }
+        hashes.push(hash);
+        Ok(secret)
+    }
+
+    fn max_streams(&self) -> usize {
+        if self.is_share_guest {
+            MAX_STREAMS_PER_SHARE_SESSION
+        } else {
+            MAX_STREAMS_PER_SESSION
+        }
+    }
+
+    fn try_acquire_stream_slot(&self) -> bool {
+        let max = self.max_streams();
+        let mut cur = self.active_streams.load(Ordering::Acquire);
+        loop {
+            if cur >= max {
+                return false;
+            }
+            match self.active_streams.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
+            }
+        }
     }
 
     fn touch(&self) {
@@ -261,13 +333,13 @@ impl WebSession {
             0,
             cursor.as_bytes(),
         ));
-        if let Some((ts_ms, kf)) = self
+        if let Some(kf_frame) = self
             .latest_keyframe
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
         {
-            let _ = tx.try_send(pack_stream_frame(FRAME_KIND_VIDEO, 1, ts_ms, &kf));
+            let _ = tx.try_send(kf_frame);
         }
         let backlog = self
             .terminal_backlog
@@ -323,11 +395,36 @@ impl WebSession {
     }
 }
 
+/// RAII guard for per-source concurrent Web connect throttling.
+struct SourceConnectGuard {
+    registry: Arc<WebPortalRegistry>,
+    key: RateLimitKey,
+}
+
+impl Drop for SourceConnectGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .registry
+            .connecting_by_source
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(cnt) = map.get_mut(&self.key) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
 /// Server-wide registry of active Web remote-control and share viewer sessions.
 pub struct WebPortalRegistry {
     slots: Arc<Semaphore>,
     idle_timeout: Duration,
     sessions: Mutex<HashMap<String, Arc<WebSession>>>,
+    share_sessions: Mutex<HashMap<String, String>>,
+    share_dial_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    connecting_by_source: Mutex<HashMap<RateLimitKey, usize>>,
 }
 
 impl WebPortalRegistry {
@@ -340,7 +437,55 @@ impl WebPortalRegistry {
             slots: Arc::new(Semaphore::new(max_sessions.max(1))),
             idle_timeout,
             sessions: Mutex::new(HashMap::new()),
+            share_sessions: Mutex::new(HashMap::new()),
+            share_dial_locks: Mutex::new(HashMap::new()),
+            connecting_by_source: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn try_begin_source_connect(
+        self: &Arc<Self>,
+        source: std::net::IpAddr,
+    ) -> Option<SourceConnectGuard> {
+        let key = RateLimitKey::from_ip(source);
+        let mut map = self
+            .connecting_by_source
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let cnt = map.entry(key).or_insert(0);
+        if *cnt >= MAX_CONCURRENT_CONNECTS_PER_SOURCE {
+            return None;
+        }
+        *cnt += 1;
+        Some(SourceConnectGuard {
+            registry: Arc::clone(self),
+            key,
+        })
+    }
+
+    fn share_dial_lock(&self, share_token: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self
+            .share_dial_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(
+            map.entry(share_token.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    fn get_by_share_token(&self, share_token: &str) -> Option<Arc<WebSession>> {
+        let sid = self
+            .share_sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(share_token)
+            .cloned()?;
+        let session = self.get(&sid)?;
+        if session.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(session)
     }
 
     pub fn active_count(&self) -> usize {
@@ -359,22 +504,41 @@ impl WebPortalRegistry {
     }
 
     fn remove(&self, sid: &str) -> Option<Arc<WebSession>> {
-        self.sessions
+        let removed = self
+            .sessions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(sid)
+            .remove(sid);
+        if let Some(ref sess) = removed
+            && let Some(ref token) = sess.share_token
+        {
+            let mut shares = self
+                .share_sessions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if shares.get(token).is_some_and(|s| s == sid) {
+                shares.remove(token);
+            }
+            drop(shares);
+            self.share_dial_locks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(token);
+        }
+        removed
     }
 
     async fn reap_idle_now(&self) {
         let now = unix_ms();
         let stale: Vec<Arc<WebSession>> = {
-            let mut map = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-            let ids: Vec<String> = map
-                .iter()
-                .filter(|(_, s)| s.is_idle_expired(now, self.idle_timeout))
-                .map(|(id, _)| id.clone())
-                .collect();
-            ids.into_iter().filter_map(|id| map.remove(&id)).collect()
+            let ids: Vec<String> = {
+                let map = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+                map.iter()
+                    .filter(|(_, s)| s.is_idle_expired(now, self.idle_timeout))
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            };
+            ids.into_iter().filter_map(|id| self.remove(&id)).collect()
         };
         for s in stale {
             s.shutdown_transport("会话空闲超时已自动断开").await;
@@ -400,7 +564,9 @@ impl WebPortalRegistry {
         let (closed_tx, closed_rx) = watch::channel(false);
         let session = Arc::new(WebSession {
             session_id: session_id.clone(),
-            secret_hash: hash_secret(&session_secret),
+            secret_hashes: Mutex::new(vec![hash_secret(&session_secret)]),
+            share_token: None,
+            codec: "h264".to_owned(),
             read_only: read_only || is_share_guest,
             is_share_guest,
             device_name,
@@ -538,12 +704,6 @@ pub(crate) async fn create_web_session(
     if !state.lookup_limiter.check_and_record(source, now_inst) {
         return too_many_requests();
     }
-    if !state.wrong_codes.allows(source, now_inst) {
-        return json_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "验证码尝试次数过多，请稍后再试",
-        );
-    }
 
     let bytes = match read_body(body).await {
         Ok(b) => b,
@@ -569,6 +729,24 @@ pub(crate) async fn create_web_session(
         "control" => (permission::CONTROL, false),
         "terminal" => (permission::CONTROL, true),
         _ => return json_error(StatusCode::BAD_REQUEST, "未知的连接模式"),
+    };
+
+    let code_trimmed = payload.code.trim().to_owned();
+    if code_trimmed.len() > 128 {
+        return bad_request();
+    }
+
+    let Some(_connect_guard) = state.web_portal.try_begin_source_connect(source) else {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "同一来源同时建立网页远控会话过多，请稍后重试",
+        );
+    };
+    let Some(wrong_code_attempt) = state.wrong_codes.try_begin(source, now_inst) else {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "验证码尝试次数过多，请稍后再试",
+        );
     };
 
     let db = Arc::clone(&state.db);
@@ -598,11 +776,6 @@ pub(crate) async fn create_web_session(
         return json_error(StatusCode::CONFLICT, "设备公钥与在线地址不匹配");
     }
 
-    let code_trimmed = payload.code.trim().to_owned();
-    if code_trimmed.len() > 128 {
-        return bad_request();
-    }
-
     match dial_and_register_web_session(
         &state,
         addr,
@@ -616,10 +789,11 @@ pub(crate) async fn create_web_session(
         },
         requested_perm,
         false,
+        None,
         headless_terminal,
         None,
         None,
-        Some(source),
+        Some(wrong_code_attempt),
     )
     .await
     {
@@ -629,12 +803,46 @@ pub(crate) async fn create_web_session(
 }
 
 /// Entry point called by `share_api::create_share_session` (`POST /api/v1/share/{token}/session`).
-/// Strictly locks `permission::VIEW` and `is_share_guest = true`.
+/// Strictly locks `permission::VIEW` and `is_share_guest = true`, reusing a
+/// shared read-only `WebSession` per active `share_token` so multiple guests
+/// can watch concurrently without hitting `Busy` on the controlled peer.
 pub(crate) async fn start_share_guest_session(state: ApiState, share: ShareEntry) -> Response {
     let now_ms = unix_ms();
     if share.expires_unix_ms <= now_ms {
         return json_error(StatusCode::NOT_FOUND, "分享链接已到期");
     }
+
+    let dial_lock = state.web_portal.share_dial_lock(&share.share_token);
+    let _dial_guard = dial_lock.lock().await;
+
+    // Fast path: reuse existing live read-only WebSession for this share_token.
+    if let Some(existing) = state.web_portal.get_by_share_token(&share.share_token)
+        && existing.expires_unix_ms.is_none_or(|exp| exp > unix_ms())
+    {
+        existing.touch();
+        let Ok(guest_secret) = existing.add_guest_secret() else {
+            return internal();
+        };
+        let (width, height) = {
+            let m = existing.meta.lock().unwrap_or_else(PoisonError::into_inner);
+            (m.width, m.height)
+        };
+        return Json(WebSessionCreatedReply {
+            session_id: existing.session_id.clone(),
+            session_secret: guest_secret,
+            device_name: existing.device_name.clone(),
+            short_id: existing.short_id.clone(),
+            width,
+            height,
+            codec: existing.codec.clone(),
+            read_only: true,
+            is_share: true,
+            headless_terminal: false,
+            expires_unix_ms: existing.expires_unix_ms,
+        })
+        .into_response();
+    }
+
     let db = Arc::clone(&state.db);
     let lookup_id = share.short_id.clone();
     let row =
@@ -671,6 +879,7 @@ pub(crate) async fn start_share_guest_session(state: ApiState, share: ShareEntry
         Some(share.temp_code),
         permission::VIEW, // HARD-LOCKED read-only permission!
         true,
+        Some(share.share_token),
         false,
         Some(share.expires_unix_ms),
         Some(revoke_rx),
@@ -693,10 +902,11 @@ async fn dial_and_register_web_session(
     code: Option<String>,
     requested_perm: u8,
     is_share_guest: bool,
+    share_token: Option<String>,
     headless_terminal: bool,
     expires_unix_ms: Option<u64>,
     share_revoke_rx: Option<watch::Receiver<bool>>,
-    rate_limit_source: Option<std::net::IpAddr>,
+    wrong_code_attempt: Option<WrongCodeAttempt>,
 ) -> Result<WebSessionCreatedReply, Response> {
     let effective_perm = if is_share_guest {
         permission::VIEW
@@ -767,18 +977,25 @@ async fn dial_and_register_web_session(
     .await;
 
     let controller = match connect_res {
-        Ok(sess) => sess,
+        Ok(sess) => {
+            if let Some(attempt) = wrong_code_attempt {
+                attempt.succeed();
+            }
+            sess
+        }
         Err(err) => {
             node.endpoint.close().await;
-            if let Some(src) = rate_limit_source
-                && matches!(
+            if let Some(attempt) = wrong_code_attempt {
+                if matches!(
                     err,
                     ConnectError::PasswordRequired
                         | ConnectError::Rejected(_)
                         | ConnectError::Handshake(_)
-                )
-            {
-                state.wrong_codes.record_failure(src, Instant::now());
+                ) {
+                    attempt.fail();
+                } else {
+                    attempt.succeed();
+                }
             }
             let (status, msg) = map_connect_error(&err);
             return Err(json_error(status, &msg));
@@ -832,7 +1049,9 @@ async fn dial_and_register_web_session(
 
     let web_session = Arc::new(WebSession {
         session_id: session_id.clone(),
-        secret_hash: hash_secret(&session_secret),
+        secret_hashes: Mutex::new(vec![hash_secret(&session_secret)]),
+        share_token: share_token.clone(),
+        codec: codec_name.clone(),
         read_only,
         is_share_guest,
         device_name: device_name.clone(),
@@ -868,6 +1087,14 @@ async fn dial_and_register_web_session(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(session_id.clone(), Arc::clone(&web_session));
+    if let Some(token) = share_token {
+        state
+            .web_portal
+            .share_sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(token, session_id.clone());
+    }
 
     spawn_session_pump(
         Arc::clone(&state.web_portal),
@@ -999,16 +1226,16 @@ fn spawn_session_pump(
                                     session.broadcast_frame(pack_stream_frame(FRAME_KIND_META, 0, ts_ms, res_json.as_bytes()), false);
                                 }
                             }
+                            let flags = if is_kf { 1u8 } else { 0u8 };
+                            let chunk = pack_stream_frame(FRAME_KIND_VIDEO, flags, ts_ms, &data);
                             if is_kf {
                                 last_kf_seq = header.seq;
                                 needs_keyframe = false;
                                 *session.latest_keyframe.lock().unwrap_or_else(PoisonError::into_inner) =
-                                    Some((ts_ms, Bytes::copy_from_slice(&data)));
+                                    Some(chunk.clone());
                             } else if needs_keyframe {
                                 continue;
                             }
-                            let flags = if is_kf { 1u8 } else { 0u8 };
-                            let chunk = pack_stream_frame(FRAME_KIND_VIDEO, flags, ts_ms, &data);
                             if session.broadcast_frame(chunk, !is_kf) {
                                 needs_keyframe = true;
                             }
@@ -1254,8 +1481,9 @@ struct WebChunkStream {
 }
 
 impl WebChunkStream {
-    fn new(session: Arc<WebSession>, rx: mpsc::Receiver<Bytes>) -> Self {
-        session.active_streams.fetch_add(1, Ordering::AcqRel);
+    /// Creates a stream whose `active_streams` slot was ALREADY atomically
+    /// reserved via [`WebSession::try_acquire_stream_slot`].
+    fn from_acquired(session: Arc<WebSession>, rx: mpsc::Receiver<Bytes>) -> Self {
         session.touch();
         Self { rx, session }
     }
@@ -1298,13 +1526,19 @@ pub(crate) async fn stream_web_session(
     if session.closed.load(Ordering::Acquire) {
         return not_found();
     }
+    if !session.try_acquire_stream_slot() {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "当前会话并发观看流数量已达上限",
+        );
+    }
     let rx = session.subscribe_stream();
+    let stream = WebChunkStream::from_acquired(Arc::clone(&session), rx);
     if let Some(ctrl) = &session.controller {
         let _ = ctrl
             .send_control(ControlMessage::KeyframeRequest { after_seq: 0 })
             .await;
     }
-    let stream = WebChunkStream::new(session, rx);
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(
         header::CONTENT_TYPE,
@@ -1443,6 +1677,8 @@ pub(crate) async fn ping_web_session(
 }
 
 /// `POST /api/v1/web/sessions/{sid}/close` — explicitly closes a Web session.
+/// For shared guest sessions with other active viewers, only revokes the
+/// caller's guest bearer token so other visitors keep watching uninterrupted.
 pub(crate) async fn close_web_session(
     State(state): State<ApiState>,
     Path(sid): Path<String>,
@@ -1453,6 +1689,12 @@ pub(crate) async fn close_web_session(
     };
     if !session.verify_bearer(&headers) {
         return unauthorized();
+    }
+    if session.is_share_guest {
+        let remaining_tokens = session.revoke_bearer_hash(&headers);
+        if remaining_tokens > 0 || session.active_streams.load(Ordering::Acquire) > 0 {
+            return StatusCode::NO_CONTENT.into_response();
+        }
     }
     let _ = state.web_portal.remove(sid.trim());
     session

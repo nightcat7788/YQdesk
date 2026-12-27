@@ -37,8 +37,8 @@ use tracing::debug;
 use crate::clock::monotonic_ns;
 use crate::protocol::{
     CONTROL_MAX_LEN, ControlMessage, FEATURE_FILE_TRANSFER, FEATURE_FOLDER_TRANSFER,
-    FILE_CHUNK_HEADER_LEN, FILE_CHUNK_MAX_LEN, FileListing, FileReject, PeerFeatures, StreamKind,
-    TransferId, decode_chunk_header, encode_chunk_header, encode_control,
+    FILE_CHUNK_HEADER_LEN, FILE_CHUNK_MAX_LEN, FILE_STREAMS, FileListing, FileReject, PeerFeatures,
+    StreamKind, TransferId, decode_chunk_header, encode_chunk_header, encode_control,
 };
 use crate::transport::controlled::{ControlledSession, SessionError};
 use crate::transport::controller::ControllerSession;
@@ -58,6 +58,8 @@ const DONE_WAIT: Duration = Duration::from_secs(30);
 /// How long one outgoing browse/mkdir/pull request may stay unanswered
 /// before its pending entry expires with [`PEER_UNANSWERED`].
 const PENDING_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound on reading one chunk header or payload on an inbound file stream.
+const INBOUND_CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// The pending request's timeout message, as the brief pins it.
 const PEER_UNANSWERED: &str = "对端未应答";
 /// The refusal for a peer-named path that is relative or carries a `..`
@@ -276,6 +278,7 @@ struct Inbound {
     /// Bytes covered so far, mirrored from the sink after each chunk.
     done: u64,
     streams_expected: u8,
+    streams_attached: u8,
     streams_finished: u8,
     /// True while one reader task owns the sink for finalize; the others
     /// stop instead of mistaking the taken sink for an incomplete file.
@@ -991,8 +994,8 @@ impl FileEngine {
         // `OpResult`; clear the matching pending entry so it does not fire
         // a false "peer unanswered" error 10 s later.
         self.clear_one_pending(PendingKind::Pull);
-        if streams == 0 {
-            debug!(name = %name, "refusing a file offer with zero streams");
+        if streams == 0 || streams > FILE_STREAMS {
+            debug!(name = %name, streams, "refusing a file offer with invalid stream count");
             self.send_now(ControlMessage::FileAnswer {
                 transfer_id,
                 accepted: false,
@@ -1042,6 +1045,7 @@ impl FileEngine {
                     local_path: None,
                     done: bytes_done,
                     streams_expected: streams,
+                    streams_attached: 0,
                     streams_finished: 0,
                     finalizing: false,
                     artifact_paths,
@@ -1463,34 +1467,57 @@ async fn run_incoming_stream(engine: Weak<FileEngine>, mut recv: RecvStream) {
         return;
     };
     let mut id_buf = [0u8; 16];
-    if recv.read_exact(&mut id_buf).await.is_err() {
-        return; // the stream died before it could say whose it was
+    if !matches!(
+        tokio::time::timeout(INBOUND_CHUNK_READ_TIMEOUT, recv.read_exact(&mut id_buf)).await,
+        Ok(Ok(()))
+    ) {
+        let _ = recv.stop(0u32.into());
+        return; // the stream died or stalled before it could say whose it was
     }
     let id = id_buf;
-    // An id the engine never accepted (late, unknown, stale) owns nothing:
-    // dropping the stream resets it.
-    if !engine.lock_inc().contains_key(&id) {
+    // An id the engine never accepted (late, unknown, stale) or extra streams
+    // beyond the offer's declared `streams_expected` own nothing: stop immediately.
+    let attached = {
+        let mut inc = engine.lock_inc();
+        match inc.get_mut(&id) {
+            Some(record)
+                if !terminal(record.state)
+                    && record.sink.is_some()
+                    && record.streams_attached < record.streams_expected =>
+            {
+                record.streams_attached = record.streams_attached.saturating_add(1);
+                true
+            }
+            _ => false,
+        }
+    };
+    if !attached {
+        let _ = recv.stop(0u32.into());
         return;
     }
     let mut header = [0u8; FILE_CHUNK_HEADER_LEN];
     let mut data = vec![0u8; FILE_CHUNK_MAX_LEN as usize];
     loop {
         // Read one frame; no lock is held across the awaits.
-        let clean_end = match recv.read_exact(&mut header).await {
-            Ok(()) => false,
-            Err(ReadExactError::FinishedEarly(_)) => true,
-            Err(_) => {
-                // A disconnect or a reset mid-stream: incomplete, sidecar
-                // kept — reconnecting is the resume path, not an error to
-                // clean up after.
-                engine.send_now(ControlMessage::FileError {
-                    transfer_id: id,
-                    reason: FileReject::Incomplete,
-                });
-                engine.finish_inc(id, TransferState::Failed, Some("Incomplete".into()));
-                return;
-            }
-        };
+        let clean_end =
+            match tokio::time::timeout(INBOUND_CHUNK_READ_TIMEOUT, recv.read_exact(&mut header))
+                .await
+            {
+                Ok(Ok(())) => false,
+                Ok(Err(ReadExactError::FinishedEarly(_))) => true,
+                Ok(Err(_)) | Err(_) => {
+                    // A disconnect, timeout, or reset mid-stream: incomplete, sidecar
+                    // kept — reconnecting is the resume path, not an error to
+                    // clean up after.
+                    let _ = recv.stop(0u32.into());
+                    engine.send_now(ControlMessage::FileError {
+                        transfer_id: id,
+                        reason: FileReject::Incomplete,
+                    });
+                    engine.finish_inc(id, TransferState::Failed, Some("Incomplete".into()));
+                    return;
+                }
+            };
         if clean_end {
             break;
         }
@@ -1499,6 +1526,7 @@ async fn run_incoming_stream(engine: Weak<FileEngine>, mut recv: RecvStream) {
             Err(_) => {
                 // Above the cap the peer's frame is hostile input: stop the
                 // stream and fail the transfer.
+                let _ = recv.stop(0u32.into());
                 engine.send_now(ControlMessage::FileError {
                     transfer_id: id,
                     reason: FileReject::TooLarge,
@@ -1510,7 +1538,15 @@ async fn run_incoming_stream(engine: Weak<FileEngine>, mut recv: RecvStream) {
         if len == 0 {
             continue;
         }
-        if recv.read_exact(&mut data[..len as usize]).await.is_err() {
+        if !matches!(
+            tokio::time::timeout(
+                INBOUND_CHUNK_READ_TIMEOUT,
+                recv.read_exact(&mut data[..len as usize]),
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
+            let _ = recv.stop(0u32.into());
             engine.send_now(ControlMessage::FileError {
                 transfer_id: id,
                 reason: FileReject::Incomplete,
@@ -1579,7 +1615,7 @@ async fn run_incoming_stream(engine: Weak<FileEngine>, mut recv: RecvStream) {
         if terminal(record.state) || record.sink.is_none() {
             return;
         }
-        record.streams_finished += 1;
+        record.streams_finished = record.streams_finished.saturating_add(1);
         record.streams_finished >= record.streams_expected
     };
     if !counted {

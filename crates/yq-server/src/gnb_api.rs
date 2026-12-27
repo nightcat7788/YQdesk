@@ -16,16 +16,17 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use iroh::PublicKey;
-use yq_core::directory::{ACCOUNT_TOKEN_HEADER, GnbAccountRequest, GnbRoomRequest};
+use yq_core::directory::{GnbAccountRequest, GnbRoomRequest};
 use yq_core::gnb::{
     DEFAULT_GNB_INDEX_ADDR, normalize_and_validate_gnb_index_addr, validate_gnb_room_id,
     validate_gnb_room_proof,
 };
 
 use crate::api::{
-    ApiState, bad_request, conflict, internal, read_body, too_many_requests, unauthorized, unix_ms,
+    ApiState, bad_request, conflict, forbidden, internal, read_body, too_many_requests,
+    unauthorized, unix_ms,
 };
-use crate::auth::{MAX_ACCOUNT_TOKEN_LEN, client_ip, hash_session_token};
+use crate::auth::{client_ip, extract_account_token, hash_session_token};
 use crate::db::{AccountRecord, DbError};
 
 /// 24-hour idle eviction window for ad-hoc `/api/v1/gnb/room` device leases.
@@ -33,26 +34,6 @@ pub const GNB_ROOM_IDLE_TTL_MS: u64 = 24 * 3_600 * 1_000;
 
 const MAX_SHORT_ID_CHARS: usize = 32;
 const MAX_DEVICE_NAME_CHARS: usize = 64;
-
-fn extract_account_token(headers: &HeaderMap) -> Option<&str> {
-    if let Some(raw_auth) = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        let trimmed = raw_auth.trim();
-        if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
-            let tok = trimmed[7..].trim();
-            if !tok.is_empty() && tok.len() <= MAX_ACCOUNT_TOKEN_LEN {
-                return Some(tok);
-            }
-        }
-    }
-    headers
-        .get(ACCOUNT_TOKEN_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|t| !t.is_empty() && t.len() <= MAX_ACCOUNT_TOKEN_LEN)
-}
 
 async fn authenticate_gnb_account(
     headers: &HeaderMap,
@@ -131,6 +112,7 @@ pub(crate) async fn gnb_account(State(state): State<ApiState>, req: Request) -> 
     .await
     {
         Ok(Ok(lease)) => Json(lease).into_response(),
+        Ok(Err(DbError::GnbDeviceNotOwned)) => forbidden(),
         Ok(Err(DbError::GnbPoolFull)) => conflict(),
         Ok(Err(_)) | Err(_) => internal(),
     }
@@ -175,8 +157,9 @@ pub(crate) async fn gnb_room(
     let now = unix_ms();
 
     let db = Arc::clone(&state.db);
+    let new_room_limiter = Arc::clone(&state.gnb_new_room_limiter);
     match tokio::task::spawn_blocking(move || {
-        db.allocate_gnb_room_lease(
+        db.allocate_gnb_room_lease_checked(
             &room_id,
             &room_proof,
             &canonical_pk,
@@ -185,11 +168,13 @@ pub(crate) async fn gnb_room(
             &index_addr,
             now,
             GNB_ROOM_IDLE_TTL_MS,
+            || new_room_limiter.check_and_record(source, Instant::now()),
         )
     })
     .await
     {
         Ok(Ok(lease)) => Json(lease).into_response(),
+        Ok(Err(DbError::GnbNewRoomRateLimited)) => too_many_requests(),
         Ok(Err(DbError::GnbPoolFull)) => conflict(),
         Ok(Err(_)) | Err(_) => internal(),
     }
@@ -202,7 +187,9 @@ mod tests {
     use crate::relay::RelayOpts;
     use iroh::SecretKey;
     use tempfile::TempDir;
-    use yq_core::directory::{Directory, HttpDirectory, REGISTRATION_CODE_HEADER};
+    use yq_core::directory::{
+        AccountBindDeviceRequest, Directory, HttpDirectory, REGISTRATION_CODE_HEADER,
+    };
     use yq_core::gnb::{GnbMeshLease, compute_gnb_room_proof};
 
     async fn spawn_test_server(
@@ -242,9 +229,67 @@ mod tests {
             .await
             .expect("register bob");
 
-        let pk_a1 = SecretKey::from_bytes(&[1u8; 32]).public().to_string();
-        let pk_a2 = SecretKey::from_bytes(&[2u8; 32]).public().to_string();
-        let pk_b1 = SecretKey::from_bytes(&[3u8; 32]).public().to_string();
+        let sk_a1 = SecretKey::from_bytes(&[1u8; 32]);
+        let sk_a2 = SecretKey::from_bytes(&[2u8; 32]);
+        let sk_b1 = SecretKey::from_bytes(&[3u8; 32]);
+        let sk_unbound = SecretKey::from_bytes(&[4u8; 32]);
+        let pk_a1 = sk_a1.public().to_string();
+        let pk_a2 = sk_a2.public().to_string();
+        let pk_b1 = sk_b1.public().to_string();
+        let pk_unbound = sk_unbound.public().to_string();
+
+        // Register & bind devices to their respective accounts.
+        let sid_a1 = client
+            .register(&sk_a1, "Alice-Desktop", "windows", "")
+            .await
+            .unwrap();
+        let _ = client
+            .account_bind_device(
+                &sk_a1,
+                &alice.session_token,
+                &AccountBindDeviceRequest::default(),
+            )
+            .await
+            .unwrap();
+        let sid_a2 = client
+            .register(&sk_a2, "Alice-Laptop", "windows", "")
+            .await
+            .unwrap();
+        let _ = client
+            .account_bind_device(
+                &sk_a2,
+                &alice.session_token,
+                &AccountBindDeviceRequest::default(),
+            )
+            .await
+            .unwrap();
+        let sid_b1 = client
+            .register(&sk_b1, "Bob-PC", "windows", "")
+            .await
+            .unwrap();
+        let _ = client
+            .account_bind_device(
+                &sk_b1,
+                &bob.session_token,
+                &AccountBindDeviceRequest::default(),
+            )
+            .await
+            .unwrap();
+
+        // 0. Unbound device public_key is rejected with 403 Forbidden.
+        let raw_http = reqwest::Client::new();
+        let unbound_resp = raw_http
+            .post(format!("{base_url}/api/v1/gnb/account"))
+            .header("Authorization", format!("Bearer {}", alice.session_token))
+            .json(&GnbAccountRequest {
+                device_public_key: pk_unbound,
+                short_id: String::new(),
+                device_name: "Rogue".to_owned(),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unbound_resp.status(), 403);
 
         // 1. Alice's first device gets slot 1 -> Node 1001, 10.199.0.1.
         let lease_a1 = client
@@ -252,7 +297,7 @@ mod tests {
                 &alice.session_token,
                 &GnbAccountRequest {
                     device_public_key: pk_a1.clone(),
-                    short_id: "111222333".to_owned(),
+                    short_id: sid_a1.clone(),
                     device_name: "Alice-Desktop".to_owned(),
                 },
             )
@@ -268,13 +313,12 @@ mod tests {
 
         // 2. Alice's second device gets slot 2 -> Node 1002, 10.199.0.2, and dynamic node_route includes both!
         // Test pure `Authorization: Bearer <token>` without `X-YQ-Account` header via raw reqwest too.
-        let raw_http = reqwest::Client::new();
         let resp_a2 = raw_http
             .post(format!("{base_url}/api/v1/gnb/account"))
             .header("Authorization", format!("Bearer {}", alice.session_token))
             .json(&GnbAccountRequest {
                 device_public_key: pk_a2.clone(),
-                short_id: "444555666".to_owned(),
+                short_id: sid_a2.clone(),
                 device_name: "Alice-Laptop".to_owned(),
             })
             .send()
@@ -297,7 +341,7 @@ mod tests {
                 &alice.session_token,
                 &GnbAccountRequest {
                     device_public_key: pk_a1.clone(),
-                    short_id: "111222333".to_owned(),
+                    short_id: sid_a1.clone(),
                     device_name: "Alice-Desktop-Renamed".to_owned(),
                 },
             )
@@ -308,6 +352,25 @@ mod tests {
         assert_eq!(lease_a1_refresh.node_route, lease_a2.node_route);
         assert_eq!(lease_a1_refresh.peers[0].name, "Alice-Desktop-Renamed");
 
+        // 3b. Unbinding Alice's second device revokes its lease and rotates Alice's GNB passcode.
+        client
+            .account_unbind_device(&alice.session_token, &sid_a2)
+            .await
+            .expect("unbind a2");
+        let after_unbind = client
+            .gnb_account(
+                &alice.session_token,
+                &GnbAccountRequest {
+                    device_public_key: pk_a1.clone(),
+                    short_id: sid_a1,
+                    device_name: "Alice-Desktop-Renamed".to_owned(),
+                },
+            )
+            .await
+            .expect("refresh after unbind");
+        assert_eq!(after_unbind.peers.len(), 1);
+        assert_ne!(after_unbind.passcode, lease_a1.passcode);
+
         // 4. Hard isolation: Bob's device gets its own isolated pool (Node 1001, 10.199.0.1)
         // with a separate passcode and zero visibility into Alice's devices.
         let lease_b1 = client
@@ -315,7 +378,7 @@ mod tests {
                 &bob.session_token,
                 &GnbAccountRequest {
                     device_public_key: pk_b1,
-                    short_id: "777888999".to_owned(),
+                    short_id: sid_b1,
                     device_name: "Bob-PC".to_owned(),
                 },
             )

@@ -20,23 +20,25 @@ use crate::api::{
     unauthorized, unix_ms,
 };
 use crate::auth::{
-    self, ACCOUNT_SESSION_TTL, AccountAuth, RegistrationGuard, Signed, client_ip,
-    generate_session_token, validate_password, validate_username,
+    self, ACCOUNT_SESSION_TTL, AccountAuth, Signed, client_ip, generate_session_token,
+    validate_password, validate_username, verify_registration_guard,
 };
 use crate::db::DbError;
 
 const MAX_ALIAS_CHARS: usize = 64;
 
 /// POST /api/v1/account/register
-/// Guarded by `RegistrationGuard` (`X-YQ-Reg`). Validates username & password,
-/// hashes with Argon2id, creates account + 90-day session, returns 200 OK
-/// (`AccountAuthReply`), 400 on invalid input, 409 on duplicate username.
+/// Validates non-empty username & password (400) BEFORE checking
+/// `RegistrationGuard` (`X-YQ-Reg`) so malformed requests never burn
+/// `WrongCodeLimiter` budget. Hashes with Argon2id, creates account + 90-day
+/// session, returns 200 OK (`AccountAuthReply`), 400 on invalid input, 409 on
+/// duplicate username.
 pub(crate) async fn account_register(
     State(state): State<ApiState>,
-    _guard: RegistrationGuard,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     req: Request,
 ) -> Response {
-    let (_, body) = req.into_parts();
+    let (parts, body) = req.into_parts();
     let bytes = match read_body(body).await {
         Ok(b) => b,
         Err(resp) => return resp,
@@ -50,6 +52,10 @@ pub(crate) async fn account_register(
     };
     if !validate_password(&request.password) {
         return bad_request();
+    }
+
+    if let Err(resp) = verify_registration_guard(&parts, peer.ip(), &state).await {
+        return resp;
     }
 
     let Ok(permit) = Arc::clone(&state.argon2_permits).acquire_owned().await else {
@@ -111,17 +117,16 @@ pub(crate) async fn account_login(
         Err(_) => return bad_request(),
     };
 
+    let trimmed_user = request.username.trim().to_owned();
+    let password = request.password;
+    if trimmed_user.is_empty() || password.is_empty() || password.chars().count() > 128 {
+        return bad_request();
+    }
+
     let now_instant = Instant::now();
     let Some(attempt) = state.wrong_codes.try_begin(source, now_instant) else {
         return unauthorized();
     };
-
-    let trimmed_user = request.username.trim().to_owned();
-    let password = request.password;
-    if trimmed_user.is_empty() || password.is_empty() || password.chars().count() > 128 {
-        attempt.fail();
-        return unauthorized();
-    }
 
     let db_lookup = Arc::clone(&state.db);
     let lookup_user = trimmed_user.clone();

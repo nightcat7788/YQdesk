@@ -362,8 +362,18 @@ pub async fn write_input(
     send.write_all(&frame).await
 }
 
+/// Default upper bound on reading a clipboard frame body after its length prefix.
+pub const CLIPBOARD_BODY_READ_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+
 pub async fn read_clipboard(recv: &mut RecvStream) -> Result<ClipboardMessage, FrameError> {
-    let body = read_bounded_frame(recv, CLIPBOARD_MAX_LEN, None).await?;
+    read_clipboard_within(recv, Some(CLIPBOARD_BODY_READ_BOUND)).await
+}
+
+pub async fn read_clipboard_within(
+    recv: &mut RecvStream,
+    body_bound: Option<std::time::Duration>,
+) -> Result<ClipboardMessage, FrameError> {
+    let body = read_bounded_frame(recv, CLIPBOARD_MAX_LEN, body_bound).await?;
     decode::<CLIPBOARD_MAX_LEN, _>(&body).map_err(|_| FrameError::Unknown)
 }
 

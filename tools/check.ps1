@@ -4,7 +4,8 @@
 # names the step that failed:
 #   1. cargo fmt --all -- --check
 #   2. cargo clippy -p yq-core -p yq-server -p yq-platform-windows
-#      -p yq-bench -p yq-app-desktop --all-targets -- -D warnings
+#      -p yq-bench -p yq-app-desktop -p yq-ffi -p yq-service -p yq-cli
+#      --all-targets -- -D warnings
 #   3. cargo clippy -p yq-core -p yq-server --all-targets --features testutil -- -D warnings
 #   4. cargo clippy -p yq-core --all-targets --features opus -- -D warnings
 #   5. cargo test --workspace
@@ -63,7 +64,7 @@ function Invoke-Step {
 }
 
 Invoke-Step "cargo fmt --all -- --check" { cargo fmt --all -- --check }
-Invoke-Step "cargo clippy -p yq-core -p yq-server -p yq-platform-windows -p yq-bench -p yq-app-desktop -p yq-ffi -p yq-service --all-targets -- -D warnings" { cargo clippy -p yq-core -p yq-server -p yq-platform-windows -p yq-bench -p yq-app-desktop -p yq-ffi -p yq-service --all-targets -- -D warnings }
+Invoke-Step "cargo clippy -p yq-core -p yq-server -p yq-platform-windows -p yq-bench -p yq-app-desktop -p yq-ffi -p yq-service -p yq-cli --all-targets -- -D warnings" { cargo clippy -p yq-core -p yq-server -p yq-platform-windows -p yq-bench -p yq-app-desktop -p yq-ffi -p yq-service -p yq-cli --all-targets -- -D warnings }
 Invoke-Step "cargo clippy -p yq-core -p yq-server --all-targets --features testutil -- -D warnings" { cargo clippy -p yq-core -p yq-server --all-targets --features testutil -- -D warnings }
 Invoke-Step "cargo clippy -p yq-core --all-targets --features opus -- -D warnings" { cargo clippy -p yq-core --all-targets --features opus -- -D warnings }
 Invoke-Step "cargo test --workspace" { cargo test --workspace }

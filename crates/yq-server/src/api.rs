@@ -59,6 +59,10 @@ pub const LOOKUP_WINDOW: Duration = Duration::from_secs(60);
 pub const GNB_ROOM_MAX_PER_WINDOW: u32 = 60;
 /// Rate-limiting window for `/api/v1/gnb/room`.
 pub const GNB_ROOM_WINDOW: Duration = Duration::from_secs(60);
+/// Maximum brand-new GNB rooms created per normalized source per 10-minute window.
+pub const GNB_NEW_ROOM_MAX_PER_WINDOW: u32 = 12;
+/// Rate-limiting window for brand-new GNB room creation.
+pub const GNB_NEW_ROOM_WINDOW: Duration = Duration::from_secs(600);
 /// Largest request body accepted on any route.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
 /// Maximum number of outstanding challenges kept in memory at once.
@@ -83,6 +87,7 @@ pub struct ApiState {
     pub(crate) wrong_codes: Arc<WrongCodeLimiter>,
     pub(crate) lookup_limiter: Arc<SourceRateLimiter>,
     pub(crate) gnb_room_limiter: Arc<SourceRateLimiter>,
+    pub(crate) gnb_new_room_limiter: Arc<SourceRateLimiter>,
     pub(crate) shares: Arc<ShareRegistry>,
     pub(crate) web_portal: Arc<WebPortalRegistry>,
     pub(crate) relay_admission: RelayAdmission,
@@ -221,6 +226,10 @@ pub async fn run_api(opts: ServerOpts) -> Result<(RunningServer, Option<String>)
         gnb_room_limiter: Arc::new(SourceRateLimiter::new(
             GNB_ROOM_MAX_PER_WINDOW,
             GNB_ROOM_WINDOW,
+        )),
+        gnb_new_room_limiter: Arc::new(SourceRateLimiter::new(
+            GNB_NEW_ROOM_MAX_PER_WINDOW,
+            GNB_NEW_ROOM_WINDOW,
         )),
         shares: Arc::new(ShareRegistry::new()),
         web_portal: Arc::new(WebPortalRegistry::new()),
@@ -629,10 +638,29 @@ fn insert_challenge(
     cache.insert(key, (challenge, expires));
 }
 
-/// The host part of the request's `Host` header, port stripped and formatted
-/// ready for `http://{host}:{port}` (IPv6 literals — whether bracketed or bare
-/// like `::1` / `2001:db8::1` — are returned with brackets). `None` when the
-/// header is missing, unreadable or malformed.
+/// Validates a standard RFC 1123 DNS hostname (1..=253 bytes; labels 1..=63
+/// ASCII alphanumerics or interior hyphens).
+fn is_valid_rfc1123_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    host.split('.').all(|label| {
+        let bytes = label.as_bytes();
+        !bytes.is_empty()
+            && bytes.len() <= 63
+            && bytes[0].is_ascii_alphanumeric()
+            && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    })
+}
+
+/// The host part of the request's `Host` header, port stripped and strictly
+/// validated as an IPv4 address, IPv6 literal, or RFC 1123 hostname ready for
+/// `http://{host}:{port}` (IPv6 literals — whether bracketed or bare like
+/// `::1` / `2001:db8::1` — are returned with brackets). `None` when the header
+/// is missing, unreadable, or contains invalid/unsafe characters.
 fn host_of(headers: &HeaderMap) -> Option<String> {
     let value = headers.get(axum::http::header::HOST)?.to_str().ok()?.trim();
     if value.is_empty() {
@@ -641,14 +669,14 @@ fn host_of(headers: &HeaderMap) -> Option<String> {
     if let Some(rest) = value.strip_prefix('[') {
         let close = rest.find(']')?;
         let inner = &rest[..close];
-        if inner.is_empty() {
+        if inner.parse::<Ipv6Addr>().is_err() {
             return None;
         }
         let after = &rest[close + 1..];
         if after.is_empty()
             || after
                 .strip_prefix(':')
-                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+                .is_some_and(|port| port.parse::<u16>().is_ok())
         {
             return Some(format!("[{inner}]"));
         }
@@ -659,14 +687,14 @@ fn host_of(headers: &HeaderMap) -> Option<String> {
         return value.parse::<Ipv6Addr>().ok().map(|_| format!("[{value}]"));
     }
     let host = match value.split_once(':') {
-        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+        Some((host, port)) if port.parse::<u16>().is_ok() => host,
         Some(_) => return None,
         None => value,
     };
-    if host.is_empty() {
-        None
-    } else {
+    if host.parse::<std::net::Ipv4Addr>().is_ok() || is_valid_rfc1123_hostname(host) {
         Some(host.to_string())
+    } else {
+        None
     }
 }
 
@@ -680,6 +708,11 @@ async fn health() -> &'static str {
 /// exactly this status and body (Review Focus 7).
 pub(crate) fn unauthorized() -> Response {
     (StatusCode::UNAUTHORIZED, "unauthorized").into_response()
+}
+
+/// Authenticated caller lacks ownership/permission for the requested resource.
+pub(crate) fn forbidden() -> Response {
+    (StatusCode::FORBIDDEN, "forbidden").into_response()
 }
 
 /// Malformed JSON (or an unreadable body) on any route.
@@ -772,6 +805,12 @@ mod tests {
         assert_eq!(host_of(&headers_with_host(":8710")), None);
         assert_eq!(host_of(&headers_with_host("[]:8710")), None);
         assert_eq!(host_of(&headers_with_host("example.com:notaport")), None);
+        assert_eq!(host_of(&headers_with_host("evil.com/path:8710")), None);
+        assert_eq!(host_of(&headers_with_host("user@evil.com:8710")), None);
+        assert_eq!(host_of(&headers_with_host("[not-an-ipv6]:8710")), None);
+        assert_eq!(host_of(&headers_with_host("-bad.example.com")), None);
+        assert_eq!(host_of(&headers_with_host("a..b.com")), None);
+        assert_eq!(host_of(&headers_with_host("example.com:99999")), None);
     }
 
     #[test]

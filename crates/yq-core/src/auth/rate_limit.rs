@@ -10,6 +10,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+/// Hard ceiling on in-memory failure entries so a flood of distinct node IDs
+/// cannot exhaust memory; eviction prefers unlocked entries over active lockouts.
+pub const MAX_RATE_LIMIT_ENTRIES: usize = 1_024;
+
 /// How many failures in which window trigger what kind of lockout.
 #[derive(Clone, Copy, Debug)]
 pub struct RateLimitConfig {
@@ -94,6 +98,21 @@ impl RateLimiterState {
             now_unix_ms < entry.locked_until_unix_ms
                 || now_unix_ms.saturating_sub(entry.first_unix_ms) < window_ms
         });
+        if !self.entries.contains_key(remote) {
+            while self.entries.len() >= MAX_RATE_LIMIT_ENTRIES {
+                let victim = self
+                    .entries
+                    .iter()
+                    .filter(|(_, e)| e.locked_until_unix_ms <= now_unix_ms)
+                    .min_by_key(|(_, e)| e.first_unix_ms)
+                    .or_else(|| self.entries.iter().min_by_key(|(_, e)| e.first_unix_ms))
+                    .map(|(k, _)| k.clone());
+                let Some(victim) = victim else {
+                    break;
+                };
+                self.entries.remove(&victim);
+            }
+        }
         let entry = self
             .entries
             .entry(remote.to_string())
@@ -132,7 +151,19 @@ impl RateLimiterState {
 
     /// Rebuilds state from a persisted snapshot with this process's config —
     /// a restart keeps counting where the previous one stopped.
-    pub fn restore(entries: BTreeMap<String, FailureEntry>, config: RateLimitConfig) -> Self {
+    pub fn restore(mut entries: BTreeMap<String, FailureEntry>, config: RateLimitConfig) -> Self {
+        while entries.len() > MAX_RATE_LIMIT_ENTRIES {
+            let victim = entries
+                .iter()
+                .filter(|(_, e)| e.locked_until_unix_ms == 0)
+                .min_by_key(|(_, e)| e.first_unix_ms)
+                .or_else(|| entries.iter().min_by_key(|(_, e)| e.first_unix_ms))
+                .map(|(k, _)| k.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            entries.remove(&victim);
+        }
         Self { entries, config }
     }
 }
@@ -251,5 +282,26 @@ mod tests {
         assert_eq!(rl.record_failure("peer-a", NOW + 600_002), 0);
         assert_eq!(rl.record_failure("peer-a", NOW + 600_003), 0);
         assert_eq!(rl.check("peer-a", NOW + 600_004), Ok(()));
+    }
+
+    #[test]
+    fn entries_capped_at_1024_preferring_unlocked_eviction() {
+        let mut rl = RateLimiterState::new(RateLimitConfig::default());
+        // Lock peer-locked first.
+        for i in 0..5u64 {
+            rl.record_failure("peer-locked", NOW + i);
+        }
+        assert!(rl.check("peer-locked", NOW + 10).is_err());
+
+        // Flood 1,500 distinct unlocked peers within the same window.
+        for i in 0..1_500u64 {
+            rl.record_failure(&format!("decoy-{i}"), NOW + 10 + i);
+            assert!(rl.snapshot().len() <= MAX_RATE_LIMIT_ENTRIES);
+        }
+        assert_eq!(rl.snapshot().len(), MAX_RATE_LIMIT_ENTRIES);
+        assert!(
+            rl.check("peer-locked", NOW + 1_600).is_err(),
+            "locked peer must survive flood of unlocked peers"
+        );
     }
 }

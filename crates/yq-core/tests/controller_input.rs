@@ -3,7 +3,8 @@ use std::time::Duration;
 
 use yq_core::protocol::{
     ControlMessage, DisplayEntry, DisplayInfo, FLAG_KEYFRAME, FrameHeader, InputEvent, InputKind,
-    MouseButton, StreamKind, decode_move_datagram, permission, read_input,
+    MouseButton, QualityTier, ReceiverReport, StreamKind, StreamReport, decode_move_datagram,
+    permission, read_input,
 };
 use yq_core::testutil::{
     connected_pair, connected_pair_with_permission, settle_clock, start_fake_input, wait_events,
@@ -584,5 +585,83 @@ async fn the_last_display_list_is_stored_for_late_consumers() {
         controller.last_display_list(),
         Some(displays),
         "the stored list reads the same after the broadcast was consumed"
+    );
+}
+
+/// View-only sessions enforce an explicit control-message allowlist in
+/// `ControlledSession::read_task`: `SetVideoPaused`, `SelectDisplay`, and
+/// `SetQualityTier` are all refused and counted, while `KeyframeRequest`,
+/// `ReceiverReport`, and `StreamReport` still flow through.
+#[tokio::test]
+async fn view_only_read_task_allowlist_blocks_video_display_quality_and_allows_reports() {
+    let (controlled, controller) = connected_pair().await;
+    let mut rx = controlled.subscribe_control();
+
+    controller
+        .send_control(ControlMessage::SetVideoPaused { paused: true })
+        .await
+        .unwrap();
+    controller
+        .send_control(ControlMessage::SelectDisplay { display_id: 1 })
+        .await
+        .unwrap();
+    controller
+        .send_control(ControlMessage::SetQualityTier {
+            tier: QualityTier::Original,
+        })
+        .await
+        .unwrap();
+    // Allowlisted read-only control messages sent right after act as a fence.
+    controller
+        .send_control(ControlMessage::KeyframeRequest { after_seq: 42 })
+        .await
+        .unwrap();
+    controller
+        .send_control(ControlMessage::ReceiverReport(ReceiverReport {
+            received: 10,
+            decoded: 10,
+            dropped_stale: 0,
+            late: 0,
+            last_decoded_seq: 10,
+        }))
+        .await
+        .unwrap();
+    controller
+        .send_control(ControlMessage::StreamReport(StreamReport {
+            completed_bytes: 4096,
+            late_holed: 0,
+            late_starved: 0,
+            last_keyframe_seq: 1,
+            fec_recovered: 0,
+            parity_bytes: 0,
+        }))
+        .await
+        .unwrap();
+
+    let mut saw_kf = false;
+    let mut saw_rr = false;
+    let mut saw_sr = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !(saw_kf && saw_rr && saw_sr) {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(left, rx.recv()).await {
+            Ok(Ok(ControlMessage::KeyframeRequest { after_seq: 42 })) => saw_kf = true,
+            Ok(Ok(ControlMessage::ReceiverReport(r))) if r.received == 10 => saw_rr = true,
+            Ok(Ok(ControlMessage::StreamReport(s))) if s.completed_bytes == 4096 => saw_sr = true,
+            Ok(Ok(
+                ControlMessage::SetVideoPaused { .. }
+                | ControlMessage::SelectDisplay { .. }
+                | ControlMessage::SetQualityTier { .. },
+            )) => panic!("non-allowlisted control message leaked through permission::VIEW"),
+            Ok(Ok(_)) => continue,
+            Ok(Err(e)) => panic!("control broadcast ended: {e}"),
+            Err(_) => panic!("allowlisted control messages did not arrive in time"),
+        }
+    }
+
+    assert_eq!(
+        controlled.refused_streams(),
+        3,
+        "SetVideoPaused, SelectDisplay, and SetQualityTier must each increment refused_streams"
     );
 }
