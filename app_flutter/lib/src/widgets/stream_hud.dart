@@ -7,8 +7,9 @@ import 'package:material_ui/material_ui.dart';
 import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
 
-/// UU-style draggable magnetic floating ball + flat Level-1 control center +
-/// optional compact Network Details overlay rendered above the stream canvas.
+/// Titanium Graphite draggable magnetic floating ball + flat Level-1 control
+/// center + optional compact Network Details overlay rendered above the stream
+/// canvas.
 class YqStreamHud extends StatefulWidget {
   const YqStreamHud({
     super.key,
@@ -296,7 +297,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
       case YqSignalLevel.poor:
         return const Color(0xFFEF4444);
       case YqSignalLevel.none:
-        return const Color(0xFF94A3B8);
+        return const Color(0xFFA1A1AA);
     }
   }
 
@@ -466,9 +467,9 @@ class _YqStreamHudState extends State<YqStreamHud> {
                 ),
                 BoxShadow(
                   color: (session.privacyMode
-                          ? const Color(0xFF38BDF8)
+                          ? const Color(0xFFF97316)
                           : signalColor)
-                      .withAlpha(_isHovered ? 68 : 30),
+                      .withAlpha(_isHovered ? 64 : 28),
                   blurRadius: _isHovered ? 16 : 10,
                   spreadRadius: -2,
                 ),
@@ -491,15 +492,15 @@ class _YqStreamHudState extends State<YqStreamHud> {
                         begin: Alignment.topCenter,
                         end: Alignment.bottomCenter,
                         colors: _isHovered
-                            ? const [Color(0xD9162236), Color(0xE00C1322)]
-                            : const [Color(0xCC111A2B), Color(0xD6080D17)],
+                            ? const [Color(0xEB23252B), Color(0xF017181B)]
+                            : const [Color(0xDE1B1C20), Color(0xE8141518)],
                       ),
                       border: Border.all(
                         color: session.privacyMode
-                            ? const Color(0xAA38BDF8)
+                            ? const Color(0xCCF97316)
                             : (_isHovered
-                                  ? const Color(0xAA4F8BFF)
-                                  : const Color(0x38FFFFFF)),
+                                  ? const Color(0xCCEA580C)
+                                  : const Color(0xFF2A2C32)),
                         width: 1.0,
                       ),
                     ),
@@ -511,7 +512,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
                         Text(
                           metricText,
                           style: YqTheme.monoStyle(
-                            color: Colors.white,
+                            color: const Color(0xFFF4F4F5),
                             fontSize: 12.2,
                             fontWeight: FontWeight.w700,
                           ),
@@ -525,17 +526,17 @@ class _YqStreamHudState extends State<YqStreamHud> {
                               vertical: 1,
                             ),
                             decoration: BoxDecoration(
-                              color: const Color(0x2E38BDF8),
+                              color: const Color(0xFF2B190E),
                               borderRadius: BorderRadius.circular(999),
                               border: Border.all(
-                                color: const Color(0x9938BDF8),
+                                color: const Color(0xAAEA580C),
                                 width: 1.0,
                               ),
                             ),
                             child: Text(
                               '4:4:4',
                               style: YqTheme.monoStyle(
-                                color: const Color(0xFFBAE6FD),
+                                color: const Color(0xFFFDBA74),
                                 fontSize: 9.5,
                                 fontWeight: FontWeight.w800,
                               ),
@@ -575,7 +576,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
                             child: Icon(
                               Icons.visibility_off_rounded,
                               size: 14,
-                              color: Color(0xFF7DD3FC),
+                              color: Color(0xFFFDBA74),
                             ),
                           ),
                         ],
@@ -599,7 +600,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
                               vertical: 1,
                             ),
                             decoration: BoxDecoration(
-                              color: const Color(0xFF2563EB),
+                              color: const Color(0xFFEA580C),
                               borderRadius: BorderRadius.circular(999),
                             ),
                             child: Text(
@@ -617,8 +618,8 @@ class _YqStreamHudState extends State<YqStreamHud> {
                           Icons.tune_rounded,
                           size: 14,
                           color: _isHovered
-                              ? const Color(0xFFCBD5E1)
-                              : const Color(0xFF94A3B8),
+                              ? const Color(0xFFF4F4F5)
+                              : const Color(0xFFA1A1AA),
                         ),
                       ],
                     ),
@@ -746,8 +747,8 @@ class _YqStreamHudState extends State<YqStreamHud> {
             offset: Offset(0, 12),
           ),
           BoxShadow(
-            color: Color(0x222563EB),
-            blurRadius: 24,
+            color: Color(0x1FEA580C),
+            blurRadius: 22,
             spreadRadius: -6,
           ),
         ],
@@ -766,10 +767,10 @@ class _YqStreamHudState extends State<YqStreamHud> {
                 gradient: const LinearGradient(
                   begin: Alignment.topCenter,
                   end: Alignment.bottomCenter,
-                  colors: [Color(0xD8121B2C), Color(0xE20A101B)],
+                  colors: [Color(0xEB1B1C20), Color(0xF2141518)],
                 ),
                 border: Border.all(
-                  color: const Color(0x33FFFFFF),
+                  color: const Color(0xFF2A2C32),
                   width: 1.0,
                 ),
               ),
@@ -842,9 +843,9 @@ class _YqStreamHudState extends State<YqStreamHud> {
     return Container(
       padding: const EdgeInsets.all(3),
       decoration: BoxDecoration(
-        color: const Color(0xFF0A111E),
+        color: const Color(0xFF141518),
         borderRadius: BorderRadius.circular(11),
-        border: Border.all(color: const Color(0xFF22334F)),
+        border: Border.all(color: const Color(0xFF2A2C32)),
       ),
       child: LayoutBuilder(
         builder: (context, constraints) {
@@ -963,7 +964,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
                 ),
                 if (session.readOnly) ...[
                   const SizedBox(width: 5),
-                  const _HudBadge(label: '仅观看', color: Color(0xFF38BDF8)),
+                  const _HudBadge(label: '仅观看', color: Color(0xFFF97316)),
                 ],
               ],
             ),
@@ -1033,10 +1034,10 @@ class _YqStreamHudState extends State<YqStreamHud> {
         gradient: const LinearGradient(
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
-          colors: [Color(0xFF162138), Color(0xFF10192B)],
+          colors: [Color(0xFF1B1C20), Color(0xFF17181B)],
         ),
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFF263857)),
+        border: Border.all(color: const Color(0xFF2A2C32)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1056,15 +1057,15 @@ class _YqStreamHudState extends State<YqStreamHud> {
                     const Icon(
                       Icons.monitor_rounded,
                       size: 14,
-                      color: Color(0xFF94A3B8),
+                      color: Color(0xFFA1A1AA),
                     ),
                     const SizedBox(width: 6),
                     Container(
                       padding: const EdgeInsets.all(2),
                       decoration: BoxDecoration(
-                        color: const Color(0xFF0B1220),
+                        color: const Color(0xFF141518),
                         borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: const Color(0xFF26354F)),
+                        border: Border.all(color: const Color(0xFF2A2C32)),
                       ),
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
@@ -1094,13 +1095,13 @@ class _YqStreamHudState extends State<YqStreamHud> {
                     const Icon(
                       Icons.desktop_windows_rounded,
                       size: 14,
-                      color: Color(0xFF94A3B8),
+                      color: Color(0xFFA1A1AA),
                     ),
                     const SizedBox(width: 6),
                     Text(
                       resLabel,
                       style: YqTheme.monoStyle(
-                        color: const Color(0xFFE2E8F0),
+                        color: const Color(0xFFF4F4F5),
                         fontSize: 11.8,
                         fontWeight: FontWeight.w600,
                       ),
@@ -1109,7 +1110,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
                     Text(
                       session.sessionTime,
                       style: YqTheme.monoStyle(
-                        color: const Color(0xFF94A3B8),
+                        color: const Color(0xFFA1A1AA),
                         fontSize: 11.2,
                         fontWeight: FontWeight.w500,
                       ),
@@ -1126,9 +1127,9 @@ class _YqStreamHudState extends State<YqStreamHud> {
                   key: const Key('hud_quality_switcher'),
                   padding: const EdgeInsets.all(2),
                   decoration: BoxDecoration(
-                    color: const Color(0xFF0B1220),
+                    color: const Color(0xFF141518),
                     borderRadius: BorderRadius.circular(999),
-                    border: Border.all(color: const Color(0xFF26354F)),
+                    border: Border.all(color: const Color(0xFF2A2C32)),
                   ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
@@ -1160,9 +1161,9 @@ class _YqStreamHudState extends State<YqStreamHud> {
                   key: const Key('hud_vdisplay_switcher'),
                   padding: const EdgeInsets.all(2),
                   decoration: BoxDecoration(
-                    color: const Color(0xFF0B1220),
+                    color: const Color(0xFF141518),
                     borderRadius: BorderRadius.circular(999),
-                    border: Border.all(color: const Color(0xFF26354F)),
+                    border: Border.all(color: const Color(0xFF2A2C32)),
                   ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
@@ -1197,9 +1198,9 @@ class _YqStreamHudState extends State<YqStreamHud> {
                     key: const Key('hud_color_mode_switcher'),
                     padding: const EdgeInsets.all(2),
                     decoration: BoxDecoration(
-                      color: const Color(0xFF0B1220),
+                      color: const Color(0xFF141518),
                       borderRadius: BorderRadius.circular(999),
-                      border: Border.all(color: const Color(0xFF26354F)),
+                      border: Border.all(color: const Color(0xFF2A2C32)),
                     ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
@@ -1230,9 +1231,9 @@ class _YqStreamHudState extends State<YqStreamHud> {
                     key: const Key('hud_fps_switcher'),
                     padding: const EdgeInsets.all(2),
                     decoration: BoxDecoration(
-                      color: const Color(0xFF0B1220),
+                      color: const Color(0xFF141518),
                       borderRadius: BorderRadius.circular(999),
-                      border: Border.all(color: const Color(0xFF26354F)),
+                      border: Border.all(color: const Color(0xFF2A2C32)),
                     ),
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
@@ -1321,7 +1322,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
             : Icons.shield_outlined,
         label: '隐私屏',
         active: session.privacyMode,
-        activeAccent: const Color(0xFF38BDF8),
+        activeAccent: const Color(0xFFF97316),
         compactHorizontal: compact,
         tooltip: privacyTooltip,
         onTap: privacyCanToggle
@@ -1380,7 +1381,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
         icon: Icons.keyboard_alt_outlined,
         label: '虚拟按键',
         active: widget.isKeybarOpen,
-        activeAccent: const Color(0xFF60A5FA),
+        activeAccent: const Color(0xFFF97316),
         compactHorizontal: compact,
         tooltip: session.readOnly ? '仅观看模式下不可使用虚拟按键条' : '展开/收起底部悬浮修饰键与功能键条',
         onTap: (session.readOnly || widget.onToggleVirtualKeybar == null)
@@ -1410,7 +1411,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
         icon: Icons.swap_horiz_rounded,
         label: 'Mac 键位',
         active: session.macKeySwap,
-        activeAccent: const Color(0xFF4F8BFF),
+        activeAccent: const Color(0xFFEA580C),
         compactHorizontal: compact,
         tooltip: session.readOnly
             ? '仅观看模式下不可切换键位映射'
@@ -1461,7 +1462,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
         icon: Icons.grid_view_rounded,
         label: '云键位',
         active: widget.isKeymapOpen,
-        activeAccent: const Color(0xFF38BDF8),
+        activeAccent: const Color(0xFFF97316),
         compactHorizontal: compact,
         tooltip: session.readOnly
             ? '仅观看模式下不可使用云键位映射'
@@ -1500,7 +1501,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
         icon: Icons.terminal_rounded,
         label: '远程终端',
         active: widget.isTerminalDrawerOpen,
-        activeAccent: const Color(0xFF38BDF8),
+        activeAccent: const Color(0xFFF97316),
         compactHorizontal: compact,
         tooltip: session.readOnly
             ? '仅观看模式下不可打开远程终端'
@@ -1517,7 +1518,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
         icon: Icons.lan_rounded,
         label: '端口映射',
         active: widget.isPortForwardDrawerOpen,
-        activeAccent: const Color(0xFF0EA5E9),
+        activeAccent: const Color(0xFFEA580C),
         badgeCount: widget.activePortForwardCount,
         compactHorizontal: compact,
         tooltip: session.readOnly
@@ -1592,9 +1593,9 @@ class _YqStreamHudState extends State<YqStreamHud> {
     return Container(
       padding: const EdgeInsets.all(8),
       decoration: BoxDecoration(
-        color: const Color(0xFF141E33),
+        color: const Color(0xFF141518),
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: const Color(0xFF23334E)),
+        border: Border.all(color: const Color(0xFF2A2C32)),
       ),
       child: Wrap(
         spacing: 6,
@@ -1602,10 +1603,10 @@ class _YqStreamHudState extends State<YqStreamHud> {
         children: shortcuts
             .map(
               (entry) => ActionChip(
-                backgroundColor: const Color(0xFF1E293B),
-                side: const BorderSide(color: Color(0xFF334155)),
+                backgroundColor: const Color(0xFF1B1C20),
+                side: const BorderSide(color: Color(0xFF2A2C32)),
                 labelStyle: const TextStyle(
-                  color: Color(0xFFE2E8F0),
+                  color: Color(0xFFF4F4F5),
                   fontSize: 11.5,
                   fontWeight: FontWeight.w600,
                 ),
@@ -1629,11 +1630,15 @@ class _YqStreamHudState extends State<YqStreamHud> {
             decoration: const InputDecoration(
               isDense: true,
               filled: true,
-              fillColor: Color(0xFF162033),
+              fillColor: Color(0xFF141518),
               hintText: '输入要发送到远端的文本（支持中文/密码）',
-              hintStyle: TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
+              hintStyle: TextStyle(color: Color(0xFF71717A), fontSize: 12),
               border: OutlineInputBorder(
-                borderSide: BorderSide(color: Color(0xFF334155)),
+                borderSide: BorderSide(color: Color(0xFF2A2C32)),
+                borderRadius: BorderRadius.all(Radius.circular(8)),
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderSide: BorderSide(color: Color(0xFFEA580C)),
                 borderRadius: BorderRadius.all(Radius.circular(8)),
               ),
               contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 9),
@@ -1644,7 +1649,8 @@ class _YqStreamHudState extends State<YqStreamHud> {
         const SizedBox(width: 8),
         FilledButton(
           style: FilledButton.styleFrom(
-            backgroundColor: YqTheme.primary,
+            backgroundColor: const Color(0xFFEA580C),
+            foregroundColor: Colors.white,
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
           ),
           onPressed: _submitText,
@@ -1698,7 +1704,7 @@ class _NetworkDetailsCard extends StatelessWidget {
         child: BackdropFilter(
           filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
           child: Material(
-            color: const Color(0xCC0B111D),
+            color: const Color(0xE617181B),
             borderRadius: BorderRadius.circular(13),
             child: Container(
               constraints: const BoxConstraints(maxWidth: 320),
@@ -1706,7 +1712,7 @@ class _NetworkDetailsCard extends StatelessWidget {
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(13),
                 border: Border.all(
-                  color: const Color(0x33FFFFFF),
+                  color: const Color(0xFF2A2C32),
                   width: 1.0,
                 ),
               ),
@@ -1747,7 +1753,7 @@ class _NetworkDetailsCard extends StatelessWidget {
                           child: Icon(
                             Icons.close_rounded,
                             size: 14,
-                            color: Color(0xFF94A3B8),
+                            color: Color(0xFFA1A1AA),
                           ),
                         ),
                       ),
@@ -1787,7 +1793,7 @@ class _NetworkDetailsCard extends StatelessWidget {
                     Text(
                       session.hudTelemetry,
                       style: YqTheme.monoStyle(
-                        color: const Color(0xFF93C5FD),
+                        color: const Color(0xFFFDBA74),
                         fontSize: 11,
                         fontWeight: FontWeight.w600,
                       ),
@@ -1816,7 +1822,7 @@ class _MetricPair extends StatelessWidget {
       children: [
         Text(
           '$label ',
-          style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 11),
+          style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 11),
         ),
         Text(
           value,
@@ -1864,12 +1870,12 @@ class _HudSectionHeader extends StatelessWidget {
   Widget build(BuildContext context) {
     return Row(
       children: [
-        Icon(icon, size: 12.5, color: const Color(0xFF7DD3FC)),
+        Icon(icon, size: 12.5, color: const Color(0xFFF97316)),
         const SizedBox(width: 5),
         Text(
           title,
           style: const TextStyle(
-            color: Color(0xFF94A3B8),
+            color: Color(0xFFA1A1AA),
             fontSize: 11,
             fontWeight: FontWeight.w700,
             letterSpacing: 0.4,
@@ -1918,23 +1924,23 @@ class _FilterTabPillState extends State<_FilterTabPill> {
               borderRadius: BorderRadius.circular(8),
               gradient: widget.selected
                   ? const LinearGradient(
-                      colors: [Color(0xFF3B82F6), Color(0xFF2563EB)],
+                      colors: [Color(0xFFF97316), Color(0xFFEA580C)],
                     )
                   : null,
               color: !widget.selected && _hovered
-                  ? const Color(0xFF172338)
+                  ? const Color(0xFF23252B)
                   : null,
               border: Border.all(
                 color: widget.selected
-                    ? const Color(0x8893C5FD)
+                    ? const Color(0x88FDBA74)
                     : (_hovered
-                          ? const Color(0xFF2F4366)
+                          ? const Color(0xFF3F424B)
                           : Colors.transparent),
               ),
               boxShadow: widget.selected
                   ? const [
                       BoxShadow(
-                        color: Color(0x442563EB),
+                        color: Color(0x40EA580C),
                         blurRadius: 8,
                         offset: Offset(0, 2),
                       ),
@@ -1950,8 +1956,8 @@ class _FilterTabPillState extends State<_FilterTabPill> {
                   color: widget.selected
                       ? Colors.white
                       : (_hovered
-                            ? const Color(0xFFE2E8F0)
-                            : const Color(0xFF94A3B8)),
+                            ? const Color(0xFFF4F4F5)
+                            : const Color(0xFFA1A1AA)),
                   fontSize: 11.5,
                   fontWeight: FontWeight.w700,
                 ),
@@ -2034,16 +2040,16 @@ class _HudTelemetryMonoChip extends StatelessWidget {
         vertical: compact ? 2.0 : 2.5,
       ),
       decoration: BoxDecoration(
-        color: const Color(0xFF0E1728),
+        color: const Color(0xFF141518),
         borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: const Color(0xFF283A57)),
+        border: Border.all(color: const Color(0xFF2A2C32)),
       ),
       child: Text(
         text,
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: YqTheme.monoStyle(
-          color: const Color(0xFFCBD5E1),
+          color: const Color(0xFFD4D4D8),
           fontSize: compact ? 9.2 : 10.5,
           fontWeight: FontWeight.w700,
         ),
@@ -2071,7 +2077,7 @@ class _TopActionChip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Material(
-      color: active ? const Color(0xFF1E3A8A) : const Color(0xFF162033),
+      color: active ? const Color(0xFF2B190E) : const Color(0xFF1B1C20),
       borderRadius: BorderRadius.circular(999),
       child: InkWell(
         borderRadius: BorderRadius.circular(999),
@@ -2084,7 +2090,7 @@ class _TopActionChip extends StatelessWidget {
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(999),
             border: Border.all(
-              color: active ? const Color(0xFF5B93FF) : const Color(0xFF2D3E5B),
+              color: active ? const Color(0xFFEA580C) : const Color(0xFF2A2C32),
             ),
           ),
           child: Row(
@@ -2094,14 +2100,14 @@ class _TopActionChip extends StatelessWidget {
                 icon,
                 size: compact ? 12 : 13,
                 color: active
-                    ? const Color(0xFF93C5FD)
-                    : const Color(0xFFCBD5E1),
+                    ? const Color(0xFFFDBA74)
+                    : const Color(0xFFD4D4D8),
               ),
               SizedBox(width: compact ? 3 : 4),
               Text(
                 label,
                 style: TextStyle(
-                  color: active ? Colors.white : const Color(0xFFCBD5E1),
+                  color: active ? Colors.white : const Color(0xFFD4D4D8),
                   fontSize: compact ? 10.2 : 11,
                   fontWeight: FontWeight.w600,
                 ),
@@ -2135,17 +2141,25 @@ class _TopIconBtn extends StatelessWidget {
     return Tooltip(
       message: tooltip,
       child: Material(
-        color: active ? const Color(0xFF1E3A8A) : const Color(0xFF162033),
+        color: active ? const Color(0xFF2B190E) : const Color(0xFF1B1C20),
         borderRadius: BorderRadius.circular(8),
         child: InkWell(
           borderRadius: BorderRadius.circular(8),
           onTap: onTap,
-          child: Padding(
+          child: Container(
             padding: EdgeInsets.all(compact ? 4.5 : 6),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(
+                color: active
+                    ? const Color(0xFFEA580C)
+                    : const Color(0xFF2A2C32),
+              ),
+            ),
             child: Icon(
               icon,
               size: compact ? 14 : 15,
-              color: active ? const Color(0xFF93C5FD) : const Color(0xFFE2E8F0),
+              color: active ? const Color(0xFFFDBA74) : const Color(0xFFF4F4F5),
             ),
           ),
         ),
@@ -2196,15 +2210,15 @@ class _DisplaySegmentChipState extends State<_DisplaySegmentChip> {
                 borderRadius: BorderRadius.circular(6),
                 gradient: widget.selected
                     ? const LinearGradient(
-                        colors: [Color(0xFF3B82F6), Color(0xFF2563EB)],
+                        colors: [Color(0xFFF97316), Color(0xFFEA580C)],
                       )
                     : null,
                 color: !widget.selected && _hovered
-                    ? const Color(0xFF1A2840)
+                    ? const Color(0xFF23252B)
                     : null,
                 boxShadow: widget.selected
                     ? const [
-                        BoxShadow(color: Color(0x442563EB), blurRadius: 6),
+                        BoxShadow(color: Color(0x40EA580C), blurRadius: 6),
                       ]
                     : null,
               ),
@@ -2214,8 +2228,8 @@ class _DisplaySegmentChipState extends State<_DisplaySegmentChip> {
                   color: widget.selected
                       ? Colors.white
                       : (_hovered
-                            ? const Color(0xFFE2E8F0)
-                            : const Color(0xFF94A3B8)),
+                            ? const Color(0xFFF4F4F5)
+                            : const Color(0xFFA1A1AA)),
                   fontSize: 11.5,
                   fontWeight: FontWeight.w700,
                 ),
@@ -2271,15 +2285,15 @@ class _QualityTierPillState extends State<_QualityTierPill> {
               borderRadius: BorderRadius.circular(999),
               gradient: widget.selected && widget.enabled
                   ? const LinearGradient(
-                      colors: [Color(0xFF3B82F6), Color(0xFF2563EB)],
+                      colors: [Color(0xFFF97316), Color(0xFFEA580C)],
                     )
                   : null,
               color: widget.selected && !widget.enabled
-                  ? const Color(0xFF334155)
-                  : (activeHover ? const Color(0xFF1A2842) : null),
+                  ? const Color(0xFF2A2C32)
+                  : (activeHover ? const Color(0xFF23252B) : null),
               boxShadow: widget.selected && widget.enabled
                   ? const [
-                      BoxShadow(color: Color(0x442563EB), blurRadius: 7),
+                      BoxShadow(color: Color(0x40EA580C), blurRadius: 7),
                     ]
                   : null,
             ),
@@ -2291,8 +2305,8 @@ class _QualityTierPillState extends State<_QualityTierPill> {
                           ? Colors.white
                           : (activeHover
                                 ? Colors.white
-                                : const Color(0xFFCBD5E1)))
-                    : const Color(0xFF64748B),
+                                : const Color(0xFFD4D4D8)))
+                    : const Color(0xFF71717A),
                 fontSize: 11.5,
                 fontWeight: FontWeight.w700,
               ),
@@ -2312,7 +2326,7 @@ class _ActionTile extends StatefulWidget {
     required this.active,
     required this.tooltip,
     required this.onTap,
-    this.activeAccent = YqTheme.primaryDark,
+    this.activeAccent = const Color(0xFFF97316),
     this.badgeCount = 0,
     this.badgeKey,
     this.compactHorizontal = false,
@@ -2340,23 +2354,23 @@ class _ActionTileState extends State<_ActionTile> {
     final enabled = widget.onTap != null;
     final hovered = enabled && _hovered;
     final bg = !enabled
-        ? const Color(0xFF0E1624)
+        ? const Color(0xFF141518)
         : (widget.active
-              ? widget.activeAccent.withAlpha(hovered ? 76 : 56)
-              : (hovered ? const Color(0xFF1C2B47) : const Color(0xFF141F35)));
+              ? widget.activeAccent.withAlpha(hovered ? 70 : 48)
+              : (hovered ? const Color(0xFF23252B) : const Color(0xFF1B1C20)));
     final border = !enabled
-        ? const Color(0xFF1C283C)
+        ? const Color(0xFF202227)
         : (widget.active
               ? widget.activeAccent
-              : (hovered ? const Color(0xFF476391) : const Color(0xFF253552)));
+              : (hovered ? const Color(0xFF3F424B) : const Color(0xFF2A2C32)));
     final fg = !enabled
-        ? const Color(0xFF475569)
-        : (widget.active || hovered ? Colors.white : const Color(0xFFE2E8F0));
+        ? const Color(0xFF52525B)
+        : (widget.active || hovered ? Colors.white : const Color(0xFFF4F4F5));
     final iconColor = !enabled
-        ? const Color(0xFF475569)
+        ? const Color(0xFF52525B)
         : (widget.active
               ? widget.activeAccent
-              : (hovered ? Colors.white : const Color(0xFFCBD5E1)));
+              : (hovered ? Colors.white : const Color(0xFFD4D4D8)));
 
     return Tooltip(
       message: widget.tooltip,
@@ -2446,7 +2460,7 @@ class _ActionTileState extends State<_ActionTile> {
                           vertical: 1,
                         ),
                         decoration: BoxDecoration(
-                          color: const Color(0xFF2563EB),
+                          color: const Color(0xFFEA580C),
                           borderRadius: BorderRadius.circular(999),
                         ),
                         child: Text(

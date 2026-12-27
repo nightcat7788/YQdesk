@@ -8,13 +8,14 @@ import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
 import 'motion_primitives.dart';
 
-/// Liquid-Glass & Concentric Radar Sonar multi-stage connection transition
-/// stage (`节点寻址 -> QUIC 端到端握手 -> 身份鉴权 -> 硬解管线就绪`).
+/// Titanium Graphite & Signal Amber Concentric Radar Sonar multi-stage
+/// connection transition stage (`节点寻址 -> QUIC 端到端握手 -> 身份鉴权 -> 硬解管线就绪`).
 ///
-/// - Adapts automatically to Dark (Obsidian Liquid Glass) and Light (Frosted
-///   Porcelain) themes via `YqTheme.paletteOf(context)` + `BackdropFilter(18)`.
+/// - Adapts automatically to Dark (Titanium Graphite) and Light (Warm
+///   Sandstone) themes via `YqTheme.paletteOf(context)` + `BackdropFilter(18)`.
 /// - Embeds `YqBrandMark` inside a zero-per-frame-allocation 3-ring
-///   `YqRadarRipple` sonar (switching to amber pulse in `reconnecting` phase).
+///   `YqRadarRipple` sonar (Signal Amber `#EA580C`/`#F97316` for QUIC, Emerald
+///   `#10B981` for GNB P2P/LAN direct lock, warm gold in `reconnecting`).
 /// - Supports one-key `Escape` cancellation while preserving all existing keys
 ///   (`connect_transition_overlay`, `connect_cancel_button`) and stage labels.
 class YqConnectTransitionOverlay extends StatefulWidget {
@@ -162,29 +163,45 @@ class _YqConnectTransitionOverlayState
     final peerLabel = session.peerLabel.isNotEmpty ? session.peerLabel : '伙伴设备';
     final stage = _stages[_activeStage];
 
+    const signalAmber = Color(0xFFEA580C);
+    const signalAmberBright = Color(0xFFF97316);
+    const amberSoftBgDark = Color(0xFF2B190E);
+    const amberSoftBgLight = Color(0xFFFFF3EB);
+    const amberSoftFgDark = Color(0xFFFDBA74);
+    const amberSoftFgLight = Color(0xFFC2410C);
+
     final Color radarColor = isReconnecting
-        ? p.warnBorder
+        ? const Color(0xFFF59E0B)
         : (isDirectLanOrGnb
               ? YqTheme.emerald
-              : (isDark ? YqTheme.primaryDark : YqTheme.primary));
+              : (isDark ? signalAmberBright : signalAmber));
 
     final scrimColor = isDark
-        ? const Color(0xCC080C14)
-        : const Color(0xCCF4F7FB);
+        ? const Color(0xCC111214)
+        : const Color(0xCCF6F5F2);
     final glassColors = isDark
-        ? const [Color(0xE0152033), Color(0xEB101826)]
-        : const [Color(0xEBFFFFFF), Color(0xF5F7FAFF)];
+        ? const [Color(0xEB1B1C20), Color(0xF5141518)]
+        : const [Color(0xF5FFFFFF), Color(0xF5F6F5F2)];
+    final cardBorder = isDark ? const Color(0xFF2A2C32) : p.border;
     final specular = YqTheme.glassSpecularHighlight(isDark);
 
-    final linkModeBg = isDirectLanOrGnb ? p.okBg : p.infoBg;
-    final linkModeBorder = isDirectLanOrGnb ? p.okBorder : p.infoBorder;
-    final linkModeFg = isDirectLanOrGnb ? p.okFg : p.infoFg;
+    final linkModeBg = isDirectLanOrGnb
+        ? p.okBg
+        : (isDark ? amberSoftBgDark : amberSoftBgLight);
+    final linkModeBorder = isDirectLanOrGnb
+        ? p.okBorder
+        : (isDark ? signalAmberBright : signalAmber);
+    final linkModeFg = isDirectLanOrGnb
+        ? p.okFg
+        : (isDark ? amberSoftFgDark : amberSoftFgLight);
     final linkModeText = isDirectLanOrGnb
         ? '● GNB / 局域网直连寻址'
         : '● QUIC BBRv3 多路寻址';
 
-    final stepBadgeBg = isReconnecting ? p.warnBg : p.cardSubtleBg;
-    final stepBadgeBorder = isReconnecting ? p.warnBorder : p.border;
+    final stepBadgeBg = isReconnecting
+        ? p.warnBg
+        : (isDark ? const Color(0xFF141518) : p.cardSubtleBg);
+    final stepBadgeBorder = isReconnecting ? p.warnBorder : cardBorder;
     final stepBadgeFg = isReconnecting ? p.warnFg : p.textSecondary;
 
     return Focus(
@@ -230,7 +247,7 @@ class _YqConnectTransitionOverlayState
                           border: Border.all(
                             color: isReconnecting
                                 ? p.warnBorder.withAlpha(180)
-                                : p.border,
+                                : cardBorder,
                             width: 1.0,
                           ),
                         ),
@@ -336,7 +353,9 @@ class _YqConnectTransitionOverlayState
                                               width: 22,
                                               height: 22,
                                               decoration: BoxDecoration(
-                                                color: p.cardBg,
+                                                color: isDark
+                                                    ? const Color(0xFF1B1C20)
+                                                    : p.cardBg,
                                                 shape: BoxShape.circle,
                                                 border: Border.all(
                                                   color: radarColor,
@@ -401,11 +420,13 @@ class _YqConnectTransitionOverlayState
                                         key: const Key('connect_cancel_button'),
                                         style: OutlinedButton.styleFrom(
                                           foregroundColor: p.textPrimary,
-                                          backgroundColor: p.cardSubtleBg,
+                                          backgroundColor: isDark
+                                              ? const Color(0xFF17181B)
+                                              : p.cardSubtleBg,
                                           side: BorderSide(
-                                            color: p.borderStrong.withAlpha(
-                                              isDark ? 150 : 180,
-                                            ),
+                                            color: isDark
+                                                ? const Color(0xFF3F424B)
+                                                : p.borderStrong.withAlpha(180),
                                           ),
                                           shape: RoundedRectangleBorder(
                                             borderRadius: BorderRadius.circular(
@@ -492,13 +513,24 @@ class _StageProgressTrack extends StatelessWidget {
     final p = YqTheme.paletteOf(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final progress = ((activeStage + 1) / _labels.length).clamp(0.0, 1.0);
+    final trackBg = isDark
+        ? const Color(0xD9141518)
+        : p.cardSubtleBg.withAlpha(235);
+    final trackBorder = isDark ? const Color(0xFF2A2C32) : p.border;
+    final itemBg = isDark ? const Color(0xFF1B1C20) : p.cardBg;
+    final activeBg = isReconnecting
+        ? p.warnBg
+        : (isDark ? const Color(0xFF2B190E) : const Color(0xFFFFF3EB));
+    final activeFg = isReconnecting
+        ? p.warnFg
+        : (isDark ? const Color(0xFFFDBA74) : const Color(0xFFC2410C));
 
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: p.cardSubtleBg.withAlpha(isDark ? 210 : 235),
+        color: trackBg,
         borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: p.border),
+        border: Border.all(color: trackBorder),
       ),
       child: Column(
         children: [
@@ -516,14 +548,12 @@ class _StageProgressTrack extends StatelessWidget {
                   decoration: BoxDecoration(
                     color: i < activeStage
                         ? p.okBg
-                        : (i == activeStage
-                              ? (isReconnecting ? p.warnBg : p.navActiveBg)
-                              : p.cardBg),
+                        : (i == activeStage ? activeBg : itemBg),
                     borderRadius: BorderRadius.circular(999),
                     border: Border.all(
                       color: i < activeStage
                           ? p.okBorder
-                          : (i == activeStage ? accentColor : p.border),
+                          : (i == activeStage ? accentColor : trackBorder),
                       width: i == activeStage ? 1.2 : 1.0,
                     ),
                   ),
@@ -532,9 +562,7 @@ class _StageProgressTrack extends StatelessWidget {
                     style: YqTheme.monoStyle(
                       color: i < activeStage
                           ? p.okFg
-                          : (i == activeStage
-                                ? (isReconnecting ? p.warnFg : p.navActiveFg)
-                                : p.textMuted),
+                          : (i == activeStage ? activeFg : p.textMuted),
                       fontSize: 10.2,
                       fontWeight: FontWeight.w800,
                     ),
@@ -559,11 +587,11 @@ class _StageProgressTrack extends StatelessWidget {
                                       ? LinearGradient(
                                           colors: [
                                             accentColor,
-                                            p.border,
+                                            trackBorder,
                                           ],
                                         )
                                       : null),
-                            color: i > activeStage ? p.border : null,
+                            color: i > activeStage ? trackBorder : null,
                           ),
                         ),
                       ),
@@ -583,7 +611,7 @@ class _StageProgressTrack extends StatelessWidget {
                 return LinearProgressIndicator(
                   minHeight: 3.5,
                   value: value,
-                  backgroundColor: p.border,
+                  backgroundColor: trackBorder,
                   valueColor: AlwaysStoppedAnimation<Color>(accentColor),
                 );
               },
@@ -597,9 +625,7 @@ class _StageProgressTrack extends StatelessWidget {
               margin: EdgeInsets.only(bottom: i == _labels.length - 1 ? 0 : 5),
               padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
               decoration: BoxDecoration(
-                color: i == activeStage
-                    ? (isReconnecting ? p.warnBg : p.navActiveBg)
-                    : Colors.transparent,
+                color: i == activeStage ? activeBg : Colors.transparent,
                 borderRadius: BorderRadius.circular(10),
                 border: Border.all(
                   color: i == activeStage
@@ -617,11 +643,15 @@ class _StageProgressTrack extends StatelessWidget {
                       shape: BoxShape.circle,
                       color: i < activeStage
                           ? YqTheme.emerald
-                          : (i == activeStage ? accentColor : p.cardBg),
+                          : (i == activeStage ? accentColor : itemBg),
                       border: Border.all(
                         color: i < activeStage
                             ? YqTheme.emerald
-                            : (i == activeStage ? accentColor : p.borderStrong),
+                            : (i == activeStage
+                                  ? accentColor
+                                  : (isDark
+                                        ? const Color(0xFF3F424B)
+                                        : p.borderStrong)),
                       ),
                     ),
                     child: Icon(
@@ -655,9 +685,7 @@ class _StageProgressTrack extends StatelessWidget {
                     decoration: BoxDecoration(
                       color: i < activeStage
                           ? p.okBg
-                          : (i == activeStage
-                                ? (isReconnecting ? p.warnBg : p.infoBg)
-                                : Colors.transparent),
+                          : (i == activeStage ? activeBg : Colors.transparent),
                       borderRadius: BorderRadius.circular(999),
                     ),
                     child: Text(
@@ -667,9 +695,7 @@ class _StageProgressTrack extends StatelessWidget {
                       style: TextStyle(
                         color: i < activeStage
                             ? p.okFg
-                            : (i == activeStage
-                                  ? (isReconnecting ? p.warnFg : p.navActiveFg)
-                                  : p.textMuted),
+                            : (i == activeStage ? activeFg : p.textMuted),
                         fontSize: 11,
                         fontWeight: FontWeight.w700,
                       ),

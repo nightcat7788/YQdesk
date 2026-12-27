@@ -957,7 +957,7 @@ class _StreamScreenState extends State<StreamScreen>
         (session.phase == YqSessionPhase.connected ||
             session.phase == YqSessionPhase.reconnecting)) {
       return Scaffold(
-        backgroundColor: const Color(0xFF070C18),
+        backgroundColor: const Color(0xFF111214),
         body: Stack(
           fit: StackFit.expand,
           children: [
@@ -988,7 +988,7 @@ class _StreamScreenState extends State<StreamScreen>
         (session.phase == YqSessionPhase.connected ||
             session.phase == YqSessionPhase.reconnecting)) {
       return Scaffold(
-        backgroundColor: const Color(0xFF070C18),
+        backgroundColor: const Color(0xFF111214),
         body: Stack(
           fit: StackFit.expand,
           children: [
@@ -1024,7 +1024,7 @@ class _StreamScreenState extends State<StreamScreen>
     }
 
     return Scaffold(
-      backgroundColor: const Color(0xFF050811),
+      backgroundColor: const Color(0xFF111214),
       body: Stack(
         fit: StackFit.expand,
         children: [
@@ -1217,7 +1217,7 @@ class _StreamScreenState extends State<StreamScreen>
               (session.phase == YqSessionPhase.connected ||
                   session.phase == YqSessionPhase.reconnecting))
             ColoredBox(
-              color: const Color(0x88020617),
+              color: const Color(0x88111214),
               child: YqMacroRecorderDialog(
                 session: session,
                 macros: widget.bridge.state.shortcutMacros,
@@ -1409,7 +1409,7 @@ class _StreamScreenState extends State<StreamScreen>
                 filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
                 child: Material(
                   key: const Key('narrow_touch_controls_pill'),
-                  color: const Color(0xCC0C1322),
+                  color: const Color(0xD917181B),
                   borderRadius: BorderRadius.circular(999),
                   child: Container(
                     padding: const EdgeInsets.symmetric(
@@ -1419,7 +1419,7 @@ class _StreamScreenState extends State<StreamScreen>
                     decoration: BoxDecoration(
                       borderRadius: BorderRadius.circular(999),
                       border: Border.all(
-                        color: const Color(0x38FFFFFF),
+                        color: const Color(0xFF2A2C32),
                         width: 1.0,
                       ),
                     ),
@@ -1518,7 +1518,7 @@ class _StreamScreenState extends State<StreamScreen>
                                   Icon(
                                     Icons.keyboard_alt_outlined,
                                     size: 14,
-                                    color: Color(0xFF93C5FD),
+                                    color: Color(0xFFFDBA74),
                                   ),
                                   SizedBox(width: 4),
                                   Text(
@@ -1554,8 +1554,8 @@ class _StreamScreenState extends State<StreamScreen>
         child: Material(
           key: const Key('stream_toast_banner'),
           color: _toastIsWarning
-              ? const Color(0xF033240C)
-              : const Color(0xF00F172A),
+              ? const Color(0xF02B1F0C)
+              : const Color(0xF017181B),
           borderRadius: BorderRadius.circular(12),
           elevation: 12,
           child: Container(
@@ -1565,7 +1565,7 @@ class _StreamScreenState extends State<StreamScreen>
               border: Border.all(
                 color: _toastIsWarning
                     ? const Color(0xFFF59E0B)
-                    : YqTheme.primaryDark,
+                    : const Color(0xFFEA580C),
                 width: 1.2,
               ),
             ),
@@ -1579,7 +1579,7 @@ class _StreamScreenState extends State<StreamScreen>
                   size: 17,
                   color: _toastIsWarning
                       ? const Color(0xFFFBBF24)
-                      : const Color(0xFF60A5FA),
+                      : const Color(0xFFF97316),
                 ),
                 const SizedBox(width: 8),
                 Flexible(
@@ -1597,7 +1597,7 @@ class _StreamScreenState extends State<StreamScreen>
                   TextButton(
                     key: const Key('stream_toast_open_files_btn'),
                     style: TextButton.styleFrom(
-                      foregroundColor: const Color(0xFF93C5FD),
+                      foregroundColor: const Color(0xFFFDBA74),
                       padding: const EdgeInsets.symmetric(
                         horizontal: 8,
                         vertical: 4,
@@ -1621,7 +1621,7 @@ class _StreamScreenState extends State<StreamScreen>
                     child: Icon(
                       Icons.close_rounded,
                       size: 15,
-                      color: Color(0xFF94A3B8),
+                      color: Color(0xFFA1A1AA),
                     ),
                   ),
                 ),
@@ -1646,8 +1646,8 @@ class _StreamScreenState extends State<StreamScreen>
         : isConfirm
         ? const Color(0xCC1C170C)
         : isVirtualReady
-        ? const Color(0xCC091D1A)
-        : const Color(0xCC0C1423);
+        ? const Color(0xCC0A2118)
+        : const Color(0xDC17181B);
     final borderColor = isError
         ? const Color(0xFFEF4444)
         : isConfirm
@@ -1656,16 +1656,16 @@ class _StreamScreenState extends State<StreamScreen>
         ? const Color(0xFF10B981)
         : isReady
         ? const Color(0xFF10B981)
-        : const Color(0xFF4F8BFF);
+        : const Color(0xFFEA580C);
     final accentColor = isError
         ? const Color(0xFFF87171)
         : isConfirm
         ? const Color(0xFFFBBF24)
         : isVirtualReady
-        ? const Color(0xFF2DD4BF)
+        ? const Color(0xFF34D399)
         : isReady
         ? const Color(0xFF34D399)
-        : const Color(0xFF60A5FA);
+        : const Color(0xFFF97316);
 
     final headline = _clipboardSyncHeadline(sync);
     final subline = _clipboardSyncSubline(sync);
@@ -1715,7 +1715,7 @@ class _StreamScreenState extends State<StreamScreen>
                             size: 16,
                             color: isError
                                 ? const Color(0xFFFCA5A5)
-                                : const Color(0xFF94A3B8),
+                                : const Color(0xFFA1A1AA),
                           ),
                         ),
                       )
@@ -1756,8 +1756,8 @@ class _StreamScreenState extends State<StreamScreen>
                     ? TextButton(
                         key: const Key('clipboard_sync_cancel_btn'),
                         style: TextButton.styleFrom(
-                          foregroundColor: const Color(0xFFCBD5E1),
-                          backgroundColor: const Color(0x2694A3B8),
+                          foregroundColor: const Color(0xFFD4D4D8),
+                          backgroundColor: const Color(0x26A1A1AA),
                           padding: const EdgeInsets.symmetric(
                             horizontal: 10,
                             vertical: 5,
@@ -1783,8 +1783,8 @@ class _StreamScreenState extends State<StreamScreen>
                     ? FilledButton.tonalIcon(
                         key: const Key('clipboard_sync_resumable_pull_btn'),
                         style: FilledButton.styleFrom(
-                          backgroundColor: const Color(0x2E06B6D4),
-                          foregroundColor: const Color(0xFF67E8F9),
+                          backgroundColor: const Color(0xFF2B190E),
+                          foregroundColor: const Color(0xFFFDBA74),
                           padding: const EdgeInsets.symmetric(
                             horizontal: 10,
                             vertical: 5,
@@ -1794,7 +1794,7 @@ class _StreamScreenState extends State<StreamScreen>
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(999),
                             side: const BorderSide(
-                              color: Color(0x8810B981),
+                              color: Color(0x99EA580C),
                               width: 1,
                             ),
                           ),
@@ -1870,7 +1870,7 @@ class _StreamScreenState extends State<StreamScreen>
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: YqTheme.monoStyle(
-                          color: const Color(0xFF94A3B8),
+                          color: const Color(0xFFA1A1AA),
                           fontSize: 10.8,
                           fontWeight: FontWeight.w500,
                         ),
@@ -1971,7 +1971,7 @@ class _StreamScreenState extends State<StreamScreen>
                                     ),
                                     value: sync.progress.clamp(0.0, 1.0),
                                     minHeight: 3.5,
-                                    backgroundColor: const Color(0xFF1E293B),
+                                    backgroundColor: const Color(0xFF23252B),
                                     valueColor: AlwaysStoppedAnimation<Color>(
                                       accentColor,
                                     ),
@@ -2010,7 +2010,7 @@ class _StreamScreenState extends State<StreamScreen>
             CircularProgressIndicator(
               value: ringValue,
               strokeWidth: 2.2,
-              backgroundColor: const Color(0x3360A5FA),
+              backgroundColor: const Color(0x33EA580C),
               valueColor: AlwaysStoppedAnimation<Color>(accentColor),
             ),
             Icon(
@@ -2226,9 +2226,9 @@ class _StreamScreenState extends State<StreamScreen>
         gradient: const LinearGradient(
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
-          colors: [Color(0xFF0B1325), Color(0xFF111C35)],
+          colors: [Color(0xFF111214), Color(0xFF17181B)],
         ),
-        border: Border.all(color: const Color(0x3360A5FA)),
+        border: Border.all(color: const Color(0xFF2A2C32)),
       ),
       child: Center(
         child: Column(
@@ -2237,7 +2237,7 @@ class _StreamScreenState extends State<StreamScreen>
             const Icon(
               Icons.desktop_windows_rounded,
               size: 46,
-              color: Color(0xFF60A5FA),
+              color: Color(0xFFF97316),
             ),
             const SizedBox(height: 12),
             Text(
@@ -2255,7 +2255,7 @@ class _StreamScreenState extends State<StreamScreen>
               _textureId == null
                   ? '等待 DXGI 硬件纹理就绪（当前为离线/软件占位画布）'
                   : '已挂载零拷贝 DXGI 纹理 #$_textureId，等待首帧渲染...',
-              style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12.5),
+              style: const TextStyle(color: Color(0xFFA1A1AA), fontSize: 12.5),
             ),
           ],
         ),
@@ -2272,7 +2272,7 @@ class _StreamScreenState extends State<StreamScreen>
           key: const Key('reconnecting_banner'),
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
           decoration: BoxDecoration(
-            color: const Color(0xEC162033),
+            color: const Color(0xEC1B1C20),
             borderRadius: BorderRadius.circular(14),
             border: Border.all(color: const Color(0xFFF59E0B), width: 1.2),
             boxShadow: const [
@@ -2337,7 +2337,7 @@ class _StreamScreenState extends State<StreamScreen>
 
   Widget _buildErrorOverlay(YqSessionState session) {
     return Container(
-      color: const Color(0xDF050811),
+      color: const Color(0xDF111214),
       padding: const EdgeInsets.all(16),
       child: Center(
         child: ConstrainedBox(
@@ -2345,7 +2345,7 @@ class _StreamScreenState extends State<StreamScreen>
           child: Container(
             padding: const EdgeInsets.all(24),
             decoration: BoxDecoration(
-              color: const Color(0xFF1A1116),
+              color: const Color(0xFF1B1416),
               borderRadius: BorderRadius.circular(16),
               border: Border.all(color: const Color(0xFFDC2626), width: 1.4),
             ),

@@ -238,8 +238,8 @@ class _YqPortForwardDrawerState extends State<YqPortForwardDrawer> {
         : const BorderRadius.vertical(top: Radius.circular(18));
     final specular = YqTheme.glassSpecularHighlight(isDark);
     final surfaceFill = isDark
-        ? const Color(0xEB0C1322)
-        : const Color(0xF2FFFFFF);
+        ? const Color(0xF017181B)
+        : const Color(0xF5FCFBF9);
 
     final panel = ClipRRect(
       borderRadius: radius,
@@ -279,7 +279,9 @@ class _YqPortForwardDrawerState extends State<YqPortForwardDrawer> {
                             width: 28,
                             height: 28,
                             decoration: BoxDecoration(
-                              gradient: YqTheme.uuAccentGradient,
+                              gradient: const LinearGradient(
+                                colors: [Color(0xFFF97316), Color(0xFFEA580C)],
+                              ),
                               borderRadius: BorderRadius.circular(8),
                             ),
                             child: const Icon(
@@ -480,9 +482,9 @@ class _YqPortForwardDrawerState extends State<YqPortForwardDrawer> {
                                       FilledButton.icon(
                                         key: const Key('pf_add_btn'),
                                         style: FilledButton.styleFrom(
-                                          backgroundColor: isDark
-                                              ? const Color(0xFF2F6FED)
-                                              : YqTheme.primary,
+                                          backgroundColor: const Color(
+                                            0xFFEA580C,
+                                          ),
                                           foregroundColor: Colors.white,
                                           padding: const EdgeInsets.symmetric(
                                             horizontal: 13,
@@ -844,7 +846,7 @@ class _YqPortForwardDrawerState extends State<YqPortForwardDrawer> {
     required YqPalette p,
     required bool isDark,
   }) {
-    final brand = isDark ? YqTheme.primaryDark : YqTheme.primary;
+    final brand = isDark ? const Color(0xFFF97316) : const Color(0xFFEA580C);
     return InputDecoration(
       isDense: true,
       filled: true,
@@ -918,10 +920,17 @@ class _PresetServiceChipState extends State<_PresetServiceChip> {
   @override
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     final active = widget.selected;
+    final activeBg = isDark
+        ? const Color(0xFF2B190E)
+        : const Color(0xFFFFF3EB);
+    final activeFg = isDark
+        ? const Color(0xFFFDBA74)
+        : const Color(0xFFC2410C);
     final fg = !widget.enabled
         ? p.textMuted.withAlpha(120)
-        : (active ? p.navActiveFg : p.textPrimary);
+        : (active ? activeFg : p.textPrimary);
 
     return MouseRegion(
       cursor: widget.enabled ? SystemMouseCursors.click : MouseCursor.defer,
@@ -933,7 +942,7 @@ class _PresetServiceChipState extends State<_PresetServiceChip> {
       },
       child: Material(
         color: active
-            ? p.navActiveBg
+            ? activeBg
             : (_hovered && widget.enabled ? p.cardHoverBg : p.cardSubtleBg),
         borderRadius: BorderRadius.circular(999),
         child: InkWell(
@@ -946,7 +955,7 @@ class _PresetServiceChipState extends State<_PresetServiceChip> {
               borderRadius: BorderRadius.circular(999),
               border: Border.all(
                 color: active
-                    ? p.navActiveBorder
+                    ? const Color(0xFFEA580C)
                     : (_hovered && widget.enabled ? p.borderStrong : p.border),
               ),
             ),

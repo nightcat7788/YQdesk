@@ -205,7 +205,7 @@ _FileVisualSpec _resolveFileVisual(
   };
 
   if (codeExts.contains(ext)) {
-    final fg = isDark ? const Color(0xFF38BDF8) : const Color(0xFF0284C7);
+    final fg = isDark ? const Color(0xFFF97316) : const Color(0xFFEA580C);
     return _FileVisualSpec(
       icon: Icons.code_rounded,
       fg: fg,
@@ -235,7 +235,7 @@ _FileVisualSpec _resolveFileVisual(
     );
   }
   if (archiveExts.contains(ext)) {
-    final fg = isDark ? const Color(0xFFFB923C) : const Color(0xFFEA580C);
+    final fg = isDark ? const Color(0xFFF59E0B) : const Color(0xFFD97706);
     return _FileVisualSpec(
       icon: Icons.folder_zip_outlined,
       fg: fg,
@@ -245,17 +245,17 @@ _FileVisualSpec _resolveFileVisual(
     );
   }
   if (docExts.contains(ext)) {
-    final fg = isDark ? const Color(0xFF60A5FA) : const Color(0xFF2563EB);
+    final fg = isDark ? const Color(0xFFFDBA74) : const Color(0xFFC2410C);
     return _FileVisualSpec(
       icon: Icons.description_outlined,
       fg: fg,
-      bg: fg.withAlpha(isDark ? 34 : 24),
-      border: fg.withAlpha(isDark ? 80 : 64),
+      bg: fg.withAlpha(isDark ? 32 : 22),
+      border: fg.withAlpha(isDark ? 76 : 60),
       kindTag: '文档',
     );
   }
   if (execExts.contains(ext)) {
-    final fg = isDark ? const Color(0xFF2DD4BF) : const Color(0xFF0D9488);
+    final fg = isDark ? const Color(0xFF10B981) : const Color(0xFF047857);
     return _FileVisualSpec(
       icon: Icons.terminal_rounded,
       fg: fg,
@@ -565,8 +565,8 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
         : const BorderRadius.vertical(top: Radius.circular(18));
     final specular = YqTheme.glassSpecularHighlight(isDark);
     final surfaceFill = isDark
-        ? const Color(0xEB0D1524)
-        : const Color(0xF2FFFFFF);
+        ? const Color(0xF017181B)
+        : const Color(0xF5FCFBF9);
 
     final innerKey = widget.key == const Key('file_transfer_drawer')
         ? null
@@ -785,12 +785,14 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
                     width: 30,
                     height: 30,
                     decoration: BoxDecoration(
-                      gradient: YqTheme.uuAccentGradient,
+                      gradient: const LinearGradient(
+                        colors: [Color(0xFFF97316), Color(0xFFEA580C)],
+                      ),
                       borderRadius: BorderRadius.circular(8),
                       border: Border.all(
                         color: isDark
-                            ? const Color(0x6693C5FD)
-                            : const Color(0x332563EB),
+                            ? const Color(0x66FDBA74)
+                            : const Color(0x33EA580C),
                       ),
                     ),
                     child: const Icon(
@@ -859,7 +861,7 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
                         vertical: 2,
                       ),
                       decoration: BoxDecoration(
-                        color: YqTheme.primary,
+                        color: const Color(0xFFEA580C),
                         borderRadius: BorderRadius.circular(999),
                       ),
                       child: Text(
@@ -930,9 +932,7 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
                     FilledButton.icon(
                       key: const Key('headless_files_switch_desktop_btn'),
                       style: FilledButton.styleFrom(
-                        backgroundColor: isDark
-                            ? const Color(0xFF2F6FED)
-                            : YqTheme.primary,
+                        backgroundColor: const Color(0xFFEA580C),
                         foregroundColor: Colors.white,
                         padding: const EdgeInsets.symmetric(
                           horizontal: 11,
@@ -1017,8 +1017,8 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
                       size: 15,
                       color: isRemote
                           ? (isDark
-                                ? const Color(0xFF38BDF8)
-                                : const Color(0xFF0284C7))
+                                ? const Color(0xFFF97316)
+                                : const Color(0xFFEA580C))
                           : p.navActiveFg,
                     ),
                     const SizedBox(width: 6),
@@ -1184,16 +1184,19 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
                     width: 32,
                     height: 32,
                     decoration: BoxDecoration(
-                      gradient: YqTheme.uuAccentGradient,
+                      gradient: const LinearGradient(
+                        colors: [Color(0xFFF97316), Color(0xFFEA580C)],
+                      ),
                       borderRadius: BorderRadius.circular(9),
                       border: Border.all(
                         color: isDark
-                            ? const Color(0x6693C5FD)
-                            : const Color(0x332563EB),
+                            ? const Color(0x66FDBA74)
+                            : const Color(0x33EA580C),
                       ),
                       boxShadow: [
                         BoxShadow(
-                          color: YqTheme.primary.withAlpha(isDark ? 70 : 40),
+                          color: const Color(0xFFEA580C)
+                              .withAlpha(isDark ? 64 : 36),
                           blurRadius: 10,
                         ),
                       ],
@@ -1280,9 +1283,7 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
                       child: FilledButton.icon(
                         key: const Key('file_drawer_pick_upload_btn'),
                         style: FilledButton.styleFrom(
-                          backgroundColor: isDark
-                              ? const Color(0xFF2F6FED)
-                              : YqTheme.primary,
+                          backgroundColor: const Color(0xFFEA580C),
                           foregroundColor: Colors.white,
                           disabledBackgroundColor: p.cardSubtleBg,
                           disabledForegroundColor: p.textMuted,
@@ -1508,7 +1509,7 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
         ? _remoteFilterFocusNode
         : _localFilterFocusNode;
     final query = isRemote ? _remoteFilterQuery : _localFilterQuery;
-    final brand = isDark ? YqTheme.primaryDark : YqTheme.primary;
+    final brand = isDark ? const Color(0xFFF97316) : const Color(0xFFEA580C);
 
     return SizedBox(
       height: 31,
@@ -1577,7 +1578,7 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
   }
 
   Widget _buildMkdirBar(YqPalette p, bool isDark) {
-    final brand = isDark ? YqTheme.primaryDark : YqTheme.primary;
+    final brand = isDark ? const Color(0xFFF97316) : const Color(0xFFEA580C);
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
       child: Row(
@@ -1617,9 +1618,8 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
               minimumSize: Size.zero,
               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              backgroundColor: isDark
-                  ? const Color(0xFF2F6FED)
-                  : YqTheme.primary,
+              backgroundColor: const Color(0xFFEA580C),
+              foregroundColor: Colors.white,
             ),
             onPressed: _submitMkdir,
             child: const Text('创建', style: TextStyle(fontSize: 12)),
@@ -1670,7 +1670,9 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
               height: 26,
               child: CircularProgressIndicator(
                 strokeWidth: 2.6,
-                color: isDark ? YqTheme.primaryDark : YqTheme.primary,
+                color: isDark
+                    ? const Color(0xFFF97316)
+                    : const Color(0xFFEA580C),
               ),
             ),
             const SizedBox(height: 12),
@@ -2166,12 +2168,17 @@ class _SegmentTab extends StatelessWidget {
           duration: const Duration(milliseconds: 150),
           padding: const EdgeInsets.symmetric(vertical: 6),
           decoration: BoxDecoration(
-            gradient: selected ? YqTheme.uuAccentGradient : null,
+            gradient: selected
+                ? const LinearGradient(
+                    colors: [Color(0xFFF97316), Color(0xFFEA580C)],
+                  )
+                : null,
             borderRadius: BorderRadius.circular(8),
             boxShadow: selected
                 ? [
                     BoxShadow(
-                      color: YqTheme.primary.withAlpha(isDark ? 70 : 45),
+                      color: const Color(0xFFEA580C)
+                          .withAlpha(isDark ? 64 : 40),
                       blurRadius: 8,
                       offset: const Offset(0, 2),
                     ),
@@ -2402,19 +2409,21 @@ class _FileEntryTileState extends State<_FileEntryTile> {
                             key: Key('file_entry_transfer_${entry.name}'),
                             style: FilledButton.styleFrom(
                               backgroundColor: _hovered
-                                  ? (isDark
-                                        ? const Color(0xFF2F6FED)
-                                        : YqTheme.primary)
-                                  : p.navActiveBg,
+                                  ? const Color(0xFFEA580C)
+                                  : (isDark
+                                        ? const Color(0xFF2B190E)
+                                        : const Color(0xFFFFF3EB)),
                               foregroundColor: _hovered
                                   ? Colors.white
-                                  : p.navActiveFg,
+                                  : (isDark
+                                        ? const Color(0xFFFDBA74)
+                                        : const Color(0xFFC2410C)),
                               disabledBackgroundColor: p.cardSubtleBg,
                               disabledForegroundColor: p.textMuted,
                               side: BorderSide(
                                 color: _hovered
-                                    ? p.navActiveBorder
-                                    : p.navActiveBorder.withAlpha(110),
+                                    ? const Color(0xFFEA580C)
+                                    : const Color(0xFFEA580C).withAlpha(120),
                               ),
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 10,
@@ -2503,11 +2512,11 @@ class _TransferItemCard extends StatelessWidget {
       case YqTransferState.failed:
         return isDark ? const Color(0xFFF87171) : const Color(0xFFDC2626);
       case YqTransferState.transferring:
-        return isDark ? const Color(0xFF60A5FA) : const Color(0xFF2563EB);
+        return isDark ? const Color(0xFFF97316) : const Color(0xFFEA580C);
       case YqTransferState.paused:
         return isDark ? const Color(0xFFFBBF24) : const Color(0xFFD97706);
       case YqTransferState.waiting:
-        return isDark ? const Color(0xFF94A3B8) : const Color(0xFF64748B);
+        return isDark ? const Color(0xFFA1A1AA) : const Color(0xFF71717A);
     }
   }
 
@@ -2640,8 +2649,8 @@ class _TransferItemCard extends StatelessWidget {
                         Icons.refresh_rounded,
                         size: 15,
                         color: isDark
-                            ? const Color(0xFF38BDF8)
-                            : const Color(0xFF0284C7),
+                            ? const Color(0xFFF97316)
+                            : const Color(0xFFEA580C),
                       ),
                     ),
                   ),
