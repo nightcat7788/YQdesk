@@ -54,7 +54,9 @@ use yq_core::clipboard::read_clipboard_stream;
 #[cfg(windows)]
 use yq_core::input::run_input_with_gamepad;
 #[cfg(windows)]
-use yq_core::media::send::{SenderConfig, SenderHandle, SenderSnapshot, run_sender};
+use yq_core::media::refine::StaticRefineConfig;
+#[cfg(windows)]
+use yq_core::media::send::{SenderConfig, SenderHandle, SenderSnapshot, run_sender_with_refine};
 #[cfg(windows)]
 use yq_core::platform::{InputInjector, PlatformError};
 #[cfg(windows)]
@@ -1011,7 +1013,7 @@ async fn run_controlled_session_windows(
             init_w,
             init_h,
             init_bitrate_kbps,
-            120,
+            600,
             init_max_fps,
         )?;
         Ok::<_, PlatformError>((
@@ -1039,20 +1041,21 @@ async fn run_controlled_session_windows(
         }
     };
 
-    let sender_handle = match run_sender(
+    let sender_handle = match run_sender_with_refine(
         Arc::clone(&session),
         capture,
         BoxedEncoder(encoder),
         SenderConfig {
             codec: init_codec,
             bitrate_kbps: init_bitrate_kbps,
-            keyframe_interval: 120,
+            keyframe_interval: 0,
             max_fps: init_max_fps,
             adapt: init_adapt,
             rebuild_shrinks_frames: init_shrinks,
             intra_refresh: false,
             fec: yq_core::media::fec::FecConfig::default(),
         },
+        StaticRefineConfig::desktop_default(),
     ) {
         Ok(h) => h,
         Err(err) => {

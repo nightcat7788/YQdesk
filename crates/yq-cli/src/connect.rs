@@ -574,6 +574,7 @@ pub async fn run_doctor_command(ctx: &CliContext, json_out: bool) -> Result<i32,
         device_name: ctx.device_display_name(),
         platform: current_platform().to_owned(),
         lan_discovery_enabled: ctx.settings.lan_discovery,
+        direct_physical_nic: ctx.settings.direct_physical_nic,
         ..DoctorConfig::default()
     };
     let report = run_network_doctor(cfg).await;

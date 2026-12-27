@@ -168,9 +168,21 @@ pub fn invalidate_relay_cache() {
 
 /// Builds an [`EndpointConfig`] for `yq-ffi` with [`DEFAULT_FFI_CC`] (`Bbr3`).
 pub fn ffi_endpoint_config(relay: RelayOpt, accept: bool, secret_key: SecretKey) -> EndpointConfig {
+    ffi_endpoint_config_with_bind(relay, accept, secret_key, None)
+}
+
+/// Builds an [`EndpointConfig`] for `yq-ffi` with an optional physical IPv4
+/// bind address (used when `settings.direct_physical_nic` is enabled to bypass
+/// local proxy TUN default routes).
+pub fn ffi_endpoint_config_with_bind(
+    relay: RelayOpt,
+    accept: bool,
+    secret_key: SecretKey,
+    bind: Option<std::net::SocketAddr>,
+) -> EndpointConfig {
     EndpointConfig {
         relay,
-        bind: None,
+        bind,
         accept,
         secret_key: Some(secret_key),
         cc: DEFAULT_FFI_CC,
@@ -292,9 +304,20 @@ pub(crate) async fn build_controlled_endpoint(
         opt = global_relay_resolver().resolve_from_settings(data_dir, &settings, secret_key) => opt,
     };
 
+    let mut preferred_bind =
+        yq_core::net_iface::resolve_physical_bind_addr(settings.direct_physical_nic);
+    if let Some(addr) = preferred_bind {
+        tracing::info!(%addr, "被控端启用物理网卡穿透直连绑定");
+    }
+
     let mut step = 0usize;
     loop {
-        let cfg = ffi_endpoint_config(current.clone(), true, secret_key.clone());
+        let cfg = ffi_endpoint_config_with_bind(
+            current.clone(),
+            true,
+            secret_key.clone(),
+            preferred_bind,
+        );
         let built = tokio::select! {
             _ = shutdown_rx.changed() => return None,
             res = build_endpoint(&cfg) => res,
@@ -303,6 +326,14 @@ pub(crate) async fn build_controlled_endpoint(
             Ok(node) => {
                 let active_custom = custom_relay_url_of(&current);
                 return Some(Ok((node, active_custom)));
+            }
+            Err(TransportError::Bind(ref msg)) if preferred_bind.is_some() => {
+                tracing::warn!(
+                    bind = ?preferred_bind,
+                    error = %msg,
+                    "物理网卡直连绑定失败，自动回退默认 0.0.0.0:0 路由"
+                );
+                preferred_bind = None;
             }
             Err(err) => match next_fallback_relay(&current, &err) {
                 Some(next) => {
@@ -330,13 +361,31 @@ pub(crate) async fn build_controller_endpoint(
     secret_key: &SecretKey,
     needs_relay: bool,
 ) -> Result<NodeEndpoint, TransportError> {
+    let mut preferred_bind =
+        yq_core::net_iface::resolve_physical_bind_addr(settings.direct_physical_nic);
+    if let Some(addr) = preferred_bind {
+        tracing::info!(%addr, "主控端启用物理网卡穿透直连绑定");
+    }
+
     if !needs_relay {
-        return build_endpoint(&ffi_endpoint_config(
+        let cfg = ffi_endpoint_config_with_bind(
             RelayOpt::Disabled,
             false,
             secret_key.clone(),
-        ))
-        .await;
+            preferred_bind,
+        );
+        return match build_endpoint(&cfg).await {
+            Ok(node) => Ok(node),
+            Err(TransportError::Bind(_)) if preferred_bind.is_some() => {
+                build_endpoint(&ffi_endpoint_config(
+                    RelayOpt::Disabled,
+                    false,
+                    secret_key.clone(),
+                ))
+                .await
+            }
+            Err(err) => Err(err),
+        };
     }
 
     let mut current = global_relay_resolver()
@@ -345,9 +394,22 @@ pub(crate) async fn build_controller_endpoint(
 
     let mut step = 0usize;
     loop {
-        let cfg = ffi_endpoint_config(current.clone(), false, secret_key.clone());
+        let cfg = ffi_endpoint_config_with_bind(
+            current.clone(),
+            false,
+            secret_key.clone(),
+            preferred_bind,
+        );
         match build_endpoint(&cfg).await {
             Ok(node) => return Ok(node),
+            Err(TransportError::Bind(ref msg)) if preferred_bind.is_some() => {
+                tracing::warn!(
+                    bind = ?preferred_bind,
+                    error = %msg,
+                    "主控端物理网卡直连绑定失败，回退默认路由"
+                );
+                preferred_bind = None;
+            }
             Err(err) => match next_fallback_relay(&current, &err) {
                 Some(next) => {
                     tracing::warn!(

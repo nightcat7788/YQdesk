@@ -781,6 +781,7 @@ async fn run_controller_task(
     let mut term_state = ControllerTerminalState::default();
     let mut pending_wol_reply: Option<std::sync::mpsc::Sender<Result<String, String>>> = None;
     let mut clip_host = ControllerClipboardHost::new(Arc::clone(&ctx.state));
+    let mut p2p_upgrader = crate::p2p_upgrade::RelayP2pUpgrader::new();
     let mut pending_resume_transfers: Vec<crate::file_resume::TransferSource> = Vec::new();
     let health_target_keys: Vec<String> = match &resolved {
         ResolvedTarget::Directory { short_id, .. } => vec![short_id.clone()],
@@ -1559,6 +1560,7 @@ async fn run_controller_task(
                     let sig = signal_for(info.rtt_ms, info.lost_fraction).to_owned();
                     let elapsed = format_elapsed(t0, monotonic_ns());
                     let is_relay = matches!(info.path, PathKind::Relay);
+                    p2p_upgrader.on_path_sample(&node.endpoint, is_relay, monotonic_ns());
                     let rtt_ms = info
                         .rtt_ms
                         .filter(|v| v.is_finite() && *v >= 0.0)

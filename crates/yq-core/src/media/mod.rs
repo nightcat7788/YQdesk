@@ -8,6 +8,7 @@ pub mod freeze;
 pub mod pacer;
 pub mod recovery;
 pub mod recv;
+pub mod refine;
 pub mod send;
 pub mod slot;
 pub mod yuv444;

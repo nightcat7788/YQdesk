@@ -29,6 +29,7 @@ pub enum PlatformError {
 ///
 /// The platform crate stores its own texture type inside and gets it back
 /// with [`VideoTexture::downcast_ref`] right before presenting.
+#[derive(Clone)]
 pub struct VideoTexture(pub Arc<dyn Any + Send + Sync>);
 
 impl VideoTexture {
@@ -42,6 +43,7 @@ impl VideoTexture {
 }
 
 /// A frame fresh off the capture path, still living as a GPU texture.
+#[derive(Clone)]
 pub struct CapturedFrame {
     pub texture: VideoTexture,
     pub capture_ns: u64,

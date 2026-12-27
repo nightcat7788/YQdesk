@@ -74,6 +74,7 @@ use crate::media::control::{ControlConfig, ControlView, Controller, Report};
 use crate::media::fec::{FecCodec, FecConfig, FecMode, FecReport, RatioController};
 use crate::media::pacer::FramePacer;
 use crate::media::recovery::Recovery;
+use crate::media::refine::{StaticRefineConfig, StaticRefiner};
 use crate::media::slot::LatestSlot;
 use crate::platform::{Capture, CapturedFrame, CodedFrame, Encoder, PlatformError, ScaleTier};
 use crate::protocol::{
@@ -447,6 +448,24 @@ pub fn run_sender<C: Capture + 'static, E: Encoder + 'static>(
     encoder: E,
     cfg: SenderConfig,
 ) -> Result<SenderHandle, NoRuntime> {
+    run_sender_with_refine(
+        session,
+        capture,
+        encoder,
+        cfg,
+        StaticRefineConfig::disabled(),
+    )
+}
+
+/// Starts the sender pipeline with an explicit post-motion static text
+/// refinement policy ([`StaticRefineConfig`]).
+pub fn run_sender_with_refine<C: Capture + 'static, E: Encoder + 'static>(
+    session: Arc<ControlledSession>,
+    capture: C,
+    encoder: E,
+    cfg: SenderConfig,
+    refine_cfg: StaticRefineConfig,
+) -> Result<SenderHandle, NoRuntime> {
     if tokio::runtime::Handle::try_current().is_err() {
         return Err(NoRuntime);
     }
@@ -572,6 +591,7 @@ pub fn run_sender<C: Capture + 'static, E: Encoder + 'static>(
                     encoded,
                     pipeline,
                     cfg,
+                    refine_cfg,
                     stop_rx,
                 )
             })
@@ -810,17 +830,25 @@ fn encode_loop<E: Encoder>(
     encoded: Arc<LatestSlot<CodedFrame>>,
     pipeline: Arc<Pipeline>,
     cfg: SenderConfig,
+    refine_cfg: StaticRefineConfig,
     stop_rx: watch::Receiver<bool>,
 ) {
     let mut next_seq: u64 = 0;
     let mut consecutive: u32 = 0;
+    let mut refiner = StaticRefiner::new(refine_cfg);
     loop {
         if *stop_rx.borrow() {
             return;
         }
-        let Some(frame) = captured.take(POLL) else {
-            continue;
+        let poll_wait = refiner.next_poll_timeout(monotonic_ns(), POLL);
+        let (frame, is_refine) = match captured.take(poll_wait) {
+            Some(frame) => (frame, false),
+            None => match refiner.poll_refine(monotonic_ns()) {
+                Some(refine_frame) => (refine_frame, true),
+                None => continue,
+            },
         };
+        let refine_copy = (!is_refine && refiner.is_enabled()).then(|| frame.clone());
         let seq = next_seq;
         next_seq += 1;
         // The adaptation's requests are served first: a rebuild makes this
@@ -829,9 +857,12 @@ fn encode_loop<E: Encoder>(
         let capture_ns = frame.capture_ns;
         let display_id = frame.display.display_id;
         // 关键帧判定：序号 0、控制器强制（after_seq + 1）、或到达配置间隔；
-        // is_multiple_of(0) 恒为 false，所以间隔配 0 就是没有周期关键帧
+        // is_multiple_of(0) 恒为 false，所以间隔配 0 就是没有周期关键帧；
+        // 静止残差补画质帧不主动触发周期关键帧，避免静止画面关键帧脉冲闪烁。
         let forced_from = pipeline.force_key_from.load(Ordering::Relaxed);
-        let keyframe = seq == 0 || seq >= forced_from || seq.is_multiple_of(cfg.keyframe_interval);
+        let keyframe = seq == 0
+            || seq >= forced_from
+            || (!is_refine && seq.is_multiple_of(cfg.keyframe_interval));
         let started_ns = monotonic_ns();
         match encoder.encode(frame, keyframe) {
             Ok(bytes) => {
@@ -862,6 +893,12 @@ fn encode_loop<E: Encoder>(
                     pipeline.keyframes.fetch_add(1, Ordering::Relaxed);
                 }
                 let done_ns = bytes.encode_done_ns;
+                let encoded_len = bytes.data.len();
+                if is_refine {
+                    refiner.on_refine_encoded(encoded_len, done_ns);
+                } else if let Some(cached) = refine_copy {
+                    refiner.on_motion(cached, done_ns);
+                }
                 lock_shared(&pipeline.stage).push(StageSample {
                     at_ns: done_ns,
                     encode_us: done_ns.saturating_sub(started_ns) / 1_000,
@@ -884,6 +921,7 @@ fn encode_loop<E: Encoder>(
                 });
             }
             Err(err) => {
+                refiner.clear();
                 consecutive += 1;
                 warn!(error = %err, consecutive, "encode failed");
                 // 第 30 连败的那次错误就是最后一条错误，直接进 give_up

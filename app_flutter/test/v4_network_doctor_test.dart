@@ -437,4 +437,64 @@ void main() {
       },
     );
   }
+
+  testWidgets(
+    'Settings Network supports directPhysicalNic switch and Doctor 2.0 proxy/AI copy buttons',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final bridge = YqFfiBridge.mock(
+        initialState: const YqState(
+          deviceId: '310031137',
+          deviceName: 'YQ-NB',
+          serverUrl: 'https://desktop.homedns.net',
+          directPhysicalNic: false,
+        ),
+      );
+      addTearDown(bridge.dispose);
+
+      await tester.pumpWidget(YqDeskApp(bridge: bridge));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('nav_item_settings')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings_tab_network')));
+      await tester.pumpAndSettle();
+
+      final nicSwitch = find.byKey(
+        const Key('settings_direct_physical_nic_switch'),
+      );
+      expect(nicSwitch, findsOneWidget);
+      bridge.clearMockInputLogs();
+      await tester.ensureVisible(nicSwitch);
+      await tester.tap(nicSwitch);
+      await tester.pumpAndSettle();
+
+      expect(bridge.mockDispatchedCommands, [
+        {'op': 'set_direct_physical_nic', 'enabled': true},
+      ]);
+      expect(bridge.state.directPhysicalNic, isTrue);
+
+      final runBtn = find.byKey(const Key('network_doctor_run_btn'));
+      await tester.ensureVisible(runBtn);
+      await tester.tap(runBtn);
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const Key('network_doctor_item_proxy_tun')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const Key('network_doctor_copy_proxy_rules_btn')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const Key('network_doctor_copy_ai_prompt_btn')),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

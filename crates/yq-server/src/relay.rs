@@ -476,6 +476,7 @@ mod tests {
             platform: "windows".to_owned(),
             lan_discovery_enabled: true,
             lan_beacon_port: probe_port,
+            direct_physical_nic: false,
             overall_timeout: Duration::from_millis(3_300),
         })
         .await;
@@ -484,7 +485,7 @@ mod tests {
             "doctor took {:?}, exceeding 3.5s bound",
             started.elapsed()
         );
-        assert_eq!(report.items.len(), 5);
+        assert_eq!(report.items.len(), 6);
         let ids: Vec<&str> = report.items.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -493,7 +494,8 @@ mod tests {
                 "directory",
                 "relay_tcp",
                 "relay_udp",
-                "lan_beacon"
+                "lan_beacon",
+                "proxy_tun"
             ]
         );
         for id in ["directory", "relay_tcp", "relay_udp", "lan_beacon"] {

@@ -13,6 +13,7 @@ pub mod gamepad;
 pub mod gnb;
 pub mod input;
 pub mod media;
+pub mod net_iface;
 pub mod overlay;
 pub mod panel;
 pub mod pin;

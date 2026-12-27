@@ -670,6 +670,7 @@ impl Clipboard for WinClipboard {
     }
 
     fn set_text(&self, text: &str) -> Result<(), PlatformError> {
+        let _commit_guard = crate::input_guard::shared_clipboard_commit_barrier().begin_commit();
         let handle = alloc_text(text)?;
         let _open = match open_clipboard() {
             Ok(open) => open,
@@ -750,6 +751,7 @@ impl Clipboard for WinClipboard {
     }
 
     fn set_image(&self, image: &ClipboardImage) -> Result<(), PlatformError> {
+        let _commit_guard = crate::input_guard::shared_clipboard_commit_barrier().begin_commit();
         let (width, height, rgba) = decode_png_to_rgba(&image.png)?;
         let dib = rgba_to_dib_bytes(width, height, &rgba)?;
         let handle = alloc_bytes(&dib)?;
@@ -780,6 +782,7 @@ impl Clipboard for WinClipboard {
     }
 
     fn set_files(&self, paths: &[PathBuf]) -> Result<(), PlatformError> {
+        let _commit_guard = crate::input_guard::shared_clipboard_commit_barrier().begin_commit();
         let hdrop_handle = alloc_dropfiles(paths)?;
         let effect_bytes = DROPEFFECT_COPY.0.to_le_bytes();
         let effect_handle = match alloc_bytes(&effect_bytes) {

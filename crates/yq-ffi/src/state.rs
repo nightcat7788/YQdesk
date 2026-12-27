@@ -30,6 +30,7 @@ pub struct AppStateSnapshot {
     pub server_url: String,
     pub registration_code: String,
     pub lan_discovery: bool,
+    pub direct_physical_nic: bool,
     pub lan_scanning: bool,
     pub lan_devices: Vec<LanDeviceSnapshot>,
     pub discovery_status: String,
@@ -148,6 +149,14 @@ pub struct NetworkDoctorSnapshot {
     pub advice: String,
     pub checked_unix_ms: u64,
     pub items: Vec<DoctorItemSnapshot>,
+    #[serde(default)]
+    pub tun_detected: bool,
+    #[serde(default)]
+    pub tun_summary: String,
+    #[serde(default)]
+    pub proxy_rules_snippet: String,
+    #[serde(default)]
+    pub router_ai_prompt: String,
 }
 
 fn default_localhost() -> String {
@@ -788,6 +797,7 @@ impl Default for AppStateSnapshot {
             server_url: String::new(),
             registration_code: String::new(),
             lan_discovery: true,
+            direct_physical_nic: false,
             lan_scanning: false,
             lan_devices: Vec::new(),
             discovery_status: String::new(),

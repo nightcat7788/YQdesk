@@ -41,6 +41,7 @@ pub mod gpu;
 pub mod gpu_wait;
 #[cfg(windows)]
 pub mod input;
+pub mod input_guard;
 #[cfg(windows)]
 pub mod job_object;
 #[cfg(windows)]

@@ -598,6 +598,14 @@ pub fn save_lan_discovery(data_dir: &Path, enabled: bool) -> Result<(), Settings
     store.save(&loaded)
 }
 
+pub fn save_direct_physical_nic(data_dir: &Path, enabled: bool) -> Result<(), SettingsError> {
+    let _guard = lock_settings_rmw();
+    let store = SettingsStore::open(data_dir)?;
+    let mut loaded = store.load()?;
+    loaded.direct_physical_nic = enabled;
+    store.save(&loaded)
+}
+
 pub fn save_overlay_show(data_dir: &Path, show: bool) -> Result<(), SettingsError> {
     let _guard = lock_settings_rmw();
     let store = SettingsStore::open(data_dir)?;

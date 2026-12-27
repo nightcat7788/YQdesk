@@ -8968,6 +8968,7 @@ dependencies = [
  "flate2",
  "getrandom 0.2.17",
  "hmac",
+ "if-addrs",
  "iroh",
  "iroh-base",
  "mdns-sd",
@@ -8984,6 +8985,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
  "yq-core",
 ]
 

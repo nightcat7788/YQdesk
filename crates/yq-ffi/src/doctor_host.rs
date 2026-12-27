@@ -147,6 +147,7 @@ impl DoctorHost {
                 platform: current_platform().to_owned(),
                 lan_discovery_enabled: lan_discovery,
                 lan_beacon_port,
+                direct_physical_nic: disk_settings.direct_physical_nic,
                 overall_timeout: DOCTOR_MAX_DURATION,
             })
             .await;
@@ -180,6 +181,10 @@ pub(crate) fn report_to_snapshot(report: DoctorReport) -> NetworkDoctorSnapshot 
                 detail: item.detail,
             })
             .collect(),
+        tun_detected: report.tun_detected,
+        tun_summary: report.tun_summary,
+        proxy_rules_snippet: report.proxy_rules_snippet,
+        router_ai_prompt: report.router_ai_prompt,
     }
 }
 
@@ -207,6 +212,11 @@ mod tests {
                     latency_ms: 12,
                     detail: "1380B 无损".to_owned(),
                 }],
+                tun_detected: true,
+                tun_summary: "TUN/虚拟网卡：Mihomo".to_owned(),
+                proxy_rules_snippet: "rules:\n  - PROCESS-NAME,yqdesk_flutter.exe,DIRECT"
+                    .to_owned(),
+                router_ai_prompt: "请排查 IPv6".to_owned(),
             },
             ..AppStateSnapshot::default()
         };
@@ -216,6 +226,15 @@ mod tests {
         assert_eq!(doc["grade"], serde_json::json!("good"));
         assert_eq!(doc["summary"], serde_json::json!("全链路畅通"));
         assert_eq!(doc["advice"], serde_json::json!("保持当前配置"));
+        assert_eq!(doc["tunDetected"], serde_json::json!(true));
+        assert_eq!(doc["tunSummary"], serde_json::json!("TUN/虚拟网卡：Mihomo"));
+        assert!(
+            doc["proxyRulesSnippet"]
+                .as_str()
+                .unwrap()
+                .contains("yqdesk_flutter.exe")
+        );
+        assert_eq!(doc["routerAiPrompt"], serde_json::json!("请排查 IPv6"));
         assert_eq!(
             doc["checkedUnixMs"],
             serde_json::json!(1_766_688_000_123u64)
@@ -295,11 +314,14 @@ mod tests {
         let doc = state.snapshot().doctor;
         assert!(!doc.running);
         assert!(doc.checked_unix_ms > 0);
-        assert_eq!(doc.items.len(), 5);
+        assert_eq!(doc.items.len(), 6);
         for id in ["directory", "relay_tcp", "relay_udp", "lan_beacon"] {
             let it = doc.items.iter().find(|i| i.id == id).unwrap();
             assert_eq!(it.status, "ok", "unexpected status for {id}: {it:?}");
         }
+        assert!(doc.items.iter().any(|i| i.id == "proxy_tun"));
+        assert!(doc.proxy_rules_snippet.contains("yqdesk_flutter.exe"));
+        assert!(doc.router_ai_prompt.contains("YQdesk"));
         if doc.items[0].status == "ok" {
             assert_eq!(doc.grade, "good");
         }

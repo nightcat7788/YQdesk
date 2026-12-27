@@ -27,6 +27,7 @@ mod gamepad_host;
 mod gnb_dial;
 pub mod gnb_host;
 mod input_sink;
+mod p2p_upgrade;
 mod port_forward_host;
 mod presence_host;
 mod preset_host;

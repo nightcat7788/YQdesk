@@ -16,8 +16,8 @@ use crate::account_host::{AccountHost, sync_account_state_from_disk};
 use crate::auth_store::{
     FfiAuthState, SecuritySettings, default_data_dir, generate_fixed_password, generate_temp_code,
     list_trusted_devices, load_or_create_node_key, load_security, recent_device_snapshots,
-    save_alias, save_lan_discovery, save_network, save_overlay_show, save_security,
-    set_fixed_password, untrust,
+    save_alias, save_direct_physical_nic, save_lan_discovery, save_network, save_overlay_show,
+    save_security, set_fixed_password, untrust,
 };
 use crate::controlled_host::{
     ControlledBridge, ControlledHostOptions, PromptAnswer, spawn_controlled_host_full,
@@ -153,6 +153,7 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
         s.server_url = settings.server_url.clone();
         s.registration_code = settings.registration_code.clone();
         s.lan_discovery = settings.lan_discovery;
+        s.direct_physical_nic = settings.direct_physical_nic;
         s.machine_alias = settings.device_alias.clone();
         s.overlay_show = settings.overlay_show;
         s.security = SecuritySnapshot {
@@ -376,6 +377,10 @@ enum Command {
         registration_code: String,
     },
     SetLanDiscovery {
+        enabled: bool,
+    },
+    #[serde(alias = "setDirectPhysicalNic")]
+    SetDirectPhysicalNic {
         enabled: bool,
     },
     RefreshLan,
@@ -907,6 +912,26 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             }
             Err(err) => DispatchResponse::err(format!("保存局域网发现开关失败：{err}")).to_json(),
         },
+        Command::SetDirectPhysicalNic { enabled } => {
+            match save_direct_physical_nic(&rt.data_dir, enabled) {
+                Ok(()) => {
+                    rt.state.update(|s| {
+                        s.direct_physical_nic = enabled;
+                    });
+                    relay_resolver::invalidate_relay_cache();
+                    rt.controlled.reload_presence();
+                    let msg = if enabled {
+                        "已开启物理网卡穿透代理直连，新会话将优先绕过 TUN 虚拟路由"
+                    } else {
+                        "已关闭物理网卡穿透代理直连，恢复系统默认路由"
+                    };
+                    DispatchResponse::ok_msg(msg).to_json()
+                }
+                Err(err) => {
+                    DispatchResponse::err(format!("保存物理网卡直连设置失败：{err}")).to_json()
+                }
+            }
+        }
         Command::RefreshLan => {
             if rt.state.lock().lan_discovery {
                 rt.state.update(|s| s.lan_scanning = true);
@@ -1599,6 +1624,14 @@ mod tests {
         assert!(matches!(
             parse_command_json(r#"{"cmd":"network_doctor_run"}"#),
             Ok(Command::NetworkDoctorRun)
+        ));
+        assert!(matches!(
+            parse_command_json(r#"{"op":"set_direct_physical_nic","enabled":true}"#),
+            Ok(Command::SetDirectPhysicalNic { enabled: true })
+        ));
+        assert!(matches!(
+            parse_command_json(r#"{"op":"setDirectPhysicalNic","enabled":false}"#),
+            Ok(Command::SetDirectPhysicalNic { enabled: false })
         ));
         assert!(matches!(
             parse_command_json(r#"{"op":"ai_skill_install"}"#),

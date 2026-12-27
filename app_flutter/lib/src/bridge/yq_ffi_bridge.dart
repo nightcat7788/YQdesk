@@ -845,6 +845,9 @@ class YqFfiBridge extends ChangeNotifier {
   YqCommandResult setLanDiscovery(bool enabled) =>
       dispatch({'op': 'set_lan_discovery', 'enabled': enabled});
 
+  YqCommandResult setDirectPhysicalNic(bool enabled) =>
+      dispatch({'op': 'set_direct_physical_nic', 'enabled': enabled});
+
   YqCommandResult refreshLan() => dispatch({'op': 'refresh_lan'});
 
   YqCommandResult setOverlayShow(bool show) =>
@@ -1662,6 +1665,17 @@ class YqFfiBridge extends ChangeNotifier {
           footerStatus: '已连接目录服务器',
         );
         return const YqCommandResult(ok: true, message: '注册成功');
+
+      case 'set_direct_physical_nic':
+        final enabled = cmd['enabled'] == true;
+        _state = _state.copyWith(directPhysicalNic: enabled);
+        notifyListeners();
+        return YqCommandResult(
+          ok: true,
+          message: enabled
+              ? '已开启物理网卡穿透代理直连，新会话将优先绕过 TUN 虚拟路由'
+              : '已关闭物理网卡穿透代理直连，恢复系统默认路由',
+        );
 
       case 'set_lan_discovery':
         final enabled = cmd['enabled'] == true;
@@ -3501,7 +3515,22 @@ class YqFfiBridge extends ChangeNotifier {
                     ? 'UDP 48710 局域网广播与发现端口可用'
                     : '局域网自动发现当前已在设置中关闭',
               ),
+              YqDoctorItem(
+                id: 'proxy_tun',
+                label: '代理 / TUN 与直连穿透',
+                status: 'ok',
+                latencyMs: 0,
+                detail: _state.directPhysicalNic
+                    ? '已开启「物理网卡穿透直连」，P2P/局域网优先绕过代理 TUN'
+                    : '未检测到代理 TUN/Fake-IP 劫持，直连通道干净',
+              ),
             ],
+            tunDetected: false,
+            tunSummary: '',
+            proxyRulesSnippet:
+                '# YQdesk 直连分流规则 (Clash / Mihomo / Surge)\nrules:\n  - PROCESS-NAME,yqdesk_flutter.exe,DIRECT\n  - DOMAIN,$hostLabel,DIRECT',
+            routerAiPrompt:
+                '我正在使用基于 QUIC/iroh 的 YQdesk 远程桌面，服务器：$hostLabel，请帮我排查路由器 IPv6 / UPnP 与 Clash TUN 直连规则。',
           ),
         );
         return const YqCommandResult(ok: true, message: '网络诊断完成');

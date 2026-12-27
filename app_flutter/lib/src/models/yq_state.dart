@@ -895,6 +895,10 @@ class YqNetworkDoctorState {
     this.advice = '',
     this.checkedUnixMs = 0,
     this.items = const [],
+    this.tunDetected = false,
+    this.tunSummary = '',
+    this.proxyRulesSnippet = '',
+    this.routerAiPrompt = '',
   });
 
   final bool running;
@@ -905,6 +909,10 @@ class YqNetworkDoctorState {
   final String advice;
   final int checkedUnixMs;
   final List<YqDoctorItem> items;
+  final bool tunDetected;
+  final String tunSummary;
+  final String proxyRulesSnippet;
+  final String routerAiPrompt;
 
   bool get hasResult =>
       items.isNotEmpty ||
@@ -927,6 +935,10 @@ class YqNetworkDoctorState {
       items: List<YqDoctorItem>.unmodifiable(
         _asList(json['items']).map((e) => YqDoctorItem.fromJson(_asMap(e))),
       ),
+      tunDetected: _asBool(json['tunDetected']),
+      tunSummary: _asString(json['tunSummary']),
+      proxyRulesSnippet: _asString(json['proxyRulesSnippet']),
+      routerAiPrompt: _asString(json['routerAiPrompt']),
     );
   }
 
@@ -937,6 +949,10 @@ class YqNetworkDoctorState {
     'advice': advice,
     'checkedUnixMs': checkedUnixMs,
     'items': items.map((e) => e.toJson()).toList(growable: false),
+    'tunDetected': tunDetected,
+    'tunSummary': tunSummary,
+    'proxyRulesSnippet': proxyRulesSnippet,
+    'routerAiPrompt': routerAiPrompt,
   };
 
   YqNetworkDoctorState copyWith({
@@ -946,6 +962,10 @@ class YqNetworkDoctorState {
     String? advice,
     int? checkedUnixMs,
     List<YqDoctorItem>? items,
+    bool? tunDetected,
+    String? tunSummary,
+    String? proxyRulesSnippet,
+    String? routerAiPrompt,
   }) {
     return YqNetworkDoctorState(
       running: running ?? this.running,
@@ -954,6 +974,10 @@ class YqNetworkDoctorState {
       advice: advice ?? this.advice,
       checkedUnixMs: checkedUnixMs ?? this.checkedUnixMs,
       items: items ?? this.items,
+      tunDetected: tunDetected ?? this.tunDetected,
+      tunSummary: tunSummary ?? this.tunSummary,
+      proxyRulesSnippet: proxyRulesSnippet ?? this.proxyRulesSnippet,
+      routerAiPrompt: routerAiPrompt ?? this.routerAiPrompt,
     );
   }
 
@@ -966,7 +990,11 @@ class YqNetworkDoctorState {
         other.summary == summary &&
         other.advice == advice &&
         other.checkedUnixMs == checkedUnixMs &&
-        _listEquals(other.items, items);
+        _listEquals(other.items, items) &&
+        other.tunDetected == tunDetected &&
+        other.tunSummary == tunSummary &&
+        other.proxyRulesSnippet == proxyRulesSnippet &&
+        other.routerAiPrompt == routerAiPrompt;
   }
 
   @override
@@ -977,6 +1005,10 @@ class YqNetworkDoctorState {
     advice,
     checkedUnixMs,
     Object.hashAll(items),
+    tunDetected,
+    tunSummary,
+    proxyRulesSnippet,
+    routerAiPrompt,
   );
 }
 
@@ -3035,6 +3067,7 @@ class YqState {
     this.serverUrl = '',
     this.registrationCode = '',
     this.lanDiscovery = true,
+    this.directPhysicalNic = false,
     this.lanScanning = false,
     this.lanDevices = const [],
     this.discoveryStatus = '',
@@ -3076,6 +3109,7 @@ class YqState {
   final String serverUrl;
   final String registrationCode;
   final bool lanDiscovery;
+  final bool directPhysicalNic;
   final bool lanScanning;
   final List<YqLanDeviceItem> lanDevices;
   final String discoveryStatus;
@@ -3130,6 +3164,7 @@ class YqState {
       serverUrl: _asString(json['serverUrl']),
       registrationCode: _asString(json['registrationCode']),
       lanDiscovery: _asBool(json['lanDiscovery'], fallback: true),
+      directPhysicalNic: _asBool(json['directPhysicalNic']),
       lanScanning: _asBool(json['lanScanning']),
       lanDevices: _asList(json['lanDevices'])
           .map((e) => YqLanDeviceItem.fromJson(_asMap(e)))
@@ -3189,6 +3224,7 @@ class YqState {
     String? serverUrl,
     String? registrationCode,
     bool? lanDiscovery,
+    bool? directPhysicalNic,
     bool? lanScanning,
     List<YqLanDeviceItem>? lanDevices,
     String? discoveryStatus,
@@ -3231,6 +3267,7 @@ class YqState {
       serverUrl: serverUrl ?? this.serverUrl,
       registrationCode: registrationCode ?? this.registrationCode,
       lanDiscovery: lanDiscovery ?? this.lanDiscovery,
+      directPhysicalNic: directPhysicalNic ?? this.directPhysicalNic,
       lanScanning: lanScanning ?? this.lanScanning,
       lanDevices: lanDevices ?? this.lanDevices,
       discoveryStatus: discoveryStatus ?? this.discoveryStatus,

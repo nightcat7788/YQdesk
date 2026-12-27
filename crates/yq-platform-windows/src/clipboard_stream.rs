@@ -1200,6 +1200,7 @@ struct StaClipboardOps {
 }
 
 fn prod_ole_set(obj: &IDataObject) -> Result<(), String> {
+    let _commit_guard = crate::input_guard::shared_clipboard_commit_barrier().begin_commit();
     const ATTEMPTS: usize = 5;
     let mut last_err = None;
     for attempt in 1..=ATTEMPTS {

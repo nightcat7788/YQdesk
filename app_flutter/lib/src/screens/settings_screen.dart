@@ -1703,6 +1703,34 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 value: state.lanDiscovery,
                 onChanged: (v) => widget.bridge.setLanDiscovery(v),
               ),
+              Divider(height: 16, color: p.border),
+              SwitchListTile(
+                key: const Key('settings_direct_physical_nic_switch'),
+                contentPadding: EdgeInsets.zero,
+                title: Text(
+                  '物理网卡穿透代理直连',
+                  style: TextStyle(
+                    color: p.textPrimary,
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                subtitle: Text(
+                  state.directPhysicalNic
+                      ? '已开启：QUIC 优先绑定硬件物理网卡，绕过 Clash / Mihomo / Surge 的 TUN 虚拟路由直连 P2P'
+                      : '关闭中：遵循系统默认路由；若开启代理 TUN 后被迫走中继，可打开此开关',
+                  style: TextStyle(color: p.textSecondary, fontSize: 12.5),
+                ),
+                value: state.directPhysicalNic,
+                onChanged: (v) {
+                  final res = widget.bridge.setDirectPhysicalNic(v);
+                  if (res.message.isNotEmpty) {
+                    ScaffoldMessenger.of(context)
+                      ..hideCurrentSnackBar()
+                      ..showSnackBar(SnackBar(content: Text(res.message)));
+                  }
+                },
+              ),
             ],
           ),
         ),
@@ -2401,6 +2429,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       '自建中继 TCP',
                       '中继 UDP 1380B',
                       '局域网发现',
+                      '代理 / TUN 穿透',
                     ]
                         .map(
                           (chip) => Container(
@@ -2430,6 +2459,70 @@ class _SettingsScreenState extends State<SettingsScreen> {
             )
           else ...[
             _buildNetworkDoctorSummaryBanner(context, doctor),
+            if (doctor.proxyRulesSnippet.trim().isNotEmpty ||
+                doctor.routerAiPrompt.trim().isNotEmpty) ...[
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  if (doctor.proxyRulesSnippet.trim().isNotEmpty)
+                    OutlinedButton.icon(
+                      key: const Key('network_doctor_copy_proxy_rules_btn'),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: p.textPrimary,
+                        side: BorderSide(color: p.borderStrong),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 9,
+                        ),
+                      ),
+                      onPressed: () {
+                        Clipboard.setData(
+                          ClipboardData(text: doctor.proxyRulesSnippet),
+                        );
+                        ScaffoldMessenger.of(context)
+                          ..hideCurrentSnackBar()
+                          ..showSnackBar(
+                            const SnackBar(
+                              content: Text(
+                                '已复制 Clash / Mihomo / Surge 直连规则',
+                              ),
+                            ),
+                          );
+                      },
+                      icon: const Icon(Icons.alt_route_rounded, size: 16),
+                      label: const Text('复制代理直连规则'),
+                    ),
+                  if (doctor.routerAiPrompt.trim().isNotEmpty)
+                    OutlinedButton.icon(
+                      key: const Key('network_doctor_copy_ai_prompt_btn'),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: p.navActiveFg,
+                        side: BorderSide(color: p.navActiveBorder),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 9,
+                        ),
+                      ),
+                      onPressed: () {
+                        Clipboard.setData(
+                          ClipboardData(text: doctor.routerAiPrompt),
+                        );
+                        ScaffoldMessenger.of(context)
+                          ..hideCurrentSnackBar()
+                          ..showSnackBar(
+                            const SnackBar(
+                              content: Text('已复制网络排障 AI 提示词'),
+                            ),
+                          );
+                      },
+                      icon: const Icon(Icons.auto_awesome_rounded, size: 16),
+                      label: const Text('复制排障 AI 提示词'),
+                    ),
+                ],
+              ),
+            ],
             if (doctor.items.isNotEmpty) ...[
               const SizedBox(height: 12),
               for (var i = 0; i < doctor.items.length; i++) ...[
@@ -2574,6 +2667,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             'relay_tcp' => '自建中继 TCP 通道',
             'relay_udp' => '自建中继 UDP 快速通道',
             'lan_beacon' => '局域网发现 (UDP 48710)',
+            'proxy_tun' => '代理 / TUN 与直连穿透',
             _ => item.id,
           };
     final detailText = item.detail.trim();

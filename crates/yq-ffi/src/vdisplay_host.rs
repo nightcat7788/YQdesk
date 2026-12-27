@@ -28,7 +28,11 @@ use tokio::sync::watch;
 #[cfg(windows)]
 use yq_core::media::recv::ReceiverSnapshot;
 #[cfg(windows)]
-use yq_core::media::send::{AdaptMode, SenderConfig, SenderHandle, SenderSnapshot, run_sender};
+use yq_core::media::refine::StaticRefineConfig;
+#[cfg(windows)]
+use yq_core::media::send::{
+    AdaptMode, SenderConfig, SenderHandle, SenderSnapshot, run_sender_with_refine,
+};
 #[cfg(windows)]
 use yq_core::platform::{
     CapturedFrame, EncodedBytes, Encoder, EncoderCapabilities, PlatformError, ScaleTier,
@@ -834,25 +838,26 @@ pub(crate) async fn rebuild_sender_pipeline(
         let gpu = pick_render_gpu()?;
         let capture = Box::new(DxgiCapture::new(&gpu, display_id)?);
         let encoder =
-            controlled_encoder_for(&gpu, codec, width, height, bitrate_kbps, 120, max_fps)?;
+            controlled_encoder_for(&gpu, codec, width, height, bitrate_kbps, 600, max_fps)?;
         Ok::<_, PlatformError>((capture, encoder))
     })
     .await;
     match rebuilt {
-        Ok(Ok((capture, encoder))) => match run_sender(
+        Ok(Ok((capture, encoder))) => match run_sender_with_refine(
             Arc::clone(session),
             capture,
             BoxedEncoder(encoder),
             SenderConfig {
                 codec,
                 bitrate_kbps,
-                keyframe_interval: 120,
+                keyframe_interval: 0,
                 max_fps,
                 adapt,
                 rebuild_shrinks_frames,
                 intra_refresh: false,
                 fec: yq_core::media::fec::FecConfig::default(),
             },
+            StaticRefineConfig::desktop_default(),
         ) {
             Ok(new_sender) => Some(new_sender),
             Err(err) => {

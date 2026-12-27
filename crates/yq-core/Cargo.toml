@@ -43,6 +43,10 @@ reqwest.workspace = true
 mdns-sd.workspace = true
 reed-solomon-erasure.workspace = true
 flate2.workspace = true
+if-addrs = "0.15"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis"] }
 
 [dev-dependencies]
 tempfile.workspace = true

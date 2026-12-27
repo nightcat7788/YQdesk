@@ -234,6 +234,11 @@ pub struct SettingsFile {
     /// Per-device cached hardware health summary keyed by normalized device id (`<= 160` chars).
     #[serde(default)]
     pub device_health_cache: BTreeMap<String, String>,
+    /// Opt-in: bind QUIC sockets directly to a hardware-backed physical IPv4
+    /// interface to bypass local proxy TUN/VPN default routes (Clash / Mihomo /
+    /// Surge / Sing-box). Defaults to `false`.
+    #[serde(default)]
+    pub direct_physical_nic: bool,
 }
 
 impl Default for SettingsFile {
@@ -260,6 +265,7 @@ impl Default for SettingsFile {
             account_require_password: false,
             device_tags: BTreeMap::new(),
             device_health_cache: BTreeMap::new(),
+            direct_physical_nic: false,
         }
     }
 }
@@ -1158,6 +1164,7 @@ mod tests {
                 "123456789".to_string(),
                 "16核 · 内存 12/32 GB · 磁盘余 240 GB · 运行 2天".to_string(),
             )]),
+            direct_physical_nic: true,
         };
         settings.save(&file)?;
         assert_eq!(settings.load()?, file);

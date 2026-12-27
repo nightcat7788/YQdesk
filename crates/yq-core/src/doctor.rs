@@ -15,6 +15,10 @@ use tokio::net::{TcpStream, UdpSocket, lookup_host};
 
 use crate::directory::{Directory, DirectoryError, HttpDirectory};
 use crate::discovery::{BEACON_PORT, probe_targets};
+use crate::net_iface::{
+    LocalNetworkInventory, build_proxy_direct_rules, build_router_ai_prompt, classify_proxy_tun,
+    probe_local_network_inventory,
+};
 
 /// 8-byte request magic sent on the stateless relay UDP fast-channel probe.
 pub const UDP_PROBE_MAGIC: &[u8; 8] = b"YQUDP01\0";
@@ -55,6 +59,8 @@ pub struct DoctorConfig {
     pub lan_discovery_enabled: bool,
     /// Local UDP LAN beacon port (`48710` by default; overridable in unit tests).
     pub lan_beacon_port: u16,
+    /// Whether the user has enabled opt-in physical NIC TUN bypass.
+    pub direct_physical_nic: bool,
     /// Overall wall-clock cap (clamped to [`DOCTOR_MAX_DURATION`] so a run never exceeds 3.5 s).
     pub overall_timeout: Duration,
 }
@@ -70,6 +76,7 @@ impl Default for DoctorConfig {
             platform: std::env::consts::OS.to_owned(),
             lan_discovery_enabled: true,
             lan_beacon_port: BEACON_PORT,
+            direct_physical_nic: false,
             overall_timeout: DOCTOR_MAX_DURATION,
         }
     }
@@ -97,6 +104,18 @@ pub struct DoctorReport {
     pub advice: String,
     pub checked_unix_ms: u64,
     pub items: Vec<DoctorItem>,
+    /// Whether an active proxy/VPN TUN interface or Fake-IP route was detected.
+    #[serde(default)]
+    pub tun_detected: bool,
+    /// Plain-language summary of detected TUN / Fake-IP / proxy environment.
+    #[serde(default)]
+    pub tun_summary: String,
+    /// Copy-ready Clash / Mihomo / Surge `DIRECT` rules for this server.
+    #[serde(default)]
+    pub proxy_rules_snippet: String,
+    /// Copy-ready AI prompt for router IPv6/UPnP and proxy bypass setup.
+    #[serde(default)]
+    pub router_ai_prompt: String,
 }
 
 /// Encodes a stateless `YQUDP01\0` UDP probe datagram of `total_len` bytes
@@ -251,62 +270,85 @@ pub async fn run_network_doctor(cfg: DoctorConfig) -> DoctorReport {
     };
     let server_configured = !cfg.server_url.trim().is_empty();
 
-    let items = match tokio::time::timeout(cap, run_all_probes(&cfg)).await {
-        Ok(list) => list,
-        Err(_) => vec![
-            probe_dual_stack_sync(),
-            DoctorItem {
-                id: "directory".to_owned(),
-                label: "目录服务 (HTTPS)".to_owned(),
-                status: "error".to_owned(),
-                latency_ms: 0,
-                detail: "网络诊断总耗时超过 3.5 秒上限，请求已超时中止".to_owned(),
-            },
-            DoctorItem {
-                id: "relay_tcp".to_owned(),
-                label: "自建中继 (TCP)".to_owned(),
-                status: "error".to_owned(),
-                latency_ms: 0,
-                detail: "中继 TCP 握手探测超时".to_owned(),
-            },
-            DoctorItem {
-                id: "relay_udp".to_owned(),
-                label: "快速通道 (UDP 1380B)".to_owned(),
-                status: "error".to_owned(),
-                latency_ms: 0,
-                detail: "UDP 1380B 快速通道探针超时".to_owned(),
-            },
-            DoctorItem {
-                id: "lan_beacon".to_owned(),
-                label: "局域网发现 (UDP 48710)".to_owned(),
-                status: "warn".to_owned(),
-                latency_ms: 0,
-                detail: "诊断超时跳过局域网信标检测".to_owned(),
-            },
-        ],
+    let (items, inv) = match tokio::time::timeout(cap, run_all_probes(&cfg)).await {
+        Ok(res) => res,
+        Err(_) => {
+            let inv = LocalNetworkInventory::default();
+            let list = vec![
+                probe_dual_stack_sync(),
+                DoctorItem {
+                    id: "directory".to_owned(),
+                    label: "目录服务 (HTTPS)".to_owned(),
+                    status: "error".to_owned(),
+                    latency_ms: 0,
+                    detail: "网络诊断总耗时超过 3.5 秒上限，请求已超时中止".to_owned(),
+                },
+                DoctorItem {
+                    id: "relay_tcp".to_owned(),
+                    label: "自建中继 (TCP)".to_owned(),
+                    status: "error".to_owned(),
+                    latency_ms: 0,
+                    detail: "中继 TCP 握手探测超时".to_owned(),
+                },
+                DoctorItem {
+                    id: "relay_udp".to_owned(),
+                    label: "快速通道 (UDP 1380B)".to_owned(),
+                    status: "error".to_owned(),
+                    latency_ms: 0,
+                    detail: "UDP 1380B 快速通道探针超时".to_owned(),
+                },
+                DoctorItem {
+                    id: "lan_beacon".to_owned(),
+                    label: "局域网发现 (UDP 48710)".to_owned(),
+                    status: "warn".to_owned(),
+                    latency_ms: 0,
+                    detail: "诊断超时跳过局域网信标检测".to_owned(),
+                },
+                classify_proxy_tun(&inv, cfg.direct_physical_nic),
+            ];
+            (list, inv)
+        }
     };
 
     let (grade, summary, advice) = summarize_doctor_items(&items, server_configured);
+    let udp_ok = items
+        .iter()
+        .find(|i| i.id == "relay_udp")
+        .is_some_and(|i| i.status == "ok");
+    let proxy_rules_snippet = build_proxy_direct_rules(&cfg.server_url, None);
+    let router_ai_prompt = build_router_ai_prompt(&cfg.server_url, &inv, udp_ok, &grade);
     DoctorReport {
         grade,
         summary,
         advice,
         checked_unix_ms: unix_ms_now(),
         items,
+        tun_detected: inv.tun_detected(),
+        tun_summary: inv.tun_summary(),
+        proxy_rules_snippet,
+        router_ai_prompt,
     }
 }
 
-async fn run_all_probes(cfg: &DoctorConfig) -> Vec<DoctorItem> {
+async fn run_all_probes(cfg: &DoctorConfig) -> (Vec<DoctorItem>, LocalNetworkInventory) {
     let dual_fut = tokio::task::spawn_blocking(probe_dual_stack_sync);
+    let iface_fut = tokio::task::spawn_blocking(probe_local_network_inventory);
     let dir_fut = probe_directory(&cfg.server_url);
     let relay_fut = probe_relay_pair(cfg);
     let lan_fut = probe_lan_beacon(cfg.lan_beacon_port, cfg.lan_discovery_enabled);
 
-    let (dual_res, dir_item, (relay_tcp, relay_udp), lan_item) =
-        tokio::join!(dual_fut, dir_fut, relay_fut, lan_fut);
+    let (dual_res, iface_res, dir_item, (relay_tcp, relay_udp), lan_item) =
+        tokio::join!(dual_fut, iface_fut, dir_fut, relay_fut, lan_fut);
 
     let dual_item = dual_res.unwrap_or_else(|_| classify_dual_stack(None, None, false));
-    vec![dual_item, dir_item, relay_tcp, relay_udp, lan_item]
+    let inv = iface_res.unwrap_or_default();
+    let tun_item = classify_proxy_tun(&inv, cfg.direct_physical_nic);
+    (
+        vec![
+            dual_item, dir_item, relay_tcp, relay_udp, lan_item, tun_item,
+        ],
+        inv,
+    )
 }
 
 fn probe_dual_stack_sync() -> DoctorItem {
@@ -1002,7 +1044,11 @@ pub fn summarize_doctor_items(
     }
 
     if dir == "ok" && tcp == "ok" && udp == "ok" {
-        let advice = if lan != "ok" {
+        let tun_warn = find("proxy_tun").is_some_and(|i| i.status == "warn");
+        let advice = if tun_warn {
+            "自建中继与 UDP 1380B 畅通，但检测到代理 TUN 虚拟网卡：若直连被迫走中继，建议开启「物理网卡穿透直连」或一键复制代理 DIRECT 规则。"
+                .to_owned()
+        } else if lan != "ok" {
             "自建中继与 UDP 1380B 快速通道全部畅通；如需同网段零配置直连，建议开启局域网发现并放行 UDP 48710。"
                 .to_owned()
         } else {
@@ -1134,6 +1180,12 @@ mod tests {
         ];
         let (g3, _, _) = summarize_doctor_items(&dir_down, true);
         assert_eq!(g3, "poor");
+
+        let mut with_tun_warn = all_ok.clone();
+        with_tun_warn.push(mk("proxy_tun", "warn"));
+        let (g4, _, advice4) = summarize_doctor_items(&with_tun_warn, true);
+        assert_eq!(g4, "good");
+        assert!(advice4.contains("TUN"));
     }
 
     #[tokio::test]

@@ -529,12 +529,30 @@ fn plan(
             if let Some(unit) = pressed.unicode_down {
                 out.push((unicode_event(unit, true), Applied::UnicodeUp));
             }
-            out.extend(text.encode_utf16().flat_map(|unit| {
-                [
-                    (unicode_event(unit, false), Applied::UnicodeDown(unit)),
-                    (unicode_event(unit, true), Applied::UnicodeUp),
-                ]
-            }));
+            for seg in crate::input_guard::split_text_for_injection(text) {
+                match seg {
+                    crate::input_guard::TextSegment::Text(chunk) => {
+                        out.extend(chunk.encode_utf16().flat_map(|unit| {
+                            [
+                                (unicode_event(unit, false), Applied::UnicodeDown(unit)),
+                                (unicode_event(unit, true), Applied::UnicodeUp),
+                            ]
+                        }));
+                    }
+                    crate::input_guard::TextSegment::Newline => {
+                        // Emit a real Enter scancode pair instead of KEYEVENTF_UNICODE('\n')
+                        // so chat apps and Win32 editors never swallow multiline breaks.
+                        out.push((
+                            key_event(crate::input_guard::SCANCODE_ENTER, false, false),
+                            Applied::None,
+                        ));
+                        out.push((
+                            key_event(crate::input_guard::SCANCODE_ENTER, false, true),
+                            Applied::None,
+                        ));
+                    }
+                }
+            }
             out
         }
         // 开关本身不注入任何东西；注入器在 inject 里记下模式。
@@ -742,12 +760,37 @@ pub struct SendInputInjector {
     display: DisplayMap,
     /// Timestamp of the last routine input-desktop sync.
     last_desktop_sync: Option<Instant>,
+    /// Deterministic paste barrier waited on before injecting `Ctrl+V`.
+    clipboard_barrier: Arc<crate::input_guard::ClipboardCommitBarrier>,
+    /// Isolates forgotten host `Caps Lock` while typing on `Winlogon`.
+    lock_caps_guard: crate::input_guard::LockScreenCapsGuard,
 }
 
 impl Default for SendInputInjector {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Returns true when `event` presses `V` (`0x2F`) while Ctrl (`0x1D`) is held
+/// and Alt (`0x38`) is not held.
+fn is_ctrl_v_trigger(pressed: &Pressed, event: &InputKind) -> bool {
+    let InputKind::KeyDown {
+        scan: crate::input_guard::SCANCODE_V,
+        extended: false,
+    } = event
+    else {
+        return false;
+    };
+    let has_ctrl = pressed
+        .keys
+        .iter()
+        .any(|(scan, _)| *scan == crate::input_guard::SCANCODE_CTRL);
+    let has_alt = pressed
+        .keys
+        .iter()
+        .any(|(scan, _)| *scan == crate::input_guard::SCANCODE_ALT);
+    has_ctrl && !has_alt
 }
 
 /// Returns true when `event` presses Delete (`0x53`) while at least one Ctrl
@@ -767,6 +810,8 @@ impl SendInputInjector {
             pressed: Pressed::default(),
             display: DisplayMap::default(),
             last_desktop_sync: None,
+            clipboard_barrier: crate::input_guard::shared_clipboard_commit_barrier(),
+            lock_caps_guard: crate::input_guard::LockScreenCapsGuard::default(),
         }
     }
 
@@ -779,6 +824,8 @@ impl SendInputInjector {
             pressed: Pressed::default(),
             display,
             last_desktop_sync: None,
+            clipboard_barrier: crate::input_guard::shared_clipboard_commit_barrier(),
+            lock_caps_guard: crate::input_guard::LockScreenCapsGuard::default(),
         }
     }
 
@@ -840,13 +887,46 @@ impl InputInjector for SendInputInjector {
             let invoked = crate::desktop_switch::try_send_sas();
             tracing::debug!(invoked, "Ctrl+Alt+Del detected; attempted SendSAS(FALSE)");
         }
+        // Deterministic clipboard paste barrier: wait briefly for any in-flight
+        // incoming clipboard sync to commit to Win32 before injecting `Ctrl+V`.
+        if is_ctrl_v_trigger(&self.pressed, event) {
+            self.clipboard_barrier.await_ready(
+                crate::input_guard::CLIPBOARD_BARRIER_MAX_WAIT,
+                crate::input_guard::CLIPBOARD_BARRIER_SETTLE,
+            );
+        }
+        // Isolate forgotten host Caps Lock on Winlogon lock-screen password boxes.
+        let is_winlogon =
+            crate::desktop_switch::last_observed_desktop().eq_ignore_ascii_case("Winlogon");
+        let prepend_clear_caps = self.lock_caps_guard.should_clear_caps_lock(
+            is_winlogon,
+            event,
+            if is_winlogon {
+                crate::input_guard::is_caps_lock_toggled()
+            } else {
+                false
+            },
+        );
         // 相对模式下指针不落绝对坐标。
         if self.pressed.relative
             && let Some(planned) = plan_relative(event)
         {
             return self.apply(planned);
         }
-        let planned = plan(event, &self.pressed, self.display.current());
+        let mut planned = plan(event, &self.pressed, self.display.current());
+        if prepend_clear_caps {
+            let mut with_caps = Vec::with_capacity(planned.len() + 2);
+            with_caps.push((
+                key_event(crate::input_guard::SCANCODE_CAPS_LOCK, false, false),
+                Applied::None,
+            ));
+            with_caps.push((
+                key_event(crate::input_guard::SCANCODE_CAPS_LOCK, false, true),
+                Applied::None,
+            ));
+            with_caps.extend(planned);
+            planned = with_caps;
+        }
         self.apply(planned)
     }
 
@@ -1123,6 +1203,38 @@ mod tests {
         let held = sent(&InputKind::Text("中a".into()), &held0);
         assert!(held.keys.is_empty());
         assert!(plan(&InputKind::Text(String::new()), &held0).is_empty());
+
+        // Multiline text splits CRLF/LF into real Enter scancode pairs (`0x1C`)
+        // between Unicode chunks so editors/chat boxes preserve line breaks.
+        let ml = plan(&InputKind::Text("你好\r\n世界\n".into()), &held0);
+        assert_eq!(ml.len(), 12);
+        // "你" (0..2), "好" (2..4), Enter down/up (4..6)
+        let (enter_scan, enter_down_flags, _) = keyboard(&ml[4]);
+        let (enter_scan_up, enter_up_flags, _) = keyboard(&ml[5]);
+        assert_eq!(enter_scan, crate::input_guard::SCANCODE_ENTER);
+        assert_eq!(enter_scan_up, crate::input_guard::SCANCODE_ENTER);
+        assert!(enter_down_flags & KEYEVENTF_SCANCODE.0 != 0);
+        assert_eq!(enter_down_flags & KEYEVENTF_UNICODE.0, 0);
+        assert!(enter_up_flags & KEYEVENTF_KEYUP.0 != 0);
+
+        // Ctrl+V trigger detection matches LCtrl/RCtrl + V and ignores Ctrl+Alt+V.
+        let mut with_ctrl = Pressed::default();
+        with_ctrl.keys.push((0x1D, false));
+        assert!(is_ctrl_v_trigger(
+            &with_ctrl,
+            &InputKind::KeyDown {
+                scan: 0x2F,
+                extended: false
+            }
+        ));
+        with_ctrl.keys.push((0x38, false));
+        assert!(!is_ctrl_v_trigger(
+            &with_ctrl,
+            &InputKind::KeyDown {
+                scan: 0x2F,
+                extended: false
+            }
+        ));
     }
 
     /// A `Text` batch whose send stopped between the down and the up of a
