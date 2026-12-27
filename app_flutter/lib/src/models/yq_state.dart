@@ -1533,6 +1533,10 @@ class YqTransferItem {
     this.error = '',
     this.canCancel = false,
     this.canOpenFolder = false,
+    this.canPause = false,
+    this.canResume = false,
+    this.canRetry = false,
+    this.isFolder = false,
   });
 
   final String id;
@@ -1547,6 +1551,10 @@ class YqTransferItem {
   final String error;
   final bool canCancel;
   final bool canOpenFolder;
+  final bool canPause;
+  final bool canResume;
+  final bool canRetry;
+  final bool isFolder;
 
   bool get isActive =>
       state == YqTransferState.waiting ||
@@ -1603,8 +1611,37 @@ class YqTransferItem {
       error: _asString(json['error']),
       canCancel: _asBool(json['canCancel']),
       canOpenFolder: _asBool(json['canOpenFolder']),
+      canPause: _asBool(
+        json['canPause'],
+        fallback: state == YqTransferState.transferring,
+      ),
+      canResume: _asBool(
+        json['canResume'],
+        fallback: state == YqTransferState.paused,
+      ),
+      canRetry: _asBool(json['canRetry']),
+      isFolder: _asBool(json['isFolder']),
     );
   }
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'name': name,
+    'direction': direction.name,
+    'state': state.name,
+    'stateLabel': stateLabel,
+    'size': size,
+    'doneBytes': doneBytes,
+    'progress': progress,
+    'localPath': localPath,
+    'error': error,
+    'canCancel': canCancel,
+    'canOpenFolder': canOpenFolder,
+    'canPause': canPause,
+    'canResume': canResume,
+    'canRetry': canRetry,
+    'isFolder': isFolder,
+  };
 
   YqTransferItem copyWith({
     YqTransferState? state,
@@ -1614,6 +1651,10 @@ class YqTransferItem {
     String? error,
     bool? canCancel,
     bool? canOpenFolder,
+    bool? canPause,
+    bool? canResume,
+    bool? canRetry,
+    bool? isFolder,
   }) {
     return YqTransferItem(
       id: id,
@@ -1628,6 +1669,10 @@ class YqTransferItem {
       error: error ?? this.error,
       canCancel: canCancel ?? this.canCancel,
       canOpenFolder: canOpenFolder ?? this.canOpenFolder,
+      canPause: canPause ?? this.canPause,
+      canResume: canResume ?? this.canResume,
+      canRetry: canRetry ?? this.canRetry,
+      isFolder: isFolder ?? this.isFolder,
     );
   }
 
@@ -1646,7 +1691,11 @@ class YqTransferItem {
         other.localPath == localPath &&
         other.error == error &&
         other.canCancel == canCancel &&
-        other.canOpenFolder == canOpenFolder;
+        other.canOpenFolder == canOpenFolder &&
+        other.canPause == canPause &&
+        other.canResume == canResume &&
+        other.canRetry == canRetry &&
+        other.isFolder == isFolder;
   }
 
   @override
@@ -1663,6 +1712,10 @@ class YqTransferItem {
     error,
     canCancel,
     canOpenFolder,
+    canPause,
+    canResume,
+    canRetry,
+    isFolder,
   );
 }
 
@@ -2439,6 +2492,8 @@ class YqClipboardSyncState {
     this.transferredBytes = 0,
     this.message = '',
     this.primaryPath = '',
+    this.canPullResumable = false,
+    this.truncated = false,
   });
 
   /// `'idle' | 'confirm' | 'virtual_ready' | 'syncing' | 'ready' | 'error'`
@@ -2456,6 +2511,8 @@ class YqClipboardSyncState {
   final int transferredBytes;
   final String message;
   final String primaryPath;
+  final bool canPullResumable;
+  final bool truncated;
 
   bool get isVisible => phase != 'idle' || isVirtualReady;
   bool get isIdle => phase == 'idle';
@@ -2495,6 +2552,8 @@ class YqClipboardSyncState {
       transferredBytes: transferredBytes < 0 ? 0 : transferredBytes,
       message: _asString(json['message']),
       primaryPath: _asString(json['primaryPath']),
+      canPullResumable: _asBool(json['canPullResumable']),
+      truncated: _asBool(json['truncated']),
     );
   }
 
@@ -2509,6 +2568,8 @@ class YqClipboardSyncState {
     'transferredBytes': transferredBytes,
     'message': message,
     'primaryPath': primaryPath,
+    'canPullResumable': canPullResumable,
+    'truncated': truncated,
   };
 
   YqClipboardSyncState copyWith({
@@ -2522,6 +2583,8 @@ class YqClipboardSyncState {
     int? transferredBytes,
     String? message,
     String? primaryPath,
+    bool? canPullResumable,
+    bool? truncated,
   }) {
     return YqClipboardSyncState(
       phase: phase ?? this.phase,
@@ -2534,6 +2597,8 @@ class YqClipboardSyncState {
       transferredBytes: transferredBytes ?? this.transferredBytes,
       message: message ?? this.message,
       primaryPath: primaryPath ?? this.primaryPath,
+      canPullResumable: canPullResumable ?? this.canPullResumable,
+      truncated: truncated ?? this.truncated,
     );
   }
 
@@ -2550,7 +2615,9 @@ class YqClipboardSyncState {
         other.totalBytes == totalBytes &&
         other.transferredBytes == transferredBytes &&
         other.message == message &&
-        other.primaryPath == primaryPath;
+        other.primaryPath == primaryPath &&
+        other.canPullResumable == canPullResumable &&
+        other.truncated == truncated;
   }
 
   @override
@@ -2565,6 +2632,8 @@ class YqClipboardSyncState {
     transferredBytes,
     message,
     primaryPath,
+    canPullResumable,
+    truncated,
   );
 }
 
@@ -3535,4 +3604,18 @@ bool _listEquals<T>(List<T> a, List<T> b) {
     if (a[i] != b[i]) return false;
   }
   return true;
+}
+
+/// Formats byte counts cleanly from `B` up to `TB` (`>= 1024 GiB`).
+String formatYqBytes(int bytes) {
+  const int kKiB = 1024;
+  const int kMiB = 1024 * 1024;
+  const int kGiB = 1024 * 1024 * 1024;
+  const int kTiB = 1024 * 1024 * 1024 * 1024;
+  if (bytes <= 0) return '0 B';
+  if (bytes < kKiB) return '$bytes B';
+  if (bytes < kMiB) return '${(bytes / kKiB).toStringAsFixed(1)} KB';
+  if (bytes < kGiB) return '${(bytes / kMiB).toStringAsFixed(1)} MB';
+  if (bytes < kTiB) return '${(bytes / kGiB).toStringAsFixed(2)} GB';
+  return '${(bytes / kTiB).toStringAsFixed(2)} TB';
 }

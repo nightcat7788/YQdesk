@@ -43,7 +43,8 @@ app_flutter/
     ├── phase4_share_link_test.dart       # 15 分钟限时只读屏幕分享状态模型、AssistScreen 生成/复制/撤回交互、禁用/错误态及 360x800 窄屏零溢出测试
     ├── v4_network_doctor_test.dart       # 五维「网络诊断」状态模型、四态交互防连点、评级横幅/延迟徽章及 360x800 窄屏零溢出测试
     ├── v4_idataobject_vdd_test.dart      # virtual_ready 按需流式剪贴板胶囊状态流转、VDD busy 在线下载安装态及 360x800 窄屏零溢出测试
-    └── v4_ai_skill_settings_test.dart    # AI Agent 与命令行集成 7 字段状态模型、三目标 Skill 安装/审计摘要条及 360x800 窄屏零溢出测试
+    ├── v4_ai_skill_settings_test.dart    # AI Agent 与命令行集成 7 字段状态模型、三目标 Skill 安装/审计摘要条及 360x800 窄屏零溢出测试
+    └── ultra_large_resume_test.dart      # 1 TiB 超大文件 TB 格式化、传输队列暂停/继续/断点重试与目录徽标、智能双模剪贴板「断点续传拉取」胶囊及明暗 360x800/1280x800 零溢出测试
 ```
 
 ---
@@ -174,7 +175,7 @@ app_flutter/
 - **信用窗口流控、白名单防任意读与 Explorer 原生进度联动（`crates/yq-platform-windows/src/clipboard_stream.rs`, `crates/yq-ffi/src/clipboard_stream_host.rs`）**：
   - 仅当用户在资源管理器按下 `Ctrl+V` 时，才经 `VirtualStreamRequest` / `VirtualStreamCredit` / `VirtualStreamChunk`（单块 `<= 256 KiB`、单帧 `<= 1 MiB`、在途信用窗口 `<= 16` 块 `4 MiB` 防 OOM）实时拉取字节并驱动 Windows 原生复制进度框与取消按钮；发送端严格校验当前活跃 `batch_id` 白名单索引且打开前复验非重解析点，彻底阻断任意文件读取；
   - Explorer 取消粘贴（`IStream::Drop`）即时发送 `VirtualStreamCancel` 释放远端文件句柄，会话断开或 `15s` 超时时 `IStream::Read` 立即返回 `E_FAIL` 绝不卡死 `explorer.exe`；通过 `WeakVirtualCallbacks(Weak<VirtualClipboardHost>)` 斩断 COM 代理强引用环防止 STA 线程自 `join` 死锁，并将完成度计数收敛至 `non_empty_files`（`!is_dir && size > 0`）兼容 Explorer 对 `0 B` 空文件跳过 `GetData(CFSTR_FILECONTENTS)` 的原生行为；
-  - `StreamScreen` 顶部胶囊新增翡翠绿 `phase = "virtual_ready"` 就绪态（“远端文件已就绪 · 按 Ctrl+V 按需流式粘贴”，`primaryPath.isEmpty` 时隐藏无效“打开位置”按钮；拉流时切 `syncing` -> 完成后切 `ready`），对未宣告该特性的旧端/非 Windows 端及窗口拖拽 `mountClipboard` 保持预拉落盘链路 100% 兼容。
+  - `StreamScreen` 顶部胶囊新增翡翠绿 `phase = "virtual_ready"` 就绪态（“远端文件已就绪 · 按 Ctrl+V 按需流式粘贴”，`primaryPath.isEmpty` 时隐藏无效“打开位置”按钮；拉流时切 `syncing` -> 完成后切 `ready`）；当远端复制项 `> 2 GiB` 或条目超 `2,048` 项截断（`canPullResumable == true`）时，在 `virtual_ready` / `confirm` / `error` 态自动展示青翠胶囊按钮「断点续传拉取」（`Key('clipboard_sync_resumable_pull_btn')`，指令 `clipboard_pull_resumable`），并在传输队列卡片提供文件夹徽标与「暂停 / 继续 / 断点重试」（`file_pause` / `file_resume` / `file_retry`）操作及 `>= 1024 GiB` 的 `TB` 字节格式化展示。对未宣告该特性的旧端/非 Windows 端及窗口拖拽 `mountClipboard` 保持预拉落盘链路 100% 兼容。
 - **MttVDD `26.12.3` 离线优先 + SHA-256 校验自动下载安装（`crates/yq-platform-windows/src/vdd_installer.rs`）**：「设置 › 常规」点击「安装驱动」（`vdd_install`，`YqVddState.busy` 期间禁用安装与重检按钮并展示进度文案）时，按 `YQDESK_VDD_DIR` -> `<exe_dir>\drivers\vdd` -> `<data_dir>\drivers\vdd` 顺序优先检索离线 `.inf`；本地缺失时自动下载官方开源签名 `VirtualDrivers/Virtual-Display-Driver`（MttVDD）`26.12.3` 轻量驱动包（连接超时 `10s`、总超时 `45s`、体积上限 `<= 8 MiB`），严格校验平台固定 SHA-256 指纹（`x86_64`：`9238068c6288e05445381e7bfb111d71e1a554d44f5f9293d5156d181c83c066`；`aarch64`：`7cab01391c58219fd37d04d01114a1f9b55241c321b3b0b074ffbaa3868c2274`，不符立即删包报错阻断），在纯 Rust 内存中校验 CRC32 并拦截 Zip-Slip/`..`/保留设备名/重解析点/压缩炸弹（`<= 32` 条目、`<= 16 MiB`）安全解压至 `<data_dir>\drivers\vdd\`，随后调起 UAC `pnputil.exe` 静默安装并刷新驱动状态。
 
 ---

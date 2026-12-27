@@ -298,6 +298,9 @@ class YqFileTransferDrawer extends StatefulWidget {
     required this.onSendFiles,
     required this.onPullFiles,
     required this.onCancelTransfer,
+    this.onPauseTransfer,
+    this.onResumeTransfer,
+    this.onRetryTransfer,
     required this.onTextInputFocusChanged,
     this.onSwitchToDesktop,
     this.onRequestDisconnect,
@@ -316,6 +319,9 @@ class YqFileTransferDrawer extends StatefulWidget {
   final ValueChanged<List<String>> onSendFiles;
   final ValueChanged<List<String>> onPullFiles;
   final ValueChanged<String> onCancelTransfer;
+  final ValueChanged<String>? onPauseTransfer;
+  final ValueChanged<String>? onResumeTransfer;
+  final ValueChanged<String>? onRetryTransfer;
   final ValueChanged<bool> onTextInputFocusChanged;
   final VoidCallback? onSwitchToDesktop;
   final VoidCallback? onRequestDisconnect;
@@ -1919,6 +1925,15 @@ class _YqFileTransferDrawerState extends State<YqFileTransferDrawer> {
                         onCancel: () => widget.onCancelTransfer(item.id),
                         onOpenFolder: () =>
                             widget.onOpenLocation(item.localPath),
+                        onPause: widget.onPauseTransfer == null
+                            ? null
+                            : () => widget.onPauseTransfer!(item.id),
+                        onResume: widget.onResumeTransfer == null
+                            ? null
+                            : () => widget.onResumeTransfer!(item.id),
+                        onRetry: widget.onRetryTransfer == null
+                            ? null
+                            : () => widget.onRetryTransfer!(item.id),
                       );
                     },
                   ),
@@ -2469,11 +2484,17 @@ class _TransferItemCard extends StatelessWidget {
     required this.item,
     required this.onCancel,
     required this.onOpenFolder,
+    this.onPause,
+    this.onResume,
+    this.onRetry,
   });
 
   final YqTransferItem item;
   final VoidCallback onCancel;
   final VoidCallback onOpenFolder;
+  final VoidCallback? onPause;
+  final VoidCallback? onResume;
+  final VoidCallback? onRetry;
 
   Color _stateColor(bool isDark) {
     switch (item.state) {
@@ -2522,6 +2543,17 @@ class _TransferItemCard extends StatelessWidget {
                 size: 15,
                 color: badgeColor,
               ),
+              if (item.isFolder) ...[
+                const SizedBox(width: 4),
+                Icon(
+                  Icons.folder_rounded,
+                  key: Key('transfer_folder_icon_${item.id}'),
+                  size: 15,
+                  color: isDark
+                      ? const Color(0xFFFBBF24)
+                      : const Color(0xFFD97706),
+                ),
+              ],
               const SizedBox(width: 6),
               Expanded(
                 child: Text(
@@ -2552,8 +2584,71 @@ class _TransferItemCard extends StatelessWidget {
                   ),
                 ),
               ),
+              if (item.canPause) ...[
+                const SizedBox(width: 3),
+                Tooltip(
+                  message: '暂停传输',
+                  child: InkWell(
+                    key: Key('transfer_pause_${item.id}'),
+                    borderRadius: BorderRadius.circular(6),
+                    onTap: onPause,
+                    child: Padding(
+                      padding: const EdgeInsets.all(3),
+                      child: Icon(
+                        Icons.pause_rounded,
+                        size: 15,
+                        color: isDark
+                            ? const Color(0xFFFBBF24)
+                            : const Color(0xFFD97706),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+              if (item.canResume) ...[
+                const SizedBox(width: 3),
+                Tooltip(
+                  message: '继续续传',
+                  child: InkWell(
+                    key: Key('transfer_resume_${item.id}'),
+                    borderRadius: BorderRadius.circular(6),
+                    onTap: onResume,
+                    child: Padding(
+                      padding: const EdgeInsets.all(3),
+                      child: Icon(
+                        Icons.play_arrow_rounded,
+                        size: 15,
+                        color: isDark
+                            ? const Color(0xFF34D399)
+                            : const Color(0xFF059669),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+              if (item.canRetry) ...[
+                const SizedBox(width: 3),
+                Tooltip(
+                  message: '断点重试',
+                  child: InkWell(
+                    key: Key('transfer_retry_${item.id}'),
+                    borderRadius: BorderRadius.circular(6),
+                    onTap: onRetry,
+                    child: Padding(
+                      padding: const EdgeInsets.all(3),
+                      child: Icon(
+                        Icons.refresh_rounded,
+                        size: 15,
+                        color: isDark
+                            ? const Color(0xFF38BDF8)
+                            : const Color(0xFF0284C7),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
               if (item.canCancel) ...[
-                const SizedBox(width: 4),
+                const SizedBox(width: 3),
                 Tooltip(
                   message: '取消传输',
                   child: InkWell(
@@ -2571,7 +2666,7 @@ class _TransferItemCard extends StatelessWidget {
                 ),
               ],
               if (item.canOpenFolder) ...[
-                const SizedBox(width: 4),
+                const SizedBox(width: 3),
                 Tooltip(
                   message: '打开所在文件夹',
                   child: InkWell(
@@ -2653,14 +2748,7 @@ class _TransferItemCard extends StatelessWidget {
   }
 }
 
-String _formatBytes(int bytes) {
-  if (bytes < 1024) return '$bytes B';
-  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
-  if (bytes < 1024 * 1024 * 1024) {
-    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
-  }
-  return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
-}
+String _formatBytes(int bytes) => formatYqBytes(bytes);
 
 String _formatFileMeta(int size, int modifiedMs) {
   final sizeLabel = _formatBytes(size);

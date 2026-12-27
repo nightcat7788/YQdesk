@@ -1201,11 +1201,23 @@ class YqFfiBridge extends ChangeNotifier {
   YqCommandResult clipboardDismiss() =>
       dispatch({'op': 'clipboard_dismiss'});
 
+  YqCommandResult clipboardPullResumable() =>
+      dispatch({'op': 'clipboard_pull_resumable'});
+
   YqCommandResult filePull(List<String> paths) =>
       dispatch({'op': 'file_pull', 'paths': paths});
 
   YqCommandResult fileCancel(String id) =>
       dispatch({'op': 'file_cancel', 'id': id});
+
+  YqCommandResult filePause(String id) =>
+      dispatch({'op': 'file_pause', 'id': id});
+
+  YqCommandResult fileResume(String id) =>
+      dispatch({'op': 'file_resume', 'id': id});
+
+  YqCommandResult fileRetry(String id) =>
+      dispatch({'op': 'file_retry', 'id': id});
 
   YqCommandResult fileOpenLocation([String path = '']) =>
       dispatch({'op': 'file_open_location', 'path': path});
@@ -2546,6 +2558,7 @@ class YqFfiBridge extends ChangeNotifier {
                     localPath: p,
                     canCancel: false,
                     canOpenFolder: true,
+                    isFolder: true,
                   )
                 : YqTransferItem(
                     id: 'mock-send-${ft.transfers.length + i + 1}',
@@ -2558,6 +2571,7 @@ class YqFfiBridge extends ChangeNotifier {
                     progress: 0.5,
                     localPath: p,
                     canCancel: true,
+                    canPause: true,
                   ),
           );
         }
@@ -2624,6 +2638,7 @@ class YqFfiBridge extends ChangeNotifier {
                         : ft.receiveDir,
                     canCancel: false,
                     canOpenFolder: true,
+                    isFolder: true,
                   )
                 : YqTransferItem(
                     id: 'mock-recv-${ft.transfers.length + i + 1}',
@@ -2636,6 +2651,7 @@ class YqFfiBridge extends ChangeNotifier {
                     progress: 0.25,
                     localPath: ft.receiveDir,
                     canCancel: true,
+                    canPause: true,
                   ),
           );
         }
@@ -2657,10 +2673,108 @@ class YqFfiBridge extends ChangeNotifier {
                       stateLabel: '已取消',
                       error: '用户已取消传输',
                       canCancel: false,
+                      canPause: false,
+                      canResume: false,
+                      canRetry: true,
                     )
                   : t,
             )
             .toList(growable: false);
+        _state = _state.copyWith(
+          session: _state.session.copyWith(
+            fileTransfer: ft.copyWith(transfers: updated),
+          ),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'file_pause':
+        final id = (cmd['id'] ?? '').toString();
+        final ft = _state.session.fileTransfer;
+        var found = false;
+        final updated = ft.transfers
+            .map((t) {
+              if (t.id != id) return t;
+              found = true;
+              if (t.state != YqTransferState.transferring && !t.canPause) {
+                return t;
+              }
+              return t.copyWith(
+                state: YqTransferState.paused,
+                stateLabel: '已暂停',
+                canCancel: true,
+                canPause: false,
+                canResume: true,
+                canRetry: false,
+              );
+            })
+            .toList(growable: false);
+        if (!found) {
+          return const YqCommandResult(ok: false, message: '未找到传输任务');
+        }
+        _state = _state.copyWith(
+          session: _state.session.copyWith(
+            fileTransfer: ft.copyWith(transfers: updated),
+          ),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'file_resume':
+        final id = (cmd['id'] ?? '').toString();
+        final ft = _state.session.fileTransfer;
+        var found = false;
+        final updated = ft.transfers
+            .map((t) {
+              if (t.id != id) return t;
+              found = true;
+              if (t.state != YqTransferState.paused && !t.canResume) {
+                return t;
+              }
+              return t.copyWith(
+                state: YqTransferState.transferring,
+                stateLabel: '传输中',
+                error: '',
+                canCancel: true,
+                canPause: true,
+                canResume: false,
+                canRetry: false,
+              );
+            })
+            .toList(growable: false);
+        if (!found) {
+          return const YqCommandResult(ok: false, message: '未找到传输任务');
+        }
+        _state = _state.copyWith(
+          session: _state.session.copyWith(
+            fileTransfer: ft.copyWith(transfers: updated),
+          ),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'file_retry':
+        final id = (cmd['id'] ?? '').toString();
+        final ft = _state.session.fileTransfer;
+        var found = false;
+        final updated = ft.transfers
+            .map((t) {
+              if (t.id != id) return t;
+              found = true;
+              if (t.state != YqTransferState.failed && !t.canRetry) {
+                return t;
+              }
+              return t.copyWith(
+                state: YqTransferState.transferring,
+                stateLabel: '断点续传中',
+                error: '',
+                canCancel: true,
+                canPause: true,
+                canResume: false,
+                canRetry: false,
+              );
+            })
+            .toList(growable: false);
+        if (!found) {
+          return const YqCommandResult(ok: false, message: '未找到传输任务');
+        }
         _state = _state.copyWith(
           session: _state.session.copyWith(
             fileTransfer: ft.copyWith(transfers: updated),
@@ -2762,6 +2876,78 @@ class YqFfiBridge extends ChangeNotifier {
         _state = _state.copyWith(
           session: _state.session.copyWith(
             clipboardSync: const YqClipboardSyncState(),
+          ),
+        );
+        return const YqCommandResult(ok: true);
+
+      case 'clipboard_pull_resumable':
+        final clip = _state.session.clipboardSync;
+        if (!clip.canPullResumable && clip.isIdle) {
+          return const YqCommandResult(
+            ok: false,
+            message: '当前没有可断点续传的剪贴板批次',
+          );
+        }
+        final batchId = clip.batchId > 0 ? clip.batchId : 1;
+        final direction = clip.direction == 'none'
+            ? 'remote_to_local'
+            : clip.direction;
+        final kind = clip.kind == 'none' ? 'files' : clip.kind;
+        final count = clip.fileCount > 0 ? clip.fileCount : 1;
+        final total = clip.totalBytes > 0
+            ? clip.totalBytes
+            : 3 * 1024 * 1024 * 1024;
+        final done = clip.transferredBytes > 0
+            ? clip.transferredBytes
+            : total ~/ 10;
+        final progress = total > 0 ? (done / total).clamp(0.0, 1.0) : 0.1;
+        final ft = _state.session.fileTransfer;
+        final transferId = 'mock-clip-resumable-$batchId';
+        final itemName = clip.primaryPath.isNotEmpty
+            ? clip.primaryPath.split(RegExp(r'[\\/]')).last
+            : (clip.truncated
+                  ? 'clipboard-folder-$batchId'
+                  : 'clipboard-resumable-$batchId');
+        final resumableItem = YqTransferItem(
+          id: transferId,
+          name: itemName,
+          direction: YqTransferDirection.recv,
+          state: YqTransferState.transferring,
+          stateLabel: '断点续传中',
+          size: total,
+          doneBytes: done,
+          progress: progress,
+          localPath: clip.primaryPath.isNotEmpty
+              ? clip.primaryPath
+              : ft.receiveDir,
+          canCancel: true,
+          canPause: true,
+          canResume: false,
+          canRetry: false,
+          isFolder: clip.truncated || count > 1,
+        );
+        final existingIdx = ft.transfers.indexWhere((t) => t.id == transferId);
+        final nextTransfers = existingIdx >= 0
+            ? [
+                for (var i = 0; i < ft.transfers.length; i++)
+                  if (i == existingIdx) resumableItem else ft.transfers[i],
+              ]
+            : [resumableItem, ...ft.transfers];
+        _state = _state.copyWith(
+          session: _state.session.copyWith(
+            fileTransfer: ft.copyWith(transfers: nextTransfers),
+            clipboardSync: clip.copyWith(
+              phase: 'syncing',
+              direction: direction,
+              kind: kind,
+              batchId: batchId,
+              fileCount: count,
+              doneCount: clip.doneCount,
+              totalBytes: total,
+              transferredBytes: done,
+              message: '正在断点续传拉取 $count 项文件到本地剪贴板',
+              canPullResumable: false,
+            ),
           ),
         );
         return const YqCommandResult(ok: true);
