@@ -39,6 +39,10 @@ use yq_platform_windows::clipboard_stream::{
 };
 
 use crate::clipboard_host::format_byte_size;
+use crate::clipboard_resumable::{
+    CLIPBOARD_RESUMABLE_HINT_MIN_BYTES, MAX_RESUMABLE_SCAN_ENTRIES, ResumableClipboardHint,
+    large_virtual_hint_message, should_emit_resumable_hint_with_threshold, truncated_hint_message,
+};
 use crate::service_ipc::ServiceAgentContext;
 use crate::state::{AppState, ClipboardSyncSnapshot};
 
@@ -64,9 +68,12 @@ pub struct WhitelistedVirtualFile {
 pub struct ScannedVirtualBatch {
     pub entries: Vec<ClipboardVirtualEntry>,
     pub whitelist: Vec<Option<WhitelistedVirtualFile>>,
+    pub source_roots: Vec<PathBuf>,
     pub streamable_files: u32,
     pub non_empty_files: u32,
+    pub total_entries: u64,
     pub total_bytes: u64,
+    pub truncated: bool,
 }
 
 fn ensure_ancestors_not_reparse(path: &Path) -> Result<(), String> {
@@ -99,6 +106,12 @@ fn ensure_ancestors_not_reparse(path: &Path) -> Result<(), String> {
 /// Recursively flattens `paths` into at most `2,048` safe relative entries using
 /// iterative DFS and [`std::fs::symlink_metadata`] (never following symlinks or
 /// NTFS junctions), keeping the encoded wire offer strictly under `CLIPBOARD_MAX_LEN`.
+///
+/// When the entry count exceeds `CLIPBOARD_VIRTUAL_MAX_ENTRIES` (`2,048`) or
+/// `MAX_VIRTUAL_OFFER_WIRE_BUDGET`, sets `truncated = true` and continues a
+/// lightweight bounded stat walk (up to `250,000` entries) so `total_entries`,
+/// `total_bytes`, and `source_roots` remain accurate for `VirtualResumableHint`
+/// and `ControlMessage::ClipboardPullResumable`.
 pub fn scan_virtual_clipboard_offer(
     paths: &[PathBuf],
     service_ctx: Option<&ServiceAgentContext>,
@@ -109,19 +122,19 @@ pub fn scan_virtual_clipboard_offer(
 
     let mut entries = Vec::new();
     let mut whitelist = Vec::new();
+    let mut source_roots = Vec::new();
     let mut streamable_files = 0u32;
     let mut non_empty_files = 0u32;
+    let mut total_entries = 0u64;
     let mut total_bytes = 0u64;
     let mut wire_budget = 0usize;
+    let mut truncated = false;
     let mut seen_roots = Vec::new();
     let mut seen_top_names = HashSet::new();
 
     'roots: for root in paths {
         if root.as_os_str().is_empty() || seen_roots.contains(root) {
             continue;
-        }
-        if entries.len() >= CLIPBOARD_VIRTUAL_MAX_ENTRIES {
-            break;
         }
         if let Some(svc) = service_ctx {
             let raw = root.to_string_lossy();
@@ -145,54 +158,69 @@ pub fn scan_virtual_clipboard_offer(
             continue;
         }
         seen_roots.push(root.clone());
+        source_roots.push(root.clone());
+
+        if total_entries >= MAX_RESUMABLE_SCAN_ENTRIES {
+            truncated = true;
+            break 'roots;
+        }
 
         if root_md.is_file() {
-            let wide_len = top_name.encode_utf16().count();
-            let est_bytes = top_name.len() + 32;
-            if wide_len == 0 || wide_len > MAX_FILEDESCRIPTOR_PATH_UNITS {
-                continue;
-            }
-            if wire_budget + est_bytes > MAX_VIRTUAL_OFFER_WIRE_BUDGET {
-                break;
-            }
             let size = root_md.len();
-            wire_budget += est_bytes;
-            streamable_files += 1;
-            if size > 0 {
-                non_empty_files += 1;
-            }
+            total_entries += 1;
             total_bytes = total_bytes.saturating_add(size);
-            entries.push(ClipboardVirtualEntry {
-                rel_path: top_name,
-                size,
-                is_dir: false,
-            });
-            whitelist.push(Some(WhitelistedVirtualFile {
-                path: root.clone(),
-                size,
-            }));
+
+            if !truncated {
+                let wide_len = top_name.encode_utf16().count();
+                let est_bytes = top_name.len() + 32;
+                if entries.len() >= CLIPBOARD_VIRTUAL_MAX_ENTRIES
+                    || wire_budget + est_bytes > MAX_VIRTUAL_OFFER_WIRE_BUDGET
+                {
+                    truncated = true;
+                } else if wide_len > 0 && wide_len <= MAX_FILEDESCRIPTOR_PATH_UNITS {
+                    wire_budget += est_bytes;
+                    streamable_files += 1;
+                    if size > 0 {
+                        non_empty_files += 1;
+                    }
+                    entries.push(ClipboardVirtualEntry {
+                        rel_path: top_name,
+                        size,
+                        is_dir: false,
+                    });
+                    whitelist.push(Some(WhitelistedVirtualFile {
+                        path: root.clone(),
+                        size,
+                    }));
+                }
+            }
         } else if root_md.is_dir() {
             // Iterative pre-order DFS stack: `(fs_dir_path, wire_rel_prefix, depth)`.
             let mut stack = vec![(root.clone(), top_name, 0usize)];
             while let Some((dir_path, rel_prefix, depth)) = stack.pop() {
-                if entries.len() >= CLIPBOARD_VIRTUAL_MAX_ENTRIES {
+                if total_entries >= MAX_RESUMABLE_SCAN_ENTRIES {
+                    truncated = true;
                     break 'roots;
                 }
-                let wide_len = rel_prefix.encode_utf16().count();
-                let est_bytes = rel_prefix.len() + 32;
-                if wide_len == 0 || wide_len > MAX_FILEDESCRIPTOR_PATH_UNITS {
-                    continue;
+                total_entries += 1;
+
+                if !truncated {
+                    let wide_len = rel_prefix.encode_utf16().count();
+                    let est_bytes = rel_prefix.len() + 32;
+                    if entries.len() >= CLIPBOARD_VIRTUAL_MAX_ENTRIES
+                        || wire_budget + est_bytes > MAX_VIRTUAL_OFFER_WIRE_BUDGET
+                    {
+                        truncated = true;
+                    } else if wide_len > 0 && wide_len <= MAX_FILEDESCRIPTOR_PATH_UNITS {
+                        wire_budget += est_bytes;
+                        entries.push(ClipboardVirtualEntry {
+                            rel_path: rel_prefix.clone(),
+                            size: 0,
+                            is_dir: true,
+                        });
+                        whitelist.push(None);
+                    }
                 }
-                if wire_budget + est_bytes > MAX_VIRTUAL_OFFER_WIRE_BUDGET {
-                    break 'roots;
-                }
-                wire_budget += est_bytes;
-                entries.push(ClipboardVirtualEntry {
-                    rel_path: rel_prefix.clone(),
-                    size: 0,
-                    is_dir: true,
-                });
-                whitelist.push(None);
 
                 if depth >= MAX_SCAN_DEPTH {
                     continue;
@@ -202,11 +230,14 @@ pub fn scan_virtual_clipboard_offer(
                 };
                 let mut children: Vec<PathBuf> =
                     rd.filter_map(Result::ok).map(|e| e.path()).collect();
-                children.sort();
+                if !truncated {
+                    children.sort();
+                }
 
                 let mut subdirs_to_push = Vec::new();
                 for child in children {
-                    if entries.len() >= CLIPBOARD_VIRTUAL_MAX_ENTRIES {
+                    if total_entries >= MAX_RESUMABLE_SCAN_ENTRIES {
+                        truncated = true;
                         break 'roots;
                     }
                     if let Some(svc) = service_ctx {
@@ -232,28 +263,33 @@ pub fn scan_virtual_clipboard_offer(
                         continue;
                     }
                     let child_rel = format!("{rel_prefix}/{cname}");
-                    let c_wide_len = child_rel.encode_utf16().count();
-                    if c_wide_len == 0 || c_wide_len > MAX_FILEDESCRIPTOR_PATH_UNITS {
-                        continue;
-                    }
                     if cmd.is_file() {
-                        let f_est = child_rel.len() + 32;
-                        if wire_budget + f_est > MAX_VIRTUAL_OFFER_WIRE_BUDGET {
-                            break 'roots;
-                        }
                         let size = cmd.len();
-                        wire_budget += f_est;
-                        streamable_files += 1;
-                        if size > 0 {
-                            non_empty_files += 1;
-                        }
+                        total_entries += 1;
                         total_bytes = total_bytes.saturating_add(size);
-                        entries.push(ClipboardVirtualEntry {
-                            rel_path: child_rel,
-                            size,
-                            is_dir: false,
-                        });
-                        whitelist.push(Some(WhitelistedVirtualFile { path: child, size }));
+
+                        if !truncated {
+                            let c_wide_len = child_rel.encode_utf16().count();
+                            let f_est = child_rel.len() + 32;
+                            if entries.len() >= CLIPBOARD_VIRTUAL_MAX_ENTRIES
+                                || wire_budget + f_est > MAX_VIRTUAL_OFFER_WIRE_BUDGET
+                            {
+                                truncated = true;
+                            } else if c_wide_len > 0 && c_wide_len <= MAX_FILEDESCRIPTOR_PATH_UNITS
+                            {
+                                wire_budget += f_est;
+                                streamable_files += 1;
+                                if size > 0 {
+                                    non_empty_files += 1;
+                                }
+                                entries.push(ClipboardVirtualEntry {
+                                    rel_path: child_rel,
+                                    size,
+                                    is_dir: false,
+                                });
+                                whitelist.push(Some(WhitelistedVirtualFile { path: child, size }));
+                            }
+                        }
                     } else if cmd.is_dir() {
                         subdirs_to_push.push((child, child_rel, depth + 1));
                     }
@@ -269,9 +305,12 @@ pub fn scan_virtual_clipboard_offer(
     Ok(ScannedVirtualBatch {
         entries,
         whitelist,
+        source_roots,
         streamable_files,
         non_empty_files,
+        total_entries,
         total_bytes,
+        truncated,
     })
 }
 
@@ -462,6 +501,7 @@ struct OutboundStreamControl {
 struct OutboundBatch {
     batch_id: u64,
     whitelist: Arc<Vec<Option<WhitelistedVirtualFile>>>,
+    source_roots: Vec<PathBuf>,
     display_count: u32,
     non_empty_files: u32,
     total_bytes: u64,
@@ -566,6 +606,7 @@ impl VirtualStreamCallbacks for WeakVirtualCallbacks {
 #[derive(Default)]
 struct InboundState {
     active_offer: Option<InboundOfferState>,
+    resumable_hint: Option<ResumableClipboardHint>,
     streams: HashMap<u64, InboundStreamSlot>,
 }
 
@@ -589,6 +630,8 @@ pub struct VirtualClipboardHost {
     enabled_rx: watch::Receiver<bool>,
     mounter: Arc<dyn VirtualClipboardMounter>,
     chunk_timeout: Duration,
+    peer_ultra_fn: Mutex<Arc<dyn Fn() -> bool + Send + Sync>>,
+    resumable_hint_min_bytes: AtomicU64,
     scan_gen: AtomicU64,
     next_batch_id: AtomicU64,
     next_stream_id: AtomicU64,
@@ -652,6 +695,8 @@ impl VirtualClipboardHost {
             enabled_rx: enabled_rx.clone(),
             mounter,
             chunk_timeout,
+            peer_ultra_fn: Mutex::new(Arc::new(|| false)),
+            resumable_hint_min_bytes: AtomicU64::new(CLIPBOARD_RESUMABLE_HINT_MIN_BYTES),
             scan_gen: AtomicU64::new(0),
             next_batch_id: AtomicU64::new(1),
             next_stream_id: AtomicU64::new(1),
@@ -705,6 +750,12 @@ impl VirtualClipboardHost {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_resumable_hint_min_bytes_for_test(&self, bytes: u64) {
+        self.resumable_hint_min_bytes
+            .store(bytes, Ordering::Release);
+    }
+
     fn lock_out(&self) -> std::sync::MutexGuard<'_, OutboundState> {
         self.outbound.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -740,6 +791,38 @@ impl VirtualClipboardHost {
         }
     }
 
+    pub fn set_peer_ultra_fn(&self, check: Arc<dyn Fn() -> bool + Send + Sync>) {
+        *self
+            .peer_ultra_fn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = check;
+    }
+
+    fn peer_supports_ultra(&self) -> bool {
+        let f = Arc::clone(
+            &self
+                .peer_ultra_fn
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        f()
+    }
+
+    /// Returns the whitelisted root paths for the currently active outbound
+    /// `batch_id` (used when the peer sends `ControlMessage::ClipboardPullResumable`).
+    pub fn source_roots_for_batch(&self, batch_id: u64) -> Option<Vec<PathBuf>> {
+        let out = self.lock_out();
+        out.active_batch
+            .as_ref()
+            .filter(|b| b.batch_id == batch_id)
+            .map(|b| b.source_roots.clone())
+    }
+
+    /// Returns the currently active inbound resumable-pull hint, if any.
+    pub fn active_resumable_hint(&self) -> Option<ResumableClipboardHint> {
+        self.lock_in().resumable_hint.clone()
+    }
+
     /// Aborts all active inbound/outbound streams and revokes any mounted OLE
     /// `IDataObject` (called on disconnect, sync disable, or user cancel).
     pub fn abort_all_and_revoke(&self) {
@@ -754,6 +837,7 @@ impl VirtualClipboardHost {
         {
             let mut inb = self.lock_in();
             inb.active_offer = None;
+            inb.resumable_hint = None;
             for (_, slot) in inb.streams.drain() {
                 slot.queue.abort_disconnected();
             }
@@ -833,26 +917,41 @@ impl VirtualClipboardHost {
                     return;
                 }
             };
-            if scanned.entries.is_empty() {
+            if scanned.entries.is_empty() && scanned.source_roots.is_empty() {
                 return;
             }
 
+            let peer_ultra = host.peer_supports_ultra();
+            let min_bytes = host.resumable_hint_min_bytes.load(Ordering::Acquire);
+            let emit_hint = should_emit_resumable_hint_with_threshold(
+                peer_ultra,
+                scanned.total_bytes,
+                scanned.truncated,
+                min_bytes,
+            );
             let batch_id = host.next_batch_id.fetch_add(1, Ordering::Relaxed);
             let display_count = if scanned.streamable_files > 0 {
                 scanned.streamable_files
             } else {
                 scanned.entries.len() as u32
             };
-            let msg = ClipboardMessage::VirtualEntriesOffer {
-                batch_id,
-                entries: scanned.entries,
+
+            let send_entries_offer = !(scanned.truncated && peer_ultra);
+            let offer_msg = if send_entries_offer {
+                let msg = ClipboardMessage::VirtualEntriesOffer {
+                    batch_id,
+                    entries: scanned.entries,
+                };
+                let Ok(encoded) = encode_clipboard(&msg) else {
+                    return;
+                };
+                if encoded.len() > CLIPBOARD_MAX_LEN + 4 {
+                    return;
+                }
+                Some(msg)
+            } else {
+                None
             };
-            let Ok(encoded) = encode_clipboard(&msg) else {
-                return;
-            };
-            if encoded.len() > CLIPBOARD_MAX_LEN + 4 {
-                return;
-            }
 
             {
                 let mut out = host.lock_out();
@@ -862,6 +961,7 @@ impl VirtualClipboardHost {
                 out.active_batch = Some(OutboundBatch {
                     batch_id,
                     whitelist: Arc::new(scanned.whitelist),
+                    source_roots: scanned.source_roots,
                     display_count,
                     non_empty_files: scanned.non_empty_files,
                     total_bytes: scanned.total_bytes,
@@ -871,25 +971,56 @@ impl VirtualClipboardHost {
                 });
             }
 
-            if host.out_tx.send(msg).await.is_ok() {
+            let mut sent_ok = true;
+            if let Some(msg) = offer_msg {
+                sent_ok = host.out_tx.send(msg).await.is_ok();
+            }
+            if sent_ok && emit_hint {
+                let hint_msg = ClipboardMessage::VirtualResumableHint {
+                    batch_id,
+                    total_entries: scanned.total_entries,
+                    total_bytes: scanned.total_bytes,
+                    truncated: scanned.truncated,
+                };
+                sent_ok = host.out_tx.send(hint_msg).await.is_ok();
+            }
+
+            if sent_ok {
                 host.notify_controller_takeover();
-                host.update_controller_snapshot(virtual_snap(
+                let mut snap = virtual_snap(
                     "virtual_ready",
                     "local_to_remote",
                     batch_id,
-                    (0, display_count),
-                    (0, scanned.total_bytes),
-                    format!(
-                        "本机文件已就绪（{}），在远端按 Ctrl+V 即可按需流式粘贴",
-                        format_byte_size(scanned.total_bytes)
+                    (
+                        0,
+                        if scanned.truncated && peer_ultra {
+                            scanned.total_entries.min(u32::MAX as u64) as u32
+                        } else {
+                            display_count
+                        },
                     ),
-                ));
+                    (0, scanned.total_bytes),
+                    if scanned.truncated && peer_ultra {
+                        format!(
+                            "本机已复制超大目录（共 {} 项，{}），远端可断点续传拉取",
+                            scanned.total_entries,
+                            format_byte_size(scanned.total_bytes)
+                        )
+                    } else {
+                        format!(
+                            "本机文件已就绪（{}），在远端按 Ctrl+V 即可按需流式粘贴",
+                            format_byte_size(scanned.total_bytes)
+                        )
+                    },
+                );
+                snap.truncated = scanned.truncated && peer_ultra;
+                host.update_controller_snapshot(snap);
             }
         });
     }
 
-    /// Returns `true` when `msg` is one of the 6 `FEATURE_VIRTUAL_CLIPBOARD`
-    /// wire messages (handled directly by [`Self::handle_wire_message`]).
+    /// Returns `true` when `msg` is one of the `FEATURE_VIRTUAL_CLIPBOARD` /
+    /// `VirtualResumableHint` wire messages (handled directly by [`Self::handle_wire_message`]).
     pub fn is_virtual_message(msg: &ClipboardMessage) -> bool {
         matches!(
             msg,
@@ -899,6 +1030,7 @@ impl VirtualClipboardHost {
                 | ClipboardMessage::VirtualStreamChunk { .. }
                 | ClipboardMessage::VirtualStreamCancel { .. }
                 | ClipboardMessage::VirtualStreamError { .. }
+                | ClipboardMessage::VirtualResumableHint { .. }
         )
     }
 
@@ -937,10 +1069,18 @@ impl VirtualClipboardHost {
                     .fold(0u64, |acc, e| acc.saturating_add(e.size));
                 let entry_sizes = Arc::new(validated.iter().map(|e| e.size).collect());
 
-                {
+                let matching_hint = {
                     let mut inb = self.lock_in();
                     for (_, slot) in inb.streams.drain() {
                         slot.queue.abort_disconnected();
+                    }
+                    let hint = inb
+                        .resumable_hint
+                        .as_ref()
+                        .filter(|h| h.batch_id == batch_id)
+                        .cloned();
+                    if hint.is_none() {
+                        inb.resumable_hint = None;
                     }
                     inb.active_offer = Some(InboundOfferState {
                         batch_id,
@@ -953,7 +1093,8 @@ impl VirtualClipboardHost {
                         completed_any: HashSet::new(),
                         open_streams: 0,
                     });
-                }
+                    hint
+                };
 
                 let callbacks: Arc<dyn VirtualStreamCallbacks> =
                     Arc::new(WeakVirtualCallbacks(Arc::downgrade(self)));
@@ -971,17 +1112,37 @@ impl VirtualClipboardHost {
                 self.notify_controller_takeover();
                 match mount_res {
                     Ok(()) => {
-                        self.update_controller_snapshot(virtual_snap(
+                        let (can_pull, is_trunc, eff_total, msg) = match matching_hint {
+                            Some(h) => {
+                                let t = total_bytes.max(h.total_bytes);
+                                let m = if h.truncated {
+                                    truncated_hint_message(h.total_entries)
+                                } else {
+                                    large_virtual_hint_message(&format_byte_size(t))
+                                };
+                                (true, h.truncated, t, m)
+                            }
+                            None => (
+                                false,
+                                false,
+                                total_bytes,
+                                format!(
+                                    "按 Ctrl+V 即可按需流式粘贴（{}），零预占本地空间",
+                                    format_byte_size(total_bytes)
+                                ),
+                            ),
+                        };
+                        let mut snap = virtual_snap(
                             "virtual_ready",
                             "remote_to_local",
                             batch_id,
                             (0, display_count),
-                            (0, total_bytes),
-                            format!(
-                                "按 Ctrl+V 即可按需流式粘贴（{}），零预占本地空间",
-                                format_byte_size(total_bytes)
-                            ),
-                        ));
+                            (0, eff_total),
+                            msg,
+                        );
+                        snap.can_pull_resumable = can_pull;
+                        snap.truncated = is_trunc;
+                        self.update_controller_snapshot(snap);
                     }
                     Err(err) => {
                         self.lock_in().active_offer = None;
@@ -995,6 +1156,65 @@ impl VirtualClipboardHost {
                         ));
                     }
                 }
+            }
+
+            ClipboardMessage::VirtualResumableHint {
+                batch_id,
+                total_entries,
+                total_bytes,
+                truncated,
+            } => {
+                if !self.is_enabled() {
+                    return;
+                }
+                let hint = ResumableClipboardHint {
+                    batch_id,
+                    total_entries,
+                    total_bytes,
+                    truncated,
+                };
+                let (display_count, eff_total) = {
+                    let mut inb = self.lock_in();
+                    inb.resumable_hint = Some(hint);
+                    if truncated {
+                        inb.active_offer = None;
+                        for (_, slot) in inb.streams.drain() {
+                            slot.queue.abort_disconnected();
+                        }
+                        (total_entries.min(u32::MAX as u64) as u32, total_bytes)
+                    } else if let Some(offer) =
+                        inb.active_offer.as_ref().filter(|o| o.batch_id == batch_id)
+                    {
+                        (
+                            offer
+                                .display_count
+                                .max(total_entries.min(u32::MAX as u64) as u32),
+                            offer.total_bytes.max(total_bytes),
+                        )
+                    } else {
+                        (total_entries.min(u32::MAX as u64) as u32, total_bytes)
+                    }
+                };
+                if truncated {
+                    self.mounter.revoke_if_current();
+                }
+                self.notify_controller_takeover();
+                let msg = if truncated {
+                    truncated_hint_message(total_entries)
+                } else {
+                    large_virtual_hint_message(&format_byte_size(eff_total))
+                };
+                let mut snap = virtual_snap(
+                    "virtual_ready",
+                    "remote_to_local",
+                    batch_id,
+                    (0, display_count),
+                    (0, eff_total),
+                    msg,
+                );
+                snap.can_pull_resumable = true;
+                snap.truncated = truncated;
+                self.update_controller_snapshot(snap);
             }
 
             ClipboardMessage::VirtualStreamRequest {
@@ -1510,435 +1730,11 @@ fn virtual_snap(
         transferred_bytes,
         message,
         primary_path: String::new(),
+        can_pull_resumable: false,
+        truncated: false,
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::mem::offset_of;
-    use std::time::Instant;
-    use windows::Win32::Foundation::E_FAIL;
-    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
-    use windows::Win32::System::Com::{
-        DVASPECT_CONTENT, FORMATETC, IStream, TYMED_HGLOBAL, TYMED_ISTREAM,
-    };
-    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-    use windows::Win32::System::Ole::ReleaseStgMedium;
-    use windows::Win32::UI::Shell::{FILEDESCRIPTORW, FILEGROUPDESCRIPTORW};
-    use yq_platform_windows::clipboard_stream::{
-        VirtualClipboardDataObject, cf_file_contents, cf_file_descriptor_w,
-    };
-
-    #[derive(Clone)]
-    struct CapturedMount {
-        batch_id: u64,
-        entries: Arc<Vec<ValidatedVirtualEntry>>,
-        chunk_timeout: Duration,
-        callbacks: Arc<dyn VirtualStreamCallbacks>,
-    }
-
-    #[derive(Default)]
-    struct InMemoryTestMounter {
-        latest: Mutex<Option<CapturedMount>>,
-    }
-
-    impl InMemoryTestMounter {
-        fn instantiate_com(&self) -> Option<windows::Win32::System::Com::IDataObject> {
-            let m = self.latest.lock().unwrap().clone()?;
-            Some(VirtualClipboardDataObject::create_com_object(
-                m.batch_id,
-                m.entries,
-                m.chunk_timeout,
-                m.callbacks,
-            ))
-        }
-    }
-
-    impl VirtualClipboardMounter for InMemoryTestMounter {
-        fn mount_virtual(
-            &self,
-            batch_id: u64,
-            entries: Arc<Vec<ValidatedVirtualEntry>>,
-            chunk_timeout: Duration,
-            callbacks: Arc<dyn VirtualStreamCallbacks>,
-            _local_write_tx: Option<mpsc::Sender<ClipboardLocalWrite>>,
-        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> {
-            *self.latest.lock().unwrap() = Some(CapturedMount {
-                batch_id,
-                entries,
-                chunk_timeout,
-                callbacks,
-            });
-            Box::pin(async { Ok(()) })
-        }
-
-        fn revoke_if_current(&self) {
-            *self.latest.lock().unwrap() = None;
-        }
-    }
-
-    async fn wait_for_phase(state: &AppState, want: &str) -> ClipboardSyncSnapshot {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let snap = state.snapshot().session.clipboard_sync;
-            if snap.phase == want {
-                return snap;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for phase {want:?}, got {snap:?}"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn bidirectional_virtual_clipboard_streams_multichunk_tree_via_com_and_blocks_reparse_or_arbitrary_read()
-     {
-        let tmp = tempfile::tempdir().unwrap();
-        let src_root = tmp.path().join("SrcBundle");
-        std::fs::create_dir_all(src_root.join("sub")).unwrap();
-        // 0-byte empty file inside directory tree: Explorer reads FILEDESCRIPTORW and skips
-        // calling GetData(CFSTR_FILECONTENTS) for 0-byte files!
-        let empty_keep = src_root.join("sub").join(".gitkeep");
-        std::fs::write(&empty_keep, b"").unwrap();
-        // 600 KiB payload -> spans 3 chunks (`256 KiB + 256 KiB + 88 KiB`), testing credit flow!
-        let big_payload: Vec<u8> = (0..(600 * 1024))
-            .map(|i| ((i * 7 + 3) % 251) as u8)
-            .collect();
-        let big_file = src_root.join("sub").join("dataset.bin");
-        std::fs::write(&big_file, &big_payload).unwrap();
-        let small_file = tmp.path().join("note.txt");
-        std::fs::write(&small_file, b"zero-prestage-ok").unwrap();
-
-        // Also plant an NTFS directory junction inside `SrcBundle` pointing outside -> must be skipped!
-        let secret_outside = tmp.path().join("outside_secret");
-        std::fs::create_dir_all(&secret_outside).unwrap();
-        std::fs::write(secret_outside.join("secret.key"), b"TOP_SECRET").unwrap();
-        let junc = src_root.join("junction_escape");
-        assert!(
-            std::process::Command::new("cmd")
-                .args(["/C", "mklink", "/J"])
-                .arg(&junc)
-                .arg(&secret_outside)
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-
-        let state = Arc::new(AppState::default());
-        let (ctrl_en_tx, ctrl_en_rx) = watch::channel(true);
-        let (_rem_en_tx, rem_en_rx) = watch::channel(true);
-        let (c2r_tx, c2r_rx) = mpsc::channel(64);
-        let (r2c_tx, r2c_rx) = mpsc::channel(64);
-        let (ctrl_base_tx, _ctrl_base_rx) = mpsc::channel(16);
-        let (rem_base_tx, _rem_base_rx) = mpsc::channel(16);
-
-        let ctrl_mounter = Arc::new(InMemoryTestMounter::default());
-        let rem_mounter = Arc::new(InMemoryTestMounter::default());
-
-        let (mut ctrl_host, ctrl_pump) = VirtualClipboardHost::new_controller(
-            Arc::clone(&state),
-            c2r_tx,
-            None,
-            ctrl_en_rx,
-            ctrl_mounter.clone(),
-            None,
-        );
-        ctrl_host.set_chunk_timeout_for_test(Duration::from_millis(400));
-
-        let (rem_host, rem_pump) =
-            VirtualClipboardHost::new_controlled(None, r2c_tx, None, rem_en_rx, rem_mounter);
-
-        let r1 = tokio::spawn(route_incoming_clipboard(
-            r2c_rx,
-            ctrl_base_tx,
-            Arc::clone(&ctrl_host),
-        ));
-        let r2 = tokio::spawn(route_incoming_clipboard(
-            c2r_rx,
-            rem_base_tx.clone(),
-            Arc::clone(&rem_host),
-        ));
-
-        // 1. Controlled user copies `SrcBundle` + `note.txt` -> Controller immediately enters `virtual_ready`!
-        rem_host.on_local_files_copied(vec![src_root.clone(), small_file.clone()]);
-        let vready = wait_for_phase(&state, "virtual_ready").await;
-        assert_eq!(vready.direction, "remote_to_local");
-        assert_eq!(vready.primary_path, "");
-        assert_eq!(vready.file_count, 3);
-        assert_eq!(vready.total_bytes, (big_payload.len() + 16) as u64);
-
-        let data_obj = ctrl_mounter
-            .instantiate_com()
-            .expect("mounted COM IDataObject");
-
-        // 2. Inspect `CFSTR_FILEDESCRIPTORW`: must have `SrcBundle` (dir), `SrcBundle\sub` (dir),
-        //    `SrcBundle\sub\.gitkeep` (0 B file), `SrcBundle\sub\dataset.bin` (file), `note.txt` (file) — and NO `junction_escape`!
-        let fgd_fmt = FORMATETC {
-            cfFormat: cf_file_descriptor_w(),
-            ptd: core::ptr::null_mut(),
-            dwAspect: DVASPECT_CONTENT.0,
-            lindex: -1,
-            tymed: TYMED_HGLOBAL.0 as u32,
-        };
-        let mut fgd_med = unsafe { data_obj.GetData(&fgd_fmt) }.unwrap();
-        let mut desc_names = Vec::new();
-        unsafe {
-            let ptr = GlobalLock(fgd_med.u.hGlobal).cast::<u8>();
-            let count = u32::from_le_bytes(*ptr.cast::<[u8; 4]>()) as usize;
-            let fds = ptr
-                .add(offset_of!(FILEGROUPDESCRIPTORW, fgd))
-                .cast::<FILEDESCRIPTORW>();
-            for i in 0..count {
-                let fd = core::ptr::read_unaligned(fds.add(i));
-                let cname = fd.cFileName;
-                let end = cname.iter().position(|&u| u == 0).unwrap();
-                let s = String::from_utf16_lossy(&cname[..end]);
-                let is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
-                desc_names.push((s, is_dir));
-            }
-            let _ = GlobalUnlock(fgd_med.u.hGlobal);
-            ReleaseStgMedium(&mut fgd_med);
-        }
-        assert_eq!(
-            desc_names,
-            vec![
-                ("SrcBundle".into(), true),
-                (r"SrcBundle\sub".into(), true),
-                (r"SrcBundle\sub\.gitkeep".into(), false),
-                (r"SrcBundle\sub\dataset.bin".into(), false),
-                ("note.txt".into(), false),
-            ]
-        );
-
-        // 3. Simulate Explorer skipping `0 B` `.gitkeep` (`lindex = 2`) and ONLY streaming non-empty
-        //    `dataset.bin` (`lindex = 3`) and `note.txt` (`lindex = 4`) through COM `IStream::Read`!
-        let host_read_handle = tokio::task::spawn_blocking({
-            let data_obj_raw = windows_core::Interface::as_raw(&data_obj) as usize;
-            move || {
-                // Re-borrow on blocking worker for synchronous COM `IStream::Read` calls.
-                let borrowed: &windows::Win32::System::Com::IDataObject = unsafe {
-                    &*((&raw const data_obj_raw).cast::<windows::Win32::System::Com::IDataObject>())
-                };
-                let pull = |idx: i32| -> Result<Vec<u8>, windows_core::HRESULT> {
-                    let fmt = FORMATETC {
-                        cfFormat: cf_file_contents(),
-                        ptd: core::ptr::null_mut(),
-                        dwAspect: DVASPECT_CONTENT.0,
-                        lindex: idx,
-                        tymed: TYMED_ISTREAM.0 as u32,
-                    };
-                    let mut med = unsafe { borrowed.GetData(&fmt) }.map_err(|e| e.code())?;
-                    unsafe {
-                        let stream: &IStream = med.u.pstm.as_ref().unwrap();
-                        let mut acc = Vec::new();
-                        let mut buf = vec![0u8; 65_536];
-                        loop {
-                            let mut got = 0u32;
-                            let hr = stream.Read(
-                                buf.as_mut_ptr().cast(),
-                                buf.len() as u32,
-                                Some(&mut got),
-                            );
-                            if hr.is_err() {
-                                ReleaseStgMedium(&mut med);
-                                return Err(hr);
-                            }
-                            if got == 0 {
-                                break;
-                            }
-                            acc.extend_from_slice(&buf[..got as usize]);
-                        }
-                        ReleaseStgMedium(&mut med);
-                        Ok(acc)
-                    }
-                };
-                let b1 = pull(3)?;
-                let b2 = pull(4)?;
-                Ok::<_, windows_core::HRESULT>((b1, b2))
-            }
-        });
-        let (pulled_big, pulled_small) = host_read_handle.await.unwrap().unwrap();
-        assert_eq!(pulled_big, big_payload);
-        assert_eq!(pulled_small, b"zero-prestage-ok");
-
-        // Capsule MUST transition to `ready` with `(3, 3)` even though `.gitkeep` was skipped!
-        let done_snap = wait_for_phase(&state, "ready").await;
-        assert_eq!(done_snap.primary_path, "");
-        assert_eq!((done_snap.done_count, done_snap.file_count), (3, 3));
-        assert_eq!(done_snap.transferred_bytes, done_snap.total_bytes);
-
-        // Also verify opening & immediately dropping `0 B` `.gitkeep` (`lindex = 2`) without calling `Read`
-        // does NOT falsely flash `"已取消本次粘贴"`.
-        {
-            let fmt_zero = FORMATETC {
-                cfFormat: cf_file_contents(),
-                ptd: core::ptr::null_mut(),
-                dwAspect: DVASPECT_CONTENT.0,
-                lindex: 2,
-                tymed: TYMED_ISTREAM.0 as u32,
-            };
-            let mut med_zero = unsafe { data_obj.GetData(&fmt_zero) }.unwrap();
-            unsafe {
-                ReleaseStgMedium(&mut med_zero);
-            }
-            assert!(
-                !state
-                    .snapshot()
-                    .session
-                    .clipboard_sync
-                    .message
-                    .contains("已取消")
-            );
-        }
-
-        // 4. Red-team TOCTOU check: replace `note.txt` (`lindex = 4`) on sender disk with a symlink/reparse
-        //    after `VirtualEntriesOffer` was already issued -> next `IStream::Read` MUST fail with `E_FAIL`!
-        std::fs::remove_file(&small_file).unwrap();
-        assert!(
-            std::process::Command::new("cmd")
-                .args(["/C", "mklink", "/J"])
-                .arg(&small_file)
-                .arg(&secret_outside)
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-        let toctou_handle = tokio::task::spawn_blocking({
-            let data_obj_raw = windows_core::Interface::as_raw(&data_obj) as usize;
-            move || {
-                let borrowed: &windows::Win32::System::Com::IDataObject = unsafe {
-                    &*((&raw const data_obj_raw).cast::<windows::Win32::System::Com::IDataObject>())
-                };
-                let fmt = FORMATETC {
-                    cfFormat: cf_file_contents(),
-                    ptd: core::ptr::null_mut(),
-                    dwAspect: DVASPECT_CONTENT.0,
-                    lindex: 4,
-                    tymed: TYMED_ISTREAM.0 as u32,
-                };
-                let mut med = unsafe { borrowed.GetData(&fmt) }.unwrap();
-                unsafe {
-                    let stream: &IStream = med.u.pstm.as_ref().unwrap();
-                    let mut buf = [0u8; 32];
-                    let mut got = 0u32;
-                    let hr = stream.Read(buf.as_mut_ptr().cast(), 32, Some(&mut got));
-                    ReleaseStgMedium(&mut med);
-                    hr
-                }
-            }
-        });
-        let toctou_hr = toctou_handle.await.unwrap();
-        assert_eq!(toctou_hr, E_FAIL);
-
-        // Disabling sync revokes mounter cleanly.
-        let _ = ctrl_en_tx.send(false);
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(ctrl_mounter.instantiate_com().is_none());
-
-        drop(data_obj);
-        let _ = std::fs::remove_dir(&junc);
-        let _ = std::fs::remove_dir(&small_file);
-        ctrl_pump.abort();
-        rem_pump.abort();
-        r1.abort();
-        r2.abort();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn ole_clipboard_mounter_and_weak_callbacks_teardown_cleanly_under_500ms_without_cycle_or_self_join()
-     {
-        let start = Instant::now();
-        let state = Arc::new(AppState::default());
-        let (_en_tx, en_rx) = watch::channel(true);
-        let (out_tx, _out_rx) = mpsc::channel(16);
-
-        // 1. Test `OleClipboardMounter` backed by real `yq-ole-vclip` STA apartment (`OleInitialize` +
-        //    live STA `mounted: Some(IDataObject)` retention) & full drop teardown without self-join!
-        let ole_mounter = OleClipboardMounter::new_in_memory_sta();
-        let (host, pump) = VirtualClipboardHost::new_controller(
-            Arc::clone(&state),
-            out_tx,
-            None,
-            en_rx,
-            ole_mounter,
-            None,
-        );
-        let weak_host = Arc::downgrade(&host);
-
-        host.handle_wire_message(ClipboardMessage::VirtualEntriesOffer {
-            batch_id: 901,
-            entries: vec![ClipboardVirtualEntry {
-                rel_path: "sta_lifecycle.txt".into(),
-                size: 32,
-                is_dir: false,
-            }],
-        })
-        .await;
-        let snap_after = state.snapshot().session.clipboard_sync;
-        assert_eq!(
-            snap_after.phase, "virtual_ready",
-            "unexpected mount snapshot: {snap_after:?}"
-        );
-
-        // Also hold an external COM `IDataObject` constructed with `WeakVirtualCallbacks` across `host` drop
-        // (simulating `explorer.exe` / `cbdhsvc` holding a live COM proxy after session disconnect).
-        let validated = Arc::new(
-            validate_virtual_entries(&[ClipboardVirtualEntry {
-                rel_path: "sta_lifecycle.txt".into(),
-                size: 32,
-                is_dir: false,
-            }])
-            .unwrap(),
-        );
-        let lingering_com = VirtualClipboardDataObject::create_com_object(
-            901,
-            validated,
-            Duration::from_millis(50),
-            Arc::new(WeakVirtualCallbacks(Arc::downgrade(&host))),
-        );
-
-        // Simulate session teardown where `abort_all_and_revoke()` fires async revoke and drops `host`
-        // BEFORE `yq-ole-vclip` finishes processing or while `lingering_com` is still alive!
-        host.abort_all_and_revoke();
-        drop(host);
-        let _ = tokio::time::timeout(Duration::from_millis(450), pump)
-            .await
-            .expect(
-                "pump & OleVirtualClipboard teardown must finish within < 500ms without deadlock",
-            );
-
-        assert!(
-            weak_host.upgrade().is_none(),
-            "COM IDataObject must NOT keep VirtualClipboardHost alive via strong cycle"
-        );
-
-        // Accessing `CFSTR_FILECONTENTS` on the lingering COM object after session drop fails fast with `E_FAIL`.
-        let fmt = FORMATETC {
-            cfFormat: cf_file_contents(),
-            ptd: core::ptr::null_mut(),
-            dwAspect: DVASPECT_CONTENT.0,
-            lindex: 0,
-            tymed: TYMED_ISTREAM.0 as u32,
-        };
-        let err = match unsafe { lingering_com.GetData(&fmt) } {
-            Ok(mut med) => {
-                unsafe { ReleaseStgMedium(&mut med) };
-                panic!("expected GetData on dropped host to fail with E_FAIL");
-            }
-            Err(e) => e,
-        };
-        assert_eq!(err.code(), E_FAIL);
-        drop(lingering_com);
-
-        assert!(
-            start.elapsed() < Duration::from_millis(500),
-            "teardown took {:?}, expected < 500ms",
-            start.elapsed()
-        );
-    }
-}
+#[path = "clipboard_stream_host_tests.rs"]
+mod tests;

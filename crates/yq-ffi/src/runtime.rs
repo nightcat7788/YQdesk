@@ -564,6 +564,18 @@ enum Command {
     FileCancel {
         id: String,
     },
+    #[serde(alias = "filePause")]
+    FilePause {
+        id: String,
+    },
+    #[serde(alias = "fileResume")]
+    FileResume {
+        id: String,
+    },
+    #[serde(alias = "fileRetry")]
+    FileRetry {
+        id: String,
+    },
     FileOpenLocation {
         #[serde(default)]
         path: String,
@@ -574,6 +586,8 @@ enum Command {
     ClipboardCancelSync,
     #[serde(alias = "clipboardDismiss")]
     ClipboardDismiss,
+    #[serde(alias = "clipboardPullResumable")]
+    ClipboardPullResumable,
     // Windows unattended SYSTEM service management
     ServiceInstall,
     ServiceUninstall,
@@ -1280,6 +1294,20 @@ pub fn dispatch_json(cmd_str: &str) -> String {
                 Err(err) => DispatchResponse::err(err).to_json(),
             }
         }
+        Command::FilePause { id } => match rt.controller.dispatch_file(FileHostCmd::Pause { id }) {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::FileResume { id } => {
+            match rt.controller.dispatch_file(FileHostCmd::Resume { id }) {
+                Ok(()) => DispatchResponse::ok().to_json(),
+                Err(err) => DispatchResponse::err(err).to_json(),
+            }
+        }
+        Command::FileRetry { id } => match rt.controller.dispatch_file(FileHostCmd::Retry { id }) {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
         Command::FileOpenLocation { path } => match file_host::open_location(&path) {
             Ok(()) => DispatchResponse::ok().to_json(),
             Err(err) => DispatchResponse::err(err).to_json(),
@@ -1293,6 +1321,10 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             Err(err) => DispatchResponse::err(err).to_json(),
         },
         Command::ClipboardDismiss => match rt.controller.clipboard_dismiss() {
+            Ok(()) => DispatchResponse::ok().to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
+        Command::ClipboardPullResumable => match rt.controller.clipboard_pull_resumable() {
             Ok(()) => DispatchResponse::ok().to_json(),
             Err(err) => DispatchResponse::err(err).to_json(),
         },

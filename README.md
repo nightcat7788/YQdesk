@@ -33,7 +33,7 @@
 
 | 目录 / Crate | 版本 | 角色与职责 |
 | :--- | :--- | :--- |
-| `crates/yq-core` | `0.2.0` | 纯跨平台核心：Wire Protocol v2、QUIC 会话与只读权限白名单、RS-FEC、YUV 4:4:4、Opus 音频、多流文件与 `YQDIR01` 文件夹归档、TCP 端口转发、签名 UDP 信标、五维网络诊断、OpenGNB 配置协调与 AI Skill 生成器。 |
+| `crates/yq-core` | `0.2.0` | 纯跨平台核心：Wire Protocol v2、QUIC 会话与只读权限白名单、RS-FEC、YUV 4:4:4、Opus 音频、1 TiB 秒级开传分段续传与 25 万文件免临时盘目录树同步（兼容 `YQDIR01`）、TCP 端口转发、签名 UDP 信标、五维网络诊断、OpenGNB 配置协调与 AI Skill 生成器。 |
 | `crates/yq-platform-windows` | `0.2.0` | Windows 硬件与系统层：DXGI/WGC 抓屏、Media Foundation（H.264/HEVC/AV1）硬编硬解、D3D11 四槽共享纹理桥、WASAPI 音频与引用计数静音自愈、MttVDD 虚拟显示器自动安装与崩溃恢复、COM `IDataObject` 零拷贝流式剪贴板、`IUIAutomation` 控件树与后台操作、`WDA_EXCLUDEFROMCAPTURE` 安全隐私屏。 |
 | `crates/yq-ffi` | `0.2.0` | 五端共用 C-ABI 动态/静态库（`yq_ffi`）：托管主控/被控运行时、零 JSON 高频键鼠、文件与富剪贴板同步、AI Agent 宿主、OpenGNB 托管与确定性关停。 |
 | `crates/yq-service` | `0.2.0` | Windows `SYSTEM` 无人值守系统服务（`yq-service.exe`）：Session 0 守护、`Default ↔ Winlogon` 安全桌面跟随（穿透 UAC 与锁屏）、`%ProgramFiles%\YQdesk` 受保护二进制托管、NTFS Owner/SDDL 加固、Job Object 子进程防孤儿回收与心跳失活无感回退。 |
@@ -57,9 +57,9 @@
 - **超低延迟音视频、YUV 4:4:4、144Hz 与 MttVDD 虚拟屏**：
   - 全链路 D3D11/DXGI 共享显存零拷贝四槽纹理池（`FlutterSurfacePool`）、单帧独立 QUIC 流（迟到即弃不积压）、RS-FEC 抗丢包、**流畅 / 高清 / 原画**热切、**YUV 4:4:4（YCoCg-R 脏块无损文字模式）**与 **60 / 120 / 144Hz** 刷新率切换。
   - 内置 **MttVDD（Virtual Display Driver）自动检测与 SHA-256 校验安全安装**，支持无屏主机自动挂载虚拟屏、**匹配主控分辨率（`MatchClient`）**与**扩展副屏（`ExtendSecond`）**，并在落盘恢复点保护下 100% 崩溃自愈。
-- **COM `IDataObject` 流式剪贴板与双向多流文件传输**：
-  - Windows 主控/被控之间直接 `Ctrl+C` / `Ctrl+V` 复制粘贴文本、PNG 截图以及文件/文件夹：接收端通过 STA COM `IDataObject` + `IStream` 按需流式拉取（零前置等待、自带私有回声隔离标记与重解析点拦截）。
-  - 支持资源管理器拖入画面一键发送与侧滑双目录文件管理器：4 流低优先级并发传输、SHA-256 完整性校验、断点续传与 `YQDIR01` 递归文件夹安全打包/解包。
+- **COM `IDataObject` 智能双模剪贴板与 1 TiB / 25 万文件免临时盘断点续传**：
+  - Windows 主控/被控之间直接 `Ctrl+C` / `Ctrl+V` 复制粘贴文本、PNG 截图以及文件/文件夹：常规批量走 STA COM `IDataObject` + `IStream` 零预占按需流式拉取（自带私有回声隔离标记与重解析点拦截）；当复制内容超过 `2 GiB` 或目录超出 `2,048` 项单包上限时，智能展示「断点续传拉取」一键转入 `FileEngine` 续传并自动挂载本地 `CF_HDROP`。
+  - 支持资源管理器拖入画面一键发送、侧滑双目录文件管理器与 `yq-cli cp`：**单文件上限 1 TiB**（`>= 64 MiB` 采用 O(1) 采样指纹秒级开传 + `16 MiB` 分段 SHA-256 流式校验 + `.part.yq` 断点续传）、**超大文件夹免临时盘目录树同步**（最高 250,000 条目、原位跳过已完好子文件、小文件合并流）、**双向暂停 / 继续 / 失败重试**以及网络闪断重连自动续传（100% 向后兼容旧版 `YQDIR01` 对端）。
 - **液态玻璃 UI、游戏鼠标与移动触控双擎**：
   - 全新液态玻璃（Liquid Glass）视觉语言，支持浅色/深色主题、设备墙网格/列表视图、磁吸贴边悬浮球控制中心、FPS 相对鼠标（`WM_INPUT` 原始位移 + 安全弹窗/最小化自动解锁）及 XInput 手柄透传、云键位预设与宏录制。
   - 移动端/平板内置虚拟触控板与 `1x–4x` 双指捏合直点双模式、锁态修饰键条与 `Windows ↔ macOS (Ctrl ↔ Cmd)` 键位互换。

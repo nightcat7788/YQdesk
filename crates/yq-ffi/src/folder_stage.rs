@@ -32,7 +32,8 @@ use yq_core::protocol::{
 use crate::service_ipc::{ServiceAgentContext, ensure_not_reparse_point};
 #[cfg(windows)]
 use yq_core::protocol::{
-    FEATURE_FOLDER_TRANSFER, FEATURE_RICH_CLIPBOARD, FEATURE_VIRTUAL_CLIPBOARD,
+    FEATURE_FOLDER_TRANSFER, FEATURE_RICH_CLIPBOARD, FEATURE_ULTRA_FILE_TRANSFER,
+    FEATURE_VIRTUAL_CLIPBOARD,
 };
 #[cfg(windows)]
 use yq_core::transport::controlled::ControlledSession;
@@ -422,11 +423,14 @@ impl Clipboard for ServiceGatedClipboard {
     }
 }
 
+type ResumableRootsLookup = Arc<dyn Fn(u64) -> Option<Vec<PathBuf>> + Send + Sync>;
+
 pub struct ControlledClipboardStageCoordinator {
     transport: Arc<dyn FileTransport>,
     local_write_tx: mpsc::Sender<ClipboardLocalWrite>,
     service_ctx: Option<ServiceAgentContext>,
     tracker: Mutex<ControlledStageTracker>,
+    roots_lookup: Mutex<Option<ResumableRootsLookup>>,
 }
 
 impl ControlledClipboardStageCoordinator {
@@ -448,7 +452,36 @@ impl ControlledClipboardStageCoordinator {
             local_write_tx,
             service_ctx,
             tracker: Mutex::new(ControlledStageTracker::new()),
+            roots_lookup: Mutex::new(None),
         })
+    }
+
+    pub fn set_resumable_roots_lookup(&self, lookup: ResumableRootsLookup) {
+        *self
+            .roots_lookup
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(lookup);
+    }
+
+    pub fn source_roots_for_batch(&self, batch_id: u64) -> Option<Vec<PathBuf>> {
+        let f = self
+            .roots_lookup
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        f(batch_id)
+    }
+
+    pub async fn on_pull_resumable(&self, batch_id: u64, engine: Arc<FileEngine>) {
+        let roots = self.source_roots_for_batch(batch_id);
+        crate::clipboard_resumable::handle_controlled_clipboard_pull_resumable(
+            batch_id,
+            roots,
+            engine,
+            Arc::clone(&self.transport),
+            self.service_ctx.clone(),
+        )
+        .await;
     }
 
     pub async fn on_transfer_update(&self, view: &TransferView) {
@@ -582,6 +615,13 @@ pub fn spawn_controlled_rich_clipboard_windows_with_service(
         sync_rx.clone(),
         crate::clipboard_stream_host::OleClipboardMounter::new(),
     );
+    let peer_ultra_sess = Arc::clone(&session);
+    vhost.set_peer_ultra_fn(Arc::new(move || {
+        peer_ultra_sess
+            .peer_features()
+            .has(FEATURE_ULTRA_FILE_TRANSFER)
+    }));
+    let vhost_for_lookup = Arc::clone(&vhost);
     tokio::spawn(crate::clipboard_stream_host::route_incoming_clipboard(
         wire_in_rx,
         in_tx,
@@ -669,6 +709,9 @@ pub fn spawn_controlled_rich_clipboard_windows_with_service(
         lw_tx,
         stage_svc_ctx,
     );
+    stage_coord.set_resumable_roots_lookup(Arc::new(move |bid| {
+        vhost_for_lookup.source_roots_for_batch(bid)
+    }));
     (wire_in_tx, stage_coord)
 }
 

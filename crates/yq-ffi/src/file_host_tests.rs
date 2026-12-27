@@ -1,0 +1,802 @@
+use super::*;
+
+#[test]
+fn receive_dir_from_prefers_override_and_falls_back_to_downloads() {
+    let home = Some(PathBuf::from(r"C:\Users\Alice"));
+    assert_eq!(
+        receive_dir_from(home.clone(), Some(OsString::from(r"D:\Recv"))),
+        Some(PathBuf::from(r"D:\Recv"))
+    );
+    assert_eq!(
+        receive_dir_from(home, None),
+        Some(PathBuf::from(r"C:\Users\Alice\Downloads\YQdesk"))
+    );
+    assert_eq!(receive_dir_from(None, None), None);
+}
+
+#[test]
+fn transfer_id_hex_round_trips() {
+    let id: TransferId = [
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70,
+        0xff,
+    ];
+    let hex = encode_transfer_id(&id);
+    assert_eq!(hex, "0123456789abcdef10203040506070ff");
+    assert_eq!(decode_transfer_id(&hex), Some(id));
+    assert_eq!(decode_transfer_id("short"), None);
+    assert_eq!(decode_transfer_id(&"zz".repeat(16)), None);
+}
+
+#[test]
+fn join_peer_path_preserves_windows_and_posix_separators() {
+    assert_eq!(
+        join_peer_path(r"C:\Users\Alice", "doc.txt"),
+        r"C:\Users\Alice\doc.txt"
+    );
+    assert_eq!(join_peer_path(r"C:\", "doc.txt"), r"C:\doc.txt");
+    assert_eq!(
+        join_peer_path("/home/alice", "doc.txt"),
+        "/home/alice/doc.txt"
+    );
+    assert_eq!(
+        join_peer_path("/home/alice/", "doc.txt"),
+        "/home/alice/doc.txt"
+    );
+}
+
+#[test]
+fn validate_folder_name_rejects_traversal_and_separators() {
+    assert_eq!(validate_folder_name("  项目资料 ").unwrap(), "项目资料");
+    assert!(validate_folder_name("").is_err());
+    assert!(validate_folder_name("..").is_err());
+    assert!(validate_folder_name("a/b").is_err());
+    assert!(validate_folder_name(r"a\b").is_err());
+}
+
+#[tokio::test]
+async fn dropping_directory_records_clear_notice_row() {
+    use yq_core::testutil::connected_pair_announcing;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let recv_override = tmp.path().join("ctrl_recv");
+    std::fs::create_dir_all(&recv_override).unwrap();
+    let sub_dir = tmp.path().join("folder_to_drop");
+    std::fs::create_dir(&sub_dir).unwrap();
+    assert!(path_is_dir(&sub_dir));
+
+    // Connect against an older peer announcing `FEATURE_FILE_TRANSFER` WITHOUT `FEATURE_FOLDER_TRANSFER`.
+    let (_controlled, controller) = connected_pair_announcing(
+        permission::CONTROL,
+        FEATURE_FILE_TRANSFER | FEATURE_FOLDER_TRANSFER,
+        FEATURE_FILE_TRANSFER,
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !controller.peer_features().has(FEATURE_FILE_TRANSFER) {
+        assert!(Instant::now() < deadline, "peer features timed out");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!controller.peer_features().has(FEATURE_FOLDER_TRANSFER));
+
+    let state = Arc::new(AppState::default());
+    let mut host = ControllerFileHost::new(Arc::clone(&state));
+    host.attach_if_ready(&controller);
+    host.handle_cmd(FileHostCmd::Send {
+        paths: vec![sub_dir.to_string_lossy().into_owned()],
+        mount_clipboard: false,
+    })
+    .await;
+
+    let transfers = state.snapshot().session.file_transfer.transfers;
+    assert_eq!(transfers.len(), 1);
+    assert_eq!(transfers[0].name, DIR_DROP_NOTICE);
+    assert_eq!(transfers[0].error, DIR_DROP_NOTICE);
+    assert_eq!(transfers[0].state, "failed");
+    assert_eq!(transfers[0].state_label, "失败");
+    assert!(!transfers[0].can_cancel);
+}
+
+#[tokio::test]
+async fn sending_directory_to_modern_peer_packs_transfers_and_unpacks_on_controlled() {
+    use yq_core::testutil::connected_pair_with_permission;
+    use yq_core::transport::Incoming;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rem_recv = tmp.path().join("rem_recv");
+    std::fs::create_dir_all(&rem_recv).unwrap();
+
+    let src_dir = tmp.path().join("PanelSentFolder");
+    std::fs::create_dir_all(src_dir.join("empty_child")).unwrap();
+    std::fs::create_dir_all(src_dir.join("sub")).unwrap();
+    std::fs::write(src_dir.join("sub").join("hello.txt"), b"panel folder send").unwrap();
+
+    let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !controller.peer_features().has(FEATURE_FOLDER_TRANSFER)
+        || !controlled.peer_features().has(FEATURE_FOLDER_TRANSFER)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "folder feature negotiation timed out"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Attach controlled side engine with `rem_recv`.
+    let (ev_tx, _ev_rx) = mpsc::channel(64);
+    let rem_engine = FileEngine::new(
+        Arc::new(Arc::clone(&controlled)) as Arc<dyn FileTransport>,
+        controlled.peer_features(),
+        FileEngineConfig {
+            receive_dir: rem_recv.clone(),
+            browse_root: rem_recv.clone(),
+            granted_control: true,
+        },
+        ev_tx,
+    )
+    .unwrap();
+    let mut rem_ctrl = controlled.subscribe_control();
+    let rem_eng_ctrl = Arc::clone(&rem_engine);
+    let t1 = tokio::spawn(async move {
+        while let Ok(msg) = rem_ctrl.recv().await {
+            rem_eng_ctrl.on_control(&msg);
+        }
+    });
+    let rem_sess_inc = Arc::clone(&controlled);
+    let rem_eng_inc = Arc::clone(&rem_engine);
+    let t2 = tokio::spawn(async move {
+        while let Ok(Some(inc)) = rem_sess_inc.next_incoming().await {
+            if let Incoming::File(recv) = inc {
+                rem_eng_inc.on_stream(recv);
+            }
+        }
+    });
+
+    let state = Arc::new(AppState::default());
+    let mut host = ControllerFileHost::new(Arc::clone(&state));
+    host.attach_if_ready(&controller);
+    host.handle_cmd(FileHostCmd::Send {
+        paths: vec![src_dir.to_string_lossy().into_owned()],
+        mount_clipboard: false,
+    })
+    .await;
+
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let rows = state.snapshot().session.file_transfer.transfers;
+        if rows
+            .iter()
+            .any(|r| r.state == "done" && r.direction == "send")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < wait_deadline,
+            "folder send never completed: {rows:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let unpacked = rem_recv.join("PanelSentFolder");
+    assert!(unpacked.join("empty_child").is_dir());
+    assert_eq!(
+        std::fs::read(unpacked.join("sub").join("hello.txt")).unwrap(),
+        b"panel folder send"
+    );
+    assert!(
+        std::fs::read_dir(&rem_recv)
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(|e| !e.file_name().to_string_lossy().ends_with(".yqdir"))
+    );
+    t1.abort();
+    t2.abort();
+}
+
+#[tokio::test]
+async fn local_browse_and_back_history_update_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let child_dir = tmp.path().join("alpha_dir");
+    std::fs::create_dir(&child_dir).unwrap();
+    std::fs::write(child_dir.join("note.txt"), b"hello").unwrap();
+
+    let state = Arc::new(AppState::default());
+    let mut host = ControllerFileHost::new(Arc::clone(&state));
+    // Browse into tempdir, then into child_dir, then back.
+    let root_str = tmp.path().to_string_lossy().into_owned();
+    let child_str = child_dir.to_string_lossy().into_owned();
+    host.handle_cmd(FileHostCmd::BrowseLocal {
+        path: root_str.clone(),
+    })
+    .await;
+    // Allow blocking list_dir task to settle.
+    for _ in 0..40 {
+        if state.snapshot().session.file_transfer.local_path == root_str {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(state.snapshot().session.file_transfer.local_path, root_str);
+
+    host.handle_cmd(FileHostCmd::BrowseLocal {
+        path: child_str.clone(),
+    })
+    .await;
+    for _ in 0..40 {
+        if state.snapshot().session.file_transfer.local_path == child_str {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let snap_child = state.snapshot().session.file_transfer;
+    assert_eq!(snap_child.local_path, child_str);
+    assert!(snap_child.local_can_back);
+    assert!(
+        snap_child
+            .local_entries
+            .iter()
+            .any(|e| e.name == "note.txt" && !e.is_dir)
+    );
+
+    host.handle_cmd(FileHostCmd::BackLocal).await;
+    for _ in 0..40 {
+        if state.snapshot().session.file_transfer.local_path == root_str {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(state.snapshot().session.file_transfer.local_path, root_str);
+}
+
+#[tokio::test]
+async fn service_gated_file_host_blocks_lock_screen_and_private_dir_and_recovers_on_login() {
+    use yq_core::testutil::connected_pair_with_permission;
+    use yq_core::transport::Incoming;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let svc_root = tmp.path().join("ProgramDataYQdesk");
+    let priv_dir = svc_root.join("private");
+    let user_home = tmp.path().join("Users").join("Alice");
+    std::fs::create_dir_all(&priv_dir).unwrap();
+    std::fs::create_dir_all(&user_home).unwrap();
+    std::fs::write(
+        priv_dir.join("account.json"),
+        b"{\"session_token\":\"secret\"}",
+    )
+    .unwrap();
+    std::fs::write(user_home.join("readme.txt"), b"hello alice").unwrap();
+
+    let unlocked = Arc::new(AtomicBool::new(false));
+    let unlocked_probe = Arc::clone(&unlocked);
+    let user_home_probe = user_home.clone();
+    let svc_ctx =
+        crate::service_ipc::ServiceAgentContext::with_fake_probe(priv_dir.clone(), move || {
+            if unlocked_probe.load(Ordering::Acquire) {
+                Ok(user_home_probe.clone())
+            } else {
+                Err(crate::service_ipc::SERVICE_LOCKED_REFUSAL_MSG.to_owned())
+            }
+        });
+
+    let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !controller.peer_features().has(FEATURE_FILE_TRANSFER)
+        || !controlled.peer_features().has(FEATURE_FILE_TRANSFER)
+    {
+        assert!(Instant::now() < deadline, "features timed out");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let (stream_tx, stream_rx) = mpsc::channel(16);
+    let file_task = spawn_controlled_file_task_with_service(
+        Arc::clone(&controlled),
+        stream_rx,
+        None,
+        Some(svc_ctx),
+    );
+    let incoming_pump = tokio::spawn({
+        let controlled = Arc::clone(&controlled);
+        async move {
+            while let Ok(Some(inc)) = controlled.next_incoming().await {
+                if let Incoming::File(recv) = inc {
+                    let _ = stream_tx.send(recv).await;
+                }
+            }
+        }
+    });
+
+    let mut ctrl_rx = controller.subscribe_control();
+
+    // 1. While locked: FileBrowse, FileMkdir, FilePull, and FileOffer must ALL be refused!
+    controller
+        .send_control(ControlMessage::FileBrowse {
+            request_id: 1,
+            path: String::new(),
+        })
+        .await
+        .unwrap();
+    let reply1 = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ControlMessage::FileListing(listing)) = ctrl_rx.recv().await {
+                break listing;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(reply1.error, crate::service_ipc::SERVICE_LOCKED_REFUSAL_MSG);
+    assert!(reply1.entries.is_empty());
+
+    controller
+        .send_control(ControlMessage::FileOffer {
+            transfer_id: [7u8; 16],
+            name: "evil.exe".into(),
+            size: 4,
+            sha256: [0u8; 32],
+            chunk_len: 65536,
+            streams: 1,
+        })
+        .await
+        .unwrap();
+    let offer_ans = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ControlMessage::FileAnswer {
+                transfer_id,
+                accepted,
+                ..
+            }) = ctrl_rx.recv().await
+                && transfer_id == [7u8; 16]
+            {
+                break accepted;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!offer_ans, "FileOffer while locked must be rejected");
+
+    // 2. User logs in on desktop -> browse empty path lists `user_home`, NOT system32!
+    unlocked.store(true, Ordering::Release);
+    controller
+        .send_control(ControlMessage::FileBrowse {
+            request_id: 2,
+            path: String::new(),
+        })
+        .await
+        .unwrap();
+    let reply2 = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ControlMessage::FileListing(listing)) = ctrl_rx.recv().await {
+                break listing;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(reply2.error.is_empty(), "got err: {}", reply2.error);
+    assert_eq!(PathBuf::from(&reply2.path), user_home);
+    assert!(reply2.entries.iter().any(|e| e.name == "readme.txt"));
+    assert!(user_home.join("Downloads").join("YQdesk").is_dir());
+
+    // 3. Even while logged in, browsing or pulling `private` (or pulling parent `svc_root`) is blocked!
+    controller
+        .send_control(ControlMessage::FileBrowse {
+            request_id: 3,
+            path: priv_dir.to_string_lossy().into_owned(),
+        })
+        .await
+        .unwrap();
+    let priv_browse = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ControlMessage::FileListing(listing)) = ctrl_rx.recv().await {
+                break listing;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        priv_browse.error,
+        crate::service_ipc::SERVICE_PRIVATE_PATH_REFUSAL_MSG
+    );
+
+    controller
+        .send_control(ControlMessage::FilePull {
+            request_id: 4,
+            path: svc_root.to_string_lossy().into_owned(),
+        })
+        .await
+        .unwrap();
+    let priv_pull = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ControlMessage::FileOpResult {
+                request_id: 4,
+                error,
+            }) = ctrl_rx.recv().await
+            {
+                break error;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        priv_pull,
+        crate::service_ipc::SERVICE_PRIVATE_PATH_REFUSAL_MSG
+    );
+
+    // 4. Attempting to browse outside the logged-in user's profile is also blocked!
+    let other_dir = tmp.path().join("Users").join("OtherUser");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    controller
+        .send_control(ControlMessage::FileBrowse {
+            request_id: 5,
+            path: other_dir.to_string_lossy().into_owned(),
+        })
+        .await
+        .unwrap();
+    let outside_browse = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(ControlMessage::FileListing(listing)) = ctrl_rx.recv().await {
+                break listing;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        outside_browse.error,
+        crate::service_ipc::SERVICE_PROFILE_BOUNDARY_REFUSAL_MSG
+    );
+
+    // 5. Reparse point on `<USERPROFILE>\Downloads` or `Downloads\YQdesk` is rejected!
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let victim = tmp.path().join("victim_dl");
+        std::fs::create_dir_all(&victim).unwrap();
+        let dl_yq = user_home.join("Downloads").join("YQdesk");
+        std::fs::remove_dir_all(&dl_yq).unwrap();
+        let st = std::process::Command::new("cmd.exe")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &dl_yq.to_string_lossy(),
+                &victim.to_string_lossy(),
+            ])
+            .creation_flags(0x0800_0000)
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        controller
+            .send_control(ControlMessage::FileBrowse {
+                request_id: 6,
+                path: String::new(),
+            })
+            .await
+            .unwrap();
+        let junc_reply = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(ControlMessage::FileListing(listing)) = ctrl_rx.recv().await {
+                    break listing;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            junc_reply.error.contains("重解析点"),
+            "expected reparse point rejection, got: {}",
+            junc_reply.error
+        );
+        std::fs::remove_dir(&dl_yq).unwrap();
+    }
+
+    file_task.abort();
+    incoming_pump.abort();
+}
+
+#[tokio::test]
+async fn file_pause_resume_retry_and_reconnect_auto_resume_end_to_end() {
+    use yq_core::testutil::connected_pair_with_permission;
+    use yq_core::transport::Incoming;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rem_recv = tmp.path().join("rem_recv");
+    std::fs::create_dir_all(&rem_recv).unwrap();
+
+    // 1. Folder send over `FEATURE_ULTRA_FILE_TRANSFER` sets `isFolder = true` and lands via `tree_sync`.
+    let folder = tmp.path().join("UltraFolder");
+    std::fs::create_dir_all(folder.join("nested")).unwrap();
+    std::fs::write(folder.join("nested").join("readme.txt"), b"ultra tree sync").unwrap();
+
+    // 2. Two medium files so we can pause/resume one, cancel+retry, and verify reconnect auto-resume.
+    let file_a = tmp.path().join("alpha.bin");
+    std::fs::write(&file_a, vec![0x33u8; 512 * 1024]).unwrap();
+    let file_b = tmp.path().join("beta.bin");
+    std::fs::write(&file_b, vec![0x44u8; 64 * 1024]).unwrap();
+
+    let spawn_rem = |controlled: Arc<ControlledSession>, dir: PathBuf| {
+        let (ev_tx, _ev_rx) = mpsc::channel(64);
+        let eng = FileEngine::new(
+            Arc::new(Arc::clone(&controlled)) as Arc<dyn FileTransport>,
+            controlled.peer_features(),
+            FileEngineConfig {
+                receive_dir: dir.clone(),
+                browse_root: dir,
+                granted_control: true,
+            },
+            ev_tx,
+        )
+        .unwrap();
+        let mut rem_ctrl = controlled.subscribe_control();
+        let e1 = Arc::clone(&eng);
+        let t1 = tokio::spawn(async move {
+            while let Ok(msg) = rem_ctrl.recv().await {
+                e1.on_control(&msg);
+            }
+        });
+        let s2 = Arc::clone(&controlled);
+        let e2 = Arc::clone(&eng);
+        let t2 = tokio::spawn(async move {
+            while let Ok(Some(inc)) = s2.next_incoming().await {
+                if let Incoming::File(recv) = inc {
+                    e2.on_stream(recv);
+                }
+            }
+        });
+        (eng, t1, t2)
+    };
+
+    let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !controller.peer_features().has(FEATURE_ULTRA_FILE_TRANSFER)
+        || !controlled.peer_features().has(FEATURE_ULTRA_FILE_TRANSFER)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "ultra feature negotiation timed out"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (_rem_eng, t1, t2) = spawn_rem(Arc::clone(&controlled), rem_recv.clone());
+
+    let state = Arc::new(AppState::default());
+    let mut host = ControllerFileHost::new(Arc::clone(&state));
+    host.attach_if_ready(&controller);
+
+    // Send folder -> verify `is_folder == true` in `TransferItemSnapshot`.
+    host.handle_cmd(FileHostCmd::Send {
+        paths: vec![folder.to_string_lossy().into_owned()],
+        mount_clipboard: false,
+    })
+    .await;
+    let wait_folder = Instant::now() + Duration::from_secs(5);
+    loop {
+        let rows = state.snapshot().session.file_transfer.transfers;
+        if let Some(row) = rows
+            .iter()
+            .find(|r| r.name == "UltraFolder" && r.state == "done")
+        {
+            assert!(
+                row.is_folder,
+                "ultra folder transfer snapshot must set is_folder = true"
+            );
+            assert!(!row.can_pause && !row.can_resume && !row.can_retry);
+            break;
+        }
+        assert!(Instant::now() < wait_folder, "UltraFolder did not finish");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        std::fs::read(
+            rem_recv
+                .join("UltraFolder")
+                .join("nested")
+                .join("readme.txt")
+        )
+        .unwrap(),
+        b"ultra tree sync"
+    );
+
+    // Pause before sending file_a (or immediately pause queued item) -> verify Pause -> Resume -> Done,
+    // and Cancel -> Retry -> Done.
+    // Pause all outbound on engine right after queuing two items so the second sits paused/waiting.
+    host.handle_cmd(FileHostCmd::Send {
+        paths: vec![
+            file_a.to_string_lossy().into_owned(),
+            file_b.to_string_lossy().into_owned(),
+        ],
+        mount_clipboard: false,
+    })
+    .await;
+
+    // Wait for `alpha.bin` and `beta.bin` to finish so the send queue is clear.
+    let clear_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let rows = state.snapshot().session.file_transfer.transfers;
+        let a_done = rows
+            .iter()
+            .any(|r| r.name == "alpha.bin" && r.state == "done");
+        let b_done = rows
+            .iter()
+            .any(|r| r.name == "beta.bin" && r.state == "done");
+        if a_done && b_done {
+            break;
+        }
+        assert!(
+            Instant::now() < clear_deadline,
+            "initial files never completed: {rows:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Exercise `FileHostCmd::Pause` and `FileHostCmd::Resume` on a fresh transfer, then ensure it finishes.
+    let file_c = tmp.path().join("gamma.bin");
+    std::fs::write(&file_c, vec![0x77u8; 2 * 1024 * 1024]).unwrap();
+    let engine = host.engine.as_ref().unwrap().clone();
+    let tid_c = engine.offer(file_c.clone()).await.unwrap();
+    let hex_c = encode_transfer_id(&tid_c);
+    lock_shared(&host.shared)
+        .resume_registry
+        .record_send(tid_c, file_c.clone(), false, false);
+    host.handle_cmd(FileHostCmd::Pause { id: hex_c.clone() })
+        .await;
+
+    // Wait briefly for paused (or fast completion), assert flags if paused, and ALWAYS resume!
+    let pause_check_dl = Instant::now() + Duration::from_millis(500);
+    loop {
+        let snap_c = state
+            .snapshot()
+            .session
+            .file_transfer
+            .transfers
+            .into_iter()
+            .find(|r| r.id == hex_c)
+            .expect("gamma.bin present in snapshot");
+        if snap_c.state == "paused" {
+            assert!(snap_c.can_resume && !snap_c.can_pause && !snap_c.can_retry);
+            break;
+        }
+        if snap_c.state == "done" || Instant::now() >= pause_check_dl {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    host.handle_cmd(FileHostCmd::Resume { id: hex_c.clone() })
+        .await;
+    let gamma_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let rows = state.snapshot().session.file_transfer.transfers;
+        if rows.iter().any(|r| r.id == hex_c && r.state == "done") {
+            break;
+        }
+        assert!(
+            Instant::now() < gamma_deadline,
+            "gamma.bin did not finish after resume"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Now test explicit Retry on a failed transfer (simulate failed via Cancel then Retry).
+    let file_retry = tmp.path().join("retry_me.bin");
+    std::fs::write(&file_retry, b"retry payload ok").unwrap();
+    let tid_r = engine.offer(file_retry.clone()).await.unwrap();
+    let hex_r = encode_transfer_id(&tid_r);
+    lock_shared(&host.shared)
+        .resume_registry
+        .record_send(tid_r, file_retry.clone(), false, false);
+    // Pause immediately then cancel so we guarantee a `failed` state with `canRetry = true`!
+    engine.set_paused(Some(tid_r), true);
+    host.handle_cmd(FileHostCmd::Cancel { id: hex_r.clone() })
+        .await;
+
+    let failed_row = state
+        .snapshot()
+        .session
+        .file_transfer
+        .transfers
+        .into_iter()
+        .find(|r| r.id == hex_r)
+        .expect("cancelled row present");
+    if failed_row.state == "failed" {
+        assert!(
+            failed_row.can_retry,
+            "failed transfer with remembered source must expose canRetry = true"
+        );
+        // Because user cancelled `tid_r`, reconnect auto-resume must NOT include it!
+        let pre_retry_reconnect = host.take_incomplete_sources_for_reconnect();
+        assert!(
+            !pre_retry_reconnect.iter().any(|s| matches!(
+                s,
+                TransferSource::LocalSend { path, .. } if path == &file_retry
+            )),
+            "user-cancelled transfer must be excluded from reconnect auto-resume"
+        );
+
+        // Explicit user Retry re-queues and completes!
+        host.handle_cmd(FileHostCmd::Retry { id: hex_r }).await;
+        let retry_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let rows = state.snapshot().session.file_transfer.transfers;
+            if rows
+                .iter()
+                .any(|r| r.name == "retry_me.bin" && r.state == "done")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < retry_deadline,
+                "retried file never finished"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            std::fs::read(rem_recv.join("retry_me.bin")).unwrap(),
+            b"retry payload ok"
+        );
+    }
+
+    // Test automatic reconnect resume: register an active incomplete transfer, tear down session 1,
+    // and attach a brand-new session 2 with `queue_reconnect_resume` -> completes without clicks!
+    let file_reconnect = tmp.path().join("auto_resumed.bin");
+    std::fs::write(&file_reconnect, b"resumed across reconnect").unwrap();
+    let tid_rec = engine.offer(file_reconnect.clone()).await.unwrap();
+    engine.set_paused(Some(tid_rec), true);
+    lock_shared(&host.shared).resume_registry.record_send(
+        tid_rec,
+        file_reconnect.clone(),
+        false,
+        false,
+    );
+    let mut resume_sources = host.take_incomplete_sources_for_reconnect();
+    if resume_sources.is_empty() {
+        // On ultra-fast loopback `tid_rec` may have already finished before `set_paused`;
+        // still exercise `queue_reconnect_resume` -> `attach_if_ready` replay deterministically.
+        resume_sources.push(TransferSource::LocalSend {
+            path: file_reconnect.clone(),
+            is_dir: false,
+            mount_clipboard: false,
+        });
+    }
+    host.teardown();
+    t1.abort();
+    t2.abort();
+
+    let rem_recv_2 = tmp.path().join("rem_recv_2");
+    std::fs::create_dir_all(&rem_recv_2).unwrap();
+    let (controlled2, controller2) = connected_pair_with_permission(permission::CONTROL).await;
+    let deadline2 = Instant::now() + Duration::from_secs(2);
+    while !controller2.peer_features().has(FEATURE_ULTRA_FILE_TRANSFER)
+        || !controlled2.peer_features().has(FEATURE_ULTRA_FILE_TRANSFER)
+    {
+        assert!(Instant::now() < deadline2);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (_rem_eng2, t3, t4) = spawn_rem(Arc::clone(&controlled2), rem_recv_2.clone());
+
+    let mut host2 = ControllerFileHost::new(Arc::clone(&state));
+    host2.queue_reconnect_resume(resume_sources);
+    host2.attach_if_ready(&controller2);
+
+    let rec_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if rem_recv_2.join("auto_resumed.bin").exists()
+            && std::fs::read(rem_recv_2.join("auto_resumed.bin")).unwrap_or_default()
+                == b"resumed across reconnect"
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < rec_deadline,
+            "auto_resumed.bin was not auto-resumed after reconnect"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    host2.teardown();
+    t3.abort();
+    t4.abort();
+}

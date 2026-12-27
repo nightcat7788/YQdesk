@@ -12,12 +12,16 @@ mod account_host;
 pub mod agent_host;
 mod auth_store;
 mod clipboard_host;
+mod clipboard_resumable;
 #[cfg(windows)]
 mod clipboard_stream_host;
 mod controlled_host;
 mod controller_host;
+#[cfg(windows)]
+mod controller_media;
 mod doctor_host;
 mod file_host;
+mod file_resume;
 mod folder_stage;
 mod gamepad_host;
 mod gnb_dial;
@@ -1361,6 +1365,8 @@ pub(crate) mod tests {
         assert_eq!(clip_sync["transferredBytes"], 0);
         assert_eq!(clip_sync["message"], "");
         assert_eq!(clip_sync["primaryPath"], "");
+        assert_eq!(clip_sync["canPullResumable"], false);
+        assert_eq!(clip_sync["truncated"], false);
         assert_eq!(
             dispatch_val(&serde_json::json!({ "op": "clipboard_dismiss" }))["ok"],
             true
@@ -1369,9 +1375,26 @@ pub(crate) mod tests {
             dispatch_val(&serde_json::json!({ "op": "clipboard_cancel_sync" }))["ok"],
             true
         );
-        // Without an active session, confirm_sync and file_send(mountClipboard:true) parse cleanly and report no active session.
+        // Without an active session, confirm_sync, clipboard_pull_resumable, pause/resume/retry
+        // and file_send(mountClipboard:true) parse cleanly and report no active session.
         assert_eq!(
             dispatch_val(&serde_json::json!({ "op": "clipboard_confirm_sync" }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "clipboard_pull_resumable" }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "file_pause", "id": "00".repeat(16) }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "file_resume", "id": "00".repeat(16) }))["ok"],
+            false
+        );
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "file_retry", "id": "00".repeat(16) }))["ok"],
             false
         );
         assert_eq!(

@@ -569,6 +569,10 @@ pub struct ClipboardSyncSnapshot {
     pub transferred_bytes: u64,
     pub message: String,
     pub primary_path: String,
+    #[serde(default)]
+    pub can_pull_resumable: bool,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 impl Default for ClipboardSyncSnapshot {
@@ -584,6 +588,8 @@ impl Default for ClipboardSyncSnapshot {
             transferred_bytes: 0,
             message: String::new(),
             primary_path: String::new(),
+            can_pull_resumable: false,
+            truncated: false,
         }
     }
 }
@@ -658,6 +664,10 @@ pub struct TransferItemSnapshot {
     pub error: String,
     pub can_cancel: bool,
     pub can_open_folder: bool,
+    pub can_pause: bool,
+    pub can_resume: bool,
+    pub can_retry: bool,
+    pub is_folder: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]

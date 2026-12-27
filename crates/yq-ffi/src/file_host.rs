@@ -20,12 +20,13 @@ use yq_core::file::{
 };
 use yq_core::protocol::{
     ControlMessage, FEATURE_FILE_TRANSFER, FEATURE_FOLDER_TRANSFER, FEATURE_RICH_CLIPBOARD,
-    FileEntry, FileListing, TransferId, permission,
+    FEATURE_ULTRA_FILE_TRANSFER, FileEntry, FileListing, TransferId, permission,
 };
 use yq_core::transport::controlled::ControlledSession;
 use yq_core::transport::controller::ControllerSession;
 
 use crate::clipboard_host::{ControlledClipboardStageCoordinator, ControllerClipboardCoordinator};
+use crate::file_resume::{TransferResumeRegistry, TransferSource, transfer_action_flags};
 use crate::state::{AppState, FileEntrySnapshot, TransferItemSnapshot};
 
 /// Notice message recorded in `transfers` when the user attempts to drop or
@@ -60,6 +61,15 @@ pub enum FileHostCmd {
         paths: Vec<String>,
     },
     Cancel {
+        id: String,
+    },
+    Pause {
+        id: String,
+    },
+    Resume {
+        id: String,
+    },
+    Retry {
         id: String,
     },
 }
@@ -200,7 +210,11 @@ fn map_entries(base: &str, entries: &[FileEntry]) -> Vec<FileEntrySnapshot> {
         .collect()
 }
 
-fn map_transfer_view(view: &TransferView) -> TransferItemSnapshot {
+fn map_transfer_view(
+    view: &TransferView,
+    peer_ultra: bool,
+    has_retry_source: bool,
+) -> TransferItemSnapshot {
     let direction = match view.dir {
         Direction::Send => "send",
         Direction::Recv => "recv",
@@ -231,6 +245,8 @@ fn map_transfer_view(view: &TransferView) -> TransferItemSnapshot {
         view.state,
         TransferState::Waiting | TransferState::Transferring | TransferState::Paused
     );
+    let (can_pause, can_resume, can_retry) =
+        transfer_action_flags(view, peer_ultra, has_retry_source);
     let local_path = view.local_path.clone().unwrap_or_default();
     let can_open_folder = !local_path.is_empty();
     TransferItemSnapshot {
@@ -246,6 +262,10 @@ fn map_transfer_view(view: &TransferView) -> TransferItemSnapshot {
         error: view.error.clone().unwrap_or_default(),
         can_cancel,
         can_open_folder,
+        can_pause,
+        can_resume,
+        can_retry,
+        is_folder: view.is_folder,
     }
 }
 
@@ -257,6 +277,7 @@ struct FileHostShared {
     remote_history: Vec<String>,
     pending_remote_push: Option<String>,
     notices: Vec<TransferItemSnapshot>,
+    resume_registry: TransferResumeRegistry,
 }
 
 /// Controller-side file-transfer host bound to one active remote session.
@@ -267,6 +288,7 @@ pub struct ControllerFileHost {
     notice_seq: Arc<AtomicU64>,
     local_browse_gen: Arc<AtomicU64>,
     pending_mkdir_refresh: Arc<AtomicBool>,
+    pending_reconnect_resume: Vec<TransferSource>,
     engine: Option<Arc<FileEngine>>,
     pumps: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -302,6 +324,7 @@ impl ControllerFileHost {
             notice_seq: Arc::new(AtomicU64::new(1)),
             local_browse_gen: Arc::new(AtomicU64::new(0)),
             pending_mkdir_refresh: Arc::new(AtomicBool::new(false)),
+            pending_reconnect_resume: Vec::new(),
             engine: None,
             pumps: Vec::new(),
         };
@@ -476,6 +499,64 @@ impl ControllerFileHost {
         }
 
         self.engine = Some(engine);
+        let to_resume = std::mem::take(&mut self.pending_reconnect_resume);
+        if !to_resume.is_empty() {
+            self.replay_transfer_sources(to_resume);
+        }
+    }
+
+    /// Collects incomplete, non-user-cancelled transfers prior to a transient
+    /// disconnect so `controller_host.rs` can seamlessly resume them after
+    /// reconnect (preserving `.part.yq` and `tree_sync` checkpoints).
+    pub fn take_incomplete_sources_for_reconnect(&self) -> Vec<TransferSource> {
+        let views = self
+            .engine
+            .as_deref()
+            .map(FileEngine::snapshot)
+            .unwrap_or_default();
+        let mut out = lock_shared(&self.shared)
+            .resume_registry
+            .collect_incomplete_for_reconnect(&views);
+        for pending in &self.pending_reconnect_resume {
+            if !out.contains(pending) {
+                out.push(pending.clone());
+            }
+        }
+        out
+    }
+
+    /// Schedules transfers collected before a transient disconnect to resume as
+    /// soon as the session's `FileEngine` attaches.
+    pub fn queue_reconnect_resume(&mut self, sources: Vec<TransferSource>) {
+        if sources.is_empty() {
+            return;
+        }
+        if self.engine.is_some() {
+            self.replay_transfer_sources(sources);
+        } else {
+            for src in sources {
+                if !self.pending_reconnect_resume.contains(&src) {
+                    self.pending_reconnect_resume.push(src);
+                }
+            }
+        }
+    }
+
+    fn replay_transfer_sources(&self, sources: Vec<TransferSource>) {
+        for src in sources {
+            match src {
+                TransferSource::LocalSend {
+                    path,
+                    mount_clipboard,
+                    ..
+                } => {
+                    self.handle_send_paths(&[path.to_string_lossy().into_owned()], mount_clipboard);
+                }
+                TransferSource::RemotePull { remote_path } => {
+                    self.enqueue_pulls(vec![remote_path]);
+                }
+            }
+        }
     }
 
     /// Executes one file command against local filesystem or remote `FileEngine`.
@@ -623,40 +704,7 @@ impl ControllerFileHost {
                 self.handle_send_paths(&paths, mount_clipboard);
             }
             FileHostCmd::Pull { paths } => {
-                let Some(engine) = self.engine.as_ref().map(Arc::clone) else {
-                    push_notice(
-                        &self.state,
-                        &self.shared,
-                        &self.notice_seq,
-                        None,
-                        "当前会话不支持文件传输".to_owned(),
-                        "当前会话不支持文件传输".to_owned(),
-                    );
-                    return;
-                };
-                for raw in paths {
-                    let remote_path = raw.trim().to_owned();
-                    if remote_path.is_empty() {
-                        continue;
-                    }
-                    let engine = Arc::clone(&engine);
-                    let state = Arc::clone(&self.state);
-                    let shared = Arc::clone(&self.shared);
-                    let notice_seq = Arc::clone(&self.notice_seq);
-                    tokio::spawn(async move {
-                        if let Err(err) = engine.pull(remote_path).await {
-                            let msg = format!("拉取远端文件失败：{err}");
-                            push_notice(
-                                &state,
-                                &shared,
-                                &notice_seq,
-                                Some(&engine),
-                                msg.clone(),
-                                msg,
-                            );
-                        }
-                    });
-                }
+                self.enqueue_pulls(paths);
             }
             FileHostCmd::Cancel { id } => {
                 if id.starts_with("notice-") {
@@ -667,6 +715,9 @@ impl ControllerFileHost {
                     return;
                 }
                 if let (Some(engine), Some(tid)) = (self.engine.as_ref(), decode_transfer_id(&id)) {
+                    lock_shared(&self.shared)
+                        .resume_registry
+                        .mark_cancelled(tid);
                     engine.cancel(tid);
                     reconcile_transfers(&self.state, &self.shared, Some(engine));
                     if let Some(cb) = &self.clipboard {
@@ -674,6 +725,80 @@ impl ControllerFileHost {
                     }
                 }
             }
+            FileHostCmd::Pause { id } => {
+                if let (Some(engine), Some(tid)) = (self.engine.as_ref(), decode_transfer_id(&id)) {
+                    engine.set_paused(Some(tid), true);
+                    reconcile_transfers(&self.state, &self.shared, Some(engine));
+                }
+            }
+            FileHostCmd::Resume { id } => {
+                if let (Some(engine), Some(tid)) = (self.engine.as_ref(), decode_transfer_id(&id)) {
+                    engine.set_paused(Some(tid), false);
+                    reconcile_transfers(&self.state, &self.shared, Some(engine));
+                }
+            }
+            FileHostCmd::Retry { id } => {
+                let Some(tid) = decode_transfer_id(&id) else {
+                    return;
+                };
+                let source = lock_shared(&self.shared)
+                    .resume_registry
+                    .take_retry_source(tid);
+                match source {
+                    Some(src) => self.replay_transfer_sources(vec![src]),
+                    None => {
+                        let msg = "该传输项未记录源路径，无法重试".to_owned();
+                        push_notice(
+                            &self.state,
+                            &self.shared,
+                            &self.notice_seq,
+                            self.engine.as_deref(),
+                            msg.clone(),
+                            msg,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn enqueue_pulls(&self, paths: Vec<String>) {
+        let Some(engine) = self.engine.as_ref().map(Arc::clone) else {
+            push_notice(
+                &self.state,
+                &self.shared,
+                &self.notice_seq,
+                None,
+                "当前会话不支持文件传输".to_owned(),
+                "当前会话不支持文件传输".to_owned(),
+            );
+            return;
+        };
+        for raw in paths {
+            let remote_path = raw.trim().to_owned();
+            if remote_path.is_empty() {
+                continue;
+            }
+            lock_shared(&self.shared)
+                .resume_registry
+                .record_pending_pull(remote_path.clone());
+            let engine = Arc::clone(&engine);
+            let state = Arc::clone(&self.state);
+            let shared = Arc::clone(&self.shared);
+            let notice_seq = Arc::clone(&self.notice_seq);
+            tokio::spawn(async move {
+                if let Err(err) = engine.pull(remote_path).await {
+                    let msg = format!("拉取远端文件失败：{err}");
+                    push_notice(
+                        &state,
+                        &shared,
+                        &notice_seq,
+                        Some(&engine),
+                        msg.clone(),
+                        msg,
+                    );
+                }
+            });
         }
     }
 
@@ -785,26 +910,35 @@ impl ControllerFileHost {
             let notice_seq = Arc::clone(&self.notice_seq);
             tokio::spawn(async move {
                 let res = if is_dir {
-                    engine.offer_directory(target_path).await
+                    engine.offer_directory(target_path.clone()).await
                 } else {
-                    engine.offer(target_path).await
+                    engine.offer(target_path.clone()).await
                 };
-                if let Err(err) = res {
-                    let msg = if is_dir {
-                        format!("发送文件夹失败：{err}")
-                    } else {
-                        format!("发送文件失败：{err}")
-                    };
-                    push_notice(
-                        &state,
-                        &shared,
-                        &notice_seq,
-                        Some(&engine),
-                        msg.clone(),
-                        msg,
-                    );
-                } else {
-                    reconcile_transfers(&state, &shared, Some(&engine));
+                match res {
+                    Ok(tid) => {
+                        lock_shared(&shared).resume_registry.record_send(
+                            tid,
+                            target_path,
+                            is_dir,
+                            mount_clipboard,
+                        );
+                        reconcile_transfers(&state, &shared, Some(&engine));
+                    }
+                    Err(err) => {
+                        let msg = if is_dir {
+                            format!("发送文件夹失败：{err}")
+                        } else {
+                            format!("发送文件失败：{err}")
+                        };
+                        push_notice(
+                            &state,
+                            &shared,
+                            &notice_seq,
+                            Some(&engine),
+                            msg.clone(),
+                            msg,
+                        );
+                    }
                 }
             });
         }
@@ -940,6 +1074,10 @@ fn push_notice(
         error,
         can_cancel: false,
         can_open_folder: false,
+        can_pause: false,
+        can_resume: false,
+        can_retry: false,
+        is_folder: false,
     };
     {
         let mut guard = lock_shared(shared);
@@ -958,8 +1096,17 @@ fn reconcile_transfers(
 ) {
     let mut views = engine.map(FileEngine::snapshot).unwrap_or_default();
     views.sort_by_key(|v| v.queue_seq);
-    let mut rows = lock_shared(shared).notices.clone();
-    rows.extend(views.iter().map(map_transfer_view));
+    let peer_ultra = engine.is_some_and(|e| e.peer_features().has(FEATURE_ULTRA_FILE_TRANSFER));
+    let rows = {
+        let mut guard = lock_shared(shared);
+        guard.resume_registry.bind_views(&views);
+        let mut rows = guard.notices.clone();
+        rows.extend(views.iter().map(|v| {
+            let has_retry = guard.resume_registry.has_source(&v.id);
+            map_transfer_view(v, peer_ultra, has_retry)
+        }));
+        rows
+    };
     state.update(|s| {
         s.session.file_transfer.transfers = rows;
     });
@@ -1061,10 +1208,32 @@ pub fn spawn_controlled_file_task_with_service(
                 msg = control.recv() => match msg {
                     Ok(msg) => {
                         engine.on_control(&msg);
-                        if let ControlMessage::ClipboardStageFiles { batch_id, transfer_ids } = msg
-                            && let Some(sc) = &stage_coord
-                        {
-                            sc.on_stage_files(batch_id, transfer_ids, &engine).await;
+                        match msg {
+                            ControlMessage::ClipboardStageFiles {
+                                batch_id,
+                                transfer_ids,
+                            } => {
+                                if let Some(sc) = &stage_coord {
+                                    sc.on_stage_files(batch_id, transfer_ids, &engine).await;
+                                }
+                            }
+                            ControlMessage::ClipboardPullResumable { batch_id } => {
+                                if let Some(sc) = stage_coord.clone() {
+                                    let eng = Arc::clone(&engine);
+                                    tokio::spawn(async move {
+                                        sc.on_pull_resumable(batch_id, eng).await;
+                                    });
+                                } else {
+                                    let _ = session
+                                        .send_control(ControlMessage::ClipboardFilesMounted {
+                                            batch_id,
+                                            ok: false,
+                                            message: "当前会话不支持断点续传剪贴板拉取".to_owned(),
+                                        })
+                                        .await;
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -1112,7 +1281,9 @@ async fn reply_file_control_refusal(
                 })
                 .await;
         }
-        ControlMessage::FileOffer { transfer_id, .. } => {
+        ControlMessage::FileOffer { transfer_id, .. }
+        | ControlMessage::FileUltraOffer { transfer_id, .. }
+        | ControlMessage::FileTreeOffer { transfer_id, .. } => {
             let _ = session
                 .send_control(ControlMessage::FileAnswer {
                     transfer_id: *transfer_id,
@@ -1122,7 +1293,8 @@ async fn reply_file_control_refusal(
                 })
                 .await;
         }
-        ControlMessage::ClipboardStageFiles { batch_id, .. } => {
+        ControlMessage::ClipboardStageFiles { batch_id, .. }
+        | ControlMessage::ClipboardPullResumable { batch_id } => {
             let _ = session
                 .send_control(ControlMessage::ClipboardFilesMounted {
                     batch_id: *batch_id,
@@ -1228,7 +1400,13 @@ async fn run_service_gated_file_loop(
                             | ControlMessage::FileCancel { .. }
                             | ControlMessage::FileDone { .. }
                             | ControlMessage::FileError { .. }
+                            | ControlMessage::FileSetPaused { .. }
+                            | ControlMessage::FileUltraOffer { .. }
+                            | ControlMessage::FileSegmentVerify { .. }
+                            | ControlMessage::FileTreeOffer { .. }
+                            | ControlMessage::FileTreeNeedBatch { .. }
                             | ControlMessage::ClipboardStageFiles { .. }
+                            | ControlMessage::ClipboardPullResumable { .. }
                     );
                     if !is_file_msg {
                         continue;
@@ -1262,10 +1440,31 @@ async fn run_service_gated_file_loop(
                     }
 
                     engine.on_control(&msg);
-                    if let ControlMessage::ClipboardStageFiles { batch_id, transfer_ids } = msg
-                        && let Some(sc) = &stage_coord
-                    {
-                        sc.on_stage_files(batch_id, transfer_ids, &engine).await;
+                    match msg {
+                        ControlMessage::ClipboardStageFiles {
+                            batch_id,
+                            transfer_ids,
+                        } => {
+                            if let Some(sc) = &stage_coord {
+                                sc.on_stage_files(batch_id, transfer_ids, &engine).await;
+                            }
+                        }
+                        ControlMessage::ClipboardPullResumable { batch_id } => {
+                            if let Some(sc) = stage_coord.clone() {
+                                let eng = Arc::clone(&engine);
+                                tokio::spawn(async move {
+                                    sc.on_pull_resumable(batch_id, eng).await;
+                                });
+                            } else {
+                                reply_file_control_refusal(
+                                    &session,
+                                    &ControlMessage::ClipboardPullResumable { batch_id },
+                                    "当前会话不支持断点续传剪贴板拉取".to_owned(),
+                                )
+                                .await;
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -1294,504 +1493,5 @@ async fn run_service_gated_file_loop(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn receive_dir_from_prefers_override_and_falls_back_to_downloads() {
-        let home = Some(PathBuf::from(r"C:\Users\Alice"));
-        assert_eq!(
-            receive_dir_from(home.clone(), Some(OsString::from(r"D:\Recv"))),
-            Some(PathBuf::from(r"D:\Recv"))
-        );
-        assert_eq!(
-            receive_dir_from(home, None),
-            Some(PathBuf::from(r"C:\Users\Alice\Downloads\YQdesk"))
-        );
-        assert_eq!(receive_dir_from(None, None), None);
-    }
-
-    #[test]
-    fn transfer_id_hex_round_trips() {
-        let id: TransferId = [
-            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60,
-            0x70, 0xff,
-        ];
-        let hex = encode_transfer_id(&id);
-        assert_eq!(hex, "0123456789abcdef10203040506070ff");
-        assert_eq!(decode_transfer_id(&hex), Some(id));
-        assert_eq!(decode_transfer_id("short"), None);
-        assert_eq!(decode_transfer_id(&"zz".repeat(16)), None);
-    }
-
-    #[test]
-    fn join_peer_path_preserves_windows_and_posix_separators() {
-        assert_eq!(
-            join_peer_path(r"C:\Users\Alice", "doc.txt"),
-            r"C:\Users\Alice\doc.txt"
-        );
-        assert_eq!(join_peer_path(r"C:\", "doc.txt"), r"C:\doc.txt");
-        assert_eq!(
-            join_peer_path("/home/alice", "doc.txt"),
-            "/home/alice/doc.txt"
-        );
-        assert_eq!(
-            join_peer_path("/home/alice/", "doc.txt"),
-            "/home/alice/doc.txt"
-        );
-    }
-
-    #[test]
-    fn validate_folder_name_rejects_traversal_and_separators() {
-        assert_eq!(validate_folder_name("  项目资料 ").unwrap(), "项目资料");
-        assert!(validate_folder_name("").is_err());
-        assert!(validate_folder_name("..").is_err());
-        assert!(validate_folder_name("a/b").is_err());
-        assert!(validate_folder_name(r"a\b").is_err());
-    }
-
-    #[tokio::test]
-    async fn dropping_directory_records_clear_notice_row() {
-        use yq_core::testutil::connected_pair_announcing;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let recv_override = tmp.path().join("ctrl_recv");
-        std::fs::create_dir_all(&recv_override).unwrap();
-        let sub_dir = tmp.path().join("folder_to_drop");
-        std::fs::create_dir(&sub_dir).unwrap();
-        assert!(path_is_dir(&sub_dir));
-
-        // Connect against an older peer announcing `FEATURE_FILE_TRANSFER` WITHOUT `FEATURE_FOLDER_TRANSFER`.
-        let (_controlled, controller) = connected_pair_announcing(
-            permission::CONTROL,
-            FEATURE_FILE_TRANSFER | FEATURE_FOLDER_TRANSFER,
-            FEATURE_FILE_TRANSFER,
-        )
-        .await;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !controller.peer_features().has(FEATURE_FILE_TRANSFER) {
-            assert!(Instant::now() < deadline, "peer features timed out");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(!controller.peer_features().has(FEATURE_FOLDER_TRANSFER));
-
-        let state = Arc::new(AppState::default());
-        let mut host = ControllerFileHost::new(Arc::clone(&state));
-        host.attach_if_ready(&controller);
-        host.handle_cmd(FileHostCmd::Send {
-            paths: vec![sub_dir.to_string_lossy().into_owned()],
-            mount_clipboard: false,
-        })
-        .await;
-
-        let transfers = state.snapshot().session.file_transfer.transfers;
-        assert_eq!(transfers.len(), 1);
-        assert_eq!(transfers[0].name, DIR_DROP_NOTICE);
-        assert_eq!(transfers[0].error, DIR_DROP_NOTICE);
-        assert_eq!(transfers[0].state, "failed");
-        assert_eq!(transfers[0].state_label, "失败");
-        assert!(!transfers[0].can_cancel);
-    }
-
-    #[tokio::test]
-    async fn sending_directory_to_modern_peer_packs_transfers_and_unpacks_on_controlled() {
-        use yq_core::testutil::connected_pair_with_permission;
-        use yq_core::transport::Incoming;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let rem_recv = tmp.path().join("rem_recv");
-        std::fs::create_dir_all(&rem_recv).unwrap();
-
-        let src_dir = tmp.path().join("PanelSentFolder");
-        std::fs::create_dir_all(src_dir.join("empty_child")).unwrap();
-        std::fs::create_dir_all(src_dir.join("sub")).unwrap();
-        std::fs::write(src_dir.join("sub").join("hello.txt"), b"panel folder send").unwrap();
-
-        let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !controller.peer_features().has(FEATURE_FOLDER_TRANSFER)
-            || !controlled.peer_features().has(FEATURE_FOLDER_TRANSFER)
-        {
-            assert!(
-                Instant::now() < deadline,
-                "folder feature negotiation timed out"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-
-        // Attach controlled side engine with `rem_recv`.
-        let (ev_tx, _ev_rx) = mpsc::channel(64);
-        let rem_engine = FileEngine::new(
-            Arc::new(Arc::clone(&controlled)) as Arc<dyn FileTransport>,
-            controlled.peer_features(),
-            FileEngineConfig {
-                receive_dir: rem_recv.clone(),
-                browse_root: rem_recv.clone(),
-                granted_control: true,
-            },
-            ev_tx,
-        )
-        .unwrap();
-        let mut rem_ctrl = controlled.subscribe_control();
-        let rem_eng_ctrl = Arc::clone(&rem_engine);
-        let t1 = tokio::spawn(async move {
-            while let Ok(msg) = rem_ctrl.recv().await {
-                rem_eng_ctrl.on_control(&msg);
-            }
-        });
-        let rem_sess_inc = Arc::clone(&controlled);
-        let rem_eng_inc = Arc::clone(&rem_engine);
-        let t2 = tokio::spawn(async move {
-            while let Ok(Some(inc)) = rem_sess_inc.next_incoming().await {
-                if let Incoming::File(recv) = inc {
-                    rem_eng_inc.on_stream(recv);
-                }
-            }
-        });
-
-        let state = Arc::new(AppState::default());
-        let mut host = ControllerFileHost::new(Arc::clone(&state));
-        host.attach_if_ready(&controller);
-        host.handle_cmd(FileHostCmd::Send {
-            paths: vec![src_dir.to_string_lossy().into_owned()],
-            mount_clipboard: false,
-        })
-        .await;
-
-        let wait_deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let rows = state.snapshot().session.file_transfer.transfers;
-            if rows
-                .iter()
-                .any(|r| r.state == "done" && r.direction == "send")
-            {
-                break;
-            }
-            assert!(
-                Instant::now() < wait_deadline,
-                "folder send never completed: {rows:?}"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-
-        let unpacked = rem_recv.join("PanelSentFolder");
-        assert!(unpacked.join("empty_child").is_dir());
-        assert_eq!(
-            std::fs::read(unpacked.join("sub").join("hello.txt")).unwrap(),
-            b"panel folder send"
-        );
-        assert!(
-            std::fs::read_dir(&rem_recv)
-                .unwrap()
-                .filter_map(Result::ok)
-                .all(|e| !e.file_name().to_string_lossy().ends_with(".yqdir"))
-        );
-        t1.abort();
-        t2.abort();
-    }
-
-    #[tokio::test]
-    async fn local_browse_and_back_history_update_snapshot() {
-        let tmp = tempfile::tempdir().unwrap();
-        let child_dir = tmp.path().join("alpha_dir");
-        std::fs::create_dir(&child_dir).unwrap();
-        std::fs::write(child_dir.join("note.txt"), b"hello").unwrap();
-
-        let state = Arc::new(AppState::default());
-        let mut host = ControllerFileHost::new(Arc::clone(&state));
-        // Browse into tempdir, then into child_dir, then back.
-        let root_str = tmp.path().to_string_lossy().into_owned();
-        let child_str = child_dir.to_string_lossy().into_owned();
-        host.handle_cmd(FileHostCmd::BrowseLocal {
-            path: root_str.clone(),
-        })
-        .await;
-        // Allow blocking list_dir task to settle.
-        for _ in 0..40 {
-            if state.snapshot().session.file_transfer.local_path == root_str {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-        assert_eq!(state.snapshot().session.file_transfer.local_path, root_str);
-
-        host.handle_cmd(FileHostCmd::BrowseLocal {
-            path: child_str.clone(),
-        })
-        .await;
-        for _ in 0..40 {
-            if state.snapshot().session.file_transfer.local_path == child_str {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-        let snap_child = state.snapshot().session.file_transfer;
-        assert_eq!(snap_child.local_path, child_str);
-        assert!(snap_child.local_can_back);
-        assert!(
-            snap_child
-                .local_entries
-                .iter()
-                .any(|e| e.name == "note.txt" && !e.is_dir)
-        );
-
-        host.handle_cmd(FileHostCmd::BackLocal).await;
-        for _ in 0..40 {
-            if state.snapshot().session.file_transfer.local_path == root_str {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-        assert_eq!(state.snapshot().session.file_transfer.local_path, root_str);
-    }
-
-    #[tokio::test]
-    async fn service_gated_file_host_blocks_lock_screen_and_private_dir_and_recovers_on_login() {
-        use yq_core::testutil::connected_pair_with_permission;
-        use yq_core::transport::Incoming;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let svc_root = tmp.path().join("ProgramDataYQdesk");
-        let priv_dir = svc_root.join("private");
-        let user_home = tmp.path().join("Users").join("Alice");
-        std::fs::create_dir_all(&priv_dir).unwrap();
-        std::fs::create_dir_all(&user_home).unwrap();
-        std::fs::write(
-            priv_dir.join("account.json"),
-            b"{\"session_token\":\"secret\"}",
-        )
-        .unwrap();
-        std::fs::write(user_home.join("readme.txt"), b"hello alice").unwrap();
-
-        let unlocked = Arc::new(AtomicBool::new(false));
-        let unlocked_probe = Arc::clone(&unlocked);
-        let user_home_probe = user_home.clone();
-        let svc_ctx =
-            crate::service_ipc::ServiceAgentContext::with_fake_probe(priv_dir.clone(), move || {
-                if unlocked_probe.load(Ordering::Acquire) {
-                    Ok(user_home_probe.clone())
-                } else {
-                    Err(crate::service_ipc::SERVICE_LOCKED_REFUSAL_MSG.to_owned())
-                }
-            });
-
-        let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !controller.peer_features().has(FEATURE_FILE_TRANSFER)
-            || !controlled.peer_features().has(FEATURE_FILE_TRANSFER)
-        {
-            assert!(Instant::now() < deadline, "features timed out");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-
-        let (stream_tx, stream_rx) = mpsc::channel(16);
-        let file_task = spawn_controlled_file_task_with_service(
-            Arc::clone(&controlled),
-            stream_rx,
-            None,
-            Some(svc_ctx),
-        );
-        let incoming_pump = tokio::spawn({
-            let controlled = Arc::clone(&controlled);
-            async move {
-                while let Ok(Some(inc)) = controlled.next_incoming().await {
-                    if let Incoming::File(recv) = inc {
-                        let _ = stream_tx.send(recv).await;
-                    }
-                }
-            }
-        });
-
-        let mut ctrl_rx = controller.subscribe_control();
-
-        // 1. While locked: FileBrowse, FileMkdir, FilePull, and FileOffer must ALL be refused!
-        controller
-            .send_control(ControlMessage::FileBrowse {
-                request_id: 1,
-                path: String::new(),
-            })
-            .await
-            .unwrap();
-        let reply1 = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if let Ok(ControlMessage::FileListing(listing)) = ctrl_rx.recv().await {
-                    break listing;
-                }
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(reply1.error, crate::service_ipc::SERVICE_LOCKED_REFUSAL_MSG);
-        assert!(reply1.entries.is_empty());
-
-        controller
-            .send_control(ControlMessage::FileOffer {
-                transfer_id: [7u8; 16],
-                name: "evil.exe".into(),
-                size: 4,
-                sha256: [0u8; 32],
-                chunk_len: 65536,
-                streams: 1,
-            })
-            .await
-            .unwrap();
-        let offer_ans = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if let Ok(ControlMessage::FileAnswer {
-                    transfer_id,
-                    accepted,
-                    ..
-                }) = ctrl_rx.recv().await
-                    && transfer_id == [7u8; 16]
-                {
-                    break accepted;
-                }
-            }
-        })
-        .await
-        .unwrap();
-        assert!(!offer_ans, "FileOffer while locked must be rejected");
-
-        // 2. User logs in on desktop -> browse empty path lists `user_home`, NOT system32!
-        unlocked.store(true, Ordering::Release);
-        controller
-            .send_control(ControlMessage::FileBrowse {
-                request_id: 2,
-                path: String::new(),
-            })
-            .await
-            .unwrap();
-        let reply2 = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if let Ok(ControlMessage::FileListing(listing)) = ctrl_rx.recv().await {
-                    break listing;
-                }
-            }
-        })
-        .await
-        .unwrap();
-        assert!(reply2.error.is_empty(), "got err: {}", reply2.error);
-        assert_eq!(PathBuf::from(&reply2.path), user_home);
-        assert!(reply2.entries.iter().any(|e| e.name == "readme.txt"));
-        assert!(user_home.join("Downloads").join("YQdesk").is_dir());
-
-        // 3. Even while logged in, browsing or pulling `private` (or pulling parent `svc_root`) is blocked!
-        controller
-            .send_control(ControlMessage::FileBrowse {
-                request_id: 3,
-                path: priv_dir.to_string_lossy().into_owned(),
-            })
-            .await
-            .unwrap();
-        let priv_browse = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if let Ok(ControlMessage::FileListing(listing)) = ctrl_rx.recv().await {
-                    break listing;
-                }
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            priv_browse.error,
-            crate::service_ipc::SERVICE_PRIVATE_PATH_REFUSAL_MSG
-        );
-
-        controller
-            .send_control(ControlMessage::FilePull {
-                request_id: 4,
-                path: svc_root.to_string_lossy().into_owned(),
-            })
-            .await
-            .unwrap();
-        let priv_pull = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if let Ok(ControlMessage::FileOpResult {
-                    request_id: 4,
-                    error,
-                }) = ctrl_rx.recv().await
-                {
-                    break error;
-                }
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            priv_pull,
-            crate::service_ipc::SERVICE_PRIVATE_PATH_REFUSAL_MSG
-        );
-
-        // 4. Attempting to browse outside the logged-in user's profile is also blocked!
-        let other_dir = tmp.path().join("Users").join("OtherUser");
-        std::fs::create_dir_all(&other_dir).unwrap();
-        controller
-            .send_control(ControlMessage::FileBrowse {
-                request_id: 5,
-                path: other_dir.to_string_lossy().into_owned(),
-            })
-            .await
-            .unwrap();
-        let outside_browse = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if let Ok(ControlMessage::FileListing(listing)) = ctrl_rx.recv().await {
-                    break listing;
-                }
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            outside_browse.error,
-            crate::service_ipc::SERVICE_PROFILE_BOUNDARY_REFUSAL_MSG
-        );
-
-        // 5. Reparse point on `<USERPROFILE>\Downloads` or `Downloads\YQdesk` is rejected!
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            let victim = tmp.path().join("victim_dl");
-            std::fs::create_dir_all(&victim).unwrap();
-            let dl_yq = user_home.join("Downloads").join("YQdesk");
-            std::fs::remove_dir_all(&dl_yq).unwrap();
-            let st = std::process::Command::new("cmd.exe")
-                .args([
-                    "/C",
-                    "mklink",
-                    "/J",
-                    &dl_yq.to_string_lossy(),
-                    &victim.to_string_lossy(),
-                ])
-                .creation_flags(0x0800_0000)
-                .status()
-                .unwrap();
-            assert!(st.success());
-
-            controller
-                .send_control(ControlMessage::FileBrowse {
-                    request_id: 6,
-                    path: String::new(),
-                })
-                .await
-                .unwrap();
-            let junc_reply = tokio::time::timeout(Duration::from_secs(2), async {
-                loop {
-                    if let Ok(ControlMessage::FileListing(listing)) = ctrl_rx.recv().await {
-                        break listing;
-                    }
-                }
-            })
-            .await
-            .unwrap();
-            assert!(
-                junc_reply.error.contains("重解析点"),
-                "expected reparse point rejection, got: {}",
-                junc_reply.error
-            );
-            std::fs::remove_dir(&dl_yq).unwrap();
-        }
-
-        file_task.abort();
-        incoming_pump.abort();
-    }
-}
+#[path = "file_host_tests.rs"]
+mod tests;

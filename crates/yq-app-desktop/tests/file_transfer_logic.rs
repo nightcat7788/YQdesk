@@ -93,6 +93,7 @@ fn the_row_order_function_sorts_by_the_queue_seq_not_the_random_ids() {
         error: None,
         local_path: None,
         queue_seq: seq,
+        is_folder: false,
     };
     // 先入队的 queue_seq 更小，而它的随机 id 恰好最大（次序与 id 相反）：
     // 按 id 排会得出正好倒过来的列表。

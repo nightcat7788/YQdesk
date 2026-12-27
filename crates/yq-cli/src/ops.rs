@@ -11,12 +11,13 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 use yq_core::agent_client::agent_call;
 use yq_core::file::{
-    Direction, FileEngine, FileEngineConfig, FileEvent, FileTransport, TransferState,
-    is_real_directory, is_symlink_or_reparse,
+    Direction, FileEngine, FileEngineConfig, FileEvent, FileTransport, TREE_STATE_FILE,
+    TransferState, is_real_directory, is_symlink_or_reparse,
 };
 use yq_core::protocol::{
     AGENT_EXEC_MAX_TIMEOUT_SECS, AgentOp, AgentResponse, ControlMessage, FEATURE_FILE_TRANSFER,
-    FEATURE_FOLDER_TRANSFER, ScreenshotTarget, UiActionRequest, permission,
+    FEATURE_FOLDER_TRANSFER, FEATURE_ULTRA_FILE_TRANSFER, ScreenshotTarget, UiActionRequest,
+    permission,
 };
 use yq_core::skill::{detect_yq_cli_binary, install_ai_skills_to_home, resolve_user_home_dir};
 
@@ -340,8 +341,8 @@ pub async fn run_cp_command(
         return Err("对端不支持文件传输特性 (FEATURE_FILE_TRANSFER)".to_owned());
     }
 
-    let (recv_dir, desired_final_dst, _recv_stage_guard) =
-        prepare_local_receive_dir(is_upload, &local_path)?;
+    let (recv_dir, desired_final_dst, mut recv_stage_guard) =
+        prepare_local_receive_dir(is_upload, &local_path, &remote_path)?;
     let (ev_tx, mut ev_rx) = mpsc::channel::<FileEvent>(64);
     let engine = FileEngine::new(
         Arc::new(Arc::clone(&session)) as Arc<dyn FileTransport>,
@@ -374,14 +375,17 @@ pub async fn run_cp_command(
     let transfer_res: Result<(String, u64), String> = async {
         if is_upload {
             let is_dir = is_real_directory(&local_path);
-            if is_dir && !peer_feat.has(FEATURE_FOLDER_TRANSFER) {
-                return Err("对端不支持文件夹打包传输 (FEATURE_FOLDER_TRANSFER)".to_owned());
+            if is_dir
+                && !peer_feat.has(FEATURE_FOLDER_TRANSFER)
+                && !peer_feat.has(FEATURE_ULTRA_FILE_TRANSFER)
+            {
+                return Err("对端不支持文件夹传输 (FEATURE_FOLDER_TRANSFER)".to_owned());
             }
             let tid = if is_dir {
                 engine
                     .offer_directory(local_path.clone())
                     .await
-                    .map_err(|e| format!("打包并发送文件夹失败：{e}"))?
+                    .map_err(|e| format!("发送文件夹失败：{e}"))?
             } else {
                 engine
                     .offer(local_path.clone())
@@ -389,26 +393,33 @@ pub async fn run_cp_command(
                     .map_err(|e| format!("发送文件失败：{e}"))?
             };
 
-            let deadline = tokio::time::Instant::now() + CP_TRANSFER_TIMEOUT;
+            let mut last_done = 0u64;
+            let mut deadline = tokio::time::Instant::now() + CP_TRANSFER_TIMEOUT;
             loop {
                 tokio::select! {
                     _ = session.wait_closed() => return Err("传输中途远控连接断开".to_owned()),
-                    _ = tokio::time::sleep_until(deadline) => return Err("文件上传超时".to_owned()),
+                    _ = tokio::time::sleep_until(deadline) => return Err("文件上传超时（长时间无进度）".to_owned()),
                     ev = ev_rx.recv() => match ev {
-                        Some(FileEvent::Update(v)) if v.id == tid => match v.state {
-                            TransferState::Done => {
-                                let dest_desc = if remote_path.trim().is_empty() {
-                                    format!("{target}:Downloads/YQdesk/{}", v.name)
-                                } else {
-                                    format!("{target}:{} (已接收至 Downloads/YQdesk)", remote_path.trim())
-                                };
-                                return Ok((dest_desc, v.size));
+                        Some(FileEvent::Update(v)) if v.id == tid => {
+                            if v.done > last_done || v.state == TransferState::Paused {
+                                last_done = v.done;
+                                deadline = tokio::time::Instant::now() + CP_TRANSFER_TIMEOUT;
                             }
-                            TransferState::Failed => {
-                                return Err(format!("上传失败：{}", v.error.unwrap_or_else(|| "未知原因".into())));
+                            match v.state {
+                                TransferState::Done => {
+                                    let dest_desc = if remote_path.trim().is_empty() {
+                                        format!("{target}:Downloads/YQdesk/{}", v.name)
+                                    } else {
+                                        format!("{target}:{} (已接收至 Downloads/YQdesk)", remote_path.trim())
+                                    };
+                                    return Ok((dest_desc, v.size));
+                                }
+                                TransferState::Failed => {
+                                    return Err(format!("上传失败：{}", v.error.unwrap_or_else(|| "未知原因".into())));
+                                }
+                                _ => {}
                             }
-                            _ => {}
-                        },
+                        }
                         Some(_) => {}
                         None => return Err("文件引擎事件通道意外关闭".to_owned()),
                     }
@@ -420,26 +431,40 @@ pub async fn run_cp_command(
                 .await
                 .map_err(|e| format!("发起远端拉取失败：{e}"))?;
 
-            let deadline = tokio::time::Instant::now() + CP_TRANSFER_TIMEOUT;
+            let mut last_done = 0u64;
+            let mut deadline = tokio::time::Instant::now() + CP_TRANSFER_TIMEOUT;
             loop {
                 tokio::select! {
                     _ = session.wait_closed() => return Err("拉取中途远控连接断开".to_owned()),
-                    _ = tokio::time::sleep_until(deadline) => return Err("文件下载超时".to_owned()),
+                    _ = tokio::time::sleep_until(deadline) => return Err("文件下载超时（长时间无进度）".to_owned()),
                     ev = ev_rx.recv() => match ev {
                         Some(FileEvent::OpResult { error, .. }) if !error.is_empty() => {
                             return Err(format!("远端拒绝拉取：{error}"));
                         }
-                        Some(FileEvent::Update(v)) if v.dir == Direction::Recv => match v.state {
-                            TransferState::Done => {
-                                let landed = PathBuf::from(v.local_path.unwrap_or_default());
-                                let final_path = finalize_downloaded_path(&landed, desired_final_dst.as_deref())?;
-                                return Ok((final_path.to_string_lossy().into_owned(), v.size));
+                        Some(FileEvent::Update(v)) if v.dir == Direction::Recv => {
+                            if v.done > last_done || v.state == TransferState::Paused {
+                                last_done = v.done;
+                                deadline = tokio::time::Instant::now() + CP_TRANSFER_TIMEOUT;
                             }
-                            TransferState::Failed => {
-                                return Err(format!("下载失败：{}", v.error.unwrap_or_else(|| "未知原因".into())));
+                            match v.state {
+                                TransferState::Done => {
+                                    let landed = PathBuf::from(v.local_path.unwrap_or_default());
+                                    let final_path = finalize_downloaded_path(
+                                        &landed,
+                                        desired_final_dst.as_deref(),
+                                        v.is_folder,
+                                    )?;
+                                    if let Some(guard) = recv_stage_guard.as_mut() {
+                                        guard.mark_completed();
+                                    }
+                                    return Ok((final_path.to_string_lossy().into_owned(), v.size));
+                                }
+                                TransferState::Failed => {
+                                    return Err(format!("下载失败：{}", v.error.unwrap_or_else(|| "未知原因".into())));
+                                }
+                                _ => {}
                             }
-                            _ => {}
-                        },
+                        }
                         Some(_) => {}
                         None => return Err("文件引擎事件通道意外关闭".to_owned()),
                     }
@@ -478,21 +503,87 @@ pub async fn run_cp_command(
     Ok(())
 }
 
-/// RAII guard removing temporary `.yq-cli-recv-*` download staging directories
-/// on normal exit, error, or cancellation so zero residue remains on disk.
-struct TempRecvStageGuard {
+/// RAII guard cleaning up `.yq-cli-resume-*` renamed-download staging
+/// directories on completion, or on error when no resumable partial artifacts
+/// (`.part.yq` / `.yq_tree_state.json`) exist. When partial artifacts remain
+/// after an interrupted transfer, the deterministic staging directory is
+/// preserved so re-running `yq-cli cp` resumes cleanly from the breakpoint.
+pub(crate) struct TempRecvStageGuard {
     dir: PathBuf,
+    completed: bool,
+}
+
+impl TempRecvStageGuard {
+    fn mark_completed(&mut self) {
+        self.completed = true;
+    }
 }
 
 impl Drop for TempRecvStageGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if self.completed || !dir_has_resumable_artifacts(&self.dir) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
-fn prepare_local_receive_dir(
+fn dir_has_resumable_artifacts(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if let Some(name) = p.file_name().and_then(|n| n.to_str())
+            && (name.ends_with(".part.yq") || name.ends_with(".part.yq.json"))
+        {
+            return true;
+        }
+        if p.is_dir() && p.join(TREE_STATE_FILE).exists() {
+            return true;
+        }
+    }
+    false
+}
+
+fn remote_basename(remote_path: &str) -> Option<&str> {
+    let trimmed = remote_path.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let tail = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).trim();
+    if tail.is_empty() { None } else { Some(tail) }
+}
+
+fn names_match_for_resume(local_name: &str, remote_name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        local_name.eq_ignore_ascii_case(remote_name)
+    }
+    #[cfg(not(windows))]
+    {
+        local_name == remote_name
+    }
+}
+
+fn deterministic_resume_stage_dir(parent: &Path, local_path: &Path, remote_path: &str) -> PathBuf {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in local_path
+        .to_string_lossy()
+        .as_bytes()
+        .iter()
+        .chain(b"|")
+        .chain(remote_path.trim().as_bytes())
+    {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    parent.join(format!(".yq-cli-resume-{hash:016x}"))
+}
+
+pub(crate) fn prepare_local_receive_dir(
     is_upload: bool,
     local_path: &Path,
+    remote_path: &str,
 ) -> Result<(PathBuf, Option<PathBuf>, Option<TempRecvStageGuard>), String> {
     if is_upload {
         let tmp = std::env::temp_dir().join("yqdesk-cli-up");
@@ -500,11 +591,45 @@ fn prepare_local_receive_dir(
         return Ok((tmp, None, None));
     }
     let raw_str = local_path.to_string_lossy();
-    let looks_like_dir = local_path.is_dir() || raw_str.ends_with('/') || raw_str.ends_with('\\');
+    let explicit_dir_slash = raw_str.ends_with('/') || raw_str.ends_with('\\');
+    let local_name = local_path.file_name().and_then(|n| n.to_str());
+    let rem_name = remote_basename(remote_path);
+    let same_basename = matches!(
+        (local_name, rem_name),
+        (Some(ln), Some(rn)) if names_match_for_resume(ln, rn)
+    );
+
+    // Resuming an interrupted in-place `tree_sync` folder download when the
+    // user re-runs `yq-cli cp peer:C:\BigDir D:\BigDir`.
+    if !explicit_dir_slash
+        && same_basename
+        && local_path.is_dir()
+        && local_path.join(TREE_STATE_FILE).exists()
+    {
+        let parent = local_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建父目录 {} 失败：{e}", parent.display()))?;
+        return Ok((parent.to_path_buf(), None, None));
+    }
+
+    let looks_like_dir = local_path.is_dir() || explicit_dir_slash;
     if looks_like_dir {
         std::fs::create_dir_all(local_path)
             .map_err(|e| format!("创建本地接收目录 {} 失败：{e}", local_path.display()))?;
         Ok((local_path.to_path_buf(), None, None))
+    } else if same_basename && !local_path.exists() {
+        // Receive directly into `parent` so `.part.yq` and `tree_sync`
+        // `<root_name>` live in-place and resume seamlessly on re-run.
+        let parent = local_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建父目录 {} 失败：{e}", parent.display()))?;
+        Ok((parent.to_path_buf(), None, None))
     } else {
         let parent = local_path
             .parent()
@@ -512,25 +637,31 @@ fn prepare_local_receive_dir(
             .unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("创建父目录 {} 失败：{e}", parent.display()))?;
-        let stage = parent.join(format!(
-            ".yq-cli-recv-{}-{}",
-            std::process::id(),
-            unix_ms_now()
-        ));
+        let stage = deterministic_resume_stage_dir(parent, local_path, remote_path);
         std::fs::create_dir_all(&stage)
             .map_err(|e| format!("创建暂存目录 {} 失败：{e}", stage.display()))?;
-        let guard = TempRecvStageGuard { dir: stage.clone() };
+        let guard = TempRecvStageGuard {
+            dir: stage.clone(),
+            completed: false,
+        };
         Ok((stage, Some(local_path.to_path_buf()), Some(guard)))
     }
 }
 
-fn finalize_downloaded_path(landed: &Path, desired: Option<&Path>) -> Result<PathBuf, String> {
+pub(crate) fn finalize_downloaded_path(
+    landed: &Path,
+    desired: Option<&Path>,
+    is_folder: bool,
+) -> Result<PathBuf, String> {
     let Some(target) = desired else {
         return Ok(landed.to_path_buf());
     };
+    if landed == target {
+        return Ok(target.to_path_buf());
+    }
     let stage_parent = landed.parent().map(Path::to_path_buf);
     if target.exists() {
-        if target.is_file() {
+        if !is_folder && target.is_file() {
             let _ = std::fs::remove_file(target);
         } else {
             return Err(format!("目标路径已存在目录：{}", target.display()));
@@ -812,10 +943,10 @@ mod tests {
     #[test]
     fn temp_recv_stage_guard_cleans_staging_dir_with_partial_files_on_drop() {
         let tmp = tempfile::tempdir().unwrap();
-        let target_file = tmp.path().join("report.pdf");
+        let target_file = tmp.path().join("renamed_report.pdf");
         let stage_dir = {
             let (recv_dir, desired, guard) =
-                prepare_local_receive_dir(false, &target_file).unwrap();
+                prepare_local_receive_dir(false, &target_file, r"C:\Remote\report.pdf").unwrap();
             assert_eq!(desired, Some(target_file.clone()));
             assert!(guard.is_some());
             assert!(recv_dir.is_dir());
@@ -824,7 +955,198 @@ mod tests {
         };
         assert!(
             !stage_dir.exists(),
-            "TempRecvStageGuard must remove .yq-cli-recv-* directory on Drop"
+            "TempRecvStageGuard must remove staging directory when no resumable .part.yq exists"
         );
+    }
+
+    #[test]
+    fn resumable_stage_dir_is_preserved_for_part_yq_and_cleaned_on_completion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target_file = tmp.path().join("renamed.bin");
+        let remote = r"C:\Remote\source.bin";
+
+        let stage_dir = {
+            let (recv_dir, desired, guard) =
+                prepare_local_receive_dir(false, &target_file, remote).unwrap();
+            assert_eq!(desired, Some(target_file.clone()));
+            assert!(guard.is_some());
+            std::fs::write(recv_dir.join("source.bin.part.yq"), b"checkpoint").unwrap();
+            recv_dir
+        };
+        assert!(
+            stage_dir.exists(),
+            "deterministic staging dir must remain when .part.yq exists for resume"
+        );
+
+        let (recv_dir_2, _, mut guard_2) =
+            prepare_local_receive_dir(false, &target_file, remote).unwrap();
+        assert_eq!(
+            recv_dir_2, stage_dir,
+            "re-running cp with the same target must reuse the deterministic resume stage dir"
+        );
+        let landed = recv_dir_2.join("source.bin");
+        std::fs::write(&landed, b"complete").unwrap();
+        let _ = std::fs::remove_file(recv_dir_2.join("source.bin.part.yq"));
+        let final_path = finalize_downloaded_path(&landed, Some(&target_file), false).unwrap();
+        assert_eq!(final_path, target_file);
+        guard_2.as_mut().unwrap().mark_completed();
+        drop(guard_2);
+        assert!(!stage_dir.exists());
+        assert_eq!(std::fs::read(&target_file).unwrap(), b"complete");
+    }
+
+    #[test]
+    fn prepare_local_receive_dir_resumes_in_place_tree_sync_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst_folder = tmp.path().join("Dataset");
+        let remote = r"C:\Remote\Dataset";
+
+        // First run: destination does not exist yet -> receives directly into parent.
+        let (recv1, desired1, guard1) =
+            prepare_local_receive_dir(false, &dst_folder, remote).unwrap();
+        assert_eq!(recv1, tmp.path());
+        assert!(desired1.is_none());
+        assert!(guard1.is_none());
+
+        // Simulate interrupted tree_sync creating `<parent>/Dataset/.yq_tree_state.json`.
+        std::fs::create_dir_all(&dst_folder).unwrap();
+        std::fs::write(dst_folder.join(TREE_STATE_FILE), b"{}").unwrap();
+
+        // Second run with identical args -> detects tree_sync state and resumes in-place into `parent`!
+        let (recv2, desired2, guard2) =
+            prepare_local_receive_dir(false, &dst_folder, remote).unwrap();
+        assert_eq!(recv2, tmp.path());
+        assert!(desired2.is_none());
+        assert!(guard2.is_none());
+    }
+
+    #[tokio::test]
+    async fn cp_tree_sync_directory_and_resumed_download_over_loopback() {
+        use yq_core::testutil::connected_pair_announcing;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let remote_root = tmp.path().join("remote_root");
+        let src_dir = remote_root.join("ProjectTree");
+        std::fs::create_dir_all(src_dir.join("sub")).unwrap();
+        std::fs::write(src_dir.join("a.txt"), b"hello tree sync").unwrap();
+        std::fs::write(src_dir.join("sub").join("b.bin"), vec![0x5a; 4096]).unwrap();
+
+        let local_dst = tmp.path().join("local_out").join("ProjectTree");
+        // Pre-seed one intact file + tree state to simulate resuming an interrupted directory pull.
+        std::fs::create_dir_all(&local_dst).unwrap();
+        std::fs::write(local_dst.join("a.txt"), b"hello tree sync").unwrap();
+        std::fs::write(local_dst.join(TREE_STATE_FILE), b"{\"version\":1}").unwrap();
+
+        let feats = FEATURE_FILE_TRANSFER | FEATURE_FOLDER_TRANSFER | FEATURE_ULTRA_FILE_TRANSFER;
+        let (controlled, controller) =
+            connected_pair_announcing(permission::CONTROL, feats, feats).await;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !controller.peer_features().has(FEATURE_ULTRA_FILE_TRANSFER)
+            || !controlled.peer_features().has(FEATURE_ULTRA_FILE_TRANSFER)
+        {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let (ctrl_ev_tx, mut ctrl_ev_rx) = mpsc::channel::<FileEvent>(64);
+        let (rem_ev_tx, _rem_ev_rx) = mpsc::channel::<FileEvent>(64);
+        let remote_path_str = src_dir.to_string_lossy().into_owned();
+        let (recv_dir, desired, mut guard) =
+            prepare_local_receive_dir(false, &local_dst, &remote_path_str).unwrap();
+        assert_eq!(recv_dir, tmp.path().join("local_out"));
+
+        let ctrl_eng = FileEngine::new(
+            Arc::new(Arc::clone(&controller)) as Arc<dyn FileTransport>,
+            controller.peer_features(),
+            FileEngineConfig {
+                receive_dir: recv_dir.clone(),
+                browse_root: recv_dir,
+                granted_control: true,
+            },
+            ctrl_ev_tx,
+        )
+        .unwrap();
+        let rem_eng = FileEngine::new(
+            Arc::new(Arc::clone(&controlled)) as Arc<dyn FileTransport>,
+            controlled.peer_features(),
+            FileEngineConfig {
+                receive_dir: remote_root.clone(),
+                browse_root: remote_root.clone(),
+                granted_control: true,
+            },
+            rem_ev_tx,
+        )
+        .unwrap();
+
+        let mut c_ctrl = controller.subscribe_control();
+        let ce1 = Arc::clone(&ctrl_eng);
+        let t1 = tokio::spawn(async move {
+            while let Ok(m) = c_ctrl.recv().await {
+                ce1.on_control(&m);
+            }
+        });
+        let cs1 = Arc::clone(&controller);
+        let ce2 = Arc::clone(&ctrl_eng);
+        let t2 = tokio::spawn(async move {
+            while let Some(s) = cs1.next_file_stream().await {
+                ce2.on_stream(s);
+            }
+        });
+        let mut r_ctrl = controlled.subscribe_control();
+        let re1 = Arc::clone(&rem_eng);
+        let t3 = tokio::spawn(async move {
+            while let Ok(m) = r_ctrl.recv().await {
+                re1.on_control(&m);
+            }
+        });
+        let rs1 = Arc::clone(&controlled);
+        let re2 = Arc::clone(&rem_eng);
+        let t4 = tokio::spawn(async move {
+            while let Ok(Some(inc)) = rs1.next_incoming().await {
+                if let yq_core::transport::controlled::Incoming::File(s) = inc {
+                    re2.on_stream(s);
+                }
+            }
+        });
+
+        ctrl_eng.pull(remote_path_str).await.unwrap();
+        let done_view = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(ev) = ctrl_ev_rx.recv().await {
+                if let FileEvent::Update(v) = ev
+                    && v.dir == Direction::Recv
+                    && v.state == TransferState::Done
+                {
+                    return v;
+                }
+            }
+            panic!("file event channel closed before tree_sync completed");
+        })
+        .await
+        .unwrap();
+
+        assert!(
+            done_view.is_folder,
+            "ultra directory pull must set is_folder = true"
+        );
+        let landed = PathBuf::from(done_view.local_path.unwrap());
+        let final_dst =
+            finalize_downloaded_path(&landed, desired.as_deref(), done_view.is_folder).unwrap();
+        if let Some(g) = guard.as_mut() {
+            g.mark_completed();
+        }
+        assert_eq!(final_dst, local_dst);
+        assert_eq!(
+            std::fs::read(final_dst.join("a.txt")).unwrap(),
+            b"hello tree sync"
+        );
+        assert_eq!(
+            std::fs::read(final_dst.join("sub").join("b.bin")).unwrap(),
+            vec![0x5a; 4096]
+        );
+
+        t1.abort();
+        t2.abort();
+        t3.abort();
+        t4.abort();
     }
 }
