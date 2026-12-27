@@ -47,7 +47,7 @@ const RUNTIME_SHUTDOWN_BOUND: Duration = Duration::from_secs(3);
 
 struct FfiRuntime {
     data_dir: PathBuf,
-    runtime: Option<tokio::runtime::Runtime>,
+    runtime: Mutex<Option<tokio::runtime::Runtime>>,
     state: Arc<AppState>,
     controlling_short_id: Arc<Mutex<Option<String>>>,
     lan_cache: Arc<LanDiscoveryCache>,
@@ -259,7 +259,7 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
 
     *slot = Some(Arc::new(FfiRuntime {
         data_dir,
-        runtime: Some(rt),
+        runtime: Mutex::new(Some(rt)),
         state,
         controlling_short_id,
         lan_cache,
@@ -275,9 +275,11 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
 }
 
 /// Gracefully shuts down active sessions and the background Tokio runtime
-/// within a bounded timeout. Idempotent.
+/// within a bounded timeout. Idempotent and deterministic even if another
+/// thread temporarily holds a cloned `Arc<FfiRuntime>`.
 pub fn shutdown() {
     let taken = lock_global().take();
+    VideoSurfaceBridge::global().set_frame_callback(None, std::ptr::null_mut());
     VideoSurfaceBridge::global().clear_active();
     let Some(rt_arc) = taken else {
         return;
@@ -289,12 +291,13 @@ pub fn shutdown() {
     rt_arc.controlled.request_disconnect();
     rt_arc.controlled.shutdown();
 
-    // If this was the last strong reference, wait briefly for the controlled
-    // host to close its endpoint cleanly before shutting down the Tokio runtime.
-    if let Ok(mut owned) = Arc::try_unwrap(rt_arc)
-        && let Some(rt) = owned.runtime.take()
-    {
-        if let Some(host_task) = owned.controlled.take_host_task() {
+    let maybe_rt = rt_arc
+        .runtime
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some(rt) = maybe_rt {
+        if let Some(host_task) = rt_arc.controlled.take_host_task() {
             rt.block_on(async {
                 let _ = tokio::time::timeout(Duration::from_secs(2), host_task).await;
             });
@@ -1689,5 +1692,26 @@ mod tests {
             json_val["lanDevices"][0]["gnbIp"],
             serde_json::json!("10.199.0.2")
         );
+    }
+
+    #[test]
+    fn shutdown_deterministically_shuts_down_runtime_even_with_concurrent_arc_clone() {
+        let dir = tempfile::tempdir().unwrap();
+        init(Some(&dir.path().to_string_lossy())).unwrap();
+
+        // Simulate a concurrent caller holding a cloned `Arc<FfiRuntime>` across `shutdown()`.
+        let concurrent_ref = current_runtime().expect("runtime initialized");
+        assert!(concurrent_ref.runtime.lock().unwrap().is_some());
+
+        shutdown();
+
+        // Even while `concurrent_ref` is still alive, `shutdown()` MUST have taken
+        // and shut down the Tokio runtime deterministically.
+        assert!(
+            concurrent_ref.runtime.lock().unwrap().is_none(),
+            "shutdown() must deterministically take and shut down tokio runtime despite concurrent Arc clone"
+        );
+        assert!(current_runtime().is_none());
+        drop(concurrent_ref);
     }
 }

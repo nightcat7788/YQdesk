@@ -42,6 +42,8 @@ pub mod gpu_wait;
 #[cfg(windows)]
 pub mod input;
 #[cfg(windows)]
+pub mod job_object;
+#[cfg(windows)]
 pub mod media;
 #[cfg(windows)]
 mod mf_common;

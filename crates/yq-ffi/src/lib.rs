@@ -162,10 +162,13 @@ pub unsafe extern "C" fn yq_ffi_free_string(ptr: *mut c_char) {
 /// Safe to call from any thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn yq_ffi_get_state_json() -> *mut c_char {
-    match catch_unwind(AssertUnwindSafe(runtime::get_state_json)) {
-        Ok(json) => into_c_string(json),
-        Err(_) => into_c_string("{}".to_owned()),
-    }
+    catch_unwind(AssertUnwindSafe(
+        || into_c_string(runtime::get_state_json()),
+    ))
+    .unwrap_or_else(|_| {
+        catch_unwind(AssertUnwindSafe(|| into_c_string("{}".to_owned())))
+            .unwrap_or(std::ptr::null_mut())
+    })
 }
 
 /// Returns a newly allocated JSON state snapshot only when the state revision
@@ -203,17 +206,20 @@ pub unsafe extern "C" fn yq_ffi_get_state_json_since(
 /// string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn yq_ffi_dispatch_json(cmd_json: *const c_char) -> *mut c_char {
-    let out = match catch_unwind(AssertUnwindSafe(|| {
-        match unsafe { c_str_to_opt(cmd_json) } {
+    catch_unwind(AssertUnwindSafe(|| {
+        let out = match unsafe { c_str_to_opt(cmd_json) } {
             Ok(Some(cmd)) => runtime::dispatch_json(cmd),
             Ok(None) => DispatchResponse::err("cmd_json 不能为空指针").to_json(),
             Err(err) => DispatchResponse::err(err).to_json(),
-        }
-    })) {
-        Ok(json) => json,
-        Err(_) => DispatchResponse::err("FFI 内部发生异常").to_json(),
-    };
-    into_c_string(out)
+        };
+        into_c_string(out)
+    }))
+    .unwrap_or_else(|_| {
+        catch_unwind(AssertUnwindSafe(|| {
+            into_c_string(DispatchResponse::err("FFI 内部发生异常").to_json())
+        }))
+        .unwrap_or(std::ptr::null_mut())
+    })
 }
 
 // ===========================================================================

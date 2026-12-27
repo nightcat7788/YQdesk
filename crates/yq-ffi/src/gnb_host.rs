@@ -35,6 +35,9 @@ use crate::state::{
 };
 
 pub const GNB_CTL_POLL_INTERVAL: Duration = Duration::from_millis(2_500);
+/// Hard wall-clock timeout for a single `gnb_ctl.exe` invocation (`2s`).
+pub const GNB_CTL_TIMEOUT: Duration = Duration::from_secs(2);
+const GNB_CTL_MAX_STDOUT_BYTES: usize = 256 * 1024;
 const GNB_LEASE_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 
 fn default_mode_string() -> String {
@@ -125,7 +128,8 @@ pub fn save_gnb_settings(data_dir: &Path, settings: &GnbSettingsFile) -> Result<
     })
 }
 
-/// Probes `<exe_dir>\gnb` -> `<exe_dir>` -> `CARGO_MANIFEST_DIR/../../vendor/gnb-win64`.
+/// Probes `<exe_dir>\gnb` -> `<exe_dir>` (plus `CARGO_MANIFEST_DIR/../../vendor/gnb-win64`
+/// in debug builds only).
 pub fn probe_gnb_binaries_for_gui() -> GnbBinaryProbe {
     let mut dirs = Vec::with_capacity(3);
     if let Ok(exe) = std::env::current_exe()
@@ -134,6 +138,7 @@ pub fn probe_gnb_binaries_for_gui() -> GnbBinaryProbe {
         dirs.push(exe_dir.join("gnb"));
         dirs.push(exe_dir.to_path_buf());
     }
+    #[cfg(debug_assertions)]
     dirs.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/gnb-win64"));
 
     let mut fallback = GnbBinaryProbe::default();
@@ -430,6 +435,8 @@ pub trait GnbProcessBackend: Send + Sync {
 enum RunningLocalGnb {
     Child {
         child: std::process::Child,
+        #[cfg(windows)]
+        _job: Option<yq_platform_windows::job_object::KillOnCloseJob>,
         spec: OwnerGnbSpec,
     },
     #[cfg(windows)]
@@ -699,8 +706,23 @@ impl GnbProcessBackend for OsGnbProcessBackend {
                 let child = cmd
                     .spawn()
                     .map_err(|e| format!("启动 gnb.exe 子进程失败：{e}"))?;
+                let job = match yq_platform_windows::job_object::KillOnCloseJob::new() {
+                    Ok(j) => {
+                        if let Err(err) = j.assign_child(&child) {
+                            tracing::warn!(error = %err, "绑定本地 gnb.exe 至 Job Object 失败");
+                            None
+                        } else {
+                            Some(j)
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "创建本地 gnb.exe Job Object 失败");
+                        None
+                    }
+                };
                 *guard = Some(RunningLocalGnb::Child {
                     child,
+                    _job: job,
                     spec: spec.clone(),
                 });
                 Ok(())
@@ -746,17 +768,62 @@ impl GnbProcessBackend for OsGnbProcessBackend {
             .arg(ctl_block_path)
             .arg("-s")
             .arg("--address-secure=off")
-            .stdin(std::process::Stdio::null());
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000);
         }
-        let output = cmd
-            .output()
-            .map_err(|e| format!("执行 gnb_ctl.exe 失败：{e}"))?;
-        parse_gnb_ctl_status(&String::from_utf8_lossy(&output.stdout))
+        let stdout = run_gnb_ctl_with_timeout(cmd, GNB_CTL_TIMEOUT)?;
+        parse_gnb_ctl_status(&stdout)
     }
+}
+
+fn run_gnb_ctl_with_timeout(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+) -> Result<String, String> {
+    use std::io::Read;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("执行 gnb_ctl.exe 失败：{e}"))?;
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法捕获 gnb_ctl.exe stdout".to_owned())?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe
+            .take(GNB_CTL_MAX_STDOUT_BYTES as u64)
+            .read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let timed_out = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break false,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("等待 gnb_ctl.exe 退出失败：{e}"));
+            }
+        }
+    };
+    let bytes = reader.join().unwrap_or_default();
+    if timed_out {
+        return Err(format!("gnb_ctl.exe 超时（>{}ms）", timeout.as_millis()));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 pub struct GnbHost {
@@ -1107,7 +1174,7 @@ impl GnbHost {
                         &mut cached_lease,
                         &mut last_service_spec,
                         &service,
-                        &*backend,
+                        &backend,
                     )
                     .await;
                     busy.store(false, Ordering::Release);
@@ -1206,7 +1273,7 @@ async fn reconcile_enabled_step(
     cached_lease: &mut Option<(String, GnbMeshLease, Instant)>,
     last_service_spec: &mut Option<OwnerGnbSpec>,
     service: &ServiceCoordinator,
-    backend: &dyn GnbProcessBackend,
+    backend: &Arc<dyn GnbProcessBackend>,
 ) -> Result<ReconcileOutcome, String> {
     let mode = GnbMode::parse(&settings.mode)
         .ok_or_else(|| format!("无效的组网模式：{}", settings.mode))?;
@@ -1376,50 +1443,68 @@ async fn reconcile_enabled_step(
     backend.start_or_restart(probe, &spec, &ctl_map_path, user_initiated)?;
     let proc_running = backend.is_running();
 
-    let (local_id, vip, peers, direct_count, msg, kind) =
-        match backend.query_status(probe, &ctl_map_path) {
-            Ok(ctl) => {
-                let lid = ctl.local_node_id.unwrap_or(spec.node_id);
-                let lvip = ctl
-                    .local_virtual_ip
-                    .map(|ip| ip.to_string())
-                    .unwrap_or_else(|| spec.virtual_ip.clone());
-                let mut peer_snaps: Vec<GnbPeerSnapshot> = ctl
-                    .peers()
-                    .map(|n| GnbPeerSnapshot {
-                        node_id: n.node_id,
-                        label: labels_by_node
-                            .get(&n.node_id)
-                            .cloned()
-                            .unwrap_or_else(|| format!("Node {}", n.node_id)),
-                        virtual_ip: n.tun_ipv4.map(|ip| ip.to_string()).unwrap_or_default(),
-                        direct: n.direct,
-                        latency_ms: n.latency_ms,
-                        rx_bytes: n.in_bytes,
-                        tx_bytes: n.out_bytes,
-                    })
-                    .collect();
-                peer_snaps.sort_by_key(|p| p.node_id);
-                let d_count = peer_snaps.iter().filter(|p| p.direct).count() as u32;
-                let text = format!(
-                    "OpenGNB 运行中 · 本机 {lvip} (Node {lid}) · 直连 {d_count}/{} 台",
-                    peer_snaps.len()
-                );
-                (lid, lvip, peer_snaps, d_count, text, "ok".to_owned())
-            }
-            Err(_) if proc_running => (
-                spec.node_id,
-                spec.virtual_ip.clone(),
-                fallback_peers_from_lease(spec.node_id, &lease_peers),
-                0,
-                format!(
-                    "OpenGNB 正在初始化 WinTun 网卡 · 本机 {} (Node {})…",
-                    spec.virtual_ip, spec.node_id
-                ),
-                "info".to_owned(),
+    let query_res = {
+        let backend_bg = Arc::clone(backend);
+        let probe_bg = probe.clone();
+        let ctl_bg = ctl_map_path.clone();
+        match tokio::time::timeout(
+            GNB_CTL_TIMEOUT,
+            tokio::task::spawn_blocking(move || backend_bg.query_status(&probe_bg, &ctl_bg)),
+        )
+        .await
+        {
+            Ok(Ok(res)) => res,
+            Ok(Err(join_err)) => Err(format!("采样 gnb_ctl 任务异常：{join_err}")),
+            Err(_) => Err(format!(
+                "gnb_ctl 采样超时（>{}ms）",
+                GNB_CTL_TIMEOUT.as_millis()
+            )),
+        }
+    };
+
+    let (local_id, vip, peers, direct_count, msg, kind) = match query_res {
+        Ok(ctl) => {
+            let lid = ctl.local_node_id.unwrap_or(spec.node_id);
+            let lvip = ctl
+                .local_virtual_ip
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| spec.virtual_ip.clone());
+            let mut peer_snaps: Vec<GnbPeerSnapshot> = ctl
+                .peers()
+                .map(|n| GnbPeerSnapshot {
+                    node_id: n.node_id,
+                    label: labels_by_node
+                        .get(&n.node_id)
+                        .cloned()
+                        .unwrap_or_else(|| format!("Node {}", n.node_id)),
+                    virtual_ip: n.tun_ipv4.map(|ip| ip.to_string()).unwrap_or_default(),
+                    direct: n.direct,
+                    latency_ms: n.latency_ms,
+                    rx_bytes: n.in_bytes,
+                    tx_bytes: n.out_bytes,
+                })
+                .collect();
+            peer_snaps.sort_by_key(|p| p.node_id);
+            let d_count = peer_snaps.iter().filter(|p| p.direct).count() as u32;
+            let text = format!(
+                "OpenGNB 运行中 · 本机 {lvip} (Node {lid}) · 直连 {d_count}/{} 台",
+                peer_snaps.len()
+            );
+            (lid, lvip, peer_snaps, d_count, text, "ok".to_owned())
+        }
+        Err(_) if proc_running => (
+            spec.node_id,
+            spec.virtual_ip.clone(),
+            fallback_peers_from_lease(spec.node_id, &lease_peers),
+            0,
+            format!(
+                "OpenGNB 正在初始化 WinTun 网卡 · 本机 {} (Node {})…",
+                spec.virtual_ip, spec.node_id
             ),
-            Err(err) => return Err(format!("OpenGNB 进程未就绪：{err}")),
-        };
+            "info".to_owned(),
+        ),
+        Err(err) => return Err(format!("OpenGNB 进程未就绪：{err}")),
+    };
 
     Ok(ReconcileOutcome {
         binary_found: probe.binary_found,

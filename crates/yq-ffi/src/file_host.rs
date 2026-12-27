@@ -1141,7 +1141,7 @@ fn ensure_service_user_file_engine(
     svc_ctx: &crate::service_ipc::ServiceAgentContext,
     active: &mut Option<(PathBuf, Arc<FileEngine>)>,
 ) -> Result<(PathBuf, Arc<FileEngine>), String> {
-    let profile_dir = match svc_ctx.resolve_logged_in_user_profile() {
+    let profile_dir = match svc_ctx.ensure_unlocked_user_desktop() {
         Ok(dir) => dir,
         Err(reason) => {
             // Drop any previously mounted engine immediately so in-flight transfers
@@ -1158,13 +1158,12 @@ fn ensure_service_user_file_engine(
     if let Some((cur_profile, eng)) = active.as_ref()
         && cur_profile == &profile_dir
     {
+        // Re-verify `<USERPROFILE>\Downloads\YQdesk` reparse-point chain on reuse.
+        let _ = svc_ctx.ensure_user_receive_dir_safe(&profile_dir)?;
         return Ok((cur_profile.clone(), Arc::clone(eng)));
     }
 
-    let recv_dir = profile_dir.join("Downloads").join("YQdesk");
-    svc_ctx.check_file_path_allowed(&recv_dir.to_string_lossy(), &profile_dir, false)?;
-    std::fs::create_dir_all(&recv_dir)
-        .map_err(|e| format!("无法初始化登录用户文件接收目录：{e}"))?;
+    let recv_dir = svc_ctx.ensure_user_receive_dir_safe(&profile_dir)?;
 
     let (events_tx, mut events_rx) = mpsc::channel::<FileEvent>(FILE_EVENTS_QUEUE);
     let cfg = FileEngineConfig {
@@ -1250,10 +1249,10 @@ async fn run_service_gated_file_loop(
                     let path_check = match &msg {
                         ControlMessage::FileBrowse { path, .. }
                         | ControlMessage::FileMkdir { path, .. } => {
-                            svc_ctx.check_file_path_allowed(path, &profile_dir, false)
+                            svc_ctx.check_user_profile_boundary(path, &profile_dir, false)
                         }
                         ControlMessage::FilePull { path, .. } => {
-                            svc_ctx.check_file_path_allowed(path, &profile_dir, true)
+                            svc_ctx.check_user_profile_boundary(path, &profile_dir, true)
                         }
                         _ => Ok(()),
                     };
@@ -1722,6 +1721,75 @@ mod tests {
             priv_pull,
             crate::service_ipc::SERVICE_PRIVATE_PATH_REFUSAL_MSG
         );
+
+        // 4. Attempting to browse outside the logged-in user's profile is also blocked!
+        let other_dir = tmp.path().join("Users").join("OtherUser");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        controller
+            .send_control(ControlMessage::FileBrowse {
+                request_id: 5,
+                path: other_dir.to_string_lossy().into_owned(),
+            })
+            .await
+            .unwrap();
+        let outside_browse = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(ControlMessage::FileListing(listing)) = ctrl_rx.recv().await {
+                    break listing;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            outside_browse.error,
+            crate::service_ipc::SERVICE_PROFILE_BOUNDARY_REFUSAL_MSG
+        );
+
+        // 5. Reparse point on `<USERPROFILE>\Downloads` or `Downloads\YQdesk` is rejected!
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let victim = tmp.path().join("victim_dl");
+            std::fs::create_dir_all(&victim).unwrap();
+            let dl_yq = user_home.join("Downloads").join("YQdesk");
+            std::fs::remove_dir_all(&dl_yq).unwrap();
+            let st = std::process::Command::new("cmd.exe")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &dl_yq.to_string_lossy(),
+                    &victim.to_string_lossy(),
+                ])
+                .creation_flags(0x0800_0000)
+                .status()
+                .unwrap();
+            assert!(st.success());
+
+            controller
+                .send_control(ControlMessage::FileBrowse {
+                    request_id: 6,
+                    path: String::new(),
+                })
+                .await
+                .unwrap();
+            let junc_reply = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Ok(ControlMessage::FileListing(listing)) = ctrl_rx.recv().await {
+                        break listing;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                junc_reply.error.contains("重解析点"),
+                "expected reparse point rejection, got: {}",
+                junc_reply.error
+            );
+            std::fs::remove_dir(&dl_yq).unwrap();
+        }
 
         file_task.abort();
         incoming_pump.abort();

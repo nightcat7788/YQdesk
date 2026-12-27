@@ -32,6 +32,10 @@ pub const SERVICE_LOCKED_REFUSAL_MSG: &str =
 /// `%ProgramData%\YQdesk\private` (or pull an ancestor directory containing it).
 pub const SERVICE_PRIVATE_PATH_REFUSAL_MSG: &str = "已拦截访问系统服务受保护私密目录";
 
+/// Refusal string when a remote peer in Windows `SYSTEM` service mode attempts
+/// to escape outside the logged-in interactive user's profile directory.
+pub const SERVICE_PROFILE_BOUNDARY_REFUSAL_MSG: &str = "服务态仅允许访问当前登录用户主目录内的文件";
+
 static OWNER_CONTROL_RMW_LOCK: Mutex<()> = Mutex::new(());
 
 /// Validated GNB launch specification written by the desktop owner into
@@ -400,6 +404,172 @@ impl ServiceAgentContext {
         {
             Err(SERVICE_LOCKED_REFUSAL_MSG.to_owned())
         }
+    }
+
+    /// Alias for [`Self::resolve_logged_in_user_profile`] enforcing that the
+    /// active console desktop is unlocked (`!= Winlogon`) and has a logged-in
+    /// interactive desktop user.
+    pub fn ensure_unlocked_user_desktop(&self) -> Result<PathBuf, String> {
+        self.resolve_logged_in_user_profile()
+    }
+
+    /// Verifies that `<USERPROFILE>` -> `Downloads` -> `YQdesk` contains ZERO
+    /// NTFS reparse points / symlinks along the entire chain, remains strictly
+    /// inside `profile_dir`, and never touches `%ProgramData%\YQdesk\{private,gnb}`.
+    /// Creates `Downloads\YQdesk` (under console-user impersonation when in
+    /// real Windows service mode) and re-verifies no reparse points after creation.
+    pub fn ensure_user_receive_dir_safe(&self, profile_dir: &Path) -> Result<PathBuf, String> {
+        ensure_not_reparse_point(profile_dir)?;
+        let downloads_dir = profile_dir.join("Downloads");
+        ensure_not_reparse_point(&downloads_dir)?;
+        let recv_dir = downloads_dir.join("YQdesk");
+        ensure_not_reparse_point(&recv_dir)?;
+
+        self.check_file_path_allowed(&recv_dir.to_string_lossy(), profile_dir, false)?;
+
+        let create_dirs = || -> Result<(), String> {
+            std::fs::create_dir_all(&recv_dir)
+                .map_err(|e| format!("无法初始化登录用户文件接收目录：{e}"))
+        };
+
+        #[cfg(windows)]
+        {
+            let use_impersonation = {
+                #[cfg(test)]
+                {
+                    !self.has_fake_probe()
+                }
+                #[cfg(not(test))]
+                {
+                    true
+                }
+            };
+            if use_impersonation {
+                let _imp = yq_platform_windows::sysinfo::ConsoleUserImpersonationGuard::enter(
+                    self.console_session_id,
+                )?;
+                create_dirs()?;
+            } else {
+                create_dirs()?;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            create_dirs()?;
+        }
+
+        // Re-verify the entire chain after creation to close TOCTOU windows.
+        ensure_not_reparse_point(profile_dir)?;
+        ensure_not_reparse_point(&downloads_dir)?;
+        ensure_not_reparse_point(&recv_dir)?;
+
+        let prof_comps = normalize_comparable_components(profile_dir);
+        let recv_comps = normalize_comparable_components(&recv_dir);
+        if prof_comps.is_empty()
+            || recv_comps.len() < prof_comps.len()
+            || !recv_comps.starts_with(&prof_comps)
+        {
+            return Err(SERVICE_PROFILE_BOUNDARY_REFUSAL_MSG.to_owned());
+        }
+        self.check_file_path_allowed(&recv_dir.to_string_lossy(), profile_dir, false)?;
+        Ok(recv_dir)
+    }
+
+    /// Enforces service-mode file boundary rules for `raw_path`:
+    /// 1. Rejects `%ProgramData%\YQdesk\{private,gnb}` (and ancestor pulls).
+    /// 2. Rejects NTFS reparse points on `target` and every ancestor between
+    ///    `profile_dir` and `target`.
+    /// 3. Confines access strictly inside `profile_dir` (the logged-in desktop
+    ///    user's home directory).
+    /// 4. In real Windows service mode, probes the existing path (or nearest
+    ///    existing ancestor) under [`ConsoleUserImpersonationGuard`] so `SYSTEM`
+    ///    never bypasses the logged-in user's NTFS permissions.
+    pub fn check_user_profile_boundary(
+        &self,
+        raw_path: &str,
+        profile_dir: &Path,
+        is_pull: bool,
+    ) -> Result<(), String> {
+        self.check_file_path_allowed(raw_path, profile_dir, is_pull)?;
+
+        let trimmed = raw_path.trim();
+        let target = if trimmed.is_empty() {
+            profile_dir.to_path_buf()
+        } else {
+            let pb = PathBuf::from(trimmed);
+            if pb.is_absolute() {
+                pb
+            } else {
+                profile_dir.join(pb)
+            }
+        };
+
+        ensure_not_reparse_point(profile_dir)?;
+        ensure_not_reparse_point(&target)?;
+
+        // Check every intermediate path segment inside `profile_dir` for junctions/symlinks.
+        let mut cursor = target.as_path();
+        while cursor != profile_dir {
+            ensure_not_reparse_point(cursor)?;
+            match cursor.parent() {
+                Some(p) if p != cursor => cursor = p,
+                _ => break,
+            }
+        }
+
+        let prof_comps = normalize_comparable_components(profile_dir);
+        let target_comps = normalize_comparable_components(&target);
+        if prof_comps.is_empty()
+            || target_comps.len() < prof_comps.len()
+            || !target_comps.starts_with(&prof_comps)
+        {
+            return Err(SERVICE_PROFILE_BOUNDARY_REFUSAL_MSG.to_owned());
+        }
+
+        #[cfg(windows)]
+        {
+            let use_impersonation = {
+                #[cfg(test)]
+                {
+                    !self.has_fake_probe()
+                }
+                #[cfg(not(test))]
+                {
+                    true
+                }
+            };
+            if use_impersonation {
+                let _imp = yq_platform_windows::sysinfo::ConsoleUserImpersonationGuard::enter(
+                    self.console_session_id,
+                )?;
+                let mut probe_path = target.as_path();
+                while !probe_path.exists() {
+                    match probe_path.parent() {
+                        Some(p) if p != probe_path => probe_path = p,
+                        _ => break,
+                    }
+                }
+                if probe_path.exists() {
+                    let md = std::fs::symlink_metadata(probe_path)
+                        .map_err(|e| format!("当前登录用户无权访问该路径：{e}"))?;
+                    if is_metadata_reparse_or_symlink(&md) {
+                        return Err(format!(
+                            "检测到重解析点或符号链接，已拒绝访问：{}",
+                            probe_path.display()
+                        ));
+                    }
+                    if md.is_dir() {
+                        let _ = std::fs::read_dir(probe_path)
+                            .map_err(|e| format!("当前登录用户无权读取目录：{e}"))?;
+                    } else if is_pull {
+                        let _ = std::fs::File::open(probe_path)
+                            .map_err(|e| format!("当前登录用户无权读取文件：{e}"))?;
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// Enforces that `raw_path` (resolved against `browse_root` when empty)

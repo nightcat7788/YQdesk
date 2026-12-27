@@ -340,7 +340,8 @@ pub async fn run_cp_command(
         return Err("对端不支持文件传输特性 (FEATURE_FILE_TRANSFER)".to_owned());
     }
 
-    let (recv_dir, desired_final_dst) = prepare_local_receive_dir(is_upload, &local_path)?;
+    let (recv_dir, desired_final_dst, _recv_stage_guard) =
+        prepare_local_receive_dir(is_upload, &local_path)?;
     let (ev_tx, mut ev_rx) = mpsc::channel::<FileEvent>(64);
     let engine = FileEngine::new(
         Arc::new(Arc::clone(&session)) as Arc<dyn FileTransport>,
@@ -477,21 +478,33 @@ pub async fn run_cp_command(
     Ok(())
 }
 
+/// RAII guard removing temporary `.yq-cli-recv-*` download staging directories
+/// on normal exit, error, or cancellation so zero residue remains on disk.
+struct TempRecvStageGuard {
+    dir: PathBuf,
+}
+
+impl Drop for TempRecvStageGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 fn prepare_local_receive_dir(
     is_upload: bool,
     local_path: &Path,
-) -> Result<(PathBuf, Option<PathBuf>), String> {
+) -> Result<(PathBuf, Option<PathBuf>, Option<TempRecvStageGuard>), String> {
     if is_upload {
         let tmp = std::env::temp_dir().join("yqdesk-cli-up");
         std::fs::create_dir_all(&tmp).map_err(|e| format!("创建临时目录失败：{e}"))?;
-        return Ok((tmp, None));
+        return Ok((tmp, None, None));
     }
     let raw_str = local_path.to_string_lossy();
     let looks_like_dir = local_path.is_dir() || raw_str.ends_with('/') || raw_str.ends_with('\\');
     if looks_like_dir {
         std::fs::create_dir_all(local_path)
             .map_err(|e| format!("创建本地接收目录 {} 失败：{e}", local_path.display()))?;
-        Ok((local_path.to_path_buf(), None))
+        Ok((local_path.to_path_buf(), None, None))
     } else {
         let parent = local_path
             .parent()
@@ -499,10 +512,15 @@ fn prepare_local_receive_dir(
             .unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("创建父目录 {} 失败：{e}", parent.display()))?;
-        let stage = parent.join(format!(".yq-cli-recv-{}", unix_ms_now()));
+        let stage = parent.join(format!(
+            ".yq-cli-recv-{}-{}",
+            std::process::id(),
+            unix_ms_now()
+        ));
         std::fs::create_dir_all(&stage)
             .map_err(|e| format!("创建暂存目录 {} 失败：{e}", stage.display()))?;
-        Ok((stage, Some(local_path.to_path_buf())))
+        let guard = TempRecvStageGuard { dir: stage.clone() };
+        Ok((stage, Some(local_path.to_path_buf()), Some(guard)))
     }
 }
 
@@ -785,4 +803,28 @@ pub fn run_skill_install_command(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temp_recv_stage_guard_cleans_staging_dir_with_partial_files_on_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target_file = tmp.path().join("report.pdf");
+        let stage_dir = {
+            let (recv_dir, desired, guard) =
+                prepare_local_receive_dir(false, &target_file).unwrap();
+            assert_eq!(desired, Some(target_file.clone()));
+            assert!(guard.is_some());
+            assert!(recv_dir.is_dir());
+            std::fs::write(recv_dir.join("partial.part"), b"incomplete").unwrap();
+            recv_dir
+        };
+        assert!(
+            !stage_dir.exists(),
+            "TempRecvStageGuard must remove .yq-cli-recv-* directory on Drop"
+        );
+    }
 }

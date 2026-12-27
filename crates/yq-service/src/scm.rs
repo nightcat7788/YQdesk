@@ -4,10 +4,115 @@
 
 use std::path::{Path, PathBuf};
 
-use yq_ffi::{quote_windows_arg, service_private_dir};
+use yq_ffi::{
+    ensure_not_reparse_point, ensure_tree_no_reparse_points, quote_windows_arg, service_private_dir,
+};
 
 #[cfg(windows)]
 use std::sync::OnceLock;
+
+/// Returns the default protected service binary staging directory
+/// (`%ProgramFiles%\YQdesk`).
+pub fn default_program_files_install_dir() -> PathBuf {
+    let base = std::env::var_os("ProgramFiles")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    base.join("YQdesk")
+}
+
+fn same_canonical_path(a: &Path, b: &Path) -> bool {
+    let Ok(ca) = std::fs::canonicalize(a) else {
+        return false;
+    };
+    let Ok(cb) = std::fs::canonicalize(b) else {
+        return false;
+    };
+    ca.to_string_lossy()
+        .eq_ignore_ascii_case(&cb.to_string_lossy())
+}
+
+fn copy_regular_non_reparse_file(src: &Path, dst: &Path) -> Result<(), String> {
+    ensure_not_reparse_point(src)?;
+    ensure_not_reparse_point(dst)?;
+    let md = std::fs::symlink_metadata(src)
+        .map_err(|e| format!("读取 {} 元数据失败：{e}", src.display()))?;
+    if !md.is_file() {
+        return Err(format!("待托管文件不是常规文件：{}", src.display()));
+    }
+    if same_canonical_path(src, dst) {
+        return Ok(());
+    }
+    std::fs::copy(src, dst)
+        .map_err(|e| format!("托管复制 {} -> {} 失败：{e}", src.display(), dst.display()))?;
+    Ok(())
+}
+
+/// Validates that `exe_path`, optional sibling `yq-cli.exe` / `gnb\*`, and
+/// `target_dir` contain zero NTFS reparse points, copies the binaries into
+/// `target_dir`, optionally applies `PROGRAM_FILES_BIN_SDDL` (`SY`/`BA` write
+/// only), and returns the staged `yq-service.exe` path.
+pub fn stage_service_binaries_to_dir(
+    exe_path: &Path,
+    target_dir: &Path,
+    apply_sddl: bool,
+) -> Result<PathBuf, String> {
+    ensure_not_reparse_point(exe_path)?;
+    let src_dir = exe_path
+        .parent()
+        .ok_or_else(|| format!("无法确定 {} 所在目录", exe_path.display()))?;
+    ensure_not_reparse_point(src_dir)?;
+
+    ensure_tree_no_reparse_points(target_dir)?;
+    std::fs::create_dir_all(target_dir)
+        .map_err(|e| format!("创建托管目录 {} 失败：{e}", target_dir.display()))?;
+    ensure_tree_no_reparse_points(target_dir)?;
+
+    let staged_exe = target_dir.join("yq-service.exe");
+    copy_regular_non_reparse_file(exe_path, &staged_exe)?;
+
+    let src_cli = src_dir.join("yq-cli.exe");
+    if src_cli.exists() {
+        ensure_not_reparse_point(&src_cli)?;
+        if std::fs::symlink_metadata(&src_cli).is_ok_and(|m| m.is_file()) {
+            copy_regular_non_reparse_file(&src_cli, &target_dir.join("yq-cli.exe"))?;
+        }
+    }
+
+    let src_gnb = src_dir.join("gnb");
+    if src_gnb.exists() {
+        ensure_not_reparse_point(&src_gnb)?;
+        if std::fs::symlink_metadata(&src_gnb).is_ok_and(|m| m.is_dir()) {
+            let dst_gnb = target_dir.join("gnb");
+            ensure_tree_no_reparse_points(&dst_gnb)?;
+            std::fs::create_dir_all(&dst_gnb)
+                .map_err(|e| format!("创建托管目录 {} 失败：{e}", dst_gnb.display()))?;
+            let entries = std::fs::read_dir(&src_gnb)
+                .map_err(|e| format!("扫描 {} 失败：{e}", src_gnb.display()))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| format!("读取 gnb 目录项失败：{e}"))?;
+                let child = entry.path();
+                ensure_not_reparse_point(&child)?;
+                if std::fs::symlink_metadata(&child).is_ok_and(|m| m.is_file()) {
+                    copy_regular_non_reparse_file(&child, &dst_gnb.join(entry.file_name()))?;
+                }
+            }
+        }
+    }
+
+    if apply_sddl {
+        let owner_code = crate::acl::preferred_service_owner_code();
+        let bin_sddl =
+            crate::acl::with_protected_owner_sddl(crate::acl::PROGRAM_FILES_BIN_SDDL, owner_code);
+        crate::acl::apply_sddl_to_path(target_dir, &bin_sddl)?;
+        let dst_gnb = target_dir.join("gnb");
+        if dst_gnb.is_dir() {
+            crate::acl::apply_sddl_to_path(&dst_gnb, &bin_sddl)?;
+        }
+    }
+
+    Ok(staged_exe)
+}
 
 /// Builds the SCM binary path (`"<exe>" --service --data-dir "<root>"`) stored
 /// in the Windows service configuration.
@@ -71,7 +176,8 @@ mod win_impl {
     use windows::core::{PCWSTR, PWSTR};
 
     use crate::acl::{
-        PRIVATE_DIR_SDDL, apply_sddl_to_path, seed_user_data, setup_program_data_layout,
+        PRIVATE_DIR_SDDL, apply_sddl_to_path, preferred_service_owner_code, seed_user_data,
+        setup_program_data_layout, with_protected_owner_sddl,
     };
     use crate::supervisor::{mark_service_stopped, run_supervisor_loop};
 
@@ -182,8 +288,17 @@ mod win_impl {
         if let Some(seed_dir) = seed_from {
             let private_dir = service_private_dir(root_dir);
             seed_user_data(seed_dir, &private_dir)?;
-            apply_sddl_to_path(&private_dir, PRIVATE_DIR_SDDL)?;
+            let priv_sddl =
+                with_protected_owner_sddl(PRIVATE_DIR_SDDL, preferred_service_owner_code());
+            apply_sddl_to_path(&private_dir, &priv_sddl)?;
         }
+
+        let effective_exe = if !custom_data_dir {
+            stage_service_binaries_to_dir(exe_path, &default_program_files_install_dir(), true)?
+        } else {
+            ensure_not_reparse_point(exe_path)?;
+            exe_path.to_path_buf()
+        };
 
         let scm = ScmGuard(
             unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS) }
@@ -193,7 +308,7 @@ mod win_impl {
         let name_wide = to_wide_nul(yq_ffi::SERVICE_NAME);
         let display_wide = to_wide_nul(yq_ffi::SERVICE_DISPLAY_NAME);
         let bin_cmd = build_service_binary_path(
-            exe_path,
+            &effective_exe,
             if custom_data_dir {
                 Some(root_dir)
             } else {
@@ -267,7 +382,9 @@ mod win_impl {
         if let Some(seed_dir) = seed_from {
             let private_dir = service_private_dir(root_dir);
             seed_user_data(seed_dir, &private_dir)?;
-            apply_sddl_to_path(&private_dir, PRIVATE_DIR_SDDL)?;
+            let priv_sddl =
+                with_protected_owner_sddl(PRIVATE_DIR_SDDL, preferred_service_owner_code());
+            apply_sddl_to_path(&private_dir, &priv_sddl)?;
         }
 
         let scm_status = yq_ffi::query_scm_service_status();
@@ -524,5 +641,62 @@ mod tests {
             ),
             r#"C:\YQdesk\yq-service.exe --service --data-dir "C:\ProgramData\YQdesk Custom""#
         );
+    }
+
+    #[test]
+    fn stage_service_binaries_copies_service_cli_gnb_and_rejects_junctions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("portable");
+        std::fs::create_dir_all(src_dir.join("gnb")).unwrap();
+        let src_svc = src_dir.join("yq-service.exe");
+        std::fs::write(&src_svc, b"svc-bytes").unwrap();
+        std::fs::write(src_dir.join("yq-cli.exe"), b"cli-bytes").unwrap();
+        std::fs::write(src_dir.join("gnb").join("gnb.exe"), b"gnb-bytes").unwrap();
+        std::fs::write(src_dir.join("gnb").join("gnb_ctl.exe"), b"ctl-bytes").unwrap();
+        std::fs::write(src_dir.join("gnb").join("wintun.dll"), b"wintun-bytes").unwrap();
+
+        let target_dir = tmp.path().join("ProgramFiles_YQdesk");
+        let staged_exe = stage_service_binaries_to_dir(&src_svc, &target_dir, false).unwrap();
+        assert_eq!(staged_exe, target_dir.join("yq-service.exe"));
+        assert_eq!(std::fs::read(&staged_exe).unwrap(), b"svc-bytes");
+        assert_eq!(
+            std::fs::read(target_dir.join("yq-cli.exe")).unwrap(),
+            b"cli-bytes"
+        );
+        assert_eq!(
+            std::fs::read(target_dir.join("gnb").join("gnb.exe")).unwrap(),
+            b"gnb-bytes"
+        );
+        assert_eq!(
+            std::fs::read(target_dir.join("gnb").join("wintun.dll")).unwrap(),
+            b"wintun-bytes"
+        );
+
+        // Idempotent re-staging from the already-staged location succeeds cleanly.
+        let staged_again = stage_service_binaries_to_dir(&staged_exe, &target_dir, false).unwrap();
+        assert_eq!(staged_again, staged_exe);
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let victim = tmp.path().join("victim");
+            std::fs::create_dir_all(&victim).unwrap();
+            let junc_target = tmp.path().join("junc_program_files");
+            let st = std::process::Command::new("cmd.exe")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junc_target.to_string_lossy(),
+                    &victim.to_string_lossy(),
+                ])
+                .creation_flags(0x0800_0000)
+                .status()
+                .unwrap();
+            assert!(st.success());
+            let err = stage_service_binaries_to_dir(&src_svc, &junc_target, false).unwrap_err();
+            assert!(err.contains("重解析点"), "unexpected err: {err}");
+            std::fs::remove_dir(&junc_target).unwrap();
+        }
     }
 }

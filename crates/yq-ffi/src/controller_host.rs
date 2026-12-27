@@ -1635,10 +1635,17 @@ async fn dial_once(
             }
         };
 
+    let local_id = node.endpoint.id();
     let gnb_direct_addr = match (resolved, &target_addr) {
         (ResolvedTarget::Directory { short_id, .. }, Some(addr)) => {
-            crate::gnb_dial::resolve_gnb_direct_endpoint_addr(state, lan_cache, short_id, addr)
-                .await
+            crate::gnb_dial::resolve_gnb_direct_endpoint_addr(
+                state,
+                lan_cache,
+                short_id,
+                addr,
+                Some(&local_id),
+            )
+            .await
         }
         _ => None,
     };

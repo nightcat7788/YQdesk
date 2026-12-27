@@ -18,7 +18,7 @@ use yq_core::protocol::{
 use yq_core::settings::SettingsStore;
 use yq_core::transport::controlled::ControlledSession;
 
-use crate::service_host::{program_data_root, service_private_dir};
+use crate::service_host::{program_data_root, service_gnb_dir, service_private_dir};
 #[cfg(any(not(windows), test))]
 use crate::service_ipc::SERVICE_LOCKED_REFUSAL_MSG;
 use crate::service_ipc::{
@@ -231,18 +231,24 @@ fn write_audit_line_rotating(data_dir: &Path, line: &[u8]) -> Result<(), String>
 }
 
 /// Checks that neither `cwd` nor any path reference inside `command` targets
-/// `%ProgramData%\YQdesk\private` (or `extra_private_dir`).
+/// `%ProgramData%\YQdesk\private` or `%ProgramData%\YQdesk\gnb` (or
+/// `extra_private_dir` and its sibling `gnb` directory).
 pub fn check_exec_paths_allowed(
     command: &str,
     cwd: Option<&str>,
     extra_private_dir: Option<&Path>,
 ) -> Result<(), String> {
-    let default_private = service_private_dir(&program_data_root());
-    let mut protected_dirs: Vec<PathBuf> = vec![default_private];
+    let default_root = program_data_root();
+    let default_private = service_private_dir(&default_root);
+    let default_gnb = service_gnb_dir(&default_root);
+    let mut protected_dirs: Vec<PathBuf> = vec![default_private, default_gnb];
     if let Some(extra) = extra_private_dir
         && !extra.as_os_str().is_empty()
     {
         protected_dirs.push(extra.to_path_buf());
+        if let Some(parent) = extra.parent() {
+            protected_dirs.push(service_gnb_dir(parent));
+        }
     }
 
     if let Some(cwd_raw) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
@@ -283,6 +289,14 @@ pub fn check_exec_paths_allowed(
         "%allusersprofile%/yqdesk/private",
         "$env:allusersprofile/yqdesk/private",
         "${env:allusersprofile}/yqdesk/private",
+        "programdata/yqdesk/gnb",
+        "%programdata%/yqdesk/gnb",
+        "$env:programdata/yqdesk/gnb",
+        "${env:programdata}/yqdesk/gnb",
+        "allusersprofile/yqdesk/gnb",
+        "%allusersprofile%/yqdesk/gnb",
+        "$env:allusersprofile/yqdesk/gnb",
+        "${env:allusersprofile}/yqdesk/gnb",
     ] {
         if collapsed.contains(marker) {
             return Err(SERVICE_PRIVATE_PATH_REFUSAL_MSG.to_owned());
@@ -612,9 +626,39 @@ pub async fn evaluate_agent_request(
             }
         }
         AgentOp::UiAction(req) => {
+            let allow_terminal = SettingsStore::open(data_dir)
+                .and_then(|s| s.load())
+                .map(|f| f.allow_terminal)
+                .unwrap_or(true);
+            if !allow_terminal {
+                return Err(AGENT_REFUSE_TERMINAL_OFF.to_owned());
+            }
             #[cfg(windows)]
             {
                 tokio::task::spawn_blocking(move || {
+                    let _impersonation_guard = if let Some(ref svc_ctx) = service_ctx {
+                        let use_impersonation = {
+                            #[cfg(test)]
+                            {
+                                !svc_ctx.has_fake_probe()
+                            }
+                            #[cfg(not(test))]
+                            {
+                                true
+                            }
+                        };
+                        if use_impersonation {
+                            Some(
+                                yq_platform_windows::sysinfo::ConsoleUserImpersonationGuard::enter(
+                                    svc_ctx.console_session_id,
+                                )?,
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     yq_platform_windows::ui_automation::perform_ui_action(&req)
                         .map(AgentResponse::UiAction)
                         .map_err(|e| e.to_string())
@@ -758,7 +802,23 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, AGENT_REFUSE_TERMINAL_OFF);
 
-        // Enable terminal, then verify `%ProgramData%\YQdesk\private` is intercepted.
+        // `allow_terminal = false` must ALSO refuse `AgentOp::UiAction`!
+        let ui_err = evaluate_agent_request(
+            tmp.path(),
+            permission::CONTROL,
+            None,
+            AgentOp::UiAction(Box::new(UiActionRequest {
+                hwnd: 123,
+                selector: UiSelector::default(),
+                kind: UiActionKind::Focus,
+                background: true,
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(ui_err, AGENT_REFUSE_TERMINAL_OFF);
+
+        // Enable terminal, then verify `%ProgramData%\YQdesk\{private,gnb}` are intercepted.
         settings.allow_terminal = true;
         store.save(&settings).unwrap();
 
@@ -766,6 +826,9 @@ mod tests {
             r#"type "C:\ProgramData\YQdesk\private\account.json""#,
             r"Get-Content %ProgramData%\YQdesk\private\node.key",
             r"dir $env:ProgramData/YQdesk/private",
+            r#"type "C:\ProgramData\YQdesk\gnb\gnb.map""#,
+            r"Get-Content %ProgramData%\YQdesk\gnb\staged_conf\node.conf",
+            r"dir $env:ProgramData/YQdesk/gnb",
         ] {
             let err = evaluate_agent_request(
                 tmp.path(),
