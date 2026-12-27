@@ -5,7 +5,7 @@
 #[path = "ui_automation_actions.rs"]
 mod actions;
 
-pub use actions::perform_ui_action;
+pub use actions::{perform_ui_action, perform_ui_action_with_impersonation};
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -515,6 +515,15 @@ fn encode_screenshot_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>
     ))
 }
 
+/// Optional thread-level impersonation mode applied INSIDE the `yq-uia-worker`
+/// OS thread BEFORE `CoInitializeEx` and any UIA/Win32 calls.
+pub(crate) enum UiaImpersonation {
+    None,
+    ConsoleSession(u32),
+    #[cfg(test)]
+    Token(crate::sysinfo::OwnedHandle),
+}
+
 /// Runs `f` on a dedicated MTA worker thread with `CoInitializeEx(COINIT_MULTITHREADED)`
 /// and an instantiated `IUIAutomation` COM client.
 pub(crate) fn run_with_uia<T, F>(f: F) -> Result<T, PlatformError>
@@ -524,9 +533,42 @@ where
         + Send
         + 'static,
 {
+    run_with_uia_impersonated(UiaImpersonation::None, f)
+}
+
+/// Runs `f` on a dedicated MTA `yq-uia-worker` OS thread, entering optional
+/// [`crate::sysinfo::ConsoleUserImpersonationGuard`] inside that worker thread
+/// BEFORE `CoInitializeEx` and any UIA/Win32 operations so `ImpersonateLoggedOnUser`
+/// takes effect on the actual thread executing `InvokePattern`/`PostMessageW`/`SendInput`,
+/// and reverting cleanly via `Drop` (`RevertToSelf`) on the same thread.
+pub(crate) fn run_with_uia_impersonated<T, F>(
+    impersonation: UiaImpersonation,
+    f: F,
+) -> Result<T, PlatformError>
+where
+    T: Send + 'static,
+    F: FnOnce(&IUIAutomation, &IUIAutomationTreeWalker) -> Result<T, PlatformError>
+        + Send
+        + 'static,
+{
     let join = std::thread::Builder::new()
         .name("yq-uia-worker".into())
         .spawn(move || {
+            // Enter impersonation BEFORE COM/UIA initialization; Rust drops
+            // locals in reverse order so `_imp_guard` reverts AFTER `CoUninitialize`.
+            let _imp_guard = match impersonation {
+                UiaImpersonation::None => None,
+                UiaImpersonation::ConsoleSession(session_id) => Some(
+                    crate::sysinfo::ConsoleUserImpersonationGuard::enter(session_id)
+                        .map_err(PlatformError::Other)?,
+                ),
+                #[cfg(test)]
+                UiaImpersonation::Token(token) => Some(
+                    crate::sysinfo::ConsoleUserImpersonationGuard::from_token(token)
+                        .map_err(PlatformError::Other)?,
+                ),
+            };
+
             // SAFETY: fresh worker thread initializes MTA COM and balances `CoUninitialize`.
             unsafe {
                 let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -745,4 +787,84 @@ pub fn inspect_ui_tree(hwnd: u64, max_depth: u8) -> Result<UiTreeResponse, Platf
             nodes,
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sysinfo::OwnedHandle;
+    use windows::Win32::Security::{
+        DuplicateTokenEx, SecurityImpersonation, TOKEN_ALL_ACCESS, TOKEN_QUERY, TokenPrimary,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
+    };
+
+    #[test]
+    fn uia_worker_thread_activates_impersonation_token_inside_closure() {
+        // 1. Without impersonation, `yq-uia-worker` has no thread impersonation token.
+        let without_imp = run_with_uia_impersonated(UiaImpersonation::None, |_uia, _walker| {
+            let mut tok = HANDLE::default();
+            let has_tok =
+                unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut tok) }.is_ok();
+            let _ = OwnedHandle::new(tok);
+            Ok(has_tok)
+        })
+        .expect("run_with_uia_impersonated(None) succeeds");
+        assert!(
+            !without_imp,
+            "yq-uia-worker must not carry an impersonation token when None is passed"
+        );
+
+        // 2. With a duplicated token, `yq-uia-worker` MUST hold an active impersonation
+        //    token INSIDE the worker thread closure where UIA/SendInput runs.
+        let mut raw_proc = HANDLE::default();
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut raw_proc) }.unwrap();
+        let proc_tok = OwnedHandle::new(raw_proc).unwrap();
+        let mut raw_dup = HANDLE::default();
+        unsafe {
+            DuplicateTokenEx(
+                proc_tok.raw(),
+                TOKEN_ALL_ACCESS,
+                None,
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut raw_dup,
+            )
+        }
+        .unwrap();
+        let dup_tok = OwnedHandle::new(raw_dup).unwrap();
+
+        let with_imp =
+            run_with_uia_impersonated(UiaImpersonation::Token(dup_tok), |_uia, _walker| {
+                let mut tok = HANDLE::default();
+                let has_tok =
+                    unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut tok) }
+                        .is_ok();
+                let _ = OwnedHandle::new(tok);
+                Ok(has_tok)
+            })
+            .expect("run_with_uia_impersonated(Token) succeeds");
+        assert!(
+            with_imp,
+            "OpenThreadToken inside yq-uia-worker closure must observe active impersonation token"
+        );
+
+        // 3. Invalid console session fails fast inside yq-uia-worker before touching UIA.
+        let err = perform_ui_action_with_impersonation(
+            &yq_core::protocol::UiActionRequest {
+                hwnd: 0,
+                selector: yq_core::protocol::UiSelector::default(),
+                kind: yq_core::protocol::UiActionKind::Focus,
+                background: true,
+            },
+            Some(0xFFFF_FFFF),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(crate::sysinfo::SERVICE_LOCKED_REFUSAL_MSG),
+            "unexpected err: {err}"
+        );
+    }
 }

@@ -635,33 +635,26 @@ pub async fn evaluate_agent_request(
             }
             #[cfg(windows)]
             {
-                tokio::task::spawn_blocking(move || {
-                    let _impersonation_guard = if let Some(ref svc_ctx) = service_ctx {
-                        let use_impersonation = {
-                            #[cfg(test)]
-                            {
-                                !svc_ctx.has_fake_probe()
-                            }
-                            #[cfg(not(test))]
-                            {
-                                true
-                            }
-                        };
-                        if use_impersonation {
-                            Some(
-                                yq_platform_windows::sysinfo::ConsoleUserImpersonationGuard::enter(
-                                    svc_ctx.console_session_id,
-                                )?,
-                            )
-                        } else {
-                            None
+                let impersonate_session_id = service_ctx.as_ref().and_then(|svc_ctx| {
+                    let use_impersonation = {
+                        #[cfg(test)]
+                        {
+                            !svc_ctx.has_fake_probe()
                         }
-                    } else {
-                        None
+                        #[cfg(not(test))]
+                        {
+                            true
+                        }
                     };
-                    yq_platform_windows::ui_automation::perform_ui_action(&req)
-                        .map(AgentResponse::UiAction)
-                        .map_err(|e| e.to_string())
+                    use_impersonation.then_some(svc_ctx.console_session_id)
+                });
+                tokio::task::spawn_blocking(move || {
+                    yq_platform_windows::ui_automation::perform_ui_action_with_impersonation(
+                        &req,
+                        impersonate_session_id,
+                    )
+                    .map(AgentResponse::UiAction)
+                    .map_err(|e| e.to_string())
                 })
                 .await
                 .map_err(|e| format!("执行 UI 动作任务异常：{e}"))?
