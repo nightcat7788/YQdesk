@@ -1,4 +1,4 @@
-﻿# check.ps1 - one-command quality gate for the product crates.
+# check.ps1 - one-command quality gate for the product crates.
 #
 # Runs, in order; the first failing step aborts with a non-zero exit and
 # names the step that failed:

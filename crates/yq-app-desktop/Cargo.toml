@@ -5,8 +5,9 @@ edition.workspace = true
 publish = false
 
 [dependencies]
-# 2C锛氫細璇濋噷鐨勫０闊筹紙Task 5/6 鐨勫彂閫?鎺ユ敹璺緞锛夌敤 Opus 缂栬В鐮佲€斺€斿簲鐢?crate
-# 鐨?yq-core 渚濊禆甯?`opus` 鐗规€э紙鍩哄噯 crate 鐨勯偅琛屽綊 Task 11锛夈€?yq-core = { workspace = true, features = ["opus"] }
+# 2C：会话里的声音（Task 5/6 的发送/接收路径）用 Opus 编解码——应用 crate
+# 的 yq-core 依赖带 `opus` 特性（基准 crate 的那行归 Task 11）。
+yq-core = { workspace = true, features = ["opus"] }
 yq-platform-windows = { workspace = true, features = ["legacy-slint"] }
 clap.workspace = true
 tokio.workspace = true
@@ -15,17 +16,26 @@ tracing-subscriber.workspace = true
 slint.workspace = true
 thiserror.workspace = true
 serde_json.workspace = true
-# `short_id` 鐨勭鍚嶉噷鏈?`iroh::EndpointId`锛坄yq-core` 涓嶉噸瀵煎嚭 iroh锛夈€?iroh.workspace = true
-# 涓存椂楠岃瘉鐮佺殑闅忔満鏉ユ簮锛圱ask 9 鐨勫唴瀛樼敓鎴愶級銆?getrandom.workspace = true
-# 绁ㄦ嵁琛岀殑浜岀淮鐮侊紙Task 9锛夈€?qrcodegen.workspace = true
-# 鏃犲ご handoff 鐨?wgpu 璁惧鐢宠锛堝悓姝?await锛汿ask 10 鐨勬敞鍏ョ偣鐢級銆?pollster.workspace = true
+# `short_id` 的签名里有 `iroh::EndpointId`（`yq-core` 不重导出 iroh）。
+iroh.workspace = true
+# 临时验证码的随机来源（Task 9 的内存生成）。
+getrandom.workspace = true
+# 票据行的二维码（Task 9）。
+qrcodegen.workspace = true
+# 无头 handoff 的 wgpu 设备申请（同步 await；Task 10 的注入点用）。
+pollster.workspace = true
 
 [build-dependencies]
 slint-build.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-# 琚帶绔閰嶇殑娴嬭瘯璺戠湡鍥炵幆浼氳瘽锛圱ask 11锛夛細涓?yq-core 鑷繁鐨勬祴璇曞悓娆惧彇娉曘€?# 鏃犲ご浼氳瘽娴嬭瘯锛坲i_controller_flow锛夌敤鏍稿績鐨勫亣閲囬泦/缂栫爜/瑙ｇ爜涓庡亣浠讹紱
-# 鐗规€у彧鍦ㄦ祴璇曟瀯寤洪噷鍚堝苟銆?yq-core = { workspace = true, features = ["testutil"] }
-# 涓荤獥鍙ｆ埅鍥撅紙ui_snapshots锛夋妸娓叉煋缁撴灉鍐欐垚 PNG銆?png = "0.18"
-# 鏃犵獥鍙ｇ殑鐣岄潰娴嬭瘯鐢ㄨ蒋浠舵覆鏌撳櫒椤舵浛绐楀彛绯荤粺锛涚壒鎬у彧鍦ㄦ祴璇曟瀯寤洪噷鍚堝苟锛?# 浜у搧浜岃繘鍒朵笉甯﹀畠銆?slint = { workspace = true, features = ["renderer-software"] }
+# 被控端装配的测试跑真回环会话（Task 11）：与 yq-core 自己的测试同款取法。
+# 无头会话测试（ui_controller_flow）用核心的假采集/编码/解码与假件；
+# 特性只在测试构建里合并。
+yq-core = { workspace = true, features = ["testutil"] }
+# 主窗口截图（ui_snapshots）把渲染结果写成 PNG。
+png = "0.18"
+# 无窗口的界面测试用软件渲染器顶替窗口系统；特性只在测试构建里合并，
+# 产品二进制不带它。
+slint = { workspace = true, features = ["renderer-software"] }
