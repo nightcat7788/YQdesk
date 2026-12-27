@@ -778,7 +778,7 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
                         decoration: BoxDecoration(
                           borderRadius: BorderRadius.circular(999),
                           border: Border.all(
-                            color: const Color(0xFF3370FF),
+                            color: const Color(0xFFEA580C),
                             width: 1.2,
                           ),
                         ),
@@ -788,7 +788,7 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
                             const Icon(
                               Icons.zoom_out_map_rounded,
                               size: 14,
-                              color: Color(0xFF93C5FD),
+                              color: Color(0xFFFDBA74),
                             ),
                             const SizedBox(width: 6),
                             Text(
@@ -822,7 +822,7 @@ class _VirtualCursorPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     if (dragging) {
       final glowPaint = Paint()
-        ..color = const Color(0x663370FF)
+        ..color = const Color(0x66EA580C)
         ..style = PaintingStyle.fill;
       canvas.drawCircle(const Offset(6, 6), 10, glowPaint);
     }
@@ -843,10 +843,10 @@ class _VirtualCursorPainter extends CustomPainter {
     canvas.drawPath(path.shift(const Offset(1, 1.5)), shadowPaint);
 
     final fillPaint = Paint()
-      ..color = dragging ? const Color(0xFF93C5FD) : Colors.white
+      ..color = dragging ? const Color(0xFFFDBA74) : Colors.white
       ..style = PaintingStyle.fill;
     final strokePaint = Paint()
-      ..color = const Color(0xFF0F172A)
+      ..color = const Color(0xFF18181B)
       ..strokeWidth = 1.8
       ..strokeJoin = StrokeJoin.round
       ..style = PaintingStyle.stroke;
