@@ -646,7 +646,13 @@ fn every_control_message_variant_encodes_within_the_bound() {
             | ControlMessage::SetVirtualDisplay { .. }
             | ControlMessage::VirtualDisplayState { .. }
             | ControlMessage::AgentRequest { .. }
-            | ControlMessage::AgentResponseChunk { .. } => encode_control(msg),
+            | ControlMessage::AgentResponseChunk { .. }
+            | ControlMessage::FileSetPaused { .. }
+            | ControlMessage::FileUltraOffer { .. }
+            | ControlMessage::FileSegmentVerify { .. }
+            | ControlMessage::FileTreeOffer { .. }
+            | ControlMessage::FileTreeNeedBatch { .. }
+            | ControlMessage::ClipboardPullResumable { .. } => encode_control(msg),
         }
     }
     let samples = [

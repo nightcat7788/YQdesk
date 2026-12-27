@@ -602,6 +602,53 @@ pub enum ControlMessage {
         eof: bool,
         payload: Vec<u8>,
     },
+    /// Bidirectional (`FEATURE_ULTRA_FILE_TRANSFER`): pause (`true`) or resume
+    /// (`false`) an active single-file or folder tree transfer. Suspends
+    /// inbound chunk read timeouts while paused.
+    FileSetPaused {
+        transfer_id: TransferId,
+        paused: bool,
+    },
+    /// Sender → receiver (`FEATURE_ULTRA_FILE_TRANSFER`): instant-start offer
+    /// for large files (`>= 64 MiB`), carrying an O(1) sampled `fast_id`
+    /// (`YQFAST01`) instead of a pre-computed whole-file SHA-256.
+    FileUltraOffer {
+        transfer_id: TransferId,
+        name: String,
+        size: u64,
+        fast_id: [u8; 32],
+        chunk_len: u32,
+        streams: u8,
+    },
+    /// Sender → receiver (`FEATURE_ULTRA_FILE_TRANSFER`): SHA-256 verification
+    /// digest for one `16 MiB` segment of an ultra single-file transfer.
+    FileSegmentVerify {
+        transfer_id: TransferId,
+        segment_index: u32,
+        sha256: [u8; 32],
+    },
+    /// Sender → receiver (`FEATURE_ULTRA_FILE_TRANSFER`): zero-temp-disk
+    /// resumable folder tree sync offer (`<= 250,000` entries, `<= 1 TiB`).
+    FileTreeOffer {
+        transfer_id: TransferId,
+        root_name: String,
+        total_entries: u32,
+        total_bytes: u64,
+    },
+    /// Receiver → sender (`FEATURE_ULTRA_FILE_TRANSFER`): bounded batch
+    /// (`<= 2,048` pairs/frame, `<< 64 KiB`) of `(entry_index, resume_offset)`
+    /// entries the receiver still needs after local disk comparison.
+    FileTreeNeedBatch {
+        transfer_id: TransferId,
+        items: Vec<(u32, u64)>,
+        eof: bool,
+    },
+    /// Controller → controlled (`FEATURE_ULTRA_FILE_TRANSFER`): escalate the
+    /// active clipboard `batch_id` (`> 2 GiB` or `> 2,048` truncated entries)
+    /// into a resumable `FileEngine` transfer.
+    ClipboardPullResumable {
+        batch_id: u64,
+    },
 }
 
 /// Hand-written `Debug`: the derived one prints `Hello`'s 32-byte token — a
@@ -955,6 +1002,66 @@ impl std::fmt::Debug for ControlMessage {
                 .field("total_len", total_len)
                 .field("eof", eof)
                 .field("payload_len", &payload.len())
+                .finish(),
+            Self::FileSetPaused {
+                transfer_id,
+                paused,
+            } => f
+                .debug_struct("FileSetPaused")
+                .field("transfer_id", transfer_id)
+                .field("paused", paused)
+                .finish(),
+            Self::FileUltraOffer {
+                transfer_id,
+                name,
+                size,
+                fast_id,
+                chunk_len,
+                streams,
+            } => f
+                .debug_struct("FileUltraOffer")
+                .field("transfer_id", transfer_id)
+                .field("name", name)
+                .field("size", size)
+                .field("fast_id", fast_id)
+                .field("chunk_len", chunk_len)
+                .field("streams", streams)
+                .finish(),
+            Self::FileSegmentVerify {
+                transfer_id,
+                segment_index,
+                sha256,
+            } => f
+                .debug_struct("FileSegmentVerify")
+                .field("transfer_id", transfer_id)
+                .field("segment_index", segment_index)
+                .field("sha256", sha256)
+                .finish(),
+            Self::FileTreeOffer {
+                transfer_id,
+                root_name,
+                total_entries,
+                total_bytes,
+            } => f
+                .debug_struct("FileTreeOffer")
+                .field("transfer_id", transfer_id)
+                .field("root_name", root_name)
+                .field("total_entries", total_entries)
+                .field("total_bytes", total_bytes)
+                .finish(),
+            Self::FileTreeNeedBatch {
+                transfer_id,
+                items,
+                eof,
+            } => f
+                .debug_struct("FileTreeNeedBatch")
+                .field("transfer_id", transfer_id)
+                .field("items_len", &items.len())
+                .field("eof", eof)
+                .finish(),
+            Self::ClipboardPullResumable { batch_id } => f
+                .debug_struct("ClipboardPullResumable")
+                .field("batch_id", batch_id)
                 .finish(),
         }
     }

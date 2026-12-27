@@ -1,5 +1,5 @@
 //! The file transfer engine: the state machine that joins the wire to the
-//! local halves — one offer over the control stream, one answer, the file's
+//! local halves —one offer over the control stream, one answer, the file's
 //! bytes over four `File` streams at the lowest priority, the SHA-256
 //! verified when the last chunk lands, and the completion message back.
 //!
@@ -9,17 +9,17 @@
 //! [`FileEngine::on_stream`] (the application pumps). The feature gate
 //! lives here: a peer that never announced [`FEATURE_FILE_TRANSFER`] is an
 //! older build, so nothing file-shaped is sent to it or answered for it.
-//! Peer-named paths follow ruling R-2B-9 in one place — any absolute path,
+//! Peer-named paths follow ruling R-2B-9 in one place —any absolute path,
 //! never a relative one, never a `..` component. Logging records the
 //! user-visible name and the transfer state only, never a local path.
 //!
 //! Nothing here blocks the video path: every inbound stream gets its own
 //! reader task (the uni dispatcher's spawned-reader shape), the outbound
 //! streams run at [`priority::LOW`], and the events channel is written
-//! with `try_send` only — a full channel drops the update, never the
+//! with `try_send` only —a full channel drops the update, never the
 //! caller.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -28,33 +28,35 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
-use iroh::endpoint::{ReadExactError, RecvStream, SendStream};
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
-use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::Instant;
+use iroh::endpoint::{RecvStream, SendStream};
+use tokio::sync::{Notify, mpsc, watch};
+use tokio::task::JoinHandle;
 use tracing::debug;
 
 use crate::clock::monotonic_ns;
 use crate::protocol::{
     CONTROL_MAX_LEN, ControlMessage, FEATURE_FILE_TRANSFER, FEATURE_FOLDER_TRANSFER,
-    FILE_CHUNK_HEADER_LEN, FILE_CHUNK_MAX_LEN, FILE_STREAMS, FileListing, FileReject, PeerFeatures,
-    StreamKind, TransferId, decode_chunk_header, encode_chunk_header, encode_control,
+    FEATURE_ULTRA_FILE_TRANSFER, FILE_CHUNK_LEN, FILE_STREAMS, FileListing, FileReject,
+    PeerFeatures, StreamKind, TransferId, encode_control,
 };
 use crate::transport::controlled::{ControlledSession, SessionError};
 use crate::transport::controller::ControllerSession;
-use crate::transport::priority;
 
 use super::archive::{
-    ArchiveError, TempBundleGuard, is_folder_bundle_name, is_symlink_or_reparse,
-    stage_directory_bundle, unpack_bundle_to_dir,
+    TempBundleGuard, is_folder_bundle_name, is_symlink_or_reparse, stage_directory_bundle,
 };
 use super::browse::{list_dir, make_dir};
+use super::fast_hash::{
+    MAX_PENDING_SEGMENT_HASHES, plan_ultra_transfer, ultra_fast_threshold, ultra_segment_bytes,
+};
 use super::sink::{OfferMeta, Sink, SinkError};
-use super::source::{plan_transfer, send_stream_into};
+use super::source::plan_transfer;
+use super::tree_sync::{TreeInboundState, TreeOutboundState, scan_tree_manifest};
+use super::worker::{ReadyJob, run_incoming_stream, schedule_ready_segment_verifications};
 
 /// How long the sender waits for the receiver's `FileDone` after its own
 /// streams have finished before the transfer is declared incomplete.
-const DONE_WAIT: Duration = Duration::from_secs(30);
+pub(crate) const DONE_WAIT: Duration = Duration::from_secs(30);
 /// How long one outgoing browse/mkdir/pull request may stay unanswered
 /// before its pending entry expires with [`PEER_UNANSWERED`].
 const PENDING_TIMEOUT: Duration = Duration::from_secs(10);
@@ -67,7 +69,7 @@ const PEER_UNANSWERED: &str = "对端未应答";
 /// operation's error message.
 const PATH_REFUSAL: &str = "仅接受绝对路径，且不允许 .. 成分";
 /// The error string a cancelled transfer carries on both sides.
-const CANCELLED_ERROR: &str = "Cancelled";
+pub(crate) const CANCELLED_ERROR: &str = "Cancelled";
 /// The error string for a queued offer whose release-time send failed: the
 /// session died before the offer ever went out, and the row says so.
 const OFFER_NOT_SENT: &str = "the connection closed before the offer was sent";
@@ -79,7 +81,7 @@ const OFFER_NOT_SENT: &str = "the connection closed before the offer was sent";
 ///
 /// Method syntax on an `Arc<ControllerSession>`/`Arc<ControlledSession>`
 /// receiver resolves to THIS trait's method, not the session's inherent
-/// one — the trait candidate sits one autoderef step earlier. See the
+/// one —the trait candidate sits one autoderef step earlier. See the
 /// impl comment for what that means for the impl bodies.
 pub trait FileTransport: Send + Sync + 'static {
     fn open_stream(
@@ -100,7 +102,7 @@ impl FileTransport for Arc<ControllerSession> {
         // trait's method names shadow the session's own for a receiver of
         // `Arc<_>` (method resolution finds the trait candidate one
         // autoderef step earlier), so `session.send_control(...)` inside
-        // this impl would resolve back to this very method — unbounded
+        // this impl would resolve back to this very method —unbounded
         // recursion the first time a caller under an imported
         // `FileTransport` sent any control message.
         Box::pin(
@@ -156,7 +158,7 @@ pub enum TransferState {
 /// One transfer-list row: what the UI shows. `queue_seq` is the engine's
 /// enqueue order (ruling R-2B-14): the transfer list sorts waiting rows by
 /// it, because the random transfer id orders nothing a person can read.
-/// `Debug` is hand-written so the local path never lands in a log — the
+/// `Debug` is hand-written so the local path never lands in a log —the
 /// path column is interface output, not log output.
 #[derive(Clone)]
 pub struct TransferView {
@@ -169,6 +171,7 @@ pub struct TransferView {
     pub error: Option<String>,
     pub local_path: Option<String>,
     pub queue_seq: u64,
+    pub is_folder: bool,
 }
 
 impl std::fmt::Debug for TransferView {
@@ -183,6 +186,7 @@ impl std::fmt::Debug for TransferView {
             .field("error", &self.error)
             .field("local_path", &self.local_path.as_ref().map(|_| "<local>"))
             .field("queue_seq", &self.queue_seq)
+            .field("is_folder", &self.is_folder)
             .finish()
     }
 }
@@ -205,7 +209,7 @@ pub struct FileEngineConfig {
     pub browse_root: PathBuf,
     /// The authorization gate made structural (ruling R-2B-4): whether this
     /// end's session carries the CONTROL grant. The engine refuses to start
-    /// without it — `FileEngine::new` answers [`FileError::GrantDenied`] —
+    /// without it —`FileEngine::new` answers [`FileError::GrantDenied`] —
     /// so a lesser session cannot construct a working engine at all. (The
     /// peer's feature bit stays the per-path gate; the grant is the
     /// constructor's.)
@@ -231,61 +235,51 @@ pub enum FileError {
 
 /// One outgoing transfer: a local `offer`, or a file served for the peer's
 /// `FilePull`. The path never goes to the logs.
-struct Outbound {
-    meta: OfferMeta,
-    /// The on-disk file streamed over `File` streams (for folders, the staged `.yqdir`).
-    path: PathBuf,
-    /// User-facing local path reported in [`TransferView::local_path`].
-    display_path: PathBuf,
-    /// Optional RAII cleanup guard for a staged `.yqdir` folder bundle.
-    cleanup_temp: Option<Arc<TempBundleGuard>>,
-    /// The engine's enqueue order at the moment this record joined the
-    /// outbound side (ruling R-2B-14): pushed offers and pulled offers
-    /// alike draw the next number from the one per-engine counter.
-    queue_seq: u64,
-    state: TransferState,
-    error: Option<String>,
-    /// Bytes handed to the wire so far, updated by the stream tasks.
-    done: Arc<AtomicU64>,
-    paused_tx: watch::Sender<bool>,
-    cancelled_tx: watch::Sender<bool>,
-    /// Keeps a receiver alive from record creation until the stream tasks
-    /// subscribe their own, so a pause armed before the answer is not lost.
+pub(crate) struct Outbound {
+    pub meta: OfferMeta,
+    pub is_folder: bool,
+    pub ultra_fast: bool,
+    pub segment_bytes: u64,
+    pub tree: Option<Arc<TreeOutboundState>>,
+    pub path: PathBuf,
+    pub display_path: PathBuf,
+    pub cleanup_temp: Option<Arc<TempBundleGuard>>,
+    pub queue_seq: u64,
+    pub state: TransferState,
+    pub error: Option<String>,
+    pub done: Arc<AtomicU64>,
+    pub paused_tx: watch::Sender<bool>,
+    pub cancelled_tx: watch::Sender<bool>,
     #[allow(dead_code)]
-    _paused_rx: watch::Receiver<bool>,
+    pub _paused_rx: watch::Receiver<bool>,
     #[allow(dead_code)]
-    _cancelled_rx: watch::Receiver<bool>,
-    /// Wakes the waiting supervisor when `FileDone` (or a cancel) arrives.
-    done_notify: Arc<Notify>,
-    /// The supervisor's handle; aborted on cancel to stop the streams.
-    supervisor: Option<JoinHandle<()>>,
+    pub _cancelled_rx: watch::Receiver<bool>,
+    pub done_notify: Arc<Notify>,
+    pub supervisor: Option<JoinHandle<()>>,
 }
 
-/// One inbound transfer: an accepted offer writing into its sink.
-struct Inbound {
-    meta: OfferMeta,
-    /// The engine's enqueue order at the moment this record joined the
-    /// inbound side (ruling R-2B-14), from the same per-engine counter the
-    /// outbound side draws from.
-    queue_seq: u64,
-    /// `None` once taken for finalize, discard, or a failure that releases
-    /// the handle (the part file and the sidecar stay on disk).
-    sink: Option<Sink>,
-    state: TransferState,
-    error: Option<String>,
-    /// The published path once finalize succeeded.
-    local_path: Option<String>,
-    /// Bytes covered so far, mirrored from the sink after each chunk.
-    done: u64,
-    streams_expected: u8,
-    streams_attached: u8,
-    streams_finished: u8,
-    /// True while one reader task owns the sink for finalize; the others
-    /// stop instead of mistaking the taken sink for an incomplete file.
-    finalizing: bool,
-    /// Actual part & sidecar paths on disk (preserved for cleanup if a
-    /// resumed transfer is cancelled after disconnect).
-    artifact_paths: (PathBuf, PathBuf),
+/// One inbound transfer: an accepted offer writing into its sink or tree sync.
+pub(crate) struct Inbound {
+    pub meta: OfferMeta,
+    pub is_folder: bool,
+    pub queue_seq: u64,
+    pub sink: Option<Sink>,
+    pub tree: Option<Arc<TreeInboundState>>,
+    pub state: TransferState,
+    pub error: Option<String>,
+    pub local_path: Option<String>,
+    pub done: u64,
+    pub streams_expected: u8,
+    pub streams_attached: u8,
+    pub streams_finished: u8,
+    pub finalizing: bool,
+    pub artifact_paths: (PathBuf, PathBuf),
+    pub paused_tx: watch::Sender<bool>,
+    #[allow(dead_code)]
+    pub _paused_rx: watch::Receiver<bool>,
+    pub pending_segments: HashMap<u32, [u8; 32]>,
+    pub verifying_segments: HashSet<u32>,
+    pub verify_notify: Arc<Notify>,
 }
 
 /// Which kind of outgoing request a pending entry waits for.
@@ -313,9 +307,9 @@ struct OutboundQueue {
 /// session is up. All bookkeeping sits behind plain `Mutex`es that are
 /// never held across an await.
 pub struct FileEngine {
-    transport: Arc<dyn FileTransport>,
-    peer: PeerFeatures,
-    cfg: FileEngineConfig,
+    pub(crate) transport: Arc<dyn FileTransport>,
+    pub(crate) peer: PeerFeatures,
+    pub(crate) cfg: FileEngineConfig,
     events: mpsc::Sender<FileEvent>,
     out: Mutex<HashMap<TransferId, Outbound>>,
     inc: Mutex<HashMap<TransferId, Inbound>>,
@@ -327,19 +321,20 @@ pub struct FileEngine {
     seq: AtomicU64,
     /// The enqueue-order counter (ruling R-2B-14): one per engine,
     /// increasing, stamped on every record when it joins the transfer list
-    /// — a pushed offer, a pulled offer joining the outbound queue, or an
+    /// —a pushed offer, a pulled offer joining the outbound queue, or an
     /// accepted inbound offer. The snapshot sorts by it, so the window's
     /// waiting rows line up in the order the user queued them.
     next_queue_seq: AtomicU64,
-    /// This engine's own weak handle, filled once in [`FileEngine::new`];
-    /// spawned tasks hold it so they never resurrect a dropped engine.
+    ultra_threshold_override: AtomicU64,
+    ultra_segment_override: AtomicU64,
+    inbound_timeout_ms: AtomicU64,
     self_weak: OnceLock<Weak<FileEngine>>,
 }
 
 impl FileEngine {
     /// Builds the engine. R-2B-4's grant gate lives here: a config without
-    /// the CONTROL grant refuses construction, so no wiring — today's or a
-    /// future one — can start an engine for a lesser session.
+    /// the CONTROL grant refuses construction, so no wiring —today's or a
+    /// future one —can start an engine for a lesser session.
     pub fn new(
         transport: Arc<dyn FileTransport>,
         peer: PeerFeatures,
@@ -362,6 +357,9 @@ impl FileEngine {
             next_request_id: AtomicU32::new(0),
             seq: AtomicU64::new(0),
             next_queue_seq: AtomicU64::new(0),
+            ultra_threshold_override: AtomicU64::new(u64::MAX),
+            ultra_segment_override: AtomicU64::new(0),
+            inbound_timeout_ms: AtomicU64::new(INBOUND_CHUNK_READ_TIMEOUT.as_millis() as u64),
             self_weak: OnceLock::new(),
         });
         let _ = engine.self_weak.set(Arc::downgrade(&engine));
@@ -373,8 +371,47 @@ impl FileEngine {
         self.peer
     }
 
+    /// Overrides the single-file `FileUltraOffer` byte threshold on this engine
+    /// instance (parallel-test safe helper).
+    pub fn set_ultra_fast_threshold_for_test(&self, bytes: u64) {
+        self.ultra_threshold_override
+            .store(bytes, Ordering::Relaxed);
+    }
+
+    /// Overrides the segment verification stride on this engine instance
+    /// (parallel-test safe helper).
+    pub fn set_ultra_segment_bytes_for_test(&self, bytes: u64) {
+        self.ultra_segment_override
+            .store(bytes.max(1), Ordering::Relaxed);
+    }
+
+    /// Overrides the inbound chunk read timeout on this engine instance
+    /// (parallel-test safe helper for testing pause-aware timeout suspension).
+    pub fn set_inbound_read_timeout_for_test(&self, timeout: Duration) {
+        self.inbound_timeout_ms
+            .store(timeout.as_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    fn effective_ultra_threshold(&self) -> u64 {
+        let ov = self.ultra_threshold_override.load(Ordering::Relaxed);
+        if ov == u64::MAX {
+            ultra_fast_threshold()
+        } else {
+            ov
+        }
+    }
+
+    fn effective_segment_bytes(&self) -> u64 {
+        let ov = self.ultra_segment_override.load(Ordering::Relaxed);
+        if ov == 0 { ultra_segment_bytes() } else { ov }
+    }
+
+    pub(crate) fn inbound_timeout(&self) -> Duration {
+        Duration::from_millis(self.inbound_timeout_ms.load(Ordering::Relaxed).max(1))
+    }
+
     /// Offers one local file: hash it, register the transfer, send the
-    /// `FileOffer`. The feature gate comes first — a peer that never
+    /// `FileOffer`. The feature gate comes first —a peer that never
     /// announced the bit gets nothing, not even a read of the file. One
     /// outbound offer is on the wire at a time: when another transfer of
     /// this direction is still moving, the offer waits in the queue and
@@ -386,14 +423,34 @@ impl FileEngine {
             return Err(FileError::FeatureOff);
         }
         let id = self.new_transfer_id();
+        let peer_ultra = self.peer.has(FEATURE_ULTRA_FILE_TRANSFER);
+        let threshold = self.effective_ultra_threshold();
+        let seg_bytes = self.effective_segment_bytes();
         let hash_path = path.clone();
-        let meta = tokio::task::spawn_blocking(move || plan_transfer(&hash_path, id))
-            .await
-            .map_err(|e| FileError::Io(std::io::Error::other(e.to_string())))?
-            .map_err(FileError::Io)?;
-        debug!(name = %meta.name, "offering a file");
-        self.enqueue_outbound_offer(id, meta, path.clone(), path, None)
-            .await
+        let (meta, ultra_fast) = tokio::task::spawn_blocking(move || -> io::Result<_> {
+            let md = std::fs::metadata(&hash_path)?;
+            if !md.is_dir() && peer_ultra && md.len() >= threshold {
+                Ok((plan_ultra_transfer(&hash_path, id)?, true))
+            } else {
+                Ok((plan_transfer(&hash_path, id)?, false))
+            }
+        })
+        .await
+        .map_err(|e| FileError::Io(std::io::Error::other(e.to_string())))?
+        .map_err(FileError::Io)?;
+        debug!(name = %meta.name, ultra_fast, "offering a file");
+        self.enqueue_outbound_offer(
+            id,
+            meta,
+            path.clone(),
+            path,
+            None,
+            false,
+            ultra_fast,
+            seg_bytes,
+            None,
+        )
+        .await
     }
 
     /// Recursively packs `dir_path` into a staged `YQDIR01` `.yqdir` bundle
@@ -406,6 +463,38 @@ impl FileEngine {
             return Err(FileError::FeatureOff);
         }
         let id = self.new_transfer_id();
+        let seg_bytes = self.effective_segment_bytes();
+        if self.peer.has(FEATURE_ULTRA_FILE_TRANSFER) {
+            let scan_dir = dir_path.clone();
+            let scan = tokio::task::spawn_blocking(move || {
+                scan_tree_manifest(&scan_dir).map_err(io::Error::from)
+            })
+            .await
+            .map_err(|e| FileError::Io(io::Error::other(e.to_string())))?
+            .map_err(FileError::Io)?;
+            let meta = OfferMeta {
+                id,
+                name: scan.root_name.clone(),
+                size: scan.total_bytes,
+                sha256: [0u8; 32],
+                chunk_len: FILE_CHUNK_LEN,
+                streams: FILE_STREAMS,
+            };
+            let tree = Arc::new(TreeOutboundState::new(dir_path.clone(), scan, seg_bytes));
+            return self
+                .enqueue_outbound_offer(
+                    id,
+                    meta,
+                    dir_path.clone(),
+                    dir_path,
+                    None,
+                    true,
+                    false,
+                    seg_bytes,
+                    Some(tree),
+                )
+                .await;
+        }
         let pack_dir = dir_path.clone();
         let (guard, meta) = tokio::task::spawn_blocking(move || -> io::Result<_> {
             let (guard, _stats) = stage_directory_bundle(&pack_dir).map_err(io::Error::from)?;
@@ -416,11 +505,21 @@ impl FileEngine {
         .map_err(|e| FileError::Io(io::Error::other(e.to_string())))?
         .map_err(FileError::Io)?;
         let stream_path = guard.bundle_path().to_path_buf();
-        debug!(name = %meta.name, "offering a packed directory bundle");
-        self.enqueue_outbound_offer(id, meta, stream_path, dir_path, Some(Arc::new(guard)))
-            .await
+        self.enqueue_outbound_offer(
+            id,
+            meta,
+            stream_path,
+            dir_path,
+            Some(Arc::new(guard)),
+            true,
+            false,
+            seg_bytes,
+            None,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn enqueue_outbound_offer(
         &self,
         id: TransferId,
@@ -428,13 +527,22 @@ impl FileEngine {
         stream_path: PathBuf,
         display_path: PathBuf,
         cleanup_temp: Option<Arc<TempBundleGuard>>,
+        is_folder: bool,
+        ultra_fast: bool,
+        segment_bytes: u64,
+        tree: Option<Arc<TreeOutboundState>>,
     ) -> Result<TransferId, FileError> {
         let (paused_tx, paused_rx) = watch::channel(false);
         let (cancelled_tx, cancelled_rx) = watch::channel(false);
+        let msg = build_offer_message(&meta, ultra_fast, tree.as_deref());
         let view = {
             let mut out = self.lock_out();
             let record = Outbound {
                 meta: meta.clone(),
+                is_folder,
+                ultra_fast,
+                segment_bytes,
+                tree,
                 path: stream_path,
                 display_path,
                 cleanup_temp,
@@ -453,15 +561,6 @@ impl FileEngine {
             out.insert(id, record);
             view
         };
-        let msg = ControlMessage::FileOffer {
-            transfer_id: id,
-            name: meta.name.clone(),
-            size: meta.size,
-            sha256: meta.sha256,
-            chunk_len: meta.chunk_len,
-            streams: meta.streams,
-        };
-        // Take the send slot or queue behind whoever holds it.
         let goes_now = self.take_send_slot(id, &meta.name);
         if goes_now && self.transport.send_control(msg).await.is_err() {
             self.lock_out().remove(&id);
@@ -605,18 +704,58 @@ impl FileEngine {
                     error: error.clone(),
                 });
             }
+            ControlMessage::FileSetPaused {
+                transfer_id,
+                paused,
+            } => self.on_peer_set_paused(*transfer_id, *paused),
+            ControlMessage::FileUltraOffer {
+                transfer_id,
+                name,
+                size,
+                fast_id,
+                chunk_len,
+                streams,
+            } => self.on_ultra_offer(
+                *transfer_id,
+                name.clone(),
+                *size,
+                *fast_id,
+                *chunk_len,
+                *streams,
+            ),
+            ControlMessage::FileSegmentVerify {
+                transfer_id,
+                segment_index,
+                sha256,
+            } => self.on_segment_verify(*transfer_id, *segment_index, *sha256),
+            ControlMessage::FileTreeOffer {
+                transfer_id,
+                root_name,
+                total_entries,
+                total_bytes,
+            } => self.on_tree_offer(
+                *transfer_id,
+                root_name.clone(),
+                *total_entries,
+                *total_bytes,
+            ),
+            ControlMessage::FileTreeNeedBatch {
+                transfer_id,
+                items,
+                eof,
+            } => self.on_tree_need_batch(*transfer_id, items, *eof),
             _ => {}
         }
     }
 
     /// The application pump: every inbound `File` stream the hook hands
     /// over goes through here. One reader task per stream, in the uni
-    /// dispatcher's spawned-reader shape — a slow disk write never blocks
+    /// dispatcher's spawned-reader shape —a slow disk write never blocks
     /// the dispatcher loop, so it never blocks the video path.
     pub fn on_stream(&self, recv: RecvStream) {
         // Defense in depth: the hooks already stop a silent peer's file
         // streams, but an engine fed by a hook that does not still
-        // refuses to read one — dropping the RecvStream resets it.
+        // refuses to read one —dropping the RecvStream resets it.
         if !self.peer.has(FEATURE_FILE_TRANSFER) {
             debug!("dropping an inbound file stream: the peer has not announced the feature");
             return;
@@ -663,17 +802,17 @@ impl FileEngine {
                     if let Some(sink) = record.sink.take() {
                         sink.discard();
                     }
-                    debug!(
-                        name = %record.meta.name,
-                        state = ?TransferState::Failed,
-                        "incoming transfer cancelled"
-                    );
+                    if let Some(tree) = record.tree.take() {
+                        tree.cleanup_on_cancel();
+                    }
+                    record.verify_notify.notify_waiters();
                     record.state = TransferState::Failed;
                     record.error = Some(CANCELLED_ERROR.into());
                     self.emit(FileEvent::Update(in_view(record)));
                 } else if record.state == TransferState::Failed {
-                    // A failed inbound transfer kept its `.part.yq` and sidecar
-                    // for resume; an explicit cancel discards those remnants.
+                    if let Some(tree) = record.tree.take() {
+                        tree.cleanup_on_cancel();
+                    }
                     super::sink::remove_artifact_paths(
                         &record.artifact_paths.0,
                         &record.artifact_paths.1,
@@ -686,42 +825,84 @@ impl FileEngine {
         }
     }
 
-    /// Pauses or resumes one outbound transfer (`None` = every one that is
-    /// still moving). Inbound transfers cannot be paused: the protocol has
-    /// no pause message, so a pause is a local decision about our own
-    /// sending.
+    /// Pauses or resumes one transfer (`None` = every active transfer). When
+    /// `peer.has(FEATURE_ULTRA_FILE_TRANSFER)`, supports both outbound and
+    /// inbound transfers and sends `FileSetPaused` to the peer.
     pub fn set_paused(&self, id: Option<TransferId>, paused: bool) {
-        let ids: Vec<TransferId> = match id {
-            Some(id) => vec![id],
+        let peer_ultra = self.peer.has(FEATURE_ULTRA_FILE_TRANSFER);
+        let notify_peer = self.apply_pause_local(id, paused, peer_ultra);
+        if peer_ultra {
+            for tid in notify_peer {
+                self.send_now(ControlMessage::FileSetPaused {
+                    transfer_id: tid,
+                    paused,
+                });
+            }
+        }
+    }
+
+    fn on_peer_set_paused(&self, id: TransferId, paused: bool) {
+        if self.peer.has(FEATURE_ULTRA_FILE_TRANSFER) {
+            let _ = self.apply_pause_local(Some(id), paused, true);
+        }
+    }
+
+    fn apply_pause_local(
+        &self,
+        id: Option<TransferId>,
+        paused: bool,
+        include_inbound: bool,
+    ) -> Vec<TransferId> {
+        let mut flipped = Vec::new();
+        let out_ids: Vec<TransferId> = match id {
+            Some(tid) => vec![tid],
             None => self
                 .lock_out()
                 .values()
-                .filter(|record| !terminal(record.state))
-                .map(|record| record.meta.id)
+                .filter(|r| !terminal(r.state))
+                .map(|r| r.meta.id)
                 .collect(),
         };
-        for id in ids {
+        for tid in out_ids {
             let mut out = self.lock_out();
-            let Some(record) = out.get_mut(&id) else {
+            let Some(record) = out.get_mut(&tid).filter(|r| !terminal(r.state)) else {
                 continue;
             };
-            if terminal(record.state) {
-                continue;
-            }
             let _ = record.paused_tx.send(paused);
-            let flip = match (paused, record.state) {
-                (true, TransferState::Transferring) => Some(TransferState::Paused),
-                (false, TransferState::Paused) => Some(TransferState::Transferring),
-                _ => None,
-            };
-            if let Some(state) = flip {
-                debug!(name = %record.meta.name, state = ?state, "outgoing transfer");
+            if let Some(state) = next_pause_state(paused, record.state) {
                 record.state = state;
                 let view = out_view(record);
                 drop(out);
                 self.emit(FileEvent::Update(view));
+                flipped.push(tid);
             }
         }
+        if include_inbound {
+            let inc_ids: Vec<TransferId> = match id {
+                Some(tid) => vec![tid],
+                None => self
+                    .lock_inc()
+                    .values()
+                    .filter(|r| !terminal(r.state))
+                    .map(|r| r.meta.id)
+                    .collect(),
+            };
+            for tid in inc_ids {
+                let mut inc = self.lock_inc();
+                let Some(record) = inc.get_mut(&tid).filter(|r| !terminal(r.state)) else {
+                    continue;
+                };
+                let _ = record.paused_tx.send(paused);
+                if let Some(state) = next_pause_state(paused, record.state) {
+                    record.state = state;
+                    let view = in_view(record);
+                    drop(inc);
+                    self.emit(FileEvent::Update(view));
+                    flipped.push(tid);
+                }
+            }
+        }
+        flipped
     }
 
     /// Forgets the transfers that ended; a failed inbound transfer's part
@@ -741,11 +922,11 @@ impl FileEngine {
         views
     }
 
-    fn lock_out(&self) -> MutexGuard<'_, HashMap<TransferId, Outbound>> {
+    pub(crate) fn lock_out(&self) -> MutexGuard<'_, HashMap<TransferId, Outbound>> {
         self.out.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn lock_inc(&self) -> MutexGuard<'_, HashMap<TransferId, Inbound>> {
+    pub(crate) fn lock_inc(&self) -> MutexGuard<'_, HashMap<TransferId, Inbound>> {
         self.inc.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -791,17 +972,21 @@ impl FileEngine {
             };
             match self.lock_out().get(&candidate) {
                 Some(record) if !terminal(record.state) => {
-                    break Some((candidate, record.meta.clone()));
+                    let msg = build_offer_message(
+                        &record.meta,
+                        record.ultra_fast,
+                        record.tree.as_deref(),
+                    );
+                    break Some((candidate, record.meta.name.clone(), msg));
                 }
-                // Ended or cleared while it waited: skip to the next.
                 _ => continue,
             }
         };
-        if let Some((next_id, meta)) = next {
+        if let Some((next_id, name, msg)) = next {
             queue.active = Some(next_id);
             drop(queue);
-            debug!(name = %meta.name, "sending the next queued offer");
-            self.send_queued_offer(next_id, &meta);
+            debug!(name = %name, "sending the next queued offer");
+            self.send_queued_offer(next_id, name, msg);
         }
     }
 
@@ -821,7 +1006,7 @@ impl FileEngine {
     }
 
     /// The next enqueue-order number (ruling R-2B-14): one counter per
-    /// engine, drawn when a record joins the transfer list — pushed offers
+    /// engine, drawn when a record joins the transfer list —pushed offers
     /// and pulled offers alike.
     fn next_queue_seq(&self) -> u64 {
         self.next_queue_seq.fetch_add(1, Ordering::Relaxed)
@@ -841,9 +1026,9 @@ impl FileEngine {
     }
 
     /// Pushes one event; the channel is the UI's pace, not the engine's,
-    /// so a full channel drops the event and logs it — it never blocks,
+    /// so a full channel drops the event and logs it —it never blocks,
     /// and the UI re-syncs from `snapshot`.
-    fn emit(&self, event: FileEvent) {
+    pub(crate) fn emit(&self, event: FileEvent) {
         if let Err(e) = self.events.try_send(event) {
             debug!(error = %e, "the events channel is full; the event is dropped");
         }
@@ -851,7 +1036,7 @@ impl FileEngine {
 
     /// Sends one control message from a sync context; a failure means the
     /// session is gone, which the transfer states already express.
-    fn send_now(&self, msg: ControlMessage) {
+    pub(crate) fn send_now(&self, msg: ControlMessage) {
         let transport = Arc::clone(&self.transport);
         tokio::spawn(async move {
             if let Err(e) = transport.send_control(msg).await {
@@ -866,21 +1051,12 @@ impl FileEngine {
     /// record turns `Failed` instead of sitting `Waiting` forever, with
     /// nothing left to move it. `finish_out` releases the slot again, so
     /// the rest of the queue drains the same honest way.
-    fn send_queued_offer(&self, id: TransferId, meta: &OfferMeta) {
+    fn send_queued_offer(&self, id: TransferId, name: String, msg: ControlMessage) {
         let transport = Arc::clone(&self.transport);
         let engine = self.weak_engine();
-        let meta = meta.clone();
         tokio::spawn(async move {
-            let msg = ControlMessage::FileOffer {
-                transfer_id: id,
-                name: meta.name.clone(),
-                size: meta.size,
-                sha256: meta.sha256,
-                chunk_len: meta.chunk_len,
-                streams: meta.streams,
-            };
             if let Err(error) = transport.send_control(msg).await {
-                debug!(name = %meta.name, error = %error, "sending a queued offer failed");
+                debug!(name = %name, error = %error, "sending a queued offer failed");
                 if let Some(engine) = engine.upgrade() {
                     engine.finish_out(id, TransferState::Failed, Some(OFFER_NOT_SENT.into()));
                 }
@@ -936,7 +1112,7 @@ impl FileEngine {
         }
         // The row must tell the truth (Task 6 review Nit-3): a transfer
         // released from the queue into an armed pause moves no bytes —
-        // `wait_while_paused` holds the first chunk — so it shows `Paused`,
+        // `wait_while_paused` holds the first chunk —so it shows `Paused`,
         // not `Transferring`.
         let paused_now = *record.paused_tx.borrow();
         record.state = if paused_now {
@@ -956,6 +1132,9 @@ impl FileEngine {
             path: record.path.clone(),
             _cleanup_temp: record.cleanup_temp.clone(),
             meta: record.meta.clone(),
+            ultra_fast: record.ultra_fast,
+            segment_bytes: record.segment_bytes,
+            tree: record.tree.clone(),
             start_offset,
             paused: record.paused_tx.subscribe(),
             cancelled: record.cancelled_tx.subscribe(),
@@ -964,6 +1143,12 @@ impl FileEngine {
         };
         let view = out_view(record);
         drop(out);
+        if paused_now && self.peer.has(FEATURE_ULTRA_FILE_TRANSFER) {
+            self.send_now(ControlMessage::FileSetPaused {
+                transfer_id: id,
+                paused: true,
+            });
+        }
         let supervisor = tokio::spawn(job.run());
         if let Some(record) = self.lock_out().get_mut(&id) {
             record.supervisor = Some(supervisor);
@@ -1031,15 +1216,15 @@ impl FileEngine {
                 let resume_offset = sink.resume_offset();
                 let bytes_done = sink.bytes_done();
                 let artifact_paths = sink.artifact_paths();
-                debug!(
-                    name = %name,
-                    state = ?TransferState::Transferring,
-                    "incoming transfer"
-                );
+                let (paused_tx, paused_rx) = watch::channel(false);
+                let is_folder =
+                    self.peer.has(FEATURE_FOLDER_TRANSFER) && is_folder_bundle_name(&name);
                 let record = Inbound {
                     meta,
+                    is_folder,
                     queue_seq: self.next_queue_seq(),
                     sink: Some(sink),
+                    tree: None,
                     state: TransferState::Transferring,
                     error: None,
                     local_path: None,
@@ -1049,6 +1234,11 @@ impl FileEngine {
                     streams_finished: 0,
                     finalizing: false,
                     artifact_paths,
+                    paused_tx,
+                    _paused_rx: paused_rx,
+                    pending_segments: HashMap::new(),
+                    verifying_segments: HashSet::new(),
+                    verify_notify: Arc::new(Notify::new()),
                 };
                 let view = in_view(&record);
                 self.lock_inc().insert(transfer_id, record);
@@ -1061,7 +1251,6 @@ impl FileEngine {
                 });
             }
             Err(SinkError::Rejected(reason)) => {
-                debug!(name = %name, "refusing a file offer");
                 self.send_now(ControlMessage::FileAnswer {
                     transfer_id,
                     accepted: false,
@@ -1081,8 +1270,242 @@ impl FileEngine {
         }
     }
 
+    fn on_ultra_offer(
+        &self,
+        transfer_id: TransferId,
+        name: String,
+        size: u64,
+        fast_id: [u8; 32],
+        chunk_len: u32,
+        streams: u8,
+    ) {
+        if !self.peer.has(FEATURE_FILE_TRANSFER) || !self.peer.has(FEATURE_ULTRA_FILE_TRANSFER) {
+            return;
+        }
+        self.clear_one_pending(PendingKind::Pull);
+        if streams == 0 || streams > FILE_STREAMS {
+            self.send_now(ControlMessage::FileAnswer {
+                transfer_id,
+                accepted: false,
+                resume_offset: 0,
+                reason: Some(FileReject::Incomplete),
+            });
+            return;
+        }
+        if self.lock_inc().values().any(|r| !terminal(r.state)) {
+            self.send_now(ControlMessage::FileAnswer {
+                transfer_id,
+                accepted: false,
+                resume_offset: 0,
+                reason: Some(FileReject::Busy),
+            });
+            return;
+        }
+        let meta = OfferMeta {
+            id: transfer_id,
+            name: name.clone(),
+            size,
+            sha256: fast_id,
+            chunk_len,
+            streams,
+        };
+        let seg_bytes = self.effective_segment_bytes();
+        match Sink::open_ultra(&self.cfg.receive_dir, &meta, seg_bytes) {
+            Ok(sink) => {
+                let resume_offset = sink.resume_offset();
+                let bytes_done = sink.bytes_done();
+                let artifact_paths = sink.artifact_paths();
+                let (paused_tx, paused_rx) = watch::channel(false);
+                let record = Inbound {
+                    meta,
+                    is_folder: false,
+                    queue_seq: self.next_queue_seq(),
+                    sink: Some(sink),
+                    tree: None,
+                    state: TransferState::Transferring,
+                    error: None,
+                    local_path: None,
+                    done: bytes_done,
+                    streams_expected: streams,
+                    streams_attached: 0,
+                    streams_finished: 0,
+                    finalizing: false,
+                    artifact_paths,
+                    paused_tx,
+                    _paused_rx: paused_rx,
+                    pending_segments: HashMap::new(),
+                    verifying_segments: HashSet::new(),
+                    verify_notify: Arc::new(Notify::new()),
+                };
+                let view = in_view(&record);
+                self.lock_inc().insert(transfer_id, record);
+                self.emit(FileEvent::Update(view));
+                self.send_now(ControlMessage::FileAnswer {
+                    transfer_id,
+                    accepted: true,
+                    resume_offset,
+                    reason: None,
+                });
+            }
+            Err(SinkError::Rejected(reason)) => {
+                self.send_now(ControlMessage::FileAnswer {
+                    transfer_id,
+                    accepted: false,
+                    resume_offset: 0,
+                    reason: Some(reason),
+                });
+            }
+            Err(SinkError::Io(e)) => {
+                debug!(name = %name, error = %e, "ultra receive directory failed");
+                self.send_now(ControlMessage::FileAnswer {
+                    transfer_id,
+                    accepted: false,
+                    resume_offset: 0,
+                    reason: Some(FileReject::IoFailed),
+                });
+            }
+        }
+    }
+
+    fn on_segment_verify(&self, transfer_id: TransferId, segment_index: u32, sha256: [u8; 32]) {
+        if !self.peer.has(FEATURE_ULTRA_FILE_TRANSFER) {
+            return;
+        }
+        let overflow = {
+            let mut inc = self.lock_inc();
+            let Some(record) = inc.get_mut(&transfer_id) else {
+                return;
+            };
+            if terminal(record.state) || record.finalizing {
+                return;
+            }
+            let Some(sink) = record.sink.as_ref().filter(|s| s.is_ultra_fast()) else {
+                return;
+            };
+            if segment_index >= sink.total_segments() || sink.is_segment_verified(segment_index) {
+                return;
+            }
+            if !record.pending_segments.contains_key(&segment_index)
+                && record.pending_segments.len() >= MAX_PENDING_SEGMENT_HASHES
+            {
+                true
+            } else {
+                record.pending_segments.insert(segment_index, sha256);
+                false
+            }
+        };
+        if overflow {
+            self.send_now(ControlMessage::FileError {
+                transfer_id,
+                reason: FileReject::Incomplete,
+            });
+            self.finish_inc(
+                transfer_id,
+                TransferState::Failed,
+                Some("Incomplete".into()),
+            );
+            return;
+        }
+        schedule_ready_segment_verifications(self.weak_engine(), transfer_id);
+    }
+
+    fn on_tree_offer(
+        &self,
+        transfer_id: TransferId,
+        root_name: String,
+        total_entries: u32,
+        total_bytes: u64,
+    ) {
+        if !self.peer.has(FEATURE_FILE_TRANSFER) || !self.peer.has(FEATURE_ULTRA_FILE_TRANSFER) {
+            return;
+        }
+        self.clear_one_pending(PendingKind::Pull);
+        if self.lock_inc().values().any(|r| !terminal(r.state)) {
+            self.send_now(ControlMessage::FileAnswer {
+                transfer_id,
+                accepted: false,
+                resume_offset: 0,
+                reason: Some(FileReject::Busy),
+            });
+            return;
+        }
+        let seg_bytes = self.effective_segment_bytes();
+        match TreeInboundState::open(
+            &self.cfg.receive_dir,
+            transfer_id,
+            &root_name,
+            total_entries,
+            total_bytes,
+            seg_bytes,
+        ) {
+            Ok(tree) => {
+                let (paused_tx, paused_rx) = watch::channel(false);
+                let meta = OfferMeta {
+                    id: transfer_id,
+                    name: root_name,
+                    size: total_bytes,
+                    sha256: [0u8; 32],
+                    chunk_len: FILE_CHUNK_LEN,
+                    streams: FILE_STREAMS,
+                };
+                let record = Inbound {
+                    meta,
+                    is_folder: true,
+                    queue_seq: self.next_queue_seq(),
+                    sink: None,
+                    tree: Some(tree),
+                    state: TransferState::Transferring,
+                    error: None,
+                    local_path: None,
+                    done: 0,
+                    streams_expected: FILE_STREAMS,
+                    streams_attached: 0,
+                    streams_finished: 0,
+                    finalizing: false,
+                    artifact_paths: (PathBuf::new(), PathBuf::new()),
+                    paused_tx,
+                    _paused_rx: paused_rx,
+                    pending_segments: HashMap::new(),
+                    verifying_segments: HashSet::new(),
+                    verify_notify: Arc::new(Notify::new()),
+                };
+                let view = in_view(&record);
+                self.lock_inc().insert(transfer_id, record);
+                self.emit(FileEvent::Update(view));
+                self.send_now(ControlMessage::FileAnswer {
+                    transfer_id,
+                    accepted: true,
+                    resume_offset: 0,
+                    reason: None,
+                });
+            }
+            Err(reason) => {
+                self.send_now(ControlMessage::FileAnswer {
+                    transfer_id,
+                    accepted: false,
+                    resume_offset: 0,
+                    reason: Some(reason),
+                });
+            }
+        }
+    }
+
+    fn on_tree_need_batch(&self, transfer_id: TransferId, items: &[(u32, u64)], eof: bool) {
+        if !self.peer.has(FEATURE_ULTRA_FILE_TRANSFER) {
+            return;
+        }
+        let tree = self
+            .lock_out()
+            .get(&transfer_id)
+            .filter(|r| !terminal(r.state))
+            .and_then(|r| r.tree.clone());
+        if let Some(tree) = tree {
+            let _ = tree.push_need_batch(items, eof);
+        }
+    }
+
     /// The peer's cancel: the sender stops its tasks, the receiver drops
-    /// the part file and the sidecar. No cancel goes back — that would
+    /// the part file and the sidecar. No cancel goes back —that would
     /// ping-pong.
     fn on_cancel(&self, id: TransferId) {
         let mut out = self.lock_out();
@@ -1115,23 +1538,19 @@ impl FileEngine {
                 if let Some(sink) = record.sink.take() {
                     sink.discard();
                 }
-                debug!(
-                    name = %record.meta.name,
-                    state = ?TransferState::Failed,
-                    "incoming transfer cancelled by the peer"
-                );
+                if let Some(tree) = record.tree.take() {
+                    tree.cleanup_on_cancel();
+                }
+                record.verify_notify.notify_waiters();
                 record.state = TransferState::Failed;
                 record.error = Some(CANCELLED_ERROR.into());
                 let view = in_view(record);
                 drop(inc);
                 self.emit(FileEvent::Update(view));
             } else if record.state == TransferState::Failed {
-                // The disconnect path beat this letter to the mark (the
-                // aborted streams' resets raced the cancel here): that
-                // path kept the artifacts for a resume, but the peer's
-                // explicit cancel is the stronger word — a cancelled
-                // transfer leaves nothing behind (Done is published and
-                // untouched).
+                if let Some(tree) = record.tree.take() {
+                    tree.cleanup_on_cancel();
+                }
                 super::sink::remove_artifact_paths(
                     &record.artifact_paths.0,
                     &record.artifact_paths.1,
@@ -1177,7 +1596,7 @@ impl FileEngine {
 
     /// Serves the peer's `FilePull`: the named file becomes an ordinary
     /// outgoing transfer (its offer is the success answer), and every
-    /// failure — the path rule included — travels back as an `OpResult`.
+    /// failure —the path rule included —travels back as an `OpResult`.
     /// The path rule is checked here, on the pump; the whole-file hash is
     /// not: `plan_transfer` reads every byte, and one large pull must
     /// never stall this side's other control messages (Task 5 review
@@ -1198,12 +1617,9 @@ impl FileEngine {
         };
         let engine = self.weak_engine();
         let peer_has_folder = self.peer.has(FEATURE_FOLDER_TRANSFER);
-        // The transfer id is minted here, on the pump: the hash below runs
-        // without a strong engine handle, so the engine stays droppable
-        // while a large hash runs (Task 6 review Nit-2). The handle is
-        // upgraded only once the result needs answering or registering —
-        // an engine dropped mid-hash registers nothing, and the puller's
-        // own pending timeout is the honest answer to a dead session.
+        let peer_has_ultra = self.peer.has(FEATURE_ULTRA_FILE_TRANSFER);
+        let ultra_threshold = self.effective_ultra_threshold();
+        let seg_bytes = self.effective_segment_bytes();
         let id = self.new_transfer_id();
         tokio::spawn(async move {
             let hash_file = file.clone();
@@ -1215,15 +1631,30 @@ impl FileEngine {
                         "拒绝读取符号链接或重解析点",
                     ));
                 }
-                if md.is_dir() && peer_has_folder {
+                if md.is_dir() && peer_has_ultra {
+                    let scan = scan_tree_manifest(&hash_file).map_err(io::Error::from)?;
+                    let meta = OfferMeta {
+                        id,
+                        name: scan.root_name.clone(),
+                        size: scan.total_bytes,
+                        sha256: [0u8; 32],
+                        chunk_len: FILE_CHUNK_LEN,
+                        streams: FILE_STREAMS,
+                    };
+                    let tree = Arc::new(TreeOutboundState::new(hash_file.clone(), scan, seg_bytes));
+                    Ok((meta, hash_file, None, true, false, Some(tree)))
+                } else if md.is_dir() && peer_has_folder {
                     let (guard, _stats) =
                         stage_directory_bundle(&hash_file).map_err(io::Error::from)?;
                     let stream_path = guard.bundle_path().to_path_buf();
                     let meta = plan_transfer(&stream_path, id)?;
-                    Ok((meta, stream_path, Some(Arc::new(guard))))
+                    Ok((meta, stream_path, Some(Arc::new(guard)), true, false, None))
+                } else if !md.is_dir() && peer_has_ultra && md.len() >= ultra_threshold {
+                    let meta = plan_ultra_transfer(&hash_file, id)?;
+                    Ok((meta, hash_file, None, false, true, None))
                 } else {
                     let meta = plan_transfer(&hash_file, id)?;
-                    Ok((meta, hash_file, None))
+                    Ok((meta, hash_file, None, false, false, None))
                 }
             })
             .await
@@ -1234,10 +1665,8 @@ impl FileEngine {
             let Some(engine) = engine.upgrade() else {
                 return;
             };
-            let (meta, stream_path, cleanup_temp) = match planned {
-                Ok(triple) => triple,
-                // Gone, unreadable, a directory (for older peers), symlink, above the cap:
-                // the failure is the answer, exactly as the inline path gave it.
+            let (meta, stream_path, cleanup_temp, is_folder, ultra_fast, tree) = match planned {
+                Ok(tuple) => tuple,
                 Err(e) => {
                     engine.send_now(ControlMessage::FileOpResult {
                         request_id,
@@ -1246,11 +1675,15 @@ impl FileEngine {
                     return;
                 }
             };
-            debug!(name = %meta.name, "serving a pulled file");
+            let msg = build_offer_message(&meta, ultra_fast, tree.as_deref());
             let (paused_tx, paused_rx) = watch::channel(false);
             let (cancelled_tx, cancelled_rx) = watch::channel(false);
             let record = Outbound {
                 meta: meta.clone(),
+                is_folder,
+                ultra_fast,
+                segment_bytes: seg_bytes,
+                tree,
                 path: stream_path,
                 display_path: file,
                 cleanup_temp,
@@ -1268,13 +1701,8 @@ impl FileEngine {
             let view = out_view(&record);
             engine.lock_out().insert(id, record);
             engine.emit(FileEvent::Update(view));
-            // The answer joins the same outbound queue as an ordinary offer
-            // (Task 6 review S-3): while another outbound of this direction
-            // is on the wire the pulled offer waits as `Waiting`, so the
-            // peer's inbound Busy gate never refuses a pull that was merely
-            // racing it.
             if engine.take_send_slot(id, &meta.name) {
-                engine.send_queued_offer(id, &meta);
+                engine.send_queued_offer(id, meta.name, msg);
             }
         });
     }
@@ -1283,7 +1711,7 @@ impl FileEngine {
     /// every later finisher (the supervisor's timeout, a racing cancel)
     /// loses to the first. A real transition also frees the outbound send
     /// slot, so the next queued offer goes out.
-    fn finish_out(&self, id: TransferId, state: TransferState, error: Option<String>) {
+    pub(crate) fn finish_out(&self, id: TransferId, state: TransferState, error: Option<String>) {
         let mut out = self.lock_out();
         let Some(record) = out.get_mut(&id) else {
             return;
@@ -1306,11 +1734,7 @@ impl FileEngine {
         self.release_send_slot(id);
     }
 
-    /// Records `state` on the inbound transfer unless it already ended. The
-    /// sink is released either way: the handle closes, the part file and
-    /// the sidecar stay on disk (only a cancel or a hash mismatch deletes
-    /// them), so the next offer of the same content resumes.
-    fn finish_inc(&self, id: TransferId, state: TransferState, error: Option<String>) {
+    pub(crate) fn finish_inc(&self, id: TransferId, state: TransferState, error: Option<String>) {
         let mut inc = self.lock_inc();
         let Some(record) = inc.get_mut(&id) else {
             return;
@@ -1322,433 +1746,10 @@ impl FileEngine {
         record.sink = None;
         record.state = state;
         record.error = error;
+        record.verify_notify.notify_waiters();
         let view = in_view(record);
         drop(inc);
         self.emit(FileEvent::Update(view));
-    }
-}
-
-/// One accepted outbound transfer's supervisor: opens the offer's streams
-/// at the lowest priority, walks each stream's stride with
-/// [`send_stream_into`], then waits — bounded — for the receiver's
-/// `FileDone`.
-struct ReadyJob {
-    engine: Weak<FileEngine>,
-    transport: Arc<dyn FileTransport>,
-    id: TransferId,
-    path: PathBuf,
-    _cleanup_temp: Option<Arc<TempBundleGuard>>,
-    meta: OfferMeta,
-    start_offset: u64,
-    paused: watch::Receiver<bool>,
-    cancelled: watch::Receiver<bool>,
-    done: Arc<AtomicU64>,
-    finished: Arc<Notify>,
-}
-
-impl ReadyJob {
-    async fn run(self) {
-        let ReadyJob {
-            engine,
-            transport,
-            id,
-            path,
-            _cleanup_temp,
-            meta,
-            start_offset,
-            paused,
-            cancelled,
-            done,
-            finished,
-        } = self;
-        let mut tasks: JoinSet<io::Result<()>> = JoinSet::new();
-        for index in 0..u64::from(meta.streams) {
-            let transport = Arc::clone(&transport);
-            let path = path.clone();
-            let meta = meta.clone();
-            let paused = paused.clone();
-            let cancelled = cancelled.clone();
-            let done = Arc::clone(&done);
-            tasks.spawn(async move {
-                let send = transport
-                    .open_stream()
-                    .await
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-                // Files yield to video: every stream goes out at LOW.
-                priority::apply(&send, priority::LOW);
-                // The stream sits behind a mutex so the chunk writer below
-                // owns everything it touches: a spawned task's future must
-                // be Send for every lifetime, and borrowing the task's own
-                // locals from the async closure does not generalize.
-                let send = Arc::new(AsyncMutex::new(send));
-                send.lock().await.write_all(&id).await.map_err(wire_io)?;
-                let wire = Arc::clone(&send);
-                let counter = Arc::clone(&done);
-                send_stream_into(
-                    &path,
-                    &meta,
-                    index as u8,
-                    start_offset,
-                    paused,
-                    cancelled,
-                    async move |offset: u64, data: &[u8]| {
-                        let header = encode_chunk_header(offset, data.len() as u32);
-                        let mut send = wire.lock().await;
-                        send.write_all(&header).await.map_err(wire_io)?;
-                        send.write_all(data).await.map_err(wire_io)?;
-                        drop(send);
-                        counter.fetch_add(data.len() as u64, Ordering::Relaxed);
-                        Ok(())
-                    },
-                )
-                .await?;
-                if let Err(e) = send.lock().await.finish() {
-                    debug!(error = %e, "finishing a file stream failed");
-                }
-                Ok(())
-            });
-        }
-        let mut failure: Option<String> = None;
-        while let Some(result) = tasks.join_next().await {
-            let error = match result {
-                Ok(Ok(())) => continue,
-                Ok(Err(e)) => e.to_string(),
-                Err(e) => format!("stream task failed: {e}"),
-            };
-            // A cancelled transfer's failures are its own doing; the cancel
-            // already recorded the outcome.
-            if *cancelled.borrow() {
-                return;
-            }
-            if failure.is_none() {
-                failure = Some(error);
-                tasks.abort_all();
-            }
-        }
-        let Some(engine) = engine.upgrade() else {
-            return;
-        };
-        if let Some(error) = failure {
-            engine.finish_out(id, TransferState::Failed, Some(error));
-            return;
-        }
-        // Every stream walked its stride: the receiver owes a `FileDone`,
-        // bounded by DONE_WAIT — past it the transfer is incomplete.
-        let deadline = Instant::now() + DONE_WAIT;
-        loop {
-            if *cancelled.borrow() {
-                return;
-            }
-            match tokio::time::timeout_at(deadline, finished.notified()).await {
-                Err(_) => {
-                    engine.finish_out(id, TransferState::Failed, Some("Incomplete".into()));
-                    return;
-                }
-                Ok(()) => {
-                    let settled = engine
-                        .lock_out()
-                        .get(&id)
-                        .is_none_or(|record| terminal(record.state));
-                    if settled {
-                        return;
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// One inbound stream's reader: the transfer id, then chunk frames until
-/// the stream ends cleanly, breaks, or the transfer itself ends. Every
-/// frame is bounded by `FILE_CHUNK_HEADER_LEN + FILE_CHUNK_MAX_LEN`; a
-/// longer frame (or an offset past the offered size) stops the stream.
-async fn run_incoming_stream(engine: Weak<FileEngine>, mut recv: RecvStream) {
-    let Some(engine) = engine.upgrade() else {
-        return;
-    };
-    let mut id_buf = [0u8; 16];
-    if !matches!(
-        tokio::time::timeout(INBOUND_CHUNK_READ_TIMEOUT, recv.read_exact(&mut id_buf)).await,
-        Ok(Ok(()))
-    ) {
-        let _ = recv.stop(0u32.into());
-        return; // the stream died or stalled before it could say whose it was
-    }
-    let id = id_buf;
-    // An id the engine never accepted (late, unknown, stale) or extra streams
-    // beyond the offer's declared `streams_expected` own nothing: stop immediately.
-    let attached = {
-        let mut inc = engine.lock_inc();
-        match inc.get_mut(&id) {
-            Some(record)
-                if !terminal(record.state)
-                    && record.sink.is_some()
-                    && record.streams_attached < record.streams_expected =>
-            {
-                record.streams_attached = record.streams_attached.saturating_add(1);
-                true
-            }
-            _ => false,
-        }
-    };
-    if !attached {
-        let _ = recv.stop(0u32.into());
-        return;
-    }
-    let mut header = [0u8; FILE_CHUNK_HEADER_LEN];
-    let mut data = vec![0u8; FILE_CHUNK_MAX_LEN as usize];
-    loop {
-        // Read one frame; no lock is held across the awaits.
-        let clean_end =
-            match tokio::time::timeout(INBOUND_CHUNK_READ_TIMEOUT, recv.read_exact(&mut header))
-                .await
-            {
-                Ok(Ok(())) => false,
-                Ok(Err(ReadExactError::FinishedEarly(_))) => true,
-                Ok(Err(_)) | Err(_) => {
-                    // A disconnect, timeout, or reset mid-stream: incomplete, sidecar
-                    // kept — reconnecting is the resume path, not an error to
-                    // clean up after.
-                    let _ = recv.stop(0u32.into());
-                    engine.send_now(ControlMessage::FileError {
-                        transfer_id: id,
-                        reason: FileReject::Incomplete,
-                    });
-                    engine.finish_inc(id, TransferState::Failed, Some("Incomplete".into()));
-                    return;
-                }
-            };
-        if clean_end {
-            break;
-        }
-        let (offset, len) = match decode_chunk_header(&header) {
-            Ok(pair) => pair,
-            Err(_) => {
-                // Above the cap the peer's frame is hostile input: stop the
-                // stream and fail the transfer.
-                let _ = recv.stop(0u32.into());
-                engine.send_now(ControlMessage::FileError {
-                    transfer_id: id,
-                    reason: FileReject::TooLarge,
-                });
-                engine.finish_inc(id, TransferState::Failed, Some("TooLarge".into()));
-                return;
-            }
-        };
-        if len == 0 {
-            continue;
-        }
-        if !matches!(
-            tokio::time::timeout(
-                INBOUND_CHUNK_READ_TIMEOUT,
-                recv.read_exact(&mut data[..len as usize]),
-            )
-            .await,
-            Ok(Ok(()))
-        ) {
-            let _ = recv.stop(0u32.into());
-            engine.send_now(ControlMessage::FileError {
-                transfer_id: id,
-                reason: FileReject::Incomplete,
-            });
-            engine.finish_inc(id, TransferState::Failed, Some("Incomplete".into()));
-            return;
-        }
-        // Write under the map's lock: the sink is the one mutable thing,
-        // and no await happens while it is held.
-        let finalize_now = {
-            let mut inc = engine.lock_inc();
-            let Some(record) = inc.get_mut(&id) else {
-                return;
-            };
-            if terminal(record.state) || record.sink.is_none() {
-                return;
-            }
-            let outcome = match record.sink.as_mut() {
-                Some(sink) => sink.write_chunk(offset, &data[..len as usize]),
-                None => return,
-            };
-            match outcome {
-                Ok(()) => {
-                    record.done = record.sink.as_ref().map_or(record.done, Sink::bytes_done);
-                    let view = in_view(record);
-                    let complete = record.sink.as_ref().is_some_and(Sink::complete);
-                    drop(inc);
-                    engine.emit(FileEvent::Update(view));
-                    complete
-                }
-                Err(SinkError::Rejected(reason)) => {
-                    // The offset or the length is peer input beyond the
-                    // offered size, checked before any seek: stop the
-                    // stream, fail the transfer, keep the sidecar.
-                    drop(inc);
-                    engine.send_now(ControlMessage::FileError {
-                        transfer_id: id,
-                        reason: reason.clone(),
-                    });
-                    engine.finish_inc(id, TransferState::Failed, Some(format!("{reason:?}")));
-                    return;
-                }
-                Err(SinkError::Io(e)) => {
-                    drop(inc);
-                    engine.send_now(ControlMessage::FileError {
-                        transfer_id: id,
-                        reason: FileReject::IoFailed,
-                    });
-                    engine.finish_inc(id, TransferState::Failed, Some(e.to_string()));
-                    return;
-                }
-            }
-        };
-        if finalize_now {
-            finalize_incoming(Arc::clone(&engine), id).await;
-            return;
-        }
-    }
-    // The stream ended cleanly: count it; when the offer's last stream is
-    // in, the file is complete or it never will be.
-    let counted = {
-        let mut inc = engine.lock_inc();
-        let Some(record) = inc.get_mut(&id) else {
-            return;
-        };
-        if terminal(record.state) || record.sink.is_none() {
-            return;
-        }
-        record.streams_finished = record.streams_finished.saturating_add(1);
-        record.streams_finished >= record.streams_expected
-    };
-    if !counted {
-        return;
-    }
-    let complete = engine
-        .lock_inc()
-        .get(&id)
-        .and_then(|record| record.sink.as_ref())
-        .is_some_and(|sink| sink.complete());
-    if complete {
-        finalize_incoming(engine, id).await;
-    } else {
-        engine.send_now(ControlMessage::FileError {
-            transfer_id: id,
-            reason: FileReject::Incomplete,
-        });
-        engine.finish_inc(id, TransferState::Failed, Some("Incomplete".into()));
-    }
-}
-
-/// Takes the sink out of the record, verifies the whole part file against
-/// the offer's hash and publishes it; `FileDone` goes out only on success.
-/// The hash is verified before the publish, and the publish itself is the
-/// sink's never-clobbering link — the engine re-implements neither. The
-/// verify reads every byte, so it runs on the blocking pool: a 16 GiB
-/// check must never sit on a runtime worker thread (Task 5 review N-3).
-async fn finalize_incoming(engine: Arc<FileEngine>, id: TransferId) {
-    let (sink, should_unpack, receive_dir) = {
-        let mut inc = engine.lock_inc();
-        let Some(record) = inc.get_mut(&id) else {
-            return;
-        };
-        if terminal(record.state) || record.finalizing {
-            return;
-        }
-        record.finalizing = true;
-        let should_unpack =
-            engine.peer.has(FEATURE_FOLDER_TRANSFER) && is_folder_bundle_name(&record.meta.name);
-        (
-            record.sink.take(),
-            should_unpack,
-            engine.cfg.receive_dir.clone(),
-        )
-    };
-    let Some(sink) = sink else {
-        return;
-    };
-    let outcome = match tokio::task::spawn_blocking(move || {
-        let published = sink.finalize()?;
-        if should_unpack {
-            match unpack_bundle_to_dir(&published, &receive_dir) {
-                Ok(unpacked_dir) => Ok(unpacked_dir),
-                Err(err) => {
-                    let _ = std::fs::remove_file(&published);
-                    let mapped = match err {
-                        ArchiveError::UnsafePath(_) | ArchiveError::SymlinkRefused => {
-                            SinkError::Rejected(FileReject::NameRejected)
-                        }
-                        ArchiveError::TooLarge(_) | ArchiveError::TooManyEntries(_) => {
-                            SinkError::Rejected(FileReject::TooLarge)
-                        }
-                        other => SinkError::Io(io::Error::from(other)),
-                    };
-                    Err(mapped)
-                }
-            }
-        } else {
-            Ok(published)
-        }
-    })
-    .await
-    {
-        Ok(outcome) => outcome,
-        // The blocking task itself failed to run (runtime shutting down):
-        // an honest io error, same shape as a disk failure.
-        Err(e) => Err(SinkError::Io(std::io::Error::other(e.to_string()))),
-    };
-    match outcome {
-        Ok(final_path) => {
-            // Re-check terminal state: a cancel racing finalize must not be
-            // revived back into `Done`, and the published file/folder is cleaned up.
-            let mut inc = engine.lock_inc();
-            if let Some(record) = inc.get_mut(&id) {
-                if terminal(record.state) {
-                    drop(inc);
-                    if final_path.is_dir() {
-                        let _ = std::fs::remove_dir_all(&final_path);
-                    } else {
-                        let _ = std::fs::remove_file(&final_path);
-                    }
-                    return;
-                }
-                debug!(
-                    name = %record.meta.name,
-                    state = ?TransferState::Done,
-                    "incoming transfer"
-                );
-                record.state = TransferState::Done;
-                record.error = None;
-                record.local_path = Some(final_path.to_string_lossy().into_owned());
-                let view = in_view(record);
-                drop(inc);
-                engine.emit(FileEvent::Update(view));
-            }
-            engine.send_now(ControlMessage::FileDone { transfer_id: id });
-        }
-        Err(SinkError::Rejected(reason)) => {
-            engine.send_now(ControlMessage::FileError {
-                transfer_id: id,
-                reason: reason.clone(),
-            });
-            engine.finish_inc(id, TransferState::Failed, Some(format!("{reason:?}")));
-        }
-        Err(SinkError::Io(e)) => {
-            let cancelled_artifacts = {
-                let inc = engine.lock_inc();
-                inc.get(&id).and_then(|record| {
-                    (record.state == TransferState::Failed
-                        && record.error.as_deref() == Some(CANCELLED_ERROR))
-                    .then(|| record.artifact_paths.clone())
-                })
-            };
-            if let Some((part, sidecar)) = cancelled_artifacts {
-                super::sink::remove_artifact_paths(&part, &sidecar);
-                return;
-            }
-            engine.send_now(ControlMessage::FileError {
-                transfer_id: id,
-                reason: FileReject::IoFailed,
-            });
-            engine.finish_inc(id, TransferState::Failed, Some(e.to_string()));
-        }
     }
 }
 
@@ -1776,7 +1777,7 @@ fn peer_path(path: &str, browse_root: PathBuf) -> Result<PathBuf, String> {
 }
 
 /// Measures the encoded listing and trims the tail of `entries` until the
-/// control frame fits `CONTROL_MAX_LEN`, marking `truncated` — the sender
+/// control frame fits `CONTROL_MAX_LEN`, marking `truncated` —the sender
 /// never emits a frame the peer would refuse as TooLarge.
 fn fit_listing(mut listing: FileListing) -> FileListing {
     loop {
@@ -1797,7 +1798,7 @@ fn fit_listing(mut listing: FileListing) -> FileListing {
     }
 }
 
-fn out_view(record: &Outbound) -> TransferView {
+pub(crate) fn out_view(record: &Outbound) -> TransferView {
     TransferView {
         id: record.meta.id,
         name: record.meta.name.clone(),
@@ -1808,10 +1809,11 @@ fn out_view(record: &Outbound) -> TransferView {
         error: record.error.clone(),
         local_path: Some(record.display_path.to_string_lossy().into_owned()),
         queue_seq: record.queue_seq,
+        is_folder: record.is_folder,
     }
 }
 
-fn in_view(record: &Inbound) -> TransferView {
+pub(crate) fn in_view(record: &Inbound) -> TransferView {
     TransferView {
         id: record.meta.id,
         name: record.meta.name.clone(),
@@ -1822,14 +1824,51 @@ fn in_view(record: &Inbound) -> TransferView {
         error: record.error.clone(),
         local_path: record.local_path.clone(),
         queue_seq: record.queue_seq,
+        is_folder: record.is_folder,
     }
 }
 
-fn terminal(state: TransferState) -> bool {
+pub(crate) fn terminal(state: TransferState) -> bool {
     matches!(state, TransferState::Done | TransferState::Failed)
 }
 
-/// Maps a wire write failure onto the io error the stride walk returns.
-fn wire_io(e: impl std::fmt::Display) -> io::Error {
-    io::Error::other(e.to_string())
+fn next_pause_state(paused: bool, current: TransferState) -> Option<TransferState> {
+    match (paused, current) {
+        (true, TransferState::Transferring) => Some(TransferState::Paused),
+        (false, TransferState::Paused) => Some(TransferState::Transferring),
+        _ => None,
+    }
+}
+
+fn build_offer_message(
+    meta: &OfferMeta,
+    ultra_fast: bool,
+    tree: Option<&TreeOutboundState>,
+) -> ControlMessage {
+    if let Some(tree) = tree {
+        ControlMessage::FileTreeOffer {
+            transfer_id: meta.id,
+            root_name: tree.scan.root_name.clone(),
+            total_entries: tree.scan.entries.len() as u32,
+            total_bytes: tree.scan.total_bytes,
+        }
+    } else if ultra_fast {
+        ControlMessage::FileUltraOffer {
+            transfer_id: meta.id,
+            name: meta.name.clone(),
+            size: meta.size,
+            fast_id: meta.sha256,
+            chunk_len: meta.chunk_len,
+            streams: meta.streams,
+        }
+    } else {
+        ControlMessage::FileOffer {
+            transfer_id: meta.id,
+            name: meta.name.clone(),
+            size: meta.size,
+            sha256: meta.sha256,
+            chunk_len: meta.chunk_len,
+            streams: meta.streams,
+        }
+    }
 }

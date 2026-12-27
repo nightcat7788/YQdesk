@@ -206,6 +206,15 @@ pub enum ClipboardMessage {
         stream_id: u64,
         message: String,
     },
+    /// Sender → receiver (`FEATURE_ULTRA_FILE_TRANSFER`): hint accompanying a
+    /// large (`> 2 GiB`) or truncated (`> 2,048`-entry) virtual clipboard copy
+    /// so the receiver can offer one-click resumable `FileEngine` pull.
+    VirtualResumableHint {
+        batch_id: u64,
+        total_entries: u64,
+        total_bytes: u64,
+        truncated: bool,
+    },
 }
 
 /// Everything that can go wrong while reading one input or clipboard frame.

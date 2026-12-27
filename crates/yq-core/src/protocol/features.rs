@@ -47,6 +47,10 @@ pub const FEATURE_AUDIO_RED: u64 = 1 << 16;
 pub const FEATURE_VIRTUAL_CLIPBOARD: u64 = 1 << 17;
 /// This build supports encrypted AI Agent / CLI desktop inspection and GUI automation.
 pub const FEATURE_AGENT_CONTROL: u64 = 1 << 18;
+/// This build supports ultra-large (`1 TiB`) fast-start segmented file transfer,
+/// zero-temp-disk `250k`-entry resumable folder tree sync, bidirectional pause,
+/// and resumable clipboard pull escalation.
+pub const FEATURE_ULTRA_FILE_TRANSFER: u64 = 1 << 19;
 
 /// The features this build speaks. Every bit stays off until its own feature
 /// plan turns it on — and a plan does so only once its feature works end to
@@ -83,6 +87,7 @@ pub fn our_features() -> u64 {
         | FEATURE_AUDIO_RED
         | FEATURE_VIRTUAL_CLIPBOARD
         | FEATURE_AGENT_CONTROL
+        | FEATURE_ULTRA_FILE_TRANSFER
 }
 
 /// Read-only view of the flags a peer announced in its `Features` message;

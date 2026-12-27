@@ -853,7 +853,8 @@ pub async fn run_rich_clipboard_sync_with<F>(
                     | ClipboardMessage::VirtualStreamCredit { .. }
                     | ClipboardMessage::VirtualStreamChunk { .. }
                     | ClipboardMessage::VirtualStreamCancel { .. }
-                    | ClipboardMessage::VirtualStreamError { .. },
+                    | ClipboardMessage::VirtualStreamError { .. }
+                    | ClipboardMessage::VirtualResumableHint { .. },
                 ) => {
                     debug!("virtual clipboard frame bypassed stream router; ignoring in base loop");
                 }

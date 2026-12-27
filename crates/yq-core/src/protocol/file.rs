@@ -22,9 +22,18 @@ pub const FILE_CHUNK_LEN: u32 = 256 * 1024;
 /// Parallel one-way streams per transfer.
 pub const FILE_STREAMS: u8 = 4;
 
-/// The largest file a transfer may carry; an offer above it is refused
-/// with [`FileReject::TooLarge`] before any stream opens.
-pub const FILE_MAX_SIZE: u64 = 16 * 1024 * 1024 * 1024;
+/// The largest file a transfer may carry (`1 TiB`); an offer above it is
+/// refused with [`FileReject::TooLarge`] before any stream opens.
+pub const FILE_MAX_SIZE: u64 = 1024 * 1024 * 1024 * 1024;
+
+/// Maximum number of entries (subdirectories + regular files) permitted in one
+/// zero-temp-disk resumable folder tree sync (`FEATURE_ULTRA_FILE_TRANSFER`).
+pub const FOLDER_ULTRA_MAX_ENTRIES: usize = 250_000;
+
+/// Maximum `(entry_index, resume_offset)` pairs carried in a single
+/// [`super::ControlMessage::FileTreeNeedBatch`] frame so the wire payload
+/// stays well within `CONTROL_MAX_LEN` (`64 KiB`).
+pub const FILE_TREE_NEED_BATCH_MAX_ITEMS: usize = 2_048;
 
 /// A peer-provided name is accepted only as a single path component of at
 /// most this many bytes; anything else is refused `NameRejected`, never

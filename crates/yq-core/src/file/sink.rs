@@ -21,6 +21,10 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tracing::debug;
 
+use super::fast_hash::{
+    ULTRA_SEGMENT_BYTES, all_segments_verified, is_segment_verified, merge_segment_range,
+    normalize_segment_ranges, segment_count, segment_range, verified_prefix_segments,
+};
 use crate::file::names::{check_peer_name, suffixed_name};
 use crate::protocol::{FILE_CHUNK_LEN, FILE_MAX_SIZE, FileReject, TransferId};
 
@@ -34,7 +38,7 @@ const SIDECAR_SUFFIX: &str = ".part.yq.json";
 const PUBLISH_NAME_TRIES: u64 = 100;
 
 /// What the receiver knows about one offer before any stream opens. The
-/// fields mirror the wire's `FileOffer`.
+/// fields mirror the wire's `FileOffer` / `FileUltraOffer`.
 #[derive(Clone, Debug)]
 pub struct OfferMeta {
     pub id: TransferId,
@@ -65,6 +69,12 @@ struct Sidecar {
     sha256: [u8; 32],
     /// Covered byte ranges, merged, non-overlapping, sorted by start.
     ranges: Vec<(u64, u64)>,
+    /// `true` when this part file belongs to a `FileUltraOffer` (`fast_id`).
+    #[serde(default)]
+    ultra_fast: bool,
+    /// Half-open `[start, end)` ranges of verified `segment_bytes` segments.
+    #[serde(default)]
+    verified_segments: Vec<(u32, u32)>,
 }
 
 /// What a successful sidecar scan hands back: the paths of the matched
@@ -73,6 +83,7 @@ struct Resumable {
     part_path: PathBuf,
     sidecar_path: PathBuf,
     ranges: Vec<(u64, u64)>,
+    verified_segments: Vec<(u32, u32)>,
 }
 
 /// Flush the JSON resume sidecar every N chunks (4 MiB at 256 KiB/chunk),
@@ -89,6 +100,10 @@ pub const MAX_DISCRETE_RANGES: usize = 64;
 
 pub struct Sink {
     meta: OfferMeta,
+    /// `true` for `FileUltraOffer` (verified per-segment instead of whole-file SHA-256).
+    ultra_fast: bool,
+    /// Segment verification stride in bytes for `ultra_fast` sinks.
+    segment_bytes: u64,
     /// The receive directory; also the parent of the final rename target.
     dir: PathBuf,
     part_path: PathBuf,
@@ -96,6 +111,8 @@ pub struct Sink {
     file: Option<File>,
     /// Covered ranges, merged, non-overlapping, sorted by start.
     ranges: Vec<(u64, u64)>,
+    /// Verified segment index ranges `[start, end)` for `ultra_fast` transfers.
+    verified_segments: Vec<(u32, u32)>,
     done: u64,
     dirty_chunks: u32,
     sidecar_dirty: bool,
@@ -103,23 +120,81 @@ pub struct Sink {
 }
 
 impl Sink {
-    /// Opens (or resumes) the part file for one offer. A part file whose
-    /// sidecar matches this offer's `(sha256, size)` is reused; anything
-    /// else in the directory is left alone. The name and size are checked
-    /// before any disk access, so a rejected offer creates nothing.
+    /// Opens (or resumes) the part file for one standard `FileOffer`. A part
+    /// file whose sidecar matches this offer's `(sha256, size)` is reused;
+    /// anything else in the directory is left alone. The name and size are
+    /// checked before any disk access, so a rejected offer creates nothing.
     pub fn open(receive_dir: &Path, meta: &OfferMeta) -> Result<Sink, SinkError> {
+        Self::open_inner(receive_dir, meta, false, ULTRA_SEGMENT_BYTES)
+    }
+
+    /// Opens (or resumes) the part file for a `FileUltraOffer` (`fast_id` +
+    /// per-segment SHA-256 verification, zero whole-file re-read on finalize).
+    pub fn open_ultra(
+        receive_dir: &Path,
+        meta: &OfferMeta,
+        segment_bytes: u64,
+    ) -> Result<Sink, SinkError> {
+        Self::open_inner(receive_dir, meta, true, segment_bytes.max(1))
+    }
+
+    fn open_inner(
+        receive_dir: &Path,
+        meta: &OfferMeta,
+        ultra_fast: bool,
+        segment_bytes: u64,
+    ) -> Result<Sink, SinkError> {
         check_peer_name(&meta.name).map_err(SinkError::Rejected)?;
         if meta.size > FILE_MAX_SIZE {
             return Err(SinkError::Rejected(FileReject::TooLarge));
         }
         fs::create_dir_all(receive_dir)?;
-        if let Some(resumed) = find_resumable(receive_dir, meta)? {
-            let done = resumed.ranges.iter().map(|&(s, e)| e - s).sum::<u64>();
-            let resume_offset = match resumed.ranges.first() {
+        let total_segments = if ultra_fast {
+            segment_count(meta.size, segment_bytes)
+        } else {
+            0
+        };
+        if let Some(resumed) =
+            find_resumable(receive_dir, meta, ultra_fast, total_segments, segment_bytes)?
+        {
+            let (ranges, verified_segments) = if ultra_fast {
+                // Clamp resumed ranges to the contiguous verified segment prefix
+                // so any partial unverified segment bytes are cleanly re-sent
+                // and cryptographically verified without re-reading verified data.
+                let written_prefix = match resumed.ranges.first() {
+                    Some(&(0, end)) => end,
+                    _ => 0,
+                };
+                let verified_segs = verified_prefix_segments(&resumed.verified_segments);
+                let verified_bytes = u64::from(verified_segs)
+                    .saturating_mul(segment_bytes)
+                    .min(written_prefix)
+                    .min(meta.size);
+                let kept_segs = if verified_bytes == meta.size {
+                    total_segments
+                } else {
+                    u32::try_from(verified_bytes / segment_bytes).unwrap_or(0)
+                };
+                let clamped_ranges = if verified_bytes > 0 {
+                    vec![(0, verified_bytes)]
+                } else {
+                    Vec::new()
+                };
+                let clamped_verified = if kept_segs > 0 {
+                    vec![(0, kept_segs)]
+                } else {
+                    Vec::new()
+                };
+                (clamped_ranges, clamped_verified)
+            } else {
+                (resumed.ranges, Vec::new())
+            };
+            let done = ranges.iter().map(|&(s, e)| e - s).sum::<u64>();
+            let resume_offset = match ranges.first() {
                 Some(&(0, end)) => end,
                 _ => 0,
             };
-            debug!(name = %meta.name, resume_offset, "resuming part file");
+            debug!(name = %meta.name, resume_offset, ultra_fast, "resuming part file");
             // No truncate: an existing part file keeps its bytes; the fresh
             // start below truncates explicitly with `set_len(0)`.
             let file = File::options()
@@ -133,11 +208,14 @@ impl Sink {
             }
             return Ok(Sink {
                 meta: meta.clone(),
+                ultra_fast,
+                segment_bytes,
                 dir: receive_dir.to_path_buf(),
                 part_path: resumed.part_path,
                 sidecar_path: resumed.sidecar_path,
                 file: Some(file),
-                ranges: resumed.ranges,
+                ranges,
+                verified_segments,
                 done,
                 dirty_chunks: 0,
                 sidecar_dirty: false,
@@ -149,7 +227,7 @@ impl Sink {
         // ride along into the renamed file.
         let part_path = receive_dir.join(format!("{}{PART_SUFFIX}", meta.name));
         let sidecar_path = receive_dir.join(format!("{}{SIDECAR_SUFFIX}", meta.name));
-        debug!(name = %meta.name, size = meta.size, "new part file");
+        debug!(name = %meta.name, size = meta.size, ultra_fast, "new part file");
         let file = File::options()
             .read(true)
             .write(true)
@@ -157,14 +235,17 @@ impl Sink {
             .truncate(false)
             .open(&part_path)?;
         file.set_len(0)?;
-        write_sidecar(&sidecar_path, meta, &[])?;
+        write_sidecar(&sidecar_path, meta, &[], ultra_fast, &[])?;
         Ok(Sink {
             meta: meta.clone(),
+            ultra_fast,
+            segment_bytes,
             dir: receive_dir.to_path_buf(),
             part_path,
             sidecar_path,
             file: Some(file),
             ranges: Vec::new(),
+            verified_segments: Vec::new(),
             done: 0,
             dirty_chunks: 0,
             sidecar_dirty: false,
@@ -220,12 +301,82 @@ impl Sink {
             || self.last_sidecar_flush.elapsed() >= SIDECAR_FLUSH_INTERVAL
             || self.complete()
         {
-            write_sidecar(&self.sidecar_path, &self.meta, &self.ranges)?;
+            write_sidecar(
+                &self.sidecar_path,
+                &self.meta,
+                &self.ranges,
+                self.ultra_fast,
+                &self.verified_segments,
+            )?;
             self.dirty_chunks = 0;
             self.sidecar_dirty = false;
             self.last_sidecar_flush = Instant::now();
         }
         Ok(())
+    }
+
+    /// True when this sink was opened via [`Self::open_ultra`].
+    pub fn is_ultra_fast(&self) -> bool {
+        self.ultra_fast
+    }
+
+    /// Segment verification stride in bytes.
+    pub fn segment_bytes(&self) -> u64 {
+        self.segment_bytes
+    }
+
+    /// Total verification segment count for `ultra_fast` transfers.
+    pub fn total_segments(&self) -> u32 {
+        if self.ultra_fast {
+            segment_count(self.meta.size, self.segment_bytes)
+        } else {
+            0
+        }
+    }
+
+    /// Returns `true` when the full byte span of `segment_index` has been
+    /// written to the part file.
+    pub fn is_segment_covered(&self, segment_index: u32) -> bool {
+        let Some((seg_start, seg_end)) =
+            segment_range(segment_index, self.meta.size, self.segment_bytes)
+        else {
+            return false;
+        };
+        self.ranges
+            .iter()
+            .any(|&(s, e)| s <= seg_start && e >= seg_end)
+    }
+
+    /// Returns `true` when `segment_index` has already been verified.
+    pub fn is_segment_verified(&self, segment_index: u32) -> bool {
+        is_segment_verified(&self.verified_segments, segment_index)
+    }
+
+    /// Records `segment_index` as SHA-256 verified and immediately persists
+    /// the updated sidecar so a disconnect preserves the verified checkpoint.
+    pub fn mark_segment_verified(&mut self, segment_index: u32) -> Result<(), SinkError> {
+        merge_segment_range(&mut self.verified_segments, segment_index);
+        write_sidecar(
+            &self.sidecar_path,
+            &self.meta,
+            &self.ranges,
+            self.ultra_fast,
+            &self.verified_segments,
+        )?;
+        self.dirty_chunks = 0;
+        self.sidecar_dirty = false;
+        self.last_sidecar_flush = Instant::now();
+        Ok(())
+    }
+
+    /// Returns `true` when every segment `0..total_segments()` is verified.
+    pub fn all_segments_verified(&self) -> bool {
+        all_segments_verified(&self.verified_segments, self.total_segments())
+    }
+
+    /// Path to the on-disk `.part.yq` file for read-only segment verification.
+    pub fn part_path(&self) -> &Path {
+        &self.part_path
     }
 
     /// Bytes covered by the merged ranges.
@@ -267,6 +418,29 @@ impl Sink {
             .file
             .take()
             .ok_or_else(|| SinkError::Io(std::io::Error::other("sink file already closed")))?;
+        if self.ultra_fast {
+            if !self.all_segments_verified() {
+                // Keep part & sidecar intact when a finalize was called early.
+                self.file = Some(file);
+                return Err(SinkError::Rejected(FileReject::Incomplete));
+            }
+            // Every segment has already passed streaming SHA-256 verification:
+            // verify physical file length matches offered size and publish with
+            // ZERO second whole-file re-read!
+            let actual_len = file.metadata()?.len();
+            if actual_len != self.meta.size {
+                debug!(name = %self.meta.name, actual_len, expected = self.meta.size, "ultra part file length mismatch");
+                drop(file);
+                let _ = fs::remove_file(&self.part_path);
+                let _ = fs::remove_file(&self.sidecar_path);
+                return Err(SinkError::Rejected(FileReject::HashMismatch));
+            }
+            drop(file);
+            let final_path = publish_noclobber(&self.part_path, &self.dir, &self.meta.name)?;
+            let _ = fs::remove_file(&self.sidecar_path);
+            debug!(name = %self.meta.name, "ultra file received and published without re-read");
+            return Ok(final_path);
+        }
         file.seek(SeekFrom::Start(0))?;
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; FILE_CHUNK_LEN as usize];
@@ -317,7 +491,13 @@ impl Sink {
 impl Drop for Sink {
     fn drop(&mut self) {
         if self.sidecar_dirty {
-            let _ = write_sidecar(&self.sidecar_path, &self.meta, &self.ranges);
+            let _ = write_sidecar(
+                &self.sidecar_path,
+                &self.meta,
+                &self.ranges,
+                self.ultra_fast,
+                &self.verified_segments,
+            );
         }
     }
 }
@@ -367,7 +547,13 @@ pub fn publish_noclobber(part_path: &Path, dir: &Path, name: &str) -> std::io::R
 /// errors. Returns the part path, the sidecar path, and the sidecar's
 /// ranges clamped to the bytes that physically exist — `resume_offset`
 /// must never promise a hole.
-fn find_resumable(dir: &Path, meta: &OfferMeta) -> Result<Option<Resumable>, SinkError> {
+fn find_resumable(
+    dir: &Path,
+    meta: &OfferMeta,
+    ultra_fast: bool,
+    total_segments: u32,
+    segment_bytes: u64,
+) -> Result<Option<Resumable>, SinkError> {
     for entry in fs::read_dir(dir)? {
         let Ok(entry) = entry else { continue };
         let sidecar_path = entry.path();
@@ -380,7 +566,10 @@ fn find_resumable(dir: &Path, meta: &OfferMeta) -> Result<Option<Resumable>, Sin
         let Ok(sidecar) = serde_json::from_slice::<Sidecar>(&bytes) else {
             continue;
         };
-        if sidecar.size != meta.size || sidecar.sha256 != meta.sha256 {
+        if sidecar.size != meta.size
+            || sidecar.sha256 != meta.sha256
+            || sidecar.ultra_fast != ultra_fast
+        {
             continue;
         }
         // The part file belongs to the sidecar's own name, not to this
@@ -407,10 +596,21 @@ fn find_resumable(dir: &Path, meta: &OfferMeta) -> Result<Option<Resumable>, Sin
         if ranges.len() > MAX_DISCRETE_RANGES {
             continue;
         }
+        let verified_segments = if ultra_fast {
+            let max_physical_segs = if ceiling == meta.size {
+                total_segments
+            } else {
+                u32::try_from(ceiling / segment_bytes.max(1)).unwrap_or(0)
+            };
+            normalize_segment_ranges(sidecar.verified_segments, max_physical_segs)
+        } else {
+            Vec::new()
+        };
         return Ok(Some(Resumable {
             part_path,
             sidecar_path,
             ranges,
+            verified_segments,
         }));
     }
     Ok(None)
@@ -419,12 +619,20 @@ fn find_resumable(dir: &Path, meta: &OfferMeta) -> Result<Option<Resumable>, Sin
 /// Rewrites the sidecar from scratch: seek to zero, write, truncate to the
 /// new length. A crash mid-write can leave a truncated JSON; the tolerant
 /// read in [`find_resumable`] treats that as "start over".
-fn write_sidecar(path: &Path, meta: &OfferMeta, ranges: &[(u64, u64)]) -> std::io::Result<()> {
+fn write_sidecar(
+    path: &Path,
+    meta: &OfferMeta,
+    ranges: &[(u64, u64)],
+    ultra_fast: bool,
+    verified_segments: &[(u32, u32)],
+) -> std::io::Result<()> {
     let sidecar = Sidecar {
         name: meta.name.clone(),
         size: meta.size,
         sha256: meta.sha256,
         ranges: ranges.to_vec(),
+        ultra_fast,
+        verified_segments: verified_segments.to_vec(),
     };
     let bytes = serde_json::to_vec(&sidecar).map_err(std::io::Error::other)?;
     // No truncate: the rewrite below seeks to zero, writes, and sets the

@@ -1780,7 +1780,13 @@ async fn local_cancel_on_failed_inbound_transfer_deletes_part_and_sidecar() {
 async fn folder_offer_and_pull_pack_transfer_unpack_and_clean_temp_bundles() {
     use yq_core::protocol::FEATURE_FOLDER_TRANSFER;
 
-    let (controlled, controller) = connected_pair_with_permission(permission::CONTROL).await;
+    let legacy_folder_flags = FEATURE_FILE_TRANSFER | FEATURE_FOLDER_TRANSFER;
+    let (controlled, controller) = connected_pair_announcing(
+        permission::CONTROL,
+        legacy_folder_flags,
+        legacy_folder_flags,
+    )
+    .await;
     let deadline = Instant::now() + Duration::from_secs(2);
     while !controlled.peer_features().has(FEATURE_FOLDER_TRANSFER)
         || !controller.peer_features().has(FEATURE_FOLDER_TRANSFER)

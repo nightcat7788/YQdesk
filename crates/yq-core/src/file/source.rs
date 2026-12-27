@@ -227,7 +227,7 @@ pub async fn send_stream(
 /// Waits until the pause is lifted. Cancellation is checked before and
 /// during the wait; a dropped pause sender (the engine went away) is
 /// treated like a cancellation rather than an unbounded stall.
-async fn wait_while_paused(
+pub(crate) async fn wait_while_paused(
     paused: &mut watch::Receiver<bool>,
     cancelled: &mut watch::Receiver<bool>,
 ) -> io::Result<()> {
