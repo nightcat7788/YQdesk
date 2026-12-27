@@ -329,6 +329,9 @@ void YqVideoTextureBridge::Dispose() {
   if (alive_) {
     alive_->store(false);
   }
+  if (pick_in_flight_) {
+    pick_in_flight_->store(false);
+  }
 
   std::unordered_map<
       uint64_t,
@@ -435,6 +438,13 @@ void YqVideoTextureBridge::StartPickFilesAsync(
     return;
   }
 
+  // Single-flight guard: reject concurrent file-picker invocations while an
+  // OS IFileOpenDialog is already open.
+  if (pick_in_flight_->exchange(true)) {
+    result->Success(flutter::EncodableValue(flutter::EncodableList()));
+    return;
+  }
+
   uint64_t request_id = 0;
   {
     std::lock_guard<std::mutex> lock(pick_mutex_);
@@ -444,8 +454,10 @@ void YqVideoTextureBridge::StartPickFilesAsync(
 
   HWND hwnd = window_handle_;
   std::shared_ptr<std::atomic<bool>> alive = alive_;
-  std::thread([hwnd, alive, request_id]() {
+  std::shared_ptr<std::atomic<bool>> pick_in_flight = pick_in_flight_;
+  std::thread([hwnd, alive, pick_in_flight, request_id]() {
     std::vector<std::string> paths = RunNativeFileOpenDialog();
+    pick_in_flight->store(false);
     if (!alive->load() || !::IsWindow(hwnd)) {
       return;
     }

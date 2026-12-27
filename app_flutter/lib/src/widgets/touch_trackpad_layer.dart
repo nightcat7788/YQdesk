@@ -157,7 +157,10 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
     if (oldWidget.readOnly != widget.readOnly ||
         oldWidget.connected != widget.connected) {
       if (!_canSendInput) {
-        _mouseButtonsMask = 0;
+        if (_mouseButtonsMask != 0) {
+          widget.onReleaseAll();
+          _mouseButtonsMask = 0;
+        }
         _cancelTouchGestures(releaseHeldDrag: true);
       }
     }
@@ -173,6 +176,10 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
 
   @override
   void dispose() {
+    if (_mouseButtonsMask != 0) {
+      widget.onReleaseAll();
+      _mouseButtonsMask = 0;
+    }
     _cancelTouchGestures(releaseHeldDrag: true);
     _transformController.dispose();
     super.dispose();
@@ -337,7 +344,10 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
   void _handleMouseUp(PointerUpEvent event) {
     _updatePointerInsideVideoRect(event.localPosition);
     if (!_canSendInput) {
-      _mouseButtonsMask = 0;
+      if (_mouseButtonsMask != 0) {
+        widget.onReleaseAll();
+        _mouseButtonsMask = 0;
+      }
       return;
     }
     if (_mouseButtonsMask == 0) {

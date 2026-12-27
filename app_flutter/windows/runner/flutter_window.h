@@ -48,6 +48,7 @@ class FlutterWindow : public Win32Window {
   bool cursor_locked_ = false;
   bool cursor_hidden_ = false;
   bool raw_input_registered_ = false;
+  bool destroyed_ = false;
   LONG saved_style_ = 0;
   LONG saved_ex_style_ = 0;
   RECT saved_rect_{};

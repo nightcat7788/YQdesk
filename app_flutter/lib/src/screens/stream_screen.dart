@@ -34,6 +34,8 @@ class StreamScreen extends StatefulWidget {
   State<StreamScreen> createState() => _StreamScreenState();
 }
 
+enum _WorkbenchDrawer { files, terminal, portForward }
+
 class _StreamScreenState extends State<StreamScreen>
     with WidgetsBindingObserver, TextInputClient {
   static const String _kImeSentinel = '  ';
@@ -45,6 +47,7 @@ class _StreamScreenState extends State<StreamScreen>
   final FocusNode _canvasFocusNode = FocusNode(debugLabel: 'StreamCanvasFocus');
   final YqVirtualKeybarController _keybarController =
       YqVirtualKeybarController();
+  final Set<(int, bool)> _activeDownKeys = <(int, bool)>{};
   TextInputConnection? _imeConnection;
   TextEditingValue _imeValue = _kImeSentinelValue;
   bool _isImeComposing = false;
@@ -124,12 +127,17 @@ class _StreamScreenState extends State<StreamScreen>
       }
     }
     _wasHeadlessWorkbench = isHeadless;
+    final isTransientReconnect =
+        session.phase == YqSessionPhase.reconnecting && !session.readOnly;
     if (session.phase != YqSessionPhase.connected || session.readOnly) {
+      _activeDownKeys.clear();
       _isKeymapOpen = false;
       _isGamepadOpen = false;
-      _isMacroRecorderOpen = false;
       _isKeybarOpen = false;
-      _hudTextFocused = false;
+      if (!isTransientReconnect) {
+        _isMacroRecorderOpen = false;
+        _hudTextFocused = false;
+      }
     }
   }
 
@@ -149,9 +157,50 @@ class _StreamScreenState extends State<StreamScreen>
     }
   }
 
-  Future<AppExitResponse> _handleExitRequested() async {
+  void _releaseAllRemoteInput() {
     _keybarController.releaseAllModifiers();
+    _activeDownKeys.clear();
     widget.bridge.releaseAllInput();
+  }
+
+  bool _isModifierScancode(int code, bool extended) {
+    return code == 0x1D ||
+        (code == 0x2A && !extended) ||
+        (code == 0x36 && !extended) ||
+        code == 0x38 ||
+        ((code == 0x5B || code == 0x5C) && extended);
+  }
+
+  void _releaseActiveNonModifierKeys() {
+    if (_activeDownKeys.isEmpty) return;
+    final toRelease = _activeDownKeys
+        .where((k) => !_isModifierScancode(k.$1, k.$2))
+        .toList(growable: false);
+    for (final key in toRelease) {
+      _activeDownKeys.remove(key);
+      widget.bridge.sendKey(key.$1, key.$2, false);
+    }
+  }
+
+  void _recordHardwareKeyDedup(KeyEvent event, YqScancode mapped) {
+    final now = DateTime.now();
+    if (!HardwareKeyboard.instance.isControlPressed &&
+        !HardwareKeyboard.instance.isAltPressed &&
+        !HardwareKeyboard.instance.isMetaPressed &&
+        event.character != null &&
+        event.character!.isNotEmpty) {
+      _lastHardwareChar = event.character;
+      _lastHardwareCharAt = now;
+    }
+    if (mapped.code == 0x0E && !mapped.extended) {
+      _lastHardwareBackspaceAt = now;
+    } else if (mapped.code == 0x1C) {
+      _lastHardwareEnterAt = now;
+    }
+  }
+
+  Future<AppExitResponse> _handleExitRequested() async {
+    _releaseAllRemoteInput();
     if (widget.bridge.state.session.relativeMouse) {
       widget.bridge.setRelativeMouse(false);
     }
@@ -231,8 +280,7 @@ class _StreamScreenState extends State<StreamScreen>
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
-      _keybarController.releaseAllModifiers();
-      widget.bridge.releaseAllInput();
+      _releaseAllRemoteInput();
       if (widget.bridge.state.session.relativeMouse) {
         widget.bridge.setRelativeMouse(false);
       } else {
@@ -252,8 +300,7 @@ class _StreamScreenState extends State<StreamScreen>
     WidgetsBinding.instance.removeObserver(this);
     _dropSub?.cancel();
     _toastTimer?.cancel();
-    _keybarController.releaseAllModifiers();
-    widget.bridge.releaseAllInput();
+    _releaseAllRemoteInput();
     unawaited(widget.bridge.unlockCursor());
     if (_isFullscreen) {
       unawaited(widget.bridge.videoTexture.setFullscreen(false));
@@ -279,8 +326,7 @@ class _StreamScreenState extends State<StreamScreen>
       );
       if (confirmed != true || !mounted) return;
     }
-    _keybarController.releaseAllModifiers();
-    widget.bridge.releaseAllInput();
+    _releaseAllRemoteInput();
     widget.bridge.disconnectSession();
   }
 
@@ -322,14 +368,33 @@ class _StreamScreenState extends State<StreamScreen>
             event.physicalKey == PhysicalKeyboardKey.keyM) &&
         HardwareKeyboard.instance.isControlPressed &&
         HardwareKeyboard.instance.isAltPressed) {
-      _keybarController.releaseAllModifiers();
-      widget.bridge.releaseAllInput();
+      _releaseAllRemoteInput();
       widget.bridge.setRelativeMouse(false);
       unawaited(widget.bridge.unlockCursor());
       if (mounted) {
         _showToast('已退出游戏鼠标锁定 (Ctrl+Alt+M)');
       }
       return true;
+    }
+
+    // If a key was pressed while the stream canvas had focus and focus moved
+    // away before KeyUp arrived, still forward KeyUp to prevent remote stuck keys.
+    if (event is KeyUpEvent &&
+        !_canvasFocusNode.hasFocus &&
+        _activeDownKeys.isNotEmpty) {
+      final mapped = YqScancodeMap.fromUsbHidUsage(
+        event.physicalKey.usbHidUsage,
+      );
+      if (mapped != null &&
+          _activeDownKeys.remove((mapped.code, mapped.extended))) {
+        final session = widget.bridge.state.session;
+        if (session.phase == YqSessionPhase.connected && !session.readOnly) {
+          widget.bridge.sendKey(mapped.code, mapped.extended, false);
+        }
+        if (!_isModifierUsage(event.physicalKey.usbHidUsage)) {
+          _keybarController.consumeLatchedModifiers();
+        }
+      }
     }
     return false;
   }
@@ -445,8 +510,12 @@ class _StreamScreenState extends State<StreamScreen>
       return;
     }
 
+    final wasComposing = _isImeComposing;
     final composing = value.composing.isValid && !value.composing.isCollapsed;
     _isImeComposing = composing;
+    if (!wasComposing && composing) {
+      _releaseActiveNonModifierKeys();
+    }
     if (composing) {
       // Keep uncommitted Pinyin/IME preedit string untouched until candidate commit.
       _imeValue = value;
@@ -563,6 +632,32 @@ class _StreamScreenState extends State<StreamScreen>
 
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
     final session = widget.bridge.state.session;
+    final mapped = YqScancodeMap.fromUsbHidUsage(event.physicalKey.usbHidUsage);
+    if (mapped == null) {
+      return KeyEventResult.ignored;
+    }
+
+    final keyTuple = (mapped.code, mapped.extended);
+    // Always forward KeyUp for keys we previously sent down, even if local IME
+    // composition, HUD text focus, or a workbench drawer became active in the
+    // meantime, so the remote host never gets stuck keys.
+    if (event is KeyUpEvent && _activeDownKeys.remove(keyTuple)) {
+      if (session.phase == YqSessionPhase.connected && !session.readOnly) {
+        widget.bridge.sendKey(mapped.code, mapped.extended, false);
+      }
+      if (!_isModifierUsage(event.physicalKey.usbHidUsage)) {
+        _keybarController.consumeLatchedModifiers();
+      }
+      if (session.readOnly ||
+          _hudTextFocused ||
+          _hasAnyTextOverlayOpen ||
+          _isImeComposing ||
+          session.phase != YqSessionPhase.connected) {
+        return KeyEventResult.ignored;
+      }
+      return KeyEventResult.handled;
+    }
+
     if (session.readOnly ||
         _hudTextFocused ||
         _hasAnyTextOverlayOpen ||
@@ -576,32 +671,17 @@ class _StreamScreenState extends State<StreamScreen>
       return KeyEventResult.ignored;
     }
 
-    final mapped = YqScancodeMap.fromUsbHidUsage(event.physicalKey.usbHidUsage);
-    if (mapped == null) {
-      return KeyEventResult.ignored;
-    }
-
     // Remote OS already generates typematic auto-repeat while a key stays down;
-    // swallowing local KeyRepeatEvent avoids double-speed repeat.
+    // swallowing local KeyRepeatEvent avoids double-speed repeat while still
+    // refreshing hardware char/backspace/enter dedup timestamps for WM_CHAR.
     if (event is KeyRepeatEvent) {
+      _recordHardwareKeyDedup(event, mapped);
       return KeyEventResult.handled;
     }
 
     if (event is KeyDownEvent) {
-      final now = DateTime.now();
-      if (!HardwareKeyboard.instance.isControlPressed &&
-          !HardwareKeyboard.instance.isAltPressed &&
-          !HardwareKeyboard.instance.isMetaPressed &&
-          event.character != null &&
-          event.character!.isNotEmpty) {
-        _lastHardwareChar = event.character;
-        _lastHardwareCharAt = now;
-      }
-      if (mapped.code == 0x0E && !mapped.extended) {
-        _lastHardwareBackspaceAt = now;
-      } else if (mapped.code == 0x1C) {
-        _lastHardwareEnterAt = now;
-      }
+      _recordHardwareKeyDedup(event, mapped);
+      _activeDownKeys.add(keyTuple);
       widget.bridge.sendKey(mapped.code, mapped.extended, true);
       return KeyEventResult.handled;
     }
@@ -700,43 +780,40 @@ class _StreamScreenState extends State<StreamScreen>
     });
   }
 
-  void _toggleTerminalDrawer() {
-    final nextOpen = !_isTerminalDrawerOpen;
-    if (nextOpen) {
+  void _setWorkbenchDrawer(_WorkbenchDrawer? target) {
+    if (target != null) {
+      _releaseAllRemoteInput();
       _releaseCursorLockIfActive();
     }
     setState(() {
-      _isTerminalDrawerOpen = nextOpen;
-      if (_isTerminalDrawerOpen) {
-        _isFileDrawerOpen = false;
-        _isPortForwardDrawerOpen = false;
-      } else {
+      _isFileDrawerOpen = target == _WorkbenchDrawer.files;
+      _isTerminalDrawerOpen = target == _WorkbenchDrawer.terminal;
+      _isPortForwardDrawerOpen = target == _WorkbenchDrawer.portForward;
+      if (target == null) {
         _hudTextFocused = false;
       }
     });
-    if (!nextOpen) {
+    if (target == null) {
       _restoreCanvasFocusIfIdle();
     }
   }
 
-  void _togglePortForwardDrawer() {
-    final nextOpen = !_isPortForwardDrawerOpen;
-    if (nextOpen) {
-      _releaseCursorLockIfActive();
-    }
-    setState(() {
-      _isPortForwardDrawerOpen = nextOpen;
-      if (_isPortForwardDrawerOpen) {
-        _isFileDrawerOpen = false;
-        _isTerminalDrawerOpen = false;
-      } else {
-        _hudTextFocused = false;
-      }
-    });
-    if (!nextOpen) {
-      _restoreCanvasFocusIfIdle();
-    }
+  void _toggleWorkbenchDrawer(_WorkbenchDrawer target) {
+    final alreadyOpen = switch (target) {
+      _WorkbenchDrawer.files => _isFileDrawerOpen,
+      _WorkbenchDrawer.terminal => _isTerminalDrawerOpen,
+      _WorkbenchDrawer.portForward => _isPortForwardDrawerOpen,
+    };
+    _setWorkbenchDrawer(alreadyOpen ? null : target);
   }
+
+  void _toggleFileDrawer() => _toggleWorkbenchDrawer(_WorkbenchDrawer.files);
+
+  void _toggleTerminalDrawer() =>
+      _toggleWorkbenchDrawer(_WorkbenchDrawer.terminal);
+
+  void _togglePortForwardDrawer() =>
+      _toggleWorkbenchDrawer(_WorkbenchDrawer.portForward);
 
   void _toggleGamepadOverlay() {
     final nextOpen = !_isGamepadOpen;
@@ -756,10 +833,8 @@ class _StreamScreenState extends State<StreamScreen>
 
   void _toggleKeymapOverlay() {
     final nextOpen = !_isKeymapOpen;
-    if (!nextOpen) {
-      _keybarController.releaseAllModifiers();
-      widget.bridge.releaseAllInput();
-    } else {
+    _releaseAllRemoteInput();
+    if (nextOpen) {
       _releaseCursorLockIfActive();
     }
     setState(() {
@@ -776,8 +851,7 @@ class _StreamScreenState extends State<StreamScreen>
   }
 
   void _openMacroRecorder() {
-    _keybarController.releaseAllModifiers();
-    widget.bridge.releaseAllInput();
+    _releaseAllRemoteInput();
     _releaseCursorLockIfActive();
     setState(() {
       _isMacroRecorderOpen = true;
@@ -809,8 +883,7 @@ class _StreamScreenState extends State<StreamScreen>
   void _handleTextInputFocusChanged(bool focused) {
     if (!mounted) return;
     if (focused) {
-      _keybarController.releaseAllModifiers();
-      widget.bridge.releaseAllInput();
+      _releaseAllRemoteInput();
       _releaseCursorLockIfActive();
     }
     void apply() {
@@ -843,8 +916,7 @@ class _StreamScreenState extends State<StreamScreen>
     final session = state.session;
     final canRelay =
         session.phase == YqSessionPhase.connected && !session.readOnly;
-    _keybarController.releaseAllModifiers();
-    widget.bridge.releaseAllInput();
+    _releaseAllRemoteInput();
     final res = await showDialog<YqCommandResult>(
       context: context,
       builder: (_) => YqWolModalDialog(
@@ -966,10 +1038,7 @@ class _StreamScreenState extends State<StreamScreen>
               onDeletePreset: widget.bridge.keymapDelete,
               onKey: widget.bridge.sendKey,
               onMouseButton: widget.bridge.sendMouseButton,
-              onReleaseAllInput: () {
-                _keybarController.releaseAllModifiers();
-                widget.bridge.releaseAllInput();
-              },
+              onReleaseAllInput: _releaseAllRemoteInput,
               onTextInputFocusChanged: _handleTextInputFocusChanged,
               onClose: () {
                 setState(() {
@@ -1028,107 +1097,94 @@ class _StreamScreenState extends State<StreamScreen>
             _buildClipboardSyncCapsule(session),
           if (session.phase == YqSessionPhase.connected ||
               session.phase == YqSessionPhase.reconnecting)
-            YqStreamHud(
-              key: const Key('stream_hud'),
-              session: session,
-              isFullscreen: _isFullscreen,
-              isFileDrawerOpen: _isFileDrawerOpen,
-              isTerminalDrawerOpen: _isTerminalDrawerOpen,
-              isKeybarOpen: _isKeybarOpen,
-              isGamepadOpen: _isGamepadOpen,
-              isKeymapOpen: _isKeymapOpen,
-              isPortForwardDrawerOpen: _isPortForwardDrawerOpen,
-              activePortForwardCount: widget.bridge.state.portForwards
-                  .where((r) => r.enabled)
-                  .length,
-              onSelectDisplay: widget.bridge.selectDisplay,
-              onSelectQualityTier: (tier) {
-                final res = widget.bridge.setQualityTier(tier);
-                if (!res.ok && res.message.isNotEmpty) {
-                  _showToast(res.message, isWarning: true);
-                }
-              },
-              onSelectColorMode: (mode) {
-                final res = widget.bridge.setColorMode(mode);
-                if (!res.ok && res.message.isNotEmpty) {
-                  _showToast(res.message, isWarning: true);
-                } else {
-                  _showToast(
-                    mode == YqColorMode.yuv444
-                        ? '已开启 4:4:4 真彩无损文字模式'
-                        : '已切换为 4:2:0 均衡模式',
-                  );
-                }
-              },
-              onSelectTargetFps: (fps) {
-                final res = widget.bridge.setTargetFps(fps);
-                if (!res.ok && res.message.isNotEmpty) {
-                  _showToast(res.message, isWarning: true);
-                } else {
-                  _showToast('目标刷新率已切换至 $fps Hz');
-                }
-              },
-              onSelectVirtualDisplayMode: (mode) =>
-                  _handleSelectVirtualDisplayMode(context, session, mode),
-              onTogglePrivacyMode: (enabled) {
-                final res = widget.bridge.setPrivacyMode(enabled);
-                if (!res.ok && res.message.isNotEmpty) {
-                  _showToast(res.message, isWarning: true);
-                }
-              },
-              onToggleFileDrawer: () {
-                final nextOpen = !_isFileDrawerOpen;
-                if (nextOpen) {
-                  _releaseCursorLockIfActive();
-                }
-                setState(() {
-                  _isFileDrawerOpen = nextOpen;
-                  if (_isFileDrawerOpen) {
-                    _isTerminalDrawerOpen = false;
-                    _isPortForwardDrawerOpen = false;
-                  } else {
-                    _hudTextFocused = false;
+            IgnorePointer(
+              key: const Key('stream_hud_ignore_pointer'),
+              ignoring: session.relativeMouse,
+              child: YqStreamHud(
+                key: const Key('stream_hud'),
+                session: session,
+                isFullscreen: _isFullscreen,
+                isFileDrawerOpen: _isFileDrawerOpen,
+                isTerminalDrawerOpen: _isTerminalDrawerOpen,
+                isKeybarOpen: _isKeybarOpen,
+                isGamepadOpen: _isGamepadOpen,
+                isKeymapOpen: _isKeymapOpen,
+                isPortForwardDrawerOpen: _isPortForwardDrawerOpen,
+                activePortForwardCount: widget.bridge.state.portForwards
+                    .where((r) => r.enabled)
+                    .length,
+                onSelectDisplay: widget.bridge.selectDisplay,
+                onSelectQualityTier: (tier) {
+                  final res = widget.bridge.setQualityTier(tier);
+                  if (!res.ok && res.message.isNotEmpty) {
+                    _showToast(res.message, isWarning: true);
                   }
-                });
-                if (!nextOpen) {
-                  _restoreCanvasFocusIfIdle();
-                }
-              },
-              onToggleTerminalDrawer: _toggleTerminalDrawer,
-              onToggleTouchMode: (mode) {
-                widget.bridge.setTouchMode(mode);
-                _showToast(
-                  mode == YqTouchMode.pointer
-                      ? '已切换为指针模式（虚拟触控板）'
-                      : '已切换为触屏直点模式（双指捏合缩放）',
-                );
-              },
-              onToggleVirtualKeybar: _toggleVirtualKeybar,
-              onToggleMacKeySwap: (enabled) =>
-                  _handleToggleMacKeySwap(enabled, showToast: true),
-              onToggleGamepadOverlay: _toggleGamepadOverlay,
-              onToggleKeymapOverlay: _toggleKeymapOverlay,
-              onOpenMacroRecorder: _openMacroRecorder,
-              onTogglePortForwardDrawer: _togglePortForwardDrawer,
-              onOpenWolModal: session.readOnly
-                  ? null
-                  : () => unawaited(_openSessionWolModal()),
-              onToggleAudio: widget.bridge.setAudio,
-              onToggleRemoteMute: widget.bridge.setRemoteMute,
-              onToggleRelativeMouse: (enabled) {
-                final res = widget.bridge.setRelativeMouse(enabled);
-                if (res.ok && enabled) {
-                  _showToast('已锁定游戏鼠标，按 Ctrl+Alt+M 可随时解锁');
-                } else if (!res.ok && res.message.isNotEmpty) {
-                  _showToast(res.message, isWarning: true);
-                }
-              },
-              onToggleClipboard: widget.bridge.setClipboard,
-              onSendShortcut: widget.bridge.sendShortcut,
-              onSendText: widget.bridge.sendText,
-              onToggleFullscreen: _toggleFullscreen,
-              onRequestDisconnect: _confirmDisconnect,
-              onTextInputFocusChanged: _handleTextInputFocusChanged,
+                },
+                onSelectColorMode: (mode) {
+                  final res = widget.bridge.setColorMode(mode);
+                  if (!res.ok && res.message.isNotEmpty) {
+                    _showToast(res.message, isWarning: true);
+                  } else {
+                    _showToast(
+                      mode == YqColorMode.yuv444
+                          ? '已开启 4:4:4 真彩无损文字模式'
+                          : '已切换为 4:2:0 均衡模式',
+                    );
+                  }
+                },
+                onSelectTargetFps: (fps) {
+                  final res = widget.bridge.setTargetFps(fps);
+                  if (!res.ok && res.message.isNotEmpty) {
+                    _showToast(res.message, isWarning: true);
+                  } else {
+                    _showToast('目标刷新率已切换至 $fps Hz');
+                  }
+                },
+                onSelectVirtualDisplayMode: (mode) =>
+                    _handleSelectVirtualDisplayMode(context, session, mode),
+                onTogglePrivacyMode: (enabled) {
+                  final res = widget.bridge.setPrivacyMode(enabled);
+                  if (!res.ok && res.message.isNotEmpty) {
+                    _showToast(res.message, isWarning: true);
+                  }
+                },
+                onToggleFileDrawer: _toggleFileDrawer,
+                onToggleTerminalDrawer: _toggleTerminalDrawer,
+                onToggleTouchMode: (mode) {
+                  widget.bridge.setTouchMode(mode);
+                  _showToast(
+                    mode == YqTouchMode.pointer
+                        ? '已切换为指针模式（虚拟触控板）'
+                        : '已切换为触屏直点模式（双指捏合缩放）',
+                  );
+                },
+                onToggleVirtualKeybar: _toggleVirtualKeybar,
+                onToggleMacKeySwap: (enabled) =>
+                    _handleToggleMacKeySwap(enabled, showToast: true),
+                onToggleGamepadOverlay: _toggleGamepadOverlay,
+                onToggleKeymapOverlay: _toggleKeymapOverlay,
+                onOpenMacroRecorder: _openMacroRecorder,
+                onTogglePortForwardDrawer: _togglePortForwardDrawer,
+                onOpenWolModal: session.readOnly
+                    ? null
+                    : () => unawaited(_openSessionWolModal()),
+                onToggleAudio: widget.bridge.setAudio,
+                onToggleRemoteMute: widget.bridge.setRemoteMute,
+                onToggleRelativeMouse: (enabled) {
+                  final res = widget.bridge.setRelativeMouse(enabled);
+                  if (res.ok && enabled) {
+                    _showToast('已锁定游戏鼠标，按 Ctrl+Alt+M 可随时解锁');
+                  } else if (!res.ok && res.message.isNotEmpty) {
+                    _showToast(res.message, isWarning: true);
+                  }
+                },
+                onToggleClipboard: widget.bridge.setClipboard,
+                onSendShortcut: widget.bridge.sendShortcut,
+                onSendText: widget.bridge.sendText,
+                onToggleFullscreen: _toggleFullscreen,
+                onRequestDisconnect: _confirmDisconnect,
+                onTextInputFocusChanged: _handleTextInputFocusChanged,
+              ),
             ),
           if (isNarrow &&
               session.phase == YqSessionPhase.connected &&
@@ -1173,10 +1229,7 @@ class _StreamScreenState extends State<StreamScreen>
                     isWarning: !res.ok,
                   );
                 },
-                onReleaseAll: () {
-                  _keybarController.releaseAllModifiers();
-                  widget.bridge.releaseAllInput();
-                },
+                onReleaseAll: _releaseAllRemoteInput,
                 onTextInputFocusChanged: _handleTextInputFocusChanged,
                 onClose: () {
                   setState(() {
@@ -1547,10 +1600,8 @@ class _StreamScreenState extends State<StreamScreen>
                       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     ),
                     onPressed: () {
-                      setState(() {
-                        _isFileDrawerOpen = true;
-                        _toastMessage = null;
-                      });
+                      _toastMessage = null;
+                      _setWorkbenchDrawer(_WorkbenchDrawer.files);
                     },
                     child: const Text('查看进度'),
                   ),
@@ -2072,8 +2123,7 @@ class _StreamScreenState extends State<StreamScreen>
           autofocus: true,
           onFocusChange: (hasFocus) {
             if (!hasFocus) {
-              _keybarController.releaseAllModifiers();
-              widget.bridge.releaseAllInput();
+              _releaseAllRemoteInput();
             }
           },
           onKeyEvent: _handleKeyEvent,
