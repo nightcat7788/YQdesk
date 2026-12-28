@@ -8903,7 +8903,7 @@ dependencies = [
 
 [[package]]
 name = "yq-app-desktop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "getrandom 0.2.17",
@@ -8925,7 +8925,7 @@ dependencies = [
 
 [[package]]
 name = "yq-bench"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "iroh",
@@ -8944,7 +8944,7 @@ dependencies = [
 
 [[package]]
 name = "yq-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -8959,7 +8959,7 @@ dependencies = [
 
 [[package]]
 name = "yq-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -8991,7 +8991,7 @@ dependencies = [
 
 [[package]]
 name = "yq-ffi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "getrandom 0.2.17",
@@ -9012,7 +9012,7 @@ dependencies = [
 
 [[package]]
 name = "yq-platform-windows"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "i-slint-renderer-femtovg",
@@ -9036,7 +9036,7 @@ dependencies = [
 
 [[package]]
 name = "yq-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "axum",
@@ -9061,7 +9061,7 @@ dependencies = [
 
 [[package]]
 name = "yq-service"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "iroh",
  "serde",

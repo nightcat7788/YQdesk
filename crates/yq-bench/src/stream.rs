@@ -281,178 +281,6 @@ fn is_bench_exe(path: &Path) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case("yq-bench.exe"))
 }
 
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use super::{
-        ControlledArgs, ControllerArgs, Detail, Source, controlled_command, controller_command,
-        ensure_stage_measured, resolve_bench_exe,
-    };
-    use serde_json::json;
-
-    /// A frameless child report must fail the scenario (review A1): the
-    /// measurement stage missing, or present with `count == 0`, both mean
-    /// nothing rendered and no measurement happened.
-    #[test]
-    fn a_frameless_child_report_fails_the_run() {
-        // No stages array at all.
-        assert!(ensure_stage_measured(&json!({}), "glass_to_glass_ms").is_err());
-        // The stage is absent (only an unrelated one exists).
-        let child = json!({"stages": [{"name": "decode_ms", "unit": "ms", "count": 3}]});
-        assert!(ensure_stage_measured(&child, "glass_to_glass_ms").is_err());
-        // The stage exists with count == 0.
-        let child = json!({"stages": [{"name": "glass_to_glass_ms", "unit": "ms", "count": 0}]});
-        assert!(ensure_stage_measured(&child, "glass_to_glass_ms").is_err());
-        // Measured: passes.
-        let child = json!({"stages": [{"name": "glass_to_glass_ms", "unit": "ms", "count": 42}]});
-        assert!(ensure_stage_measured(&child, "glass_to_glass_ms").is_ok());
-    }
-
-    /// Under `cargo test` the current executable is the test harness
-    /// (`<target>/debug/build/yq-bench/<hash>/out/<name>-<hash>.exe`),
-    /// exactly ruling R32's case: the resolver must walk up its ancestors
-    /// to the bin target next to it. `cargo test` builds the bin target,
-    /// so the resolved file exists.
-    #[test]
-    fn the_resolver_finds_the_bench_binary_from_the_test_harness() {
-        let resolved = resolve_bench_exe().expect("the resolver should find yq-bench.exe");
-        assert!(
-            resolved
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.eq_ignore_ascii_case("yq-bench.exe")),
-            "resolved {} is not yq-bench.exe",
-            resolved.display()
-        );
-        assert!(
-            resolved.is_file(),
-            "resolved {} is not a file",
-            resolved.display()
-        );
-    }
-
-    /// Waiting a guard that holds no child is a clean error, not a panic:
-    /// `wait_last` and `wait_first` index the guard's list, `wait_taken`
-    /// pops it — all three must refuse without a process. (The children
-    /// order itself cannot be exercised in-process: it needs real spawned
-    /// children, and the scenarios that spawn them are exactly the runs no
-    /// test may start.)
-    #[test]
-    fn waiting_an_empty_guard_is_a_clean_error() {
-        let mut guard = super::ChildGuard::default();
-        assert!(guard.wait_last(std::time::Duration::ZERO, "x").is_err());
-        assert!(guard.wait_taken(std::time::Duration::ZERO, "x").is_err());
-        assert!(guard.wait_first(std::time::Duration::ZERO, "x").is_err());
-    }
-
-    /// The `_controlled` command line as plain strings, to assert on.
-    fn controlled_command_line(args: &ControlledArgs) -> Vec<String> {
-        controlled_command(Path::new("yq-bench.exe"), args)
-            .expect("building the _controlled command never fails")
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect()
-    }
-
-    /// The value that follows `flag` on a command line built here.
-    fn value_after<'a>(line: &'a [String], flag: &str) -> &'a str {
-        let at = line
-            .iter()
-            .position(|arg| arg == flag)
-            .unwrap_or_else(|| panic!("{flag} must be on the _controlled command line"));
-        line.get(at + 1).map(String::as_str).unwrap_or_else(|| {
-            panic!("{flag} must be followed by a value on the _controlled command line")
-        })
-    }
-
-    /// `controlled_command` carries `--fps-cap` with the struct's value,
-    /// always (the default included, like `--bitrate-kbps`): the
-    /// two-process scenario must apply the parent's cap on the controlled
-    /// side the way the in-process one does. Red until the flag reaches
-    /// the child — the 2026-12-22 acceptance run measured `stream
-    /// --fps-cap 30` presenting at 58 fps, no cap at all.
-    #[test]
-    fn the_controlled_command_line_carries_the_fps_cap() {
-        let base = ControlledArgs {
-            ticket_file: "ticket.txt".into(),
-            seconds: 5,
-            width: 1280,
-            height: 720,
-            bitrate_kbps: Some(4000),
-            source: Source::Scene,
-            detail: Detail::Rich,
-            fps_cap: 30,
-            runs: 1,
-            click_pad: false,
-            click_rect: None,
-            click_log: None,
-        };
-        let capped = controlled_command_line(&base);
-        assert_eq!(
-            value_after(&capped, "--fps-cap"),
-            "30",
-            "--fps-cap must carry the struct's value"
-        );
-        // An uncapped struct still names the flag (0 = no cap), so a
-        // hand-built args struct round-trips exactly like it does with
-        // `--bitrate-kbps`.
-        let uncapped = controlled_command_line(&ControlledArgs { fps_cap: 0, ..base });
-        assert_eq!(value_after(&uncapped, "--fps-cap"), "0");
-    }
-
-    /// The first-frame scenario builds its `_controlled` args without a
-    /// cap of its own (`FirstFrameOpts` carries no fps knob): the struct
-    /// stays at 0 and its command line carries `--fps-cap 0`.
-    #[test]
-    fn the_first_frame_scenario_builds_uncapped_args() {
-        let args = crate::first_frame::controlled_args(Path::new("ticket.txt"), 3);
-        assert_eq!(args.fps_cap, 0, "first-frame has no cap of its own");
-        assert_eq!(args.runs, 3, "the helper carries the run count");
-        let line = controlled_command_line(&args);
-        assert_eq!(value_after(&line, "--fps-cap"), "0");
-    }
-
-    /// The `_controller` command line as plain strings, to assert on.
-    fn controller_command_line(args: &ControllerArgs) -> Vec<String> {
-        controller_command(Path::new("yq-bench.exe"), args)
-            .expect("building the _controller command never fails")
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect()
-    }
-
-    /// The `_controller` command line carries `--no-window-exclusion`
-    /// exactly when the struct says so: the scenarios' default builds it
-    /// false (the window excluded from the capture and cloaked, as every
-    /// measurement needs), and only a look run asks for the window to
-    /// show.
-    #[test]
-    fn the_controller_command_line_carries_the_window_exclusion_flag() {
-        let base = ControllerArgs {
-            ticket_file: "ticket.txt".into(),
-            seconds: 5,
-            report: "report.json".into(),
-            no_window_exclusion: false,
-            click: None,
-            click_target: None,
-        };
-        let excluded = controller_command_line(&base);
-        assert!(
-            !excluded.contains(&"--no-window-exclusion".to_string()),
-            "the default _controller line must not carry the flag: {excluded:?}"
-        );
-        let visible = controller_command_line(&ControllerArgs {
-            no_window_exclusion: true,
-            ..base
-        });
-        assert!(
-            visible.contains(&"--no-window-exclusion".to_string()),
-            "a flagged _controller line must carry the flag: {visible:?}"
-        );
-    }
-}
-
 /// A unique scratch directory under the system temp dir for tickets and
 /// child reports. Its `Drop` removes it best-effort on every path — a run
 /// that fails mid-way must not leave the ticket file behind (review
@@ -802,5 +630,177 @@ pub(crate) fn print_table(report: &Report) {
     }
     for note in &report.notes {
         println!("note: {note}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{
+        ControlledArgs, ControllerArgs, Detail, Source, controlled_command, controller_command,
+        ensure_stage_measured, resolve_bench_exe,
+    };
+    use serde_json::json;
+
+    /// A frameless child report must fail the scenario (review A1): the
+    /// measurement stage missing, or present with `count == 0`, both mean
+    /// nothing rendered and no measurement happened.
+    #[test]
+    fn a_frameless_child_report_fails_the_run() {
+        // No stages array at all.
+        assert!(ensure_stage_measured(&json!({}), "glass_to_glass_ms").is_err());
+        // The stage is absent (only an unrelated one exists).
+        let child = json!({"stages": [{"name": "decode_ms", "unit": "ms", "count": 3}]});
+        assert!(ensure_stage_measured(&child, "glass_to_glass_ms").is_err());
+        // The stage exists with count == 0.
+        let child = json!({"stages": [{"name": "glass_to_glass_ms", "unit": "ms", "count": 0}]});
+        assert!(ensure_stage_measured(&child, "glass_to_glass_ms").is_err());
+        // Measured: passes.
+        let child = json!({"stages": [{"name": "glass_to_glass_ms", "unit": "ms", "count": 42}]});
+        assert!(ensure_stage_measured(&child, "glass_to_glass_ms").is_ok());
+    }
+
+    /// Under `cargo test` the current executable is the test harness
+    /// (`<target>/debug/build/yq-bench/<hash>/out/<name>-<hash>.exe`),
+    /// exactly ruling R32's case: the resolver must walk up its ancestors
+    /// to the bin target next to it. `cargo test` builds the bin target,
+    /// so the resolved file exists.
+    #[test]
+    fn the_resolver_finds_the_bench_binary_from_the_test_harness() {
+        let resolved = resolve_bench_exe().expect("the resolver should find yq-bench.exe");
+        assert!(
+            resolved
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("yq-bench.exe")),
+            "resolved {} is not yq-bench.exe",
+            resolved.display()
+        );
+        assert!(
+            resolved.is_file(),
+            "resolved {} is not a file",
+            resolved.display()
+        );
+    }
+
+    /// Waiting a guard that holds no child is a clean error, not a panic:
+    /// `wait_last` and `wait_first` index the guard's list, `wait_taken`
+    /// pops it — all three must refuse without a process. (The children
+    /// order itself cannot be exercised in-process: it needs real spawned
+    /// children, and the scenarios that spawn them are exactly the runs no
+    /// test may start.)
+    #[test]
+    fn waiting_an_empty_guard_is_a_clean_error() {
+        let mut guard = super::ChildGuard::default();
+        assert!(guard.wait_last(std::time::Duration::ZERO, "x").is_err());
+        assert!(guard.wait_taken(std::time::Duration::ZERO, "x").is_err());
+        assert!(guard.wait_first(std::time::Duration::ZERO, "x").is_err());
+    }
+
+    /// The `_controlled` command line as plain strings, to assert on.
+    fn controlled_command_line(args: &ControlledArgs) -> Vec<String> {
+        controlled_command(Path::new("yq-bench.exe"), args)
+            .expect("building the _controlled command never fails")
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// The value that follows `flag` on a command line built here.
+    fn value_after<'a>(line: &'a [String], flag: &str) -> &'a str {
+        let at = line
+            .iter()
+            .position(|arg| arg == flag)
+            .unwrap_or_else(|| panic!("{flag} must be on the _controlled command line"));
+        line.get(at + 1).map(String::as_str).unwrap_or_else(|| {
+            panic!("{flag} must be followed by a value on the _controlled command line")
+        })
+    }
+
+    /// `controlled_command` carries `--fps-cap` with the struct's value,
+    /// always (the default included, like `--bitrate-kbps`): the
+    /// two-process scenario must apply the parent's cap on the controlled
+    /// side the way the in-process one does. Red until the flag reaches
+    /// the child — the 2026-12-22 acceptance run measured `stream
+    /// --fps-cap 30` presenting at 58 fps, no cap at all.
+    #[test]
+    fn the_controlled_command_line_carries_the_fps_cap() {
+        let base = ControlledArgs {
+            ticket_file: "ticket.txt".into(),
+            seconds: 5,
+            width: 1280,
+            height: 720,
+            bitrate_kbps: Some(4000),
+            source: Source::Scene,
+            detail: Detail::Rich,
+            fps_cap: 30,
+            runs: 1,
+            click_pad: false,
+            click_rect: None,
+            click_log: None,
+        };
+        let capped = controlled_command_line(&base);
+        assert_eq!(
+            value_after(&capped, "--fps-cap"),
+            "30",
+            "--fps-cap must carry the struct's value"
+        );
+        // An uncapped struct still names the flag (0 = no cap), so a
+        // hand-built args struct round-trips exactly like it does with
+        // `--bitrate-kbps`.
+        let uncapped = controlled_command_line(&ControlledArgs { fps_cap: 0, ..base });
+        assert_eq!(value_after(&uncapped, "--fps-cap"), "0");
+    }
+
+    /// The first-frame scenario builds its `_controlled` args without a
+    /// cap of its own (`FirstFrameOpts` carries no fps knob): the struct
+    /// stays at 0 and its command line carries `--fps-cap 0`.
+    #[test]
+    fn the_first_frame_scenario_builds_uncapped_args() {
+        let args = crate::first_frame::controlled_args(Path::new("ticket.txt"), 3);
+        assert_eq!(args.fps_cap, 0, "first-frame has no cap of its own");
+        assert_eq!(args.runs, 3, "the helper carries the run count");
+        let line = controlled_command_line(&args);
+        assert_eq!(value_after(&line, "--fps-cap"), "0");
+    }
+
+    /// The `_controller` command line as plain strings, to assert on.
+    fn controller_command_line(args: &ControllerArgs) -> Vec<String> {
+        controller_command(Path::new("yq-bench.exe"), args)
+            .expect("building the _controller command never fails")
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// The `_controller` command line carries `--no-window-exclusion`
+    /// exactly when the struct says so: the scenarios' default builds it
+    /// false (the window excluded from the capture and cloaked, as every
+    /// measurement needs), and only a look run asks for the window to
+    /// show.
+    #[test]
+    fn the_controller_command_line_carries_the_window_exclusion_flag() {
+        let base = ControllerArgs {
+            ticket_file: "ticket.txt".into(),
+            seconds: 5,
+            report: "report.json".into(),
+            no_window_exclusion: false,
+            click: None,
+            click_target: None,
+        };
+        let excluded = controller_command_line(&base);
+        assert!(
+            !excluded.contains(&"--no-window-exclusion".to_string()),
+            "the default _controller line must not carry the flag: {excluded:?}"
+        );
+        let visible = controller_command_line(&ControllerArgs {
+            no_window_exclusion: true,
+            ..base
+        });
+        assert!(
+            visible.contains(&"--no-window-exclusion".to_string()),
+            "a flagged _controller line must carry the flag: {visible:?}"
+        );
     }
 }

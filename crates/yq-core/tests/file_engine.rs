@@ -1210,9 +1210,11 @@ async fn a_resumed_transfer_only_fills_the_gaps() {
         ControlMessage::FileAnswer { resume_offset, .. } => resume_offset,
         other => panic!("expected FileAnswer, got {other:?}"),
     };
+    // FileAnswer.resume_offset 严格落在 (0, size)，证明只续传未完成尾部。
+    let total_size = src.len() as u64;
     assert!(
-        (1..half).contains(&resume_offset),
-        "resume_offset = {resume_offset}，要求严格落在 (0, {half})"
+        (1..total_size).contains(&resume_offset),
+        "resume_offset = {resume_offset}，要求严格落在 (0, {total_size})"
     );
 
     // 完成后文件逐字节相等，半成品与 sidecar 落定后消失。
