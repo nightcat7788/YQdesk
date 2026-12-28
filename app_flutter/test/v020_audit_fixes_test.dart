@@ -597,7 +597,7 @@ void main() {
       await tester.tap(find.text('关于'));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
-      expect(find.text('v0.2.0-flutter'), findsOneWidget);
+      expect(find.text('v0.3.0-flutter'), findsOneWidget);
       expect(find.textContaining('(Phase 1)'), findsNothing);
     },
   );

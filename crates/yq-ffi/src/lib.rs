@@ -19,6 +19,7 @@ mod controlled_host;
 mod controller_host;
 #[cfg(windows)]
 mod controller_media;
+mod diag_bundle;
 mod doctor_host;
 mod file_host;
 mod file_resume;

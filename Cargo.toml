@@ -5,7 +5,6 @@ default-members = [
     "crates/yq-server",
     "crates/yq-platform-windows",
     "crates/yq-bench",
-    "crates/yq-app-desktop",
     "crates/yq-ffi",
     "crates/yq-service",
     "crates/yq-cli",

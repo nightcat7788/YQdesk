@@ -704,6 +704,8 @@ enum Command {
     },
     #[serde(alias = "gnbRefresh")]
     GnbRefresh,
+    #[serde(alias = "exportDiagnosticBundle")]
+    ExportDiagnosticBundle,
 }
 
 fn default_gnb_mode() -> String {
@@ -1520,6 +1522,16 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             Ok(msg) => DispatchResponse::ok_msg(msg).to_json(),
             Err(err) => DispatchResponse::err(err).to_json(),
         },
+        Command::ExportDiagnosticBundle => {
+            let snapshot = rt.state.lock().clone();
+            match crate::diag_bundle::export_diagnostic_bundle(&rt.data_dir, &snapshot) {
+                Ok(path) => {
+                    DispatchResponse::ok_msg(format!("已导出脱敏诊断包：{}", path.display()))
+                        .to_json()
+                }
+                Err(err) => DispatchResponse::err(err).to_json(),
+            }
+        }
     }
 }
 

@@ -55,6 +55,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _showGnbPasscode = false;
   bool _securityDirty = false;
   bool _gnbDirty = false;
+  String? _diagExportMessage;
+  bool _diagExportError = false;
+  String _diagExportPath = '';
   late String _gnbMode;
   late bool _authCode;
   late bool _authPrompt;
@@ -2840,7 +2843,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SizedBox(height: 16),
           const _AboutRow(
             label: '客户端版本',
-            value: 'v0.2.0-flutter',
+            value: 'v0.3.0-flutter',
             mono: true,
           ),
           const Divider(height: 20),
@@ -2855,6 +2858,70 @@ class _SettingsScreenState extends State<SettingsScreen> {
             label: '支持平台',
             value: 'Windows · macOS · Linux · Android · iOS',
           ),
+          const Divider(height: 20),
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              FilledButton.icon(
+                key: const Key('settings_export_diag_btn'),
+                onPressed: () {
+                  final res = widget.bridge.exportDiagnosticBundle();
+                  final msg = res.message.trim();
+                  const prefix = '已导出脱敏诊断包：';
+                  final extractedPath = msg.startsWith(prefix)
+                      ? msg.substring(prefix.length).trim()
+                      : '';
+                  setState(() {
+                    _diagExportError = !res.ok;
+                    _diagExportMessage = msg.isNotEmpty
+                        ? msg
+                        : (res.ok ? '已导出脱敏诊断包' : '导出脱敏诊断包失败');
+                    _diagExportPath = res.ok ? extractedPath : '';
+                  });
+                },
+                icon: const Icon(Icons.archive_outlined, size: 17),
+                label: const Text('导出脱敏诊断包 (.zip)'),
+              ),
+              if (_diagExportPath.isNotEmpty)
+                OutlinedButton.icon(
+                  key: const Key('settings_open_diag_loc_btn'),
+                  onPressed: () =>
+                      widget.bridge.fileOpenLocation(_diagExportPath),
+                  icon: const Icon(Icons.folder_open_rounded, size: 16),
+                  label: const Text('打开所在位置'),
+                ),
+            ],
+          ),
+          if (_diagExportMessage != null) ...[
+            const SizedBox(height: 10),
+            Container(
+              key: const Key('settings_diag_result_banner'),
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+              decoration: BoxDecoration(
+                color: _diagExportError
+                    ? const Color(0x22EF4444)
+                    : p.navActiveBg,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: _diagExportError
+                      ? const Color(0x66EF4444)
+                      : p.navActiveBorder.withAlpha(140),
+                ),
+              ),
+              child: Text(
+                _diagExportMessage!,
+                style: YqTheme.monoStyle(
+                  color: _diagExportError
+                      ? const Color(0xFFFCA5A5)
+                      : p.textPrimary,
+                  fontSize: 12,
+                ),
+              ),
+            ),
+          ],
           const SizedBox(height: 16),
           Text(
             'YQdesk 使用纯 Rust 跨平台传输与编解码内核（yq-core + yq-ffi）搭配五端共享 Flutter 界面，在 Windows 端通过 D3D11 DXGI Shared Handle 直接零拷贝挂载至 Flutter 纹理渲染管线。',

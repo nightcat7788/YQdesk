@@ -12,6 +12,7 @@ mod gnb_api;
 pub mod relay;
 pub mod share_api;
 pub mod web_portal;
+mod web_portal_session;
 
 pub use api::{RunningServer, ServerError, ServerOpts, run_api};
 pub use relay::{RelayAdmission, RelayHandle, RelayOpts, spawn_relay};
