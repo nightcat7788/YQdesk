@@ -27,10 +27,14 @@ use axum::response::{IntoResponse, Response};
 use iroh::{EndpointAddr, PublicKey};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
+use yq_core::audio::opus::OpusCodec;
+use yq_core::audio::recv::{AudioReceiverHandle, run_audio_receiver};
 use yq_core::clock::monotonic_ns;
+use yq_core::platform::{AudioSink, PlatformError};
 use yq_core::protocol::{
-    Capabilities, Codec, ControlMessage, CursorShape, FEATURE_CURSOR_SHAPE, FEATURE_MULTI_DISPLAY,
-    FEATURE_QUALITY_TIER, FEATURE_TERMINAL, InputEvent, InputKind, MouseButton, QualityTier,
+    AudioFormat, Capabilities, ClipboardMessage, Codec, ControlMessage, CursorShape, FEATURE_AUDIO,
+    FEATURE_AUDIO_RED, FEATURE_CURSOR_SHAPE, FEATURE_MULTI_DISPLAY, FEATURE_QUALITY_TIER,
+    FEATURE_TERMINAL, FEATURE_WEBRTC_P2P, InputEvent, InputKind, MouseButton, QualityTier,
     ReceiverReport, StreamReport, permission,
 };
 use yq_core::transport::controller::{
@@ -62,12 +66,45 @@ const TERMINAL_BACKLOG_MAX: usize = 64 * 1024;
 const TEXT_CHUNK_MAX: usize = 1024;
 /// Maximum bytes per `ControlMessage::TerminalData` input frame.
 const TERM_INPUT_MAX: usize = 16 * 1024;
+/// Maximum UTF-8 bytes per web clipboard push/pull frame (64 KiB).
+const WEB_CLIPBOARD_MAX: usize = 64 * 1024;
+/// Maximum bytes per WebRTC SDP / ICE signaling payload (32 KiB).
+const WEBRTC_SIGNAL_MAX: usize = 32 * 1024;
 
 /// Features announced by the Web Portal gateway: deliberately excludes
 /// `FEATURE_FEC` and `FEATURE_TRUE_COLOR_444` so controlled peers always send
 /// single-stream H.264 frames directly to `next_frame_stream()`.
-const WEB_GATEWAY_FEATURES: u64 =
-    FEATURE_MULTI_DISPLAY | FEATURE_QUALITY_TIER | FEATURE_TERMINAL | FEATURE_CURSOR_SHAPE;
+const WEB_GATEWAY_FEATURES: u64 = FEATURE_AUDIO
+    | FEATURE_AUDIO_RED
+    | FEATURE_MULTI_DISPLAY
+    | FEATURE_QUALITY_TIER
+    | FEATURE_TERMINAL
+    | FEATURE_CURSOR_SHAPE
+    | FEATURE_WEBRTC_P2P;
+
+/// Bridges decoded 48 kHz stereo PCM frames from `yq-core::audio::recv` into
+/// `FRAME_KIND_AUDIO` chunks streamed to connected browser tabs.
+struct WebAudioSink {
+    session: Arc<WebSession>,
+}
+
+impl AudioSink for WebAudioSink {
+    fn write(&mut self, samples: &[i16], format: AudioFormat) -> Result<(), PlatformError> {
+        if samples.is_empty() || !self.session.audio_enabled.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut payload = Vec::with_capacity(6 + samples.len() * 2);
+        payload.extend_from_slice(&format.sample_rate.to_le_bytes());
+        payload.extend_from_slice(&(format.channels as u16).to_le_bytes());
+        for &s in samples {
+            payload.extend_from_slice(&s.to_le_bytes());
+        }
+        let ts_ms = (monotonic_ns() / 1_000_000) as u32;
+        let frame = pack_stream_frame(FRAME_KIND_AUDIO, 0, ts_ms, &payload);
+        self.session.broadcast_frame(frame, false);
+        Ok(())
+    }
+}
 
 /// Request body for `POST /api/v1/web/sessions`.
 #[derive(Clone, Deserialize)]
@@ -517,6 +554,8 @@ async fn dial_and_register_web_session(
         active_term_id: AtomicU32::new(0),
         next_term_id: AtomicU32::new(1),
         closed: AtomicBool::new(false),
+        audio_enabled: AtomicBool::new(false),
+        webrtc_supported: AtomicBool::new(controller.peer_features().has(FEATURE_WEBRTC_P2P)),
         closed_tx,
         last_activity_ms: AtomicU64::new(unix_ms()),
         active_streams: AtomicUsize::new(0),
@@ -547,6 +586,10 @@ async fn dial_and_register_web_session(
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(token, session_id.clone());
+    }
+
+    if !read_only {
+        let _ = controller.set_clipboard_sync(true).await;
     }
 
     spawn_session_pump(
@@ -598,10 +641,16 @@ fn spawn_session_pump(
         let mut last_kf_seq = 0u64;
         let mut needs_keyframe = false;
         let mut last_kf_req_at: Option<Instant> = None;
+        let mut audio_handle: Option<(AudioReceiverHandle, watch::Sender<bool>)> = None;
 
         loop {
             if *closed_rx.borrow() {
                 break;
+            }
+            if !session.audio_enabled.load(Ordering::Acquire)
+                && let Some((handle, _tx)) = audio_handle.take()
+            {
+                handle.stop();
             }
             tokio::select! {
                 _ = closed_rx.changed() => break,
@@ -640,9 +689,75 @@ fn spawn_session_pump(
                 }
                 ctrl_msg = ctrl_rx.recv(), if ctrl_open => {
                     match ctrl_msg {
+                        Ok(ControlMessage::Features { .. }) => {
+                            let webrtc_ok = controller.peer_features().has(FEATURE_WEBRTC_P2P);
+                            let audio_ok = controller.peer_features().has(FEATURE_AUDIO);
+                            session.webrtc_supported.store(webrtc_ok, Ordering::Release);
+                            let cap_json = serde_json::json!({
+                                "type": "capabilities",
+                                "audioSupported": audio_ok,
+                                "webrtcSupported": webrtc_ok,
+                            }).to_string();
+                            session.broadcast_frame(pack_stream_frame(FRAME_KIND_META, 0, 0, cap_json.as_bytes()), false);
+                        }
+                        Ok(ControlMessage::AudioStarted { format }) => {
+                            if session.audio_enabled.load(Ordering::Acquire) {
+                                if let Some((old, _)) = audio_handle.take() {
+                                    old.stop();
+                                }
+                                let (en_tx, en_rx) = watch::channel(true);
+                                let (_lat_tx, lat_rx) = watch::channel::<Option<u64>>(None);
+                                if let Ok(codec) = OpusCodec::new(format, 64_000)
+                                    && let Ok(handle) = run_audio_receiver(
+                                        Arc::clone(&controller),
+                                        codec,
+                                        Box::new(WebAudioSink {
+                                            session: Arc::clone(&session),
+                                        }),
+                                        en_rx,
+                                        lat_rx,
+                                        monotonic_ns,
+                                    )
+                                {
+                                    audio_handle = Some((handle, en_tx));
+                                    let audio_json = serde_json::json!({
+                                        "type": "audio",
+                                        "enabled": true,
+                                        "sampleRate": format.sample_rate,
+                                        "channels": format.channels,
+                                    }).to_string();
+                                    session.broadcast_frame(pack_stream_frame(FRAME_KIND_META, 0, 0, audio_json.as_bytes()), false);
+                                } else {
+                                    session.audio_enabled.store(false, Ordering::Release);
+                                }
+                            }
+                        }
+                        Ok(ControlMessage::AudioRefused { reason }) => {
+                            session.audio_enabled.store(false, Ordering::Release);
+                            if let Some((old, _)) = audio_handle.take() {
+                                old.stop();
+                            }
+                            let audio_json = serde_json::json!({
+                                "type": "audio",
+                                "enabled": false,
+                                "reason": reason,
+                            }).to_string();
+                            session.broadcast_frame(pack_stream_frame(FRAME_KIND_META, 0, 0, audio_json.as_bytes()), false);
+                        }
                         Ok(msg) => handle_incoming_control(&session, msg),
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => ctrl_open = false,
+                    }
+                }
+                clip_msg = controller.next_clipboard(), if !session.read_only => {
+                    if let Some(ClipboardMessage::Text(text)) = clip_msg
+                        && !text.is_empty()
+                        && text.len() <= WEB_CLIPBOARD_MAX
+                    {
+                        session.broadcast_frame(
+                            pack_stream_frame(FRAME_KIND_CLIPBOARD, 0, 0, text.as_bytes()),
+                            false,
+                        );
                     }
                 }
                 frame_res = controller.next_frame_stream() => {
@@ -699,6 +814,9 @@ fn spawn_session_pump(
                     }
                 }
             }
+        }
+        if let Some((handle, _tx)) = audio_handle.take() {
+            handle.stop();
         }
     });
 }
@@ -853,6 +971,23 @@ fn handle_incoming_control(session: &WebSession, msg: ControlMessage) {
             .to_string();
             session.broadcast_frame(
                 pack_stream_frame(FRAME_KIND_TERMINAL, 1, 0, payload.as_bytes()),
+                false,
+            );
+        }
+        ControlMessage::WebRtcSignal {
+            session_tag,
+            kind,
+            payload,
+        } => {
+            let body = serde_json::json!({
+                "type": "webrtc_signal",
+                "sessionTag": session_tag,
+                "kind": kind,
+                "payload": payload,
+            })
+            .to_string();
+            session.broadcast_frame(
+                pack_stream_frame(FRAME_KIND_META, 0, 0, body.as_bytes()),
                 false,
             );
         }
@@ -1026,6 +1161,16 @@ enum WebAction {
         rows: u16,
     },
     TerminalClose,
+    Audio {
+        enabled: bool,
+    },
+    Clipboard {
+        text: String,
+    },
+    WebRtcSignal {
+        kind: String,
+        payload: String,
+    },
 }
 
 fn default_cols() -> u16 {
@@ -1307,6 +1452,52 @@ async fn execute_web_action(session: &WebSession, action: WebAction) -> Result<(
             {
                 let _ = ctrl
                     .send_control(ControlMessage::TerminalClose { term_id })
+                    .await;
+            }
+        }
+        WebAction::Audio { enabled } => {
+            session.audio_enabled.store(enabled, Ordering::Release);
+            if let Some(ctrl) = &session.controller {
+                let _ = ctrl
+                    .send_control(ControlMessage::AudioRequest { on: enabled })
+                    .await;
+            }
+            if !enabled {
+                let body = serde_json::json!({
+                    "type": "audio",
+                    "enabled": false,
+                })
+                .to_string();
+                session.broadcast_frame(
+                    pack_stream_frame(FRAME_KIND_META, 0, 0, body.as_bytes()),
+                    false,
+                );
+            }
+        }
+        WebAction::Clipboard { text } => {
+            if text.len() > WEB_CLIPBOARD_MAX {
+                return Err(bad_request());
+            }
+            if !text.is_empty()
+                && let Some(ctrl) = &session.controller
+            {
+                let _ = ctrl.send_clipboard(&ClipboardMessage::Text(text)).await;
+            }
+        }
+        WebAction::WebRtcSignal { kind, payload } => {
+            let k = kind.trim();
+            if !matches!(k, "offer" | "answer" | "ice" | "reset")
+                || payload.len() > WEBRTC_SIGNAL_MAX
+            {
+                return Err(bad_request());
+            }
+            if let Some(ctrl) = &session.controller {
+                let _ = ctrl
+                    .send_control(ControlMessage::WebRtcSignal {
+                        session_tag: 1,
+                        kind: k.to_owned(),
+                        payload,
+                    })
                     .await;
             }
         }

@@ -9,6 +9,7 @@ import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
 import '../widgets/dialogs.dart';
 import '../widgets/motion_primitives.dart';
+import '../widgets/qr_connect_dialog.dart';
 import '../widgets/status_banner.dart';
 
 class AssistScreen extends StatefulWidget {
@@ -1207,6 +1208,34 @@ class _AssistScreenState extends State<AssistScreen> {
       ),
     );
 
+    final qrBtn = OutlinedButton.icon(
+      key: const Key('assist_qr_btn'),
+      style: OutlinedButton.styleFrom(
+        visualDensity: VisualDensity.compact,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        backgroundColor: p.cardSubtleBg,
+        foregroundColor: p.textPrimary,
+        side: BorderSide(color: p.border, width: 1.1),
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+        textStyle: const TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+      onPressed: (!allow || state.deviceId.trim().isEmpty)
+          ? null
+          : () => showDialog<void>(
+              context: context,
+              builder: (_) => YqQrConnectDialog(
+                deviceName: state.deviceName,
+                deviceId: state.deviceId,
+                serverUrl: state.serverUrl,
+              ),
+            ),
+      icon: const Icon(Icons.qr_code_2_rounded, size: 14),
+      label: const Text('扫码快连'),
+    );
+
     final createBtn = OutlinedButton.icon(
       key: const Key('assist_share_create_btn'),
       style: OutlinedButton.styleFrom(
@@ -1273,7 +1302,11 @@ class _AssistScreenState extends State<AssistScreen> {
                         ],
                       ),
                       const SizedBox(height: 6),
-                      createBtn,
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: [qrBtn, createBtn],
+                      ),
                     ],
                   )
                 else
@@ -1286,6 +1319,8 @@ class _AssistScreenState extends State<AssistScreen> {
                       ),
                       const SizedBox(width: 5),
                       Expanded(child: descText),
+                      const SizedBox(width: 6),
+                      qrBtn,
                       const SizedBox(width: 6),
                       createBtn,
                     ],

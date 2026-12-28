@@ -143,6 +143,8 @@ pub struct WebSession {
     pub(crate) active_term_id: AtomicU32,
     pub(crate) next_term_id: AtomicU32,
     pub(crate) closed: AtomicBool,
+    pub(crate) audio_enabled: AtomicBool,
+    pub(crate) webrtc_supported: AtomicBool,
     pub(crate) closed_tx: watch::Sender<bool>,
     pub(crate) last_activity_ms: AtomicU64,
     pub(crate) active_streams: AtomicUsize,
@@ -272,6 +274,8 @@ impl WebSession {
                 "deviceName": self.device_name,
                 "shortId": self.short_id,
                 "expiresUnixMs": self.expires_unix_ms,
+                "audioEnabled": self.audio_enabled.load(Ordering::Acquire),
+                "webrtcSupported": self.webrtc_supported.load(Ordering::Acquire),
             })
             .to_string()
         };
@@ -538,6 +542,8 @@ impl WebPortalRegistry {
             active_term_id: AtomicU32::new(0),
             next_term_id: AtomicU32::new(1),
             closed: AtomicBool::new(false),
+            audio_enabled: AtomicBool::new(false),
+            webrtc_supported: AtomicBool::new(false),
             closed_tx,
             last_activity_ms: AtomicU64::new(unix_ms()),
             active_streams: AtomicUsize::new(0),

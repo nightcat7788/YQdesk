@@ -31,8 +31,8 @@ use crate::presence_host::LanDiscoveryCache;
 use crate::preset_host;
 use crate::relay_resolver;
 use crate::service_host::{
-    ServiceAction, ServiceCoordinator, is_status_fresh, program_data_root,
-    query_scm_service_status, read_service_status,
+    ServiceAction, ServiceCoordinator, is_status_fresh, query_scm_service_status,
+    read_service_status,
 };
 use crate::share_host::ShareHost;
 use crate::state::{
@@ -184,7 +184,10 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
         .map_err(|e| format!("创建后台 Tokio 运行时失败：{e}"))?;
     let rt_handle = rt.handle().clone();
 
-    let status_root = program_data_root();
+    #[cfg(test)]
+    let status_root = data_dir.join("_test_service_root");
+    #[cfg(not(test))]
+    let status_root = crate::service_host::program_data_root();
     crate::service_ipc::sync_owner_account_from_user_dir(&data_dir, &status_root);
     let initial_scm = query_scm_service_status();
     let initial_delegated = initial_scm.supported

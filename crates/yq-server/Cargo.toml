@@ -5,7 +5,7 @@ edition.workspace = true
 publish = false
 
 [dependencies]
-yq-core.workspace = true
+yq-core = { workspace = true, features = ["opus"] }
 axum.workspace = true
 rusqlite.workspace = true
 # `net` is the serve task's listener, `signal` the CLI's Ctrl-C,

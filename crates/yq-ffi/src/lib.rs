@@ -10,6 +10,7 @@
 
 mod account_host;
 pub mod agent_host;
+mod android_media;
 mod auth_store;
 mod clipboard_host;
 mod clipboard_resumable;
@@ -387,6 +388,84 @@ pub unsafe extern "C" fn yq_ffi_release_dxgi_surface(slot_id: u32, submitted_ns:
     }));
 }
 
+/// Polls the next encoded Android Annex-B video frame into `out_buf`.
+///
+/// Writes `[codec, flags, width, height, pts_us_lo, pts_us_hi]` into
+/// `out_meta[0..6]`. Returns bytes written (`> 0`), `0` when empty, or
+/// `-(required_len as i32)` when `buf_cap` is too small (keeping the frame
+/// queued for retry with a larger buffer).
+///
+/// # Safety
+/// `out_meta` must point to at least 6 `u32` slots and `out_buf` to at least
+/// `buf_cap` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yq_ffi_android_poll_video_frame(
+    out_meta: *mut u32,
+    out_buf: *mut u8,
+    buf_cap: usize,
+) -> i32 {
+    if out_meta.is_null() || out_buf.is_null() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        match android_media::AndroidMediaBridge::global().pop_video_if_fits(buf_cap) {
+            Ok(Some(frame)) => {
+                let len = frame.payload.len();
+                let meta = [
+                    u32::from(frame.codec),
+                    if frame.keyframe { 1 } else { 0 },
+                    u32::from(frame.width),
+                    u32::from(frame.height),
+                    (frame.pts_us & 0xFFFF_FFFF) as u32,
+                    (frame.pts_us >> 32) as u32,
+                ];
+                // SAFETY: caller guarantees `out_meta` has 6 u32 slots and `out_buf` has >= len bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(meta.as_ptr(), out_meta, 6);
+                    std::ptr::copy_nonoverlapping(frame.payload.as_ptr(), out_buf, len);
+                }
+                i32::try_from(len).unwrap_or(0)
+            }
+            Ok(None) => 0,
+            Err(required) => -(i32::try_from(required).unwrap_or(i32::MAX)),
+        }
+    }))
+    .unwrap_or(0)
+}
+
+/// Polls the next decoded s16le PCM audio chunk for Android `AudioTrack`.
+///
+/// # Safety
+/// `out_rate`, `out_channels`, and `out_buf` (`buf_cap` bytes) must be valid writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yq_ffi_android_poll_audio_pcm(
+    out_rate: *mut u32,
+    out_channels: *mut u16,
+    out_buf: *mut u8,
+    buf_cap: usize,
+) -> i32 {
+    if out_rate.is_null() || out_channels.is_null() || out_buf.is_null() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        match android_media::AndroidMediaBridge::global().pop_audio_if_fits(buf_cap) {
+            Ok(Some(chunk)) => {
+                let len = chunk.pcm_le.len();
+                // SAFETY: caller guarantees valid writable buffers.
+                unsafe {
+                    *out_rate = chunk.sample_rate;
+                    *out_channels = chunk.channels;
+                    std::ptr::copy_nonoverlapping(chunk.pcm_le.as_ptr(), out_buf, len);
+                }
+                i32::try_from(len).unwrap_or(0)
+            }
+            Ok(None) => 0,
+            Err(required) => -(i32::try_from(required).unwrap_or(i32::MAX)),
+        }
+    }))
+    .unwrap_or(0)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -421,6 +500,19 @@ pub(crate) mod tests {
             yq_ffi_free_string(std::ptr::null_mut());
             assert!(!yq_ffi_acquire_dxgi_surface(std::ptr::null_mut()));
             yq_ffi_release_dxgi_surface(999, 0);
+            assert_eq!(
+                yq_ffi_android_poll_video_frame(std::ptr::null_mut(), std::ptr::null_mut(), 0),
+                0
+            );
+            assert_eq!(
+                yq_ffi_android_poll_audio_pcm(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0
+                ),
+                0
+            );
             yq_ffi_set_frame_callback(None, std::ptr::null_mut());
 
             // High-frequency inputs are no-ops when idle.

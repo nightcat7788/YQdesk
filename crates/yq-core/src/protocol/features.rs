@@ -51,6 +51,9 @@ pub const FEATURE_AGENT_CONTROL: u64 = 1 << 18;
 /// zero-temp-disk `250k`-entry resumable folder tree sync, bidirectional pause,
 /// and resumable clipboard pull escalation.
 pub const FEATURE_ULTRA_FILE_TRANSFER: u64 = 1 << 19;
+/// This build supports WebRTC P2P signaling relay for browser direct-upgrade
+/// sessions (gracefully falling back to HTTP/WebCodecs stream when unavailable).
+pub const FEATURE_WEBRTC_P2P: u64 = 1 << 20;
 
 /// The features this build speaks. Every bit stays off until its own feature
 /// plan turns it on — and a plan does so only once its feature works end to
@@ -88,6 +91,7 @@ pub fn our_features() -> u64 {
         | FEATURE_VIRTUAL_CLIPBOARD
         | FEATURE_AGENT_CONTROL
         | FEATURE_ULTRA_FILE_TRANSFER
+        | FEATURE_WEBRTC_P2P
 }
 
 /// Read-only view of the flags a peer announced in its `Features` message;

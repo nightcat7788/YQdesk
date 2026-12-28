@@ -521,6 +521,62 @@
       color: #fde68a;
       letter-spacing: 0.03em;
     }
+    .ime-proxy {
+      position: fixed;
+      left: -9999px;
+      top: 0;
+      width: 2px;
+      height: 2px;
+      opacity: 0;
+      pointer-events: none;
+    }
+    .ime-preedit {
+      position: fixed;
+      left: 50%;
+      bottom: 74px;
+      transform: translateX(-50%);
+      z-index: 40;
+      padding: 6px 12px;
+      border-radius: 10px;
+      background: rgba(23, 24, 27, 0.94);
+      border: 1px solid #ea580c;
+      color: #f4f4f5;
+      font-size: 13px;
+      font-weight: 600;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+    }
+    .web-toast {
+      position: fixed;
+      left: 50%;
+      bottom: 66px;
+      transform: translateX(-50%);
+      z-index: 45;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      max-width: min(92vw, 480px);
+      padding: 8px 14px;
+      border-radius: 12px;
+      background: rgba(23, 24, 27, 0.95);
+      border: 1px solid rgba(234, 88, 12, 0.72);
+      color: #f4f4f5;
+      font-size: 12.5px;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
+    }
+    .mobile-touch-bar {
+      display: none;
+      align-items: center;
+      justify-content: space-around;
+      gap: 6px;
+      padding: 7px 10px;
+      border-top: 1px solid var(--border);
+      background: rgba(23, 24, 27, 0.96);
+    }
+    @media (max-width: 768px), (pointer: coarse) {
+      .mobile-touch-bar:not(.hidden) {
+        display: flex;
+      }
+    }
   </style>
 </head>
 <body>
@@ -682,7 +738,10 @@
           <option value="alt_tab">Alt + Tab 切换窗口</option>
           <option value="task_mgr">Ctrl + Shift + Esc 任务管理器</option>
         </select>
-        <button id="btnSendTextPrompt" class="btn btn-sm" type="button">发送文本</button>
+        <button id="btnToggleAudio" class="btn btn-sm" type="button">声音: 关</button>
+        <button id="btnSyncClipboard" class="btn btn-sm" type="button">同步剪贴板</button>
+        <button id="btnWebRtcUpgrade" class="btn btn-sm hidden" type="button">P2P 加速</button>
+        <button id="btnSendTextPrompt" class="btn btn-sm" type="button">中文/文本</button>
         <button id="btnToggleTerminal" class="btn btn-sm" type="button">轻量终端</button>
         <button id="btnFullscreen" class="btn btn-sm" type="button">全屏</button>
         <button id="btnDisconnect" class="btn btn-sm btn-danger" type="button">断开</button>
@@ -691,6 +750,12 @@
 
     <div id="stageBox" class="stage-box">
       <canvas id="remoteCanvas" width="1280" height="720" tabindex="0"></canvas>
+      <textarea id="imeProxyInput" class="ime-proxy" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="中文输入法代理"></textarea>
+      <div id="imePreeditPill" class="ime-preedit hidden"></div>
+      <div id="webToastPill" class="web-toast hidden">
+        <span id="webToastText"></span>
+        <button id="btnWebToastCopy" class="btn btn-sm btn-primary hidden" type="button">复制</button>
+      </div>
       <div id="stageOverlay" class="stage-overlay">
         <div class="overlay-card">
           <h3 id="overlayTitle" style="font-size: 17px;">正在建立加密画面通道…</h3>
@@ -698,6 +763,14 @@
           <button id="btnOverlayBack" class="btn hidden" type="button">返回工作台</button>
         </div>
       </div>
+    </div>
+
+    <div id="mobileTouchBar" class="mobile-touch-bar hidden">
+      <button id="btnMobIme" class="btn btn-sm" type="button">中文键盘</button>
+      <button id="btnMobRightClick" class="btn btn-sm" type="button">右键</button>
+      <button id="btnMobClipboard" class="btn btn-sm" type="button">剪贴板</button>
+      <button id="btnMobAudio" class="btn btn-sm" type="button">声音</button>
+      <button id="btnMobFullscreen" class="btn btn-sm" type="button">全屏</button>
     </div>
 
     <div id="terminalDrawer" class="term-drawer hidden">
@@ -725,6 +798,8 @@
       const KIND_CURSOR = 0x03;
       const KIND_TERMINAL = 0x04;
       const KIND_PING = 0x05;
+      const KIND_AUDIO = 0x06;
+      const KIND_CLIPBOARD = 0x07;
 
       // Standard DOM KeyboardEvent.code -> PC AT Set-1 [scancode, extended]
       const CODE_TO_SCAN = {
@@ -767,10 +842,165 @@
       let accountUser = sessionStorage.getItem('yq_web_account_user') || '';
       let cachedDevices = [];
 
-      let activeSession = null; // { id, secret, readOnly, isShare, expiresUnixMs, abortCtrl, decoder, decoderCodec, rttMs, width, height, fpsCount, fps, termOpen }
+      let activeSession = null; // { id, secret, readOnly, isShare, expiresUnixMs, abortCtrl, decoder, decoderCodec, rttMs, width, height, fpsCount, fps, termOpen, audioOn, webrtcSupported, pc, dc }
       let countdownTimer = null;
       let pendingMove = null;
       let moveRafId = 0;
+      let audioCtx = null;
+      let audioNextTime = 0;
+      let imeComposing = false;
+      let webToastTimer = null;
+      let pendingClipboardCopy = '';
+      let lastNormPos = [0.5, 0.5];
+      let touchState = { startTime: 0, startX: 0, startY: 0, longPressTimer: null, twoFingerY: 0, twoFingerMoved: false };
+
+      function showWebToast(msg, copyText) {
+        const pill = el('webToastPill');
+        const txt = el('webToastText');
+        const btn = el('btnWebToastCopy');
+        txt.textContent = msg;
+        pendingClipboardCopy = copyText || '';
+        btn.classList.toggle('hidden', !pendingClipboardCopy);
+        pill.classList.remove('hidden');
+        if (webToastTimer) clearTimeout(webToastTimer);
+        webToastTimer = setTimeout(() => pill.classList.add('hidden'), 4500);
+      }
+
+      function ensureAudioContext() {
+        const Ctor = window.AudioContext || window.webkitAudioContext;
+        if (!Ctor) return null;
+        if (!audioCtx) {
+          audioCtx = new Ctor({ latencyHint: 'interactive' });
+          audioNextTime = 0;
+        }
+        if (audioCtx.state === 'suspended') {
+          audioCtx.resume().catch(() => {});
+        }
+        return audioCtx;
+      }
+
+      function playPcmAudioFrame(payload) {
+        if (!activeSession || !activeSession.audioOn || payload.byteLength < 8) return;
+        const ctx = ensureAudioContext();
+        if (!ctx) return;
+        const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+        const sampleRate = dv.getUint32(0, true) || 48000;
+        const channels = Math.min(2, Math.max(1, dv.getUint16(4, true) || 2));
+        const pcmBytes = payload.byteLength - 6;
+        const totalSamples = Math.floor(pcmBytes / 2);
+        const frames = Math.floor(totalSamples / channels);
+        if (frames <= 0) return;
+
+        const audioBuf = ctx.createBuffer(channels, frames, sampleRate);
+        for (let ch = 0; ch < channels; ch++) {
+          const out = audioBuf.getChannelData(ch);
+          for (let i = 0; i < frames; i++) {
+            const sample = dv.getInt16(6 + (i * channels + ch) * 2, true);
+            out[i] = sample / 32768.0;
+          }
+        }
+        const now = ctx.currentTime;
+        if (audioNextTime < now + 0.015 || audioNextTime > now + 0.25) {
+          audioNextTime = now + 0.03;
+        }
+        const src = ctx.createBufferSource();
+        src.buffer = audioBuf;
+        src.connect(ctx.destination);
+        src.start(audioNextTime);
+        audioNextTime += audioBuf.duration;
+      }
+
+      function updateAudioButtonUi(on) {
+        const label = on ? '声音: 开' : '声音: 关';
+        el('btnToggleAudio').textContent = label;
+        el('btnMobAudio').textContent = on ? '静音' : '声音';
+      }
+
+      function toggleWebAudio() {
+        if (!activeSession) return;
+        const next = !activeSession.audioOn;
+        activeSession.audioOn = next;
+        updateAudioButtonUi(next);
+        if (next) {
+          ensureAudioContext();
+        }
+        if (!activeSession.readOnly) {
+          sendAction({ type: 'audio', enabled: next });
+        }
+      }
+
+      async function pushLocalClipboardToRemote() {
+        if (!activeSession || activeSession.readOnly) return;
+        try {
+          const text = await navigator.clipboard.readText();
+          if (text) {
+            sendAction({ type: 'clipboard', text });
+            showWebToast('已同步本地剪贴板到远端 (' + text.length + ' 字)');
+            return;
+          }
+        } catch (_) {}
+        const manual = window.prompt('输入要写入远端剪贴板的文本：', '');
+        if (manual) {
+          sendAction({ type: 'clipboard', text: manual });
+          showWebToast('已同步文本到远端剪贴板');
+        }
+      }
+
+      async function initiateWebRtcUpgrade() {
+        if (!activeSession || activeSession.readOnly || typeof window.RTCPeerConnection !== 'function') {
+          showWebToast('当前浏览器或会话不支持 WebRTC P2P 升级，继续使用低延迟 WebCodecs 通道');
+          return;
+        }
+        const sess = activeSession;
+        const btn = el('btnWebRtcUpgrade');
+        btn.disabled = true;
+        btn.textContent = 'P2P 探测中…';
+        try {
+          if (sess.pc) { try { sess.pc.close(); } catch (_) {} }
+          const pc = new RTCPeerConnection({
+            iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+          });
+          sess.pc = pc;
+          const dc = pc.createDataChannel('yq-media', { ordered: false, maxRetransmits: 0 });
+          sess.dc = dc;
+          dc.onopen = () => {
+            btn.textContent = 'WebRTC P2P';
+            btn.disabled = false;
+            showWebToast('WebRTC P2P 直连通道已激活');
+          };
+          pc.onicecandidate = (ev) => {
+            if (ev.candidate && activeSession === sess) {
+              sendAction({ type: 'webrtc_signal', kind: 'ice', payload: JSON.stringify(ev.candidate) });
+            }
+          };
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          sendAction({ type: 'webrtc_signal', kind: 'offer', payload: offer.sdp || '' });
+        } catch (_) {
+          btn.disabled = false;
+          btn.textContent = 'P2P 加速';
+          showWebToast('WebRTC 初始化失败，已保持加密网关直通流');
+        }
+      }
+
+      async function handleRemoteWebRtcSignal(sess, meta) {
+        const btn = el('btnWebRtcUpgrade');
+        if (meta.kind === 'fallback') {
+          if (sess.pc) { try { sess.pc.close(); } catch (_) {} sess.pc = null; }
+          btn.disabled = false;
+          btn.textContent = 'WebCodecs 直通';
+          showWebToast('对端当前使用加密 QUIC/WebCodecs 直通通道，无需切换');
+          return;
+        }
+        if (!sess.pc) return;
+        try {
+          if (meta.kind === 'answer' && meta.payload) {
+            await sess.pc.setRemoteDescription({ type: 'answer', sdp: meta.payload });
+          } else if (meta.kind === 'ice' && meta.payload) {
+            await sess.pc.addIceCandidate(JSON.parse(meta.payload));
+          }
+        } catch (_) {}
+      }
 
       // Update WebCodecs status pill
       const codecPill = el('webcodecsPill');
@@ -1300,7 +1530,7 @@
         } else if (kind === KIND_META) {
           try {
             const meta = JSON.parse(utf8Dec.decode(payload));
-            if (meta.type === 'welcome' || meta.type === 'resolution') {
+            } else if (meta.type === 'welcome' || meta.type === 'resolution') {
               if (meta.width > 0 && meta.height > 0) {
                 sess.width = meta.width;
                 sess.height = meta.height;
@@ -1309,6 +1539,24 @@
               if (Array.isArray(meta.displays)) {
                 renderDisplayOptions(sess, meta.displays);
               }
+              if (meta.webrtcSupported && !sess.readOnly && typeof window.RTCPeerConnection === 'function') {
+                sess.webrtcSupported = true;
+                el('btnWebRtcUpgrade').classList.remove('hidden');
+              }
+              el('mobileTouchBar').classList.toggle('hidden', Boolean(sess.readOnly));
+            } else if (meta.type === 'capabilities') {
+              if (meta.webrtcSupported && !sess.readOnly && typeof window.RTCPeerConnection === 'function') {
+                sess.webrtcSupported = true;
+                el('btnWebRtcUpgrade').classList.remove('hidden');
+              }
+            } else if (meta.type === 'audio') {
+              sess.audioOn = Boolean(meta.enabled);
+              updateAudioButtonUi(sess.audioOn);
+              if (!sess.audioOn && meta.reason) {
+                showWebToast('远端声音不可用：' + meta.reason);
+              }
+            } else if (meta.type === 'webrtc_signal') {
+              handleRemoteWebRtcSignal(sess, meta);
             } else if (meta.type === 'displays' && Array.isArray(meta.displays)) {
               renderDisplayOptions(sess, meta.displays);
             } else if (meta.type === 'stats') {
@@ -1337,6 +1585,20 @@
                 el('termStatusText').textContent = '终端进程已退出 (code ' + ev.exitCode + ')';
               }
             } catch (_) {}
+          }
+        } else if (kind === KIND_AUDIO) {
+          playPcmAudioFrame(payload);
+        } else if (kind === KIND_CLIPBOARD) {
+          const text = utf8Dec.decode(payload);
+          if (text) {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(text).then(
+                () => showWebToast('已自动同步远端剪贴板 (' + text.length + ' 字)'),
+                () => showWebToast('收到远端剪贴板文本 (' + text.length + ' 字)', text)
+              );
+            } else {
+              showWebToast('收到远端剪贴板文本 (' + text.length + ' 字)', text);
+            }
           }
         } else if (kind === KIND_PING) {
           // Stream heartbeat ok
@@ -1392,6 +1654,13 @@
         if (s.decoder && s.decoder.state !== 'closed') {
           try { s.decoder.close(); } catch (_) {}
         }
+        if (s.pc) {
+          try { s.pc.close(); } catch (_) {}
+        }
+        updateAudioButtonUi(false);
+        el('btnWebRtcUpgrade').classList.add('hidden');
+        el('mobileTouchBar').classList.add('hidden');
+        el('imePreeditPill').classList.add('hidden');
         if (notifyServer) {
           fetch('/api/v1/web/sessions/' + encodeURIComponent(s.id) + '/close', {
             method: 'POST',
@@ -1442,6 +1711,7 @@
       canvas.addEventListener('pointermove', (ev) => {
         if (!activeSession || activeSession.readOnly) return;
         const [nx, ny] = canvasNormCoords(ev);
+        lastNormPos = [nx, ny];
         pendingMove = { type: 'mouse_move', nx, ny };
         if (!moveRafId) {
           moveRafId = requestAnimationFrame(() => {
@@ -1489,6 +1759,15 @@
 
       canvas.addEventListener('keydown', (ev) => {
         if (!activeSession || activeSession.readOnly) return;
+        if (imeComposing || ev.isComposing || ev.keyCode === 229) {
+          el('imeProxyInput').focus();
+          return;
+        }
+        if (!ev.ctrlKey && !ev.altKey && !ev.metaKey && ev.key && ev.key.length === 1 && ev.key.charCodeAt(0) > 127) {
+          ev.preventDefault();
+          sendAction({ type: 'text', text: ev.key });
+          return;
+        }
         const mapped = CODE_TO_SCAN[ev.code];
         if (!mapped) return;
         ev.preventDefault();
@@ -1497,11 +1776,131 @@
 
       canvas.addEventListener('keyup', (ev) => {
         if (!activeSession || activeSession.readOnly) return;
+        if (imeComposing || ev.isComposing || ev.keyCode === 229) return;
         const mapped = CODE_TO_SCAN[ev.code];
         if (!mapped) return;
         ev.preventDefault();
         sendAction({ type: 'key', scancode: mapped[0], extended: mapped[1], down: false });
       });
+
+      // Real Chinese IME proxy (compositionstart / update / end + mobile soft keyboard)
+      const imeProxy = el('imeProxyInput');
+      const imePreedit = el('imePreeditPill');
+      imeProxy.addEventListener('compositionstart', () => {
+        imeComposing = true;
+      });
+      imeProxy.addEventListener('compositionupdate', (ev) => {
+        const data = ev.data || '';
+        if (data) {
+          imePreedit.textContent = '拼 ' + data;
+          imePreedit.classList.remove('hidden');
+        }
+      });
+      imeProxy.addEventListener('compositionend', (ev) => {
+        imeComposing = false;
+        imePreedit.classList.add('hidden');
+        const text = (ev.data || imeProxy.value || '').trim();
+        imeProxy.value = '';
+        if (text && activeSession && !activeSession.readOnly) {
+          sendAction({ type: 'text', text });
+        }
+      });
+      imeProxy.addEventListener('input', () => {
+        if (imeComposing) return;
+        const text = imeProxy.value;
+        imeProxy.value = '';
+        if (text && activeSession && !activeSession.readOnly) {
+          sendAction({ type: 'text', text });
+        }
+      });
+      imeProxy.addEventListener('keydown', (ev) => {
+        if (imeComposing || ev.isComposing || ev.keyCode === 229) return;
+        if (ev.key === 'Backspace' || ev.key === 'Enter' || ev.key === 'Escape') {
+          const mapped = CODE_TO_SCAN[ev.code];
+          if (mapped && activeSession && !activeSession.readOnly) {
+            ev.preventDefault();
+            sendAction({ type: 'key', scancode: mapped[0], extended: mapped[1], down: true });
+            sendAction({ type: 'key', scancode: mapped[0], extended: mapped[1], down: false });
+          }
+        }
+      });
+
+      // Mobile touch gestures: 2-finger vertical scroll + 2-finger tap / 450ms long-press right-click
+      canvas.addEventListener('touchstart', (ev) => {
+        if (!activeSession || activeSession.readOnly) return;
+        if (touchState.longPressTimer) {
+          clearTimeout(touchState.longPressTimer);
+          touchState.longPressTimer = null;
+        }
+        if (ev.touches.length === 2) {
+          touchState.twoFingerY = (ev.touches[0].clientY + ev.touches[1].clientY) / 2;
+          touchState.twoFingerMoved = false;
+        } else if (ev.touches.length === 1) {
+          const t = ev.touches[0];
+          const [nx, ny] = canvasNormCoords(t);
+          lastNormPos = [nx, ny];
+          touchState.startX = t.clientX;
+          touchState.startY = t.clientY;
+          touchState.longPressTimer = setTimeout(() => {
+            touchState.longPressTimer = null;
+            sendAction({ type: 'mouse_button', button: 2, down: true, nx, ny });
+            sendAction({ type: 'mouse_button', button: 2, down: false, nx, ny });
+          }, 450);
+        }
+      }, { passive: true });
+
+      canvas.addEventListener('touchmove', (ev) => {
+        if (!activeSession || activeSession.readOnly) return;
+        if (touchState.longPressTimer && ev.touches.length === 1) {
+          const t = ev.touches[0];
+          if (Math.hypot(t.clientX - touchState.startX, t.clientY - touchState.startY) > 10) {
+            clearTimeout(touchState.longPressTimer);
+            touchState.longPressTimer = null;
+          }
+        }
+        if (ev.touches.length === 2) {
+          const midY = (ev.touches[0].clientY + ev.touches[1].clientY) / 2;
+          const dy = Math.round((midY - touchState.twoFingerY) * 2.5);
+          if (Math.abs(dy) >= 8) {
+            touchState.twoFingerY = midY;
+            touchState.twoFingerMoved = true;
+            sendAction({ type: 'wheel', dx: 0, dy, nx: lastNormPos[0], ny: lastNormPos[1] });
+          }
+        }
+      }, { passive: true });
+
+      canvas.addEventListener('touchend', (ev) => {
+        if (touchState.longPressTimer) {
+          clearTimeout(touchState.longPressTimer);
+          touchState.longPressTimer = null;
+        }
+        if (ev.touches.length === 0 && ev.changedTouches.length >= 2 && !touchState.twoFingerMoved) {
+          sendAction({ type: 'mouse_button', button: 2, down: true, nx: lastNormPos[0], ny: lastNormPos[1] });
+          sendAction({ type: 'mouse_button', button: 2, down: false, nx: lastNormPos[0], ny: lastNormPos[1] });
+        }
+      }, { passive: true });
+
+      el('btnToggleAudio').addEventListener('click', toggleWebAudio);
+      el('btnSyncClipboard').addEventListener('click', pushLocalClipboardToRemote);
+      el('btnWebRtcUpgrade').addEventListener('click', initiateWebRtcUpgrade);
+      el('btnWebToastCopy').addEventListener('click', () => {
+        if (pendingClipboardCopy && navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(pendingClipboardCopy).catch(() => {});
+        }
+        el('webToastPill').classList.add('hidden');
+      });
+      el('btnMobIme').addEventListener('click', () => {
+        imeProxy.focus();
+        showWebToast('已呼起中文输入法，直接打字即可输入到远端');
+      });
+      el('btnMobRightClick').addEventListener('click', () => {
+        if (!activeSession || activeSession.readOnly) return;
+        sendAction({ type: 'mouse_button', button: 2, down: true, nx: lastNormPos[0], ny: lastNormPos[1] });
+        sendAction({ type: 'mouse_button', button: 2, down: false, nx: lastNormPos[0], ny: lastNormPos[1] });
+      });
+      el('btnMobClipboard').addEventListener('click', pushLocalClipboardToRemote);
+      el('btnMobAudio').addEventListener('click', toggleWebAudio);
+      el('btnMobFullscreen').addEventListener('click', () => el('btnFullscreen').click());
 
       window.addEventListener('blur', () => {
         if (activeSession && !activeSession.readOnly) {
@@ -1583,10 +1982,20 @@
       el('btnOverlayBack').addEventListener('click', returnToPortal);
       window.addEventListener('beforeunload', () => cleanupActiveSession(true));
 
-      // Boot entrypoint
+      // Boot entrypoint (including QR quick-connect ?id=<digits>&mode=<mode> prefill)
       if (guestShareToken) {
         bootstrapGuestShare(guestShareToken);
       } else {
+        const params = new URLSearchParams(window.location.search);
+        const qrId = (params.get('id') || '').replace(/\D/g, '');
+        if (qrId.length === 9) {
+          el('quickShortId').value = formatShortId(qrId);
+          const qMode = params.get('mode');
+          if (qMode && ['control', 'view', 'terminal'].includes(qMode)) {
+            el('quickMode').value = qMode;
+          }
+          el('quickCode').focus();
+        }
         syncAccountUi();
         if (accountToken) fetchAccountDevices();
       }

@@ -716,7 +716,9 @@ async fn run_controller_task(
         .into_iter()
         .map(Codec::as_u8)
         .collect();
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
+    let advertised_codecs = vec![Codec::Hevc.as_u8(), Codec::H264.as_u8()];
+    #[cfg(all(not(windows), not(target_os = "android")))]
     let advertised_codecs = vec![Codec::H264.as_u8()];
     let caps = Capabilities {
         codecs: advertised_codecs,
@@ -811,6 +813,13 @@ async fn run_controller_task(
     let mut audio_handle: Option<(AudioReceiverHandle, watch::Sender<bool>)> = None;
     #[cfg(windows)]
     let mut audio_lat_tx: Option<watch::Sender<Option<u64>>> = None;
+    #[cfg(target_os = "android")]
+    let mut android_video_task: Option<tokio::task::JoinHandle<()>> = None;
+    #[cfg(target_os = "android")]
+    let mut android_audio_handle: Option<(
+        yq_core::audio::recv::AudioReceiverHandle,
+        watch::Sender<bool>,
+    )> = None;
 
     let mut user_disconnected = false;
     let mut terminal_error: Option<String> = None;
@@ -880,6 +889,20 @@ async fn run_controller_task(
                         if can_control {
                             clip_host.start_windows_session(&session).await;
                         }
+                    }
+                    #[cfg(target_os = "android")]
+                    {
+                        if let Some(prev) = android_video_task.take() {
+                            prev.abort();
+                        }
+                        if let Some((prev_a, _)) = android_audio_handle.take() {
+                            prev_a.stop();
+                        }
+                        android_video_task = Some(crate::android_media::spawn_android_video_pump(
+                            Arc::clone(&session),
+                            Arc::clone(&ctx.state),
+                            welcome.codec,
+                        ));
                     }
 
                     current_session = Some(Arc::clone(&session));
@@ -1047,6 +1070,16 @@ async fn run_controller_task(
                         teardown_windows_session(&mut receiver, &mut audio_handle).await;
                         snapshot_rx = None;
                         audio_lat_tx = None;
+                    }
+                    #[cfg(target_os = "android")]
+                    {
+                        if let Some(prev) = android_video_task.take() {
+                            prev.abort();
+                        }
+                        if let Some((prev_a, _)) = android_audio_handle.take() {
+                            prev_a.stop();
+                        }
+                        crate::android_media::AndroidMediaBridge::global().clear();
                     }
                     ctx.state.update(|s| {
                         s.session.phase = "reconnecting".to_owned();
@@ -1536,7 +1569,17 @@ async fn run_controller_task(
                         )
                         .await;
                     }
-                    #[cfg(not(windows))]
+                    #[cfg(target_os = "android")]
+                    {
+                        crate::android_media::handle_audio_toggle_android(
+                            session,
+                            enabled,
+                            &mut android_audio_handle,
+                            &ctx.state,
+                        )
+                        .await;
+                    }
+                    #[cfg(all(not(windows), not(target_os = "android")))]
                     {
                         let _ = enabled;
                     }

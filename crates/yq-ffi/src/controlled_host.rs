@@ -1598,6 +1598,24 @@ async fn run_controlled_session_windows(
                         .await;
                     });
                 }
+                Ok(ControlMessage::WebRtcSignal {
+                    session_tag,
+                    kind,
+                    payload: _,
+                }) => {
+                    // Acknowledge WebRTC direct-upgrade probes cleanly so
+                    // browser clients fall back immediately to HTTP/WebCodecs
+                    // when no standalone WebRTC media engine is attached.
+                    if kind == "offer" {
+                        let _ = session
+                            .send_control(ControlMessage::WebRtcSignal {
+                                session_tag,
+                                kind: "fallback".to_owned(),
+                                payload: "quic_http_gateway_active".to_owned(),
+                            })
+                            .await;
+                    }
+                }
                 Ok(other) => {
                     let _ = term_host.handle_control_message(&session, other).await;
                 }

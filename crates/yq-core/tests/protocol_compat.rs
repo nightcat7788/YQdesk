@@ -652,7 +652,8 @@ fn every_control_message_variant_encodes_within_the_bound() {
             | ControlMessage::FileSegmentVerify { .. }
             | ControlMessage::FileTreeOffer { .. }
             | ControlMessage::FileTreeNeedBatch { .. }
-            | ControlMessage::ClipboardPullResumable { .. } => encode_control(msg),
+            | ControlMessage::ClipboardPullResumable { .. }
+            | ControlMessage::WebRtcSignal { .. } => encode_control(msg),
         }
     }
     let samples = [

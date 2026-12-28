@@ -105,6 +105,34 @@ typedef _YqGamepadDart = void Function(
   int thumbRy,
 );
 
+typedef _YqAndroidPollVideoNative =
+    ffi.Int32 Function(
+      ffi.Pointer<ffi.Uint32> outMeta,
+      ffi.Pointer<ffi.Uint8> outBuf,
+      ffi.Size bufCap,
+    );
+typedef _YqAndroidPollVideoDart =
+    int Function(
+      ffi.Pointer<ffi.Uint32> outMeta,
+      ffi.Pointer<ffi.Uint8> outBuf,
+      int bufCap,
+    );
+
+typedef _YqAndroidPollAudioNative =
+    ffi.Int32 Function(
+      ffi.Pointer<ffi.Uint32> outRate,
+      ffi.Pointer<ffi.Uint16> outChannels,
+      ffi.Pointer<ffi.Uint8> outBuf,
+      ffi.Size bufCap,
+    );
+typedef _YqAndroidPollAudioDart =
+    int Function(
+      ffi.Pointer<ffi.Uint32> outRate,
+      ffi.Pointer<ffi.Uint16> outChannels,
+      ffi.Pointer<ffi.Uint8> outBuf,
+      int bufCap,
+    );
+
 class _YqNativeBindings {
   _YqNativeBindings(ffi.DynamicLibrary lib)
     : init = lib.lookupFunction<_YqInitNative, _YqInitDart>('yq_ffi_init'),
@@ -138,7 +166,35 @@ class _YqNativeBindings {
       releaseAll = lib.lookupFunction<_YqReleaseAllNative, _YqReleaseAllDart>(
         'yq_ffi_input_release_all',
       ),
-      gamepad = _tryLookupGamepad(lib);
+      gamepad = _tryLookupGamepad(lib),
+      androidPollVideo = _tryLookupAndroidPollVideo(lib),
+      androidPollAudio = _tryLookupAndroidPollAudio(lib);
+
+  static _YqAndroidPollVideoDart? _tryLookupAndroidPollVideo(
+    ffi.DynamicLibrary lib,
+  ) {
+    try {
+      return lib.lookupFunction<
+        _YqAndroidPollVideoNative,
+        _YqAndroidPollVideoDart
+      >('yq_ffi_android_poll_video_frame');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static _YqAndroidPollAudioDart? _tryLookupAndroidPollAudio(
+    ffi.DynamicLibrary lib,
+  ) {
+    try {
+      return lib.lookupFunction<
+        _YqAndroidPollAudioNative,
+        _YqAndroidPollAudioDart
+      >('yq_ffi_android_poll_audio_pcm');
+    } catch (_) {
+      return null;
+    }
+  }
 
   static _YqGamepadDart? _tryLookupGamepad(ffi.DynamicLibrary lib) {
     try {
@@ -173,6 +229,8 @@ class _YqNativeBindings {
   final _YqKeyDart key;
   final _YqReleaseAllDart releaseAll;
   final _YqGamepadDart? gamepad;
+  final _YqAndroidPollVideoDart? androidPollVideo;
+  final _YqAndroidPollAudioDart? androidPollAudio;
 
   static ffi.DynamicLibrary? tryOpenLibrary() {
     if (kIsWeb) return null;
@@ -364,6 +422,48 @@ class YqVideoTextureChannel {
     }
   }
 
+  Future<void> pushAndroidVideoFrame({
+    required int codec,
+    required bool keyframe,
+    required int width,
+    required int height,
+    required int ptsUs,
+    required Uint8List data,
+  }) async {
+    try {
+      await _channel.invokeMethod<dynamic>('pushVideoFrame', <String, dynamic>{
+        'codec': codec,
+        'keyframe': keyframe,
+        'width': width,
+        'height': height,
+        'ptsUs': ptsUs,
+        'data': data,
+      });
+    } on MissingPluginException {
+      // Non-Android runner.
+    } on PlatformException {
+      // Ignore transient MediaCodec reconfiguration errors.
+    }
+  }
+
+  Future<void> pushAndroidAudioPcm({
+    required int sampleRate,
+    required int channels,
+    required Uint8List pcm,
+  }) async {
+    try {
+      await _channel.invokeMethod<dynamic>('pushAudioPcm', <String, dynamic>{
+        'sampleRate': sampleRate,
+        'channels': channels,
+        'pcm': pcm,
+      });
+    } on MissingPluginException {
+      // Non-Android runner.
+    } on PlatformException {
+      // Ignore transient AudioTrack errors.
+    }
+  }
+
   Future<List<String>> pickFiles() async {
     try {
       final result = await _channel.invokeMethod<dynamic>('pickFiles');
@@ -446,6 +546,14 @@ class YqFfiBridge extends ChangeNotifier {
         const Duration(milliseconds: 200),
         (_) => _refreshFromNative(),
       );
+      if (Platform.isAndroid &&
+          (_native.androidPollVideo != null ||
+              _native.androidPollAudio != null)) {
+        _androidMediaTimer = Timer.periodic(
+          const Duration(milliseconds: 8),
+          (_) => _pumpAndroidMedia(),
+        );
+      }
     }
   }
 
@@ -507,7 +615,10 @@ class YqFfiBridge extends ChangeNotifier {
   final YqVideoTextureChannel videoTexture;
   StreamSubscription<void>? _cursorUnlockedSub;
   Timer? _pollTimer;
+  Timer? _androidMediaTimer;
   Timer? _mockSessionTimer;
+  ffi.Pointer<ffi.Uint8>? _androidMediaBuf;
+  int _androidMediaBufCap = 0;
   YqState _state;
   bool _isLoading;
   bool _disposed = false;
@@ -1431,7 +1542,13 @@ class YqFfiBridge extends ChangeNotifier {
     _nativeRawMouseActive = false;
     _cursorUnlockedSub?.cancel();
     _pollTimer?.cancel();
+    _androidMediaTimer?.cancel();
     _mockSessionTimer?.cancel();
+    if (_androidMediaBuf != null) {
+      calloc.free(_androidMediaBuf!);
+      _androidMediaBuf = null;
+      _androidMediaBufCap = 0;
+    }
     releaseAllInput();
     unawaited(videoTexture.setCursorLocked(false));
     unawaited(videoTexture.disposeTexture());
@@ -1440,4 +1557,92 @@ class YqFfiBridge extends ChangeNotifier {
     super.dispose();
   }
 
+  void _ensureAndroidScratch(int minCap) {
+    if (_androidMediaBuf != null && _androidMediaBufCap >= minCap) return;
+    if (_androidMediaBuf != null) {
+      calloc.free(_androidMediaBuf!);
+    }
+    final nextCap = minCap < 256 * 1024 ? 256 * 1024 : minCap;
+    _androidMediaBuf = calloc<ffi.Uint8>(nextCap);
+    _androidMediaBufCap = nextCap;
+  }
+
+  void _pumpAndroidMedia() {
+    final native = _native;
+    if (_disposed ||
+        native == null ||
+        _state.session.phase != YqSessionPhase.connected) {
+      return;
+    }
+    final pollVideo = native.androidPollVideo;
+    if (pollVideo != null) {
+      _ensureAndroidScratch(512 * 1024);
+      final metaPtr = calloc<ffi.Uint32>(6);
+      try {
+        for (var i = 0; i < 4; i++) {
+          var n = pollVideo(metaPtr, _androidMediaBuf!, _androidMediaBufCap);
+          if (n < 0) {
+            _ensureAndroidScratch(-n);
+            n = pollVideo(metaPtr, _androidMediaBuf!, _androidMediaBufCap);
+          }
+          if (n <= 0) break;
+          final codec = metaPtr[0];
+          final keyframe = (metaPtr[1] & 1) != 0;
+          final width = metaPtr[2];
+          final height = metaPtr[3];
+          final ptsUs = (metaPtr[5] << 32) | metaPtr[4];
+          final copy = Uint8List.fromList(_androidMediaBuf!.asTypedList(n));
+          unawaited(
+            videoTexture.pushAndroidVideoFrame(
+              codec: codec,
+              keyframe: keyframe,
+              width: width,
+              height: height,
+              ptsUs: ptsUs,
+              data: copy,
+            ),
+          );
+        }
+      } finally {
+        calloc.free(metaPtr);
+      }
+    }
+    final pollAudio = native.androidPollAudio;
+    if (pollAudio != null && _state.session.audioOn) {
+      _ensureAndroidScratch(32 * 1024);
+      final ratePtr = calloc<ffi.Uint32>(1);
+      final chPtr = calloc<ffi.Uint16>(1);
+      try {
+        for (var i = 0; i < 6; i++) {
+          var n = pollAudio(
+            ratePtr,
+            chPtr,
+            _androidMediaBuf!,
+            _androidMediaBufCap,
+          );
+          if (n < 0) {
+            _ensureAndroidScratch(-n);
+            n = pollAudio(
+              ratePtr,
+              chPtr,
+              _androidMediaBuf!,
+              _androidMediaBufCap,
+            );
+          }
+          if (n <= 0) break;
+          final copy = Uint8List.fromList(_androidMediaBuf!.asTypedList(n));
+          unawaited(
+            videoTexture.pushAndroidAudioPcm(
+              sampleRate: ratePtr.value,
+              channels: chPtr.value,
+              pcm: copy,
+            ),
+          );
+        }
+      } finally {
+        calloc.free(ratePtr);
+        calloc.free(chPtr);
+      }
+    }
+  }
 }

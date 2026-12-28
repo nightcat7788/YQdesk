@@ -649,6 +649,14 @@ pub enum ControlMessage {
     ClipboardPullResumable {
         batch_id: u64,
     },
+    /// Bidirectional (`FEATURE_WEBRTC_P2P`): SDP / ICE signaling message for
+    /// upgrading a Web Portal session to a direct browser-to-host WebRTC P2P
+    /// DataChannel (payload stays well under `CONTROL_MAX_LEN`).
+    WebRtcSignal {
+        session_tag: u64,
+        kind: String,
+        payload: String,
+    },
 }
 
 /// Hand-written `Debug`: the derived one prints `Hello`'s 32-byte token — a
@@ -1062,6 +1070,16 @@ impl std::fmt::Debug for ControlMessage {
             Self::ClipboardPullResumable { batch_id } => f
                 .debug_struct("ClipboardPullResumable")
                 .field("batch_id", batch_id)
+                .finish(),
+            Self::WebRtcSignal {
+                session_tag,
+                kind,
+                payload,
+            } => f
+                .debug_struct("WebRtcSignal")
+                .field("session_tag", session_tag)
+                .field("kind", kind)
+                .field("payload_len", &payload.len())
                 .finish(),
         }
     }
