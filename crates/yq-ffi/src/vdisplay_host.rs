@@ -72,10 +72,10 @@ pub const MAX_VDISPLAY_HEIGHT: u16 = 2160;
 // 1. Pure controller helpers (shared by `controller_host` and unit tests)
 // ===========================================================================
 
-pub(crate) fn codec_for_color_mode(mode: ColorMode) -> Codec {
+pub(crate) fn codec_for_color_mode(mode: ColorMode, base_codec: Codec) -> Codec {
     match mode {
         ColorMode::Yuv444 => Codec::Yuv444,
-        ColorMode::Yuv420 => Codec::H264,
+        ColorMode::Yuv420 => base_codec,
     }
 }
 

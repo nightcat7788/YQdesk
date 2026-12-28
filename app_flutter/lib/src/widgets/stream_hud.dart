@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
+import 'stream_viewport_controls.dart';
 
 /// Titanium Graphite draggable magnetic floating ball + flat Level-1 control
 /// center + optional compact Network Details overlay rendered above the stream
@@ -15,6 +16,9 @@ class YqStreamHud extends StatefulWidget {
     super.key,
     required this.session,
     required this.isFullscreen,
+    this.isBorderless = false,
+    this.viewportScale = 1.0,
+    this.dropTarget = YqDropTarget.clipboard,
     required this.isFileDrawerOpen,
     this.isTerminalDrawerOpen = false,
     this.isKeybarOpen = false,
@@ -45,12 +49,18 @@ class YqStreamHud extends StatefulWidget {
     required this.onSendShortcut,
     required this.onSendText,
     required this.onToggleFullscreen,
+    this.onToggleBorderless,
+    this.onSelectViewportScale,
+    this.onSelectDropTarget,
     required this.onRequestDisconnect,
     required this.onTextInputFocusChanged,
   });
 
   final YqSessionState session;
   final bool isFullscreen;
+  final bool isBorderless;
+  final double viewportScale;
+  final YqDropTarget dropTarget;
   final bool isFileDrawerOpen;
   final bool isTerminalDrawerOpen;
   final bool isKeybarOpen;
@@ -81,6 +91,9 @@ class YqStreamHud extends StatefulWidget {
   final ValueChanged<String> onSendShortcut;
   final ValueChanged<String> onSendText;
   final VoidCallback onToggleFullscreen;
+  final VoidCallback? onToggleBorderless;
+  final ValueChanged<double>? onSelectViewportScale;
+  final ValueChanged<YqDropTarget>? onSelectDropTarget;
   final VoidCallback onRequestDisconnect;
   final ValueChanged<bool> onTextInputFocusChanged;
 
@@ -995,6 +1008,17 @@ class _YqStreamHudState extends State<YqStreamHud> {
                         () => _showNetworkDetails = !_showNetworkDetails,
                       ),
                     ),
+                    if (widget.onToggleBorderless != null && !compact)
+                      _TopIconBtn(
+                        key: const Key('hud_borderless_button'),
+                        icon: widget.isBorderless
+                            ? Icons.crop_din_rounded
+                            : Icons.crop_free_rounded,
+                        tooltip: widget.isBorderless ? '恢复窗口标题栏' : '无边框沉浸窗口',
+                        active: widget.isBorderless,
+                        compact: compact,
+                        onTap: widget.onToggleBorderless!,
+                      ),
                     _TopIconBtn(
                       key: const Key('hud_fullscreen_button'),
                       icon: widget.isFullscreen
@@ -1258,6 +1282,38 @@ class _YqStreamHudState extends State<YqStreamHud> {
                     ),
                   ),
                 ),
+              if (widget.onSelectViewportScale != null &&
+                  (MediaQuery.sizeOf(context).width >= 600.0 ||
+                      _selectedTab == _HudCategoryTab.av))
+                Tooltip(
+                  message: '视口缩放镜（100%–300%，自动精准映射鼠标坐标）',
+                  child: Container(
+                    key: const Key('hud_zoom_row'),
+                    padding: const EdgeInsets.all(2),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF141518),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(color: const Color(0xFF2A2C32)),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: kYqViewportZoomPresets
+                          .map((scale) {
+                            final pct = (scale * 100).round();
+                            final selected =
+                                (widget.viewportScale - scale).abs() < 0.05;
+                            return _QualityTierPill(
+                              key: Key('hud_zoom_$pct'),
+                              label: '$pct%',
+                              selected: selected,
+                              enabled: true,
+                              onTap: () => widget.onSelectViewportScale!(scale),
+                            );
+                          })
+                          .toList(growable: false),
+                    ),
+                  ),
+                ),
             ],
           ),
           const SizedBox(height: 8),
@@ -1360,10 +1416,30 @@ class _YqStreamHudState extends State<YqStreamHud> {
       ),
     ];
 
-    return _buildUniformTileGrid(
+    final grid = _buildUniformTileGrid(
       wideCols: 4,
       narrowCols: 2,
       builders: tiles,
+    );
+    final showDropTarget =
+        widget.onSelectDropTarget != null &&
+        (MediaQuery.sizeOf(context).width >= 600.0 ||
+            _selectedTab == _HudCategoryTab.common);
+    if (!showDropTarget) {
+      return grid;
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        grid,
+        const SizedBox(height: 8),
+        YqDropTargetSelector(
+          selected: widget.dropTarget,
+          enabled: !session.readOnly && session.fileSupported,
+          onSelected: widget.onSelectDropTarget!,
+        ),
+      ],
     );
   }
 

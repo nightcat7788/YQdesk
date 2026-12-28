@@ -219,6 +219,24 @@ pub fn list_hardware_encoders(gpu: &Gpu) -> Result<Vec<EncoderInfo>, PlatformErr
     Ok(out)
 }
 
+/// Returns video codecs supported by hardware encoders on `gpu`, ordered by
+/// efficiency (`HEVC > AV1 > H.264`), always keeping `Codec::H264` as the
+/// guaranteed software-capable fallback.
+pub fn list_preferred_encoder_codecs(gpu: &Gpu) -> Vec<Codec> {
+    let mut out = Vec::with_capacity(3);
+    if let Ok(infos) = list_hardware_encoders(gpu) {
+        for codec in [Codec::Hevc, Codec::Av1, Codec::H264] {
+            if infos.iter().any(|info| info.codec == codec) && !out.contains(&codec) {
+                out.push(codec);
+            }
+        }
+    }
+    if !out.contains(&Codec::H264) {
+        out.push(Codec::H264);
+    }
+    out
+}
+
 /// One encoded output as the MFT delivered it. `frame_no` is the input frame
 /// number the output answers (the MFT echoes the input sample's timestamp
 /// back; when it provides no usable timestamp, the sequential output count

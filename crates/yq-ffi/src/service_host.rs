@@ -952,6 +952,7 @@ pub async fn run_headless_service_agent_async(
     {
         let _ = yq_platform_windows::audio_mute::recover_stale_mute(&private_dir);
         let _ = yq_platform_windows::virtual_display::recover_stale_display(&private_dir);
+        let _ = yq_platform_windows::window_fit::recover_stale_window_fit(&private_dir);
     }
 
     let node_key = load_or_create_machine_node_key(&private_dir)?;

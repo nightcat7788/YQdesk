@@ -206,10 +206,12 @@ YqVideoTextureBridge::YqVideoTextureBridge(
     flutter::FlutterEngine* engine,
     HWND window_handle,
     FullscreenHandler fullscreen_handler,
+    BorderlessHandler borderless_handler,
     CursorLockHandler cursor_lock_handler)
     : engine_(engine),
       window_handle_(window_handle),
       fullscreen_handler_(std::move(fullscreen_handler)),
+      borderless_handler_(std::move(borderless_handler)),
       cursor_lock_handler_(std::move(cursor_lock_handler)) {
   if (!engine_) {
     return;
@@ -397,6 +399,19 @@ void YqVideoTextureBridge::HandleMethodCall(
     bool actual = false;
     if (fullscreen_handler_) {
       actual = fullscreen_handler_(enabled);
+    }
+    result->Success(flutter::EncodableValue(actual));
+    return;
+  }
+
+  if (method == "setBorderless") {
+    bool enabled = false;
+    if (const auto* arg = std::get_if<bool>(call.arguments())) {
+      enabled = *arg;
+    }
+    bool actual = false;
+    if (borderless_handler_) {
+      actual = borderless_handler_(enabled);
     }
     result->Success(flutter::EncodableValue(actual));
     return;

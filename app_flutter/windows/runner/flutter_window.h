@@ -25,6 +25,7 @@ class FlutterWindow : public Win32Window {
 
  private:
   bool SetFullscreen(bool enabled);
+  bool SetBorderless(bool enabled);
   bool SetCursorLocked(bool locked);
   bool RegisterRawMouseInput(HWND hwnd);
   void UnregisterRawMouseInput();
@@ -45,6 +46,7 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<YqVideoTextureBridge> video_texture_bridge_;
 
   bool is_fullscreen_ = false;
+  bool is_borderless_ = false;
   bool cursor_locked_ = false;
   bool cursor_hidden_ = false;
   bool raw_input_registered_ = false;

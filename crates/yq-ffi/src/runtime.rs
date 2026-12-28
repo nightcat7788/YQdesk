@@ -100,6 +100,7 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
     {
         let _ = yq_platform_windows::audio_mute::recover_stale_mute(&data_dir);
         let _ = yq_platform_windows::virtual_display::recover_stale_display(&data_dir);
+        let _ = yq_platform_windows::window_fit::recover_stale_window_fit(&data_dir);
     }
 
     let node_key = load_or_create_node_key(&data_dir)?;

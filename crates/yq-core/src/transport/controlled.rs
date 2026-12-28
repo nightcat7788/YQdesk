@@ -341,6 +341,15 @@ pub enum Decision {
 
 /// Waits for one controller, performs the handshake and takes over the
 /// connection. See the module docs for the flow.
+/// Selects the highest-priority codec in `host_codecs` that the controller
+/// also advertised in `peer_codecs`.
+pub fn select_best_codec(host_codecs: &[Codec], peer_codecs: &[u8]) -> Option<Codec> {
+    host_codecs
+        .iter()
+        .copied()
+        .find(|codec| peer_codecs.contains(&codec.as_u8()))
+}
+
 pub async fn accept_controller(
     node: &NodeEndpoint,
     token: [u8; 32],
@@ -369,10 +378,12 @@ pub async fn accept_controller_within(
     handshake_timeout: Duration,
     announce_features: u64,
 ) -> Result<AcceptOutcome, AcceptError> {
+    let single = [offer.codec];
     accept_inner(
         node,
         token,
         offer,
+        &single,
         busy,
         handshake_timeout,
         AUTHORIZE_TIMEOUT,
@@ -440,10 +451,12 @@ where
     F: FnOnce(ConnectRequest) -> Fut + Send + 'static,
     Fut: Future<Output = Decision> + Send + 'static,
 {
+    let single = [offer.codec];
     accept_inner(
         node,
         token,
         offer,
+        &single,
         busy,
         handshake_timeout,
         authorize_timeout,
@@ -473,15 +486,48 @@ pub async fn accept_controller_auth(
     hooks: AuthHooks,
     announce_features: u64,
 ) -> Result<AcceptOutcome, AcceptError> {
-    accept_controller_auth_within(
-        node,
-        offer,
-        busy,
+    let single = [offer.codec];
+    accept_controller_auth_codecs(node, offer, &single, busy, tokens, hooks, announce_features)
+        .await
+}
+
+/// [`accept_controller_auth`] negotiating the best mutually supported codec
+/// from `host_codecs` (ordered by host preference, e.g. `[Hevc, Av1, H264]`)
+/// against the controller's `Hello.capabilities.codecs`, falling back cleanly
+/// to `H.264` for older `v0.2.0` controllers.
+pub async fn accept_controller_auth_codecs(
+    node: &NodeEndpoint,
+    offer: VideoOffer,
+    host_codecs: &[Codec],
+    busy: bool,
+    tokens: TicketTokens,
+    hooks: AuthHooks,
+    announce_features: u64,
+) -> Result<AcceptOutcome, AcceptError> {
+    let fallback = [offer.codec];
+    let effective = if host_codecs.is_empty() {
+        &fallback[..]
+    } else {
+        host_codecs
+    };
+    let mut hooks = hooks;
+    let prompt = hooks.prompt.take();
+    let auth = AuthCtx {
         tokens,
         hooks,
+        announce_features,
+    };
+    accept_inner(
+        node,
+        ZERO_TOKEN,
+        offer,
+        effective,
+        busy,
         HANDSHAKE_TIMEOUT,
         AUTHORIZE_TIMEOUT,
+        prompt,
         announce_features,
+        Some(auth),
     )
     .await
 }
@@ -501,6 +547,7 @@ pub async fn accept_controller_auth_within(
     authorize_timeout: Duration,
     announce_features: u64,
 ) -> Result<AcceptOutcome, AcceptError> {
+    let single = [offer.codec];
     let mut hooks = hooks;
     let prompt = hooks.prompt.take();
     let auth = AuthCtx {
@@ -514,6 +561,7 @@ pub async fn accept_controller_auth_within(
         // own token travels to the rungs.
         ZERO_TOKEN,
         offer,
+        &single,
         busy,
         handshake_timeout,
         authorize_timeout,
@@ -553,6 +601,7 @@ async fn accept_inner(
     node: &NodeEndpoint,
     token: [u8; 32],
     offer: VideoOffer,
+    host_codecs: &[Codec],
     busy: bool,
     handshake_timeout: Duration,
     authorize_timeout: Duration,
@@ -602,7 +651,8 @@ async fn accept_inner(
                 }
             };
 
-        let verdict = hello_verdict(&conn, &mut send, &mut recv, token, &offer, busy, auth).await;
+        let verdict =
+            hello_verdict(&conn, &mut send, &mut recv, token, host_codecs, busy, auth).await;
         Ok((verdict, conn, send, recv))
     };
     let (verdict, conn, mut send, recv) =
@@ -690,10 +740,12 @@ async fn accept_inner(
         }
     };
 
+    let negotiated_codec =
+        select_best_codec(host_codecs, &capabilities.codecs).unwrap_or(offer.codec);
     let welcome = ControlMessage::Welcome {
         version: PROTOCOL_VERSION,
         display: offer.display,
-        codec: offer.codec.as_u8(),
+        codec: negotiated_codec.as_u8(),
         width: offer.width,
         height: offer.height,
         granted,
@@ -741,6 +793,7 @@ async fn accept_inner(
         endpoint: node.endpoint.clone(),
         conn,
         capabilities,
+        negotiated_codec,
         permission: requested,
         granted,
         control_tx,
@@ -791,7 +844,7 @@ async fn hello_verdict(
     send: &mut SendStream,
     recv: &mut RecvStream,
     token: [u8; 32],
-    offer: &VideoOffer,
+    host_codecs: &[Codec],
     busy: bool,
     auth: Option<AuthCtx>,
 ) -> Verdict {
@@ -840,7 +893,7 @@ async fn hello_verdict(
         reply_and_close(conn, send, &ControlMessage::Busy).await;
         return Verdict::Busy;
     }
-    if !capabilities.codecs.contains(&offer.codec.as_u8()) {
+    if select_best_codec(host_codecs, &capabilities.codecs).is_none() {
         reply_and_close(conn, send, &rejected(RejectReason::NoCommonCodec)).await;
         return Verdict::Reject(RejectReason::NoCommonCodec);
     }
@@ -1167,6 +1220,7 @@ pub struct ControlledSession {
     endpoint: Endpoint,
     conn: Connection,
     capabilities: Capabilities,
+    negotiated_codec: Codec,
     permission: u8,
     /// What was actually granted; `permission` stays what was requested.
     granted: u8,
@@ -1196,6 +1250,11 @@ impl ControlledSession {
     /// The capability table the controller advertised in its `Hello`.
     pub fn capabilities(&self) -> &Capabilities {
         &self.capabilities
+    }
+
+    /// The video codec negotiated during the `Hello`/`Welcome` handshake.
+    pub fn negotiated_codec(&self) -> Codec {
+        self.negotiated_codec
     }
 
     /// The permission bits the controller requested in its `Hello`.
@@ -1555,6 +1614,25 @@ mod tests {
 
     /// 一条授予 CONTROL 的最小会话：字段都在本模块可见，直接构造，省去整
     /// 套握手——这里只测 `next_incoming` 的取流循环。
+    #[test]
+    fn select_best_codec_prefers_host_order_and_falls_back_to_h264() {
+        let host = [Codec::Hevc, Codec::Av1, Codec::H264];
+        assert_eq!(
+            select_best_codec(&host, &[Codec::H264.as_u8(), Codec::Hevc.as_u8()]),
+            Some(Codec::Hevc)
+        );
+        assert_eq!(
+            select_best_codec(&host, &[Codec::Av1.as_u8(), Codec::H264.as_u8()]),
+            Some(Codec::Av1)
+        );
+        // Legacy v0.2.0 controller advertising only H.264.
+        assert_eq!(
+            select_best_codec(&host, &[Codec::H264.as_u8()]),
+            Some(Codec::H264)
+        );
+        assert_eq!(select_best_codec(&host, &[99]), None);
+    }
+
     fn test_session(endpoint: Endpoint, conn: Connection) -> ControlledSession {
         let (control_tx, _control_rx) = mpsc::channel(CONTROL_QUEUE);
         let (broadcast_tx, _) = broadcast::channel(CONTROL_QUEUE);
@@ -1566,6 +1644,7 @@ mod tests {
                 max_width: 3840,
                 max_height: 2160,
             },
+            negotiated_codec: Codec::H264,
             permission: permission::CONTROL,
             granted: permission::CONTROL,
             control_tx,

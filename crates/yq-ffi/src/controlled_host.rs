@@ -20,7 +20,7 @@ use yq_core::settings::{PasswordStoreFile, SettingsStore, TrustedDevices};
 use yq_core::ticket::{TICKET_TTL, Ticket, generate_token, new_ticket};
 use yq_core::transport::controlled::{
     AcceptError, AcceptOutcome, AuthHooks, AuthorizerBoxed, ConnectRequest, ControlledSession,
-    Decision, TicketTokens, VideoOffer, accept_controller_auth, clamp_grant,
+    Decision, TicketTokens, VideoOffer, accept_controller_auth_codecs, clamp_grant,
 };
 use yq_core::transport::controller::RESUME_GRACE;
 use yq_core::transport::endpoint::NodeEndpoint;
@@ -127,12 +127,35 @@ pub(crate) fn quality_tier_params(
 
 /// Computes effective sender parameters `(codec, bitrate_kbps, adapt, max_fps, rebuild_shrinks)`
 /// preserving `Codec::Yuv444` and `AdaptMode::Off` when `ColorMode::Yuv444` is active.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 pub(crate) fn effective_sender_params(
     color_mode: ColorMode,
     tier: QualityTier,
     path_kind: yq_core::transport::PathKind,
     target_fps: u16,
+) -> (
+    yq_core::protocol::Codec,
+    u32,
+    yq_core::media::send::AdaptMode,
+    u32,
+    bool,
+) {
+    effective_sender_params_with_codec(
+        color_mode,
+        tier,
+        path_kind,
+        target_fps,
+        yq_core::protocol::Codec::H264,
+    )
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn effective_sender_params_with_codec(
+    color_mode: ColorMode,
+    tier: QualityTier,
+    path_kind: yq_core::transport::PathKind,
+    target_fps: u16,
+    base_codec: yq_core::protocol::Codec,
 ) -> (
     yq_core::protocol::Codec,
     u32,
@@ -150,13 +173,7 @@ pub(crate) fn effective_sender_params(
             max_fps,
             false,
         ),
-        ColorMode::Yuv420 => (
-            yq_core::protocol::Codec::H264,
-            bitrate_kbps,
-            tier_adapt,
-            max_fps,
-            true,
-        ),
+        ColorMode::Yuv420 => (base_codec, bitrate_kbps, tier_adapt, max_fps, true),
     }
 }
 
@@ -764,7 +781,24 @@ async fn accept_round(
         prompt: prompt_hook,
     };
 
-    accept_controller_auth(node, offer, busy, tokens.clone(), hooks, our_features()).await
+    #[cfg(windows)]
+    let host_codecs = yq_platform_windows::gpu::pick_render_gpu()
+        .ok()
+        .map(|g| yq_platform_windows::encoder::list_preferred_encoder_codecs(&g))
+        .unwrap_or_else(|| vec![yq_core::protocol::Codec::H264]);
+    #[cfg(not(windows))]
+    let host_codecs = vec![yq_core::protocol::Codec::H264];
+
+    accept_controller_auth_codecs(
+        node,
+        offer,
+        &host_codecs,
+        busy,
+        tokens.clone(),
+        hooks,
+        our_features(),
+    )
+    .await
 }
 
 /// Runs one active controlled session until disconnect, shutdown, or peer drop.
@@ -990,15 +1024,17 @@ async fn run_controlled_session_windows(
     service_ctx: Option<crate::service_ipc::ServiceAgentContext>,
     overlay: Option<Arc<OverlayHandle>>,
 ) -> bool {
+    let negotiated_base_codec = session.negotiated_codec();
     let mut active_color_mode = ColorMode::Yuv420;
     let mut active_target_fps: u16 = 0;
     let mut current_tier = QualityTier::Hd;
     let (init_codec, init_bitrate_kbps, init_adapt, init_max_fps, init_shrinks) =
-        effective_sender_params(
+        effective_sender_params_with_codec(
             active_color_mode,
             current_tier,
             session.path_kind(),
             active_target_fps,
+            negotiated_base_codec,
         );
     let (vdd_session, session_vdd_guard) =
         crate::vdisplay_host::ControlledVddSession::new(data_dir.clone(), 0, initial_stream_dims());
@@ -1180,11 +1216,12 @@ async fn run_controlled_session_windows(
                     height,
                     refresh_hz,
                 }) => {
-                    let params = effective_sender_params(
+                    let params = effective_sender_params_with_codec(
                         active_color_mode,
                         current_tier,
                         session.path_kind(),
                         active_target_fps,
+                        negotiated_base_codec,
                     );
                     vdd_session
                         .apply_and_sync_pipeline(
@@ -1216,11 +1253,12 @@ async fn run_controlled_session_windows(
                     }
                     let (w, h) = (target.info.width, target.info.height);
                     let (codec, bitrate_kbps, adapt, max_fps, rebuild_shrinks) =
-                        effective_sender_params(
+                        effective_sender_params_with_codec(
                             active_color_mode,
                             current_tier,
                             session.path_kind(),
                             active_target_fps,
+                            negotiated_base_codec,
                         );
                     if let Some(new_sender) = rebuild_sender_pipeline(
                         &session,
@@ -1257,11 +1295,12 @@ async fn run_controlled_session_windows(
                 }
                 Ok(ControlMessage::SetQualityTier { tier }) => {
                     let (codec, bitrate_kbps, adapt, max_fps, rebuild_shrinks) =
-                        effective_sender_params(
+                        effective_sender_params_with_codec(
                             active_color_mode,
                             tier,
                             session.path_kind(),
                             active_target_fps,
+                            negotiated_base_codec,
                         );
                     if tier == current_tier && sender.is_some() {
                         let _ = session
@@ -1350,11 +1389,12 @@ async fn run_controlled_session_windows(
                     }
                     let (w, h) = current_dims;
                     let (codec, bitrate_kbps, adapt, max_fps, rebuild_shrinks) =
-                        effective_sender_params(
+                        effective_sender_params_with_codec(
                             mode,
                             current_tier,
                             session.path_kind(),
                             active_target_fps,
+                            negotiated_base_codec,
                         );
                     if let Some(new_sender) = rebuild_sender_pipeline(
                         &session,
@@ -1409,11 +1449,12 @@ async fn run_controlled_session_windows(
                     }
                     let (w, h) = current_dims;
                     let (codec, bitrate_kbps, adapt, max_fps, rebuild_shrinks) =
-                        effective_sender_params(
+                        effective_sender_params_with_codec(
                             active_color_mode,
                             current_tier,
                             session.path_kind(),
                             fps,
+                            negotiated_base_codec,
                         );
                     if let Some(new_sender) = rebuild_sender_pipeline(
                         &session,
@@ -1501,11 +1542,12 @@ async fn run_controlled_session_windows(
                     } else if sender.is_none() {
                         let (w, h) = current_dims;
                         let (codec, bitrate_kbps, adapt, max_fps, rebuild_shrinks) =
-                            effective_sender_params(
+                            effective_sender_params_with_codec(
                                 active_color_mode,
                                 current_tier,
                                 session.path_kind(),
                                 active_target_fps,
+                                negotiated_base_codec,
                             );
                         if let Some(new_sender) = rebuild_sender_pipeline(
                             &session,

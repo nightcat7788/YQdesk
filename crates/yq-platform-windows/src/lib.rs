@@ -78,6 +78,8 @@ pub mod ui_automation;
 pub mod vdd_installer;
 #[cfg(windows)]
 pub mod virtual_display;
+#[cfg(windows)]
+pub mod window_fit;
 
 #[cfg(windows)]
 pub use gamepad::{WinGamepadInjector, XInputPoller};

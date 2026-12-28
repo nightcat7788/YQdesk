@@ -51,11 +51,13 @@ using YqInputMouseRelFn = void (*)(int32_t dx, int32_t dy);
 class YqVideoTextureBridge {
  public:
   using FullscreenHandler = std::function<bool(bool enabled)>;
+  using BorderlessHandler = std::function<bool(bool enabled)>;
   using CursorLockHandler = std::function<bool(bool locked)>;
 
   YqVideoTextureBridge(flutter::FlutterEngine* engine,
                        HWND window_handle,
                        FullscreenHandler fullscreen_handler,
+                       BorderlessHandler borderless_handler,
                        CursorLockHandler cursor_lock_handler);
   ~YqVideoTextureBridge();
 
@@ -105,6 +107,7 @@ class YqVideoTextureBridge {
   FlutterDesktopTextureRegistrarRef texture_registrar_ = nullptr;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;
   FullscreenHandler fullscreen_handler_;
+  BorderlessHandler borderless_handler_;
   CursorLockHandler cursor_lock_handler_;
 
   std::shared_ptr<std::atomic<bool>> alive_ =

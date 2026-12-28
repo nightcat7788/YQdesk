@@ -711,8 +711,15 @@ async fn run_controller_task(
 
     let pin_rx = Arc::new(tokio::sync::Mutex::new(pin_rx));
     let dir_arc = directory.map(Arc::new);
+    #[cfg(windows)]
+    let advertised_codecs: Vec<u8> = yq_platform_windows::decoder::list_supported_decoders(&gpu)
+        .into_iter()
+        .map(Codec::as_u8)
+        .collect();
+    #[cfg(not(windows))]
+    let advertised_codecs = vec![Codec::H264.as_u8()];
     let caps = Capabilities {
-        codecs: vec![Codec::H264.as_u8()],
+        codecs: advertised_codecs,
         max_width: 3840,
         max_height: 2160,
     };
@@ -768,6 +775,7 @@ async fn run_controller_task(
     let mut frame_dims: (u16, u16) = (0, 0);
     let mut applied_tier = QualityTier::Hd;
     let mut active_color_mode = ColorMode::Yuv420;
+    let mut negotiated_base_codec = Codec::H264;
     let mut active_codec = Codec::H264;
     let mut active_target_fps: u16 = 0;
     let mut recorded_recent = false;
@@ -840,6 +848,7 @@ async fn run_controller_task(
                     active_display_id = welcome.display.display_id;
                     applied_tier = QualityTier::Hd;
                     active_color_mode = ColorMode::Yuv420;
+                    negotiated_base_codec = welcome.codec;
                     active_codec = welcome.codec;
                     active_target_fps = 0;
                     current_control_rx = Some(session.subscribe_control());
@@ -1133,7 +1142,7 @@ async fn run_controller_task(
                 }
                 Some(ControlMessage::ColorModeApplied { mode, reason }) => {
                     active_color_mode = mode;
-                    active_codec = codec_for_color_mode(mode);
+                    active_codec = codec_for_color_mode(mode, negotiated_base_codec);
                     ctx.state.update(|s| {
                         s.session.color_mode = mode.as_str().to_owned();
                         if !reason.is_empty() {

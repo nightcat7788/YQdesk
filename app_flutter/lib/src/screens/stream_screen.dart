@@ -16,8 +16,10 @@ import '../widgets/file_transfer_drawer.dart';
 import '../widgets/gamepad_overlay.dart';
 import '../widgets/keymap_overlay.dart';
 import '../widgets/macro_recorder_dialog.dart';
+import '../widgets/mobile_snug_workspace.dart';
 import '../widgets/port_forward_drawer.dart';
 import '../widgets/stream_hud.dart';
+import '../widgets/stream_viewport_controls.dart';
 import '../widgets/terminal_panel.dart';
 import '../widgets/touch_trackpad_layer.dart';
 import '../widgets/virtual_keybar.dart';
@@ -72,6 +74,10 @@ class _StreamScreenState extends State<StreamScreen>
   Timer? _toastTimer;
   int? _textureId;
   bool _isFullscreen = false;
+  bool _isBorderless = false;
+  double _viewportScale = 1.0;
+  Offset _viewportPan = Offset.zero;
+  YqDropTarget _dropTarget = YqDropTarget.clipboard;
   bool _isFileDrawerOpen = false;
   bool _isTerminalDrawerOpen = false;
   bool _isKeybarOpen = false;
@@ -295,12 +301,23 @@ class _StreamScreenState extends State<StreamScreen>
       _showToast('远端设备暂不支持文件传输', isWarning: true);
       return;
     }
-    final res = widget.bridge.fileSend(paths, mountClipboard: true);
+    final mountClipboard = _dropTarget == YqDropTarget.clipboard;
+    final res = widget.bridge.fileSend(paths, mountClipboard: mountClipboard);
     if (res.ok) {
+      if (_dropTarget == YqDropTarget.queue && !session.headlessFiles) {
+        _setWorkbenchDrawer(_WorkbenchDrawer.files);
+      }
+      final msg = switch (_dropTarget) {
+        YqDropTarget.clipboard =>
+          '已添加 ${paths.length} 个文件到发送队列，完成后可在远端直接 Ctrl+V 粘贴',
+        YqDropTarget.downloads => '已添加 ${paths.length} 个文件直传远端下载目录',
+        YqDropTarget.queue => '已添加 ${paths.length} 个文件到文件传输队列',
+      };
       _showToast(
-        '已添加 ${paths.length} 个文件到发送队列，完成后可在远端直接 Ctrl+V 粘贴',
+        msg,
         isWarning: false,
-        offerOpenFiles: !session.headlessFiles,
+        offerOpenFiles:
+            !session.headlessFiles && _dropTarget != YqDropTarget.queue,
       );
     } else {
       _showToast(
@@ -355,6 +372,9 @@ class _StreamScreenState extends State<StreamScreen>
     if (_isFullscreen) {
       unawaited(widget.bridge.videoTexture.setFullscreen(false));
     }
+    if (_isBorderless) {
+      unawaited(widget.bridge.videoTexture.setBorderless(false));
+    }
     unawaited(widget.bridge.videoTexture.disposeTexture());
     _errorRetryCodeController.dispose();
     _errorRetryFocusNode.dispose();
@@ -365,7 +385,99 @@ class _StreamScreenState extends State<StreamScreen>
   Future<void> _toggleFullscreen() async {
     final next = await widget.bridge.videoTexture.setFullscreen(!_isFullscreen);
     if (!mounted) return;
-    setState(() => _isFullscreen = next);
+    setState(() {
+      _isFullscreen = next;
+      if (next) _isBorderless = false;
+    });
+  }
+
+  Future<void> _toggleBorderless() async {
+    final next = await widget.bridge.videoTexture.setBorderless(!_isBorderless);
+    if (!mounted) return;
+    setState(() {
+      _isBorderless = next;
+      if (next) _isFullscreen = false;
+    });
+  }
+
+  void _setViewportScale(double scale) {
+    final clamped = scale.clamp(1.0, 3.0).toDouble();
+    setState(() {
+      _viewportScale = clamped;
+      if (clamped <= 1.001) {
+        _viewportPan = Offset.zero;
+      }
+    });
+  }
+
+  void _stepViewportScale(int direction) {
+    var idx = kYqViewportZoomPresets.indexWhere(
+      (v) => (v - _viewportScale).abs() < 0.05,
+    );
+    if (idx < 0) idx = 0;
+    final nextIdx = (idx + direction).clamp(
+      0,
+      kYqViewportZoomPresets.length - 1,
+    );
+    _setViewportScale(kYqViewportZoomPresets[nextIdx]);
+  }
+
+  void _cycleMobileViewportZoom() {
+    const mobileSteps = <double>[1.0, 1.5, 2.0];
+    final idx = mobileSteps.indexWhere((v) => (v - _viewportScale).abs() < 0.05);
+    final next = mobileSteps[(idx + 1) % mobileSteps.length];
+    _setViewportScale(next);
+  }
+
+  void _panViewport(Offset delta) {
+    if (_viewportScale <= 1.001) return;
+    final canvasSize = MediaQuery.sizeOf(context);
+    final baseRect = _computeVideoRect(canvasSize, widget.bridge.state.session);
+    setState(() {
+      _viewportPan = clampViewportPan(
+        _viewportPan + delta,
+        baseRect,
+        _viewportScale,
+      );
+    });
+  }
+
+  void _cycleSnugDisplay(YqSessionState session, int step) {
+    final displays = session.displays;
+    if (displays.length <= 1) return;
+    final cur = displays.indexWhere((d) => d.active);
+    final nextIdx = ((cur >= 0 ? cur : 0) + step) % displays.length;
+    final resolved = nextIdx < 0 ? nextIdx + displays.length : nextIdx;
+    widget.bridge.selectDisplay(displays[resolved].rawId);
+  }
+
+  void _toggleSnugStreamMode(YqSessionState session) {
+    final next = session.qualityTier == YqQualityTier.smooth
+        ? YqQualityTier.original
+        : YqQualityTier.smooth;
+    final res = widget.bridge.setQualityTier(next);
+    if (!res.ok && res.message.isNotEmpty) {
+      _showToast(res.message, isWarning: true);
+    } else {
+      _showToast(
+        next == YqQualityTier.smooth ? '已切换至省流模式（低流量）' : '已切换至满血模式（高清画质）',
+      );
+    }
+  }
+
+  void _sendSnugRightClick(YqSessionState session) {
+    if (session.readOnly || session.phase != YqSessionPhase.connected) return;
+    final canvasSize = MediaQuery.sizeOf(context);
+    final baseRect = _computeVideoRect(canvasSize, session);
+    final rect = computeZoomedVideoRect(baseRect, _viewportScale, _viewportPan);
+    final nx = rect.width > 0
+        ? ((_lastPointerLocalPos.dx - rect.left) / rect.width).clamp(0.0, 1.0)
+        : 0.5;
+    final ny = rect.height > 0
+        ? ((_lastPointerLocalPos.dy - rect.top) / rect.height).clamp(0.0, 1.0)
+        : 0.5;
+    widget.bridge.sendMouseButton(2, true, nx, ny);
+    widget.bridge.sendMouseButton(2, false, nx, ny);
   }
 
   Future<void> _confirmDisconnect() async {
@@ -1306,6 +1418,46 @@ class _StreamScreenState extends State<StreamScreen>
             _buildErrorOverlay(session),
           if (session.clipboardSync.isVisible)
             _buildClipboardSyncCapsule(session),
+          if (isNarrow &&
+              session.phase == YqSessionPhase.connected &&
+              !_isKeybarOpen &&
+              !_isGamepadOpen &&
+              !_isFileDrawerOpen &&
+              !_isTerminalDrawerOpen &&
+              !_isPortForwardDrawerOpen) ...[
+            if (!session.clipboardSync.isVisible)
+              YqMobileSnugTopCapsule(
+                session: session,
+                onCycleDisplay: (step) => _cycleSnugDisplay(session, step),
+                onToggleStreamMode: () => _toggleSnugStreamMode(session),
+              ),
+            YqMobileSnugThumbDock(
+              session: session,
+              viewportScale: _viewportScale,
+              onToggleTouchMode: () => widget.bridge.setTouchMode(
+                session.touchMode == YqTouchMode.pointer
+                    ? YqTouchMode.direct
+                    : YqTouchMode.pointer,
+              ),
+              onCycleZoom: _cycleMobileViewportZoom,
+              onOpenSoftKeyboard: _openSoftKeyboard,
+              onToggleVirtualKeybar: _toggleVirtualKeybar,
+              onRightClick: () => _sendSnugRightClick(session),
+            ),
+          ],
+          if (_viewportScale > 1.001 &&
+              session.phase == YqSessionPhase.connected &&
+              !_isFileDrawerOpen &&
+              !_isTerminalDrawerOpen &&
+              !_isPortForwardDrawerOpen)
+            YqViewportZoomBar(
+              scale: _viewportScale,
+              onZoomOut: () => _stepViewportScale(-1),
+              onZoomReset: () => _setViewportScale(1.0),
+              onZoomIn: () => _stepViewportScale(1),
+              onPanStep: _panViewport,
+            ),
+          if (_toastMessage != null) _buildToastBanner(),
           if (session.phase == YqSessionPhase.connected ||
               session.phase == YqSessionPhase.reconnecting)
             IgnorePointer(
@@ -1315,6 +1467,9 @@ class _StreamScreenState extends State<StreamScreen>
                 key: const Key('stream_hud'),
                 session: session,
                 isFullscreen: _isFullscreen,
+                isBorderless: _isBorderless,
+                viewportScale: _viewportScale,
+                dropTarget: _dropTarget,
                 isFileDrawerOpen: _isFileDrawerOpen,
                 isTerminalDrawerOpen: _isTerminalDrawerOpen,
                 isKeybarOpen: _isKeybarOpen,
@@ -1393,18 +1548,16 @@ class _StreamScreenState extends State<StreamScreen>
                 onSendShortcut: widget.bridge.sendShortcut,
                 onSendText: widget.bridge.sendText,
                 onToggleFullscreen: _toggleFullscreen,
+                onToggleBorderless: _toggleBorderless,
+                onSelectViewportScale: _setViewportScale,
+                onSelectDropTarget: (target) {
+                  setState(() => _dropTarget = target);
+                  _showToast('拖入落点已切换为：${target.description}');
+                },
                 onRequestDisconnect: _confirmDisconnect,
                 onTextInputFocusChanged: _handleTextInputFocusChanged,
               ),
             ),
-          if (isNarrow &&
-              session.phase == YqSessionPhase.connected &&
-              !_isKeybarOpen &&
-              !_isGamepadOpen &&
-              !_isFileDrawerOpen &&
-              !_isTerminalDrawerOpen &&
-              !_isPortForwardDrawerOpen)
-            _buildNarrowTouchPill(session),
           if (_isKeybarOpen &&
               !session.readOnly &&
               session.phase == YqSessionPhase.connected)
@@ -1451,7 +1604,6 @@ class _StreamScreenState extends State<StreamScreen>
                 },
               ),
             ),
-          if (_toastMessage != null) _buildToastBanner(),
         ],
       ),
     );
@@ -1592,173 +1744,12 @@ class _StreamScreenState extends State<StreamScreen>
     );
   }
 
-  Widget _buildNarrowTouchPill(YqSessionState session) {
-    final isPointer = session.touchMode == YqTouchMode.pointer;
-    return SafeArea(
-      top: false,
-      child: Align(
-        alignment: Alignment.bottomLeft,
-        child: Padding(
-          padding: const EdgeInsets.only(left: 12, bottom: 12),
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(999),
-              boxShadow: const [
-                BoxShadow(
-                  color: Color(0x66000000),
-                  blurRadius: 16,
-                  offset: Offset(0, 5),
-                ),
-              ],
-            ),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(999),
-              child: BackdropFilter(
-                filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
-                child: Material(
-                  key: const Key('narrow_touch_controls_pill'),
-                  color: const Color(0xD917181B),
-                  borderRadius: BorderRadius.circular(999),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 4,
-                    ),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(999),
-                      border: Border.all(
-                        color: const Color(0xFF2A2C32),
-                        width: 1.0,
-                      ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        InkWell(
-                          key: const Key('narrow_touch_mode_btn'),
-                          borderRadius: BorderRadius.circular(999),
-                          onTap: () => widget.bridge.setTouchMode(
-                            isPointer
-                                ? YqTouchMode.direct
-                                : YqTouchMode.pointer,
-                          ),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 4,
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  isPointer
-                                      ? Icons.mouse_rounded
-                                      : Icons.touch_app_rounded,
-                                  size: 14,
-                                  color: const Color(0xFF34D399),
-                                ),
-                                const SizedBox(width: 4),
-                                Text(
-                                  isPointer ? '指针' : '直点',
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 11.5,
-                                    fontWeight: FontWeight.w700,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                        if (!session.readOnly) ...[
-                          Container(
-                            width: 1,
-                            height: 14,
-                            color: const Color(0x33FFFFFF),
-                          ),
-                          InkWell(
-                            key: const Key('narrow_ime_btn'),
-                            borderRadius: BorderRadius.circular(999),
-                            onTap: _openSoftKeyboard,
-                            child: const Padding(
-                              padding: EdgeInsets.symmetric(
-                                horizontal: 8,
-                                vertical: 4,
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    Icons.translate_rounded,
-                                    size: 13,
-                                    color: Color(0xFFFDE68A),
-                                  ),
-                                  SizedBox(width: 4),
-                                  Text(
-                                    '输入法',
-                                    style: TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 11.5,
-                                      fontWeight: FontWeight.w700,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                          Container(
-                            width: 1,
-                            height: 14,
-                            color: const Color(0x33FFFFFF),
-                          ),
-                          InkWell(
-                            key: const Key('narrow_keybar_btn'),
-                            borderRadius: BorderRadius.circular(999),
-                            onTap: _toggleVirtualKeybar,
-                            child: const Padding(
-                              padding: EdgeInsets.symmetric(
-                                horizontal: 8,
-                                vertical: 4,
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    Icons.keyboard_alt_outlined,
-                                    size: 14,
-                                    color: Color(0xFFFDBA74),
-                                  ),
-                                  SizedBox(width: 4),
-                                  Text(
-                                    '按键',
-                                    style: TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 11.5,
-                                      fontWeight: FontWeight.w700,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
   Widget _buildToastBanner() {
+    final bottomInset = MediaQuery.sizeOf(context).width < 600.0 ? 64.0 : 24.0;
     return Align(
       alignment: Alignment.bottomCenter,
       child: Padding(
-        padding: const EdgeInsets.only(bottom: 24, left: 16, right: 16),
+        padding: EdgeInsets.only(bottom: bottomInset, left: 16, right: 16),
         child: Material(
           key: const Key('stream_toast_banner'),
           color: _toastIsWarning
@@ -2376,10 +2367,21 @@ class _StreamScreenState extends State<StreamScreen>
     return LayoutBuilder(
       builder: (context, constraints) {
         final canvasSize = Size(constraints.maxWidth, constraints.maxHeight);
-        final videoRect = _computeVideoRect(canvasSize, session);
+        final baseRect = _computeVideoRect(canvasSize, session);
+        final videoRect = computeZoomedVideoRect(
+          baseRect,
+          _viewportScale,
+          _viewportPan,
+        );
         final aspectRatio = (session.width > 0 && session.height > 0)
             ? session.width / session.height
             : 16 / 9;
+        final surface = _textureId != null && session.width > 0
+            ? Texture(
+                textureId: _textureId!,
+                filterQuality: FilterQuality.medium,
+              )
+            : _buildFallbackSurface(session);
 
         return Focus(
           focusNode: _canvasFocusNode,
@@ -2411,17 +2413,21 @@ class _StreamScreenState extends State<StreamScreen>
             onWheel: widget.bridge.sendWheel,
             onReleaseAll: widget.bridge.releaseAllInput,
             onLocalPointerUpdate: _updateImeGeometry,
-            child: Center(
-              child: AspectRatio(
-                aspectRatio: aspectRatio,
-                child: _textureId != null && session.width > 0
-                    ? Texture(
-                        textureId: _textureId!,
-                        filterQuality: FilterQuality.medium,
-                      )
-                    : _buildFallbackSurface(session),
-              ),
-            ),
+            child: _viewportScale > 1.001
+                ? ClipRect(
+                    child: Stack(
+                      clipBehavior: Clip.hardEdge,
+                      children: [
+                        Positioned.fromRect(rect: videoRect, child: surface),
+                      ],
+                    ),
+                  )
+                : Center(
+                    child: AspectRatio(
+                      aspectRatio: aspectRatio,
+                      child: surface,
+                    ),
+                  ),
           ),
         );
       },

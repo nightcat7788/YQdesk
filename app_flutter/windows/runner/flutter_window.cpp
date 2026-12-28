@@ -64,6 +64,7 @@ bool FlutterWindow::OnCreate() {
   video_texture_bridge_ = std::make_unique<YqVideoTextureBridge>(
       flutter_controller_->engine(), hwnd,
       [this](bool enabled) { return SetFullscreen(enabled); },
+      [this](bool enabled) { return SetBorderless(enabled); },
       [this](bool locked) { return SetCursorLocked(locked); });
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
@@ -135,9 +136,13 @@ bool FlutterWindow::SetFullscreen(bool enabled) {
   }
 
   if (enabled) {
-    saved_style_ = ::GetWindowLong(hwnd, GWL_STYLE);
-    saved_ex_style_ = ::GetWindowLong(hwnd, GWL_EXSTYLE);
-    ::GetWindowRect(hwnd, &saved_rect_);
+    if (!is_borderless_) {
+      saved_style_ = ::GetWindowLong(hwnd, GWL_STYLE);
+      saved_ex_style_ = ::GetWindowLong(hwnd, GWL_EXSTYLE);
+      ::GetWindowRect(hwnd, &saved_rect_);
+    } else {
+      is_borderless_ = false;
+    }
 
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
@@ -170,6 +175,48 @@ bool FlutterWindow::SetFullscreen(bool enabled) {
     CenterCursorInClient();
   }
   return is_fullscreen_;
+}
+
+bool FlutterWindow::SetBorderless(bool enabled) {
+  HWND hwnd = GetHandle();
+  if (hwnd == nullptr) {
+    return is_borderless_;
+  }
+  if (enabled == is_borderless_) {
+    return is_borderless_;
+  }
+  if (enabled) {
+    if (is_fullscreen_) {
+      SetFullscreen(false);
+    }
+    saved_style_ = ::GetWindowLong(hwnd, GWL_STYLE);
+    saved_ex_style_ = ::GetWindowLong(hwnd, GWL_EXSTYLE);
+    ::GetWindowRect(hwnd, &saved_rect_);
+    // Strip the titlebar caption while retaining WS_THICKFRAME so the user
+    // can still drag-resize the borderless stream window cleanly.
+    LONG borderless_style = (saved_style_ & ~WS_CAPTION) | WS_THICKFRAME;
+    ::SetWindowLong(hwnd, GWL_STYLE, borderless_style);
+    ::SetWindowPos(hwnd, nullptr, saved_rect_.left, saved_rect_.top,
+                   saved_rect_.right - saved_rect_.left,
+                   saved_rect_.bottom - saved_rect_.top,
+                   SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    is_borderless_ = true;
+  } else {
+    RECT cur_rect{};
+    ::GetWindowRect(hwnd, &cur_rect);
+    ::SetWindowLong(hwnd, GWL_STYLE, saved_style_);
+    ::SetWindowLong(hwnd, GWL_EXSTYLE, saved_ex_style_);
+    ::SetWindowPos(hwnd, nullptr, cur_rect.left, cur_rect.top,
+                   cur_rect.right - cur_rect.left,
+                   cur_rect.bottom - cur_rect.top,
+                   SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    is_borderless_ = false;
+  }
+  if (cursor_locked_) {
+    UpdateCursorClip();
+    CenterCursorInClient();
+  }
+  return is_borderless_;
 }
 
 bool FlutterWindow::SetCursorLocked(bool locked) {

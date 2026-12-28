@@ -348,6 +348,20 @@ class YqVideoTextureChannel {
     }
   }
 
+  Future<bool> setBorderless(bool enabled) async {
+    try {
+      final result = await _channel.invokeMethod<dynamic>(
+        'setBorderless',
+        enabled,
+      );
+      return result == true;
+    } on MissingPluginException {
+      return enabled;
+    } on PlatformException {
+      return enabled;
+    }
+  }
+
   Future<List<String>> pickFiles() async {
     try {
       final result = await _channel.invokeMethod<dynamic>('pickFiles');

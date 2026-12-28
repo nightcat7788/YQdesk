@@ -208,6 +208,25 @@ pub struct MfDecoder {
     aperture_offset_warned: bool,
 }
 
+/// Probes which hardware/D3D11-aware video decoders are available on `gpu`,
+/// ordered by bandwidth efficiency (`HEVC > AV1 > H.264`). Always keeps
+/// `Codec::H264` as the last fallback when present (or alone if probing fails).
+pub fn list_supported_decoders(gpu: &Gpu) -> Vec<Codec> {
+    init_mf();
+    let mut out = Vec::with_capacity(3);
+    for codec in [Codec::Hevc, Codec::Av1, Codec::H264] {
+        if let Ok(matches) = decoder_candidates(gpu, codec)
+            && !matches.is_empty()
+        {
+            out.push(codec);
+        }
+    }
+    if !out.contains(&Codec::H264) {
+        out.push(Codec::H264);
+    }
+    out
+}
+
 impl MfDecoder {
     /// Activates the first decoder of `codec` usable on the render GPU
     /// (adapter hardware MFT, else inbox D3D11-aware decoder) and configures
