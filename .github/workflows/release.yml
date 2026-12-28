@@ -68,6 +68,10 @@ jobs:
           Copy-Item "target/release/yq_ffi.dll" "$releaseDir/yq_ffi.dll" -Force
           Copy-Item "target/release/yq-service.exe" "$releaseDir/yq-service.exe" -Force
           Copy-Item "target/release/yq-cli.exe" "$releaseDir/yq-cli.exe" -Force
+          if (Test-Path "vendor/gnb-win64") {
+            New-Item -ItemType Directory -Force -Path "$releaseDir/gnb" | Out-Null
+            Copy-Item "vendor/gnb-win64/*" "$releaseDir/gnb/" -Force
+          }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Compress-Archive -Path "$releaseDir/*" -DestinationPath "dist/YQdesk-windows-x64.zip" -Force
       - name: Build Inno Setup installer (if ISCC installed)

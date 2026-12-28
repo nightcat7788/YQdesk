@@ -31,13 +31,15 @@ pub const UDP_PROBE_MTU_LEN: usize = 1380;
 /// Exact on-wire size of a `YQPONG1\0` response (`8B magic + 8B nonce + u16 be`).
 pub const UDP_PONG_LEN: usize = 18;
 
-/// Hard upper bound on a complete 5-item Network Doctor run (`<= 3.5 s`).
-pub const DOCTOR_MAX_DURATION: Duration = Duration::from_millis(3_300);
+/// Hard upper bound on a complete 6-item Network Doctor run (`<= 6.5 s`,
+/// fast links complete in `< 400 ms` while cross-region TLS links avoid
+/// false timeouts).
+pub const DOCTOR_MAX_DURATION: Duration = Duration::from_millis(6_500);
 
-const PROBE_HTTP_TIMEOUT: Duration = Duration::from_millis(2_000);
-const PROBE_RELAY_API_TIMEOUT: Duration = Duration::from_millis(1_400);
-const PROBE_RELAY_TCP_TIMEOUT: Duration = Duration::from_millis(1_300);
-const PROBE_RELAY_UDP_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(550);
+const PROBE_HTTP_TIMEOUT: Duration = Duration::from_millis(4_000);
+const PROBE_RELAY_API_TIMEOUT: Duration = Duration::from_millis(4_000);
+const PROBE_RELAY_TCP_TIMEOUT: Duration = Duration::from_millis(2_000);
+const PROBE_RELAY_UDP_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(850);
 const PROBE_LAN_BEACON_TIMEOUT: Duration = Duration::from_millis(240);
 
 /// Inputs controlling a single [`run_network_doctor`] diagnostic pass.
@@ -616,7 +618,7 @@ async fn probe_relay_pair(cfg: &DoctorConfig) -> (DoctorItem, DoctorItem) {
                     label: tcp_label,
                     status: "error".to_owned(),
                     latency_ms: 0,
-                    detail: "查询 /api/v1/relay 超时（> 1.4s）".to_owned(),
+                    detail: "查询 /api/v1/relay 超时（> 4.0s）".to_owned(),
                 },
                 DoctorItem {
                     id: "relay_udp".to_owned(),

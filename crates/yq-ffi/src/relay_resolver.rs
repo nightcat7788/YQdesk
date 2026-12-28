@@ -20,7 +20,7 @@ use crate::auth_store::{DirectoryHandle, effective_registration_code};
 use crate::state::{current_platform, local_host_name};
 
 /// Maximum time spent querying `GET /api/v1/relay` before falling back to [`RelayOpt::Default`].
-pub const RELAY_RESOLVE_TIMEOUT: Duration = Duration::from_millis(2_200);
+pub const RELAY_RESOLVE_TIMEOUT: Duration = Duration::from_millis(3_800);
 
 /// In-memory TTL for resolved self-hosted relay URLs.
 pub const RELAY_CACHE_TTL: Duration = Duration::from_secs(60);

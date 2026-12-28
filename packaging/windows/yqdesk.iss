@@ -47,6 +47,7 @@ Name: "installservice"; Description: "Install and start unattended background se
 Source: "{#FlutterReleaseDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#RustReleaseDir}\yq-service.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#RustReleaseDir}\yq-cli.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\..\vendor\gnb-win64\*"; DestDir: "{app}\gnb"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]
 Name: "{group}\YQdesk"; Filename: "{app}\yqdesk_flutter.exe"
