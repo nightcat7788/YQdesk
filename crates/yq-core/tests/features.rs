@@ -116,6 +116,10 @@ fn the_product_announces_all_the_bits_we_speak() {
         our_features() & FEATURE_ULTRA_FILE_TRANSFER != 0,
         "ultra file transfer bit must be on"
     );
+    assert!(
+        our_features() & FEATURE_WEBRTC_P2P != 0,
+        "WebRTC P2P signaling bit must be on"
+    );
     assert_eq!(
         our_features(),
         FEATURE_FILE_TRANSFER
@@ -137,7 +141,8 @@ fn the_product_announces_all_the_bits_we_speak() {
             | FEATURE_AUDIO_RED
             | FEATURE_VIRTUAL_CLIPBOARD
             | FEATURE_AGENT_CONTROL
-            | FEATURE_ULTRA_FILE_TRANSFER,
+            | FEATURE_ULTRA_FILE_TRANSFER
+            | FEATURE_WEBRTC_P2P,
         "every announced feature flag must match"
     );
 }
