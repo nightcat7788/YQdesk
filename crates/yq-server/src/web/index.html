@@ -1070,7 +1070,8 @@
         const q = (el('deviceSearchInput').value || '').trim().toLowerCase();
         const filtered = cachedDevices.filter((d) => {
           if (!q) return true;
-          return String(d.name || '').toLowerCase().includes(q) ||
+          return String(d.alias || '').toLowerCase().includes(q) ||
+                 String(d.name || '').toLowerCase().includes(q) ||
                  String(d.short_id || '').toLowerCase().includes(q) ||
                  String(d.hostname || '').toLowerCase().includes(q);
         });
@@ -1086,7 +1087,7 @@
           const titleWrap = document.createElement('div');
           const nameEl = document.createElement('div');
           nameEl.className = 'dev-name';
-          nameEl.textContent = dev.name || dev.hostname || ('设备 ' + dev.short_id);
+          nameEl.textContent = dev.alias || dev.name || dev.hostname || ('设备 ' + dev.short_id);
           const metaEl = document.createElement('div');
           metaEl.className = 'dev-meta mono-tabular';
           metaEl.textContent = 'ID: ' + formatShortId(dev.short_id) + (dev.platform ? ' · ' + dev.platform : '');
@@ -1128,7 +1129,8 @@
       }
 
       async function promptAndConnectDevice(dev, mode) {
-        const code = window.prompt('请输入设备「' + (dev.name || dev.short_id) + '」的连接验证码或访问密码（若被控端为免密询问可留空）：', '');
+        const displayName = dev.alias || dev.name || dev.hostname || dev.short_id;
+        const code = window.prompt('请输入设备「' + displayName + '」的连接验证码或访问密码（若被控端为免密询问可留空）：', '');
         if (code === null) return;
         await startNormalWebSession(dev.short_id, code, mode);
       }
@@ -1530,7 +1532,7 @@
         } else if (kind === KIND_META) {
           try {
             const meta = JSON.parse(utf8Dec.decode(payload));
-            } else if (meta.type === 'welcome' || meta.type === 'resolution') {
+            if (meta.type === 'welcome' || meta.type === 'resolution') {
               if (meta.width > 0 && meta.height > 0) {
                 sess.width = meta.width;
                 sess.height = meta.height;

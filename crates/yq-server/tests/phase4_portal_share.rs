@@ -138,6 +138,38 @@ async fn web_portal_html_routes_serve_webcodecs_spa_with_hardened_headers() {
                 !body.contains(".innerHTML"),
                 "SPA must avoid innerHTML sinks to prevent XSS"
             );
+            let script_start = body.find("<script>").expect("SPA must contain <script>");
+            let script_end = body[script_start..]
+                .find("</script>")
+                .expect("SPA must close </script>");
+            let script = &body[script_start + "<script>".len()..script_start + script_end];
+            assert!(
+                !script.contains("JSON.parse(utf8Dec.decode(payload));\n            } else if"),
+                "SPA script must not contain broken `}} else if` inside try block"
+            );
+            // Parse the embedded SPA JavaScript via Node.js whenever available so
+            // any SyntaxError breaks tests before deployment.
+            if let Ok(mut child) = std::process::Command::new("node")
+                .args([
+                    "-e",
+                    "const fs=require('fs'); new Function(fs.readFileSync(0,'utf8'));",
+                ])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+            {
+                use std::io::Write;
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(script.as_bytes());
+                }
+                let out = child.wait_with_output().expect("wait node syntax check");
+                assert!(
+                    out.status.success(),
+                    "SPA embedded <script> JS SyntaxError: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
         }
 
         server.shutdown().await;
