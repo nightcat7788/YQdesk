@@ -148,9 +148,6 @@ impl Drop for TempBundleGuard {
 /// Returns `true` when `md` (obtained via [`std::fs::symlink_metadata`]) is a
 /// symbolic link or a Windows reparse point (including NTFS directory junctions).
 pub fn is_symlink_or_reparse(md: &fs::Metadata) -> bool {
-    if md.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -159,7 +156,7 @@ pub fn is_symlink_or_reparse(md: &fs::Metadata) -> bool {
             return true;
         }
     }
-    false
+    md.file_type().is_symlink()
 }
 
 /// Returns `true` iff `path` exists, is NOT a symlink or Windows reparse point

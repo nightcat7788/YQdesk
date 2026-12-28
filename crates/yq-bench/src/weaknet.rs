@@ -1211,7 +1211,7 @@ pub fn check_weaknet(
 /// Of the frames received from the settle point to the end, the share that
 /// reached the presenter; `None` when none arrived (nothing to judge).
 fn settled_fraction(settled_received: u64, settled_presented: u64) -> Option<f64> {
-    (settled_received > 0).then(|| settled_presented as f64 / settled_received as f64)
+    (settled_received > 0).then_some(settled_presented as f64 / settled_received as f64)
 }
 
 /// The worst backlog among the samples at or after `settle_ms`; `0.0`

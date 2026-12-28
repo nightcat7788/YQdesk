@@ -1570,7 +1570,7 @@ async fn run_controller_task(
                         .await;
                     }
                     #[cfg(target_os = "android")]
-                    {
+                    if let Some(session) = current_session.as_ref() {
                         crate::android_media::handle_audio_toggle_android(
                             session,
                             enabled,

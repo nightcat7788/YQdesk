@@ -20,8 +20,6 @@ use yq_core::transport::controller::ControllerSession;
 
 #[cfg(target_os = "android")]
 use crate::state::AppState;
-#[cfg(target_os = "android")]
-use crate::video_surface::VideoSurfaceBridge;
 
 #[allow(dead_code)]
 const MAX_VIDEO_QUEUE: usize = 12;
@@ -173,7 +171,7 @@ impl AudioSink for AndroidAudioSink {
 #[cfg(target_os = "android")]
 pub(crate) fn spawn_android_video_pump(
     session: Arc<ControllerSession>,
-    state: AppState,
+    state: Arc<AppState>,
     negotiated_codec: Codec,
 ) -> tokio::task::JoinHandle<()> {
     AndroidMediaBridge::global().clear();
@@ -199,8 +197,6 @@ pub(crate) fn spawn_android_video_pump(
                 continue;
             }
             if hdr.width > 0 && hdr.height > 0 {
-                VideoSurfaceBridge::global()
-                    .record_frame_dims(u32::from(hdr.width), u32::from(hdr.height));
                 state.update(|s| {
                     s.session.width = u32::from(hdr.width);
                     s.session.height = u32::from(hdr.height);
