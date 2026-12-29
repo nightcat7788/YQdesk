@@ -1597,6 +1597,25 @@ async fn send_sender_stats(
         .unwrap();
 }
 
+/// A gap is measured between presentations. A single initial keyframe can be
+/// superseded before decode, leaving no baseline at all. Keep the same frame
+/// count and cadence, sending independent frames until the first presentation.
+async fn present_before_gap(
+    remote: &Arc<yq_core::transport::controlled::ControlledSession>,
+    receiver: &ReceiverHandle,
+    frames: u64,
+) {
+    for seq in 0..frames {
+        let needs_keyframe = receiver.first_frame.borrow().is_none();
+        send(remote, seq, needs_keyframe).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        receiver.first_frame.borrow().is_some(),
+        "no frame was presented before the gap"
+    );
+}
+
 /// 计划 3A Task 7：发送端持续报告 `sent_fps == 0.0` 时，静止画面的间隙不计冻结。
 #[tokio::test]
 async fn an_idle_screen_is_not_a_freeze() {
@@ -1608,10 +1627,7 @@ async fn an_idle_screen_is_not_a_freeze() {
         ReceiverConfig::default(),
     )
     .unwrap();
-    for seq in 0..20u64 {
-        send(&remote, seq, seq == 0).await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    present_before_gap(&remote, &receiver, 20).await;
     for _ in 0..10 {
         send_sender_stats(&remote, 0.0).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1621,6 +1637,8 @@ async fn an_idle_screen_is_not_a_freeze() {
     let snap = receiver.snapshot.borrow().clone();
     receiver.stop();
     let _ = receiver.join().await;
+    assert_eq!(snap.report.last_decoded_seq, 20, "missing recovery frame");
+    assert!(snap.presented >= 2, "the gap needs two presentations");
     assert_eq!(
         snap.freeze.freeze_count, 0,
         "idle screen must not count as freeze: {snap:?}"
@@ -1638,10 +1656,7 @@ async fn a_dead_link_still_counts_freezes() {
         ReceiverConfig::default(),
     )
     .unwrap();
-    for seq in 0..10u64 {
-        send(&remote, seq, seq == 0).await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    present_before_gap(&remote, &receiver, 10).await;
     for _ in 0..3 {
         send_sender_stats(&remote, 0.0).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1653,6 +1668,8 @@ async fn a_dead_link_still_counts_freezes() {
     let snap = receiver.snapshot.borrow().clone();
     receiver.stop();
     let _ = receiver.join().await;
+    assert_eq!(snap.report.last_decoded_seq, 10, "missing recovery frame");
+    assert!(snap.presented >= 2, "the gap needs two presentations");
     assert!(
         snap.freeze.freeze_count >= 1,
         "stale stats must count freeze: {snap:?}"
@@ -1670,10 +1687,7 @@ async fn a_gap_with_frames_sent_is_still_a_freeze() {
         ReceiverConfig::default(),
     )
     .unwrap();
-    for seq in 0..10u64 {
-        send(&remote, seq, seq == 0).await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    present_before_gap(&remote, &receiver, 10).await;
     for _ in 0..8 {
         send_sender_stats(&remote, 60.0).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1683,10 +1697,55 @@ async fn a_gap_with_frames_sent_is_still_a_freeze() {
     let snap = receiver.snapshot.borrow().clone();
     receiver.stop();
     let _ = receiver.join().await;
+    assert_eq!(snap.report.last_decoded_seq, 10, "missing recovery frame");
+    assert!(snap.presented >= 2, "the gap needs two presentations");
     assert!(
         snap.freeze.freeze_count >= 1,
         "active gap must count freeze: {snap:?}"
     );
+}
+
+/// Each lone recovery frame closes a stall. Its 1 fps report must not
+/// make the next stall look like normal frame spacing.
+#[tokio::test]
+async fn a_lone_recovery_frame_does_not_hide_the_next_stall() {
+    let (remote, session) = connected_pair().await;
+    let receiver = run_receiver(
+        session,
+        decoder(),
+        FakePresenter::default(),
+        ReceiverConfig::default(),
+    )
+    .unwrap();
+    let mut snapshots = receiver.snapshot.clone();
+    for seq in 0..=2 {
+        if seq > 0 {
+            // Age the previous frame out of the one-second FPS window
+            // while the sender continues to report an active stream.
+            for _ in 0..10 {
+                send_sender_stats(&remote, 60.0).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        send(&remote, seq, true).await;
+        let snap = tokio::time::timeout(
+            Duration::from_secs(10),
+            snapshots.wait_for(|s| {
+                s.presented == seq + 1 && s.fps == 1.0 && s.freeze.freeze_count >= seq
+            }),
+        )
+        .await
+        .expect("the isolated frame and its completed stall must reach the same report")
+        .unwrap();
+        assert_eq!(snap.freeze.freeze_count, seq, "{snap:?}");
+        assert!(snap.freeze.frozen_ms >= seq * 1_000, "{snap:?}");
+        assert_eq!(
+            snap.freeze.longest_freeze_ms,
+            snap.longest_gap_ns / 1_000_000
+        );
+    }
+    receiver.stop();
+    let _ = receiver.join().await;
 }
 
 #[tokio::test]

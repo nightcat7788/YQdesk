@@ -13,6 +13,30 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     CreateAndAttachConsole();
   }
 
+  // Single-instance guard: if YQdesk is already running (including hidden in
+  // the system tray), wake and foreground the existing window instead of
+  // spawning a duplicate GUI process.
+  HANDLE single_instance_mutex =
+      ::CreateMutexW(nullptr, FALSE, L"Local\\YQdeskFlutterSingleInstance");
+  const DWORD mutex_err = ::GetLastError();
+  const bool already_running =
+      (single_instance_mutex != nullptr && mutex_err == ERROR_ALREADY_EXISTS) ||
+      (single_instance_mutex == nullptr && mutex_err == ERROR_ACCESS_DENIED);
+  if (already_running) {
+    HWND existing = ::FindWindowW(L"FLUTTER_RUNNER_WIN32_WINDOW", L"YQdesk");
+    if (existing != nullptr) {
+      ::AllowSetForegroundWindow(ASFW_ANY);
+      const UINT wake_msg = ::RegisterWindowMessageW(L"YQdeskShowMainWindow");
+      if (wake_msg != 0) {
+        ::PostMessageW(existing, wake_msg, 0, 0);
+      }
+    }
+    if (single_instance_mutex != nullptr) {
+      ::CloseHandle(single_instance_mutex);
+    }
+    return EXIT_SUCCESS;
+  }
+
   // Initialize COM, so that it is available for use in the library and/or
   // plugins.
   ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -39,5 +63,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   }
 
   ::CoUninitialize();
+  if (single_instance_mutex != nullptr) {
+    ::CloseHandle(single_instance_mutex);
+  }
   return EXIT_SUCCESS;
 }

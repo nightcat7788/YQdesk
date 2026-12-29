@@ -42,13 +42,13 @@ use yq_core::protocol::DisplayEntry;
 #[cfg(windows)]
 use yq_core::transport::controlled::ControlledSession;
 #[cfg(windows)]
-use yq_platform_windows::capture_dxgi::DxgiCapture;
-#[cfg(windows)]
 use yq_platform_windows::gpu::{Gpu, pick_render_gpu};
 #[cfg(windows)]
 use yq_platform_windows::input::{DisplayMap, DisplayRect, virtual_desktop_bounds};
 #[cfg(windows)]
-use yq_platform_windows::media::{controlled_encoder_for, enumerate_displays};
+use yq_platform_windows::media::{
+    controlled_capture_for, controlled_encoder_for, enumerate_displays,
+};
 #[cfg(windows)]
 use yq_platform_windows::vdd_installer::{
     VddPackageSpec, current_arch_vdd_package, download_and_extract_vdd_driver_blocking,
@@ -836,7 +836,8 @@ pub(crate) async fn rebuild_sender_pipeline(
     }
     let rebuilt = tokio::task::spawn_blocking(move || {
         let gpu = pick_render_gpu()?;
-        let capture = Box::new(DxgiCapture::new(&gpu, display_id)?);
+        let capture =
+            controlled_capture_for(&gpu, display_id, (u32::from(width), u32::from(height)))?;
         let encoder =
             controlled_encoder_for(&gpu, codec, width, height, bitrate_kbps, 600, max_fps)?;
         Ok::<_, PlatformError>((capture, encoder))

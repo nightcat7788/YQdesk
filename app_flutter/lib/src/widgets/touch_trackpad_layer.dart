@@ -27,6 +27,7 @@ class YqTouchTrackpadLayer extends StatefulWidget {
     required this.onWheel,
     required this.onReleaseAll,
     this.onLocalPointerUpdate,
+    this.onLocalPointerDown,
     required this.child,
   });
 
@@ -46,6 +47,7 @@ class YqTouchTrackpadLayer extends StatefulWidget {
   final void Function(int dx120, int dy120, double nx, double ny) onWheel;
   final VoidCallback onReleaseAll;
   final ValueChanged<Offset>? onLocalPointerUpdate;
+  final ValueChanged<Offset>? onLocalPointerDown;
   final Widget child;
 
   /// Maps the 14 protocol `CursorShape` wire names to zero-latency local
@@ -325,6 +327,7 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
 
   void _handleMouseDown(PointerDownEvent event) {
     widget.onLocalPointerUpdate?.call(event.localPosition);
+    widget.onLocalPointerDown?.call(event.localPosition);
     _updatePointerInsideVideoRect(event.localPosition);
     widget.onRequestCanvasFocus();
     if (!_canSendInput) return;
@@ -394,6 +397,8 @@ class _YqTouchTrackpadLayerState extends State<YqTouchTrackpadLayer> {
   // ---- Dual-mode Touch handlers ----
 
   void _handleTouchDown(PointerDownEvent event) {
+    widget.onLocalPointerUpdate?.call(event.localPosition);
+    widget.onLocalPointerDown?.call(event.localPosition);
     widget.onRequestCanvasFocus();
     final now = DateTime.now();
     _touches[event.pointer] = _TouchPoint(

@@ -696,6 +696,65 @@ async fn bidirectional_pause_survives_past_inbound_read_timeout_and_resumes() {
 }
 
 #[tokio::test]
+async fn tree_and_ultra_workers_reenter_the_file_guard_after_planning() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    fn record_entries(engine: &FileEngine) -> Arc<AtomicUsize> {
+        let count = Arc::new(AtomicUsize::new(0));
+        let entries = Arc::clone(&count);
+        engine.set_io_guard(Arc::new(move || {
+            entries.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(()))
+        }));
+        count
+    }
+
+    let (controlled, controller) = ultra_pair().await;
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("dataset");
+    let dest = tmp.path().join("dest");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("small.txt"), b"small").unwrap();
+    let bytes = synthetic_bytes(1024 * 1024 + 1, 7);
+    std::fs::write(root.join("large.bin"), &bytes).unwrap();
+    let (sender, _, _, _send_pumps) = attach_controller(&controller, tmp.path().to_owned());
+    let (receiver, _, _, _recv_pumps) = attach_controlled(&controlled, dest.clone());
+    let sends = record_entries(&sender);
+    let receives = record_entries(&receiver);
+
+    let tree = sender.offer_directory(root.clone()).await.unwrap();
+    wait_snapshot(&sender, 5, "guarded tree sync", |v| {
+        v.id == tree && v.state == TransferState::Done
+    })
+    .await;
+    assert_eq!(
+        std::fs::read(dest.join("dataset/large.bin")).unwrap(),
+        bytes
+    );
+    assert_eq!(
+        std::fs::read(dest.join("dataset/small.txt")).unwrap(),
+        b"small"
+    );
+    assert!(!dest.join("dataset").join(TREE_STATE_FILE).exists());
+    // Sender scans and opens both sizes. Receiver accepts, reconciles,
+    // writes the small file, opens and publishes the large file, then cleans up.
+    assert!(sends.swap(0, Ordering::SeqCst) >= 3);
+    assert!(receives.swap(0, Ordering::SeqCst) >= 6);
+
+    sender.set_ultra_fast_threshold_for_test(1);
+    let single = sender.offer(root.join("large.bin")).await.unwrap();
+    wait_snapshot(&sender, 5, "guarded ultra transfer", |v| {
+        v.id == single && v.state == TransferState::Done
+    })
+    .await;
+    assert_eq!(std::fs::read(dest.join("large.bin")).unwrap(), bytes);
+    assert!(sends.load(Ordering::SeqCst) >= 2, "plan and reopen");
+    assert!(
+        receives.load(Ordering::SeqCst) >= 3,
+        "accept, verify and publish"
+    );
+}
+
+#[tokio::test]
 async fn tree_sync_rejects_unsafe_root_and_cleans_up_on_cancel() {
     let recv_dir = tempdir().unwrap();
     let (controlled, controller) = ultra_pair().await;

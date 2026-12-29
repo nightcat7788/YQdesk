@@ -1,5 +1,9 @@
 # YQdesk (v0.3.0)
 
+> **0.5 开发中**　[开发计划与验收标准](docs/YQDESK_0.5_PLAN.zh-CN.md) · [项目审查与 OpenRemote 对照](docs/review-0.5/README.md)
+>
+> 本轮主线是 GNB 打通后的内网连接。[第四阶段验证](docs/review-0.5/phase4.zh-CN.md)记录本地回归、Windows 安装包和待实测项。[双机验收](docs/review-0.5/gnb-pair.zh-CN.md)与[管理员验收](docs/review-0.5/phase4-lab.zh-CN.md)分别收集跨网和系统重启证据。下方发布版本与试点包按各自版本说明使用。
+
 **YQdesk** 是一款基于 **Rust 核心 + `iroh` (QUIC) P2P 直连/自建中继 + GPU 零拷贝硬件编解码 + Flutter 钛金暖碳 Bento 五端界面 + AI Agent CLI** 的高性能、可私有化部署远程桌面与远程运维套件。
 
 [![Release v0.3.0](https://img.shields.io/github/v/release/nightcat7788/YQdesk)](https://github.com/nightcat7788/YQdesk/releases/tag/v0.3.0)
@@ -9,6 +13,8 @@
 ---
 
 ## 下载与在线入口
+
+- **Windows 当前工作版**：[首次使用与团队部署](docs/QUICK_START.zh-CN.md)。新配置默认仅主动连接，首次启动可选内置目录、团队目录或不使用目录。既有安装升级后请复核访问权限。下方历史发布包不包含本次工作版更改。
 
 - **GitHub Releases (`v0.3.0`)**：[下载 Windows 安装包 / 便携版 / Android ARM64 APK / Linux 服务端](https://github.com/nightcat7788/YQdesk/releases/tag/v0.3.0)
   - `YQdesk-Setup-0.3.0-x64.exe`：Windows x64 Inno Setup 安装包（支持安装/平滑升级无人值守 `YQdeskService`）
@@ -63,7 +69,8 @@
 ### 1. 编译 Windows 客户端与配套 Rust 组件
 ```powershell
 # 1) 编译 Rust FFI、无人值守服务与 CLI
-cargo build --release -p yq-ffi -p yq-service -p yq-cli
+cargo fetch --locked --target x86_64-pc-windows-msvc
+cargo build --locked --release -p yq-ffi -p yq-service -p yq-cli
 
 # 2) Flutter 分析与全量单元测试
 Set-Location app_flutter
@@ -73,14 +80,27 @@ flutter test
 
 # 3) 构建 Windows Release 客户端并部署配套二进制
 flutter build windows --release
+$previousRoot = $env:YQDESK_PROGRAM_DATA
+try {
+  $env:YQDESK_PROGRAM_DATA = Join-Path $env:TEMP ("yqdesk-startup-" + [guid]::NewGuid())
+  flutter test --no-pub test/windows_startup_smoke.dart
+} finally {
+  $env:YQDESK_PROGRAM_DATA = $previousRoot
+}
 Copy-Item ..\target\release\yq_ffi.dll, ..\target\release\yq-service.exe, ..\target\release\yq-cli.exe build\windows\x64\runner\Release\ -Force
 .\build\windows\x64\runner\Release\yqdesk_flutter.exe
 ```
 
-### 2. 编译 Windows Inno Setup 安装包
+### 2. 生成 Windows 便携包、安装程序与校验清单
+
+部署前参阅[团队试点验收清单](docs/WINDOWS_PILOT.md)。标准开发包包含操作指南、第三方组件清单、Visual C++ x64 运行库和 GNB 组件。干净构建环境请先按[组件说明](docs/review-0.5/phase2.zh-CN.md)准备受控物料。脚本默认从 Visual Studio 的 Redist 目录提取运行库，可用 `-CrtDir` 指定对应的 x64 CRT 目录。
+
 ```powershell
-# 需本机已安装 Inno Setup 6（或由 .github/workflows/release.yml 打 v* 标签自动编出）
-& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=0.3.0 packaging\windows\yqdesk.iss
+# 在仓库根目录运行，需先完成上面的 Rust 与 Flutter 构建，并安装 PowerShell 7 和 Inno Setup 6。
+# 每次选用新的输出目录，避免覆盖旧版本。
+pwsh -NoProfile -File packaging/windows/prepare-gnb.ps1 -VerifyOnly
+pwsh -NoProfile -File packaging/windows/package.ps1 -OutputDir dist/windows-preview
+pwsh -NoProfile -File packaging/windows/test-package.ps1 -OutputDir dist/windows-preview
 ```
 
 ### 3. 编译与部署自托管服务端（`yq-server`）

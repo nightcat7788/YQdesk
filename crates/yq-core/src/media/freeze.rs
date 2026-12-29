@@ -39,6 +39,7 @@ pub struct FreezeMeter {
     floor_ns: u64,
     live: bool,
     last_present_ns: Option<u64>,
+    cadence_observed: bool,
     freeze_count: u64,
     frozen_ns: u64,
     longest_freeze_ns: u64,
@@ -64,6 +65,7 @@ impl FreezeMeter {
             floor_ns,
             live: false,
             last_present_ns: None,
+            cadence_observed: false,
             freeze_count: 0,
             frozen_ns: 0,
             longest_freeze_ns: 0,
@@ -84,6 +86,7 @@ impl FreezeMeter {
         self.live = live;
         if !live {
             self.last_present_ns = None;
+            self.cadence_observed = false;
         }
     }
 
@@ -105,10 +108,35 @@ impl FreezeMeter {
         self.last_present_ns = Some(presentation_ns);
         self.longest_gap_ns = self.longest_gap_ns.max(gap_ns);
         if gap_ns > self.threshold_ns {
+            // This frame ends a freeze and starts a new baseline. Even a
+            // sample from earlier in this report predates the interruption.
+            self.cadence_observed = false;
             self.freeze_count += 1;
             self.frozen_ns += gap_ns;
             self.longest_freeze_ns = self.longest_freeze_ns.max(gap_ns);
+        } else if gap_ns > 0 {
+            self.cadence_observed = true;
         }
+    }
+
+    /// Sample the trailing rate only after a normal presentation interval.
+    /// During a stall older frames expire from the FPS window. A lone recovery
+    /// frame can therefore report 1 fps even on an active 60 fps stream.
+    pub(super) fn take_at_rate(&mut self, fps: f32, sent_fps: Option<f32>) -> FreezeReport {
+        if fps > 0.0 {
+            let interval = Duration::from_nanos((1e9 / f64::from(fps)) as u64);
+            // A genuinely slower stream may have no on-time intervals at
+            // its old rate. Require agreement between both one-second counts
+            // and a gap consistent with that rate before accepting a step down.
+            let confirmed_slow_rate = self.freeze_count > 0
+                && fps > 1.0
+                && sent_fps == Some(fps)
+                && self.longest_freeze_ns <= threshold_ns(self.floor_ns, interval);
+            if self.cadence_observed || confirmed_slow_rate {
+                self.set_interval(interval);
+            }
+        }
+        self.take()
     }
 
     /// Reads the statistics for this reporting interval and resets them;
@@ -121,6 +149,7 @@ impl FreezeMeter {
             longest_freeze_ms: self.longest_freeze_ns / 1_000_000,
         };
         self.freeze_count = 0;
+        self.cadence_observed = false;
         self.frozen_ns = 0;
         self.longest_freeze_ns = 0;
         report
@@ -274,6 +303,97 @@ mod tests {
         }
         meter.feed(now + 100_000_000); // 100 ms gap: below the new threshold
         assert_eq!(meter.take(), FreezeReport::default());
+    }
+
+    #[test]
+    fn an_open_gap_cannot_lower_its_own_reference_rate() {
+        let mut meter = FreezeMeter::new(Duration::from_nanos(RATE_60_NS));
+        meter.set_live(true);
+        let last = feed_steady_60(&mut meter, 0, 60);
+        assert_eq!(meter.take_at_rate(60.0, None), FreezeReport::default());
+        for rate in [54.0, 48.0, 30.0, 12.0, 3.0, 1.0] {
+            assert_eq!(meter.take_at_rate(rate, None), FreezeReport::default());
+        }
+        meter.feed(last + 917_000_000);
+        let report = meter.take_at_rate(1.0, None);
+        assert_eq!(report.freeze_count, 1);
+        assert_eq!(report.frozen_ms, 917);
+        assert_eq!(report.longest_freeze_ms, 917);
+    }
+
+    #[test]
+    fn isolated_recovery_frames_do_not_hide_following_stalls() {
+        let mut meter = FreezeMeter::new(Duration::from_nanos(RATE_60_NS));
+        meter.set_live(true);
+        let mut now = feed_steady_60(&mut meter, 0, 60);
+        assert_eq!(meter.take_at_rate(60.0, None), FreezeReport::default());
+
+        // Each stall ends with a single frame. The rolling count can include
+        // only that frame or a few older ones as the window slides.
+        for (gap_ms, fps) in [(1_200, 1.0), (350, 2.0), (250, 3.0)] {
+            now += gap_ms * 1_000_000;
+            meter.feed(now);
+            assert_eq!(
+                meter.take_at_rate(fps, None),
+                FreezeReport {
+                    freeze_count: 1,
+                    frozen_ms: gap_ms,
+                    longest_freeze_ms: gap_ms,
+                }
+            );
+            assert_eq!(meter.take_at_rate(fps, None), FreezeReport::default());
+        }
+        assert_eq!(meter.longest_gap_ns(), 1_200_000_000);
+    }
+
+    #[test]
+    fn a_stall_invalidates_earlier_cadence_samples_in_the_same_report() {
+        let mut meter = FreezeMeter::new(Duration::from_nanos(RATE_60_NS));
+        meter.set_live(true);
+        let last = feed_steady_60(&mut meter, 0, 60);
+        meter.feed(last + 1_100_000_000);
+        assert_eq!(meter.take_at_rate(1.0, None).freeze_count, 1);
+        meter.feed(last + 1_300_000_000);
+        assert_eq!(meter.take_at_rate(2.0, None).frozen_ms, 200);
+    }
+
+    #[test]
+    fn normal_spacing_after_a_stall_allows_rate_changes_again() {
+        let mut meter = FreezeMeter::new(Duration::from_nanos(RATE_60_NS));
+        meter.set_live(true);
+        meter.feed(0);
+        meter.feed(1_200_000_000);
+        assert_eq!(meter.take_at_rate(1.0, None).freeze_count, 1);
+        for i in 1..=20 {
+            meter.feed(1_200_000_000 + i * RATE_20_NS);
+        }
+        assert_eq!(meter.take_at_rate(20.0, None), FreezeReport::default());
+        // Three 20 fps intervals are allowed. One nanosecond more freezes.
+        meter.feed(2_350_000_000);
+        assert_eq!(meter.take(), FreezeReport::default());
+        meter.feed(2_500_000_001);
+        assert_eq!(meter.take().freeze_count, 1);
+    }
+
+    #[test]
+    fn matching_slow_sender_and_receiver_can_establish_a_new_cadence() {
+        let mut meter = FreezeMeter::new(Duration::from_nanos(RATE_60_NS));
+        meter.set_live(true);
+        let last = feed_steady_60(&mut meter, 0, 60);
+        meter.take_at_rate(60.0, Some(60.0));
+        for i in 1..=10 {
+            meter.feed(last + i * 100_000_000);
+        }
+        meter.take_at_rate(10.0, Some(10.0));
+        for i in 11..=20 {
+            meter.feed(last + i * 100_000_000);
+        }
+        assert_eq!(
+            meter.take_at_rate(10.0, Some(10.0)),
+            FreezeReport::default()
+        );
+        meter.feed(last + 2_300_000_001);
+        assert_eq!(meter.take().freeze_count, 1);
     }
 
     #[test]

@@ -934,6 +934,45 @@ async fn announced(bits: impl Fn() -> u64, want: u64) {
 }
 
 #[tokio::test]
+async fn a_pending_prompt_leaves_the_shared_password_slot_free_for_login() {
+    tokio::time::timeout(TEST_BOUND, async {
+        let (controlled, peer) = build_ends().await;
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let password = PasswordInput::new(CODE.into()).with_proof_slots(Arc::clone(&slots));
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let wait = Arc::clone(&resume);
+        let hooks = AuthHooks {
+            trusted: never_trusted(),
+            password: None,
+            prompt: Some(Box::new(move |_request| {
+                let wait = Arc::clone(&wait);
+                Box::pin(async move {
+                    wait.notified().await;
+                    Decision::Allow(permission::CONTROL)
+                })
+            })),
+        };
+        let accept = spawn_accept(&controlled, TicketTokens::default(), hooks, 0);
+        let _session = connect_addr(
+            &peer,
+            &controlled.addr,
+            None,
+            Some(&password),
+            || {
+                let _login = slots.try_acquire().expect("approval must not block login");
+                resume.notify_one();
+            },
+            0,
+        )
+        .await
+        .expect("the remote prompt should grant control");
+        assert!(matches!(accept.await, Ok(Ok(AcceptOutcome::Session(_)))));
+    })
+    .await
+    .expect("prompt timed out");
+}
+
+#[tokio::test]
 async fn a_password_connect_through_the_ladder_grants_control() {
     tokio::time::timeout(ARGON_BOUND, async {
         let (controlled, peer) = build_ends().await;

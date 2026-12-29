@@ -116,7 +116,7 @@ void main() {
   );
 
   testWidgets(
-    'YqConnectTransitionOverlay renders Dual-Theme frosted radar stage, switches GNB/LAN vs QUIC BBRv3 capsule, and cancels on Escape key',
+    'Connection radar follows reported paths in both themes and cancels on Escape',
     (WidgetTester tester) async {
       tester.view.physicalSize = const Size(1280, 800);
       tester.view.devicePixelRatio = 1.0;
@@ -125,22 +125,32 @@ void main() {
       for (final theme in [YqTheme.light(), YqTheme.dark()]) {
         var cancelCount = 0;
 
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: theme,
-            home: Scaffold(
-              body: YqConnectTransitionOverlay(
-                session: const YqSessionState(
-                  phase: YqSessionPhase.connecting,
-                  peerLabel: '云端工作站',
+        Future<void> showOverlay(YqSessionState session, {bool? hint}) async {
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: theme,
+              home: Scaffold(
+                body: YqConnectTransitionOverlay(
+                  session: session,
+                  isLanOrGnbHint: hint,
+                  onCancel: () => cancelCount++,
                 ),
-                onCancel: () => cancelCount++,
               ),
             ),
-          ),
+          );
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+        }
+
+        // Neither a peer name, a message nor telemetry proves the active path.
+        const pending = YqSessionState(
+          phase: YqSessionPhase.connecting,
+          peerLabel: '内网工作站 (10.199.0.2)',
+          notice: '正在尝试 GNB，等待对方确认授权…',
+          hudTelemetry: 'LAN: 192.168.0.2',
+          hudGnbUpgradeReady: true,
         );
-        await tester.pumpAndSettle();
-        expect(tester.takeException(), isNull);
+        await showOverlay(pending);
 
         expect(
           find.byKey(const Key('connect_transition_overlay')),
@@ -152,18 +162,17 @@ void main() {
           find.byKey(const Key('connect_stage_brand_mark')),
           findsOneWidget,
         );
-        expect(find.text('● QUIC BBRv3 多路寻址'), findsOneWidget);
-        expect(find.text('节点寻址'), findsOneWidget);
-        expect(find.text('QUIC 端到端握手'), findsOneWidget);
-        expect(find.text('身份鉴权'), findsOneWidget);
-        expect(find.text('硬解管线就绪'), findsOneWidget);
+        expect(find.text('正在确认线路'), findsOneWidget);
+        expect(find.text(pending.notice), findsOneWidget);
+        expect(find.text('GNB 内网'), findsNothing);
+        expect(find.text('已完成'), findsNothing);
+        expect(find.text('硬解管线就绪'), findsNothing);
 
-        // Verify Titanium Graphite & Signal Amber radar palette in QUIC mode.
-        final quicRadar = tester.widget<YqRadarRipple>(
+        final pendingRadar = tester.widget<YqRadarRipple>(
           find.byKey(const Key('connect_radar_ripple')),
         );
         expect(
-          quicRadar.color,
+          pendingRadar.color,
           theme.brightness == Brightness.dark
               ? const Color(0xFFF97316)
               : const Color(0xFFEA580C),
@@ -187,46 +196,40 @@ void main() {
         await tester.pump();
         expect(cancelCount, 1);
 
-        // LAN / 10.199.x target renders emerald GNB / LAN direct capsule & reconnecting amber mode.
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: theme,
-            home: Scaffold(
-              body: YqConnectTransitionOverlay(
-                session: const YqSessionState(
-                  phase: YqSessionPhase.connecting,
-                  peerLabel: 'YQ-AMD (10.199.0.2)',
-                ),
-                onCancel: () => cancelCount++,
-              ),
-            ),
-          ),
+        await showOverlay(pending, hint: true);
+        expect(find.text('正在尝试内网连接'), findsOneWidget);
+        expect(find.text('GNB 内网'), findsNothing);
+        await showOverlay(
+          pending.copyWith(hudPathKind: 'public_relay'),
+          hint: true,
         );
-        await tester.pumpAndSettle();
+        expect(find.text('公共中继'), findsOneWidget);
+        expect(find.text('正在尝试内网连接'), findsNothing);
+
+        await showOverlay(pending.copyWith(hudPathKind: 'gnb'));
+        expect(find.text('GNB 内网'), findsOneWidget);
         final gnbRadar = tester.widget<YqRadarRipple>(
           find.byKey(const Key('connect_radar_ripple')),
         );
         expect(gnbRadar.color, YqTheme.emerald);
+        expect(gnbRadar.stagePulseToken, isNot(pendingRadar.stagePulseToken));
 
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: theme,
-            home: Scaffold(
-              body: YqConnectTransitionOverlay(
-                session: const YqSessionState(
-                  phase: YqSessionPhase.reconnecting,
-                  peerLabel: 'YQ-AMD (10.199.0.2)',
-                  notice: '链路波动，正在切换 GNB 隧道...',
-                ),
-                onCancel: () => cancelCount++,
-              ),
-            ),
+        await showOverlay(
+          pending.copyWith(
+            phase: YqSessionPhase.reconnecting,
+            notice: '链路波动，正在切换 GNB 隧道...',
           ),
         );
-        await tester.pumpAndSettle();
-        expect(find.text('● GNB / 局域网直连寻址'), findsOneWidget);
+        expect(find.text('正在确认线路'), findsOneWidget);
+        expect(find.text('GNB 内网'), findsNothing);
         expect(find.textContaining('正在重连'), findsOneWidget);
-        expect(tester.takeException(), isNull);
+        expect(
+          tester.widget<YqRadarRipple>(find.byType(YqRadarRipple)).color,
+          const Color(0xFFF59E0B),
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        expect(cancelCount, 1);
       }
     },
   );
@@ -240,6 +243,7 @@ void main() {
           session: YqSessionState(
             phase: YqSessionPhase.connected,
             peerLabel: 'YQ-AMD (10.199.0.2)',
+            hudPathKind: 'gnb',
             signal: YqSignalLevel.good,
             fps: 144,
             targetFps: 144,
@@ -284,9 +288,9 @@ void main() {
       expect(leftBloom.alignment, Alignment.topLeft);
       await tester.pumpAndSettle();
 
-      // Verify GNB P2P link capsule and monospace FPS · RTT ms chip.
+      // Verify the GNB link capsule and monospace FPS · RTT ms chip.
       expect(find.byKey(const Key('hud_top_link_capsule')), findsOneWidget);
-      expect(find.text('GNB P2P'), findsOneWidget);
+      expect(find.text('GNB 内网'), findsOneWidget);
       final telemetryFinder = find.byKey(const Key('hud_top_telemetry_chip'));
       expect(telemetryFinder, findsOneWidget);
       expect(find.text('144 FPS · 7 ms'), findsOneWidget);
@@ -431,12 +435,13 @@ void main() {
             session: const YqSessionState(
               phase: YqSessionPhase.connecting,
               peerLabel: '内网渲染节点 (192.168.31.88)',
+              hudPathKind: 'lan',
             ),
           ),
         );
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
-        expect(find.text('● GNB / 局域网直连寻址'), findsOneWidget);
+        expect(find.text('LAN 直连'), findsOneWidget);
 
         // Connected StreamHud expanded at 360x800.
         bridge.setMockState(

@@ -20,7 +20,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ERROR_NOT_FOUND, IDXGIFactory1,
+    CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED,
+    DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_NOT_FOUND, IDXGIFactory1,
 };
 use windows::core::Interface;
 
@@ -52,15 +53,21 @@ pub fn adapter_name(desc: &DXGI_ADAPTER_DESC1) -> String {
 pub fn pick_render_gpu() -> Result<Gpu, PlatformError> {
     unsafe {
         let factory: IDXGIFactory1 =
-            CreateDXGIFactory1().map_err(|e| other("CreateDXGIFactory1", e))?;
+            CreateDXGIFactory1().map_err(|e| map_gpu_error("CreateDXGIFactory1", e))?;
         let mut index = 0u32;
+        let mut fallback_adapter: Option<(
+            windows::Win32::Graphics::Dxgi::IDXGIAdapter1,
+            DXGI_ADAPTER_DESC1,
+        )> = None;
         loop {
             let adapter = match factory.EnumAdapters1(index) {
                 Ok(adapter) => adapter,
                 Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
-                Err(e) => return Err(other("EnumAdapters1", e)),
+                Err(e) => return Err(map_gpu_error("EnumAdapters1", e)),
             };
-            let desc = adapter.GetDesc1().map_err(|e| other("GetDesc1", e))?;
+            let desc = adapter
+                .GetDesc1()
+                .map_err(|e| map_gpu_error("GetDesc1", e))?;
             let name = String::from_utf16_lossy(&desc.Description);
             if name.contains("Microsoft Basic Render Driver") {
                 index += 1;
@@ -74,7 +81,22 @@ pub fn pick_render_gpu() -> Result<Gpu, PlatformError> {
                     context,
                 });
             }
+            if fallback_adapter.is_none() {
+                fallback_adapter = Some((adapter, desc));
+            }
             index += 1;
+        }
+        if let Some((adapter, desc)) = fallback_adapter {
+            tracing::warn!(
+                adapter = %adapter_name(&desc),
+                "未检测到带主显示器的显卡输出（可能息屏或无显示器），回退至首个硬件 GPU"
+            );
+            let (device, context) = create_device(&adapter)?;
+            return Ok(Gpu {
+                adapter: desc,
+                device,
+                context,
+            });
         }
         Err(PlatformError::Unsupported(
             "no adapter drives the primary display".into(),
@@ -93,9 +115,9 @@ fn drives_primary_display(
             let output = match adapter.EnumOutputs(index) {
                 Ok(output) => output,
                 Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => return Ok(false),
-                Err(e) => return Err(other("EnumOutputs", e)),
+                Err(e) => return Err(map_gpu_error("EnumOutputs", e)),
             };
-            let desc = output.GetDesc().map_err(|e| other("GetDesc", e))?;
+            let desc = output.GetDesc().map_err(|e| map_gpu_error("GetDesc", e))?;
             // Outputs not attached to the desktop carry a degenerate
             // (0,0,0,0) rect; only truly attached ones can own the origin.
             if desc.AttachedToDesktop.as_bool() && rect_contains_origin(&desc.DesktopCoordinates) {
@@ -138,7 +160,7 @@ unsafe fn create_device(
             Some(&mut level),
             Some(&mut context),
         )
-        .map_err(|e| other("D3D11CreateDevice", e))?;
+        .map_err(|e| map_gpu_error("D3D11CreateDevice", e))?;
     }
     let device = device.ok_or_else(|| null("D3D11CreateDevice produced no device"))?;
     let context = context.ok_or_else(|| null("D3D11CreateDevice produced no context"))?;
@@ -156,7 +178,7 @@ unsafe fn create_device(
     // queue behind the encoder's flush on every frame.
     let multithread: ID3D11Multithread = device
         .cast()
-        .map_err(|e| other("cast to ID3D11Multithread", e))?;
+        .map_err(|e| map_gpu_error("cast to ID3D11Multithread", e))?;
     unsafe {
         // Returns the previous protection state; nothing depends on it.
         let _ = multithread.SetMultithreadProtected(true);
@@ -168,8 +190,18 @@ fn null(what: &'static str) -> PlatformError {
     PlatformError::Other(format!("{what} (E_FAIL)"))
 }
 
-fn other(context: &str, e: windows::core::Error) -> PlatformError {
-    PlatformError::Other(format!("{context}: {e}"))
+/// A reset invalidates the device shared by capture and encode. Retrying
+/// duplication or switching capture APIs on that device cannot repair it.
+pub(crate) fn map_gpu_error(context: &str, e: windows::core::Error) -> PlatformError {
+    let code = e.code();
+    if code == DXGI_ERROR_DEVICE_REMOVED
+        || code == DXGI_ERROR_DEVICE_HUNG
+        || code == DXGI_ERROR_DEVICE_RESET
+    {
+        PlatformError::DeviceLost(format!("{context}: {e}"))
+    } else {
+        PlatformError::Other(format!("{context}: {e}"))
+    }
 }
 
 /// Creates an NV12 (Y + interleaved UV) texture, `width * height * 3 / 2`
@@ -230,7 +262,7 @@ fn create_texture(
     unsafe {
         device
             .CreateTexture2D(&desc, None, Some(&mut tex))
-            .map_err(|e| other("CreateTexture2D", e))?
+            .map_err(|e| map_gpu_error("CreateTexture2D", e))?
     };
     tex.ok_or_else(|| null("CreateTexture2D returned no texture"))
 }
@@ -309,7 +341,7 @@ pub fn create_staging_texture(
     unsafe {
         device
             .CreateTexture2D(&desc, None, Some(&mut staging))
-            .map_err(|e| other("CreateTexture2D(staging)", e))?
+            .map_err(|e| map_gpu_error("CreateTexture2D(staging)", e))?
     };
     staging.ok_or_else(|| null("CreateTexture2D(staging) returned no texture"))
 }
@@ -369,7 +401,7 @@ pub fn readback_into(
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         context
             .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-            .map_err(|e| other("Map(staging)", e))?;
+            .map_err(|e| map_gpu_error("Map(staging)", e))?;
         if row_bytes_u32 > mapped.RowPitch || mapped.pData.is_null() {
             context.Unmap(staging, 0);
             return Err(PlatformError::Other(format!(
@@ -399,7 +431,7 @@ pub fn readback_bytes(
     row_bytes: usize,
     rows: usize,
 ) -> Result<Vec<u8>, PlatformError> {
-    let device = unsafe { context.GetDevice() }.map_err(|e| other("GetDevice", e))?;
+    let device = unsafe { context.GetDevice() }.map_err(|e| map_gpu_error("GetDevice", e))?;
     let mut src_desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { texture.GetDesc(&mut src_desc) };
     let staging =

@@ -68,15 +68,13 @@ use yq_platform_windows::audio_capture::LoopbackCapture;
 #[cfg(windows)]
 use yq_platform_windows::audio_mute::{MuteReason, SpeakerMuteCoordinator};
 #[cfg(windows)]
-use yq_platform_windows::capture_dxgi::DxgiCapture;
-#[cfg(windows)]
 use yq_platform_windows::cursor::{CURSOR_POLL_INTERVAL, WinCursorMonitor};
 #[cfg(windows)]
 use yq_platform_windows::gpu::pick_render_gpu;
 #[cfg(windows)]
 use yq_platform_windows::input::{DisplayMap, SendInputInjector, virtual_desktop_bounds};
 #[cfg(windows)]
-use yq_platform_windows::media::controlled_encoder_for;
+use yq_platform_windows::media::{controlled_capture_for, controlled_encoder_for};
 #[cfg(windows)]
 use yq_platform_windows::overlay::{OverlayEvent, OverlayHandle};
 #[cfg(windows)]
@@ -92,7 +90,6 @@ const SMOOTH_BITRATE_KBPS: u32 = 4_000;
 const DEFAULT_BITRATE_KBPS: u32 = 8_000;
 const ORIGINAL_BITRATE_KBPS: u32 = 24_000;
 const RELAY_BITRATE_CAP_KBPS: u32 = 20_000;
-const LOCAL_EXIT_PRIVACY_REASON: &str = "被控端按 Ctrl+Alt+P 退出了隐私屏";
 const FILE_STREAM_HANDOFF_CAP: usize = 16;
 
 /// Initial capture/encode dimensions matching `Welcome` and the first
@@ -412,38 +409,13 @@ async fn run_controlled_host(
     mut cmd_rx: mpsc::UnboundedReceiver<ControlledCommand>,
     prompt_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<PromptAnswer>>>,
     prompt_trust: Arc<AtomicBool>,
-    presence_reload_rx: watch::Receiver<u64>,
+    mut presence_reload_rx: watch::Receiver<u64>,
     service_delegated_rx: watch::Receiver<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
     service_ctx: Option<crate::service_ipc::ServiceAgentContext>,
     #[cfg(windows)] overlay: Option<Arc<OverlayHandle>>,
 ) {
-    // Build endpoint: prefer configured self-hosted relay (with N0 fallback)
-    // and BBRv3 congestion control; degrade cleanly if offline. Race against
-    // shutdown so rapid teardown never blocks.
-    let (node, initial_custom_relay) = match crate::relay_resolver::build_controlled_endpoint(
-        &data_dir,
-        &secret_key,
-        &mut shutdown_rx,
-    )
-    .await
-    {
-        None => return,
-        Some(Ok(pair)) => pair,
-        Some(Err(err)) => {
-            tracing::error!(error = %err, "无法建立被控端端点");
-            state.update(|s| {
-                s.footer_status = format!("网络端点启动失败：{err}");
-                s.footer_online = false;
-            });
-            return;
-        }
-    };
-    if *shutdown_rx.borrow_and_update() {
-        let _ = tokio::time::timeout(PIPELINE_JOIN_BOUND, node.endpoint.close()).await;
-        return;
-    }
-
+    let mut service_delegated_rx = service_delegated_rx;
     let trusted_devices = match TrustedDevices::open(&data_dir) {
         Ok(td) => Arc::new(td),
         Err(err) => {
@@ -452,232 +424,363 @@ async fn run_controlled_host(
         }
     };
     let grace = Arc::new(GraceTrust::new());
-    let trusted_fn = trusted_closure_with_local(
-        data_dir.clone(),
-        Some(node.addr.id),
-        trusted_devices,
-        Arc::clone(&grace),
-    );
-    let tokens = TicketTokens::default();
-
-    // Presence supervisor task.
-    let presence_task = tokio::spawn(run_presence_supervisor(
-        data_dir.clone(),
-        secret_key.clone(),
-        node.endpoint.clone(),
-        initial_custom_relay,
-        Arc::clone(&state),
-        Arc::clone(&controlling_short_id),
-        lan_cache.clone(),
-        shutdown_rx.clone(),
-        presence_reload_rx.clone(),
-        service_delegated_rx.clone(),
-    ));
-
-    // Controlled-side dual-stack LAN announcer (mDNS TXT + Ed25519 UDP 48710 responder).
-    let lan_task = tokio::spawn(run_lan_announcer(
-        node.endpoint.clone(),
-        secret_key.clone(),
-        data_dir.clone(),
-        Arc::clone(&state),
-        shutdown_rx.clone(),
-        service_delegated_rx.clone(),
-        allow_rx.clone(),
-        presence_reload_rx,
-    ));
-
-    // Controller-side active LAN scanner (runs whenever lan_discovery == true,
-    // independent of service_delegated or directory server configuration).
-    let lan_scanner_task = lan_cache.map(|cache| {
-        tokio::spawn(run_lan_scanner(
-            node.endpoint.clone(),
-            node.addr.id,
-            data_dir.clone(),
-            Arc::clone(&state),
-            Arc::clone(&controlling_short_id),
-            cache,
-            shutdown_rx.clone(),
-        ))
-    });
-
-    let offer = VideoOffer {
-        display: DisplayInfo {
-            display_id: 0,
-            width: DEFAULT_WIDTH,
-            height: DEFAULT_HEIGHT,
-        },
-        codec: yq_core::protocol::Codec::H264,
-        width: DEFAULT_WIDTH,
-        height: DEFAULT_HEIGHT,
-    };
-
-    #[cfg(windows)]
-    let sleep_inhibitor = SleepInhibitor::new();
-
-    let mut current_ticket: Option<Ticket> = None;
+    let local_pub_id = secret_key.public();
 
     loop {
         if *shutdown_rx.borrow_and_update() {
-            break;
+            return;
         }
 
-        // Rotate ticket if missing, expiring soon, or the endpoint's home relay changed.
-        let must_renew = match current_ticket.as_ref() {
-            None => true,
-            Some(t) => {
-                ticket_remaining(t) < RENEW_AHEAD
-                    || !t.addr.relay_urls().eq(node.endpoint.addr().relay_urls())
+        // While YQdeskService is active (`delegated == true`), NEVER bind a
+        // duplicate controlled `iroh::Endpoint` with the same `secret_key`!
+        // Holding an endpoint with the same key evicts YQdeskService on the
+        // relay server and rejects incoming connections with `Busy`.
+        if *service_delegated_rx.borrow_and_update() {
+            tracing::info!(
+                "系统服务已托管被控端：桌面端释放自身 iroh 端点，避免同密钥抢占中继或拒接 Busy"
+            );
+            state.update(|s| {
+                s.discovery_status = "局域网发现已交由系统服务托管".to_owned();
+                s.ticket.clear();
+            });
+            let (epoch_shut_tx, epoch_shut_rx) = watch::channel(false);
+            let presence_task = tokio::spawn(run_presence_supervisor(
+                data_dir.clone(),
+                secret_key.clone(),
+                None,
+                None,
+                Arc::clone(&state),
+                Arc::clone(&controlling_short_id),
+                lan_cache.clone(),
+                epoch_shut_rx.clone(),
+                presence_reload_rx.clone(),
+                service_delegated_rx.clone(),
+            ));
+            let lan_scanner_task = lan_cache.clone().map(|cache| {
+                tokio::spawn(run_lan_scanner(
+                    None,
+                    local_pub_id,
+                    data_dir.clone(),
+                    Arc::clone(&state),
+                    Arc::clone(&controlling_short_id),
+                    cache,
+                    epoch_shut_rx.clone(),
+                ))
+            });
+
+            loop {
+                if *shutdown_rx.borrow_and_update() || !*service_delegated_rx.borrow_and_update() {
+                    break;
+                }
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    res = service_delegated_rx.changed() => {
+                        if res.is_err() || !*service_delegated_rx.borrow() {
+                            break;
+                        }
+                    }
+                    cmd = cmd_rx.recv() => {
+                        if cmd.is_none() {
+                            let _ = epoch_shut_tx.send(true);
+                            presence_task.abort();
+                            if let Some(t) = lan_scanner_task {
+                                t.abort();
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+
+            let _ = epoch_shut_tx.send(true);
+            presence_task.abort();
+            if let Some(task) = lan_scanner_task {
+                task.abort();
+            }
+            continue;
+        }
+
+        // Wait before even resolving a relay or creating the directory presence
+        // task. A network edit can reload this loop while setup is still open.
+        if state.lock().needs_access_setup {
+            tokio::select! {
+                _ = shutdown_rx.changed() => return,
+                res = service_delegated_rx.changed() => if res.is_err() { return; },
+                res = presence_reload_rx.changed() => if res.is_err() { return; },
+            }
+            continue;
+        }
+
+        // Build endpoint: prefer configured self-hosted relay (with N0 fallback)
+        // and BBRv3 congestion control; degrade cleanly if offline. Race against
+        // shutdown so rapid teardown never blocks.
+        let (node, initial_custom_relay) = match crate::relay_resolver::build_controlled_endpoint(
+            &data_dir,
+            &secret_key,
+            &mut shutdown_rx,
+        )
+        .await
+        {
+            None => return,
+            Some(Ok(pair)) => pair,
+            Some(Err(err)) => {
+                tracing::error!(error = %err, "无法建立被控端端点");
+                state.update(|s| {
+                    s.footer_status = format!("网络端点启动失败：{err}");
+                    s.footer_online = false;
+                });
+                return;
             }
         };
-        if must_renew && let Ok(t) = issue_fresh_ticket(&node, &tokens, &state) {
-            current_ticket = Some(t);
+        if *shutdown_rx.borrow_and_update() || *service_delegated_rx.borrow_and_update() {
+            let _ = tokio::time::timeout(PIPELINE_JOIN_BOUND, node.endpoint.close()).await;
+            continue;
         }
 
-        let allow = *allow_rx.borrow_and_update();
-        if !allow {
-            grace.clear();
-            if !*service_delegated_rx.borrow() {
-                state.update(|s| s.being_controlled = false);
+        let trusted_fn = trusted_closure_with_local(
+            data_dir.clone(),
+            Some(node.addr.id),
+            Arc::clone(&trusted_devices),
+            Arc::clone(&grace),
+        );
+        let tokens = TicketTokens::default();
+        let (epoch_shut_tx, epoch_shut_rx) = watch::channel(false);
+
+        // Presence supervisor task.
+        let presence_task = tokio::spawn(run_presence_supervisor(
+            data_dir.clone(),
+            secret_key.clone(),
+            Some(node.endpoint.clone()),
+            initial_custom_relay,
+            Arc::clone(&state),
+            Arc::clone(&controlling_short_id),
+            lan_cache.clone(),
+            epoch_shut_rx.clone(),
+            presence_reload_rx.clone(),
+            service_delegated_rx.clone(),
+        ));
+
+        // Controlled-side dual-stack LAN announcer (mDNS TXT + Ed25519 UDP 48710 responder).
+        let lan_task = tokio::spawn(run_lan_announcer(
+            node.endpoint.clone(),
+            secret_key.clone(),
+            data_dir.clone(),
+            Arc::clone(&state),
+            epoch_shut_rx.clone(),
+            service_delegated_rx.clone(),
+            allow_rx.clone(),
+            presence_reload_rx.clone(),
+        ));
+
+        // Controller-side active LAN scanner (runs whenever lan_discovery == true,
+        // independent of service_delegated or directory server configuration).
+        let lan_scanner_task = lan_cache.clone().map(|cache| {
+            tokio::spawn(run_lan_scanner(
+                Some(node.endpoint.clone()),
+                node.addr.id,
+                data_dir.clone(),
+                Arc::clone(&state),
+                Arc::clone(&controlling_short_id),
+                cache,
+                epoch_shut_rx.clone(),
+            ))
+        });
+
+        let offer = VideoOffer {
+            display: DisplayInfo {
+                display_id: 0,
+                width: DEFAULT_WIDTH,
+                height: DEFAULT_HEIGHT,
+            },
+            codec: yq_core::protocol::Codec::H264,
+            width: DEFAULT_WIDTH,
+            height: DEFAULT_HEIGHT,
+        };
+
+        #[cfg(windows)]
+        let sleep_inhibitor = SleepInhibitor::new();
+
+        let mut current_ticket: Option<Ticket> = None;
+
+        loop {
+            if *shutdown_rx.borrow_and_update() || *service_delegated_rx.borrow_and_update() {
+                break;
             }
-            tokio::select! {
+
+            // Rotate ticket if missing, expiring soon, or the endpoint's home relay changed.
+            let must_renew = match current_ticket.as_ref() {
+                None => true,
+                Some(t) => {
+                    ticket_remaining(t) < RENEW_AHEAD
+                        || !t.addr.relay_urls().eq(node.endpoint.addr().relay_urls())
+                }
+            };
+            if must_renew && let Ok(t) = issue_fresh_ticket(&node, &tokens, &state) {
+                current_ticket = Some(t);
+            }
+
+            let allow = *allow_rx.borrow_and_update();
+            if !allow {
+                grace.clear();
+                if !*service_delegated_rx.borrow() {
+                    state.update(|s| s.being_controlled = false);
+                }
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = service_delegated_rx.changed() => {
+                        if *service_delegated_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ = allow_rx.changed() => continue,
+                    cmd = cmd_rx.recv() => match cmd {
+                        Some(ControlledCommand::NewTicket) => {
+                            current_ticket = None;
+                            continue;
+                        }
+                        Some(ControlledCommand::Disconnect) => {
+                            grace.clear();
+                            continue;
+                        }
+                        None => break,
+                    },
+                    res = accept_round(
+                        &node,
+                        offer.clone(),
+                        true,
+                        &tokens,
+                        &trusted_fn,
+                        &auth,
+                        &data_dir,
+                        &state,
+                        &prompt_rx,
+                        &prompt_trust,
+                    ) => {
+                        if let Err(err) = res {
+                            tracing::debug!(error = %err, "关门期间接受回合结束");
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let accept_fut = accept_round(
+                &node,
+                offer.clone(),
+                false,
+                &tokens,
+                &trusted_fn,
+                &auth,
+                &data_dir,
+                &state,
+                &prompt_rx,
+                &prompt_trust,
+            );
+
+            let accepted = tokio::select! {
                 _ = shutdown_rx.changed() => break,
+                _ = service_delegated_rx.changed() => {
+                    if *service_delegated_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
                 _ = allow_rx.changed() => continue,
                 cmd = cmd_rx.recv() => match cmd {
                     Some(ControlledCommand::NewTicket) => {
+                        grace.clear();
                         current_ticket = None;
                         continue;
                     }
                     Some(ControlledCommand::Disconnect) => {
                         grace.clear();
+                        state.update(|s| s.being_controlled = false);
                         continue;
                     }
                     None => break,
                 },
-                res = accept_round(
-                    &node,
-                    offer.clone(),
-                    true,
-                    &tokens,
-                    &trusted_fn,
-                    &auth,
-                    &data_dir,
-                    &state,
-                    &prompt_rx,
-                    &prompt_trust,
-                ) => {
-                    if let Err(err) = res {
-                        tracing::debug!(error = %err, "关门期间接受回合结束");
-                    }
-                }
-            }
-            continue;
-        }
+                res = accept_fut => res,
+            };
 
-        let accept_fut = accept_round(
-            &node,
-            offer.clone(),
-            false,
-            &tokens,
-            &trusted_fn,
-            &auth,
-            &data_dir,
-            &state,
-            &prompt_rx,
-            &prompt_trust,
-        );
+            match accepted {
+                Ok(AcceptOutcome::Session(session)) => {
+                    let session = Arc::new(session);
+                    let peer_label = short_id(&session.remote_id());
+                    grace.remember(&session.remote_id(), session.granted(), RESUME_GRACE);
+                    state.update(|s| {
+                        s.being_controlled = true;
+                        s.prompt = None;
+                    });
 
-        let accepted = tokio::select! {
-            _ = shutdown_rx.changed() => break,
-            _ = allow_rx.changed() => continue,
-            cmd = cmd_rx.recv() => match cmd {
-                Some(ControlledCommand::NewTicket) => {
-                    grace.clear();
-                    current_ticket = None;
-                    continue;
-                }
-                Some(ControlledCommand::Disconnect) => {
-                    grace.clear();
-                    state.update(|s| s.being_controlled = false);
-                    continue;
-                }
-                None => break,
-            },
-            res = accept_fut => res,
-        };
-
-        match accepted {
-            Ok(AcceptOutcome::Session(session)) => {
-                let session = Arc::new(session);
-                let peer_label = short_id(&session.remote_id());
-                grace.remember(&session.remote_id(), session.granted(), RESUME_GRACE);
-                state.update(|s| {
-                    s.being_controlled = true;
-                    s.prompt = None;
-                });
-
-                #[cfg(windows)]
-                {
-                    let _ = sleep_inhibitor.acquire();
-                    if let Some(ov) = &overlay {
-                        ov.start_session(peer_label.clone());
-                    }
-                }
-
-                let lost = run_controlled_session(
-                    Arc::clone(&session),
-                    data_dir.clone(),
-                    Arc::clone(&state),
-                    &grace,
-                    &mut cmd_rx,
-                    &mut shutdown_rx,
-                    service_ctx.clone(),
                     #[cfg(windows)]
-                    overlay.clone(),
-                )
-                .await;
-
-                #[cfg(windows)]
-                {
-                    if let Some(ov) = &overlay {
-                        ov.end_session();
+                    {
+                        let _ = sleep_inhibitor.acquire();
+                        if let Some(ov) = &overlay {
+                            ov.start_session(peer_label.clone());
+                        }
                     }
-                    sleep_inhibitor.release();
-                }
 
-                if !lost {
-                    state.update(|s| s.being_controlled = false);
-                }
+                    let lost = run_controlled_session(
+                        Arc::clone(&session),
+                        data_dir.clone(),
+                        Arc::clone(&state),
+                        &grace,
+                        &mut cmd_rx,
+                        &mut shutdown_rx,
+                        service_ctx.clone(),
+                        #[cfg(windows)]
+                        overlay.clone(),
+                    )
+                    .await;
 
-                // Rotate temporary code according to user policy after session ends.
-                let sec = load_security(&data_dir);
-                if rotate_temp_code(&auth, sec.refresh, unix_ms_now()).is_ok() {
-                    let code = auth.current_code();
-                    state.update(|s| s.device_code = code);
+                    #[cfg(windows)]
+                    {
+                        if let Some(ov) = &overlay {
+                            ov.end_session();
+                        }
+                        sleep_inhibitor.release();
+                    }
+
+                    if !lost {
+                        state.update(|s| s.being_controlled = false);
+                    }
+
+                    // Rotate temporary code according to user policy after session ends.
+                    let sec = load_security(&data_dir);
+                    if rotate_temp_code(&auth, sec.refresh, unix_ms_now()).is_ok() {
+                        let code = auth.current_code();
+                        state.update(|s| s.device_code = code);
+                    }
+                    current_ticket = None;
                 }
-                current_ticket = None;
-            }
-            Ok(AcceptOutcome::Busy) | Ok(AcceptOutcome::Rejected(_)) => {
-                state.update(|s| s.prompt = None);
-            }
-            Err(AcceptError::Timeout) => {
-                state.update(|s| {
-                    s.prompt = None;
-                    s.being_controlled = false;
-                });
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "接受回合出错，继续等待");
-                state.update(|s| s.prompt = None);
+                Ok(AcceptOutcome::Busy) | Ok(AcceptOutcome::Rejected(_)) => {
+                    state.update(|s| s.prompt = None);
+                }
+                Err(AcceptError::Timeout) => {
+                    state.update(|s| {
+                        s.prompt = None;
+                        s.being_controlled = false;
+                    });
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "接受回合出错，继续等待");
+                    state.update(|s| s.prompt = None);
+                }
             }
         }
-    }
 
-    presence_task.abort();
-    lan_task.abort();
-    if let Some(task) = lan_scanner_task {
-        task.abort();
+        let _ = epoch_shut_tx.send(true);
+        presence_task.abort();
+        lan_task.abort();
+        if let Some(task) = lan_scanner_task {
+            task.abort();
+        }
+        let _ = tokio::time::timeout(PIPELINE_JOIN_BOUND, node.endpoint.close()).await;
+        if *shutdown_rx.borrow_and_update() {
+            return;
+        }
     }
-    let _ = tokio::time::timeout(PIPELINE_JOIN_BOUND, node.endpoint.close()).await;
 }
 
 fn issue_fresh_ticket(
@@ -782,10 +885,14 @@ async fn accept_round(
     };
 
     #[cfg(windows)]
-    let host_codecs = yq_platform_windows::gpu::pick_render_gpu()
-        .ok()
-        .map(|g| yq_platform_windows::encoder::list_preferred_encoder_codecs(&g))
-        .unwrap_or_else(|| vec![yq_core::protocol::Codec::H264]);
+    let host_codecs = tokio::task::spawn_blocking(|| {
+        yq_platform_windows::gpu::pick_render_gpu()
+            .ok()
+            .map(|g| yq_platform_windows::encoder::list_preferred_encoder_codecs(&g))
+            .unwrap_or_else(|| vec![yq_core::protocol::Codec::H264])
+    })
+    .await
+    .unwrap_or_else(|_| vec![yq_core::protocol::Codec::H264]);
     #[cfg(not(windows))]
     let host_codecs = vec![yq_core::protocol::Codec::H264];
 
@@ -843,6 +950,28 @@ async fn run_controlled_session(
             Arc::clone(&session),
             pf_stop_rx,
         ));
+        let (file_streams_tx, file_streams_rx) = mpsc::channel(FILE_STREAM_HANDOFF_CAP);
+        let file_task = crate::file_host::spawn_controlled_file_task_with_service(
+            Arc::clone(&session),
+            file_streams_rx,
+            None,
+            service_ctx.clone(),
+        );
+        let incoming_session = Arc::clone(&session);
+        let incoming_task = tokio::spawn(async move {
+            loop {
+                match incoming_session.next_incoming().await {
+                    Ok(Some(Incoming::File(recv))) => {
+                        if let Err(err) = file_streams_tx.try_send(recv) {
+                            let mut recv = err.into_inner();
+                            let _ = recv.stop(0u32.into());
+                        }
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        });
         let mut control = session.subscribe_control();
         let (mut term_host, mut term_rx) =
             ControlledTerminalHost::new_with_service(data_dir.clone(), service_ctx.clone());
@@ -931,6 +1060,8 @@ async fn run_controlled_session(
             }
         };
         let _ = pf_stop_tx.send(true);
+        incoming_task.abort();
+        file_task.abort();
         if tokio::time::timeout(PIPELINE_JOIN_BOUND, pf_task)
             .await
             .is_err()
@@ -1025,6 +1156,10 @@ async fn run_controlled_session_windows(
     overlay: Option<Arc<OverlayHandle>>,
 ) -> bool {
     let negotiated_base_codec = session.negotiated_codec();
+    // Subscribe to control messages BEFORE media initialization so early
+    // `SetVideoPaused` / `AgentRequest` / `TerminalOpen` frames sent right
+    // after `Welcome` are buffered instead of dropped during GPU/encoder init.
+    let mut display_control = session.subscribe_control();
     let mut active_color_mode = ColorMode::Yuv420;
     let mut active_target_fps: u16 = 0;
     let mut current_tier = QualityTier::Hd;
@@ -1042,7 +1177,8 @@ async fn run_controlled_session_windows(
         let (init_disp, (init_w, init_h)) =
             vdd_session.prepare_headless_before_capture(DEFAULT_WIDTH, DEFAULT_HEIGHT);
         let gpu = pick_render_gpu()?;
-        let capture = Box::new(DxgiCapture::new(&gpu, init_disp)?);
+        let capture =
+            controlled_capture_for(&gpu, init_disp, (u32::from(init_w), u32::from(init_h)))?;
         let encoder = controlled_encoder_for(
             &gpu,
             init_codec,
@@ -1160,7 +1296,6 @@ async fn run_controlled_session_windows(
             .await;
     }
 
-    let mut display_control = session.subscribe_control();
     let mut current_display = init_display_id;
     let mut current_dims = init_dims;
     vdd_session
@@ -1198,7 +1333,7 @@ async fn run_controlled_session_windows(
                     let _ = session
                         .send_control(ControlMessage::PrivacyModeState {
                             enabled: false,
-                            reason: LOCAL_EXIT_PRIVACY_REASON.to_owned(),
+                            reason: crate::state::LOCAL_EXIT_PRIVACY_REASON.to_owned(),
                         })
                         .await;
                 }

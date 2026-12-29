@@ -35,6 +35,12 @@ class FlutterWindow : public Win32Window {
   void ReleaseCursorClip();
   void HandleRawMouseInput(HRAWINPUT raw_input_handle);
   void HandleDropFiles(HDROP hdrop);
+  void AddTrayIcon();
+  void RemoveTrayIcon();
+  void ShowTrayBalloon(const wchar_t* title, const wchar_t* body);
+  void RestoreFromTray();
+  void ShowTrayContextMenu();
+  void CopyLocalDeviceIdToClipboard();
 
   // The project to run.
   flutter::DartProject project_;
@@ -45,12 +51,20 @@ class FlutterWindow : public Win32Window {
   // Zero-copy DXGI shared texture registrar & MethodChannel bridge.
   std::unique_ptr<YqVideoTextureBridge> video_texture_bridge_;
 
+  HWND tray_hwnd_ = nullptr;
+  HICON tray_icon_ = nullptr;
+  UINT taskbar_created_msg_ = 0;
+  UINT show_window_msg_ = 0;
+  UINT quit_window_msg_ = 0;
+  bool tray_icon_added_ = false;
+  bool tray_balloon_shown_ = false;
+  bool allow_quit_ = false;
   bool is_fullscreen_ = false;
   bool is_borderless_ = false;
   bool cursor_locked_ = false;
   bool cursor_hidden_ = false;
   bool raw_input_registered_ = false;
-  bool destroyed_ = false;
+  bool shutdown_pending_ = false;
   LONG saved_style_ = 0;
   LONG saved_ex_style_ = 0;
   RECT saved_rect_{};

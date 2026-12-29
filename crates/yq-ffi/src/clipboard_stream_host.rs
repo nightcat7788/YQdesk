@@ -133,13 +133,22 @@ pub fn scan_virtual_clipboard_offer(
     let mut seen_roots = Vec::new();
     let mut seen_top_names = HashSet::new();
 
+    let service_profile_dir = match service_ctx {
+        Some(svc) => Some(svc.ensure_unlocked_user_desktop()?),
+        None => None,
+    };
+    let _service_imp_guard = match service_ctx {
+        Some(svc) => svc.enter_user_impersonation()?,
+        None => None,
+    };
+
     'roots: for root in paths {
         if root.as_os_str().is_empty() || seen_roots.contains(root) {
             continue;
         }
-        if let Some(svc) = service_ctx {
+        if let (Some(svc), Some(profile_dir)) = (service_ctx, service_profile_dir.as_deref()) {
             let raw = root.to_string_lossy();
-            svc.check_file_path_allowed(&raw, Path::new(""), true)?;
+            svc.check_user_profile_boundary(&raw, profile_dir, true)?;
         }
         let Ok(root_md) = std::fs::symlink_metadata(root) else {
             continue;
@@ -243,10 +252,12 @@ pub fn scan_virtual_clipboard_offer(
                         truncated = true;
                         break 'roots;
                     }
-                    if let Some(svc) = service_ctx {
+                    if let (Some(svc), Some(profile_dir)) =
+                        (service_ctx, service_profile_dir.as_deref())
+                    {
                         let raw = child.to_string_lossy();
                         if svc
-                            .check_file_path_allowed(&raw, Path::new(""), true)
+                            .check_user_profile_boundary(&raw, profile_dir, true)
                             .is_err()
                         {
                             continue;
@@ -321,11 +332,14 @@ fn open_whitelisted_file_strict(
     wf: &WhitelistedVirtualFile,
     service_ctx: Option<&ServiceAgentContext>,
 ) -> Result<std::fs::File, String> {
-    if let Some(svc) = service_ctx {
-        svc.resolve_logged_in_user_profile()?;
+    let _service_imp_guard = if let Some(svc) = service_ctx {
+        let profile_dir = svc.ensure_unlocked_user_desktop()?;
         let raw = wf.path.to_string_lossy();
-        svc.check_file_path_allowed(&raw, Path::new(""), true)?;
-    }
+        svc.check_user_profile_boundary(&raw, &profile_dir, true)?;
+        svc.enter_user_impersonation()?
+    } else {
+        None
+    };
     ensure_ancestors_not_reparse(&wf.path)?;
     let pre_md =
         std::fs::symlink_metadata(&wf.path).map_err(|e| format!("无法读取源文件元数据：{e}"))?;

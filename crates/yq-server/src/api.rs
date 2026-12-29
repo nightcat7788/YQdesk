@@ -157,15 +157,17 @@ pub struct RunningServer {
     pub http_addr: SocketAddr,
     /// The embedded relay, when it runs; dropping the server stops it.
     pub relay: Option<RelayHandle>,
+    web_portal: Arc<WebPortalRegistry>,
     close: tokio::sync::watch::Sender<bool>,
     task: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 
 impl RunningServer {
-    /// Stops accepting connections, lets the in-flight ones finish and joins
-    /// the serve task.
+    /// Stops accepting connections, shuts down open Web Portal streams so
+    /// graceful HTTP drain completes promptly, and joins the serve task.
     pub async fn shutdown(self) {
         let _ = self.close.send(true);
+        self.web_portal.shutdown_all("服务器正在重启或关闭").await;
         let _ = self.task.await;
     }
 }
@@ -242,6 +244,7 @@ pub async fn run_api(opts: ServerOpts) -> Result<(RunningServer, Option<String>)
         relay_port,
         trust_proxy: opts.trust_proxy,
     };
+    let web_portal_handle = Arc::clone(&state.web_portal);
     let devices_path = format!("{API_PREFIX}/devices");
     let app = axum::Router::new()
         .route("/", get(web_portal::index_html))
@@ -345,6 +348,7 @@ pub async fn run_api(opts: ServerOpts) -> Result<(RunningServer, Option<String>)
         RunningServer {
             http_addr,
             relay: relay_handle,
+            web_portal: web_portal_handle,
             close,
             task,
         },
@@ -496,6 +500,9 @@ async fn publish(State(state): State<ApiState>, signed: Signed) -> Response {
         Ok(request) => request,
         Err(_) => return bad_request(),
     };
+    if *request.endpoint_addr.id.as_bytes() != signed.device.public_key {
+        return bad_request();
+    }
     let addr_json = match serde_json::to_string(&request.endpoint_addr) {
         Ok(json) => json,
         Err(_) => return internal(),

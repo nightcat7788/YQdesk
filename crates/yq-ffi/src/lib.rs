@@ -107,6 +107,13 @@ unsafe fn c_str_to_opt<'a>(ptr: *const c_char) -> Result<Option<&'a str>, String
 // 1. Runtime lifecycle & JSON state / command channel
 // ===========================================================================
 
+/// Probes first-run access support without initializing the native runtime.
+/// Version 1 exposes needsAccessSetup and defers the GUI host until consent.
+#[unsafe(no_mangle)]
+pub extern "C" fn yq_ffi_access_setup_version() -> u32 {
+    1
+}
+
 /// Initializes the YQdesk FFI background runtime idempotently.
 /// Returns `0` on success, `-1` on initialization error, `-2` on caught panic.
 ///
@@ -605,6 +612,7 @@ pub(crate) mod tests {
             "deviceCode",
             "deviceHealth",
             "allowRemote",
+            "needsAccessSetup",
             "beingControlled",
             "ticket",
             "authSummary",
@@ -789,7 +797,13 @@ pub(crate) mod tests {
             }))["ok"],
             true
         );
-        // Toggle allow_remote.
+        // New profiles require an explicit choice before the usual toggle.
+        assert_eq!(state["allowRemote"], false);
+        assert_eq!(state["needsAccessSetup"], true);
+        assert_eq!(
+            dispatch_val(&serde_json::json!({ "op": "set_allow_remote", "enabled": true }))["ok"],
+            true
+        );
         assert_eq!(
             dispatch_val(&serde_json::json!({ "op": "toggle_allow_remote" }))["ok"],
             true
@@ -803,6 +817,7 @@ pub(crate) mod tests {
         assert_eq!(updated["lanDiscovery"], false);
         assert_eq!(updated["overlayShow"], false);
         assert_eq!(updated["allowRemote"], false);
+        assert_eq!(updated["needsAccessSetup"], false);
         assert_eq!(updated["security"]["authDual"], true);
         // Dual mode enforces authPrompt = true invariant.
         assert_eq!(updated["security"]["authPrompt"], true);
@@ -1028,6 +1043,8 @@ pub(crate) mod tests {
         assert_eq!(reloaded["serverUrl"], "http://127.0.0.1:8710");
         assert_eq!(reloaded["lanDiscovery"], false);
         assert_eq!(reloaded["overlayShow"], false);
+        assert_eq!(reloaded["allowRemote"], false);
+        assert_eq!(reloaded["needsAccessSetup"], false);
         assert_eq!(reloaded["security"]["authDual"], true);
         assert_eq!(reloaded["security"]["refreshMode"], 1);
         assert_eq!(reloaded["security"]["allowTerminal"], false);
@@ -1579,8 +1596,7 @@ pub(crate) mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let stop_srv = Arc::new(AtomicBool::new(false));
-        let stop_srv_clone = Arc::clone(&stop_srv);
+        let (stop_srv, mut stopped) = tokio::sync::oneshot::channel::<()>();
         let saw_pause_true = Arc::new(AtomicBool::new(false));
         let saw_pause_false = Arc::new(AtomicBool::new(false));
         let saw_pause_true_c = Arc::clone(&saw_pause_true);
@@ -1610,20 +1626,15 @@ pub(crate) mod tests {
                 height: 720,
             };
             let mut sessions = Vec::new();
-            while !stop_srv_clone.load(Ordering::Relaxed) {
-                if let Ok(Ok(AcceptOutcome::Session(s))) = tokio::time::timeout(
-                    Duration::from_millis(500),
-                    accept_controller_within(
-                        &ep,
-                        token,
-                        offer.clone(),
-                        false,
-                        Duration::from_secs(5),
-                        our_features(),
-                    ),
-                )
-                .await
-                {
+            loop {
+                // Poll for shutdown without periodically cancelling a handshake.
+                let result = tokio::select! {
+                    _ = &mut stopped => break,
+                    result = accept_controller_within(
+                        &ep, token, offer.clone(), false, Duration::from_secs(5), our_features(),
+                    ) => result,
+                };
+                if let Ok(AcceptOutcome::Session(s)) = result {
                     let sess = Arc::new(s);
                     let mut sub = sess.subscribe_control();
                     let p_true = Arc::clone(&saw_pause_true_c);
@@ -1649,6 +1660,16 @@ pub(crate) mod tests {
 
         let ticket = ticket_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let tmp = tempfile::tempdir().unwrap();
+        // An empty directory would seed the public server and spend the
+        // loopback handshake deadline on an unrelated relay lookup.
+        yq_core::settings::SettingsStore::open(tmp.path())
+            .unwrap()
+            .save(&yq_core::settings::SettingsFile {
+                lan_discovery: false,
+                network_route_mode: "standard".into(),
+                ..Default::default()
+            })
+            .unwrap();
         let dir_c = CString::new(tmp.path().to_str().unwrap()).unwrap();
         unsafe {
             yq_ffi_shutdown();
@@ -1726,7 +1747,7 @@ pub(crate) mod tests {
         }
 
         unsafe { yq_ffi_shutdown() };
-        stop_srv.store(true, Ordering::Relaxed);
+        let _ = stop_srv.send(());
         let _ = rt.block_on(srv);
     }
 

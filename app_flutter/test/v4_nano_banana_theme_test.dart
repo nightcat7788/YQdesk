@@ -42,133 +42,127 @@ bool _isForbiddenLegacyBlueOrCyan(Color color) {
 }
 
 void main() {
-  test(
-    'YqPalette.dark (Titanium Graphite) and YqPalette.light (Warm Sandstone) match exact Signal Amber tokens and ban legacy blue/cyan/purple',
-    () {
-      expect(YqTheme.primary, const Color(0xFFEA580C));
-      expect(YqTheme.primaryDark, const Color(0xFFC2410C));
+  test('YqPalette.dark (Titanium Graphite) and YqPalette.light (Warm Sandstone) match exact Signal Amber tokens and ban legacy blue/cyan/purple', () {
+    expect(YqTheme.primary, const Color(0xFFEA580C));
+    expect(YqTheme.primaryDark, const Color(0xFFC2410C));
 
-      const dark = YqPalette.dark;
-      expect(dark.canvasBg, const Color(0xFF111214));
-      expect(dark.canvasBg, isNot(const Color(0xFF000000)));
-      expect(dark.sidebarBg, const Color(0xFF17181B));
-      expect(dark.cardBg, const Color(0xFF1B1C20));
-      expect(dark.cardSubtleBg, const Color(0xFF141518));
-      expect(dark.cardHoverBg, const Color(0xFF23252B));
-      expect(dark.border, const Color(0xFF2A2C32));
-      expect(dark.borderStrong, const Color(0xFF3F424B));
-      expect(dark.textPrimary, const Color(0xFFF4F4F5));
-      expect(dark.textSecondary, const Color(0xFFA1A1AA));
-      expect(dark.textMuted, const Color(0xFF71717A));
-      expect(dark.navActiveBg, const Color(0xFF2B190E));
-      expect(dark.navActiveBorder, const Color(0xFFEA580C));
-      expect(dark.navActiveFg, const Color(0xFFFDBA74));
-      expect(dark.infoBg, const Color(0xFF26180E));
-      expect(dark.infoBorder, const Color(0xFFF97316));
-      expect(dark.infoFg, const Color(0xFFFED7AA));
-      expect(dark.okBg, const Color(0xFF0A2118));
-      expect(dark.okBorder, const Color(0xFF10B981));
-      expect(dark.okFg, const Color(0xFF6EE7B7));
+    const dark = YqPalette.dark;
+    expect(dark.canvasBg, const Color(0xFF111214));
+    expect(dark.canvasBg, isNot(const Color(0xFF000000)));
+    expect(dark.sidebarBg, const Color(0xFF17181B));
+    expect(dark.cardBg, const Color(0xFF1B1C20));
+    expect(dark.cardSubtleBg, const Color(0xFF141518));
+    expect(dark.cardHoverBg, const Color(0xFF23252B));
+    expect(dark.border, const Color(0xFF2A2C32));
+    expect(dark.borderStrong, const Color(0xFF3F424B));
+    expect(dark.textPrimary, const Color(0xFFF4F4F5));
+    expect(dark.textSecondary, const Color(0xFFA1A1AA));
+    expect(dark.textMuted, const Color(0xFF71717A));
+    expect(dark.navActiveBg, const Color(0xFF2B190E));
+    expect(dark.navActiveBorder, const Color(0xFFEA580C));
+    expect(dark.navActiveFg, const Color(0xFFFDBA74));
+    expect(dark.infoBg, const Color(0xFF26180E));
+    expect(dark.infoBorder, const Color(0xFFF97316));
+    expect(dark.infoFg, const Color(0xFFFED7AA));
+    expect(dark.okBg, const Color(0xFF0A2118));
+    expect(dark.okBorder, const Color(0xFF10B981));
+    expect(dark.okFg, const Color(0xFF6EE7B7));
 
-      const light = YqPalette.light;
-      expect(light.canvasBg, const Color(0xFFF6F5F2));
-      expect(light.sidebarBg, const Color(0xFFFCFBF9));
-      expect(light.cardBg, const Color(0xFFFFFFFF));
-      expect(light.cardSubtleBg, const Color(0xFFF1EFEA));
-      expect(light.cardHoverBg, const Color(0xFFEAE7E0));
-      expect(light.border, const Color(0xFFE4E2DC));
-      expect(light.borderStrong, const Color(0xFFC8C5BC));
-      expect(light.textPrimary, const Color(0xFF18181B));
-      expect(light.textSecondary, const Color(0xFF52525B));
-      expect(light.textMuted, const Color(0xFF71717A));
-      expect(light.navActiveBg, const Color(0xFFFFF3EB));
-      expect(light.navActiveBorder, const Color(0xFFEA580C));
-      expect(light.navActiveFg, const Color(0xFFC2410C));
-      expect(light.infoBg, const Color(0xFFFFF3EB));
-      expect(light.infoBorder, const Color(0xFFEA580C));
-      expect(light.infoFg, const Color(0xFF9A3412));
+    const light = YqPalette.light;
+    expect(light.canvasBg, const Color(0xFFF6F5F2));
+    expect(light.sidebarBg, const Color(0xFFFCFBF9));
+    expect(light.cardBg, const Color(0xFFFFFFFF));
+    expect(light.cardSubtleBg, const Color(0xFFF1EFEA));
+    expect(light.cardHoverBg, const Color(0xFFEAE7E0));
+    expect(light.border, const Color(0xFFE4E2DC));
+    expect(light.borderStrong, const Color(0xFFC8C5BC));
+    expect(light.textPrimary, const Color(0xFF18181B));
+    expect(light.textSecondary, const Color(0xFF52525B));
+    expect(light.textMuted, const Color(0xFF71717A));
+    expect(light.navActiveBg, const Color(0xFFFFF3EB));
+    expect(light.navActiveBorder, const Color(0xFFEA580C));
+    expect(light.navActiveFg, const Color(0xFFC2410C));
+    expect(light.infoBg, const Color(0xFFFFF3EB));
+    expect(light.infoBorder, const Color(0xFFEA580C));
+    expect(light.infoFg, const Color(0xFF9A3412));
 
-      final inspectedColors = <Color>[
-        YqTheme.primary,
-        YqTheme.primaryDark,
-        YqTheme.emerald,
-        YqTheme.emeraldBright,
-        ...YqTheme.uuAccentGradient.colors,
-        ...YqTheme.glassCardGradient(true).colors,
-        ...YqTheme.glassCardGradient(false).colors,
-        ...YqTheme.uuHeroGradient(true).colors,
-        ...YqTheme.uuHeroGradient(false).colors,
-        dark.canvasBg,
-        dark.sidebarBg,
-        dark.cardBg,
-        dark.cardSubtleBg,
-        dark.cardHoverBg,
-        dark.border,
-        dark.borderStrong,
-        dark.navActiveBg,
-        dark.navActiveBorder,
-        dark.navActiveFg,
-        dark.okBg,
-        dark.okBorder,
-        dark.okFg,
-        dark.infoBg,
-        dark.infoBorder,
-        dark.infoFg,
-        light.canvasBg,
-        light.sidebarBg,
-        light.cardBg,
-        light.cardSubtleBg,
-        light.cardHoverBg,
-        light.border,
-        light.borderStrong,
-        light.navActiveBg,
-        light.navActiveBorder,
-        light.navActiveFg,
-        light.okBg,
-        light.okBorder,
-        light.okFg,
-        light.infoBg,
-        light.infoBorder,
-        light.infoFg,
-      ];
+    final inspectedColors = <Color>[
+      YqTheme.primary,
+      YqTheme.primaryDark,
+      YqTheme.emerald,
+      YqTheme.emeraldBright,
+      ...YqTheme.uuAccentGradient.colors,
+      ...YqTheme.glassCardGradient(true).colors,
+      ...YqTheme.glassCardGradient(false).colors,
+      ...YqTheme.uuHeroGradient(true).colors,
+      ...YqTheme.uuHeroGradient(false).colors,
+      dark.canvasBg,
+      dark.sidebarBg,
+      dark.cardBg,
+      dark.cardSubtleBg,
+      dark.cardHoverBg,
+      dark.border,
+      dark.borderStrong,
+      dark.navActiveBg,
+      dark.navActiveBorder,
+      dark.navActiveFg,
+      dark.okBg,
+      dark.okBorder,
+      dark.okFg,
+      dark.infoBg,
+      dark.infoBorder,
+      dark.infoFg,
+      light.canvasBg,
+      light.sidebarBg,
+      light.cardBg,
+      light.cardSubtleBg,
+      light.cardHoverBg,
+      light.border,
+      light.borderStrong,
+      light.navActiveBg,
+      light.navActiveBorder,
+      light.navActiveFg,
+      light.okBg,
+      light.okBorder,
+      light.okFg,
+      light.infoBg,
+      light.infoBorder,
+      light.infoFg,
+    ];
 
-      for (final c in inspectedColors) {
-        expect(
-          _isForbiddenPurpleOrIndigo(c),
-          isFalse,
-          reason:
-              'Color 0x${c.toARGB32().toRadixString(16).toUpperCase()} violates anti-purple rule',
-        );
-        expect(
-          _isForbiddenLegacyBlueOrCyan(c),
-          isFalse,
-          reason:
-              'Color 0x${c.toARGB32().toRadixString(16).toUpperCase()} violates zero-legacy-blue/cyan rule',
-        );
-      }
-    },
-  );
-
-  test(
-    'YqTheme.monoStyle enables FontFeature.tabularFigures() and Cascadia Mono / JetBrains Mono / Consolas fallback stack',
-    () {
-      final style = YqTheme.monoStyle(
-        color: const Color(0xFFF8FAFC),
-        fontSize: 28,
-        fontWeight: FontWeight.w800,
-        letterSpacing: 1.6,
-      );
-      expect(style.fontFamily, 'Cascadia Mono');
-      expect(style.fontFamilyFallback, isNotNull);
+    for (final c in inspectedColors) {
       expect(
-        style.fontFamilyFallback,
-        containsAll(<String>['JetBrains Mono', 'Consolas']),
+        _isForbiddenPurpleOrIndigo(c),
+        isFalse,
+        reason:
+            'Color 0x${c.toARGB32().toRadixString(16).toUpperCase()} violates anti-purple rule',
       );
-      expect(style.fontFeatures, contains(const FontFeature.tabularFigures()));
-      expect(style.fontSize, 28);
-      expect(style.fontWeight, FontWeight.w800);
-    },
-  );
+      expect(
+        _isForbiddenLegacyBlueOrCyan(c),
+        isFalse,
+        reason:
+            'Color 0x${c.toARGB32().toRadixString(16).toUpperCase()} violates zero-legacy-blue/cyan rule',
+      );
+    }
+  });
+
+  test('YqTheme.monoStyle enables FontFeature.tabularFigures() and Cascadia Mono / JetBrains Mono / Consolas fallback stack', () {
+    final style = YqTheme.monoStyle(
+      color: const Color(0xFFF8FAFC),
+      fontSize: 28,
+      fontWeight: FontWeight.w800,
+      letterSpacing: 1.6,
+    );
+    expect(style.fontFamily, 'Cascadia Mono');
+    expect(style.fontFamilyFallback, isNotNull);
+    expect(
+      style.fontFamilyFallback,
+      containsAll(<String>['JetBrains Mono', 'Consolas']),
+    );
+    expect(style.fontFeatures, contains(const FontFeature.tabularFigures()));
+    expect(style.fontSize, 28);
+    expect(style.fontWeight, FontWeight.w800);
+  });
 
   testWidgets(
     'YqBrandMark renders assets/brand/yqdesk_icon.png cleanly and YqSectionCard renders 1px specular highlight in Light & Dark themes',
@@ -517,7 +511,10 @@ void main() {
         Theme.of(tester.element(sidebarFinder)).brightness,
         Brightness.dark,
       );
-      expect(find.byKey(const Key('desktop_precision_top_bar')), findsOneWidget);
+      expect(
+        find.byKey(const Key('desktop_precision_top_bar')),
+        findsOneWidget,
+      );
       expect(find.byKey(const Key('global_quick_connect_btn')), findsOneWidget);
 
       // Asymmetric 11:9 Bento dual hero keeps equal bottom & height while local card is wider.
@@ -560,8 +557,7 @@ void main() {
       expect(
         bridge.mockDispatchedCommands.any(
           (c) =>
-              c['op'] == 'connect' &&
-              c['target'] == 'lan:d29ya3N0YXRpb24tMQ',
+              c['op'] == 'connect' && c['target'] == 'lan:d29ya3N0YXRpb24tMQ',
         ),
         isTrue,
       );

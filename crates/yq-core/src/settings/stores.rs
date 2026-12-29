@@ -164,6 +164,12 @@ fn default_auth_on() -> bool {
     true
 }
 
+// Only pre-consent versions wrote a settings file without this field.
+// A new or unfinished profile always serializes an explicit null instead.
+fn legacy_allow_remote() -> Option<bool> {
+    Some(true)
+}
+
 /// `settings.json`: the network registration and this machine's identity.
 /// The defaults honour ruling R-2A-2 — a fresh install has no server
 /// address (ticket and LAN operation work without one).
@@ -181,6 +187,10 @@ pub struct SettingsFile {
     /// The 9-digit short id, cached once registration succeeded.
     pub short_id: Option<String>,
     pub lan_discovery: bool,
+    /// The GUI's inbound-access choice. None defers registration and access
+    /// until setup is complete. The system service uses its own owner policy.
+    #[serde(default = "legacy_allow_remote")]
+    pub allow_remote: Option<bool>,
     /// 验证码连接（auth_mode，Task 11）：临时验证码/访问密码的挑战档。
     #[serde(default = "default_auth_on")]
     pub auth_code: bool,
@@ -239,6 +249,42 @@ pub struct SettingsFile {
     /// Surge / Sing-box). Defaults to `false`.
     #[serde(default)]
     pub direct_physical_nic: bool,
+    /// Dual-mode connection routing strategy:
+    /// `"auto"` (default: use GNB when running, else standard),
+    /// `"standard"` (strictly skip GNB direct dial & hot-upgrade),
+    /// `"gnb_first"` (always prioritize GNB zero-relay direct + relay->GNB hot-upgrade).
+    #[serde(default = "default_network_route_mode")]
+    pub network_route_mode: String,
+    /// Persisted UI theme mode: `"dark" | "light" | "system"` (default `"dark"`).
+    #[serde(default)]
+    pub theme_mode: String,
+    /// Persisted default stream color mode: `"yuv420" | "yuv444"`.
+    #[serde(default)]
+    pub default_color_mode: String,
+    /// Persisted default stream target FPS (`60 | 120 | 144`, `0` = `60`).
+    #[serde(default)]
+    pub default_target_fps: u16,
+    /// Persisted auto-enable XInput gamepad pass-through on session start.
+    #[serde(default)]
+    pub default_gamepad_auto_enable: bool,
+}
+
+pub const ROUTE_MODE_AUTO: &str = "auto";
+pub const ROUTE_MODE_STANDARD: &str = "standard";
+pub const ROUTE_MODE_GNB_FIRST: &str = "gnb_first";
+
+fn default_network_route_mode() -> String {
+    ROUTE_MODE_AUTO.to_owned()
+}
+
+/// Normalizes any user or persisted routing strategy into one of the three
+/// canonical values (`"auto"`, `"standard"`, `"gnb_first"`).
+pub fn normalize_network_route_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "standard" | "std" | "no_gnb" => ROUTE_MODE_STANDARD,
+        "gnb_first" | "gnb" | "overlay" => ROUTE_MODE_GNB_FIRST,
+        _ => ROUTE_MODE_AUTO,
+    }
 }
 
 impl Default for SettingsFile {
@@ -249,6 +295,7 @@ impl Default for SettingsFile {
             device_alias: String::new(),
             short_id: None,
             lan_discovery: true,
+            allow_remote: None,
             auth_code: true,
             auth_prompt: true,
             auth_dual: false,
@@ -266,6 +313,11 @@ impl Default for SettingsFile {
             device_tags: BTreeMap::new(),
             device_health_cache: BTreeMap::new(),
             direct_physical_nic: false,
+            network_route_mode: default_network_route_mode(),
+            theme_mode: String::new(),
+            default_color_mode: String::new(),
+            default_target_fps: 60,
+            default_gamepad_auto_enable: false,
         }
     }
 }
@@ -1087,6 +1139,7 @@ mod tests {
             device_alias: "desk-one".to_string(),
             short_id: Some("293874622".to_string()),
             lan_discovery: false,
+            allow_remote: Some(false),
             auth_code: false,
             auth_prompt: true,
             auth_dual: true,
@@ -1165,6 +1218,11 @@ mod tests {
                 "16核 · 内存 12/32 GB · 磁盘余 240 GB · 运行 2天".to_string(),
             )]),
             direct_physical_nic: true,
+            network_route_mode: ROUTE_MODE_GNB_FIRST.to_string(),
+            theme_mode: "light".to_string(),
+            default_color_mode: "yuv444".to_string(),
+            default_target_fps: 120,
+            default_gamepad_auto_enable: true,
         };
         settings.save(&file)?;
         assert_eq!(settings.load()?, file);
@@ -1554,6 +1612,7 @@ mod tests {
         }"#;
         std::fs::write(dir.path().join("settings.json"), legacy_json).unwrap();
         let loaded = SettingsStore::open(dir.path())?.load()?;
+        assert_eq!(loaded.allow_remote, Some(true));
         assert!(loaded.recent_devices.is_empty());
         assert!(loaded.overlay_show);
         assert_eq!(loaded.overlay_pos, None);

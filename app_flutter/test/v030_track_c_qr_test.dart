@@ -29,6 +29,16 @@ void main() {
     expect(matrix.isDark(8, matrix.size - 8), isTrue);
   });
 
+  test('YqQrMatrix rejects >106 UTF-8 byte payloads instead of truncating', () {
+    final tooLong = 'https://desktop.homedns.net/${'a' * 100}';
+    expect(YqQrMatrix.tryEncode(tooLong), isNull);
+    expect(() => YqQrMatrix.encode(tooLong), throwsArgumentError);
+
+    // Multi-byte UTF-8 counts UTF-8 bytes, not UTF-16 code units.
+    final cjkTooLong = 'https://desktop.homedns.net/${'中' * 30}';
+    expect(YqQrMatrix.tryEncode(cjkTooLong), isNull);
+  });
+
   testWidgets(
     'AssistScreen QR quick-connect modal renders scannable canvas and fits 360x800 and 1280x800',
     (tester) async {

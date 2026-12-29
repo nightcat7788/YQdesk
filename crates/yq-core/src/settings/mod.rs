@@ -23,8 +23,9 @@ pub use stores::{
     AccountPeersFile, AccountPeersStore, AccountSessionFile, AccountSessionStore, AuthStateFile,
     CodeRefresh, KeymapBinding, KeymapPreset, MAX_DEVICE_TAG_CHARS, MAX_DEVICE_TAGS,
     MAX_HEALTH_SUMMARY_CHARS, MAX_RECENT_DEVICES, MacroStep, PasswordFile, PasswordStoreFile,
-    RecentDevice, SavedPortForwardRule, SettingsFile, SettingsStore, ShortcutMacro, TrustedDevices,
-    TrustedEntry, WolBinding, normalize_device_id, parse_share_text, sanitize_device_tags,
+    ROUTE_MODE_AUTO, ROUTE_MODE_GNB_FIRST, ROUTE_MODE_STANDARD, RecentDevice, SavedPortForwardRule,
+    SettingsFile, SettingsStore, ShortcutMacro, TrustedDevices, TrustedEntry, WolBinding,
+    normalize_device_id, normalize_network_route_mode, parse_share_text, sanitize_device_tags,
     sanitize_health_summary,
 };
 

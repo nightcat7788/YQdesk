@@ -17,7 +17,7 @@ use crate::protocol::{
     FILE_CHUNK_LEN, FILE_CHUNK_MAX_LEN, FILE_MAX_SIZE, FILE_STREAMS, TransferId,
 };
 
-/// The streaming hash buffer: 8 MiB, as the plan pins.
+/// Upper bound on the streaming hash buffer.
 const HASH_BUF_LEN: usize = 8 * 1024 * 1024;
 
 /// The message of the [`io::Error`] the stride walk returns when the
@@ -26,17 +26,27 @@ const HASH_BUF_LEN: usize = 8 * 1024 * 1024;
 /// engine knows it armed the cancel flag itself).
 const CANCELLED_MSG: &str = "transfer cancelled";
 
-/// Streams `path` through SHA-256 with an 8 MiB buffer and returns the
+/// Streams `path` through SHA-256 with an at-most-8 MiB buffer and returns the
 /// digest. A file that changes size while being hashed, disappears or
 /// cannot be opened surfaces here as an error — the digest and the
 /// offered size must describe the same bytes.
 pub fn hash_file(path: &Path) -> io::Result<[u8; 32]> {
-    let expected = fs::metadata(path)?.len();
+    hash_sized_file(path, fs::metadata(path)?.len())
+}
+
+/// Size the scratch buffer to the entry, keeping one byte for the EOF probe
+/// even when the file was reported empty.
+fn hash_buffer(expected: u64) -> Vec<u8> {
+    vec![0u8; expected.clamp(1, HASH_BUF_LEN as u64) as usize]
+}
+
+/// Reuse the length obtained while planning or reconciling a manifest.
+pub(super) fn hash_sized_file(path: &Path, expected: u64) -> io::Result<[u8; 32]> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; HASH_BUF_LEN];
+    let mut buf = hash_buffer(expected);
     let mut hashed = 0u64;
-    loop {
+    while hashed <= expected {
         let read = file.read(&mut buf)?;
         if read == 0 {
             break;
@@ -75,7 +85,7 @@ pub fn plan_transfer(path: &Path, id: TransferId) -> io::Result<OfferMeta> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
     let size = md.len();
     refuse_over_cap(size)?;
-    let sha256 = hash_file(path)?;
+    let sha256 = hash_sized_file(path, size)?;
     Ok(OfferMeta {
         id,
         name,
@@ -131,6 +141,32 @@ pub async fn send_stream_into<E>(
     meta: &OfferMeta,
     stream_index: u8,
     start_offset: u64,
+    paused: watch::Receiver<bool>,
+    cancelled: watch::Receiver<bool>,
+    emit: E,
+) -> io::Result<u64>
+where
+    E: AsyncFnMut(u64, &[u8]) -> io::Result<()>,
+{
+    send_stream_from(
+        tokio::fs::File::open(path),
+        meta,
+        stream_index,
+        start_offset,
+        paused,
+        cancelled,
+        emit,
+    )
+    .await
+}
+
+/// The engine supplies a guarded open. Defer polling until the offer has
+/// been validated, then keep using that handle across all async reads.
+pub(super) async fn send_stream_from<E>(
+    open: impl std::future::Future<Output = io::Result<tokio::fs::File>>,
+    meta: &OfferMeta,
+    stream_index: u8,
+    start_offset: u64,
     mut paused: watch::Receiver<bool>,
     mut cancelled: watch::Receiver<bool>,
     mut emit: E,
@@ -178,7 +214,7 @@ where
     let chunk = meta.chunk_len as usize;
     let stride = u64::from(meta.streams) * u64::from(meta.chunk_len);
     let mut buf = vec![0u8; chunk];
-    let mut file = tokio::fs::File::open(path).await?;
+    let mut file = open.await?;
     let mut sent = 0u64;
     let mut offset = u64::from(stream_index) * u64::from(meta.chunk_len);
     while offset < meta.size {
@@ -265,6 +301,27 @@ fn cancelled_error() -> io::Error {
 mod tests {
     use super::*;
     use std::io::ErrorKind;
+
+    #[test]
+    fn hashing_uses_the_planned_size_and_still_probes_for_growth() {
+        assert_eq!(hash_buffer(0).len(), 1);
+        assert_eq!(hash_buffer(27).len(), 27);
+        assert_eq!(hash_buffer(FILE_MAX_SIZE).len(), HASH_BUF_LEN);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("entry");
+        fs::write(&path, b"abc").unwrap();
+        let expected: [u8; 32] = Sha256::digest(b"abc").into();
+        assert_eq!(hash_sized_file(&path, 3).unwrap(), expected);
+        for stale_size in [0, 2, 4] {
+            assert_eq!(
+                hash_sized_file(&path, stale_size).unwrap_err().kind(),
+                ErrorKind::UnexpectedEof
+            );
+        }
+        fs::write(&path, []).unwrap();
+        let empty: [u8; 32] = Sha256::digest([]).into();
+        assert_eq!(hash_sized_file(&path, 0).unwrap(), empty);
+    }
 
     #[test]
     fn a_transfer_above_the_size_cap_is_not_planned() {

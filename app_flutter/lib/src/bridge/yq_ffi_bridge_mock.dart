@@ -131,9 +131,11 @@ extension _YqFfiBridgeMock on YqFfiBridge {
     final op = cmd['op']?.toString() ?? '';
     switch (op) {
       case 'toggle_allow_remote':
-        final next = !_state.allowRemote;
+      case 'set_allow_remote':
+        final next = cmd['enabled'] as bool? ?? !_state.allowRemote;
         _state = _state.copyWith(
           allowRemote: next,
+          needsAccessSetup: false,
           assistHint: next ? '已允许远程控制本机' : '已暂停接收远程协助连接',
           share: (!next && _state.share.active)
               ? const YqShareLinkState(
@@ -150,6 +152,12 @@ extension _YqFfiBridgeMock on YqFfiBridge {
         return const YqCommandResult(ok: true);
 
       case 'new_ticket':
+        if (_state.service.running) {
+          return const YqCommandResult(
+            ok: false,
+            message: '系统服务接管期间无法刷新直连票据',
+          );
+        }
         final code = _randomCode(6);
         _state = _state.copyWith(
           deviceCode: code,
@@ -208,19 +216,13 @@ extension _YqFfiBridgeMock on YqFfiBridge {
         final uri = Uri.tryParse(serverUrl);
         final validHost =
             uri != null &&
-            (uri.scheme == 'http' ||
-                uri.scheme == 'https' ||
-                uri.scheme == 'wss' ||
-                uri.scheme == 'ws') &&
+            (serverUrl.startsWith('http://') ||
+                serverUrl.startsWith('https://')) &&
             uri.host.isNotEmpty;
         if (!validHost) {
           _state = _state.copyWith(
-            serverUrl: serverUrl,
-            registrationCode: regCode,
             networkStatus: '注册失败：服务器地址格式无效，请使用 https:// 或 http://',
             networkStatusKind: YqNetworkStatusKind.error,
-            footerOnline: false,
-            footerStatus: '目录服务器连接异常',
           );
           return const YqCommandResult(ok: false, message: '服务器地址格式无效');
         }
@@ -255,6 +257,45 @@ extension _YqFfiBridgeMock on YqFfiBridge {
               ? '已开启物理网卡穿透代理直连，新会话将优先绕过 TUN 虚拟路由'
               : '已关闭物理网卡穿透代理直连，恢复系统默认路由',
         );
+
+      case 'set_network_route_mode':
+        final rawMode = (cmd['mode']?.toString() ?? 'auto')
+            .trim()
+            .toLowerCase();
+        final normalized = switch (rawMode) {
+          'standard' || 'std' || 'no_gnb' => 'standard',
+          'gnb_first' || 'gnb' || 'overlay' => 'gnb_first',
+          _ => 'auto',
+        };
+        _state = _state.copyWith(networkRouteMode: normalized);
+        final msg = switch (normalized) {
+          'standard' => '已切换为「标准直连+中继」模式：严格跳过 GNB 探测，直走 QUIC/中继',
+          'gnb_first' => '已切换为「GNB 专网优先」模式：优先 2.5s 零中继直拨并启用中继→GNB 热切',
+          _ => '已切换为「自动推荐」模式：未开 GNB 零开销直连，开启 GNB 后自动优先直拨',
+        };
+        return YqCommandResult(ok: true, message: msg);
+
+      case 'trigger_gnb_hot_upgrade':
+        if (!_state.session.isActive) {
+          return const YqCommandResult(ok: false, message: '当前没有活跃远控会话');
+        }
+        _state = _state.copyWith(
+          session: _state.session.copyWith(
+            hudRelay: false,
+            hudPathKind: 'gnb',
+            hudGnbUpgradeReady: false,
+            hudPeerGnbIp: _state.session.hudPeerGnbIp.isNotEmpty
+                ? _state.session.hudPeerGnbIp
+                : '10.199.0.2',
+            hudLocalGnbIp: _state.session.hudLocalGnbIp.isNotEmpty
+                ? _state.session.hudLocalGnbIp
+                : (_state.gnb.virtualIp.isNotEmpty
+                      ? _state.gnb.virtualIp
+                      : '10.199.0.1'),
+            notice: '已切换至 OpenGNB 零中继直连',
+          ),
+        );
+        return const YqCommandResult(ok: true, message: '正在切换至 OpenGNB 零中继直连…');
 
       case 'set_lan_discovery':
         final enabled = cmd['enabled'] == true;
@@ -333,6 +374,23 @@ extension _YqFfiBridgeMock on YqFfiBridge {
 
       case 'set_overlay_show':
         _state = _state.copyWith(overlayShow: cmd['show'] == true);
+        return const YqCommandResult(ok: true);
+
+      case 'save_ui_preferences':
+        _state = _state.copyWith(
+          themeMode: cmd['themeMode'] is String
+              ? (cmd['themeMode'] as String)
+              : null,
+          defaultColorMode: cmd['defaultColorMode'] is String
+              ? (cmd['defaultColorMode'] as String)
+              : null,
+          defaultTargetFps: cmd['defaultTargetFps'] is num
+              ? (cmd['defaultTargetFps'] as num).toInt()
+              : null,
+          defaultGamepadAutoEnable: cmd['defaultGamepadAutoEnable'] is bool
+              ? (cmd['defaultGamepadAutoEnable'] as bool)
+              : null,
+        );
         return const YqCommandResult(ok: true);
 
       case 'save_security':
@@ -2107,7 +2165,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
             tunDetected: false,
             tunSummary: '',
             proxyRulesSnippet:
-                '# YQdesk 直连分流规则 (Clash / Mihomo / Surge)\nrules:\n  - PROCESS-NAME,yqdesk_flutter.exe,DIRECT\n  - DOMAIN,$hostLabel,DIRECT',
+                '# YQdesk + OpenGNB 直连分流规则 (Clash / Mihomo / Surge)\n# 放行本地进程、OpenGNB 虚拟网段 (10.199.0.0/16)、Index 寻址 (UDP 9001) 与局域网信标 (UDP 48710)\nrules:\n  - PROCESS-NAME,yqdesk_flutter.exe,DIRECT\n  - PROCESS-NAME,gnb.exe,DIRECT\n  - IP-CIDR,10.199.0.0/16,DIRECT,no-resolve\n  - DOMAIN,$hostLabel,DIRECT',
             routerAiPrompt:
                 '我正在使用基于 QUIC/iroh 的 YQdesk 远程桌面，服务器：$hostLabel，请帮我排查路由器 IPv6 / UPnP 与 Clash TUN 直连规则。',
           ),
@@ -2336,6 +2394,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
       case 'service_install':
         const msg = '无人值守系统服务已安装并启动，已继承当前设备 ID 与访问密码';
         _state = _state.copyWith(
+          ticket: '',
           service: svc.copyWith(
             installed: true,
             running: true,
@@ -2408,6 +2467,7 @@ extension _YqFfiBridgeMock on YqFfiBridge {
         }
         const msg = '无人值守系统服务已启动，已开启 UAC 与锁屏穿透';
         _state = _state.copyWith(
+          ticket: '',
           service: svc.copyWith(
             installed: true,
             running: true,
@@ -2730,9 +2790,14 @@ extension _YqFfiBridgeMock on YqFfiBridge {
           final isSelf = d.isSelf || (selfId.isNotEmpty && cleanId == selfId);
           if (d.online && !isSelf && !assignedOnlinePeer) {
             assignedOnlinePeer = true;
-            return d.copyWith(gnbIp: '10.199.0.2');
+            return d.copyWith(gnbIp: '10.199.0.2', gnbDirect: true);
           }
-          return d.gnbIp.isEmpty ? d : d.copyWith(gnbIp: '');
+          if (isSelf) {
+            return d.copyWith(gnbIp: '10.199.0.1', gnbDirect: true);
+          }
+          return d.gnbIp.isEmpty
+              ? d
+              : d.copyWith(gnbIp: '', gnbDirect: false);
         })
         .toList(growable: false);
 

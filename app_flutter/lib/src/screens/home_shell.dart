@@ -7,14 +7,17 @@ import '../bridge/yq_ffi_bridge.dart';
 import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
 import '../widgets/dialogs.dart';
+import 'access_setup_screen.dart';
 import 'assist_screen.dart';
 import 'devices_screen.dart';
+import 'gnb_screen.dart';
 import 'settings_screen.dart';
 
 enum YqNavTab {
-  assist('远程协助', '本机识别码与伙伴远控驾驶舱', Icons.connect_without_contact_rounded),
-  devices('我的设备', '目录与局域网受控设备矩阵', Icons.devices_rounded),
-  settings('设置', '安全策略、网络与 OpenGNB 参数', Icons.settings_rounded);
+  assist('远程协助', '连接其他设备，或将本机信息分享给信任的人', Icons.connected_tv_rounded),
+  gnb('GNB 内网', '查看组网状态，连接内网设备', Icons.hub_rounded),
+  devices('我的设备', '管理账号设备和局域网设备', Icons.devices_rounded),
+  settings('设置', '管理外观、访问权限和网络', Icons.settings_rounded);
 
   const YqNavTab(this.label, this.subtitle, this.icon);
   final String label;
@@ -40,12 +43,17 @@ class HomeShell extends StatefulWidget {
 
 class _HomeShellState extends State<HomeShell> {
   YqNavTab _currentTab = YqNavTab.assist;
+  final _settingsKey = GlobalKey<SettingsScreenState>();
   YqSettingsSection _settingsSection = YqSettingsSection.general;
   bool _quickConnectOpen = false;
 
   @override
   void initState() {
     super.initState();
+    final state = widget.bridge.state;
+    if (state.gnb.supported && state.networkRouteMode == 'gnb_first') {
+      _currentTab = YqNavTab.gnb;
+    }
     HardwareKeyboard.instance.addHandler(_handleGlobalKeyEvent);
   }
 
@@ -66,7 +74,8 @@ class _HomeShellState extends State<HomeShell> {
       return false;
     }
     final state = widget.bridge.state;
-    if (state.session.isActive ||
+    if (state.needsAccessSetup ||
+        state.session.isActive ||
         state.prompt != null ||
         state.session.pinAlert != null) {
       return false;
@@ -84,7 +93,12 @@ class _HomeShellState extends State<HomeShell> {
     try {
       final res = await showDialog<YqCommandResult>(
         context: context,
-        builder: (_) => YqQuickConnectDialog(bridge: widget.bridge),
+        builder: (_) => YqQuickConnectDialog(
+          bridge: widget.bridge,
+          beforeConnect: _currentTab == YqNavTab.settings
+              ? _confirmLeaveSettings
+              : null,
+        ),
       );
       if (res != null && mounted && !res.ok && res.message.isNotEmpty) {
         ScaffoldMessenger.of(context)
@@ -103,9 +117,44 @@ class _HomeShellState extends State<HomeShell> {
     });
   }
 
-  void _selectTab(YqNavTab tab) {
+  void _openGnbSettings(bool route) {
+    _openNetworkSettings();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _settingsKey.currentState?.showGnbSection(route: route);
+    });
+  }
+
+  Future<bool> _confirmLeaveSettings() async {
+    if (_settingsKey.currentState?.hasUnsavedChanges != true) return true;
+    final discard = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('放弃未保存的更改？'),
+        content: const Text('离开设置后，尚未保存的内容将会丢失。'),
+        actions: [
+          TextButton(
+            key: const Key('settings_keep_editing'),
+            autofocus: true,
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('继续编辑'),
+          ),
+          FilledButton(
+            key: const Key('settings_discard_changes'),
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('放弃更改'),
+          ),
+        ],
+      ),
+    );
+    return discard == true;
+  }
+
+  Future<void> _selectTab(YqNavTab tab) async {
+    if (tab != _currentTab && _currentTab == YqNavTab.settings) {
+      if (!await _confirmLeaveSettings() || !mounted) return;
+    }
     setState(() => _currentTab = tab);
-    if (tab == YqNavTab.devices) {
+    if (tab == YqNavTab.devices || tab == YqNavTab.gnb) {
       widget.bridge.refresh();
     }
   }
@@ -135,19 +184,37 @@ class _HomeShellState extends State<HomeShell> {
 
   @override
   Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: widget.bridge,
+      builder: (context, _) => _buildContent(context),
+    );
+  }
+
+  Widget _buildContent(BuildContext context) {
     final state = widget.bridge.state;
+    if (state.needsAccessSetup && !state.service.running) {
+      return AccessSetupScreen(bridge: widget.bridge);
+    }
     final p = YqTheme.paletteOf(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final isDesktop =
         MediaQuery.sizeOf(context).width >= YqTheme.desktopBreakpoint;
+    final online = widget.bridge.isNative && state.footerOnline;
+    final status = widget.bridge.isNative ? state.footerStatus : '离线演示模式';
 
     final body = switch (_currentTab) {
       YqNavTab.assist => AssistScreen(bridge: widget.bridge),
+      YqNavTab.gnb => GnbScreen(
+        bridge: widget.bridge,
+        onSettings: _openGnbSettings,
+        onDevices: () => _selectTab(YqNavTab.devices),
+      ),
       YqNavTab.devices => DevicesScreen(
         bridge: widget.bridge,
         onOpenNetworkSettings: _openNetworkSettings,
       ),
       YqNavTab.settings => SettingsScreen(
+        key: _settingsKey,
         bridge: widget.bridge,
         themeMode: widget.themeMode,
         onThemeModeChanged: widget.onThemeModeChanged,
@@ -177,10 +244,7 @@ class _HomeShellState extends State<HomeShell> {
                           Color(0x06C2410C),
                           Colors.transparent,
                         ]
-                      : const [
-                          Color(0x0AEA580C),
-                          Colors.transparent,
-                        ],
+                      : const [Color(0x0AEA580C), Colors.transparent],
                   stops: isDark ? const [0.0, 0.44, 1.0] : const [0.0, 1.0],
                 ),
               ),
@@ -194,10 +258,9 @@ class _HomeShellState extends State<HomeShell> {
               _DesktopPrecisionTopBar(
                 key: const Key('desktop_precision_top_bar'),
                 currentTab: _currentTab,
-                footerOnline: state.footerOnline,
-                footerStatus: state.footerStatus,
                 gnbRunning: state.gnb.running,
                 gnbVirtualIp: state.gnb.virtualIp,
+                onOpenGnb: () => _selectTab(YqNavTab.gnb),
                 onOpenQuickConnect: _openQuickConnectPalette,
               ),
             Expanded(child: body),
@@ -216,8 +279,8 @@ class _HomeShellState extends State<HomeShell> {
               currentTab: _currentTab,
               account: state.account,
               themeMode: widget.themeMode,
-              footerOnline: state.footerOnline,
-              footerStatus: state.footerStatus,
+              footerOnline: online,
+              footerStatus: status,
               onSelectTab: _selectTab,
               onToggleTheme: _cycleThemeMode,
               onAccountTap: _handleAccountAction,
@@ -236,21 +299,49 @@ class _HomeShellState extends State<HomeShell> {
           preferredSize: const Size.fromHeight(1),
           child: Divider(height: 1, thickness: 1, color: p.border),
         ),
-        title: const Row(
-          mainAxisSize: MainAxisSize.min,
+        title: Row(
           children: [
-            YqBrandMark(key: Key('mobile_brand_mark'), size: 28),
-            SizedBox(width: 8),
+            const YqBrandMark(key: Key('mobile_brand_mark'), size: 28),
+            const SizedBox(width: 8),
             Flexible(
-              child: Text(
-                'YQdesk',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'YQdesk',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontFamily: YqTheme.uiFontFamily,
+                      fontFamilyFallback: YqTheme.cjkFontFallback,
+                      color: p.textPrimary,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                  Text(
+                    status.isEmpty ? (online ? '服务在线' : '未连接') : status,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontFamily: YqTheme.uiFontFamily,
+                      fontFamilyFallback: YqTheme.cjkFontFallback,
+                      color: online ? p.okFg : p.textSecondary,
+                      fontSize: 11,
+                    ),
+                  ),
+                ],
               ),
             ),
           ],
         ),
         actions: [
+          IconButton(
+            key: const Key('global_quick_connect_btn'),
+            tooltip: '搜索并连接设备',
+            onPressed: _openQuickConnectPalette,
+            icon: const Icon(Icons.search_rounded, size: 22),
+          ),
           Padding(
             padding: const EdgeInsets.only(right: 4),
             child: _MobileThemeToggleButton(
@@ -267,18 +358,7 @@ class _HomeShellState extends State<HomeShell> {
               onTap: _handleAccountAction,
             ),
           ),
-          Padding(
-            padding: const EdgeInsets.only(right: 8),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 102),
-              child: _FooterStatusPill(
-                online: state.footerOnline,
-                label: state.footerStatus.isNotEmpty
-                    ? state.footerStatus
-                    : (state.footerOnline ? '服务在线' : '未连接'),
-              ),
-            ),
-          ),
+          const SizedBox(width: 6),
         ],
       ),
       body: canvasStack,
@@ -294,7 +374,7 @@ class _HomeShellState extends State<HomeShell> {
               .map(
                 (tab) => NavigationDestination(
                   icon: Icon(tab.icon),
-                  label: tab.label,
+                  label: tab == YqNavTab.gnb ? '内网' : tab.label,
                 ),
               )
               .toList(growable: false),
@@ -384,66 +464,16 @@ class _DesktopSidebar extends StatelessWidget {
                                   ),
                                   const SizedBox(width: 10),
                                   Expanded(
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Row(
-                                          children: [
-                                            Flexible(
-                                              child: Text(
-                                                'YQdesk',
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: TextStyle(
-                                                  color: p.textPrimary,
-                                                  fontSize: 16.5,
-                                                  fontWeight: FontWeight.w800,
-                                                  letterSpacing: 0.25,
-                                                ),
-                                              ),
-                                            ),
-                                            const SizedBox(width: 6),
-                                            Container(
-                                              padding:
-                                                  const EdgeInsets.symmetric(
-                                                    horizontal: 5.5,
-                                                    vertical: 1.5,
-                                                  ),
-                                              decoration: BoxDecoration(
-                                                color: p.navActiveBg,
-                                                borderRadius:
-                                                    BorderRadius.circular(5),
-                                                border: Border.all(
-                                                  color: p.navActiveBorder
-                                                      .withAlpha(140),
-                                                  width: 1.0,
-                                                ),
-                                              ),
-                                              child: Text(
-                                                'PRO',
-                                                style: YqTheme.monoStyle(
-                                                  color: p.navActiveFg,
-                                                  fontSize: 9.5,
-                                                  fontWeight: FontWeight.w800,
-                                                  letterSpacing: 0.4,
-                                                ),
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                        const SizedBox(height: 1),
-                                        Text(
-                                          '4:4:4 · 144Hz',
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: YqTheme.monoStyle(
-                                            color: p.textMuted,
-                                            fontSize: 10.8,
-                                            fontWeight: FontWeight.w600,
-                                          ),
-                                        ),
-                                      ],
+                                    child: Text(
+                                      'YQdesk',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        color: p.textPrimary,
+                                        fontSize: 20,
+                                        fontWeight: FontWeight.w800,
+                                        letterSpacing: -0.4,
+                                      ),
                                     ),
                                   ),
                                 ],
@@ -530,18 +560,16 @@ class _DesktopPrecisionTopBar extends StatefulWidget {
   const _DesktopPrecisionTopBar({
     super.key,
     required this.currentTab,
-    required this.footerOnline,
-    required this.footerStatus,
     required this.gnbRunning,
     required this.gnbVirtualIp,
+    required this.onOpenGnb,
     required this.onOpenQuickConnect,
   });
 
   final YqNavTab currentTab;
-  final bool footerOnline;
-  final String footerStatus;
   final bool gnbRunning;
   final String gnbVirtualIp;
+  final VoidCallback onOpenGnb;
   final VoidCallback onOpenQuickConnect;
 
   @override
@@ -557,13 +585,12 @@ class _DesktopPrecisionTopBarState extends State<_DesktopPrecisionTopBar> {
     final p = YqTheme.paletteOf(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final showSubtitle = MediaQuery.sizeOf(context).width >= 1060;
-    final telemetryLabel = widget.gnbRunning && widget.gnbVirtualIp.isNotEmpty
-        ? 'GNB · ${widget.gnbVirtualIp}'
-        : (widget.footerOnline ? '通道在线' : '离线模式');
-    final telemetryOnline = widget.gnbRunning || widget.footerOnline;
+    final shortcut = Theme.of(context).platform == TargetPlatform.macOS
+        ? '⌘ K'
+        : 'Ctrl+K';
 
     return Container(
-      height: 46,
+      height: 58,
       padding: const EdgeInsets.symmetric(horizontal: 20),
       decoration: BoxDecoration(
         color: p.canvasBg.withAlpha(isDark ? 225 : 235),
@@ -577,7 +604,7 @@ class _DesktopPrecisionTopBarState extends State<_DesktopPrecisionTopBar> {
             widget.currentTab.label,
             style: TextStyle(
               color: p.textPrimary,
-              fontSize: 13.8,
+              fontSize: 16,
               fontWeight: FontWeight.w700,
               letterSpacing: 0.15,
             ),
@@ -592,74 +619,56 @@ class _DesktopPrecisionTopBarState extends State<_DesktopPrecisionTopBar> {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  color: p.textMuted,
-                  fontSize: 12,
+                  color: p.textSecondary,
+                  fontSize: 12.5,
                   fontWeight: FontWeight.w500,
                 ),
               ),
             ),
           ] else
             const Spacer(),
-          const SizedBox(width: 12),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4.5),
-            decoration: BoxDecoration(
-              color: telemetryOnline
-                  ? p.okBg.withAlpha(isDark ? 160 : 210)
-                  : p.cardSubtleBg,
-              borderRadius: BorderRadius.circular(999),
-              border: Border.all(
-                color: telemetryOnline
-                    ? p.okBorder.withAlpha(isDark ? 150 : 130)
-                    : p.border,
+          if (widget.currentTab != YqNavTab.gnb &&
+              widget.gnbRunning &&
+              widget.gnbVirtualIp.isNotEmpty &&
+              showSubtitle) ...[
+            const SizedBox(width: 8),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 205),
+              child: Tooltip(
+                message: '查看 GNB 内网',
+                child: InkWell(
+                  key: const Key('open_gnb_status'),
+                  onTap: widget.onOpenGnb,
+                  borderRadius: BorderRadius.circular(12),
+                  child: _FooterStatusPill(
+                    online: true,
+                    label: 'GNB · ${widget.gnbVirtualIp}',
+                  ),
+                ),
               ),
             ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  width: 6,
-                  height: 6,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: telemetryOnline
-                        ? YqTheme.emerald
-                        : const Color(0xFFF59E0B),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  telemetryLabel,
-                  style: YqTheme.monoStyle(
-                    color: telemetryOnline ? p.okFg : p.textSecondary,
-                    fontSize: 11,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 10),
+            const SizedBox(width: 10),
+          ],
           MouseRegion(
             cursor: SystemMouseCursors.click,
             onEnter: (_) => setState(() => _hovered = true),
             onExit: (_) => setState(() => _hovered = false),
             child: Material(
               color: _hovered ? p.cardHoverBg : p.cardSubtleBg,
-              borderRadius: BorderRadius.circular(999),
+              borderRadius: BorderRadius.circular(10),
               child: InkWell(
                 key: const Key('global_quick_connect_btn'),
-                borderRadius: BorderRadius.circular(999),
+                borderRadius: BorderRadius.circular(10),
                 hoverColor: Colors.transparent,
                 onTap: widget.onOpenQuickConnect,
                 child: AnimatedContainer(
                   duration: const Duration(milliseconds: 140),
                   padding: const EdgeInsets.symmetric(
                     horizontal: 11,
-                    vertical: 5.5,
+                    vertical: 8,
                   ),
                   decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(999),
+                    borderRadius: BorderRadius.circular(10),
                     border: Border.all(
                       color: _hovered
                           ? p.navActiveBorder.withAlpha(180)
@@ -677,7 +686,7 @@ class _DesktopPrecisionTopBarState extends State<_DesktopPrecisionTopBar> {
                       ),
                       const SizedBox(width: 6),
                       Text(
-                        '速连搜索',
+                        '搜索并连接设备',
                         style: TextStyle(
                           color: _hovered ? p.textPrimary : p.textSecondary,
                           fontSize: 12,
@@ -696,7 +705,7 @@ class _DesktopPrecisionTopBarState extends State<_DesktopPrecisionTopBar> {
                           border: Border.all(color: p.border),
                         ),
                         child: Text(
-                          'Ctrl+K',
+                          shortcut,
                           style: YqTheme.monoStyle(
                             color: p.textMuted,
                             fontSize: 10.2,
@@ -776,7 +785,10 @@ class _SidebarNavItemState extends State<_SidebarNavItem> {
             hoverColor: Colors.transparent,
             onTap: widget.onTap,
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10.5),
+              padding: const EdgeInsets.symmetric(
+                horizontal: 12,
+                vertical: 10.5,
+              ),
               child: Row(
                 children: [
                   AnimatedContainer(

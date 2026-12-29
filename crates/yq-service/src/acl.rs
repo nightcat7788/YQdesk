@@ -156,6 +156,64 @@ pub fn current_user_sid_string() -> Result<String, String> {
     Err("仅支持 Windows 平台".to_owned())
 }
 
+#[cfg(windows)]
+pub fn path_owner_sid_string(path: &Path) -> Option<String> {
+    use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+    };
+    use windows::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
+    use windows::core::{PCWSTR, PWSTR};
+
+    if ensure_not_reparse_point(path).is_err() {
+        return None;
+    }
+    let path_wide = to_wide_nul(&path.to_string_lossy());
+    let mut owner_sid = PSID::default();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            PCWSTR(path_wide.as_ptr()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner_sid),
+            None,
+            None,
+            None,
+            &mut sd,
+        )
+    };
+    if status != ERROR_SUCCESS || owner_sid.is_invalid() || owner_sid.0.is_null() {
+        if !sd.0.is_null() {
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(sd.0)));
+            }
+        }
+        return None;
+    }
+    let mut sid_wide = PWSTR::null();
+    let sid = if unsafe { ConvertSidToStringSidW(owner_sid, &mut sid_wide) }.is_ok() {
+        let out = unsafe { sid_wide.to_string().ok() };
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(sid_wide.0.cast())));
+        }
+        out.filter(|s| validate_sid(s).is_ok())
+    } else {
+        None
+    };
+    if !sd.0.is_null() {
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+        }
+    }
+    sid
+}
+
+#[cfg(not(windows))]
+pub fn path_owner_sid_string(_path: &Path) -> Option<String> {
+    None
+}
+
 /// Prepends or updates the explicit SDDL owner (`O:BA` or `O:SY`) on `sddl`.
 pub fn with_protected_owner_sddl(sddl: &str, owner_code: &str) -> String {
     if let Some(rest) = sddl
@@ -399,6 +457,19 @@ pub fn setup_program_data_layout(
     Ok(())
 }
 
+/// Install may also be an upgrade. Even a partially populated store belongs
+/// to the service. Only an explicit sync may replace its data.
+pub fn seed_new_service_store(seed_dir: &Path, private_dir: &Path) -> Result<(), String> {
+    ensure_tree_no_reparse_points(private_dir)?;
+    let first_entry = std::fs::read_dir(private_dir)
+        .and_then(|mut entries| entries.next().transpose())
+        .map_err(|e| format!("无法检查服务私有目录 {}：{e}", private_dir.display()))?;
+    if first_entry.is_none() {
+        seed_user_data(seed_dir, private_dir)?;
+    }
+    Ok(())
+}
+
 /// Copies user configuration files and re-wraps the user-DPAPI `node.key` into
 /// machine-DPAPI inside `private_dir` so the 9-digit Device ID, fixed password,
 /// trusted devices, and pins are inherited 100% intact.
@@ -408,23 +479,33 @@ pub fn seed_user_data(seed_dir: &Path, private_dir: &Path) -> Result<(), String>
         .map_err(|e| format!("无法创建服务私有目录 {}：{e}", private_dir.display()))?;
     ensure_tree_no_reparse_points(private_dir)?;
 
-    let src_key_path = seed_dir.join("node.key");
-    if src_key_path.is_file() {
-        rewrap_node_key_to_machine(&src_key_path, &private_dir.join("node.key"))?;
+    ensure_not_reparse_point(seed_dir)?;
+    if !seed_dir.is_dir() {
+        return Err(format!("同步源目录不可用：{}", seed_dir.display()));
     }
-
-    for name in SEEDED_CONFIG_FILES {
+    let mut files = Vec::new();
+    for name in std::iter::once("node.key").chain(SEEDED_CONFIG_FILES.iter().copied()) {
         let src = seed_dir.join(name);
-        if src.is_file() {
-            let dst = private_dir.join(name);
-            let bytes =
-                std::fs::read(&src).map_err(|e| format!("读取 {} 失败：{e}", src.display()))?;
-            yq_core::settings::write_replaced(&dst, &bytes)
-                .map_err(|e| format!("写入 {} 失败：{e}", dst.display()))?;
+        ensure_not_reparse_point(&src)?;
+        if src
+            .try_exists()
+            .map_err(|e| format!("检查 {} 失败：{e}", src.display()))?
+        {
+            if !src.is_file() {
+                return Err(format!("同步源不是常规文件：{}", src.display()));
+            }
+            files.push((src, private_dir.join(name)));
         }
     }
-
-    Ok(())
+    // Prepare the machine key and all configuration before changing any live file.
+    crate::scm::replace_file_set(private_dir, &files, |src, dst| {
+        if src.file_name() == Some(std::ffi::OsStr::new("node.key")) {
+            return rewrap_node_key_to_machine(src, dst);
+        }
+        let bytes = std::fs::read(src).map_err(|e| format!("读取 {} 失败：{e}", src.display()))?;
+        yq_core::settings::write_replaced(dst, &bytes)
+            .map_err(|e| format!("写入 {} 失败：{e}", dst.display()))
+    })
 }
 
 fn rewrap_node_key_to_machine(src_path: &Path, dst_path: &Path) -> Result<(), String> {
@@ -604,9 +685,39 @@ mod tests {
         std::fs::remove_dir(&junction_private).unwrap();
     }
 
+    #[test]
+    fn failed_sync_does_not_leave_a_partial_private_store() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("settings.json"), b"desktop").unwrap();
+        std::fs::write(src.path().join("password.json"), b"new").unwrap();
+        let settings = dst.path().join("settings.json");
+        std::fs::write(&settings, b"service").unwrap();
+        std::fs::create_dir(dst.path().join("password.json")).unwrap();
+        let error = seed_user_data(src.path(), dst.path()).unwrap_err();
+        assert!(error.contains("password.json"));
+        assert_eq!(std::fs::read(&settings).unwrap(), b"service");
+        assert_eq!(std::fs::read_dir(dst.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn install_preserves_a_partially_initialized_store_but_sync_can_replace_it() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("settings.json"), b"desktop").unwrap();
+        std::fs::write(src.path().join("password.json"), b"new").unwrap();
+        let settings = dst.path().join("settings.json");
+        std::fs::write(&settings, b"service").unwrap();
+        seed_new_service_store(src.path(), dst.path()).unwrap();
+        assert_eq!(std::fs::read(&settings).unwrap(), b"service");
+        assert!(!dst.path().join("password.json").exists());
+        seed_user_data(src.path(), dst.path()).unwrap();
+        assert_eq!(std::fs::read(&settings).unwrap(), b"desktop");
+    }
+
     #[cfg(windows)]
     #[test]
-    fn seed_user_data_inherits_node_key_and_config_files_in_tempdir() {
+    fn install_inherits_node_key_and_config_only_on_first_install() {
         use yq_core::transport::keys::SecretStore;
         use yq_platform_windows::dpapi::DpapiFileStore;
 
@@ -636,7 +747,17 @@ mod tests {
         )
         .unwrap();
 
-        seed_user_data(src.path(), dst.path()).unwrap();
+        seed_new_service_store(src.path(), dst.path()).unwrap();
+        // A later desktop launch may have created a different identity.
+        DpapiFileStore::new(src.path().join("node.key"))
+            .save(&iroh::SecretKey::generate())
+            .unwrap();
+        std::fs::write(
+            src.path().join("settings.json"),
+            br#"{"shortId":"987654321"}"#,
+        )
+        .unwrap();
+        seed_new_service_store(src.path(), dst.path()).unwrap();
 
         let loaded = DpapiFileStore::new_machine(dst.path().join("node.key"))
             .load()

@@ -9,25 +9,12 @@
 #include <thread>
 #include <vector>
 
+#include "utils.h"
+
 namespace {
 
 constexpr const char kVideoTextureChannelName[] = "com.yqdesk/video_texture";
 constexpr const wchar_t kYqFfiDllName[] = L"yq_ffi.dll";
-
-std::string WideToUtf8(const wchar_t* wide) {
-  if (wide == nullptr || *wide == L'\0') {
-    return "";
-  }
-  const int required =
-      ::WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr);
-  if (required <= 1) {
-    return "";
-  }
-  std::string utf8(static_cast<size_t>(required - 1), '\0');
-  ::WideCharToMultiByte(CP_UTF8, 0, wide, -1, utf8.data(), required, nullptr,
-                        nullptr);
-  return utf8;
-}
 
 std::vector<std::string> RunNativeFileOpenDialog() {
   std::vector<std::string> paths;
@@ -63,7 +50,7 @@ std::vector<std::string> RunNativeFileOpenDialog() {
               if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH,
                                                  &file_path)) &&
                   file_path != nullptr) {
-                std::string utf8 = WideToUtf8(file_path);
+                std::string utf8 = Utf8FromUtf16(file_path);
                 if (!utf8.empty()) {
                   paths.push_back(std::move(utf8));
                 }
@@ -110,95 +97,6 @@ struct AcquiredFrameContext {
   uint32_t slot_id = 0;
   uint64_t submitted_ns = 0;
 };
-
-std::wstring GetExecutableDirectory() {
-  std::vector<wchar_t> buffer(MAX_PATH, L'\0');
-  DWORD len = ::GetModuleFileNameW(nullptr, buffer.data(),
-                                   static_cast<DWORD>(buffer.size()));
-  while (len == buffer.size() && ::GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
-    buffer.resize(buffer.size() * 2, L'\0');
-    len = ::GetModuleFileNameW(nullptr, buffer.data(),
-                               static_cast<DWORD>(buffer.size()));
-  }
-  if (len == 0) {
-    return L"";
-  }
-  std::wstring full_path(buffer.data(), len);
-  size_t pos = full_path.find_last_of(L"\\/");
-  if (pos == std::wstring::npos) {
-    return L"";
-  }
-  return full_path.substr(0, pos);
-}
-
-std::wstring ParentDirectory(const std::wstring& path) {
-  if (path.empty()) {
-    return L"";
-  }
-  size_t end = path.size();
-  while (end > 0 && (path[end - 1] == L'\\' || path[end - 1] == L'/')) {
-    --end;
-  }
-  size_t pos = path.find_last_of(L"\\/", end > 0 ? end - 1 : 0);
-  if (pos == std::wstring::npos) {
-    return L"";
-  }
-  return path.substr(0, pos);
-}
-
-bool FileExists(const std::wstring& path) {
-  DWORD attrs = ::GetFileAttributesW(path.c_str());
-  return attrs != INVALID_FILE_ATTRIBUTES &&
-         (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
-}
-
-HMODULE TryLoadYqFfiDll(bool* out_owns_module) {
-  *out_owns_module = false;
-
-  // Prefer an already-loaded in-process `yq_ffi.dll` (for example opened by
-  // Dart `DynamicLibrary.open`) so C++ and Dart share identical global state.
-  HMODULE existing = ::GetModuleHandleW(kYqFfiDllName);
-  if (existing != nullptr) {
-    return existing;
-  }
-
-  std::vector<std::wstring> candidates;
-  const std::wstring exe_dir = GetExecutableDirectory();
-  if (!exe_dir.empty()) {
-    candidates.push_back(exe_dir + L"\\yq_ffi.dll");
-    candidates.push_back(exe_dir + L"\\..\\..\\target\\release\\yq_ffi.dll");
-    candidates.push_back(exe_dir + L"\\..\\..\\target\\debug\\yq_ffi.dll");
-
-    // Also walk upward from `build\windows\x64\runner\Release` to repo root.
-    std::wstring cursor = exe_dir;
-    for (int depth = 0; depth < 7; ++depth) {
-      cursor = ParentDirectory(cursor);
-      if (cursor.empty()) {
-        break;
-      }
-      candidates.push_back(cursor + L"\\target\\release\\yq_ffi.dll");
-      candidates.push_back(cursor + L"\\target\\debug\\yq_ffi.dll");
-    }
-  }
-
-  for (const auto& candidate : candidates) {
-    if (!FileExists(candidate)) {
-      continue;
-    }
-    HMODULE loaded = ::LoadLibraryW(candidate.c_str());
-    if (loaded != nullptr) {
-      *out_owns_module = true;
-      return loaded;
-    }
-  }
-
-  // Final fallback to standard Windows DLL search path.
-  HMODULE fallback = ::LoadLibraryW(kYqFfiDllName);
-  if (fallback != nullptr) {
-    *out_owns_module = true;
-  }
-  return fallback;
-}
 
 }  // namespace
 
@@ -358,7 +256,6 @@ void YqVideoTextureBridge::Dispose() {
 
   // Keep `ffi_module_` and `shutdown_fn_` available so `FlutterWindow::OnDestroy`
   // can invoke `ShutdownFfi()` cleanly after `flutter_controller_` is destroyed.
-  owns_module_ = false;
   set_frame_callback_ = nullptr;
   acquire_surface_ = nullptr;
   release_surface_ = nullptr;
@@ -493,8 +390,9 @@ bool YqVideoTextureBridge::EnsureLibraryLoaded() {
     return true;
   }
 
-  bool owns = false;
-  HMODULE mod = TryLoadYqFfiDll(&owns);
+  // Dart loads and initializes the runtime before the first texture or input
+  // request. Never search for another copy with independent global state.
+  HMODULE mod = ::GetModuleHandleW(kYqFfiDllName);
   if (mod == nullptr) {
     return false;
   }
@@ -512,14 +410,10 @@ bool YqVideoTextureBridge::EnsureLibraryLoaded() {
 
   if (set_cb == nullptr || acquire_fn == nullptr || release_fn == nullptr ||
       shutdown_fn == nullptr || mouse_rel_fn == nullptr) {
-    if (owns) {
-      ::FreeLibrary(mod);
-    }
     return false;
   }
 
   ffi_module_ = mod;
-  owns_module_ = owns;
   set_frame_callback_ = set_cb;
   acquire_surface_ = acquire_fn;
   release_surface_ = release_fn;

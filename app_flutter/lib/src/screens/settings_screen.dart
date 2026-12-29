@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../bridge/yq_ffi_bridge.dart';
+import '../models/support_summary.dart';
 import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
 import '../widgets/status_banner.dart';
@@ -35,10 +36,23 @@ class SettingsScreen extends StatefulWidget {
   final ValueChanged<YqSettingsSection> onSectionChanged;
 
   @override
-  State<SettingsScreen> createState() => _SettingsScreenState();
+  State<SettingsScreen> createState() => SettingsScreenState();
 }
 
-class _SettingsScreenState extends State<SettingsScreen> {
+class SettingsScreenState extends State<SettingsScreen> {
+  final _gnbAnchor = GlobalKey();
+  final _routeAnchor = GlobalKey();
+
+  void showGnbSection({required bool route}) {
+    final target = (route ? _routeAnchor : _gnbAnchor).currentContext;
+    if (target != null) {
+      Scrollable.ensureVisible(
+        target,
+        duration: const Duration(milliseconds: 220),
+      );
+    }
+  }
+
   late final TextEditingController _aliasController;
   late final TextEditingController _serverUrlController;
   late final TextEditingController _regCodeController;
@@ -53,6 +67,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _showRegCode = false;
   bool _showNewPassword = false;
   bool _showGnbPasscode = false;
+  bool _aliasDirty = false;
+  String? _aliasError;
+  String? _aliasConfirmation;
+  bool _networkDirty = false;
+  bool _invalidDirectory = false;
   bool _securityDirty = false;
   bool _gnbDirty = false;
   String? _diagExportMessage;
@@ -64,16 +83,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
   late bool _authDual;
   late int _refreshMode;
   late bool _allowTerminal;
-  late bool _accountAutoTrust;
-  late bool _accountRequirePassword;
+
+  bool get hasUnsavedChanges =>
+      _aliasDirty ||
+      _networkDirty ||
+      _securityDirty ||
+      _gnbDirty ||
+      _newPasswordController.text.isNotEmpty ||
+      _confirmPasswordController.text.isNotEmpty;
 
   @override
   void initState() {
     super.initState();
     final st = widget.bridge.state;
-    _aliasController = TextEditingController(
-      text: st.machineAlias.isNotEmpty ? st.machineAlias : st.deviceName,
-    );
+    _aliasController = TextEditingController(text: _savedAlias(st));
     _serverUrlController = TextEditingController(text: st.serverUrl);
     _regCodeController = TextEditingController(text: st.registrationCode);
     _gnbMode = st.gnb.mode;
@@ -90,11 +113,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   void didUpdateWidget(covariant SettingsScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final st = widget.bridge.state;
+    if (!_aliasDirty) {
+      final nextAlias = _savedAlias(st);
+      if (_aliasController.text != nextAlias) {
+        _aliasController.text = nextAlias;
+        _aliasConfirmation = null;
+      }
+    }
+    if (!_networkDirty) {
+      if (_serverUrlController.text != st.serverUrl) {
+        _serverUrlController.text = st.serverUrl;
+      }
+      if (_regCodeController.text != st.registrationCode) {
+        _regCodeController.text = st.registrationCode;
+      }
+    }
     if (!_securityDirty) {
-      _syncSecurityFromState(widget.bridge.state.security);
+      _syncSecurityFromState(st.security);
     }
     if (!_gnbDirty) {
-      _syncGnbFromState(widget.bridge.state.gnb);
+      _syncGnbFromState(st.gnb);
     }
   }
 
@@ -120,8 +159,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _authDual = sec.authDual;
     _refreshMode = sec.refreshMode;
     _allowTerminal = sec.allowTerminal;
-    _accountAutoTrust = sec.accountAutoTrust;
-    _accountRequirePassword = sec.accountRequirePassword;
   }
 
   @override
@@ -138,25 +175,141 @@ class _SettingsScreenState extends State<SettingsScreen> {
     super.dispose();
   }
 
-  void _saveSecurity() {
-    setState(() => _securityDirty = false);
-    final res = widget.bridge.saveSecurity(
-      authCode: _authCode,
-      authPrompt: _authPrompt,
-      authDual: _authDual,
-      refreshMode: _refreshMode,
-      allowTerminal: _allowTerminal,
-      accountAutoTrust: _accountAutoTrust,
-      accountRequirePassword: _accountRequirePassword,
+  String _savedAlias(YqState state) =>
+      state.machineAlias.isNotEmpty ? state.machineAlias : state.deviceName;
+
+  void _saveAlias() {
+    final res = widget.bridge.saveAlias(_aliasController.text.trim());
+    if (!mounted) return;
+    setState(() {
+      _aliasDirty = !res.ok;
+      _aliasError = res.ok
+          ? null
+          : (res.message.isEmpty ? '设备别名保存失败，请重试' : res.message);
+      _aliasConfirmation = res.ok
+          ? (widget.bridge.state.aliasStatus.isNotEmpty
+                ? widget.bridge.state.aliasStatus
+                : '已保存设备别名')
+          : null;
+    });
+  }
+
+  void _networkEdited(String _) {
+    final state = widget.bridge.state;
+    final changed =
+        _serverUrlController.text != state.serverUrl ||
+        _regCodeController.text != state.registrationCode;
+    setState(() {
+      _networkDirty = changed;
+      _invalidDirectory = false;
+    });
+  }
+
+  void _saveNetwork({bool restoreDefault = false}) {
+    final url = restoreDefault
+        ? kYqBuiltinServerUrl
+        : _serverUrlController.text.trim();
+    if (url.isNotEmpty && !isDirectoryAddress(url)) {
+      setState(() => _invalidDirectory = true);
+      return;
+    }
+    final result = widget.bridge.saveNetwork(
+      serverUrl: url,
+      registrationCode: restoreDefault || url.isEmpty
+          ? ''
+          : _regCodeController.text.trim(),
     );
     if (!mounted) return;
+    if (result.ok) {
+      setState(() {
+        _networkDirty = false;
+        _invalidDirectory = false;
+        _showRegCode = false;
+        if (restoreDefault || url.isEmpty) {
+          _serverUrlController.text = url;
+          _regCodeController.clear();
+        }
+      });
+    } else if (widget.bridge.state.networkStatus.isEmpty) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              result.message.isNotEmpty ? result.message : '网络设置保存失败，请检查后重试',
+            ),
+          ),
+        );
+    }
+  }
+
+  void _editSecurity(VoidCallback edit) {
+    final saved = widget.bridge.state.security;
+    setState(() {
+      edit();
+      _securityDirty =
+          _authCode != saved.authCode ||
+          _authPrompt != saved.authPrompt ||
+          _authDual != saved.authDual ||
+          _refreshMode != saved.refreshMode ||
+          _allowTerminal != saved.allowTerminal;
+    });
+  }
+
+  void _saveSecurity({bool? autoTrust, bool? requirePassword}) {
+    // Account switches take effect immediately. The policy card has its
+    // own Save button and must remain a draft when either switch is used.
+    final accountOnly = autoTrust != null || requirePassword != null;
+    final saved = widget.bridge.state.security;
+    final res = widget.bridge.saveSecurity(
+      authCode: accountOnly ? saved.authCode : _authCode,
+      authPrompt: accountOnly ? saved.authPrompt : _authPrompt,
+      authDual: accountOnly ? saved.authDual : _authDual,
+      refreshMode: accountOnly ? saved.refreshMode : _refreshMode,
+      allowTerminal: accountOnly ? saved.allowTerminal : _allowTerminal,
+      accountAutoTrust: autoTrust ?? saved.accountAutoTrust,
+      accountRequirePassword: requirePassword ?? saved.accountRequirePassword,
+    );
+    if (!mounted) return;
+    if (!accountOnly && res.ok) setState(() => _securityDirty = false);
+    final fallback = res.ok
+        ? (accountOnly ? '同账号互信设置已保存' : '安全策略已保存')
+        : '保存失败，请重试';
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
         SnackBar(
-          content: Text(res.message.isNotEmpty ? res.message : '安全策略已保存'),
+          content: Text(res.message.isNotEmpty ? res.message : fallback),
         ),
       );
+  }
+
+  Widget _discardButton(String name, VoidCallback discard) => TextButton.icon(
+    key: Key('discard_${name}_button'),
+    onPressed: () => setState(discard),
+    icon: const Icon(Icons.undo_rounded, size: 17),
+    label: const Text('撤销更改'),
+  );
+
+  Widget _unsavedBadge(String name) {
+    final p = YqTheme.paletteOf(context);
+    return Container(
+      key: Key('${name}_unsaved_badge'),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      decoration: BoxDecoration(
+        color: p.warnBg,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: p.warnBorder),
+      ),
+      child: Text(
+        '未保存更改',
+        style: TextStyle(
+          color: p.warnFg,
+          fontSize: 11.5,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+    );
   }
 
   @override
@@ -255,10 +408,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                                 section: sec,
                                                 selected: widget.section == sec,
                                                 compact: false,
-                                                onTap: () =>
-                                                    widget.onSectionChanged(
-                                                      sec,
-                                                    ),
+                                                onTap: () => widget
+                                                    .onSectionChanged(sec),
                                               ),
                                             ),
                                           )
@@ -322,6 +473,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return YqSectionCard(
       title: '本机信息',
       subtitle: '配置该设备在目录服务器与伙伴列表中显示的易读别名',
+      trailing: _aliasDirty ? _unsavedBadge('alias') : null,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -364,10 +516,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             Container(
               key: const Key('settings_local_device_health'),
               width: double.infinity,
-              padding: const EdgeInsets.symmetric(
-                horizontal: 14,
-                vertical: 11,
-              ),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
               decoration: BoxDecoration(
                 color: p.cardSubtleBg,
                 borderRadius: BorderRadius.circular(10),
@@ -375,11 +524,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
               child: Row(
                 children: [
-                  Icon(
-                    Icons.memory_rounded,
-                    size: 17,
-                    color: p.infoBorder,
-                  ),
+                  Icon(Icons.memory_rounded, size: 17, color: p.infoBorder),
                   const SizedBox(width: 8),
                   Text(
                     '硬件状态',
@@ -411,24 +556,48 @@ class _SettingsScreenState extends State<SettingsScreen> {
           TextField(
             key: const Key('machine_alias_field'),
             controller: _aliasController,
-            decoration: const InputDecoration(
+            onChanged: (value) {
+              final changed = value != _savedAlias(widget.bridge.state);
+              if (_aliasError == null && changed == _aliasDirty) return;
+              setState(() {
+                _aliasDirty = changed;
+                _aliasError = null;
+                _aliasConfirmation = null;
+              });
+            },
+            onSubmitted: (_) => _saveAlias(),
+            decoration: InputDecoration(
               labelText: '设备别名',
               hintText: '例如：办公室主力机',
-              prefixIcon: Icon(Icons.badge_outlined, size: 20),
+              prefixIcon: const Icon(Icons.badge_outlined, size: 20),
+              errorText: _aliasError,
             ),
           ),
           const SizedBox(height: 14),
-          FilledButton.icon(
-            onPressed: () =>
-                widget.bridge.saveAlias(_aliasController.text.trim()),
-            icon: const Icon(Icons.save_rounded, size: 17),
-            label: const Text('保存设备别名'),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              FilledButton.icon(
+                key: const Key('save_alias_button'),
+                onPressed: _saveAlias,
+                icon: const Icon(Icons.save_rounded, size: 17),
+                label: const Text('保存设备别名'),
+              ),
+              if (_aliasDirty)
+                _discardButton('alias', () {
+                  _aliasController.text = _savedAlias(widget.bridge.state);
+                  _aliasDirty = false;
+                  _aliasError = null;
+                }),
+            ],
           ),
-          if (state.aliasStatus.isNotEmpty) ...[
+          if (_aliasConfirmation != null) ...[
             const SizedBox(height: 12),
             YqStatusBanner(
-              kind: YqNetworkStatusKind.info,
-              message: state.aliasStatus,
+              kind: YqNetworkStatusKind.ok,
+              message: _aliasConfirmation!,
             ),
           ],
         ],
@@ -442,7 +611,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       children: [
         YqSectionCard(
           title: '外观与主题',
-          subtitle: '支持高对比度浅色 / 深色双主题，默认自动跟随系统外观',
+          subtitle: '支持高对比度浅色 / 深色 / 跟随系统三态主题，默认钛黑深色并自动保存偏好',
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -614,10 +783,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final msg = vdd.statusMessage.trim();
     final bannerKind =
         (msg.contains('失败') ||
-                msg.contains('错误') ||
-                msg.contains('拒绝') ||
-                msg.contains('不匹配') ||
-                msg.contains('超时'))
+            msg.contains('错误') ||
+            msg.contains('拒绝') ||
+            msg.contains('不匹配') ||
+            msg.contains('超时'))
         ? YqNetworkStatusKind.error
         : (vdd.installed && !vdd.busy
               ? YqNetworkStatusKind.ok
@@ -626,8 +795,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return YqSectionCard(
       key: const Key('settings_vdd_card'),
       title: '虚拟显示器与无屏远控',
-      subtitle:
-          '支持主控自适应零黑边分辨率、无显示器/合盖主机保底远控与无线扩展副屏；本地离线包优先，缺失时自动下载 SHA-256 校验的开源签名 MttVDD 驱动',
+      subtitle: '支持主控自适应零黑边分辨率、无显示器/合盖主机保底远控与无线扩展副屏；本地离线包优先，缺失时自动下载 SHA-256 校验的开源签名 MttVDD 驱动',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -756,8 +924,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return YqSectionCard(
       key: const Key('settings_ai_skill_card'),
       title: 'AI Agent 与命令行集成',
-      subtitle:
-          '通过独立 yq-cli 命令行实现同账号免密直连、无焦点 UI Automation 桌面操控与截屏，并一键配置 Claude Code、Codex 与 Antigravity 技能包',
+      subtitle: '通过独立 yq-cli 命令行实现同账号免密直连、无焦点 UI Automation 桌面操控与截屏，并一键配置 Claude Code、Codex 与 Antigravity 技能包',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -1036,34 +1203,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
         YqSectionCard(
           key: const Key('security_account_trust_card'),
           title: '同账号多设备互信',
-          subtitle: '配置登录同一账号并绑定本机后的 Ed25519 公钥免密直连与高敏设备密码二次校验策略',
+          subtitle: '已绑定设备的免密连接与密码验证。此处更改立即生效。',
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               YqCheckTile(
                 key: const Key('security_account_auto_trust'),
-                value: _accountAutoTrust,
+                value: state.security.accountAutoTrust,
                 title: '允许同账号绑定设备免密直连',
                 subtitle: '同账号下的已绑定设备发起远控时自动授信，无需每次输入验证码或弹窗同意',
-                onChanged: (v) {
-                  setState(() {
-                    _accountAutoTrust = v;
-                  });
-                  _saveSecurity();
-                },
+                onChanged: (v) => _saveSecurity(autoTrust: v),
               ),
               const SizedBox(height: 10),
               YqCheckTile(
                 key: const Key('security_account_require_password'),
-                value: _accountRequirePassword,
+                value: state.security.accountRequirePassword,
                 title: '同账号连接仍要求验证本机固定访问密码',
                 subtitle: '适用于高敏感设备：开启后即使同账号设备也需通过「凭密码连接」输入本机固定密码',
-                onChanged: (v) {
-                  setState(() {
-                    _accountRequirePassword = v;
-                  });
-                  _saveSecurity();
-                },
+                onChanged: (v) => _saveSecurity(requirePassword: v),
               ),
             ],
           ),
@@ -1072,42 +1229,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         YqSectionCard(
           title: '远控认证策略',
           subtitle: '选择本机接受远程协助时的验证方式与临时验证码刷新周期',
-          trailing: _securityDirty
-              ? Container(
-                  key: const Key('security_unsaved_badge'),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 5,
-                  ),
-                  decoration: BoxDecoration(
-                    color: p.warnBg,
-                    borderRadius: BorderRadius.circular(999),
-                    border: Border.all(color: p.warnBorder, width: 1.25),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Container(
-                        width: 7,
-                        height: 7,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: p.warnBorder,
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      Text(
-                        '未保存更改',
-                        style: TextStyle(
-                          color: p.warnFg,
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ],
-                  ),
-                )
-              : null,
+          trailing: _securityDirty ? _unsavedBadge('security') : null,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -1115,30 +1237,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 value: _authCode,
                 title: '允许使用访问验证码直接接入',
                 subtitle: '远端输入正确验证码即可通过验证',
-                onChanged: (v) => setState(() {
-                  _securityDirty = true;
-                  _authCode = v;
-                }),
+                onChanged: (v) => _editSecurity(() => _authCode = v),
               ),
               const SizedBox(height: 10),
               YqCheckTile(
                 value: _authPrompt,
                 title: '允许通过本机弹窗手动同意',
                 subtitle: '收到连接请求时弹出授权框，可按次选择“控制桌面”或“仅观看”',
-                onChanged: (v) => setState(() {
-                  _securityDirty = true;
-                  _authPrompt = v;
-                }),
+                onChanged: (v) => _editSecurity(() => _authPrompt = v),
               ),
               const SizedBox(height: 10),
               YqCheckTile(
                 value: _authDual,
                 title: '启用双重认证（验证码 + 弹窗同意）',
                 subtitle: '最高安全级别：远端既要提供正确验证码，又必须经本机手动确认',
-                onChanged: (v) => setState(() {
-                  _securityDirty = true;
-                  _authDual = v;
-                }),
+                onChanged: (v) => _editSecurity(() => _authDual = v),
               ),
               const SizedBox(height: 10),
               YqCheckTile(
@@ -1146,10 +1259,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 value: _allowTerminal,
                 title: '允许远程终端（PowerShell / Bash）',
                 subtitle: '开启后允许具备完全控制权限的主控端打开加密远程终端；仅观看会话始终禁止访问终端',
-                onChanged: (v) => setState(() {
-                  _securityDirty = true;
-                  _allowTerminal = v;
-                }),
+                onChanged: (v) => _editSecurity(() => _allowTerminal = v),
               ),
               const SizedBox(height: 16),
               Text(
@@ -1163,10 +1273,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               const SizedBox(height: 8),
               YqSegmentedPills<int>(
                 value: _refreshMode,
-                onChanged: (v) => setState(() {
-                  _securityDirty = true;
-                  _refreshMode = v;
-                }),
+                onChanged: (v) => _editSecurity(() => _refreshMode = v),
                 options: const [
                   YqPillOption(value: 0, label: '仅手动刷新'),
                   YqPillOption(value: 1, label: '每日自动刷新'),
@@ -1174,11 +1281,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ],
               ),
               const SizedBox(height: 16),
-              FilledButton.icon(
-                key: const Key('save_security_button'),
-                onPressed: _saveSecurity,
-                icon: const Icon(Icons.shield_rounded, size: 17),
-                label: const Text('保存安全策略'),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  FilledButton.icon(
+                    key: const Key('save_security_button'),
+                    onPressed: _saveSecurity,
+                    icon: const Icon(Icons.shield_rounded, size: 17),
+                    label: const Text('保存安全策略'),
+                  ),
+                  if (_securityDirty)
+                    _discardButton('security', () {
+                      _syncSecurityFromState(widget.bridge.state.security);
+                      _securityDirty = false;
+                    }),
+                ],
               ),
             ],
           ),
@@ -1205,8 +1324,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               TextField(
+                key: const Key('settings_new_password'),
                 controller: _newPasswordController,
                 obscureText: !_showNewPassword,
+                autocorrect: false,
+                enableSuggestions: false,
                 decoration: InputDecoration(
                   labelText: '新访问密码',
                   hintText: '至少 12 位字符',
@@ -1223,8 +1345,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
               const SizedBox(height: 10),
               TextField(
+                key: const Key('settings_confirm_password'),
                 controller: _confirmPasswordController,
                 obscureText: !_showNewPassword,
+                autocorrect: false,
+                enableSuggestions: false,
                 decoration: const InputDecoration(
                   labelText: '确认新密码',
                   hintText: '再次输入以确认',
@@ -1232,11 +1357,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
               const SizedBox(height: 14),
               FilledButton(
+                key: const Key('settings_update_password'),
                 onPressed: () {
-                  widget.bridge.changePassword(
+                  final result = widget.bridge.changePassword(
                     password: _newPasswordController.text,
                     confirm: _confirmPasswordController.text,
                   );
+                  if (result.ok) {
+                    _newPasswordController.clear();
+                    _confirmPasswordController.clear();
+                    setState(() => _showNewPassword = false);
+                  }
                 },
                 child: const Text('更新访问密码'),
               ),
@@ -1590,16 +1721,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
         YqSectionCard(
           title: '目录与中继服务器',
           subtitle: '配置自建目录服务器地址与团队注册码，实时反馈注册与握手结果',
+          trailing: _networkDirty ? _unsavedBadge('network') : null,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               TextField(
                 key: const Key('network_server_url_field'),
                 controller: _serverUrlController,
+                keyboardType: TextInputType.url,
+                autocorrect: false,
+                enableSuggestions: false,
+                onChanged: (value) {
+                  _regCodeController.clear();
+                  _showRegCode = false;
+                  _networkEdited(value);
+                },
                 decoration: const InputDecoration(
                   labelText: '服务器地址 (Server URL)',
                   hintText: kYqBuiltinServerUrl,
-                  helperText: '已内置官方 HTTPS 服务器（https://desktop.homedns.net），开箱即连免填配置',
+                  helperText: '更改地址会清除注册码。留空可停用目录服务。',
+                  helperMaxLines: 3,
                   prefixIcon: Icon(Icons.cloud_outlined, size: 20),
                 ),
               ),
@@ -1607,6 +1748,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
               TextField(
                 key: const Key('network_reg_code_field'),
                 controller: _regCodeController,
+                autocorrect: false,
+                enableSuggestions: false,
+                onChanged: _networkEdited,
                 obscureText: !_showRegCode,
                 decoration: InputDecoration(
                   labelText: '服务器注册码',
@@ -1635,35 +1779,36 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 children: [
                   FilledButton.icon(
                     key: const Key('save_network_button'),
-                    onPressed: () {
-                      final nextUrl = _serverUrlController.text.trim();
-                      final nextCode = _regCodeController.text.trim();
-                      widget.bridge.saveNetwork(
-                        serverUrl: nextUrl,
-                        registrationCode: nextCode,
-                      );
-                    },
+                    onPressed: _saveNetwork,
                     icon: const Icon(Icons.link_rounded, size: 18),
                     label: const Text('保存并连接'),
                   ),
                   OutlinedButton.icon(
                     key: const Key('restore_default_server_button'),
-                    onPressed: () {
-                      setState(() {
-                        _serverUrlController.text = kYqBuiltinServerUrl;
-                        _regCodeController.clear();
-                      });
-                      widget.bridge.saveNetwork(
-                        serverUrl: kYqBuiltinServerUrl,
-                        registrationCode: '',
-                      );
-                    },
+                    onPressed: () => _saveNetwork(restoreDefault: true),
                     icon: const Icon(Icons.auto_fix_high_rounded, size: 17),
                     label: const Text('恢复默认服务器'),
                   ),
+                  if (_networkDirty)
+                    _discardButton('network', () {
+                      final saved = widget.bridge.state;
+                      _serverUrlController.text = saved.serverUrl;
+                      _regCodeController.text = saved.registrationCode;
+                      _showRegCode = false;
+                      _invalidDirectory = false;
+                      _networkDirty = false;
+                    }),
                 ],
               ),
-              if (state.networkStatus.isNotEmpty) ...[
+              if (_invalidDirectory) ...[
+                const SizedBox(height: 14),
+                const YqStatusBanner(
+                  key: Key('network_status_banner'),
+                  kind: YqNetworkStatusKind.error,
+                  title: '服务器注册失败',
+                  message: '请输入完整的 HTTP 或 HTTPS 地址，去除账号、密码和查询参数。',
+                ),
+              ] else if (state.networkStatus.isNotEmpty) ...[
                 const SizedBox(height: 14),
                 YqStatusBanner(
                   key: const Key('network_status_banner'),
@@ -1679,6 +1824,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ],
             ],
           ),
+        ),
+        const SizedBox(height: 16),
+        KeyedSubtree(
+          key: _routeAnchor,
+          child: _buildRouteModeCard(context, state),
         ),
         const SizedBox(height: 16),
         YqSectionCard(
@@ -1720,7 +1870,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
                 subtitle: Text(
                   state.directPhysicalNic
-                      ? '已开启：QUIC 优先绑定硬件物理网卡，绕过 Clash / Mihomo / Surge 的 TUN 虚拟路由直连 P2P'
+                      ? (state.gnb.running &&
+                                state.networkRouteMode != 'standard'
+                            ? '已开启（当前 OpenGNB 运行中，已自动保持全网卡监听以兼顾 10.199.0.x 虚拟网段）'
+                            : '已开启：QUIC 优先绑定硬件物理网卡，绕过 Clash / Mihomo / Surge 的 TUN 虚拟路由直连 P2P')
                       : '关闭中：遵循系统默认路由；若开启代理 TUN 后被迫走中继，可打开此开关',
                   style: TextStyle(color: p.textSecondary, fontSize: 12.5),
                 ),
@@ -1738,11 +1891,121 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         ),
         const SizedBox(height: 16),
-        _buildGnbCard(context, state),
+        KeyedSubtree(key: _gnbAnchor, child: _buildGnbCard(context, state)),
         const SizedBox(height: 16),
         _buildNetworkDoctorCard(context, state.doctor),
       ],
     );
+  }
+
+  Widget _buildRouteModeCard(BuildContext context, YqState state) {
+    final p = YqTheme.paletteOf(context);
+    final activeMode = switch (state.networkRouteMode) {
+      'standard' => 'standard',
+      'gnb_first' => 'gnb_first',
+      _ => 'auto',
+    };
+    final doctorWeak =
+        state.doctor.grade == 'fair' || state.doctor.grade == 'poor';
+    final String summaryText = switch (activeMode) {
+      'standard' =>
+        '标准直连+中继：跳过 GNB 探测，按「局域网 → 公网 P2P → 自建/公共中继」直连，适合网络良好的日常环境。',
+      'gnb_first' =>
+        state.gnb.running
+            ? 'GNB 专网优先已开启。有可用专网地址时尝试直拨，网络超时后可尝试其他可用路径。'
+            : 'GNB 专网优先需要启用下方的 OpenGNB。未启用时可使用标准连接。',
+      _ =>
+        state.gnb.running
+            ? '自动推荐已联动 OpenGNB。可用时尝试专网直拨，请在会话中查看连接路径。'
+            : (doctorWeak
+                  ? '当前网络受限。可尝试开启下方的 OpenGNB，或检查中继配置。'
+                  : '默认使用标准连接。启用 OpenGNB 后会自动尝试可用的专网路径。'),
+    };
+
+    const options = <(String, String, IconData, Key)>[
+      ('auto', '自动推荐', Icons.auto_awesome_rounded, Key('route_mode_auto_btn')),
+      (
+        'standard',
+        '标准直连+中继',
+        Icons.wifi_tethering_rounded,
+        Key('route_mode_standard_btn'),
+      ),
+      (
+        'gnb_first',
+        'GNB 专网优先',
+        Icons.hub_rounded,
+        Key('route_mode_gnb_first_btn'),
+      ),
+    ];
+
+    return YqSectionCard(
+      key: const Key('network_route_mode_card'),
+      title: '连接路由策略',
+      subtitle: '选择建连时优先尝试的路径。实际线路取决于目标类型和网络状况。',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            key: const Key('network_route_mode_selector'),
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final (mode, label, icon, btnKey) in options)
+                ChoiceChip(
+                  key: btnKey,
+                  selected: activeMode == mode,
+                  avatar: Icon(
+                    icon,
+                    size: 16,
+                    color: activeMode == mode ? p.navActiveFg : p.textSecondary,
+                  ),
+                  label: Text(
+                    label,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: activeMode == mode
+                          ? FontWeight.w700
+                          : FontWeight.w500,
+                    ),
+                  ),
+                  onSelected: (_) {
+                    if (activeMode == mode) return;
+                    final res = widget.bridge.setNetworkRouteMode(mode);
+                    if (res.message.isNotEmpty) {
+                      ScaffoldMessenger.of(context)
+                        ..hideCurrentSnackBar()
+                        ..showSnackBar(SnackBar(content: Text(res.message)));
+                    }
+                  },
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Text(
+            summaryText,
+            style: TextStyle(
+              color: p.textSecondary,
+              fontSize: 12.5,
+              height: 1.45,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _gnbEdited(String _) {
+    final saved = widget.bridge.state.gnb;
+    final index = saved.indexAddr.isEmpty
+        ? kYqDefaultGnbIndexAddr
+        : saved.indexAddr;
+    final changed =
+        _gnbMode != saved.mode ||
+        _gnbRoomIdController.text != saved.roomId ||
+        _gnbPasscodeController.text.isNotEmpty ||
+        _gnbConfDirController.text != saved.customConfDir ||
+        _gnbIndexAddrController.text != index;
+    if (changed != _gnbDirty) setState(() => _gnbDirty = changed);
   }
 
   void _submitGnb({required bool enabled}) {
@@ -1758,6 +2021,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (res.ok) {
       setState(() {
         _gnbDirty = false;
+        _showGnbPasscode = false;
         if (submittedPasscode.isNotEmpty) {
           _gnbPasscodeController.clear();
         }
@@ -1813,8 +2077,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return YqSectionCard(
       key: const Key('network_gnb_card'),
       title: 'OpenGNB 内网直连 (P2P 虚拟专网)',
-      subtitle:
-          '基于 OpenGNB 多端口对称 NAT 打洞与微软 WHQL 签名 WinTun 虚拟网卡组建三层虚拟内网，远控优先走零中继直连，不通时 2.5s 自动回退中继',
+      subtitle: '使用 OpenGNB 和 WinTun 建立虚拟内网。两端加入同一网络后，可在「GNB 内网」查看节点和连接状态。',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -1920,7 +2183,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       Text(
                         gnb.serviceManaged
                             ? '当前由 YQdesk 系统服务免弹窗零 UAC 自动守护虚拟网卡进程'
-                            : '开启后自动挂载虚拟内网地址，优先以零中继 P2P 通道发起远控连接',
+                            : '开启后为本机配置虚拟内网地址，远控建连遵循上方的连接路由策略',
                         style: TextStyle(
                           color: p.textSecondary,
                           fontSize: 12.5,
@@ -1957,10 +2220,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
             value: _gnbMode,
             onChanged: (nextMode) {
               if (gnb.busy) return;
-              setState(() {
-                _gnbMode = nextMode;
-                _gnbDirty = true;
-              });
+              setState(() => _gnbMode = nextMode);
+              _gnbEdited(nextMode);
             },
             options: const [
               YqPillOption(
@@ -2019,7 +2280,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               key: const Key('gnb_room_id_field'),
               controller: _gnbRoomIdController,
               enabled: !gnb.busy,
-              onChanged: (_) => _gnbDirty = true,
+              onChanged: _gnbEdited,
               decoration: const InputDecoration(
                 labelText: '组网房间号 (Room ID)',
                 hintText: '例如：team-studio-01（1~32 位字母/数字/连字符）',
@@ -2033,7 +2294,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               controller: _gnbPasscodeController,
               enabled: !gnb.busy,
               obscureText: !_showGnbPasscode,
-              onChanged: (_) => _gnbDirty = true,
+              onChanged: _gnbEdited,
               decoration: InputDecoration(
                 labelText: '组网口令 (Passcode)',
                 hintText: gnb.passcodeSet
@@ -2061,7 +2322,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               key: const Key('gnb_conf_dir_field'),
               controller: _gnbConfDirController,
               enabled: !gnb.busy,
-              onChanged: (_) => _gnbDirty = true,
+              onChanged: _gnbEdited,
               decoration: const InputDecoration(
                 labelText: '自定义配置目录 (conf/<NodeID>)',
                 hintText: r'例如：C:\YQdesk\gnb\conf\1001',
@@ -2076,12 +2337,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
             key: const Key('gnb_index_addr_field'),
             controller: _gnbIndexAddrController,
             enabled: !gnb.busy,
-            onChanged: (_) => _gnbDirty = true,
+            onChanged: _gnbEdited,
             decoration: const InputDecoration(
               labelText: 'Public Index 寻址服务器',
               hintText: kYqDefaultGnbIndexAddr,
-              helperText:
-                  '仅协助多端口对称 NAT 打洞寻址（零业务流量中转），默认 107.172.127.175/9001',
+              helperText: '仅协助多端口对称 NAT 打洞寻址（零业务流量中转），默认 107.172.127.175/9001',
               helperMaxLines: 3,
               prefixIcon: Icon(Icons.public_rounded, size: 20),
             ),
@@ -2095,9 +2355,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               _buildPrimaryActionBtn(
                 context,
                 key: const Key('gnb_apply_btn'),
-                label: gnb.busy
-                    ? '正在应用组网…'
-                    : (gnb.enabled ? '保存并应用' : '保存并启用'),
+                label: gnb.busy ? '正在应用组网…' : (gnb.enabled ? '保存并应用' : '保存并启用'),
                 icon: Icons.hub_rounded,
                 busy: gnb.busy,
                 onPressed: () => _submitGnb(enabled: true),
@@ -2114,6 +2372,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ],
                 ),
               ),
+              if (_gnbDirty && !gnb.busy)
+                _discardButton('gnb', () {
+                  _syncGnbFromState(widget.bridge.state.gnb);
+                  _gnbPasscodeController.clear();
+                  _showGnbPasscode = false;
+                  _gnbDirty = false;
+                }),
             ],
           ),
           if (gnb.statusMessage.trim().isNotEmpty &&
@@ -2125,10 +2390,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
               message: gnb.statusMessage,
             ),
           ],
-          if (gnb.peers.isNotEmpty) ...[
+          if (gnb.running && gnb.peers.isNotEmpty) ...[
             const SizedBox(height: 16),
             Text(
-              '在线组网节点 (${gnb.peers.length})',
+              '组网节点 (${gnb.peers.length})',
               style: TextStyle(
                 color: p.textPrimary,
                 fontSize: 13.5,
@@ -2242,9 +2507,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   color: peer.direct ? p.okBg : p.cardBg,
                   borderRadius: BorderRadius.circular(999),
                   border: Border.all(
-                    color: peer.direct
-                        ? p.okBorder.withAlpha(165)
-                        : p.border,
+                    color: peer.direct ? p.okBorder.withAlpha(165) : p.border,
                     width: 1.0,
                   ),
                 ),
@@ -2335,10 +2598,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          if (isCompact) ...[
-            runBtn,
-            const SizedBox(height: 14),
-          ],
+          if (isCompact) ...[runBtn, const SizedBox(height: 14)],
           if (doctor.running)
             Container(
               key: const Key('network_doctor_loading_state'),
@@ -2426,36 +2686,37 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   Wrap(
                     spacing: 8,
                     runSpacing: 6,
-                    children: const [
-                      '双栈 IPv4/IPv6',
-                      '目录 HTTPS',
-                      '自建中继 TCP',
-                      '中继 UDP 1380B',
-                      '局域网发现',
-                      '代理 / TUN 穿透',
-                    ]
-                        .map(
-                          (chip) => Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 9,
-                              vertical: 4,
-                            ),
-                            decoration: BoxDecoration(
-                              color: p.cardBg,
-                              borderRadius: BorderRadius.circular(999),
-                              border: Border.all(color: p.border),
-                            ),
-                            child: Text(
-                              chip,
-                              style: TextStyle(
-                                color: p.textMuted,
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w600,
+                    children:
+                        const [
+                              '双栈 IPv4/IPv6',
+                              '目录 HTTPS',
+                              '自建中继 TCP',
+                              '中继 UDP 1380B',
+                              '局域网发现',
+                              '代理 / TUN 穿透',
+                            ]
+                            .map(
+                              (chip) => Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 9,
+                                  vertical: 4,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: p.cardBg,
+                                  borderRadius: BorderRadius.circular(999),
+                                  border: Border.all(color: p.border),
+                                ),
+                                child: Text(
+                                  chip,
+                                  style: TextStyle(
+                                    color: p.textMuted,
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
                               ),
-                            ),
-                          ),
-                        )
-                        .toList(growable: false),
+                            )
+                            .toList(growable: false),
                   ),
                 ],
               ),
@@ -2488,9 +2749,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           ..hideCurrentSnackBar()
                           ..showSnackBar(
                             const SnackBar(
-                              content: Text(
-                                '已复制 Clash / Mihomo / Surge 直连规则',
-                              ),
+                              content: Text('已复制 Clash / Mihomo / Surge 直连规则'),
                             ),
                           );
                       },
@@ -2515,9 +2774,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ScaffoldMessenger.of(context)
                           ..hideCurrentSnackBar()
                           ..showSnackBar(
-                            const SnackBar(
-                              content: Text('已复制网络排障 AI 提示词'),
-                            ),
+                            const SnackBar(content: Text('已复制网络排障 AI 提示词')),
                           );
                       },
                       icon: const Icon(Icons.auto_awesome_rounded, size: 16),
@@ -2763,12 +3020,30 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
+  Future<void> _copySupportSummary() async {
+    final summary = buildSupportSummary(
+      widget.bridge.state,
+      native: widget.bridge.isNative,
+    );
+    var message = '已复制支持摘要，可粘贴给团队管理员';
+    try {
+      await Clipboard.setData(ClipboardData(text: summary));
+    } on PlatformException {
+      message = '无法复制支持摘要，请检查剪贴板权限后重试';
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
   Widget _buildAboutSection(BuildContext context) {
     final p = YqTheme.paletteOf(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final state = widget.bridge.state;
     return YqSectionCard(
       title: '关于 YQdesk',
-      subtitle: '多端自适应高性能远程桌面客户端',
+      subtitle: '版本信息、使用许可与故障排查',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -2816,7 +3091,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               ),
                             ),
                             child: Text(
-                              'Liquid Glass · QUIC P2P',
+                              'Build $clientBuild',
                               style: YqTheme.monoStyle(
                                 color: p.navActiveFg,
                                 fontSize: 10.5,
@@ -2828,7 +3103,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       ),
                       const SizedBox(height: 3),
                       Text(
-                        '4:4:4 真彩 · 144Hz 零拷贝 DXGI 硬件呈现 · OpenGNB 虚拟专网',
+                        '远程桌面、文件传输与终端',
                         style: TextStyle(
                           color: p.textSecondary,
                           fontSize: 12.2,
@@ -2843,28 +3118,63 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SizedBox(height: 16),
           const _AboutRow(
             label: '客户端版本',
-            value: 'v0.3.0-flutter',
+            value: 'v$clientVersion-flutter',
             mono: true,
           ),
           const Divider(height: 20),
           _AboutRow(
             label: '原生内核状态',
-            value: widget.bridge.isNative
-                ? '已连接 yq_ffi 原生引擎（零拷贝 DXGI 硬件呈现）'
-                : '离线演示模式（未检测到 yq_ffi 动态库）',
+            value: widget.bridge.isNative ? '运行正常' : '离线演示模式',
           ),
           const Divider(height: 20),
-          const _AboutRow(
-            label: '支持平台',
-            value: 'Windows · macOS · Linux · Android · iOS',
-          ),
+          _AboutRow(label: '目录服务器', value: directoryType(state)),
           const Divider(height: 20),
+          _AboutRow(label: '接收远程访问', value: state.allowRemote ? '允许' : '关闭'),
+          const SizedBox(height: 8),
+          TextButton.icon(
+            key: const Key('settings_licenses_btn'),
+            onPressed: () => showLicensePage(
+              context: context,
+              applicationName: 'YQdesk',
+              applicationVersion: '$clientVersion+$clientBuild',
+              applicationIcon: const YqBrandMark(size: 42),
+            ),
+            icon: const Icon(Icons.description_outlined, size: 17),
+            label: const Text('开源许可'),
+          ),
+          const Divider(height: 24),
+          Text(
+            '联系技术支持',
+            style: TextStyle(
+              color: p.textPrimary,
+              fontSize: 16,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            '复制版本和运行状态，连同问题发生时间、操作步骤交给团队管理员。摘要不包含设备 ID、服务器地址或凭据。',
+            style: TextStyle(color: p.textSecondary, fontSize: 13, height: 1.5),
+          ),
+          const SizedBox(height: 14),
+          FilledButton.icon(
+            key: const Key('settings_copy_support_btn'),
+            onPressed: _copySupportSummary,
+            icon: const Icon(Icons.copy_rounded, size: 17),
+            label: const Text('复制支持摘要'),
+          ),
+          const SizedBox(height: 18),
+          Text(
+            '如需进一步排查，可将诊断包导出到本机。包内可能包含设备名称、网络地址和近期日志，请检查后再分享。',
+            style: TextStyle(color: p.textSecondary, fontSize: 13, height: 1.5),
+          ),
+          const SizedBox(height: 12),
           Wrap(
             spacing: 10,
             runSpacing: 8,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              FilledButton.icon(
+              OutlinedButton.icon(
                 key: const Key('settings_export_diag_btn'),
                 onPressed: () {
                   final res = widget.bridge.exportDiagnosticBundle();
@@ -2914,19 +3224,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
               child: Text(
                 _diagExportMessage!,
                 style: YqTheme.monoStyle(
-                  color: _diagExportError
-                      ? const Color(0xFFFCA5A5)
-                      : p.textPrimary,
+                  color: _diagExportError ? p.errorFg : p.textPrimary,
                   fontSize: 12,
                 ),
               ),
             ),
           ],
-          const SizedBox(height: 16),
-          Text(
-            'YQdesk 使用纯 Rust 跨平台传输与编解码内核（yq-core + yq-ffi）搭配五端共享 Flutter 界面，在 Windows 端通过 D3D11 DXGI Shared Handle 直接零拷贝挂载至 Flutter 纹理渲染管线。',
-            style: TextStyle(color: p.textSecondary, fontSize: 13, height: 1.5),
-          ),
         ],
       ),
     );
@@ -2977,9 +3280,7 @@ class _SectionTabButtonState extends State<_SectionTabButton> {
           color: bg,
           borderRadius: BorderRadius.circular(10),
           border: Border.all(
-            color: selected
-                ? borderColor.withAlpha(160)
-                : borderColor,
+            color: selected ? borderColor.withAlpha(160) : borderColor,
             width: 1.0,
           ),
         ),

@@ -611,10 +611,27 @@ pub async fn evaluate_agent_request(
         AgentOp::UiTree { hwnd, max_depth } => {
             #[cfg(windows)]
             {
+                let impersonate_session_id = service_ctx.as_ref().and_then(|svc_ctx| {
+                    let use_impersonation = {
+                        #[cfg(test)]
+                        {
+                            !svc_ctx.has_fake_probe()
+                        }
+                        #[cfg(not(test))]
+                        {
+                            true
+                        }
+                    };
+                    use_impersonation.then_some(svc_ctx.console_session_id)
+                });
                 tokio::task::spawn_blocking(move || {
-                    yq_platform_windows::ui_automation::inspect_ui_tree(hwnd, max_depth)
-                        .map(AgentResponse::UiTree)
-                        .map_err(|e| e.to_string())
+                    yq_platform_windows::ui_automation::inspect_ui_tree_with_impersonation(
+                        hwnd,
+                        max_depth,
+                        impersonate_session_id,
+                    )
+                    .map(AgentResponse::UiTree)
+                    .map_err(|e| e.to_string())
                 })
                 .await
                 .map_err(|e| format!("读取 UI 控件树任务异常：{e}"))?

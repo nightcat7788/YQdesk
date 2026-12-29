@@ -12,6 +12,9 @@ use yq_core::protocol::DisplayEntry;
 use yq_core::settings::CodeRefresh;
 use yq_core::transport::controller::ConnectError;
 
+/// Unsolicited exit notification, distinct from a reply to SetPrivacyMode.
+pub(crate) const LOCAL_EXIT_PRIVACY_REASON: &str = "被控端按 Ctrl+Alt+P 退出了隐私屏";
+
 /// Top-level JSON snapshot returned by `yq_ffi_get_state_json`.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -21,6 +24,7 @@ pub struct AppStateSnapshot {
     pub device_code: String,
     pub device_health: String,
     pub allow_remote: bool,
+    pub needs_access_setup: bool,
     pub being_controlled: bool,
     pub ticket: String,
     pub auth_summary: String,
@@ -31,6 +35,8 @@ pub struct AppStateSnapshot {
     pub registration_code: String,
     pub lan_discovery: bool,
     pub direct_physical_nic: bool,
+    /// `"auto" | "standard" | "gnb_first"`.
+    pub network_route_mode: String,
     pub lan_scanning: bool,
     pub lan_devices: Vec<LanDeviceSnapshot>,
     pub discovery_status: String,
@@ -39,6 +45,14 @@ pub struct AppStateSnapshot {
     pub machine_alias: String,
     pub alias_status: String,
     pub overlay_show: bool,
+    #[serde(default)]
+    pub theme_mode: String,
+    #[serde(default)]
+    pub default_color_mode: String,
+    #[serde(default)]
+    pub default_target_fps: u16,
+    #[serde(default)]
+    pub default_gamepad_auto_enable: bool,
     pub security: SecuritySnapshot,
     pub account: AccountSnapshot,
     pub devices: Vec<DeviceSnapshot>,
@@ -91,6 +105,13 @@ pub struct GnbSnapshot {
     pub status_message: String,
     pub status_kind: String,
     pub peers: Vec<GnbPeerSnapshot>,
+    // Share the private address bindings with exactly this runtime snapshot.
+    // They must never leak through the public Flutter/JSON contract.
+    #[serde(skip)]
+    pub lease_peers: std::sync::Arc<[yq_core::gnb::GnbMeshPeer]>,
+    /// Changes synchronously on resets, even when the new mesh reuses IPs.
+    #[serde(default)]
+    pub generation: u64,
 }
 
 impl Default for GnbSnapshot {
@@ -114,6 +135,8 @@ impl Default for GnbSnapshot {
             status_message: String::new(),
             status_kind: "none".to_owned(),
             peers: Vec::new(),
+            lease_peers: Default::default(),
+            generation: 0,
         }
     }
 }
@@ -451,6 +474,8 @@ pub struct LanDeviceSnapshot {
     pub last_seen_unix_ms: u64,
     #[serde(default)]
     pub gnb_ip: String,
+    #[serde(default)]
+    pub gnb_direct: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -475,6 +500,8 @@ pub struct DeviceSnapshot {
     pub health_summary: String,
     #[serde(default)]
     pub gnb_ip: String,
+    #[serde(default)]
+    pub gnb_direct: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -519,6 +546,18 @@ pub struct SessionSnapshot {
     pub session_time: String,
     pub hud_telemetry: String,
     pub hud_relay: bool,
+    /// Selected path: `"lan" | "gnb" | "p2p" | "self_relay" | "public_relay" | "unknown"`.
+    /// An empty string is retained for idle/legacy snapshots.
+    pub hud_path_kind: String,
+    /// `true` when session is currently on Relay but background probe verified
+    /// peer's OpenGNB `10.199.x.y` direct path is now reachable.
+    pub hud_gnb_upgrade_ready: bool,
+    /// Remote peer's OpenGNB virtual IP (`10.199.x.y`) when known, shown on HUD.
+    #[serde(default)]
+    pub hud_peer_gnb_ip: String,
+    /// Local host's OpenGNB virtual IP (`10.199.x.y`) when enabled/running, shown on HUD.
+    #[serde(default)]
+    pub hud_local_gnb_ip: String,
     pub width: u32,
     pub height: u32,
     pub frame_seq: u64,
@@ -714,6 +753,10 @@ impl Default for SessionSnapshot {
             session_time: "00:00:00".to_owned(),
             hud_telemetry: String::new(),
             hud_relay: false,
+            hud_path_kind: String::new(),
+            hud_gnb_upgrade_ready: false,
+            hud_peer_gnb_ip: String::new(),
+            hud_local_gnb_ip: String::new(),
             width: 0,
             height: 0,
             frame_seq: 0,
@@ -787,7 +830,8 @@ impl Default for AppStateSnapshot {
             device_id: String::new(),
             device_code: String::new(),
             device_health: crate::service_ipc::collect_local_health(),
-            allow_remote: true,
+            allow_remote: false,
+            needs_access_setup: false,
             being_controlled: false,
             ticket: String::new(),
             auth_summary,
@@ -798,6 +842,7 @@ impl Default for AppStateSnapshot {
             registration_code: String::new(),
             lan_discovery: true,
             direct_physical_nic: false,
+            network_route_mode: yq_core::settings::ROUTE_MODE_AUTO.to_owned(),
             lan_scanning: false,
             lan_devices: Vec::new(),
             discovery_status: String::new(),
@@ -806,6 +851,10 @@ impl Default for AppStateSnapshot {
             machine_alias: String::new(),
             alias_status: String::new(),
             overlay_show: true,
+            theme_mode: String::new(),
+            default_color_mode: "yuv420".to_owned(),
+            default_target_fps: 60,
+            default_gamepad_auto_enable: false,
             security,
             account: AccountSnapshot::default(),
             devices: Vec::new(),
@@ -1056,10 +1105,67 @@ pub fn normalize_short_id(raw: &str) -> String {
     }
 }
 
+fn non_empty_trimmed(raw: impl AsRef<str>) -> Option<String> {
+    let trimmed = raw.as_ref().trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn default_platform_device_name(platform: &str) -> &'static str {
+    match platform {
+        "macos" => "Mac",
+        "windows" => "Windows-PC",
+        "linux" => "Linux-PC",
+        "android" => "Android",
+        "ios" => "iOS",
+        _ => "YQdesk-Device",
+    }
+}
+
 pub fn local_host_name() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "本机".to_owned())
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+            && out.status.success()
+            && let Some(name) = non_empty_trimmed(String::from_utf8_lossy(&out.stdout))
+        {
+            return name;
+        }
+        if let Ok(out) = std::process::Command::new("/bin/hostname")
+            .arg("-s")
+            .output()
+            && out.status.success()
+            && let Some(name) = non_empty_trimmed(String::from_utf8_lossy(&out.stdout))
+        {
+            return name;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for path in ["/etc/hostname", "/proc/sys/kernel/hostname"] {
+            if let Ok(raw) = std::fs::read_to_string(path)
+                && let Some(name) = non_empty_trimmed(raw)
+            {
+                return name;
+            }
+        }
+    }
+    if let Ok(v) = std::env::var("COMPUTERNAME")
+        && let Some(name) = non_empty_trimmed(v)
+    {
+        return name;
+    }
+    if let Ok(v) = std::env::var("HOSTNAME")
+        && let Some(name) = non_empty_trimmed(v)
+    {
+        return name.trim_end_matches(".local").to_owned();
+    }
+    default_platform_device_name(current_platform()).to_owned()
 }
 
 pub fn current_platform() -> &'static str {

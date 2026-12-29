@@ -33,13 +33,13 @@ use tracing::debug;
 use super::archive::{
     ArchiveError, is_symlink_or_reparse, validate_archive_component, validate_archive_rel_path,
 };
-use super::engine::FileTransport;
+use super::engine::{FileIo, FileTransport};
 use super::fast_hash::{
     all_segments_verified, compute_fast_file_id, hash_file_range, merge_segment_range,
     normalize_segment_ranges, read_exact_pause_aware, segment_count, segment_range,
     verified_prefix_segments, wait_notified_pause_aware,
 };
-use super::source::{hash_file, wait_while_paused};
+use super::source::{hash_sized_file, wait_while_paused};
 use crate::protocol::{
     ControlMessage, FILE_CHUNK_LEN, FILE_CHUNK_MAX_LEN, FILE_MAX_SIZE, FILE_STREAMS,
     FILE_TREE_NEED_BATCH_MAX_ITEMS, FOLDER_ULTRA_MAX_ENTRIES, FileReject, TransferId,
@@ -188,6 +188,7 @@ impl TreeOutboundState {
 
 /// Receiver-side state for one active `FileTreeOffer` transfer.
 pub(crate) struct TreeInboundState {
+    file_io: FileIo,
     pub root_dir: PathBuf,
     pub marker_path: PathBuf,
     pub total_entries: u32,
@@ -206,6 +207,7 @@ pub(crate) struct TreeInboundState {
 
 impl TreeInboundState {
     pub(crate) fn open(
+        file_io: FileIo,
         receive_dir: &Path,
         transfer_id: TransferId,
         root_name: &str,
@@ -247,6 +249,7 @@ impl TreeInboundState {
             let _ = fs::write(&marker_path, bytes);
         }
         Ok(Arc::new(Self {
+            file_io,
             root_dir,
             marker_path,
             total_entries,
@@ -262,6 +265,30 @@ impl TreeInboundState {
             expected_data_streams: Arc::new(AtomicU32::new(0)),
             finalized: Arc::new(AtomicBool::new(false)),
         }))
+    }
+
+    /// Acquire the token inside the blocking worker, never on the runtime
+    /// thread that schedules it.
+    fn spawn_io<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce() -> Result<T, FileReject> + Send + 'static,
+    ) -> tokio::task::JoinHandle<Result<T, FileReject>> {
+        let file_io = self.file_io.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = file_io.enter().map_err(|_| FileReject::IoFailed)?;
+            operation()
+        })
+    }
+
+    fn complete(&self) -> TreeStreamOutcome {
+        if self.finalized.swap(true, Ordering::AcqRel) {
+            return TreeStreamOutcome::Continue;
+        }
+        let Ok(_guard) = self.file_io.enter() else {
+            return TreeStreamOutcome::Failed(FileReject::IoFailed, "IoFailed".into());
+        };
+        let _ = fs::remove_file(&self.marker_path);
+        TreeStreamOutcome::Completed(self.root_dir.clone())
     }
 
     /// Removes `.yqtree.part.json` and any active `.part.yq` / `.part.yq.json`
@@ -362,7 +389,7 @@ pub fn scan_tree_manifest_with_limits(
                 } else if size >= TREE_LARGE_FILE_THRESHOLD {
                     (compute_fast_file_id(&path)?, true)
                 } else {
-                    (hash_file(&path)?, false)
+                    (hash_sized_file(&path, size)?, false)
                 };
                 entries.push(TreeManifestEntry {
                     rel_path,
@@ -386,10 +413,34 @@ pub fn scan_tree_manifest_with_limits(
     })
 }
 
+/// Keep a stream for each active large-file worker, up to the existing
+/// transfer limit. Each spare stream can read and publish packed small
+/// files independently. Reserve at least one slot for each nonempty class.
+fn packed_streams(indices: Vec<u32>, large_files: usize) -> Vec<Vec<u32>> {
+    if indices.is_empty() {
+        return Vec::new();
+    }
+    let count = usize::from(FILE_STREAMS)
+        .saturating_sub(large_files)
+        .max(1)
+        .min(indices.len());
+    if count == 1 {
+        return vec![indices];
+    }
+    let mut streams: Vec<Vec<_>> = (0..count)
+        .map(|_| Vec::with_capacity(indices.len().div_ceil(count)))
+        .collect();
+    for (position, idx) in indices.into_iter().enumerate() {
+        streams[position % count].push(idx);
+    }
+    streams
+}
+
 /// Runs the sender side of a `FileTreeOffer` transfer after `FileAnswer(accepted=true)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_tree_outbound(
     transport: Arc<dyn FileTransport>,
+    file_io: FileIo,
     id: TransferId,
     state: Arc<TreeOutboundState>,
     mut paused: watch::Receiver<bool>,
@@ -497,7 +548,7 @@ pub(crate) async fn run_tree_outbound(
         return Ok(());
     }
 
-    // 3. Partition needed entries: packed stream for small files (< 1 MiB) +
+    // 3. Partition needed entries: packed streams for small files (< 1 MiB) +
     //    parallel work-queue streams for large files (>= 1 MiB).
     let mut small_files = Vec::new();
     let mut large_files = VecDeque::new();
@@ -510,16 +561,17 @@ pub(crate) async fn run_tree_outbound(
         }
     }
 
-    let small_streams = usize::from(!small_files.is_empty());
-    let max_large = (FILE_STREAMS as usize).saturating_sub(small_streams);
+    let small_streams = packed_streams(small_files, large_files.len());
+    let max_large = usize::from(FILE_STREAMS) - small_streams.len();
     let large_streams = large_files.len().min(max_large);
-    let total_data_streams = (small_streams + large_streams) as u8;
+    let total_data_streams = (small_streams.len() + large_streams) as u8;
 
     let on_progress = Arc::new(on_progress);
     let mut tasks: JoinSet<io::Result<()>> = JoinSet::new();
 
-    if !small_files.is_empty() {
+    for small_files in small_streams {
         let transport = Arc::clone(&transport);
+        let file_io = file_io.clone();
         let state = Arc::clone(&state);
         let mut paused = paused.clone();
         let mut cancelled = cancelled.clone();
@@ -545,14 +597,10 @@ pub(crate) async fn run_tree_outbound(
                 let entry = &state.scan.entries[idx as usize];
                 let abs_path = join_rel_path(&state.root_dir, &entry.rel_path);
                 let expected_size = entry.size;
+                let file_io = file_io.clone();
                 let data = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
-                    let md = fs::symlink_metadata(&abs_path)?;
-                    if is_symlink_or_reparse(&md) || !md.is_file() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "refusing symlink or non-file during tree send",
-                        ));
-                    }
+                    let _guard = file_io.enter()?;
+                    check_tree_source(&abs_path)?;
                     let bytes = fs::read(&abs_path)?;
                     if bytes.len() as u64 != expected_size {
                         return Err(io::Error::new(
@@ -594,6 +642,7 @@ pub(crate) async fn run_tree_outbound(
         let queue = Arc::new(Mutex::new(large_files));
         for _ in 0..large_streams {
             let transport = Arc::clone(&transport);
+            let file_io = file_io.clone();
             let state = Arc::clone(&state);
             let queue = Arc::clone(&queue);
             let mut paused = paused.clone();
@@ -628,14 +677,15 @@ pub(crate) async fn run_tree_outbound(
                     };
                     let entry = &state.scan.entries[idx as usize];
                     let abs_path = join_rel_path(&state.root_dir, &entry.rel_path);
-                    let md = tokio::fs::symlink_metadata(&abs_path).await?;
-                    if is_symlink_or_reparse(&md) || !md.is_file() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "refusing symlink or non-file during tree send",
-                        ));
-                    }
-                    let mut file = tokio::fs::File::open(&abs_path).await?;
+                    let file_io = file_io.clone();
+                    let file = tokio::task::spawn_blocking(move || {
+                        let _guard = file_io.enter()?;
+                        check_tree_source(&abs_path)?;
+                        File::open(abs_path)
+                    })
+                    .await
+                    .map_err(io::Error::other)??;
+                    let mut file = tokio::fs::File::from_std(file);
                     let total_segs = segment_count(entry.size, seg_bytes);
                     let start_seg = u32::try_from(resume_offset / seg_bytes).unwrap_or(total_segs);
 
@@ -852,10 +902,9 @@ async fn run_manifest_recv(
             let chunk = std::mem::take(&mut batch);
             let root = tree.root_dir.clone();
             let seg_bytes = tree.segment_bytes;
-            let checked = tokio::task::spawn_blocking(move || {
-                reconcile_manifest_batch(&root, &chunk, seg_bytes)
-            })
-            .await;
+            let checked = tree
+                .spawn_io(move || reconcile_manifest_batch(&root, &chunk, seg_bytes))
+                .await;
             match checked {
                 Ok(Ok((batch_need, credited))) => {
                     need_items.extend(batch_need);
@@ -899,9 +948,7 @@ async fn run_manifest_recv(
         {
             return TreeStreamOutcome::Failed(FileReject::Incomplete, "Incomplete".into());
         }
-        let _ = fs::remove_file(&tree.marker_path);
-        tree.finalized.store(true, Ordering::Release);
-        return TreeStreamOutcome::Completed(tree.root_dir.clone());
+        return tree.complete();
     }
 
     let chunks: Vec<&[(u32, u64)]> = need_items.chunks(FILE_TREE_NEED_BATCH_MAX_ITEMS).collect();
@@ -964,7 +1011,7 @@ fn reconcile_manifest_batch(
             let matched = if entry.fast_fingerprint {
                 compute_fast_file_id(&target).is_ok_and(|fp| fp == entry.fingerprint)
             } else {
-                hash_file(&target).is_ok_and(|fp| fp == entry.fingerprint)
+                hash_sized_file(&target, entry.size).is_ok_and(|fp| fp == entry.fingerprint)
             };
             if matched {
                 credited = credited.saturating_add(entry.size);
@@ -982,10 +1029,24 @@ fn reconcile_manifest_batch(
             let (part_path, sidecar_path) = part_and_sidecar_paths(&target);
             let resume_off =
                 inspect_tree_part_resume(&part_path, &sidecar_path, entry, segment_bytes);
-            if resume_off > 0 {
-                credited = credited.saturating_add(resume_off);
+            if resume_off >= entry.size {
+                // Every segment was already hash-verified before a prior crash right
+                // before `publish`; promote `.part.yq` directly instead of requesting
+                // `start_seg == total_segs` (which would send 0 segments and stall).
+                if publish_tree_file_inplace(&part_path, &target).is_ok() {
+                    let _ = fs::remove_file(&sidecar_path);
+                    credited = credited.saturating_add(entry.size);
+                    continue;
+                }
+                let _ = fs::remove_file(&part_path);
+                let _ = fs::remove_file(&sidecar_path);
+                need.push((*idx, 0));
+            } else {
+                if resume_off > 0 {
+                    credited = credited.saturating_add(resume_off);
+                }
+                need.push((*idx, resume_off));
             }
-            need.push((*idx, resume_off));
         } else {
             need.push((*idx, 0));
         }
@@ -1033,6 +1094,11 @@ fn inspect_tree_part_resume(
         .saturating_mul(segment_bytes.max(1))
         .min(ceiling)
 }
+
+/// Maximum concurrently open large-file receivers per inbound tree data stream.
+const MAX_ACTIVE_LARGE_PER_STREAM: usize = 4;
+/// Maximum discrete out-of-order ranges tracked inside one `LargeFileReceiver`.
+const MAX_LARGE_DISCRETE_RANGES: usize = 64;
 
 struct LargeFileReceiver {
     target_path: PathBuf,
@@ -1133,6 +1199,9 @@ impl LargeFileReceiver {
             .map(|&(s, e)| e.min(end).saturating_sub(s.max(offset)))
             .sum();
         merge_u64_range(&mut self.ranges, offset, end);
+        if self.ranges.len() > MAX_LARGE_DISCRETE_RANGES {
+            return Err(FileReject::IoFailed);
+        }
         let added = (end - offset).saturating_sub(overlap);
         self.dirty_chunks += 1;
         self.dirty = true;
@@ -1206,18 +1275,11 @@ impl LargeFileReceiver {
             verified_segments: self.verified_segments.clone(),
         };
         let bytes = serde_json::to_vec(&sc).map_err(io::Error::other)?;
-        let f = match self.sidecar_file.as_mut() {
-            Some(file) => file,
-            None => {
-                let opened = File::options()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(&self.sidecar_path)?;
-                self.sidecar_file.insert(opened)
-            }
-        };
+        // Handle-only, including when Drop flushes progress after disconnect.
+        let f = self
+            .sidecar_file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("tree sidecar already closed"))?;
         f.seek(SeekFrom::Start(0))?;
         f.write_all(&bytes)?;
         f.set_len(bytes.len() as u64)?;
@@ -1332,19 +1394,20 @@ async fn run_data_recv(
                     return TreeStreamOutcome::Failed(FileReject::Incomplete, "Incomplete".into());
                 }
                 let root = tree.root_dir.clone();
-                let res = tokio::task::spawn_blocking(move || -> Result<(), FileReject> {
-                    let digest: [u8; 32] = Sha256::digest(&payload).into();
-                    if digest != entry.fingerprint {
-                        return Err(FileReject::HashMismatch);
-                    }
-                    let target = ensure_safe_target_file(&root, &entry.rel_path)?;
-                    let (part_path, _) = part_and_sidecar_paths(&target);
-                    fs::write(&part_path, &payload).map_err(|_| FileReject::IoFailed)?;
-                    publish_tree_file_inplace(&part_path, &target)
-                        .map_err(|_| FileReject::IoFailed)?;
-                    Ok(())
-                })
-                .await;
+                let res = tree
+                    .spawn_io(move || {
+                        let digest: [u8; 32] = Sha256::digest(&payload).into();
+                        if digest != entry.fingerprint {
+                            return Err(FileReject::HashMismatch);
+                        }
+                        let target = ensure_safe_target_file(&root, &entry.rel_path)?;
+                        let (part_path, _) = part_and_sidecar_paths(&target);
+                        fs::write(&part_path, &payload).map_err(|_| FileReject::IoFailed)?;
+                        publish_tree_file_inplace(&part_path, &target)
+                            .map_err(|_| FileReject::IoFailed)?;
+                        Ok(())
+                    })
+                    .await;
                 match res {
                     Ok(Ok(())) => {
                         let new_done = tree.done_bytes.fetch_add(u64::from(len), Ordering::Relaxed)
@@ -1361,9 +1424,8 @@ async fn run_data_recv(
                             on_progress(new_done);
                             last_emit = Instant::now();
                         }
-                        if all_done && !tree.finalized.swap(true, Ordering::AcqRel) {
-                            let _ = fs::remove_file(&tree.marker_path);
-                            return TreeStreamOutcome::Completed(tree.root_dir.clone());
+                        if all_done {
+                            return tree.complete();
                         }
                     }
                     Ok(Err(reject)) => {
@@ -1399,7 +1461,13 @@ async fn run_data_recv(
                 {
                     return TreeStreamOutcome::Failed(FileReject::Incomplete, "Incomplete".into());
                 }
-                if let std::collections::hash_map::Entry::Vacant(slot) = active_large.entry(idx) {
+                if !active_large.contains_key(&idx) {
+                    if active_large.len() >= MAX_ACTIVE_LARGE_PER_STREAM {
+                        return TreeStreamOutcome::Failed(
+                            FileReject::TooLarge,
+                            "too many concurrent large files on one stream".into(),
+                        );
+                    }
                     let entry = {
                         let needed = tree
                             .remaining_needed
@@ -1424,26 +1492,52 @@ async fn run_data_recv(
                             "Incomplete".into(),
                         );
                     };
-                    match LargeFileReceiver::open(&tree.root_dir, &entry, tree.segment_bytes) {
-                        Ok(rec) => {
+                    let root_dir = tree.root_dir.clone();
+                    let seg_bytes = tree.segment_bytes;
+                    let open_res = tree
+                        .spawn_io(move || LargeFileReceiver::open(&root_dir, &entry, seg_bytes))
+                        .await;
+                    match open_res {
+                        Ok(Ok(rec)) => {
                             tree.active_parts
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .insert(idx, (rec.part_path.clone(), rec.sidecar_path.clone()));
-                            slot.insert(rec);
+                            active_large.insert(idx, rec);
                         }
-                        Err(reject) => {
+                        Ok(Err(reject)) => {
                             return TreeStreamOutcome::Failed(
                                 reject.clone(),
                                 format!("{reject:?}"),
                             );
                         }
+                        Err(_) => {
+                            return TreeStreamOutcome::Failed(
+                                FileReject::IoFailed,
+                                "IoFailed".into(),
+                            );
+                        }
                     }
                 }
-                let Some(rec) = active_large.get_mut(&idx) else {
+                let Some(mut rec) = active_large.remove(&idx) else {
                     return TreeStreamOutcome::Failed(FileReject::IoFailed, "IoFailed".into());
                 };
-                match rec.write_chunk(offset, &chunk_buf[..len as usize]) {
+                let chunk_owned = chunk_buf[..len as usize].to_vec();
+                // Both handles were opened in the guarded worker above.
+                // Chunk writes never perform a new path lookup.
+                let write_res = tokio::task::spawn_blocking(move || {
+                    let res = rec.write_chunk(offset, &chunk_owned);
+                    (rec, res)
+                })
+                .await;
+                let (rec, chunk_outcome) = match write_res {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        return TreeStreamOutcome::Failed(FileReject::IoFailed, "IoFailed".into());
+                    }
+                };
+                active_large.insert(idx, rec);
+                match chunk_outcome {
                     Ok(added) => {
                         if added > 0 {
                             let new_done =
@@ -1471,22 +1565,27 @@ async fn run_data_recv(
                 let seg_idx = u32::from_le_bytes(vhdr[4..8].try_into().unwrap());
                 let mut expected = [0u8; 32];
                 expected.copy_from_slice(&vhdr[8..40]);
-                let Some(rec) = active_large.get_mut(&idx) else {
+                let Some(mut rec) = active_large.remove(&idx) else {
                     return TreeStreamOutcome::Failed(
                         FileReject::Incomplete,
                         "segment verify for unopened file".into(),
                     );
                 };
-                match rec.verify_segment(seg_idx, &expected) {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        let rec = active_large.remove(&idx).unwrap();
-                        if let Err(reject) = rec.publish() {
-                            return TreeStreamOutcome::Failed(
-                                reject.clone(),
-                                format!("{reject:?}"),
-                            );
+                let verify_res = tree
+                    .spawn_io(move || match rec.verify_segment(seg_idx, &expected) {
+                        Ok(false) => Ok(Some(rec)),
+                        Ok(true) => {
+                            rec.publish()?;
+                            Ok(None)
                         }
+                        Err(reject) => Err(reject),
+                    })
+                    .await;
+                match verify_res {
+                    Ok(Ok(Some(rec))) => {
+                        active_large.insert(idx, rec);
+                    }
+                    Ok(Ok(None)) => {
                         tree.active_parts
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
@@ -1500,18 +1599,23 @@ async fn run_data_recv(
                             rem.is_empty()
                         };
                         on_progress(tree.done_bytes.load(Ordering::Relaxed));
-                        if all_done && !tree.finalized.swap(true, Ordering::AcqRel) {
-                            let _ = fs::remove_file(&tree.marker_path);
-                            return TreeStreamOutcome::Completed(tree.root_dir.clone());
+                        if all_done {
+                            return tree.complete();
                         }
                     }
-                    Err(reject) => {
-                        active_large.remove(&idx);
+                    Ok(Err(reject)) => {
                         tree.active_parts
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .remove(&idx);
                         return TreeStreamOutcome::Failed(reject.clone(), format!("{reject:?}"));
+                    }
+                    Err(_) => {
+                        tree.active_parts
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .remove(&idx);
+                        return TreeStreamOutcome::Failed(FileReject::IoFailed, "IoFailed".into());
                     }
                 }
             }
@@ -1532,17 +1636,24 @@ async fn run_data_recv(
         .unwrap_or_else(PoisonError::into_inner)
         .is_empty();
     if remaining_empty {
-        if !tree.finalized.swap(true, Ordering::AcqRel) {
-            let _ = fs::remove_file(&tree.marker_path);
-            return TreeStreamOutcome::Completed(tree.root_dir.clone());
-        }
-        return TreeStreamOutcome::Continue;
+        return tree.complete();
     }
     let expected = tree.expected_data_streams.load(Ordering::Acquire);
     if expected > 0 && finished >= expected {
         return TreeStreamOutcome::Failed(FileReject::Incomplete, "Incomplete".into());
     }
     TreeStreamOutcome::Continue
+}
+
+fn check_tree_source(path: &Path) -> io::Result<()> {
+    let md = fs::symlink_metadata(path)?;
+    if is_symlink_or_reparse(&md) || !md.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing symlink or non-file during tree send",
+        ));
+    }
+    Ok(())
 }
 
 fn ensure_not_reparse_dir(dir: &Path) -> Result<(), FileReject> {
@@ -1649,6 +1760,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn packed_files_use_spare_streams_without_duplicating_work() {
+        for (small, large, expected) in [
+            (0, 5, 0),
+            (1, 0, 1),
+            (2_100, 0, 4),
+            (1_100, 1, 3),
+            (2_100, 2, 2),
+            (5, 8, 1),
+        ] {
+            let needed: Vec<u32> = (0..small).map(|n| n * 3 + 1).collect();
+            let streams = packed_streams(needed.clone(), large);
+            assert_eq!(streams.len(), expected);
+            for (i, stream) in streams.iter().enumerate() {
+                assert!(!stream.is_empty());
+                assert!(stream.iter().eq(needed.iter().skip(i).step_by(expected)));
+            }
+            let mut sent: Vec<_> = streams.into_iter().flatten().collect();
+            sent.sort_unstable();
+            assert_eq!(sent, needed);
+        }
+    }
+
+    #[test]
     fn scan_tree_manifest_is_iterative_sorted_and_enforces_limits() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("TreeRoot");
@@ -1666,5 +1800,43 @@ mod tests {
         assert!(matches!(too_many, ArchiveError::TooManyEntries(4)));
         let too_big = scan_tree_manifest_with_limits(&root, 100, 68).unwrap_err();
         assert!(matches!(too_big, ArchiveError::TooLarge(68)));
+    }
+
+    #[test]
+    fn reconcile_promotes_exact_segment_multiple_part_instead_of_stalling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+
+        let seg_bytes = TREE_LARGE_FILE_THRESHOLD;
+        let size = seg_bytes;
+        let payload = vec![0x5Au8; size as usize];
+        let entry = TreeManifestEntry {
+            rel_path: "exact.bin".to_owned(),
+            is_dir: false,
+            size,
+            fingerprint: [0x11u8; 32],
+            fast_fingerprint: true,
+        };
+        let target = dest.join("exact.bin");
+        let (part_path, sidecar_path) = part_and_sidecar_paths(&target);
+        fs::write(&part_path, &payload).unwrap();
+        let sc = TreePartSidecar {
+            size,
+            fast_id: entry.fingerprint,
+            ranges: vec![(0, size)],
+            verified_segments: vec![(0, 1)],
+        };
+        fs::write(&sidecar_path, serde_json::to_vec(&sc).unwrap()).unwrap();
+
+        let (need, credited) = reconcile_manifest_batch(&dest, &[(0, entry)], seg_bytes).unwrap();
+        assert!(
+            need.is_empty(),
+            "exact-multiple fully verified part must publish directly"
+        );
+        assert_eq!(credited, size);
+        assert_eq!(fs::read(&target).unwrap(), payload);
+        assert!(!part_path.exists());
+        assert!(!sidecar_path.exists());
     }
 }

@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -37,11 +39,30 @@ class YqQrMatrix {
   final int size;
   final List<bool> modules;
 
+  static const int maxUtf8Bytes = 106;
+
   bool isDark(int x, int y) => modules[y * size + x];
 
+  /// Returns `null` when [text] exceeds the Version 5 Level-L UTF-8 limit
+  /// ([maxUtf8Bytes] bytes) instead of silently truncating the payload.
+  static YqQrMatrix? tryEncode(String text) {
+    final bytes = utf8.encode(text);
+    if (bytes.length > maxUtf8Bytes) return null;
+    return encode(text);
+  }
+
   /// Encodes [text] into a scannable QR Code matrix (ECC Level L, mask 0).
+  ///
+  /// Throws [ArgumentError] if UTF-8 encoded [text] exceeds [maxUtf8Bytes].
   static YqQrMatrix encode(String text) {
-    final dataBytes = Uint8List.fromList(text.codeUnits.map((c) => c & 0xFF).toList());
+    final dataBytes = Uint8List.fromList(utf8.encode(text));
+    if (dataBytes.length > maxUtf8Bytes) {
+      throw ArgumentError.value(
+        dataBytes.length,
+        'text',
+        'QR payload exceeds max $maxUtf8Bytes UTF-8 bytes',
+      );
+    }
     // Capacity table for ECC Level L (single-block versions 2..5):
     // v2 (25x25): 34 data codewords, 10 ECC codewords, max 32 payload bytes
     // v3 (29x29): 55 data codewords, 15 ECC codewords, max 53 payload bytes
@@ -62,7 +83,7 @@ class YqQrMatrix {
     }
 
     pushBits(0x04, 4); // Byte mode
-    final usableLen = dataBytes.length.clamp(0, totalDataCw - 2);
+    final usableLen = dataBytes.length;
     pushBits(usableLen, 8);
     for (var i = 0; i < usableLen; i++) {
       pushBits(dataBytes[i], 8);
@@ -317,7 +338,7 @@ class _YqQrConnectDialogState extends State<YqQrConnectDialog> {
       serverUrl: widget.serverUrl,
       deviceId: widget.deviceId,
     );
-    final matrix = YqQrMatrix.encode(url);
+    final matrix = YqQrMatrix.tryEncode(url);
 
     return Dialog(
       key: const Key('assist_qr_dialog'),
@@ -356,22 +377,43 @@ class _YqQrConnectDialogState extends State<YqQrConnectDialog> {
                 ],
               ),
               const SizedBox(height: 10),
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: p.border),
-                ),
-                child: SizedBox(
-                  width: 196,
-                  height: 196,
-                  child: CustomPaint(
-                    key: const Key('assist_qr_canvas'),
-                    painter: _YqQrPainter(matrix: matrix),
+              if (matrix != null)
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: p.border),
+                  ),
+                  child: SizedBox(
+                    width: 196,
+                    height: 196,
+                    child: CustomPaint(
+                      key: const Key('assist_qr_canvas'),
+                      painter: _YqQrPainter(matrix: matrix),
+                    ),
+                  ),
+                )
+              else
+                Container(
+                  key: const Key('assist_qr_too_long_fallback'),
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: p.cardSubtleBg,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: p.border),
+                  ),
+                  child: Text(
+                    '当前服务器链接超过二维码最大容量（${YqQrMatrix.maxUtf8Bytes} 字节），请直接复制下方直连链接在手机浏览器打开。',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      color: p.textSecondary,
+                      fontSize: 12,
+                      height: 1.45,
+                    ),
                   ),
                 ),
-              ),
               const SizedBox(height: 12),
               Text(
                 widget.deviceName.isNotEmpty

@@ -36,9 +36,55 @@ pub fn unix_ms_now() -> u64 {
 }
 
 pub fn local_host_name() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "YQdesk-CLI".to_owned())
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+            && out.status.success()
+        {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+        if let Ok(out) = std::process::Command::new("/bin/hostname")
+            .arg("-s")
+            .output()
+            && out.status.success()
+        {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for path in ["/etc/hostname", "/proc/sys/kernel/hostname"] {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                let s = raw.trim().to_owned();
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+        }
+    }
+    if let Ok(v) = std::env::var("COMPUTERNAME")
+        && !v.trim().is_empty()
+    {
+        return v.trim().to_owned();
+    }
+    if let Ok(v) = std::env::var("HOSTNAME")
+        && !v.trim().is_empty()
+    {
+        return v.trim().trim_end_matches(".local").to_owned();
+    }
+    match std::env::consts::OS {
+        "macos" => "Mac".to_owned(),
+        "linux" => "Linux-PC".to_owned(),
+        _ => "YQdesk-CLI".to_owned(),
+    }
 }
 
 pub fn current_platform() -> &'static str {

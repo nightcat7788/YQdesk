@@ -868,7 +868,9 @@ mod tests {
             let n = self
                 .polls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if n < 2 {
+            // Go quiet again after the one chunk. Filling the channel in a
+            // tight loop would compete with the thread timing its delivery.
+            if n != 2 {
                 std::thread::sleep(Duration::from_millis(5));
                 return Ok(None);
             }
@@ -889,8 +891,8 @@ mod tests {
     /// land well under the ≥ 50 ms the old extra sleep stacked on them
     /// (Task 5's review, SF-1 — the plan's capture-stamping-gap budget has
     /// no second poll interval on top of it).
-    #[test]
-    fn a_quiet_poll_turns_around_without_an_extra_sleep() {
+    #[tokio::test]
+    async fn a_quiet_poll_turns_around_without_an_extra_sleep() {
         let (tx, mut rx) = mpsc::channel(4);
         let (stop_tx, stop_rx) = watch::channel(false);
         let capture = SilenceThenSound {
@@ -898,15 +900,10 @@ mod tests {
         };
         let thread = std::thread::spawn(move || capture_loop(capture, tx, stop_rx));
         let started = std::time::Instant::now();
-        let mut got = None;
-        while started.elapsed() < Duration::from_secs(2) {
-            if let Ok(chunk) = rx.try_recv() {
-                got = Some(chunk);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let chunk = got.expect("the capture thread never delivered the post-silence chunk");
+        let chunk = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("the capture thread never delivered the post-silence chunk")
+            .expect("the capture thread stopped before sending a chunk");
         assert_eq!(chunk.samples.len(), 1920);
         let elapsed = started.elapsed();
         assert!(

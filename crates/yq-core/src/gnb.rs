@@ -686,6 +686,15 @@ pub struct GnbCtlStatus {
 }
 
 impl GnbCtlStatus {
+    /// The expected configuration is never a substitute for observations.
+    pub fn matches_local(&self, node_id: u64, virtual_ip: &str) -> bool {
+        node_id != 0
+            && self.local_node_id == Some(node_id)
+            && self.local_virtual_ip.is_some_and(|ip| {
+                !ip.is_unspecified() && virtual_ip.trim().parse::<Ipv4Addr>() == Ok(ip)
+            })
+    }
+
     /// Iterates over all non-local peer nodes in the status dump.
     pub fn peers(&self) -> impl Iterator<Item = &GnbCtlNodeStatus> {
         let local_id = self.local_node_id;
@@ -852,6 +861,124 @@ pub fn parse_gnb_ctl_status(raw: &str) -> Result<GnbCtlStatus, String> {
     Ok(out)
 }
 
+/// A previous process can leave a readable control block behind. Never
+/// accept that block as evidence that a replacement process initialized.
+pub fn clear_gnb_ctl_map(path: &Path) -> Result<(), String> {
+    ensure_path_not_reparse_point(path)?;
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("无法清理旧的 GNB 控制块：{e}")),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn is_gnb_wintun(name: &str, adapter: &str, ip: Ipv4Addr) -> bool {
+    // The bundled OpenGNB Wintun backend creates P2PNet and requests a GUID
+    // derived from the local IPv4. The latter also covers renamed adapters.
+    let [a, b, c, d] = ip.octets();
+    let expected = format!("deadbabe-cafe-beef-0123-4567{a:02x}{b:02x}{c:02x}{d:02x}");
+    name.eq_ignore_ascii_case("P2PNet")
+        || adapter
+            .trim_matches(['{', '}'])
+            .eq_ignore_ascii_case(&expected)
+}
+
+fn gnb_interface_up(ip: Ipv4Addr) -> bool {
+    if_addrs::get_if_addrs().is_ok_and(|interfaces| {
+        interfaces.iter().any(|iface| {
+            if !iface.is_oper_up() || iface.ip() != IpAddr::V4(ip) {
+                return false;
+            }
+            #[cfg(windows)]
+            return is_gnb_wintun(&iface.name, &iface.adapter_name, ip);
+            #[cfg(not(windows))]
+            true
+        })
+    })
+}
+
+const GNB_CTL_MAX_STDOUT_BYTES: usize = 256 * 1024;
+
+fn checked_ctl_output(
+    success: bool,
+    bytes: &[u8],
+    interface_up: impl FnOnce(Ipv4Addr) -> bool,
+) -> Result<GnbCtlStatus, String> {
+    if !success || bytes.len() > GNB_CTL_MAX_STDOUT_BYTES {
+        return Err("gnb_ctl 执行失败或输出不完整".to_owned());
+    }
+    let status = parse_gnb_ctl_status(&String::from_utf8_lossy(bytes))?;
+    let Some(ip) = status.local_virtual_ip else {
+        return Err("等待 GNB 本机节点和虚拟地址".to_owned());
+    };
+    if status.nodes.iter().filter(|n| n.is_local).count() != 1 || !interface_up(ip) {
+        return Err("等待 GNB 虚拟网卡启用并分配地址".to_owned());
+    }
+    Ok(status)
+}
+
+/// Both the service and the local runner use the same bounded sample.
+/// Never include raw ctl output in an error: it can contain key material.
+pub fn sample_gnb_ctl(
+    ctl_exe: &Path,
+    ctl_map: &Path,
+    timeout: std::time::Duration,
+) -> Result<GnbCtlStatus, String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    if !check_regular_non_reparse_file(ctl_exe) || !check_regular_non_reparse_file(ctl_map) {
+        return Err("等待 GNB 控制块就绪".to_owned());
+    }
+    let mut cmd = Command::new(ctl_exe);
+    cmd.arg("-b")
+        .arg(ctl_map)
+        .arg("-s")
+        .arg("--address-secure=off")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("启动 gnb_ctl 失败：{e}"))?;
+    let pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "无法读取 gnb_ctl 输出".to_owned())?;
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.take(GNB_CTL_MAX_STDOUT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes)
+    });
+    let deadline = Instant::now() + timeout;
+    let success = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(match result {
+                    Err(e) => format!("检查 gnb_ctl 状态失败：{e}"),
+                    _ => format!("gnb_ctl 超时（>{}ms）", timeout.as_millis()),
+                });
+            }
+        }
+    };
+    let bytes = reader
+        .join()
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| "读取 gnb_ctl 输出失败".to_owned())?;
+    checked_ctl_output(success, &bytes, gnb_interface_up)
+}
+
 /// Discovered `gnb.exe`, `gnb_ctl.exe`, and `wintun.dll` paths.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GnbBinaryProbe {
@@ -876,19 +1003,28 @@ pub fn probe_gnb_in_dir(dir: &Path) -> Option<GnbBinaryProbe> {
     if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
         return None;
     }
-    let gnb = dir.join("gnb.exe");
-    let ctl = dir.join("gnb_ctl.exe");
+    let (gnb_name, ctl_name) = if cfg!(windows) {
+        ("gnb.exe", "gnb_ctl.exe")
+    } else {
+        ("gnb", "gnb_ctl")
+    };
+    let gnb = dir.join(gnb_name);
+    let ctl = dir.join(ctl_name);
     let wintun = dir.join("wintun.dll");
     let has_gnb = check_regular_non_reparse_file(&gnb);
     let has_ctl = check_regular_non_reparse_file(&ctl);
-    let has_wintun = check_regular_non_reparse_file(&wintun);
-    if !has_gnb && !has_ctl && !has_wintun {
+    let has_wintun = if cfg!(windows) {
+        check_regular_non_reparse_file(&wintun)
+    } else {
+        true
+    };
+    if !has_gnb && !has_ctl && !(cfg!(windows) && has_wintun) {
         return None;
     }
     Some(GnbBinaryProbe {
         gnb_exe: has_gnb.then_some(gnb),
         gnb_ctl_exe: has_ctl.then_some(ctl),
-        wintun_dll: has_wintun.then_some(wintun),
+        wintun_dll: (cfg!(windows) && has_wintun).then_some(wintun),
         binary_found: has_gnb && has_ctl,
         wintun_found: has_wintun,
     })
@@ -1043,6 +1179,49 @@ addr6_ping_latency_usec:0
 addr4_ping_latency_usec:0
 detect_count 35
 "#;
+
+    #[test]
+    fn ready_sample_requires_success_local_identity_and_an_operational_adapter() {
+        let dump = SAMPLE_GNB_CTL_DUMP.as_bytes();
+        let local = Ipv4Addr::new(10, 199, 0, 1);
+        let good = checked_ctl_output(true, dump, |ip| ip == local).unwrap();
+        assert!(good.matches_local(1001, "10.199.0.1"));
+        assert!(!good.matches_local(1002, "10.199.0.1"));
+        assert!(!good.matches_local(1001, "10.199.0.2"));
+        assert!(checked_ctl_output(false, dump, |_| true).is_err());
+        assert!(checked_ctl_output(true, dump, |_| false).is_err());
+        for partial in [
+            "wan4_port[9002]",
+            "node 1001\nipv4 Local node",
+            "node 1001\ntun_ipv4 10.199.0.1\nipv4 Direct Point to Point",
+            "node 1\nipv4 Local node\nnode 2\ntun_ipv4 10.199.0.1\nipv4 Local node",
+        ] {
+            assert!(checked_ctl_output(true, partial.as_bytes(), |_| true).is_err());
+        }
+        assert!(is_gnb_wintun("P2PNet", "", local));
+        assert!(is_gnb_wintun(
+            "Renamed",
+            "{DEADBABE-CAFE-BEEF-0123-45670AC70001}",
+            local
+        ));
+        assert!(!is_gnb_wintun("Ethernet", "", local));
+        let mut oversized = dump.to_vec();
+        oversized.resize(GNB_CTL_MAX_STDOUT_BYTES + 1, b' ');
+        assert!(checked_ctl_output(true, &oversized, |_| true).is_err());
+    }
+
+    #[test]
+    fn restart_refuses_an_unremovable_old_control_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gnb.map");
+        clear_gnb_ctl_map(&path).unwrap();
+        std::fs::write(&path, b"stale").unwrap();
+        clear_gnb_ctl_map(&path).unwrap();
+        assert!(!path.exists());
+        std::fs::create_dir(&path).unwrap();
+        assert!(clear_gnb_ctl_map(&path).is_err());
+        assert!(path.is_dir());
+    }
 
     #[test]
     fn parse_gnb_ctl_status_extracts_local_and_peer_metrics_from_real_dump() {

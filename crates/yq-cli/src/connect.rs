@@ -14,7 +14,10 @@ use yq_core::discovery::{
 };
 use yq_core::doctor::{DoctorConfig, run_network_doctor};
 use yq_core::pin::PinStore;
-use yq_core::protocol::{Capabilities, Codec, ControlMessage, our_features, permission};
+use yq_core::protocol::{
+    Capabilities, Codec, ControlMessage, FEATURE_AUDIO, FEATURE_AUDIO_RED, FEATURE_FEC,
+    FEATURE_TRUE_COLOR_444, our_features, permission,
+};
 use yq_core::ticket::Ticket;
 use yq_core::transport::controller::{
     ConnectError, ControllerSession, PasswordInput, connect_controller_addr,
@@ -338,9 +341,17 @@ async fn lookup_short_id(ctx: &CliContext, short_id: &str) -> Result<EndpointAdd
         }
         Err(e) => return Err(format!("查询设备 {short_id} 失败：{e}")),
     };
-    reply
+    let expected_pk = iroh::PublicKey::from_str(reply.public_key.trim())
+        .map_err(|e| format!("目录服务器返回无效设备公钥：{e}"))?;
+    let addr = reply
         .endpoint_addr
-        .ok_or_else(|| format!("设备 {short_id} 当前离线或尚未上报可用连接地址"))
+        .ok_or_else(|| format!("设备 {short_id} 当前离线或尚未上报可用连接地址"))?;
+    if addr.id != expected_pk {
+        return Err(format!(
+            "安全校验失败：设备 {short_id} 发布的节点公钥与注册身份不一致"
+        ));
+    }
+    Ok(addr)
 }
 
 async fn resolve_target(ctx: &CliContext, raw_target: &str) -> Result<ResolvedDial, String> {
@@ -391,51 +402,125 @@ async fn resolve_target(ctx: &CliContext, raw_target: &str) -> Result<ResolvedDi
         return Err(format!("局域网未发现地址为 {trimmed} 的在线 YQdesk 设备"));
     }
 
-    // 4. Device alias / hostname match across account, directory, recent, and LAN
-    let needle = trimmed.to_lowercase();
-    let (dir_rows, _) = fetch_directory_rows(ctx).await;
-    if let Some(hit) = dir_rows
-        .iter()
-        .filter(|r| r.public_key != ctx.node_key.key.public().to_string())
-        .find(|r| {
-            r.alias.eq_ignore_ascii_case(trimmed)
-                || r.name.eq_ignore_ascii_case(trimmed)
-                || r.alias.to_lowercase().contains(&needle)
-                || r.name.to_lowercase().contains(&needle)
-        })
-    {
-        let addr = lookup_short_id(ctx, &hit.short_id).await?;
-        return Ok(ResolvedDial::Addr {
-            label: hit.short_id.clone(),
-            addr,
-        });
-    }
-
-    let lan_found = scan_lan(ctx, None).await;
-    if let Some(dev) = lan_found
-        .iter()
-        .find(|d| d.name.eq_ignore_ascii_case(trimmed) || d.name.to_lowercase().contains(&needle))
-    {
-        let addr = lan_endpoint_addr(dev).map_err(|e| e.to_string())?;
-        return Ok(ResolvedDial::Addr {
+    // Names may be shared by distinct machines, including across sources.
+    let ((dir_rows, _), lan) = tokio::join!(fetch_directory_rows(ctx), scan_lan(ctx, None));
+    let local = ctx.node_key.key.public().to_string();
+    match match_device_name(
+        trimmed,
+        &local,
+        &dir_rows,
+        &lan,
+        &ctx.settings.recent_devices,
+    )? {
+        NameTarget::Directory { id, key } => {
+            let addr = lookup_short_id(ctx, &id).await?;
+            if let Some(expected) = key
+                && addr.id != expected
+            {
+                return Err(format!("设备 {id} 的身份已变化，请重新确认设备 ID"));
+            }
+            Ok(ResolvedDial::Addr { label: id, addr })
+        }
+        NameTarget::Lan(dev) => Ok(ResolvedDial::Addr {
             label: format!("lan:{}", dev.id_b64),
-            addr,
-        });
+            addr: lan_endpoint_addr(dev).map_err(|e| e.to_string())?,
+        }),
+    }
+}
+
+#[derive(Debug)]
+enum NameTarget<'a> {
+    Directory {
+        id: String,
+        key: Option<iroh::PublicKey>,
+    },
+    Lan(&'a LanDevice),
+}
+
+fn match_device_name<'a>(
+    target: &str,
+    local_pk: &str,
+    directory: &[DeviceRow],
+    lan: &'a [LanDevice],
+    recent: &[yq_core::settings::RecentDevice],
+) -> Result<NameTarget<'a>, String> {
+    let needle = target.trim().to_lowercase();
+    let mut exact = std::collections::BTreeMap::new();
+    let mut partial = std::collections::BTreeMap::new();
+    let mut consider = |names: &[&str], identity: String, candidate: NameTarget<'a>| {
+        for name in names {
+            let name = name.trim().to_lowercase();
+            if name == needle {
+                exact.entry(identity).or_insert(candidate);
+                return;
+            }
+        }
+        if names.iter().any(|n| n.to_lowercase().contains(&needle)) {
+            partial.entry(identity).or_insert(candidate);
+        }
+    };
+
+    let mut keys_by_id = std::collections::HashMap::new();
+    for row in directory {
+        let Some(id) = normalize_short_id(&row.short_id) else {
+            continue;
+        };
+        let key = row.public_key.trim().parse::<iroh::PublicKey>().ok();
+        keys_by_id.insert(id.clone(), key);
+        if row.public_key.eq_ignore_ascii_case(local_pk) {
+            continue;
+        }
+        let identity = key.map_or_else(|| format!("id:{id}"), |k| k.to_string());
+        consider(
+            &[&row.alias, &row.name],
+            identity,
+            NameTarget::Directory { id, key },
+        );
+    }
+    // A LAN beacon's claimed short ID is not evidence of a shared identity.
+    for dev in lan {
+        if let Some(key) = discovery::id_from_txt(&dev.id_b64) {
+            let identity = key.to_string();
+            if !identity.eq_ignore_ascii_case(local_pk) {
+                consider(&[&dev.name], identity, NameTarget::Lan(dev));
+            }
+        }
+    }
+    for rec in recent {
+        if let Some(id) = normalize_short_id(&rec.id) {
+            let key = keys_by_id.get(&id).copied().flatten();
+            let identity = key.map_or_else(|| format!("id:{id}"), |k| k.to_string());
+            if !identity.eq_ignore_ascii_case(local_pk) {
+                consider(&[&rec.name], identity, NameTarget::Directory { id, key });
+            }
+        } else if let Some(lan_id) = rec.id.strip_prefix("lan:")
+            && let Some(dev) = lan.iter().find(|dev| dev.id_b64 == lan_id)
+            && let Some(key) = discovery::id_from_txt(lan_id)
+        {
+            consider(&[&rec.name], key.to_string(), NameTarget::Lan(dev));
+        }
     }
 
-    if let Some(rec) =
-        ctx.settings.recent_devices.iter().find(|r| {
-            r.name.eq_ignore_ascii_case(trimmed) || r.name.to_lowercase().contains(&needle)
-        })
-        && let Some(sid) = normalize_short_id(&rec.id)
-    {
-        let addr = lookup_short_id(ctx, &sid).await?;
-        return Ok(ResolvedDial::Addr { label: sid, addr });
+    let mut matches = if exact.is_empty() { partial } else { exact }.into_values();
+    match matches.len() {
+        0 => Err(format!(
+            "无法解析目标设备 '{target}'：请检查设备别名、9 位 ID、局域网 IP 或票据是否正确"
+        )),
+        1 => Ok(matches.next().expect("one matching device")),
+        _ => {
+            let mut ids: Vec<_> = matches
+                .map(|candidate| match candidate {
+                    NameTarget::Directory { id, .. } => id,
+                    NameTarget::Lan(dev) => format!("lan:{}", dev.id_b64),
+                })
+                .collect();
+            ids.sort();
+            Err(format!(
+                "目标名称 '{target}' 匹配到多台设备，请使用 9 位 ID 或 lan: 标识：{}",
+                ids.join(", ")
+            ))
+        }
     }
-
-    Err(format!(
-        "无法解析目标设备 '{trimmed}'：请检查设备别名、9 位 ID、局域网 IP 或票据是否正确"
-    ))
 }
 
 fn format_connect_err(err: ConnectError) -> String {
@@ -477,6 +562,8 @@ pub async fn connect_headless(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|s| PasswordInput::new(s.to_owned()));
+            let headless_features = our_features()
+                & !(FEATURE_FEC | FEATURE_AUDIO | FEATURE_AUDIO_RED | FEATURE_TRUE_COLOR_444);
             connect_controller_addr(
                 &node,
                 &addr,
@@ -487,7 +574,7 @@ pub async fn connect_headless(
                 || {
                     eprintln!("等待远端设备人工确认授权…");
                 },
-                our_features(),
+                headless_features,
             )
             .await
         }
@@ -501,7 +588,38 @@ pub async fn connect_headless(
         }
     };
 
-    // Immediately pause video encoding on the controlled side for zero media overhead.
+    // Immediately pause video encoding on the controlled side, and while waiting
+    // up to 1.5s for the peer's initial control frame, drain any initial video
+    // streams so `uni_dispatcher` never head-of-line blocks `StreamKind::File`.
+    let _ = session
+        .send_control(ControlMessage::SetVideoPaused { paused: true })
+        .await;
+    let mut ready_rx = session.subscribe_control();
+    let _ = tokio::time::timeout(Duration::from_millis(1_500), async {
+        loop {
+            tokio::select! {
+                res = ready_rx.recv() => {
+                    match res {
+                        Ok(
+                            ControlMessage::DisplayList { .. }
+                            | ControlMessage::SystemHealth { .. }
+                            | ControlMessage::SenderStats(_),
+                        ) => break,
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                frame = session.next_frame_stream() => {
+                    if let Ok(Some(f)) = frame {
+                        f.abandon();
+                    }
+                }
+            }
+        }
+    })
+    .await;
+
+    // Re-assert pause once peer control subscription is confirmed (compatible with older peers).
     let _ = session
         .send_control(ControlMessage::SetVideoPaused { paused: true })
         .await;
@@ -615,6 +733,66 @@ mod tests {
     use super::*;
     use iroh::SecretKey;
     use yq_core::doctor::{DoctorItem, DoctorReport};
+
+    #[test]
+    fn duplicate_names_and_aliases_require_an_explicit_id() {
+        let mut rows = ["123456789", "987654321"].map(|id| DeviceRow {
+            short_id: id.into(),
+            public_key: SecretKey::generate().public().to_string(),
+            name: "Office".into(),
+            ..Default::default()
+        });
+        let error = match_device_name("office", "local", &rows, &[], &[]).unwrap_err();
+        assert!(error.contains("123456789") && error.contains("987654321"));
+        rows[1].name = "Office-2".into();
+        assert!(matches!(
+            match_device_name("OFFICE", "local", &rows, &[], &[]),
+            Ok(NameTarget::Directory { id, .. }) if id == "123456789"
+        ));
+        rows[1].alias = "office".into();
+        assert!(match_device_name("Office", "local", &rows, &[], &[]).is_err());
+    }
+
+    #[test]
+    fn cross_source_matches_merge_only_for_the_same_identity() {
+        let key = SecretKey::generate().public();
+        let directory = [DeviceRow {
+            short_id: "123456789".into(),
+            public_key: key.to_string(),
+            name: "Lab PC".into(),
+            ..Default::default()
+        }];
+        let mut lan = [LanDevice {
+            id_b64: discovery::txt_id(&key),
+            addr: "192.168.1.20:48700".parse().unwrap(),
+            addrs: vec![],
+            name: "Lab PC".into(),
+            platform: "windows".into(),
+            short_id: "123456789".into(),
+        }];
+        let mut recent = [yq_core::settings::RecentDevice {
+            id: "123 456 789".into(),
+            name: "Lab PC".into(),
+            platform: "windows".into(),
+            last_connected_unix_ms: 0,
+        }];
+        assert!(matches!(
+            match_device_name("lab", "local", &directory, &lan, &recent),
+            Ok(NameTarget::Directory { id, key: Some(found) }) if id == "123456789" && found == key
+        ));
+        recent[0].id = "987654321".into();
+        assert!(match_device_name("lab", "local", &directory, &lan, &recent).is_err());
+        lan[0].id_b64 = discovery::txt_id(&SecretKey::generate().public());
+        for query in ["lab", "Lab PC"] {
+            let error = match_device_name(query, "local", &directory, &lan, &[]).unwrap_err();
+            assert!(error.contains("123456789") && error.contains(&lan[0].id_b64));
+        }
+        lan[0].name = "Lab".into();
+        assert!(matches!(
+            match_device_name("lab", "local", &directory, &lan, &[]),
+            Ok(NameTarget::Lan(_))
+        ));
+    }
 
     #[test]
     fn merge_cli_devices_rejects_short_id_spoofing_when_directory_has_public_key() {

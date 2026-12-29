@@ -3,9 +3,40 @@ import 'dart:convert';
 /// Built-in official HTTPS directory & WebCodecs remote portal endpoint.
 const String kYqBuiltinServerUrl = 'https://desktop.homedns.net';
 
+/// Directory URLs identify a server, never a login link or a bearer token.
+bool isDirectoryAddress(String input) {
+  if (input.contains(RegExp(r'[\s\\]'))) return false;
+  final uri = Uri.tryParse(input);
+  return uri != null &&
+      (input.startsWith('https://') || input.startsWith('http://')) &&
+      uri.host.isNotEmpty &&
+      uri.port > 0 &&
+      uri.port <= 65535 &&
+      !uri.authority.contains('@') &&
+      !uri.hasQuery &&
+      !uri.hasFragment;
+}
+
 enum YqNetworkStatusKind { none, info, ok, error }
 
 enum YqSessionPhase { idle, connecting, connected, reconnecting, error }
+
+enum YqSessionRoute {
+  lan('LAN 直连'),
+  gnb('GNB 内网'),
+  p2p('P2P 直连'),
+  selfRelay('自建中继'),
+  publicRelay('公共中继'),
+  legacyRelay('Relay 中继'),
+  unknown('正在确认线路');
+
+  const YqSessionRoute(this.label);
+  final String label;
+
+  bool get isRelay =>
+      this == selfRelay || this == publicRelay || this == legacyRelay;
+  bool get isDirect => this == lan || this == gnb || this == p2p;
+}
 
 enum YqSignalLevel { none, poor, fair, good }
 
@@ -1230,6 +1261,7 @@ class YqGnbState {
     this.localNodeId = 0,
     this.virtualIp = '',
     this.directPeerCount = 0,
+    this.generation = 0,
     this.statusMessage = '',
     this.statusKind = 'none',
     this.peers = const [],
@@ -1252,6 +1284,9 @@ class YqGnbState {
   final int localNodeId;
   final String virtualIp;
   final int directPeerCount;
+
+  /// Changes when the active mesh is reset, even if it reuses addresses.
+  final int generation;
   final String statusMessage;
 
   /// `'none' | 'info' | 'ok' | 'error'`
@@ -1282,6 +1317,7 @@ class YqGnbState {
       localNodeId: rawNodeId < 0 ? 0 : rawNodeId,
       virtualIp: _asString(json['virtualIp']).trim(),
       directPeerCount: rawDirectCount < 0 ? 0 : rawDirectCount,
+      generation: _asInt(json['generation']),
       statusMessage: statusMsg,
       statusKind: _parseStatusKindString(json['statusKind'], statusMsg.trim()),
       peers: List<YqGnbPeer>.unmodifiable(
@@ -1306,6 +1342,7 @@ class YqGnbState {
     'localNodeId': localNodeId,
     'virtualIp': virtualIp,
     'directPeerCount': directPeerCount,
+    if (generation != 0) 'generation': generation,
     'statusMessage': statusMessage,
     'statusKind': statusKind,
     'peers': peers.map((e) => e.toJson()).toList(growable: false),
@@ -1327,6 +1364,7 @@ class YqGnbState {
     int? localNodeId,
     String? virtualIp,
     int? directPeerCount,
+    int? generation,
     String? statusMessage,
     String? statusKind,
     List<YqGnbPeer>? peers,
@@ -1347,6 +1385,7 @@ class YqGnbState {
       localNodeId: localNodeId ?? this.localNodeId,
       virtualIp: virtualIp ?? this.virtualIp,
       directPeerCount: directPeerCount ?? this.directPeerCount,
+      generation: generation ?? this.generation,
       statusMessage: statusMessage ?? this.statusMessage,
       statusKind: statusKind ?? this.statusKind,
       peers: peers != null ? List<YqGnbPeer>.unmodifiable(peers) : this.peers,
@@ -1372,6 +1411,7 @@ class YqGnbState {
         other.localNodeId == localNodeId &&
         other.virtualIp == virtualIp &&
         other.directPeerCount == directPeerCount &&
+        other.generation == generation &&
         other.statusMessage == statusMessage &&
         other.statusKind == statusKind &&
         _listEquals(other.peers, peers);
@@ -1394,6 +1434,7 @@ class YqGnbState {
     localNodeId,
     virtualIp,
     directPeerCount,
+    generation,
     statusMessage,
     statusKind,
     Object.hashAll(peers),
@@ -1465,15 +1506,8 @@ class YqTerminalState {
   }
 
   @override
-  int get hashCode => Object.hash(
-    phase,
-    termId,
-    shell,
-    output,
-    outputSeq,
-    exitCode,
-    error,
-  );
+  int get hashCode =>
+      Object.hash(phase, termId, shell, output, outputSeq, exitCode, error);
 }
 
 class YqWolTarget {
@@ -2036,6 +2070,7 @@ class YqLanDeviceItem {
     this.accountBound = false,
     this.lastSeenUnixMs = 0,
     this.gnbIp = '',
+    this.gnbDirect,
   });
 
   final String id;
@@ -2048,7 +2083,9 @@ class YqLanDeviceItem {
   final bool accountBound;
   final int lastSeenUnixMs;
   final String gnbIp;
+  final bool? gnbDirect;
 
+  bool get isGnbDirect => gnbDirect == true && gnbIp.trim().isNotEmpty;
   String get displayIp => ip.isNotEmpty ? ip : _extractHostFromAddr(lanAddr);
 
   YqDeviceItem toDeviceItem() {
@@ -2064,6 +2101,7 @@ class YqLanDeviceItem {
       lanAddr: lanAddr,
       lanTarget: id,
       gnbIp: gnbIp,
+      gnbDirect: gnbDirect,
     );
   }
 
@@ -2081,6 +2119,7 @@ class YqLanDeviceItem {
       accountBound: _asBool(json['accountBound']),
       lastSeenUnixMs: _asInt(json['lastSeenUnixMs']),
       gnbIp: _asString(json['gnbIp']).trim(),
+      gnbDirect: json['gnbDirect'] is bool ? json['gnbDirect'] as bool : null,
     );
   }
 
@@ -2095,6 +2134,7 @@ class YqLanDeviceItem {
     'accountBound': accountBound,
     'lastSeenUnixMs': lastSeenUnixMs,
     'gnbIp': gnbIp,
+    if (gnbDirect != null) 'gnbDirect': gnbDirect,
   };
 
   YqLanDeviceItem copyWith({
@@ -2108,6 +2148,7 @@ class YqLanDeviceItem {
     bool? accountBound,
     int? lastSeenUnixMs,
     String? gnbIp,
+    bool? gnbDirect,
   }) {
     return YqLanDeviceItem(
       id: id ?? this.id,
@@ -2120,6 +2161,7 @@ class YqLanDeviceItem {
       accountBound: accountBound ?? this.accountBound,
       lastSeenUnixMs: lastSeenUnixMs ?? this.lastSeenUnixMs,
       gnbIp: gnbIp ?? this.gnbIp,
+      gnbDirect: gnbDirect ?? this.gnbDirect,
     );
   }
 
@@ -2136,7 +2178,8 @@ class YqLanDeviceItem {
         other.ip == ip &&
         other.accountBound == accountBound &&
         other.lastSeenUnixMs == lastSeenUnixMs &&
-        other.gnbIp == gnbIp;
+        other.gnbIp == gnbIp &&
+        other.gnbDirect == gnbDirect;
   }
 
   @override
@@ -2151,6 +2194,7 @@ class YqLanDeviceItem {
     accountBound,
     lastSeenUnixMs,
     gnbIp,
+    gnbDirect,
   );
 }
 
@@ -2194,6 +2238,7 @@ class YqDeviceItem {
     this.tags = const [],
     this.healthSummary = '',
     this.gnbIp = '',
+    this.gnbDirect,
   });
 
   final String id;
@@ -2214,7 +2259,9 @@ class YqDeviceItem {
   final List<String> tags;
   final String healthSummary;
   final String gnbIp;
+  final bool? gnbDirect;
 
+  bool get isGnbDirect => gnbDirect == true && gnbIp.trim().isNotEmpty;
   String get effectiveTarget => lanTarget.isNotEmpty ? lanTarget : id;
   String get lanIp => _extractHostFromAddr(lanAddr);
 
@@ -2246,6 +2293,7 @@ class YqDeviceItem {
       tags: List<String>.unmodifiable(parsedTags),
       healthSummary: _asString(json['healthSummary']),
       gnbIp: _asString(json['gnbIp']).trim(),
+      gnbDirect: json['gnbDirect'] is bool ? json['gnbDirect'] as bool : null,
     );
   }
 
@@ -2268,6 +2316,7 @@ class YqDeviceItem {
     'tags': List<String>.unmodifiable(tags),
     'healthSummary': healthSummary,
     'gnbIp': gnbIp,
+    if (gnbDirect != null) 'gnbDirect': gnbDirect,
   };
 
   YqDeviceItem copyWith({
@@ -2288,6 +2337,7 @@ class YqDeviceItem {
     List<String>? tags,
     String? healthSummary,
     String? gnbIp,
+    bool? gnbDirect,
   }) {
     return YqDeviceItem(
       id: id,
@@ -2308,6 +2358,7 @@ class YqDeviceItem {
       tags: tags != null ? List<String>.unmodifiable(tags) : this.tags,
       healthSummary: healthSummary ?? this.healthSummary,
       gnbIp: gnbIp ?? this.gnbIp,
+      gnbDirect: gnbDirect ?? this.gnbDirect,
     );
   }
 
@@ -2332,7 +2383,8 @@ class YqDeviceItem {
         other.lanTarget == lanTarget &&
         _listEquals(other.tags, tags) &&
         other.healthSummary == healthSummary &&
-        other.gnbIp == gnbIp;
+        other.gnbIp == gnbIp &&
+        other.gnbDirect == gnbDirect;
   }
 
   @override
@@ -2355,6 +2407,7 @@ class YqDeviceItem {
     Object.hashAll(tags),
     healthSummary,
     gnbIp,
+    gnbDirect,
   ]);
 }
 
@@ -2486,8 +2539,7 @@ class YqDisplayInfo {
   }
 
   @override
-  int get hashCode =>
-      Object.hash(rawId, name, width, height, primary, active);
+  int get hashCode => Object.hash(rawId, name, width, height, primary, active);
 }
 
 class YqPinAlert {
@@ -2690,6 +2742,10 @@ class YqSessionState {
     this.sessionTime = '00:00',
     this.hudTelemetry = '',
     this.hudRelay = false,
+    this.hudPathKind = '',
+    this.hudGnbUpgradeReady = false,
+    this.hudPeerGnbIp = '',
+    this.hudLocalGnbIp = '',
     this.width = 0,
     this.height = 0,
     this.frameSeq = 0,
@@ -2739,6 +2795,18 @@ class YqSessionState {
   final String sessionTime;
   final String hudTelemetry;
   final bool hudRelay;
+
+  /// A missing path is legacy data. An explicit 'unknown' means no selection.
+  final String hudPathKind;
+
+  /// True when a relay session can switch to a recently verified GNB peer.
+  final bool hudGnbUpgradeReady;
+
+  /// Remote peer's OpenGNB virtual IP when known.
+  final String hudPeerGnbIp;
+
+  /// Local host's OpenGNB virtual IP when running.
+  final String hudLocalGnbIp;
   final int width;
   final int height;
   final int frameSeq;
@@ -2780,6 +2848,25 @@ class YqSessionState {
 
   bool get isActive => phase != YqSessionPhase.idle;
 
+  /// An old snapshot can affirm relay use. A missing or false flag cannot
+  /// prove which direct path, if any, is selected.
+  YqSessionRoute get activeRoute => switch (hudPathKind) {
+    'lan' => YqSessionRoute.lan,
+    'gnb' => YqSessionRoute.gnb,
+    'p2p' => YqSessionRoute.p2p,
+    'self_relay' => YqSessionRoute.selfRelay,
+    'public_relay' => YqSessionRoute.publicRelay,
+    '' when hudRelay => YqSessionRoute.legacyRelay,
+    _ => YqSessionRoute.unknown,
+  };
+
+  String get resolvedLinkLabel => activeRoute.label;
+
+  bool get canUpgradeToGnb =>
+      phase == YqSessionPhase.connected &&
+      activeRoute.isRelay &&
+      hudGnbUpgradeReady;
+
   factory YqSessionState.fromJson(Map<String, dynamic> json) {
     return YqSessionState(
       phase: _parseSessionPhase(json['phase']),
@@ -2791,6 +2878,10 @@ class YqSessionState {
       sessionTime: _asString(json['sessionTime'], fallback: '00:00'),
       hudTelemetry: _asString(json['hudTelemetry']),
       hudRelay: _asBool(json['hudRelay']),
+      hudPathKind: _asString(json['hudPathKind']),
+      hudGnbUpgradeReady: _asBool(json['hudGnbUpgradeReady']),
+      hudPeerGnbIp: _asString(json['hudPeerGnbIp']).trim(),
+      hudLocalGnbIp: _asString(json['hudLocalGnbIp']).trim(),
       width: _asInt(json['width']),
       height: _asInt(json['height']),
       frameSeq: _asInt(json['frameSeq']),
@@ -2854,6 +2945,10 @@ class YqSessionState {
     String? sessionTime,
     String? hudTelemetry,
     bool? hudRelay,
+    String? hudPathKind,
+    bool? hudGnbUpgradeReady,
+    String? hudPeerGnbIp,
+    String? hudLocalGnbIp,
     int? width,
     int? height,
     int? frameSeq,
@@ -2904,6 +2999,10 @@ class YqSessionState {
       sessionTime: sessionTime ?? this.sessionTime,
       hudTelemetry: hudTelemetry ?? this.hudTelemetry,
       hudRelay: hudRelay ?? this.hudRelay,
+      hudPathKind: hudPathKind ?? this.hudPathKind,
+      hudGnbUpgradeReady: hudGnbUpgradeReady ?? this.hudGnbUpgradeReady,
+      hudPeerGnbIp: hudPeerGnbIp ?? this.hudPeerGnbIp,
+      hudLocalGnbIp: hudLocalGnbIp ?? this.hudLocalGnbIp,
       width: width ?? this.width,
       height: height ?? this.height,
       frameSeq: frameSeq ?? this.frameSeq,
@@ -2959,6 +3058,10 @@ class YqSessionState {
         other.sessionTime == sessionTime &&
         other.hudTelemetry == hudTelemetry &&
         other.hudRelay == hudRelay &&
+        other.hudPathKind == hudPathKind &&
+        other.hudGnbUpgradeReady == hudGnbUpgradeReady &&
+        other.hudPeerGnbIp == hudPeerGnbIp &&
+        other.hudLocalGnbIp == hudLocalGnbIp &&
         other.width == width &&
         other.height == height &&
         other.frameSeq == frameSeq &&
@@ -3010,6 +3113,10 @@ class YqSessionState {
     sessionTime,
     hudTelemetry,
     hudRelay,
+    hudPathKind,
+    hudGnbUpgradeReady,
+    hudPeerGnbIp,
+    hudLocalGnbIp,
     width,
     height,
     frameSeq,
@@ -3058,6 +3165,7 @@ class YqState {
     this.deviceCode = '',
     this.deviceHealth = '',
     this.allowRemote = true,
+    this.needsAccessSetup = false,
     this.beingControlled = false,
     this.ticket = '',
     this.authSummary = '验证码或弹窗确认',
@@ -3068,6 +3176,7 @@ class YqState {
     this.registrationCode = '',
     this.lanDiscovery = true,
     this.directPhysicalNic = false,
+    this.networkRouteMode = 'auto',
     this.lanScanning = false,
     this.lanDevices = const [],
     this.discoveryStatus = '',
@@ -3076,6 +3185,10 @@ class YqState {
     this.machineAlias = '',
     this.aliasStatus = '',
     this.overlayShow = true,
+    this.themeMode = '',
+    this.defaultColorMode = 'yuv420',
+    this.defaultTargetFps = 60,
+    this.defaultGamepadAutoEnable = false,
     this.account = const YqAccountState(),
     this.security = const YqSecurityState(),
     this.service = const YqServiceState(),
@@ -3100,6 +3213,7 @@ class YqState {
   final String deviceCode;
   final String deviceHealth;
   final bool allowRemote;
+  final bool needsAccessSetup;
   final bool beingControlled;
   final String ticket;
   final String authSummary;
@@ -3110,6 +3224,9 @@ class YqState {
   final String registrationCode;
   final bool lanDiscovery;
   final bool directPhysicalNic;
+
+  /// Dual-mode routing strategy: `'auto' | 'standard' | 'gnb_first'`.
+  final String networkRouteMode;
   final bool lanScanning;
   final List<YqLanDeviceItem> lanDevices;
   final String discoveryStatus;
@@ -3118,6 +3235,10 @@ class YqState {
   final String machineAlias;
   final String aliasStatus;
   final bool overlayShow;
+  final String themeMode;
+  final String defaultColorMode;
+  final int defaultTargetFps;
+  final bool defaultGamepadAutoEnable;
   final YqAccountState account;
   final YqSecurityState security;
   final YqServiceState service;
@@ -3138,6 +3259,22 @@ class YqState {
 
   String get formattedDeviceId => formatGroupedDeviceId(deviceId);
 
+  bool get requiresAccountPassword =>
+      account.requirePassword || security.accountRequirePassword;
+
+  bool isLocalTarget(String target) {
+    final key = connectionTargetKey(target);
+    if (key.isEmpty) return false;
+    return key == 'local' ||
+        key == connectionTargetKey(deviceId) ||
+        devices.any(
+          (d) =>
+              d.isSelf &&
+              (connectionTargetKey(d.id) == key ||
+                  connectionTargetKey(d.lanTarget) == key),
+        );
+  }
+
   factory YqState.fromJsonString(String raw) {
     final decoded = jsonDecode(raw);
     if (decoded is! Map<String, dynamic>) {
@@ -3155,6 +3292,7 @@ class YqState {
       deviceCode: _asString(json['deviceCode']),
       deviceHealth: _asString(json['deviceHealth']),
       allowRemote: _asBool(json['allowRemote'], fallback: true),
+      needsAccessSetup: _asBool(json['needsAccessSetup']),
       beingControlled: _asBool(json['beingControlled']),
       ticket: _asString(json['ticket']),
       authSummary: _asString(json['authSummary']),
@@ -3165,6 +3303,7 @@ class YqState {
       registrationCode: _asString(json['registrationCode']),
       lanDiscovery: _asBool(json['lanDiscovery'], fallback: true),
       directPhysicalNic: _asBool(json['directPhysicalNic']),
+      networkRouteMode: _asString(json['networkRouteMode'], fallback: 'auto'),
       lanScanning: _asBool(json['lanScanning']),
       lanDevices: _asList(json['lanDevices'])
           .map((e) => YqLanDeviceItem.fromJson(_asMap(e)))
@@ -3175,6 +3314,10 @@ class YqState {
       machineAlias: _asString(json['machineAlias']),
       aliasStatus: _asString(json['aliasStatus']),
       overlayShow: _asBool(json['overlayShow'], fallback: true),
+      themeMode: _asString(json['themeMode']).trim().toLowerCase(),
+      defaultColorMode: _asString(json['defaultColorMode'], fallback: 'yuv420'),
+      defaultTargetFps: _asInt(json['defaultTargetFps'], fallback: 60),
+      defaultGamepadAutoEnable: _asBool(json['defaultGamepadAutoEnable']),
       account: YqAccountState.fromJson(_asMap(json['account'])),
       security: YqSecurityState.fromJson(_asMap(json['security'])),
       service: YqServiceState.fromJson(_asMap(json['service'])),
@@ -3215,6 +3358,7 @@ class YqState {
     String? deviceCode,
     String? deviceHealth,
     bool? allowRemote,
+    bool? needsAccessSetup,
     bool? beingControlled,
     String? ticket,
     String? authSummary,
@@ -3225,6 +3369,7 @@ class YqState {
     String? registrationCode,
     bool? lanDiscovery,
     bool? directPhysicalNic,
+    String? networkRouteMode,
     bool? lanScanning,
     List<YqLanDeviceItem>? lanDevices,
     String? discoveryStatus,
@@ -3233,6 +3378,10 @@ class YqState {
     String? machineAlias,
     String? aliasStatus,
     bool? overlayShow,
+    String? themeMode,
+    String? defaultColorMode,
+    int? defaultTargetFps,
+    bool? defaultGamepadAutoEnable,
     YqAccountState? account,
     YqSecurityState? security,
     YqServiceState? service,
@@ -3258,6 +3407,7 @@ class YqState {
       deviceCode: deviceCode ?? this.deviceCode,
       deviceHealth: deviceHealth ?? this.deviceHealth,
       allowRemote: allowRemote ?? this.allowRemote,
+      needsAccessSetup: needsAccessSetup ?? this.needsAccessSetup,
       beingControlled: beingControlled ?? this.beingControlled,
       ticket: ticket ?? this.ticket,
       authSummary: authSummary ?? this.authSummary,
@@ -3268,6 +3418,7 @@ class YqState {
       registrationCode: registrationCode ?? this.registrationCode,
       lanDiscovery: lanDiscovery ?? this.lanDiscovery,
       directPhysicalNic: directPhysicalNic ?? this.directPhysicalNic,
+      networkRouteMode: networkRouteMode ?? this.networkRouteMode,
       lanScanning: lanScanning ?? this.lanScanning,
       lanDevices: lanDevices ?? this.lanDevices,
       discoveryStatus: discoveryStatus ?? this.discoveryStatus,
@@ -3276,6 +3427,11 @@ class YqState {
       machineAlias: machineAlias ?? this.machineAlias,
       aliasStatus: aliasStatus ?? this.aliasStatus,
       overlayShow: overlayShow ?? this.overlayShow,
+      themeMode: themeMode ?? this.themeMode,
+      defaultColorMode: defaultColorMode ?? this.defaultColorMode,
+      defaultTargetFps: defaultTargetFps ?? this.defaultTargetFps,
+      defaultGamepadAutoEnable:
+          defaultGamepadAutoEnable ?? this.defaultGamepadAutoEnable,
       account: account ?? this.account,
       security: security ?? this.security,
       service: service ?? this.service,
@@ -3328,6 +3484,14 @@ class YqCommandResult {
 typedef YqActionResult = YqCommandResult;
 
 class YqShareParseResult {
+  // Hide potential secrets even when a pasted invitation is incomplete.
+  static final _credential = RegExp(
+    r'YQ1\.|yq1://|验证码|密码|访问码|(?:pass(?:word)?|pin|code)(?:\s+|[:：=])',
+    caseSensitive: false,
+  );
+
+  static bool containsCredentials(String text) => _credential.hasMatch(text);
+
   const YqShareParseResult({
     required this.ok,
     this.id,
@@ -3339,6 +3503,14 @@ class YqShareParseResult {
   final String? id;
   final String? code;
   final bool isTicket;
+}
+
+/// Strip display separators from a numeric ID only. Tickets, network host
+/// names and LAN keys have meaningful punctuation and case.
+String connectionTargetKey(String raw) {
+  final text = raw.trim();
+  if (!RegExp(r'^\d[\d\s-]*\d$').hasMatch(text)) return text;
+  return text.replaceAll(RegExp(r'[\s-]+'), '');
 }
 
 /// Formats a purely numeric device ID into readable 3-digit groups

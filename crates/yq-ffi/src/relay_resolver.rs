@@ -287,6 +287,26 @@ pub(crate) async fn refresh_standby_endpoint_relay(
     opt
 }
 
+/// Resolves the effective UDP bind address for QUIC sockets, preventing
+/// single-NIC physical binding from dropping `10.199.0.x` OpenGNB WinTun
+/// packets whenever GNB is enabled and route mode is not `"standard"`.
+pub(crate) fn effective_physical_bind_addr(
+    settings: &SettingsFile,
+    gnb_enabled: bool,
+) -> Option<std::net::SocketAddr> {
+    let mode = yq_core::settings::normalize_network_route_mode(&settings.network_route_mode);
+    if gnb_enabled && mode != yq_core::settings::ROUTE_MODE_STANDARD {
+        if settings.direct_physical_nic {
+            tracing::info!(
+                mode,
+                "OpenGNB 虚拟专网已启用：自动保持 0.0.0.0:0 全网卡监听以确保物理网卡与 10.199.0.x 虚拟网段同时可达"
+            );
+        }
+        return None;
+    }
+    yq_core::net_iface::resolve_physical_bind_addr(settings.direct_physical_nic)
+}
+
 /// Resolves the preferred relay from `data_dir` and binds the controlled standby
 /// endpoint with `Bbr3`, racing every network wait against `shutdown_rx`.
 /// Returns `None` if shutdown was signalled, or `Some(Ok((node, active_custom_relay)))`.
@@ -298,14 +318,14 @@ pub(crate) async fn build_controlled_endpoint(
     let settings = SettingsStore::open(data_dir)
         .and_then(|s| s.load())
         .unwrap_or_default();
+    let gnb_enabled = crate::gnb_host::load_gnb_settings(data_dir).enabled;
 
     let mut current = tokio::select! {
         _ = shutdown_rx.changed() => return None,
         opt = global_relay_resolver().resolve_from_settings(data_dir, &settings, secret_key) => opt,
     };
 
-    let mut preferred_bind =
-        yq_core::net_iface::resolve_physical_bind_addr(settings.direct_physical_nic);
+    let mut preferred_bind = effective_physical_bind_addr(&settings, gnb_enabled);
     if let Some(addr) = preferred_bind {
         tracing::info!(%addr, "被控端启用物理网卡穿透直连绑定");
     }
@@ -361,8 +381,8 @@ pub(crate) async fn build_controller_endpoint(
     secret_key: &SecretKey,
     needs_relay: bool,
 ) -> Result<NodeEndpoint, TransportError> {
-    let mut preferred_bind =
-        yq_core::net_iface::resolve_physical_bind_addr(settings.direct_physical_nic);
+    let gnb_enabled = crate::gnb_host::load_gnb_settings(data_dir).enabled;
+    let mut preferred_bind = effective_physical_bind_addr(settings, gnb_enabled);
     if let Some(addr) = preferred_bind {
         tracing::info!(%addr, "主控端启用物理网卡穿透直连绑定");
     }
@@ -616,5 +636,26 @@ mod tests {
 
         node.endpoint.close().await;
         drop(relay_b);
+    }
+
+    #[test]
+    fn effective_physical_bind_yields_wildcard_when_gnb_enabled_in_auto_or_gnb_first() {
+        let mut s = SettingsFile {
+            direct_physical_nic: true,
+            network_route_mode: yq_core::settings::ROUTE_MODE_AUTO.to_owned(),
+            ..SettingsFile::default()
+        };
+        assert_eq!(effective_physical_bind_addr(&s, true), None);
+
+        s.network_route_mode = yq_core::settings::ROUTE_MODE_GNB_FIRST.to_owned();
+        assert_eq!(effective_physical_bind_addr(&s, true), None);
+
+        // In `"standard"` mode, GNB does not override physical NIC bypass.
+        s.network_route_mode = yq_core::settings::ROUTE_MODE_STANDARD.to_owned();
+        let _ = effective_physical_bind_addr(&s, true);
+
+        // Disabled switch always yields wildcard.
+        s.direct_physical_nic = false;
+        assert_eq!(effective_physical_bind_addr(&s, false), None);
     }
 }

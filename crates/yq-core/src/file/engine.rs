@@ -303,6 +303,46 @@ struct OutboundQueue {
     waiting: VecDeque<TransferId>,
 }
 
+/// Optional factory entering a thread-scoped I/O impersonation guard (e.g.
+/// Windows `ConsoleUserImpersonationGuard` in `SYSTEM` service mode) around
+/// every filesystem browse, mkdir, pull, offer, and receive operation.
+pub type FileIoGuardFactory = Arc<dyn Fn() -> Result<Box<dyn std::any::Any>, String> + Send + Sync>;
+
+/// Only the factory can cross a thread boundary. Acquire the non-Send guard
+/// on the thread that resolves the path and return only the opened handle.
+#[derive(Clone, Default)]
+pub(crate) struct FileIo(Option<FileIoGuardFactory>);
+
+impl std::fmt::Debug for FileIo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileIo")
+            .field("guarded", &self.0.is_some())
+            .finish()
+    }
+}
+
+impl FileIo {
+    pub(super) fn enter(&self) -> io::Result<Option<Box<dyn std::any::Any>>> {
+        self.0
+            .as_ref()
+            .map(|factory| factory())
+            .transpose()
+            .map_err(io::Error::other)
+    }
+
+    pub(super) async fn open_read(&self, path: &Path) -> io::Result<tokio::fs::File> {
+        let path = path.to_owned();
+        let io = self.clone();
+        let file = tokio::task::spawn_blocking(move || {
+            let _guard = io.enter()?;
+            std::fs::File::open(path)
+        })
+        .await
+        .map_err(io::Error::other)??;
+        Ok(tokio::fs::File::from_std(file))
+    }
+}
+
 /// The engine: one per session side, built by the application once the
 /// session is up. All bookkeeping sits behind plain `Mutex`es that are
 /// never held across an await.
@@ -329,6 +369,7 @@ pub struct FileEngine {
     ultra_segment_override: AtomicU64,
     inbound_timeout_ms: AtomicU64,
     self_weak: OnceLock<Weak<FileEngine>>,
+    io_guard: OnceLock<FileIoGuardFactory>,
 }
 
 impl FileEngine {
@@ -361,9 +402,28 @@ impl FileEngine {
             ultra_segment_override: AtomicU64::new(0),
             inbound_timeout_ms: AtomicU64::new(INBOUND_CHUNK_READ_TIMEOUT.as_millis() as u64),
             self_weak: OnceLock::new(),
+            io_guard: OnceLock::new(),
         });
         let _ = engine.self_weak.set(Arc::downgrade(&engine));
         Ok(engine)
+    }
+
+    /// Attaches an optional thread-scoped I/O guard factory (used by Windows
+    /// `SYSTEM` service mode so every browse/mkdir/pull/open runs under the
+    /// logged-in console user's NTFS impersonation token).
+    pub fn set_io_guard(&self, guard: FileIoGuardFactory) {
+        let _ = self.io_guard.set(guard);
+    }
+
+    pub(super) fn enter_io_guard(&self) -> Result<Option<Box<dyn std::any::Any>>, String> {
+        match self.io_guard.get() {
+            Some(factory) => factory().map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub(super) fn file_io(&self) -> FileIo {
+        FileIo(self.io_guard.get().cloned())
     }
 
     /// Returns the peer's negotiated feature flags captured by this engine.
@@ -427,7 +487,9 @@ impl FileEngine {
         let threshold = self.effective_ultra_threshold();
         let seg_bytes = self.effective_segment_bytes();
         let hash_path = path.clone();
+        let file_io = self.file_io();
         let (meta, ultra_fast) = tokio::task::spawn_blocking(move || -> io::Result<_> {
+            let _guard = file_io.enter()?;
             let md = std::fs::metadata(&hash_path)?;
             if !md.is_dir() && peer_ultra && md.len() >= threshold {
                 Ok((plan_ultra_transfer(&hash_path, id)?, true))
@@ -466,7 +528,9 @@ impl FileEngine {
         let seg_bytes = self.effective_segment_bytes();
         if self.peer.has(FEATURE_ULTRA_FILE_TRANSFER) {
             let scan_dir = dir_path.clone();
+            let file_io = self.file_io();
             let scan = tokio::task::spawn_blocking(move || {
+                let _guard = file_io.enter()?;
                 scan_tree_manifest(&scan_dir).map_err(io::Error::from)
             })
             .await
@@ -496,10 +560,12 @@ impl FileEngine {
                 .await;
         }
         let pack_dir = dir_path.clone();
+        let file_io = self.file_io();
         let (guard, meta) = tokio::task::spawn_blocking(move || -> io::Result<_> {
+            let _io_guard = file_io.enter()?;
             let (guard, _stats) = stage_directory_bundle(&pack_dir).map_err(io::Error::from)?;
             let meta = plan_transfer(guard.bundle_path(), id)?;
-            Ok((guard, meta))
+            Ok((guard.with_cleanup_io(file_io), meta))
         })
         .await
         .map_err(|e| FileError::Io(io::Error::other(e.to_string())))?
@@ -799,29 +865,34 @@ impl FileEngine {
             if let Some(record) = inc.get_mut(&id) {
                 if !terminal(record.state) {
                     found = true;
-                    if let Some(sink) = record.sink.take() {
-                        sink.discard();
-                    }
-                    if let Some(tree) = record.tree.take() {
-                        tree.cleanup_on_cancel();
-                    }
+                    self.discard_incoming(record);
                     record.verify_notify.notify_waiters();
                     record.state = TransferState::Failed;
                     record.error = Some(CANCELLED_ERROR.into());
                     self.emit(FileEvent::Update(in_view(record)));
                 } else if record.state == TransferState::Failed {
-                    if let Some(tree) = record.tree.take() {
-                        tree.cleanup_on_cancel();
-                    }
-                    super::sink::remove_artifact_paths(
-                        &record.artifact_paths.0,
-                        &record.artifact_paths.1,
-                    );
+                    self.discard_incoming(record);
                 }
             }
         }
         if found {
             self.send_now(ControlMessage::FileCancel { transfer_id: id });
+        }
+    }
+
+    fn discard_incoming(&self, record: &mut Inbound) {
+        let sink = record.sink.take();
+        // A locked desktop can prevent cleanup. Close the handles and leave
+        // the artifacts for a future retry rather than delete as the service.
+        let Ok(_guard) = self.enter_io_guard() else {
+            return;
+        };
+        if let Some(sink) = sink {
+            sink.discard();
+        } else if let Some(tree) = record.tree.take() {
+            tree.cleanup_on_cancel();
+        } else if record.state == TransferState::Failed {
+            super::sink::remove_artifact_paths(&record.artifact_paths.0, &record.artifact_paths.1);
         }
     }
 
@@ -1127,6 +1198,7 @@ impl FileEngine {
         );
         let job = ReadyJob {
             engine: self.weak_engine(),
+            file_io: self.file_io(),
             transport: Arc::clone(&self.transport),
             id,
             path: record.path.clone(),
@@ -1210,6 +1282,18 @@ impl FileEngine {
             sha256,
             chunk_len,
             streams,
+        };
+        let _io_guard = match self.enter_io_guard() {
+            Ok(g) => g,
+            Err(_) => {
+                self.send_now(ControlMessage::FileAnswer {
+                    transfer_id,
+                    accepted: false,
+                    resume_offset: 0,
+                    reason: Some(FileReject::IoFailed),
+                });
+                return;
+            }
         };
         match Sink::open(&self.cfg.receive_dir, &meta) {
             Ok(sink) => {
@@ -1310,6 +1394,18 @@ impl FileEngine {
             streams,
         };
         let seg_bytes = self.effective_segment_bytes();
+        let _io_guard = match self.enter_io_guard() {
+            Ok(g) => g,
+            Err(_) => {
+                self.send_now(ControlMessage::FileAnswer {
+                    transfer_id,
+                    accepted: false,
+                    resume_offset: 0,
+                    reason: Some(FileReject::IoFailed),
+                });
+                return;
+            }
+        };
         match Sink::open_ultra(&self.cfg.receive_dir, &meta, seg_bytes) {
             Ok(sink) => {
                 let resume_offset = sink.resume_offset();
@@ -1430,7 +1526,20 @@ impl FileEngine {
             return;
         }
         let seg_bytes = self.effective_segment_bytes();
+        let _io_guard = match self.enter_io_guard() {
+            Ok(g) => g,
+            Err(_) => {
+                self.send_now(ControlMessage::FileAnswer {
+                    transfer_id,
+                    accepted: false,
+                    resume_offset: 0,
+                    reason: Some(FileReject::IoFailed),
+                });
+                return;
+            }
+        };
         match TreeInboundState::open(
+            self.file_io(),
             &self.cfg.receive_dir,
             transfer_id,
             &root_name,
@@ -1535,12 +1644,7 @@ impl FileEngine {
         let mut inc = self.lock_inc();
         if let Some(record) = inc.get_mut(&id) {
             if !terminal(record.state) {
-                if let Some(sink) = record.sink.take() {
-                    sink.discard();
-                }
-                if let Some(tree) = record.tree.take() {
-                    tree.cleanup_on_cancel();
-                }
+                self.discard_incoming(record);
                 record.verify_notify.notify_waiters();
                 record.state = TransferState::Failed;
                 record.error = Some(CANCELLED_ERROR.into());
@@ -1548,13 +1652,7 @@ impl FileEngine {
                 drop(inc);
                 self.emit(FileEvent::Update(view));
             } else if record.state == TransferState::Failed {
-                if let Some(tree) = record.tree.take() {
-                    tree.cleanup_on_cancel();
-                }
-                super::sink::remove_artifact_paths(
-                    &record.artifact_paths.0,
-                    &record.artifact_paths.1,
-                );
+                self.discard_incoming(record);
             }
         }
     }
@@ -1566,7 +1664,15 @@ impl FileEngine {
             return;
         }
         let listing = match peer_path(path, self.cfg.browse_root.clone()) {
-            Ok(dir) => list_dir(&dir),
+            Ok(dir) => match self.enter_io_guard() {
+                Ok(_g) => list_dir(&dir),
+                Err(error) => FileListing {
+                    path: path.to_string(),
+                    error,
+                    truncated: false,
+                    entries: Vec::new(),
+                },
+            },
             Err(error) => FileListing {
                 path: path.to_string(),
                 error,
@@ -1587,9 +1693,12 @@ impl FileEngine {
         }
         let error = match peer_path(path, self.cfg.browse_root.clone()) {
             Err(msg) => msg,
-            Ok(dir) => make_dir(&dir)
-                .err()
-                .map_or(String::new(), |e| e.to_string()),
+            Ok(dir) => match self.enter_io_guard() {
+                Ok(_g) => make_dir(&dir)
+                    .err()
+                    .map_or(String::new(), |e| e.to_string()),
+                Err(msg) => msg,
+            },
         };
         self.send_now(ControlMessage::FileOpResult { request_id, error });
     }
@@ -1621,9 +1730,11 @@ impl FileEngine {
         let ultra_threshold = self.effective_ultra_threshold();
         let seg_bytes = self.effective_segment_bytes();
         let id = self.new_transfer_id();
+        let file_io = self.file_io();
         tokio::spawn(async move {
             let hash_file = file.clone();
             let planned = match tokio::task::spawn_blocking(move || -> io::Result<_> {
+                let _guard = file_io.enter()?;
                 let md = std::fs::symlink_metadata(&hash_file)?;
                 if is_symlink_or_reparse(&md) {
                     return Err(io::Error::new(
@@ -1648,6 +1759,7 @@ impl FileEngine {
                         stage_directory_bundle(&hash_file).map_err(io::Error::from)?;
                     let stream_path = guard.bundle_path().to_path_buf();
                     let meta = plan_transfer(&stream_path, id)?;
+                    let guard = guard.with_cleanup_io(file_io);
                     Ok((meta, stream_path, Some(Arc::new(guard)), true, false, None))
                 } else if !md.is_dir() && peer_has_ultra && md.len() >= ultra_threshold {
                     let meta = plan_ultra_transfer(&hash_file, id)?;

@@ -26,8 +26,8 @@
 //! errors during the lock and an info line about the re-created session,
 //! and frames keep flowing afterwards. The automated re-creation test needs
 //! a real lock/unlock on an unlocked desktop (that run is owed by the
-//! controller); the pure backoff decision logic is unit-tested in
-//! `capture_dxgi` ([`retry_due`], shared by both capture paths).
+//! controller); the backoff logic is unit-tested in
+//! `capture_dxgi` ([`wait_for_retry`], shared by both capture paths).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,8 +55,8 @@ use yq_core::clock::monotonic_ns;
 use yq_core::platform::{Capture, CapturedFrame, PlatformError, VideoTexture};
 use yq_core::protocol::DisplayInfo;
 
-use crate::capture_dxgi::{CAPTURE_RETRY_BACKOFF, retry_due};
-use crate::gpu::Gpu;
+use crate::capture_dxgi::{CAPTURE_RETRY_BACKOFF, wait_for_retry};
+use crate::gpu::{Gpu, map_gpu_error};
 use crate::texture::WinTexture;
 
 /// One live capture session: the item, its frame pool and the capture
@@ -120,20 +120,20 @@ impl WgcCapture {
 fn open_session(gpu: &Gpu, display_id: u8) -> Result<WgcSession, PlatformError> {
     // The first WinRT call on a thread needs an initialized apartment;
     // this is a no-op if one is already up.
-    init_mta().map_err(|e| other("init_mta", e))?;
+    init_mta().map_err(|e| map_gpu_error("init_mta", e))?;
     unsafe {
         let monitor = display_monitor(gpu, display_id)?;
         let interop: IGraphicsCaptureItemInterop =
             factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
-                .map_err(|e| other("GraphicsCaptureItem interop factory", e))?;
+                .map_err(|e| map_gpu_error("GraphicsCaptureItem interop factory", e))?;
         let item: GraphicsCaptureItem = interop
             .CreateForMonitor(monitor)
-            .map_err(|e| other("CreateForMonitor", e))?;
+            .map_err(|e| map_gpu_error("CreateForMonitor", e))?;
 
         let device = direct3d_device(&gpu.device)?;
         let size = item
             .Size()
-            .map_err(|e| other("GraphicsCaptureItem::Size", e))?;
+            .map_err(|e| map_gpu_error("GraphicsCaptureItem::Size", e))?;
 
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &device,
@@ -141,10 +141,10 @@ fn open_session(gpu: &Gpu, display_id: u8) -> Result<WgcSession, PlatformError> 
             2,
             size,
         )
-        .map_err(|e| other("CreateFreeThreaded frame pool", e))?;
+        .map_err(|e| map_gpu_error("CreateFreeThreaded frame pool", e))?;
         let session = pool
             .CreateCaptureSession(&item)
-            .map_err(|e| other("CreateCaptureSession", e))?;
+            .map_err(|e| map_gpu_error("CreateCaptureSession", e))?;
         // Hide the OS cursor embedded in WGC frames so the controller renders
         // a single 0ms local hardware cursor without double-cursor ghosting.
         // Older Windows builds lacking IGraphicsCaptureSession2 return an
@@ -152,7 +152,7 @@ fn open_session(gpu: &Gpu, display_id: u8) -> Result<WgcSession, PlatformError> 
         let _ = session.SetIsCursorCaptureEnabled(false);
         session
             .StartCapture()
-            .map_err(|e| other("StartCapture", e))?;
+            .map_err(|e| map_gpu_error("StartCapture", e))?;
 
         // The Closed event is the only "the session died" signal WGC
         // offers: a flag it sets is polled on every `next_frame`.
@@ -162,7 +162,7 @@ fn open_session(gpu: &Gpu, display_id: u8) -> Result<WgcSession, PlatformError> 
             closed_for_handler.store(true, Ordering::SeqCst);
             Ok(())
         }))
-        .map_err(|e| other("GraphicsCaptureItem::Closed handler", e))?;
+        .map_err(|e| map_gpu_error("GraphicsCaptureItem::Closed handler", e))?;
 
         Ok(WgcSession {
             item,
@@ -202,6 +202,7 @@ impl WgcSession {
                 Ok(frame) => {
                     return match captured_frame(display_id, frame) {
                         Ok(f) => PollOutcome::Frame(Ok(Some(f))),
+                        Err(e @ PlatformError::DeviceLost(_)) => PollOutcome::Frame(Err(e)),
                         Err(e) => {
                             PollOutcome::Dead(format!("wrapping the captured frame failed: {e}"))
                         }
@@ -211,7 +212,10 @@ impl WgcSession {
                 // frame, which windows-core maps to its sentinel error.
                 Err(e) if e.code() == empty => {}
                 Err(e) => {
-                    return PollOutcome::Dead(format!("TryGetNextFrame: {e}"));
+                    return match map_gpu_error("TryGetNextFrame", e) {
+                        e @ PlatformError::DeviceLost(_) => PollOutcome::Frame(Err(e)),
+                        e => PollOutcome::Dead(e.to_string()),
+                    };
                 }
             }
             if Instant::now() >= deadline {
@@ -237,10 +241,13 @@ impl Capture for WgcCapture {
     }
 
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, PlatformError> {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
         // Dead session (previous failure / closed item): wait out the
         // backoff, then re-run the `new` setup - see the module header.
         if self.session.is_none() {
-            if !retry_due(self.retry_at, Instant::now()) {
+            if !wait_for_retry(self.retry_at, deadline) {
                 return Ok(None);
             }
             match open_session(&self.gpu, self.display_id) {
@@ -254,6 +261,7 @@ impl Capture for WgcCapture {
                     self.session = Some(session);
                     self.retry_at = None;
                 }
+                Err(e @ PlatformError::DeviceLost(_)) => return Err(e),
                 Err(e) => {
                     self.retry_at = Some(Instant::now() + CAPTURE_RETRY_BACKOFF);
                     return Err(PlatformError::SessionUnavailable(format!(
@@ -262,14 +270,9 @@ impl Capture for WgcCapture {
                 }
             }
         }
-        // Backoff still running: no frame this poll; the pipeline logs and
-        // keeps polling.
         let Some(session) = self.session.as_mut() else {
             return Ok(None);
         };
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
         match session.poll(self.display_id, deadline) {
             PollOutcome::Frame(result) => result,
             PollOutcome::Dead(why) => {
@@ -305,12 +308,14 @@ fn captured_frame(
     // `capture_ns` is the receive moment: `SystemRelativeTime` is not
     // usable as a capture timestamp on this machine.
     let capture_ns = monotonic_ns();
-    let surface = frame.Surface().map_err(|e| other("frame.Surface", e))?;
+    let surface = frame
+        .Surface()
+        .map_err(|e| map_gpu_error("frame.Surface", e))?;
     let access: IDirect3DDxgiInterfaceAccess = surface
         .cast()
-        .map_err(|e| other("cast to IDirect3DDxgiInterfaceAccess", e))?;
+        .map_err(|e| map_gpu_error("cast to IDirect3DDxgiInterfaceAccess", e))?;
     let texture: ID3D11Texture2D =
-        unsafe { access.GetInterface() }.map_err(|e| other("GetInterface", e))?;
+        unsafe { access.GetInterface() }.map_err(|e| map_gpu_error("GetInterface", e))?;
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { texture.GetDesc(&mut desc) };
     let size = (desc.Width, desc.Height);
@@ -336,10 +341,10 @@ fn display_monitor(gpu: &Gpu, display_id: u8) -> Result<HMONITOR, PlatformError>
         let dxgi_device: IDXGIDevice = gpu
             .device
             .cast()
-            .map_err(|e| other("cast to IDXGIDevice", e))?;
+            .map_err(|e| map_gpu_error("cast to IDXGIDevice", e))?;
         let adapter = dxgi_device
             .GetAdapter()
-            .map_err(|e| other("GetAdapter", e))?;
+            .map_err(|e| map_gpu_error("GetAdapter", e))?;
         let mut attached = 0u32;
         let mut index = 0u32;
         loop {
@@ -350,10 +355,10 @@ fn display_monitor(gpu: &Gpu, display_id: u8) -> Result<HMONITOR, PlatformError>
                         "no desktop-attached output #{display_id} on the render adapter (E_FAIL)"
                     )));
                 }
-                Err(e) => return Err(other("EnumOutputs", e)),
+                Err(e) => return Err(map_gpu_error("EnumOutputs", e)),
             };
             index += 1;
-            let desc = output.GetDesc().map_err(|e| other("GetDesc", e))?;
+            let desc = output.GetDesc().map_err(|e| map_gpu_error("GetDesc", e))?;
             if !desc.AttachedToDesktop.as_bool() {
                 continue;
             }
@@ -368,16 +373,14 @@ fn display_monitor(gpu: &Gpu, display_id: u8) -> Result<HMONITOR, PlatformError>
 /// Wraps the raw D3D11 device into the WinRT `IDirect3DDevice` the frame
 /// pool takes.
 fn direct3d_device(device: &ID3D11Device) -> Result<IDirect3DDevice, PlatformError> {
-    let dxgi: IDXGIDevice = device.cast().map_err(|e| other("cast to IDXGIDevice", e))?;
+    let dxgi: IDXGIDevice = device
+        .cast()
+        .map_err(|e| map_gpu_error("cast to IDXGIDevice", e))?;
     let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
-        .map_err(|e| other("CreateDirect3D11DeviceFromDXGIDevice", e))?;
+        .map_err(|e| map_gpu_error("CreateDirect3D11DeviceFromDXGIDevice", e))?;
     inspectable
         .cast::<IDirect3DDevice>()
-        .map_err(|e| other("cast to IDirect3DDevice", e))
-}
-
-fn other(context: &str, e: windows::core::Error) -> PlatformError {
-    PlatformError::Other(format!("{context}: {e}"))
+        .map_err(|e| map_gpu_error("cast to IDirect3DDevice", e))
 }
 
 /// Builds the `DisplayInfo` reported on every frame, with the capture size

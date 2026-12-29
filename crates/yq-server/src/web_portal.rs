@@ -451,7 +451,8 @@ async fn dial_and_register_web_session(
         max_width: 3840,
         max_height: 2160,
     };
-    let pw = code.map(PasswordInput::new);
+    let pw = code
+        .map(|code| PasswordInput::new(code).with_proof_slots(Arc::clone(&state.argon2_permits)));
     let connect_res = connect_controller_addr_within(
         &node,
         &addr,

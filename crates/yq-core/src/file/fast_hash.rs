@@ -346,6 +346,7 @@ pub(crate) async fn wait_notified_pause_aware(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_ultra_outbound(
     transport: Arc<dyn FileTransport>,
+    file_io: &super::engine::FileIo,
     id: TransferId,
     path: &Path,
     meta: &OfferMeta,
@@ -425,7 +426,7 @@ pub(crate) async fn run_ultra_outbound(
         done.fetch_add(aligned_start, Ordering::Relaxed);
     }
 
-    let mut file = tokio::fs::File::open(path).await?;
+    let mut file = file_io.open_read(path).await?;
     let chunk_len = u64::from(meta.chunk_len);
     let mut stream_cursor = 0usize;
     let mut read_err: Option<io::Error> = None;

@@ -52,7 +52,7 @@ use windows::Win32::Media::MediaFoundation::{
     METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE, MF_E_NO_MORE_TYPES,
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
     MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC,
     MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_LITE,
     MFSampleExtension_CleanPoint, MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_MESSAGE_COMMAND_DRAIN,
@@ -71,6 +71,7 @@ use crate::gpu::{Gpu, create_nv12_texture};
 use crate::gpu_wait::GpuSync;
 use crate::mf_common::{
     coded_subtype, enumerate_hardware_mfts_on_adapter, friendly_name, map_mf_err, pack_two32,
+    sample_is_keyframe,
 };
 use crate::texture::WinTexture;
 use yq_core::clock::monotonic_ns;
@@ -406,27 +407,76 @@ impl MfEncoder {
         let target_subtype = coded_subtype(codec)?;
         let fps = if frame_rate == 0 { 60 } else { frame_rate };
         let matches = encoders_on_adapter(gpu, codec)?;
-        let Some((_info, activate)) = matches.into_iter().next() else {
+        if matches.is_empty() {
             return Err(PlatformError::Unsupported(format!(
                 "no hardware {codec:?} encoder on the render GPU's adapter"
             )));
-        };
+        }
+        let mut last_err: Option<PlatformError> = None;
+        for (info, activate) in matches {
+            match Self::init_from_activate(
+                gpu,
+                codec,
+                target_subtype,
+                &activate,
+                width,
+                height,
+                bitrate_kbps,
+                gop,
+                rate_control,
+                fps,
+            ) {
+                Ok(enc) => return Ok(enc),
+                Err(err) => {
+                    tracing::warn!(
+                        encoder = %info.name,
+                        ?codec,
+                        error = %err,
+                        "硬件编码器 MFT 初始化失败，尝试下一候选"
+                    );
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            PlatformError::Unsupported(format!(
+                "all hardware {codec:?} encoder candidates failed on the render GPU"
+            ))
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn init_from_activate(
+        gpu: &Gpu,
+        codec: Codec,
+        target_subtype: windows::core::GUID,
+        activate: &IMFActivate,
+        width: u16,
+        height: u16,
+        bitrate_kbps: u32,
+        gop: u32,
+        rate_control: RateControl,
+        fps: u32,
+    ) -> Result<Self, PlatformError> {
         let (w, h) = (u32::from(width), u32::from(height));
         unsafe {
             let transform: IMFTransform = activate
                 .ActivateObject()
                 .map_err(|e| map_mf_err("ActivateObject", e))?;
-            // Async MFTs stay locked until the caller sets the unlock flag;
-            // D3D11-awareness is advertised by the MFT, set here defensively.
+            // `MF_SA_D3D11_AWARE` is a read-only capability flag on AMD AMF
+            // MFTs; writing it must stay best-effort rather than aborting init.
             let attrs = transform
                 .GetAttributes()
                 .map_err(|e| map_mf_err("GetAttributes", e))?;
-            attrs
-                .SetUINT32(&MF_SA_D3D11_AWARE, 1)
-                .map_err(|e| map_mf_err("set MF_SA_D3D11_AWARE", e))?;
-            attrs
-                .SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
-                .map_err(|e| map_mf_err("set MF_TRANSFORM_ASYNC_UNLOCK", e))?;
+            if let Err(err) = attrs.SetUINT32(&MF_SA_D3D11_AWARE, 1) {
+                tracing::debug!("encoder MFT MF_SA_D3D11_AWARE is read-only ({err}); continuing");
+            }
+            let async_mft = attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(1) != 0;
+            if async_mft {
+                attrs
+                    .SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
+                    .map_err(|e| map_mf_err("set MF_TRANSFORM_ASYNC_UNLOCK", e))?;
+            }
             let events: IMFMediaEventGenerator = transform
                 .cast()
                 .map_err(|e| map_mf_err("cast to IMFMediaEventGenerator", e))?;
@@ -450,28 +500,55 @@ impl MfEncoder {
                 )
                 .map_err(|e| map_mf_err("MFT_MESSAGE_SET_D3D_MANAGER", e))?;
 
-            // Output first, then input: the Intel hardware encoder MFTs
-            // reject SetInputType with MF_E_TRANSFORM_TYPE_NOT_SET until a
-            // matching output type exists.
+            // Hint zero-B-frame low-latency mode before `SetOutputType` too:
+            // some NVIDIA/AMD MFTs lock internal frame-buffering depth during
+            // media-type negotiation rather than after `SetInputType`.
+            if let Ok(early_api) = transform.cast::<ICodecAPI>() {
+                codec_set_ui4(
+                    &early_api,
+                    &CODECAPI_AVEncMPVDefaultBPictureCount,
+                    0,
+                    "early no B-frames",
+                );
+                codec_set_bool(
+                    &early_api,
+                    &CODECAPI_AVLowLatencyMode,
+                    true,
+                    "early low latency",
+                );
+            }
+
+            // Output first, then input: Intel & AMD hardware encoder MFTs
+            // require an output type before accepting SetInputType. Fall back
+            // to a fresh IMFMediaType when GetOutputAvailableType yields none.
             let mut output_type = None;
             for index in 0..64u32 {
                 match transform.GetOutputAvailableType(0, index) {
                     Ok(t) => {
-                        let subtype = t
-                            .GetGUID(&MF_MT_SUBTYPE)
-                            .map_err(|e| map_mf_err("read output MF_MT_SUBTYPE", e))?;
-                        if subtype == target_subtype {
+                        if let Ok(subtype) = t.GetGUID(&MF_MT_SUBTYPE)
+                            && subtype == target_subtype
+                        {
                             output_type = Some(t);
                             break;
                         }
                     }
                     Err(err) if err.code() == MF_E_NO_MORE_TYPES => break,
-                    Err(err) => return Err(map_mf_err("GetOutputAvailableType", err)),
+                    Err(_) => break,
                 }
             }
-            let output_type = output_type.ok_or_else(|| {
-                PlatformError::Unsupported(format!("encoder offers no {codec:?} output"))
-            })?;
+            let output_type = match output_type {
+                Some(t) => t,
+                None => {
+                    let t = MFCreateMediaType().map_err(|e| map_mf_err("MFCreateMediaType", e))?;
+                    t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                        .map_err(|e| map_mf_err("set output MF_MT_MAJOR_TYPE", e))?;
+                    t.SetGUID(&MF_MT_SUBTYPE, &target_subtype)
+                        .map_err(|e| map_mf_err("set output MF_MT_SUBTYPE", e))?;
+                    t
+                }
+            };
+            let _ =
+                output_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32);
             output_type
                 .SetUINT32(&MF_MT_AVG_BITRATE, bitrate_kbps.saturating_mul(1000))
                 .map_err(|e| map_mf_err("set MF_MT_AVG_BITRATE", e))?;
@@ -941,6 +1018,7 @@ impl MfEncoder {
                 // MFT-provided one, if the MFT filled it in before failing)
                 // must be released on every error path too, not only on
                 // success. Dropping it at the end of an arm releases it.
+                let _ = core::mem::ManuallyDrop::take(&mut buffers[0].pEvents);
                 let sample = core::mem::ManuallyDrop::take(&mut buffers[0].pSample);
                 match result {
                     Ok(()) => {
@@ -953,10 +1031,7 @@ impl MfEncoder {
                         let sample: IMFSample = sample.ok_or_else(|| {
                             PlatformError::Other("ProcessOutput returned no output sample".into())
                         })?;
-                        let keyframe = sample
-                            .GetUINT32(&MFSampleExtension_CleanPoint)
-                            .map(|v| v != 0)
-                            .unwrap_or(false);
+                        let clean_point = sample.GetUINT32(&MFSampleExtension_CleanPoint).ok();
                         // The input frame number this output answers: the MFT
                         // echoes the input sample's timestamp, which we set to
                         // frame_no * frame_ticks per submitted frame. When the
@@ -1003,6 +1078,7 @@ impl MfEncoder {
                             .map_err(|e| map_mf_err("IMFMediaBuffer::Unlock", e));
                         let data = copy_res?;
                         unlock_res?;
+                        let keyframe = sample_is_keyframe(self.codec, &data, clean_point);
                         return Ok(Some(EncodedFrame {
                             data,
                             keyframe,
@@ -1156,8 +1232,8 @@ impl Encoder for MfEncoder {
 
     /// Asks the running MFT for a new target bitrate. A hard failure of the
     /// `SetValue` is an `Err` — a lost GPU device comes back as
-    /// [`PlatformError::SessionUnavailable`], anything else as
-    /// [`PlatformError::Other`] — and `Ok(false)` is answered only after the
+    /// [`PlatformError::DeviceLost`], a locked device as
+    /// [`PlatformError::SessionUnavailable`] — and `Ok(false)` is answered only after the
     /// write succeeded: the write goes through the same
     /// `CODECAPI_AVEncCommonMeanBitRate` SetValue the construction uses and
     /// is *accepted but ignored* on the reference machine's Intel MFTs -

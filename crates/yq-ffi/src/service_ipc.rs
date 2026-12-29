@@ -47,6 +47,9 @@ static OWNER_CONTROL_RMW_LOCK: Mutex<()> = Mutex::new(());
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OwnerGnbSpec {
+    /// Non-secret request id, echoed by the service in its status snapshot.
+    #[serde(default)]
+    pub configuration_id: u64,
     pub enabled: bool,
     #[serde(default)]
     pub mode: String,
@@ -703,6 +706,46 @@ impl ServiceAgentContext {
         }
         self.check_file_path_allowed(&recv_dir.to_string_lossy(), profile_dir, false)?;
         Ok(recv_dir)
+    }
+
+    /// Enters the logged-in console user's NTFS impersonation token on the
+    /// current thread (Windows real service mode only; returns `Ok(None)` in
+    /// fake-probe tests or non-Windows builds).
+    pub fn enter_user_impersonation(&self) -> Result<Option<Box<dyn std::any::Any>>, String> {
+        #[cfg(windows)]
+        {
+            let use_impersonation = {
+                #[cfg(test)]
+                {
+                    !self.has_fake_probe()
+                }
+                #[cfg(not(test))]
+                {
+                    true
+                }
+            };
+            if use_impersonation {
+                let guard = yq_platform_windows::sysinfo::ConsoleUserImpersonationGuard::enter(
+                    self.console_session_id,
+                )?;
+                return Ok(Some(Box::new(guard)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Builds a [`yq_core::file::engine::FileIoGuardFactory`] that enters this
+    /// service context's console-user impersonation token around every file
+    /// engine I/O call so `SYSTEM` never bypasses user NTFS ACLs.
+    pub fn make_io_impersonation_guard(&self) -> yq_core::file::engine::FileIoGuardFactory {
+        let ctx = self.clone();
+        std::sync::Arc::new(move || {
+            let _ = ctx.ensure_unlocked_user_desktop()?;
+            match ctx.enter_user_impersonation()? {
+                Some(guard) => Ok(guard),
+                None => Ok(Box::new(())),
+            }
+        })
     }
 
     /// Enforces service-mode file boundary rules for `raw_path`:

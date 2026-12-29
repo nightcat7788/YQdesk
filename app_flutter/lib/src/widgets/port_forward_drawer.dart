@@ -213,18 +213,6 @@ class _YqPortForwardDrawerState extends State<YqPortForwardDrawer> {
     }
   }
 
-  String _formatBytes(int bytes) {
-    const int kKiB = 1024;
-    const int kMiB = 1024 * 1024;
-    const int kGiB = 1024 * 1024 * 1024;
-    const int kTiB = 1024 * 1024 * 1024 * 1024;
-    if (bytes < kKiB) return '${bytes}B';
-    if (bytes < kMiB) return '${(bytes / kKiB).toStringAsFixed(1)}KB';
-    if (bytes < kGiB) return '${(bytes / kMiB).toStringAsFixed(1)}MB';
-    if (bytes < kTiB) return '${(bytes / kGiB).toStringAsFixed(2)}GB';
-    return '${(bytes / kTiB).toStringAsFixed(2)}TB';
-  }
-
   @override
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
@@ -793,7 +781,7 @@ class _YqPortForwardDrawerState extends State<YqPortForwardDrawer> {
               ),
               _RuleMetricChip(
                 text:
-                    'TX ${_formatBytes(rule.txBytes)} / RX ${_formatBytes(rule.rxBytes)}',
+                    'TX ${formatYqBytes(rule.txBytes)} / RX ${formatYqBytes(rule.rxBytes)}',
                 fg: p.textSecondary,
                 bg: p.cardSubtleBg,
                 border: p.border,

@@ -13,15 +13,15 @@ use tracing::debug;
 
 use super::archive::{ArchiveError, TempBundleGuard, is_folder_bundle_name, unpack_bundle_to_dir};
 use super::engine::{
-    CANCELLED_ERROR, DONE_WAIT, FileEngine, FileEvent, FileTransport, TransferState, in_view,
-    out_view, terminal,
+    CANCELLED_ERROR, DONE_WAIT, FileEngine, FileEvent, FileIo, FileTransport, TransferState,
+    in_view, out_view, terminal,
 };
 use super::fast_hash::{
     hash_path_range, read_exact_pause_aware, run_ultra_outbound, segment_range,
     wait_notified_pause_aware,
 };
 use super::sink::{OfferMeta, Sink, SinkError};
-use super::source::send_stream_into;
+use super::source::send_stream_from;
 use super::tree_sync::{
     TreeOutboundState, TreeStreamOutcome, run_tree_incoming_stream, run_tree_outbound,
 };
@@ -36,6 +36,7 @@ use crate::transport::priority;
 /// waits (pause-aware, bounded by `DONE_WAIT`) for the receiver's `FileDone`.
 pub(crate) struct ReadyJob {
     pub engine: Weak<FileEngine>,
+    pub file_io: FileIo,
     pub transport: Arc<dyn FileTransport>,
     pub id: TransferId,
     pub path: PathBuf,
@@ -62,6 +63,7 @@ impl ReadyJob {
                 .map_or(DONE_WAIT, |e| e.inbound_timeout().max(DONE_WAIT));
             run_tree_outbound(
                 Arc::clone(&self.transport),
+                self.file_io.clone(),
                 self.id,
                 tree,
                 self.paused.clone(),
@@ -81,6 +83,7 @@ impl ReadyJob {
         } else if self.ultra_fast {
             run_ultra_outbound(
                 Arc::clone(&self.transport),
+                &self.file_io,
                 self.id,
                 &self.path,
                 &self.meta,
@@ -102,6 +105,12 @@ impl ReadyJob {
             return;
         };
         if let Err(err) = send_result {
+            // A local reopen can fail after the peer has accepted the offer.
+            // Release its receive slot even if no data stream was opened.
+            engine.send_now(ControlMessage::FileError {
+                transfer_id: self.id,
+                reason: FileReject::IoFailed,
+            });
             engine.finish_out(self.id, TransferState::Failed, Some(err.to_string()));
             return;
         }
@@ -139,6 +148,7 @@ async fn run_standard_outbound(job: &ReadyJob) -> io::Result<()> {
         let transport = Arc::clone(&job.transport);
         let id = job.id;
         let path = job.path.clone();
+        let file_io = job.file_io.clone();
         let meta = job.meta.clone();
         let start_offset = job.start_offset;
         let paused = job.paused.clone();
@@ -154,8 +164,8 @@ async fn run_standard_outbound(job: &ReadyJob) -> io::Result<()> {
             send.lock().await.write_all(&id).await.map_err(wire_io)?;
             let wire = Arc::clone(&send);
             let counter = Arc::clone(&done);
-            send_stream_into(
-                &path,
+            send_stream_from(
+                file_io.open_read(&path),
                 &meta,
                 index as u8,
                 start_offset,
@@ -275,7 +285,9 @@ pub(crate) async fn run_incoming_stream(engine_weak: Weak<FileEngine>, mut recv:
                                 if terminal(r.state) {
                                     None
                                 } else {
-                                    r.done = new_done;
+                                    // Independent streams can deliver their
+                                    // progress callbacks out of order.
+                                    r.done = r.done.max(new_done);
                                     Some(in_view(r))
                                 }
                             })
@@ -585,8 +597,10 @@ pub(crate) fn schedule_ready_segment_verifications(engine_weak: Weak<FileEngine>
 
     for (seg_idx, part_path, start, end, expected) in jobs {
         let eng_weak = Arc::downgrade(&engine);
+        let file_io = engine.file_io();
         tokio::spawn(async move {
             let actual = tokio::task::spawn_blocking(move || {
+                let _guard = file_io.enter()?;
                 hash_path_range(&part_path, start, end - start)
             })
             .await;
@@ -630,7 +644,9 @@ pub(crate) fn schedule_ready_segment_verifications(engine_weak: Weak<FileEngine>
                         && !terminal(record.state)
                     {
                         record.verifying_segments.remove(&seg_idx);
-                        if let Some(sink) = record.sink.take() {
+                        if let Some(sink) = record.sink.take()
+                            && let Ok(_guard) = eng.enter_io_guard()
+                        {
                             sink.discard();
                         }
                         record.state = TransferState::Failed;
@@ -688,7 +704,9 @@ pub(crate) async fn finalize_incoming(engine: Arc<FileEngine>, id: TransferId) {
     let Some(sink) = sink else {
         return;
     };
+    let file_io = engine.file_io();
     let outcome = match tokio::task::spawn_blocking(move || {
+        let _guard = file_io.enter()?;
         let published = sink.finalize()?;
         if should_unpack {
             match unpack_bundle_to_dir(&published, &receive_dir) {
@@ -722,6 +740,9 @@ pub(crate) async fn finalize_incoming(engine: Arc<FileEngine>, id: TransferId) {
             if let Some(record) = inc.get_mut(&id) {
                 if terminal(record.state) {
                     drop(inc);
+                    let Ok(_guard) = engine.enter_io_guard() else {
+                        return;
+                    };
                     if final_path.is_dir() {
                         let _ = std::fs::remove_dir_all(&final_path);
                     } else {
@@ -761,7 +782,9 @@ pub(crate) async fn finalize_incoming(engine: Arc<FileEngine>, id: TransferId) {
                 })
             };
             if let Some((part, sidecar)) = cancelled_artifacts {
-                super::sink::remove_artifact_paths(&part, &sidecar);
+                if let Ok(_guard) = engine.enter_io_guard() {
+                    super::sink::remove_artifact_paths(&part, &sidecar);
+                }
                 return;
             }
             engine.send_now(ControlMessage::FileError {

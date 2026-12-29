@@ -317,17 +317,18 @@ impl WebSession {
                 backlog.as_bytes(),
             ));
         }
-        self.subscribers
+        let mut subs = self
+            .subscribers
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(tx);
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.closed.load(Ordering::Acquire) {
+            return rx;
+        }
+        subs.push(tx);
         rx
     }
 
     pub(crate) async fn shutdown_transport(&self, reason: &str) {
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
         let closed_payload = serde_json::json!({
             "type": "closed",
             "reason": reason,
@@ -339,6 +340,9 @@ impl WebSession {
                 .subscribers
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            if self.closed.swap(true, Ordering::AcqRel) {
+                return;
+            }
             for tx in subs.drain(..) {
                 let _ = tx.try_send(frame.clone());
             }
@@ -489,6 +493,22 @@ impl WebPortalRegistry {
                 .remove(token);
         }
         removed
+    }
+
+    pub(crate) async fn shutdown_all(&self, reason: &str) {
+        let all: Vec<Arc<WebSession>> = {
+            let ids: Vec<String> = self
+                .sessions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .keys()
+                .cloned()
+                .collect();
+            ids.into_iter().filter_map(|id| self.remove(&id)).collect()
+        };
+        for s in all {
+            s.shutdown_transport(reason).await;
+        }
     }
 
     pub(crate) async fn reap_idle_now(&self) {

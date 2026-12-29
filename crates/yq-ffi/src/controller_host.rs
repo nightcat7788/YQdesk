@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use iroh::{EndpointAddr, SecretKey};
+use iroh::{EndpointAddr, EndpointId, SecretKey};
 use tokio::sync::{mpsc, watch};
 use yq_core::clock::monotonic_ns;
 use yq_core::discovery::{self, LanDevice};
@@ -23,7 +23,6 @@ use yq_core::protocol::{
 };
 use yq_core::settings::{SettingsStore, parse_share_text};
 use yq_core::ticket::Ticket;
-use yq_core::transport::PathKind;
 use yq_core::transport::controller::{
     ConnectError, ControllerSession, PasswordInput, SessionEvent, supervise_sessions,
 };
@@ -36,6 +35,7 @@ use crate::gamepad_host::ControllerGamepadHost;
 pub use crate::input_sink::LiveInputSink;
 #[cfg(test)]
 pub(crate) use crate::input_sink::{map_mouse_button, norm_coord, remap_mac_key};
+use crate::p2p_upgrade::{GnbRedial, UpgradeDecision, session_route};
 use crate::port_forward_host::PortForwardCoordinator;
 use crate::presence_host::LanDiscoveryCache;
 use crate::preset_host::MacroReplayCoordinator;
@@ -108,6 +108,7 @@ enum SessionControlCmd {
     },
     File(FileHostCmd),
     Clipboard(ClipboardHostCmd),
+    TriggerGnbHotUpgrade,
     Disconnect,
 }
 
@@ -250,6 +251,7 @@ impl ControllerHost {
             s.assist_hint.clear();
             s.session = SessionSnapshot {
                 phase: "connecting".to_owned(),
+                hud_path_kind: yq_core::transport::RouteKind::Unknown.as_str().to_owned(),
                 peer_label: peer_label.clone(),
                 notice: "正在连接…".to_owned(),
                 headless_terminal,
@@ -333,6 +335,10 @@ impl ControllerHost {
 
     pub fn set_audio(&self, enabled: bool) -> Result<(), String> {
         self.send_cmd(SessionControlCmd::SetAudio(enabled))
+    }
+
+    pub fn trigger_gnb_hot_upgrade(&self) -> Result<(), String> {
+        self.send_cmd(SessionControlCmd::TriggerGnbHotUpgrade)
     }
 
     pub fn set_remote_mute(&self, muted: bool) -> Result<(), String> {
@@ -466,6 +472,17 @@ impl ControllerHost {
     }
 }
 
+fn clear_session_route(session: &mut SessionSnapshot) {
+    session.hud_path_kind = yq_core::transport::RouteKind::Unknown.as_str().to_owned();
+    session.hud_relay = false;
+    session.hud_gnb_upgrade_ready = false;
+    session.hud_peer_gnb_ip.clear();
+    session.hud_local_gnb_ip.clear();
+    session.hud_telemetry.clear();
+    session.rtt_ms = 0;
+    session.signal.clear();
+}
+
 struct SessionTaskCtx {
     runtime: tokio::runtime::Handle,
     data_dir: PathBuf,
@@ -520,6 +537,7 @@ impl Drop for FlightResetGuard {
 pub(crate) enum ResolvedTarget {
     Ticket(Ticket),
     Directory {
+        peer: EndpointId,
         short_id: String,
         code: Option<String>,
     },
@@ -548,6 +566,8 @@ async fn run_controller_task(
     let directory =
         DirectoryHandle::from_data_dir(&ctx.data_dir, &settings, ctx.secret_key.clone());
 
+    let mut first_directory_addr = None;
+    let mut browsed_epoch = None;
     let resolved = match ctx.kind {
         TargetKind::Ticket => match Ticket::decode_from_string(&ctx.target_str) {
             Ok(ticket) => ResolvedTarget::Ticket(ticket),
@@ -563,11 +583,18 @@ async fn run_controller_task(
                 return;
             };
             match dir_handle.dir.lookup(&dir_handle.secret, &sid).await {
-                Ok(reply) if reply.online && reply.endpoint_addr.is_some() => {
+                Ok(reply) if reply.online => {
+                    let Some(addr) = reply.endpoint_addr else {
+                        set_session_error(&ctx.state, "对方不在线".to_owned());
+                        return;
+                    };
+                    let peer = addr.id;
+                    first_directory_addr = Some(addr);
                     *ctx.controlling_short_id
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner) = Some(sid.clone());
                     ResolvedTarget::Directory {
+                        peer,
                         short_id: sid,
                         code: ctx.code.clone(),
                     }
@@ -614,6 +641,7 @@ async fn run_controller_task(
             let found = if let Some(cached) = ctx.lan_cache.resolve_input(&input) {
                 Some(cached)
             } else {
+                browsed_epoch = Some(ctx.lan_cache.gnb_epoch());
                 let browsed =
                     tokio::task::spawn_blocking(move || discovery::browse(LAN_BROWSE_WINDOW)).await;
                 match browsed {
@@ -670,7 +698,13 @@ async fn run_controller_task(
         }
     };
 
-    let use_zero_relay = ctx.state.lock().gnb.running || lan_fallback_sid.is_some();
+    let (use_zero_relay, custom_relay_host, target_short_id) =
+        crate::gnb_dial::session_routing_context(
+            &settings,
+            &ctx.state,
+            &resolved,
+            lan_fallback_sid.as_deref(),
+        );
     let gnb_node =
         crate::gnb_dial::build_zero_relay_endpoint(use_zero_relay, &ctx.secret_key).await;
     if ctx.cancelled.load(Ordering::Acquire) {
@@ -726,6 +760,16 @@ async fn run_controller_task(
         max_height: 2160,
     };
 
+    let (redial_tx, mut redial_rx) = mpsc::channel(1);
+    // An explicitly typed LAN address may have been found by a one-off
+    // browse while the background scanner is disabled.
+    let rebrowse_on_miss = browsed_epoch.is_some() && lan_fallback_sid.is_none();
+    let mut p2p_upgrader = crate::p2p_upgrade::RelayP2pUpgrader::new(
+        &resolved,
+        gnb_node.is_some(),
+        lan_fallback_sid.as_deref(),
+        redial_tx,
+    );
     supervise_sessions(
         {
             let node = node.clone();
@@ -748,10 +792,18 @@ async fn run_controller_task(
                 let state = Arc::clone(&state);
                 let pin_rx = Arc::clone(&pin_rx);
                 let caps = caps.clone();
+                let attempt = DialAttempt {
+                    first_directory_addr: first_directory_addr.take(),
+                    rebrowse_on_miss: rebrowse_on_miss && browsed_epoch.is_none(),
+                    browsed_epoch: browsed_epoch.take(),
+                    lan_fallback_sid: lan_fallback_sid.clone(),
+                    upgrade: redial_rx.try_recv().ok(),
+                };
                 async move {
                     dial_once(
                         &node,
                         gnb_node.as_ref(),
+                        attempt,
                         &lan_cache,
                         &resolved,
                         caps,
@@ -791,7 +843,8 @@ async fn run_controller_task(
     let mut term_state = ControllerTerminalState::default();
     let mut pending_wol_reply: Option<std::sync::mpsc::Sender<Result<String, String>>> = None;
     let mut clip_host = ControllerClipboardHost::new(Arc::clone(&ctx.state));
-    let mut p2p_upgrader = crate::p2p_upgrade::RelayP2pUpgrader::new();
+    // More than one change can be queued before the peer acknowledges the first.
+    let mut pending_privacy_changes = 0u32;
     let mut pending_resume_transfers: Vec<crate::file_resume::TransferSource> = Vec::new();
     let health_target_keys: Vec<String> = match &resolved {
         ResolvedTarget::Directory { short_id, .. } => vec![short_id.clone()],
@@ -829,6 +882,7 @@ async fn run_controller_task(
             ev = events_rx.recv() => match ev {
                 None => break,
                 Some(SessionEvent::Connected(session)) => {
+                    pending_privacy_changes = 0;
                     // Tear down any previous session resources before installing new ones.
                     ctx.macro_replay.cancel_and_release(&ctx.input);
                     ctx.port_forward.teardown();
@@ -935,7 +989,7 @@ async fn run_controller_task(
                         s.session.audio_on = false;
                         s.session.remote_muted = false;
                         s.session.relative_mouse = false;
-                        s.session.rtt_ms = 0;
+                        clear_session_route(&mut s.session);
                         s.session.fps = 0;
                         s.session.bitrate_kbps = 0;
                         s.session.quality_tier = QualityTier::Hd.as_str().to_owned();
@@ -1038,6 +1092,13 @@ async fn run_controller_task(
                     }
                 }
                 Some(SessionEvent::Down { .. }) => {
+                    p2p_upgrader.reset_path();
+                    // Do not keep displaying a vanished path while media tears down.
+                    ctx.state.update(|s| {
+                        s.session.phase = "reconnecting".to_owned();
+                        s.session.notice = "网络切换中，正在自动重连…".to_owned();
+                        clear_session_route(&mut s.session);
+                    });
                     ctx.macro_replay.cancel_and_release(&ctx.input);
                     if let Some(gp) = gamepad_host.take() {
                         gp.stop().await;
@@ -1082,8 +1143,6 @@ async fn run_controller_task(
                         crate::android_media::AndroidMediaBridge::global().clear();
                     }
                     ctx.state.update(|s| {
-                        s.session.phase = "reconnecting".to_owned();
-                        s.session.notice = "网络切换中，正在自动重连…".to_owned();
                         s.session.privacy_mode = false;
                         s.session.gamepad_enabled = false;
                         s.session.gamepad_backend.clear();
@@ -1254,6 +1313,9 @@ async fn run_controller_task(
                     });
                 }
                 Some(ControlMessage::PrivacyModeState { enabled, reason }) => {
+                    if reason != crate::state::LOCAL_EXIT_PRIVACY_REASON {
+                        pending_privacy_changes = pending_privacy_changes.saturating_sub(1);
+                    }
                     ctx.state.update(|s| {
                         s.session.privacy_mode = enabled;
                         if !reason.is_empty() {
@@ -1436,10 +1498,12 @@ async fn run_controller_task(
                             ctx.state.update(|s| {
                                 s.session.notice = "对端版本暂不支持隐私屏".to_owned();
                             });
-                        } else {
-                            let _ = session
-                                .send_control(ControlMessage::SetPrivacyMode { enabled })
-                                .await;
+                        } else if session
+                            .send_control(ControlMessage::SetPrivacyMode { enabled })
+                            .await
+                            .is_ok()
+                        {
+                            pending_privacy_changes = pending_privacy_changes.saturating_add(1);
                         }
                     }
                 }
@@ -1552,6 +1616,32 @@ async fn run_controller_task(
                         let _ = tx.send(Err("发送 WOL 代发请求失败".to_owned()));
                     }
                 }
+                Some(SessionControlCmd::TriggerGnbHotUpgrade) => {
+                    if let Some(session) = current_session.as_ref() {
+                        ctx.port_forward.refresh_state_counters();
+                        let (_, selected) = session.connection_snapshot(custom_relay_host.as_deref());
+                        let peer = session.remote_id();
+                        let decision = p2p_upgrader.evaluate_gnb_hot_swap(
+                            peer,
+                            session_route(selected, &ctx.state, &ctx.lan_cache, &peer),
+                            &ctx.state,
+                            pending_privacy_changes != 0,
+                            true,
+                            monotonic_ns(),
+                        );
+                        ctx.state.update(|s| {
+                            s.session.hud_gnb_upgrade_ready = false;
+                            s.session.notice = if decision == UpgradeDecision::Reconnect {
+                                "正在切换至 GNB 内网…".to_owned()
+                            } else {
+                                "当前会话正忙或 GNB 内网尚未验证，保持现有连接".to_owned()
+                            };
+                        });
+                        if decision == UpgradeDecision::Reconnect {
+                            session.close_for_upgrade();
+                        }
+                    }
+                }
                 Some(SessionControlCmd::File(file_cmd)) => {
                     if let Some(fh) = file_host.as_mut() {
                         fh.handle_cmd(file_cmd).await;
@@ -1587,7 +1677,8 @@ async fn run_controller_task(
             },
             _ = stats_ticker.tick() => {
                 if let Some(session) = current_session.as_ref() {
-                    let info = session.connection_info();
+                    let gnb_generation = ctx.state.lock().gnb.generation;
+                    let (info, selected) = session.connection_snapshot(custom_relay_host.as_deref());
                     let (seq, surf_w, surf_h) = VideoSurfaceBridge::global().frame_metrics();
                     let w = if surf_w > 0 { surf_w } else { u32::from(frame_dims.0) };
                     let h = if surf_h > 0 { surf_h } else { u32::from(frame_dims.1) };
@@ -1611,22 +1702,27 @@ async fn run_controller_task(
                     let telemetry = format_hud_telemetry(&panel, w as u16, h as u16);
                     let sig = signal_for(info.rtt_ms, info.lost_fraction).to_owned();
                     let elapsed = format_elapsed(t0, monotonic_ns());
-                    let is_relay = matches!(info.path, PathKind::Relay);
-                    p2p_upgrader.on_path_sample(&node.endpoint, is_relay, monotonic_ns());
+                    // Use this tick's live counts before considering a disruptive reconnect.
+                    ctx.port_forward.refresh_state_counters();
+                    let route_tick = p2p_upgrader.tick_controller_route(
+                        &node.endpoint,
+                        session,
+                        selected,
+                        target_short_id.as_deref(),
+                        &ctx.lan_cache,
+                        &ctx.state,
+                        pending_privacy_changes != 0,
+                        monotonic_ns(),
+                    );
                     let rtt_ms = info
                         .rtt_ms
                         .filter(|v| v.is_finite() && *v >= 0.0)
                         .map(|v| v.round() as u32)
                         .unwrap_or(0);
-                    let fps = if panel.fps.is_finite() && panel.fps >= 0.0 {
-                        panel.fps.round() as u32
-                    } else {
-                        0
-                    };
+                    let fps = if panel.fps.is_finite() && panel.fps >= 0.0 { panel.fps.round() as u32 } else { 0 };
                     let bitrate_kbps = ((panel.decoded_bytes_per_sec.saturating_mul(8)) / 1000)
                         .min(u64::from(u32::MAX)) as u32;
                     sync_peer_capabilities(session, &ctx.state, &mut file_host);
-                    ctx.port_forward.refresh_state_counters();
                     if pending_headless_open
                         && monotonic_ns().saturating_sub(connected_at_ns) >= 2_000_000_000
                     {
@@ -1638,13 +1734,15 @@ async fn run_controller_task(
                         s.session.signal = sig;
                         s.session.session_time = elapsed;
                         s.session.hud_telemetry = telemetry;
-                        s.session.hud_relay = is_relay;
+                        route_tick.apply_to(s, gnb_generation);
                         s.session.rtt_ms = rtt_ms;
                         s.session.fps = fps;
                         s.session.bitrate_kbps = bitrate_kbps;
                         s.session.width = w;
                         s.session.height = h;
-                        s.session.frame_seq = seq;
+                        if s.session.frame_seq == 0 && seq > 0 {
+                            s.session.frame_seq = seq;
+                        }
                         if s.session.phase == "connected" {
                             if awaiting_kf && !headless_terminal && !headless_files {
                                 s.session.notice = KEYFRAME_WAIT_NOTICE.to_owned();
@@ -1708,10 +1806,73 @@ async fn run_controller_task(
     }
 }
 
+struct DialAttempt {
+    first_directory_addr: Option<EndpointAddr>,
+    browsed_epoch: Option<u64>,
+    rebrowse_on_miss: bool,
+    lan_fallback_sid: Option<String>,
+    upgrade: Option<GnbRedial>,
+}
+
+/// Reuse the initial lookup once. Every reconnect must refresh the address
+/// but must never carry a previous session's credentials to another peer.
+async fn directory_addr_for_attempt(
+    peer: EndpointId,
+    first: Option<EndpointAddr>,
+    refresh: impl Future<Output = Result<EndpointAddr, ConnectError>>,
+) -> Result<EndpointAddr, ConnectError> {
+    let addr = match first {
+        Some(addr) => addr,
+        None => refresh.await?,
+    };
+    if addr.id != peer {
+        return Err(ConnectError::Handshake(
+            "目录返回的设备身份已改变，已停止重连".into(),
+        ));
+    }
+    Ok(addr)
+}
+
+/// LAN cache reads enforce the observation TTL. Only a fresh, explicit
+/// mDNS browse can seed the first dial outside the cache. An empty address
+/// lets the existing LAN dialer take its peer-checked directory fallback.
+fn lan_addr_for_attempt(
+    device: &LanDevice,
+    cache: &LanDiscoveryCache,
+    browsed_epoch: Option<u64>,
+) -> Result<EndpointAddr, ConnectError> {
+    let peer = discovery::id_from_txt(&device.id_b64)
+        .ok_or_else(|| ConnectError::Handshake("局域网设备身份无效".into()))?;
+    let fresh = cache.get_by_id_b64(&device.id_b64);
+    let seed = browsed_epoch
+        .filter(|epoch| *epoch == cache.gnb_epoch())
+        .map(|_| device);
+    let Some(current) = fresh.as_ref().or(seed) else {
+        cache.trigger_refresh();
+        return Ok(EndpointAddr::new(peer));
+    };
+    discovery::lan_endpoint_addr(current).map_err(|e| ConnectError::Transport(e.to_string()))
+}
+
+async fn rediscover_lan_peer(
+    cache: &LanDiscoveryCache,
+    peer: EndpointId,
+    browse: impl Future<Output = Vec<LanDevice>>,
+) -> Result<EndpointAddr, ConnectError> {
+    let epoch = cache.gnb_epoch();
+    let id = discovery::txt_id(&peer);
+    let devices = browse.await;
+    let Some(device) = devices.into_iter().find(|d| d.id_b64 == id) else {
+        return Err(ConnectError::Transport("尚未重新发现原局域网设备".into()));
+    };
+    lan_addr_for_attempt(&device, cache, Some(epoch))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dial_once(
     node: &yq_core::transport::endpoint::NodeEndpoint,
     gnb_node: Option<&yq_core::transport::endpoint::NodeEndpoint>,
+    attempt: DialAttempt,
     lan_cache: &LanDiscoveryCache,
     resolved: &ResolvedTarget,
     caps: Capabilities,
@@ -1728,18 +1889,26 @@ async fn dial_once(
                     .unwrap_or_else(|_| ticket.addr.id.to_string());
                 (lbl, None, None)
             }
-            ResolvedTarget::Directory { short_id, code } => {
+            ResolvedTarget::Directory {
+                peer,
+                short_id,
+                code,
+            } => {
                 let Some(dir) = directory else {
                     return Err(ConnectError::Transport("目录服务器未配置".into()));
                 };
-                let reply = dir
-                    .dir
-                    .lookup(&dir.secret, short_id)
-                    .await
-                    .map_err(|e| ConnectError::Transport(e.to_string()))?;
-                let Some(addr) = reply.endpoint_addr.filter(|_| reply.online) else {
-                    return Err(ConnectError::Transport("对方不在线".into()));
-                };
+                let addr = directory_addr_for_attempt(*peer, attempt.first_directory_addr, async {
+                    let reply = dir
+                        .dir
+                        .lookup(&dir.secret, short_id)
+                        .await
+                        .map_err(|e| ConnectError::Transport(e.to_string()))?;
+                    reply
+                        .endpoint_addr
+                        .filter(|_| reply.online)
+                        .ok_or_else(|| ConnectError::Transport("对方不在线".into()))
+                })
+                .await?;
                 let lbl = addr.id.to_string();
                 let pw = code
                     .clone()
@@ -1748,37 +1917,16 @@ async fn dial_once(
                 (lbl, Some(addr), pw)
             }
             ResolvedTarget::Lan { device, code } => {
-                let addr = discovery::lan_endpoint_addr(device)
-                    .map_err(|e| ConnectError::Transport(e.to_string()))?;
-                let lbl = addr.id.to_string();
+                let peer = discovery::id_from_txt(&device.id_b64)
+                    .ok_or_else(|| ConnectError::Handshake("局域网设备身份无效".into()))?;
+                let lbl = peer.to_string();
                 let pw = code
                     .clone()
                     .map(PasswordInput::new)
                     .filter(|p| !p.expose().is_empty());
-                (lbl, Some(addr), pw)
+                (lbl, Some(EndpointAddr::new(peer)), pw)
             }
         };
-
-    let local_id = node.endpoint.id();
-    let gnb_direct_addr = match (resolved, &target_addr) {
-        (ResolvedTarget::Directory { short_id, .. }, Some(addr)) => {
-            crate::gnb_dial::resolve_gnb_direct_endpoint_addr(
-                state,
-                lan_cache,
-                short_id,
-                addr,
-                Some(&local_id),
-            )
-            .await
-        }
-        _ => None,
-    };
-    let lan_fallback_sid = match resolved {
-        ResolvedTarget::Lan { device, .. } if directory.is_some() => {
-            lan_cache.resolve_short_id_for_lan_device(device)
-        }
-        _ => None,
-    };
 
     let pin_pair = pins.map(|p| (p, label.as_str()));
     let captured_keys: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
@@ -1790,13 +1938,56 @@ async fn dial_once(
             let captured_keys = Arc::clone(&captured_keys);
             let state = Arc::clone(state);
             let caps = caps.clone();
-            let addr_ref = target_addr.clone();
-            let gnb_ref = gnb_direct_addr.clone();
-            let fb_sid = lan_fallback_sid.clone();
+            let mut addr_ref = target_addr.clone();
+            let upgrade = attempt.upgrade.as_ref();
+            let browsed_epoch = attempt.browsed_epoch;
+            let rebrowse = attempt.rebrowse_on_miss;
+            let fb_sid = attempt.lan_fallback_sid.clone();
             let pw_ref = password
                 .as_ref()
                 .map(|p| PasswordInput::new(p.expose().to_owned()));
             async move {
+                // This closure also runs after pin confirmation. Never reuse
+                // the overlay address from before that potentially long wait.
+                let mut gnb_ref = None;
+                match (resolved, addr_ref.as_mut()) {
+                    (ResolvedTarget::Directory { short_id, .. }, Some(addr))
+                        if gnb_node.is_some() =>
+                    {
+                        gnb_ref = match upgrade {
+                            Some(request) => request.current_addr(&state, addr.id, monotonic_ns()),
+                            None => {
+                                crate::gnb_dial::resolve_gnb_direct_endpoint_addr(
+                                    &state,
+                                    lan_cache,
+                                    short_id,
+                                    addr,
+                                    Some(&node.endpoint.id()),
+                                )
+                                .await
+                            }
+                        };
+                    }
+                    (ResolvedTarget::Lan { device, .. }, Some(addr)) => {
+                        *addr = match upgrade {
+                            Some(request) => request
+                                .current_addr(&state, addr.id, monotonic_ns())
+                                .unwrap_or_else(|| EndpointAddr::new(addr.id)),
+                            None => lan_addr_for_attempt(device, lan_cache, browsed_epoch)?,
+                        };
+                        if rebrowse && addr.addrs.is_empty() {
+                            *addr = rediscover_lan_peer(lan_cache, addr.id, async {
+                                tokio::task::spawn_blocking(|| discovery::browse(LAN_BROWSE_WINDOW))
+                                    .await
+                                    .ok()
+                                    .and_then(Result::ok)
+                                    .unwrap_or_default()
+                            })
+                            .await?;
+                        }
+                    }
+                    _ => {}
+                }
                 let on_auth = {
                     let state = Arc::clone(&state);
                     move || {
@@ -1804,6 +1995,7 @@ async fn dial_once(
                     }
                 };
                 let out = crate::gnb_dial::dial_resolved_target(
+                    &state,
                     node,
                     gnb_node,
                     resolved,
@@ -1915,8 +2107,146 @@ async fn recv_control_opt(
 }
 
 #[cfg(test)]
+#[path = "controller_route_tests.rs"]
+mod route_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reconnect_refreshes_directory_addresses_but_cannot_change_the_peer() {
+        let peer = SecretKey::from([13; 32]).public();
+        let addr = |id, port| {
+            EndpointAddr::from_parts(
+                id,
+                [iroh::TransportAddr::Ip(([192, 168, 1, 2], port).into())],
+            )
+        };
+        let initial = addr(peer, 5100);
+        let refreshed = addr(peer, 5200);
+        let first = directory_addr_for_attempt(peer, Some(initial.clone()), async {
+            panic!("must not query the directory twice on the first dial")
+        })
+        .await
+        .unwrap();
+        assert_eq!(first, initial);
+        let retry = directory_addr_for_attempt(peer, None, async { Ok(refreshed.clone()) })
+            .await
+            .unwrap();
+        assert_eq!(retry, refreshed);
+        let reassigned = addr(SecretKey::from([15; 32]).public(), 5200);
+        let error = directory_addr_for_attempt(peer, None, async { Ok(reassigned) })
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ConnectError::Handshake(_)));
+        assert!(!error.is_transient());
+        let timeout = directory_addr_for_attempt(peer, None, async { Err(ConnectError::Timeout) })
+            .await
+            .unwrap_err();
+        assert!(timeout.is_transient());
+    }
+
+    #[test]
+    fn lan_reconnect_drops_stale_overlay_and_uses_new_socket_for_same_peer() {
+        let cache = LanDiscoveryCache::new();
+        let peer = SecretKey::from([17; 32]).public();
+        let device_at = |addr| LanDevice {
+            id_b64: discovery::txt_id(&peer),
+            addr,
+            addrs: vec![addr],
+            name: "test".into(),
+            platform: "windows".into(),
+            short_id: "123456789".into(),
+        };
+        let first = device_at("10.88.2.1:5100".parse().unwrap());
+        let epoch = cache.gnb_epoch();
+        let seed = lan_addr_for_attempt(&first, &cache, Some(epoch)).unwrap();
+        assert_eq!(
+            seed.ip_addrs().copied().collect::<Vec<_>>(),
+            vec![first.addr]
+        );
+        assert!(cache.upsert_gnb_batch(
+            epoch,
+            vec![first.clone()],
+            None,
+            std::time::Instant::now(),
+            0,
+        ));
+        assert_eq!(lan_addr_for_attempt(&first, &cache, None).unwrap(), seed);
+        cache.invalidate_gnb();
+        for old in [None, Some(epoch)] {
+            let missing = lan_addr_for_attempt(&first, &cache, old).unwrap();
+            assert_eq!(missing.id, peer);
+            assert!(missing.addrs.is_empty());
+        }
+        let next = device_at("192.168.1.10:5200".parse().unwrap());
+        cache.upsert_batch(vec![next.clone()], None, std::time::Instant::now(), 1);
+        let fresh = lan_addr_for_attempt(&first, &cache, None).unwrap();
+        assert_eq!(fresh.id, peer);
+        assert_eq!(
+            fresh.ip_addrs().copied().collect::<Vec<_>>(),
+            vec![next.addr]
+        );
+    }
+
+    #[tokio::test]
+    async fn typed_lan_recovery_matches_identity_and_discards_a_browse_across_reset() {
+        let cache = LanDiscoveryCache::new();
+        let peer = SecretKey::from([31; 32]).public();
+        let device = LanDevice {
+            id_b64: discovery::txt_id(&peer),
+            addr: "192.168.1.8:5300".parse().unwrap(),
+            addrs: vec![],
+            name: "test".into(),
+            platform: "windows".into(),
+            short_id: "123456789".into(),
+        };
+        let other = LanDevice {
+            id_b64: discovery::txt_id(&SecretKey::from([32; 32]).public()),
+            ..device.clone()
+        };
+        let error = rediscover_lan_peer(&cache, peer, async { vec![other.clone()] })
+            .await
+            .unwrap_err();
+        assert!(error.is_transient());
+        let fresh = rediscover_lan_peer(&cache, peer, async { vec![other, device.clone()] })
+            .await
+            .unwrap();
+        assert_eq!(fresh.id, peer);
+        assert_eq!(fresh.ip_addrs().next(), Some(&device.addr));
+        let stale = rediscover_lan_peer(&cache, peer, async {
+            cache.invalidate_gnb();
+            vec![device]
+        })
+        .await
+        .unwrap();
+        assert!(stale.addrs.is_empty());
+    }
+
+    #[test]
+    fn reconnect_clears_old_path_until_transport_selects_a_new_one() {
+        let mut session = SessionSnapshot {
+            hud_path_kind: "self_relay".into(),
+            hud_relay: true,
+            hud_gnb_upgrade_ready: true,
+            hud_peer_gnb_ip: "10.199.1.8".into(),
+            hud_local_gnb_ip: "10.199.1.7".into(),
+            hud_telemetry: "Relay".into(),
+            signal: "good".into(),
+            rtt_ms: 10,
+            ..Default::default()
+        };
+        clear_session_route(&mut session);
+        assert_eq!(session.hud_path_kind, "unknown");
+        assert!(!session.hud_relay);
+        assert!(!session.hud_gnb_upgrade_ready);
+        assert!(session.hud_peer_gnb_ip.is_empty());
+        assert!(session.hud_local_gnb_ip.is_empty());
+        assert!(session.hud_telemetry.is_empty());
+        assert!(session.signal.is_empty());
+        assert_eq!(session.rtt_ms, 0);
+    }
 
     #[test]
     fn disconnect_resets_error_and_orphaned_session_to_idle_immediately() {

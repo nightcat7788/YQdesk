@@ -7,6 +7,7 @@ import 'dart:math';
 import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart' show ThemeMode;
 
 import '../models/yq_state.dart';
 
@@ -255,9 +256,15 @@ class _YqNativeBindings {
       try {
         final exeDir = File(Platform.resolvedExecutable).parent;
         candidates.add(_joinPath(exeDir.path, fileName));
-        // Dev workspace candidates: sibling / parent target/{release,debug}.
+        if (Platform.isLinux) {
+          candidates.add(_joinPath(exeDir.path, 'lib/$fileName'));
+        }
+        if (Platform.isMacOS) {
+          candidates.add(_joinPath(exeDir.parent.path, 'Frameworks/$fileName'));
+        }
+        // Only a developer build may search the workspace for Cargo output.
         var cursor = exeDir;
-        for (var depth = 0; depth < 7; depth++) {
+        for (var depth = 0; kDebugMode && depth < 7; depth++) {
           final parent = cursor.parent;
           if (parent.path == cursor.path) break;
           cursor = parent;
@@ -275,7 +282,8 @@ class _YqNativeBindings {
           );
         }
       } catch (_) {
-        // Ignore path resolution failures and fall back to default loader.
+        // Packaged clients fail closed when their bundle cannot be located.
+        if (!kDebugMode) return null;
       }
     }
 
@@ -285,10 +293,12 @@ class _YqNativeBindings {
           return ffi.DynamicLibrary.open(candidate);
         }
       } catch (_) {
-        // Try next candidate.
+        if (!kDebugMode) return null;
       }
     }
 
+    // Android resolves the packaged library through its native loader.
+    if (!Platform.isAndroid && !kDebugMode) return null;
     try {
       return ffi.DynamicLibrary.open(fileName);
     } catch (_) {
@@ -521,8 +531,19 @@ class YqVideoTextureChannel {
   }
 }
 
-/// Unified state & input bridge between Flutter UI and `yq_ffi` (with automatic
-/// deterministic offline/mock fallback when the native library is absent).
+/// A fixed support reference. Never include native error strings, paths or
+/// snapshot contents in user-facing startup diagnostics.
+enum YqStartupFailure implements Exception {
+  libraryUnavailable('YQ-101'),
+  incompatibleLibrary('YQ-102'),
+  initializationFailed('YQ-103'),
+  invalidState('YQ-104');
+
+  const YqStartupFailure(this.reference);
+  final String reference;
+}
+
+/// Unified state & input bridge between Flutter UI and `yq_ffi`.
 class YqFfiBridge extends ChangeNotifier {
   YqFfiBridge._(
     this._native,
@@ -540,61 +561,79 @@ class YqFfiBridge extends ChangeNotifier {
         notifyListeners();
       }
     });
-    if (_native != null) {
-      _refreshFromNative();
-      _pollTimer = Timer.periodic(
-        const Duration(milliseconds: 200),
-        (_) => _refreshFromNative(),
-      );
-      if (Platform.isAndroid &&
-          (_native.androidPollVideo != null ||
-              _native.androidPollAudio != null)) {
-        _androidMediaTimer = Timer.periodic(
-          const Duration(milliseconds: 8),
-          (_) => _pumpAndroidMedia(),
-        );
-      }
-    }
   }
 
-  /// Creates the live bridge, probing `yq_ffi.dll`/`.so`/`.dylib` and falling
-  /// back gracefully to offline mock mode if unavailable.
+  /// Creates a live bridge or throws a [YqStartupFailure]. Only explicit
+  /// [YqFfiBridge.mock] callers may ever see the sample device and credentials.
   factory YqFfiBridge.create({
     String? dataDir,
     YqVideoTextureChannel? videoTextureChannel,
-  }) {
-    final lib = _YqNativeBindings.tryOpenLibrary();
-    if (lib != null) {
-      try {
-        final native = _YqNativeBindings(lib);
-        // Pass NULL when no explicit override is provided so Rust's
-        // `default_data_dir()` (`YQDESK_DATA_DIR` -> `%LOCALAPPDATA%\YQdesk`)
-        // stays the single source of truth across desktop clients.
-        final dirPtr = dataDir != null
-            ? dataDir.toNativeUtf8(allocator: calloc)
-            : ffi.nullptr;
-        int rc;
-        try {
-          rc = native.init(dirPtr);
-        } finally {
-          if (dirPtr != ffi.nullptr) {
-            calloc.free(dirPtr);
-          }
-        }
-        if (rc == 0) {
-          return YqFfiBridge._(
-            native,
-            const YqState(),
-            false,
-            videoTextureChannel: videoTextureChannel,
-          );
-        }
-      } catch (_) {
-        // Fall through to deterministic offline mode.
-      }
-    }
+  }) => YqFfiBridge.fromNativeLibrary(
+    _YqNativeBindings.tryOpenLibrary(),
+    dataDir: dataDir,
+    videoTextureChannel: videoTextureChannel,
+  );
 
-    return YqFfiBridge.mock(videoTextureChannel: videoTextureChannel);
+  @visibleForTesting
+  factory YqFfiBridge.fromNativeLibrary(
+    ffi.DynamicLibrary? library, {
+    String? dataDir,
+    YqVideoTextureChannel? videoTextureChannel,
+  }) {
+    if (library == null) throw YqStartupFailure.libraryUnavailable;
+    final _YqNativeBindings native;
+    try {
+      // Older runtimes could start accepting connections as part of init().
+      // Confirm the consent-aware ABI before invoking any lifecycle method.
+      final accessVersion = library.lookupFunction<ffi.Uint32 Function(), int Function()>(
+        'yq_ffi_access_setup_version',
+      );
+      if (accessVersion() != 1) throw YqStartupFailure.incompatibleLibrary;
+      native = _YqNativeBindings(library);
+    } catch (_) {
+      throw YqStartupFailure.incompatibleLibrary;
+    }
+    YqFfiBridge? bridge;
+    var failure = YqStartupFailure.initializationFailed;
+    try {
+      // Pass NULL to keep Rust's default_data_dir() authoritative.
+      final dirPtr = dataDir?.toNativeUtf8(allocator: calloc) ?? ffi.nullptr;
+      try {
+        if (native.init(dirPtr) != 0) throw failure;
+      } finally {
+        if (dirPtr != ffi.nullptr) calloc.free(dirPtr);
+      }
+
+      failure = YqStartupFailure.invalidState;
+      final live = bridge = YqFfiBridge._(
+        native,
+        const YqState(),
+        true,
+        videoTextureChannel: videoTextureChannel,
+      );
+      live._refreshFromNative();
+      if (live._isLoading) throw failure;
+      live._pollTimer = Timer.periodic(
+        const Duration(milliseconds: 200),
+        (_) => live._refreshFromNative(),
+      );
+      if (Platform.isAndroid &&
+          (native.androidPollVideo != null || native.androidPollAudio != null)) {
+        live._androidMediaTimer = Timer.periodic(
+          const Duration(milliseconds: 8),
+          (_) => live._pumpAndroidMedia(),
+        );
+      }
+      return live;
+    } catch (_) {
+      // A retry must start with no live pollers, channel handlers or runtime.
+      if (bridge == null) {
+        native.shutdown();
+      } else {
+        bridge.dispose();
+      }
+      throw failure;
+    }
   }
 
   /// Deterministic in-memory mock bridge for `flutter test` and offline demos.
@@ -616,9 +655,13 @@ class YqFfiBridge extends ChangeNotifier {
   StreamSubscription<void>? _cursorUnlockedSub;
   Timer? _pollTimer;
   Timer? _androidMediaTimer;
-  Timer? _mockSessionTimer;
   ffi.Pointer<ffi.Uint8>? _androidMediaBuf;
   int _androidMediaBufCap = 0;
+  ffi.Pointer<ffi.Uint32>? _androidMetaPtr;
+  ffi.Pointer<ffi.Uint32>? _androidRatePtr;
+  ffi.Pointer<ffi.Uint16>? _androidChPtr;
+  int _androidVideoInFlight = 0;
+  int _androidAudioInFlight = 0;
   YqState _state;
   bool _isLoading;
   bool _disposed = false;
@@ -629,6 +672,7 @@ class YqFfiBridge extends ChangeNotifier {
   int _cursorLockSeq = 0;
   int _sessionEpoch = 0;
   bool _appliedDefaultsForSession = false;
+  bool _prefsHydratedFromNative = false;
   int _mockReleaseAllCount = 0;
   bool _mockServerExplicitlyCleared = false;
   YqColorMode _defaultColorMode = YqColorMode.yuv420;
@@ -638,6 +682,15 @@ class YqFfiBridge extends ChangeNotifier {
   YqColorMode get defaultColorMode => _defaultColorMode;
   int get defaultTargetFps => _defaultTargetFps;
   bool get defaultGamepadAutoEnable => _defaultGamepadAutoEnable;
+
+  void saveThemeMode(ThemeMode mode) {
+    final wire = switch (mode) {
+      ThemeMode.light => 'light',
+      ThemeMode.system => 'system',
+      ThemeMode.dark => 'dark',
+    };
+    dispatch({'op': 'save_ui_preferences', 'themeMode': wire});
+  }
 
   void setDefaultStreamPreferences({
     YqColorMode? colorMode,
@@ -652,7 +705,15 @@ class YqFfiBridge extends ChangeNotifier {
     if (gamepadAutoEnable != null) {
       _defaultGamepadAutoEnable = gamepadAutoEnable;
     }
-    notifyListeners();
+    _prefsHydratedFromNative = true;
+    dispatch({
+      'op': 'save_ui_preferences',
+      if (colorMode != null) 'defaultColorMode': colorMode.wireValue,
+      if (targetFps != null &&
+          (targetFps == 60 || targetFps == 120 || targetFps == 144))
+        'defaultTargetFps': targetFps,
+      'defaultGamepadAutoEnable': ?gamepadAutoEnable,
+    });
   }
 
   @visibleForTesting
@@ -804,6 +865,28 @@ class YqFfiBridge extends ChangeNotifier {
     }
   }
 
+  @visibleForTesting
+  static YqState decodeNativeSnapshot(String raw) {
+    final dynamic json;
+    try {
+      json = jsonDecode(raw);
+    } on FormatException {
+      throw YqStartupFailure.invalidState;
+    }
+    // Rust emits {} on serialization errors. An empty ID is valid before
+    // directory registration, but a missing ID or permission flag is not.
+    if (json is! Map<String, dynamic> ||
+        json['deviceId'] is! String ||
+        json['needsAccessSetup'] is! bool ||
+        json['allowRemote'] is! bool ||
+        json['beingControlled'] is! bool ||
+        json['session'] is! Map<String, dynamic> ||
+        json['session']['phase'] is! String) {
+      throw YqStartupFailure.invalidState;
+    }
+    return YqState.fromJson(json);
+  }
+
   void _refreshFromNative() {
     final native = _native;
     if (native == null || _disposed || _refreshingFromNative) return;
@@ -844,7 +927,17 @@ class YqFfiBridge extends ChangeNotifier {
       try {
         final prevSession = _state.session;
         final prevPhase = prevSession.phase;
-        _state = YqState.fromJsonString(jsonText);
+        _state = decodeNativeSnapshot(jsonText);
+        if (!_prefsHydratedFromNative) {
+          _prefsHydratedFromNative = true;
+          _defaultColorMode = YqColorMode.fromWire(_state.defaultColorMode);
+          if (_state.defaultTargetFps == 60 ||
+              _state.defaultTargetFps == 120 ||
+              _state.defaultTargetFps == 144) {
+            _defaultTargetFps = _state.defaultTargetFps;
+          }
+          _defaultGamepadAutoEnable = _state.defaultGamepadAutoEnable;
+        }
         _updateSessionEpoch(prevSession, _state.session);
         _lastNativeRevision = nextRevision;
         _isLoading = false;
@@ -934,6 +1027,9 @@ class YqFfiBridge extends ChangeNotifier {
   YqCommandResult toggleAllowRemote() =>
       dispatch({'op': 'toggle_allow_remote'});
 
+  YqCommandResult setAllowRemote(bool enabled) =>
+      dispatch({'op': 'toggle_allow_remote', 'enabled': enabled});
+
   YqCommandResult newTicket() => dispatch({'op': 'new_ticket'});
 
   YqCommandResult disconnectAll() => dispatch({'op': 'disconnect_all'});
@@ -942,6 +1038,27 @@ class YqFfiBridge extends ChangeNotifier {
       dispatch({'op': 'prompt_answer', 'decision': decision, 'trust': trust});
 
   YqShareParseResult parseShareText(String text) {
+    // Older invitations carry the device ID in the host. Resolve them the
+    // same way in both connection forms before falling back to native parsing.
+    final trimmed = text.trim();
+    if (trimmed.startsWith('yq1://')) {
+      final uri = Uri.tryParse(trimmed);
+      if (uri == null ||
+          uri.userInfo.isNotEmpty ||
+          !RegExp(r'^\d{9}$').hasMatch(uri.host)) {
+        return const YqShareParseResult(ok: false);
+      }
+      try {
+        return YqShareParseResult(
+          ok: true,
+          id: uri.host,
+          code: uri.queryParameters['code'],
+          isTicket: true,
+        );
+      } on FormatException {
+        return const YqShareParseResult(ok: false);
+      }
+    }
     final res = dispatch({'op': 'parse_share_text', 'text': text});
     if (!res.ok) {
       return const YqShareParseResult(ok: false);
@@ -974,6 +1091,12 @@ class YqFfiBridge extends ChangeNotifier {
 
   YqCommandResult setDirectPhysicalNic(bool enabled) =>
       dispatch({'op': 'set_direct_physical_nic', 'enabled': enabled});
+
+  YqCommandResult setNetworkRouteMode(String mode) =>
+      dispatch({'op': 'set_network_route_mode', 'mode': mode});
+
+  YqCommandResult triggerGnbHotUpgrade() =>
+      dispatch({'op': 'trigger_gnb_hot_upgrade'});
 
   YqCommandResult refreshLan() => dispatch({'op': 'refresh_lan'});
 
@@ -1543,11 +1666,22 @@ class YqFfiBridge extends ChangeNotifier {
     _cursorUnlockedSub?.cancel();
     _pollTimer?.cancel();
     _androidMediaTimer?.cancel();
-    _mockSessionTimer?.cancel();
     if (_androidMediaBuf != null) {
       calloc.free(_androidMediaBuf!);
       _androidMediaBuf = null;
       _androidMediaBufCap = 0;
+    }
+    if (_androidMetaPtr != null) {
+      calloc.free(_androidMetaPtr!);
+      _androidMetaPtr = null;
+    }
+    if (_androidRatePtr != null) {
+      calloc.free(_androidRatePtr!);
+      _androidRatePtr = null;
+    }
+    if (_androidChPtr != null) {
+      calloc.free(_androidChPtr!);
+      _androidChPtr = null;
     }
     releaseAllInput();
     unawaited(videoTexture.setCursorLocked(false));
@@ -1574,74 +1708,79 @@ class YqFfiBridge extends ChangeNotifier {
         _state.session.phase != YqSessionPhase.connected) {
       return;
     }
+    const maxVideoInFlight = 3;
+    const maxAudioInFlight = 6;
     final pollVideo = native.androidPollVideo;
-    if (pollVideo != null) {
+    if (pollVideo != null && _androidVideoInFlight < maxVideoInFlight) {
       _ensureAndroidScratch(512 * 1024);
-      final metaPtr = calloc<ffi.Uint32>(6);
-      try {
-        for (var i = 0; i < 4; i++) {
-          var n = pollVideo(metaPtr, _androidMediaBuf!, _androidMediaBufCap);
-          if (n < 0) {
-            _ensureAndroidScratch(-n);
-            n = pollVideo(metaPtr, _androidMediaBuf!, _androidMediaBufCap);
-          }
-          if (n <= 0) break;
-          final codec = metaPtr[0];
-          final keyframe = (metaPtr[1] & 1) != 0;
-          final width = metaPtr[2];
-          final height = metaPtr[3];
-          final ptsUs = (metaPtr[5] << 32) | metaPtr[4];
-          final copy = Uint8List.fromList(_androidMediaBuf!.asTypedList(n));
-          unawaited(
-            videoTexture.pushAndroidVideoFrame(
-              codec: codec,
-              keyframe: keyframe,
-              width: width,
-              height: height,
-              ptsUs: ptsUs,
-              data: copy,
-            ),
-          );
+      final metaPtr = _androidMetaPtr ??= calloc<ffi.Uint32>(6);
+      for (var i = 0; i < 4 && _androidVideoInFlight < maxVideoInFlight; i++) {
+        var n = pollVideo(metaPtr, _androidMediaBuf!, _androidMediaBufCap);
+        if (n < 0) {
+          _ensureAndroidScratch(-n);
+          n = pollVideo(metaPtr, _androidMediaBuf!, _androidMediaBufCap);
         }
-      } finally {
-        calloc.free(metaPtr);
+        if (n <= 0) break;
+        final codec = metaPtr[0];
+        final keyframe = (metaPtr[1] & 1) != 0;
+        final width = metaPtr[2];
+        final height = metaPtr[3];
+        final ptsUs = (metaPtr[5] << 32) | metaPtr[4];
+        final copy = Uint8List.fromList(_androidMediaBuf!.asTypedList(n));
+        _androidVideoInFlight++;
+        unawaited(
+          videoTexture
+              .pushAndroidVideoFrame(
+                codec: codec,
+                keyframe: keyframe,
+                width: width,
+                height: height,
+                ptsUs: ptsUs,
+                data: copy,
+              )
+              .whenComplete(() {
+                if (_androidVideoInFlight > 0) _androidVideoInFlight--;
+              }),
+        );
       }
     }
     final pollAudio = native.androidPollAudio;
-    if (pollAudio != null && _state.session.audioOn) {
+    if (pollAudio != null &&
+        _state.session.audioOn &&
+        _androidAudioInFlight < maxAudioInFlight) {
       _ensureAndroidScratch(32 * 1024);
-      final ratePtr = calloc<ffi.Uint32>(1);
-      final chPtr = calloc<ffi.Uint16>(1);
-      try {
-        for (var i = 0; i < 6; i++) {
-          var n = pollAudio(
+      final ratePtr = _androidRatePtr ??= calloc<ffi.Uint32>(1);
+      final chPtr = _androidChPtr ??= calloc<ffi.Uint16>(1);
+      for (var i = 0; i < 6 && _androidAudioInFlight < maxAudioInFlight; i++) {
+        var n = pollAudio(
+          ratePtr,
+          chPtr,
+          _androidMediaBuf!,
+          _androidMediaBufCap,
+        );
+        if (n < 0) {
+          _ensureAndroidScratch(-n);
+          n = pollAudio(
             ratePtr,
             chPtr,
             _androidMediaBuf!,
             _androidMediaBufCap,
           );
-          if (n < 0) {
-            _ensureAndroidScratch(-n);
-            n = pollAudio(
-              ratePtr,
-              chPtr,
-              _androidMediaBuf!,
-              _androidMediaBufCap,
-            );
-          }
-          if (n <= 0) break;
-          final copy = Uint8List.fromList(_androidMediaBuf!.asTypedList(n));
-          unawaited(
-            videoTexture.pushAndroidAudioPcm(
-              sampleRate: ratePtr.value,
-              channels: chPtr.value,
-              pcm: copy,
-            ),
-          );
         }
-      } finally {
-        calloc.free(ratePtr);
-        calloc.free(chPtr);
+        if (n <= 0) break;
+        final copy = Uint8List.fromList(_androidMediaBuf!.asTypedList(n));
+        _androidAudioInFlight++;
+        unawaited(
+          videoTexture
+              .pushAndroidAudioPcm(
+                sampleRate: ratePtr.value,
+                channels: chPtr.value,
+                pcm: copy,
+              )
+              .whenComplete(() {
+                if (_androidAudioInFlight > 0) _androidAudioInFlight--;
+              }),
+        );
       }
     }
   }

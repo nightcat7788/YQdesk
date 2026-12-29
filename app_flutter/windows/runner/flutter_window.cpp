@@ -3,33 +3,65 @@
 #include <flutter_windows.h>
 #include <shellapi.h>
 
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "resource.h"
+#include "utils.h"
 
 namespace {
 
 constexpr USHORT kHidUsagePageGeneric = 0x01;
 constexpr USHORT kHidUsageGenericMouse = 0x02;
 constexpr const wchar_t kYqFfiDllName[] = L"yq_ffi.dll";
+constexpr UINT kTrayIconId = 1;
+constexpr UINT kWmTrayCallback = WM_APP + 0x43;
+constexpr UINT kTrayCmdShow = 1001;
+constexpr UINT kTrayCmdCopyId = 1002;
+constexpr UINT kTrayCmdQuit = 1003;
 
-std::string WideToUtf8(const std::wstring& wide) {
-  if (wide.empty()) {
-    return "";
+using YqGetStateJsonFn = char* (*)();
+using YqFreeStringFn = void (*)(char*);
+
+std::wstring Utf8ToWide(const std::string& utf8) {
+  if (utf8.empty()) {
+    return L"";
   }
-  const int required = ::WideCharToMultiByte(
-      CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0,
-      nullptr, nullptr);
+  const int required = ::MultiByteToWideChar(
+      CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
   if (required <= 0) {
+    return L"";
+  }
+  std::wstring wide(static_cast<size_t>(required), L'\0');
+  ::MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()),
+                        wide.data(), required);
+  return wide;
+}
+
+std::string ExtractJsonStringField(const std::string& json,
+                                   const char* key_literal) {
+  const std::string needle = std::string("\"") + key_literal + "\"";
+  const size_t key_pos = json.find(needle);
+  if (key_pos == std::string::npos) {
     return "";
   }
-  std::string utf8(static_cast<size_t>(required), '\0');
-  ::WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
-                        utf8.data(), required, nullptr, nullptr);
-  return utf8;
+  size_t pos = json.find(':', key_pos + needle.size());
+  if (pos == std::string::npos) {
+    return "";
+  }
+  pos = json.find('"', pos + 1);
+  if (pos == std::string::npos) {
+    return "";
+  }
+  const size_t end = json.find('"', pos + 1);
+  if (end == std::string::npos || end <= pos + 1) {
+    return "";
+  }
+  return json.substr(pos + 1, end - pos - 1);
 }
 
 }  // namespace
@@ -37,7 +69,10 @@ std::string WideToUtf8(const std::wstring& wide) {
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
 
-FlutterWindow::~FlutterWindow() {}
+FlutterWindow::~FlutterWindow() {
+  // The base destructor can no longer dispatch to FlutterWindow::OnDestroy.
+  OnDestroy();
+}
 
 bool FlutterWindow::OnCreate() {
   if (!Win32Window::OnCreate()) {
@@ -54,11 +89,30 @@ bool FlutterWindow::OnCreate() {
   if (!flutter_controller_->engine() || !flutter_controller_->view()) {
     return false;
   }
+  // Win32Window::Create calls Destroy even before the first window exists.
+  // Arm shutdown only once an engine has actually started.
+  shutdown_pending_ = true;
+  allow_quit_ = false;
+  tray_balloon_shown_ = false;
   RegisterPlugins(flutter_controller_->engine());
 
   HWND hwnd = GetHandle();
   if (hwnd != nullptr) {
     ::DragAcceptFiles(hwnd, TRUE);
+    taskbar_created_msg_ = ::RegisterWindowMessageW(L"TaskbarCreated");
+    show_window_msg_ = ::RegisterWindowMessageW(L"YQdeskShowMainWindow");
+    quit_window_msg_ = ::RegisterWindowMessageW(L"YQdeskQuitMainWindow");
+    // Allow standard-user second-instance wake and installer upgrade quit even
+    // when this instance is running elevated (Windows UIPI).
+    if (show_window_msg_ != 0) {
+      ::ChangeWindowMessageFilterEx(hwnd, show_window_msg_, MSGFLT_ALLOW,
+                                    nullptr);
+    }
+    if (quit_window_msg_ != 0) {
+      ::ChangeWindowMessageFilterEx(hwnd, quit_window_msg_, MSGFLT_ALLOW,
+                                    nullptr);
+    }
+    AddTrayIcon();
   }
 
   video_texture_bridge_ = std::make_unique<YqVideoTextureBridge>(
@@ -81,12 +135,13 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
-  if (destroyed_) {
+  if (!shutdown_pending_) {
     return;
   }
-  destroyed_ = true;
+  shutdown_pending_ = false;
 
   ReleaseCursorClip();
+  RemoveTrayIcon();
 
   HWND hwnd = GetHandle();
   if (hwnd != nullptr) {
@@ -106,9 +161,8 @@ void FlutterWindow::OnDestroy() {
     flutter_controller_ = nullptr;
   }
 
-  // Explicitly invoke `yq_ffi_shutdown()` after the Flutter engine and Dart
-  // isolate have stopped so window close (`X` / `Alt+F4`) always flushes peer
-  // disconnect frames and restores controlled-host speaker mute state.
+  // Flush disconnect frames and restore controlled-host speaker mute state
+  // on real exit, after the Flutter engine and Dart isolate have stopped.
   if (video_texture_bridge_) {
     video_texture_bridge_->ShutdownFfi();
     video_texture_bridge_.reset();
@@ -400,7 +454,7 @@ void FlutterWindow::HandleDropFiles(HDROP hdrop) {
     const UINT copied = ::DragQueryFileW(hdrop, i, wide.data(), len + 1);
     if (copied > 0) {
       wide.resize(static_cast<size_t>(copied));
-      std::string utf8 = WideToUtf8(wide);
+      std::string utf8 = Utf8FromUtf16(wide.c_str());
       if (!utf8.empty()) {
         paths.push_back(std::move(utf8));
       }
@@ -413,10 +467,222 @@ void FlutterWindow::HandleDropFiles(HDROP hdrop) {
   }
 }
 
+void FlutterWindow::AddTrayIcon() {
+  HWND hwnd = GetHandle();
+  if (hwnd == nullptr) {
+    return;
+  }
+  if (tray_icon_ == nullptr) {
+    const int cx = ::GetSystemMetrics(SM_CXSMICON);
+    const int cy = ::GetSystemMetrics(SM_CYSMICON);
+    tray_icon_ = static_cast<HICON>(::LoadImageW(
+        ::GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+        cx > 0 ? cx : 16, cy > 0 ? cy : 16, LR_DEFAULTCOLOR));
+  }
+  NOTIFYICONDATAW nid{};
+  nid.cbSize = sizeof(NOTIFYICONDATAW);
+  nid.hWnd = hwnd;
+  nid.uID = kTrayIconId;
+  nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+  nid.uCallbackMessage = kWmTrayCallback;
+  nid.hIcon = tray_icon_;
+  ::wcsncpy_s(nid.szTip, L"YQdesk \u8fdc\u7a0b\u684c\u9762", _TRUNCATE);
+  tray_icon_added_ = ::Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+  if (tray_icon_added_) {
+    tray_hwnd_ = hwnd;
+  }
+}
+
+void FlutterWindow::RemoveTrayIcon() {
+  HWND hwnd = tray_hwnd_ != nullptr ? tray_hwnd_ : GetHandle();
+  if (tray_icon_added_ && hwnd != nullptr) {
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(NOTIFYICONDATAW);
+    nid.hWnd = hwnd;
+    nid.uID = kTrayIconId;
+    ::Shell_NotifyIconW(NIM_DELETE, &nid);
+  }
+  tray_icon_added_ = false;
+  tray_hwnd_ = nullptr;
+  if (tray_icon_ != nullptr) {
+    ::DestroyIcon(tray_icon_);
+    tray_icon_ = nullptr;
+  }
+}
+
+void FlutterWindow::ShowTrayBalloon(const wchar_t* title, const wchar_t* body) {
+  HWND hwnd = GetHandle();
+  if (!tray_icon_added_ || hwnd == nullptr) {
+    return;
+  }
+  NOTIFYICONDATAW nid{};
+  nid.cbSize = sizeof(NOTIFYICONDATAW);
+  nid.hWnd = hwnd;
+  nid.uID = kTrayIconId;
+  nid.uFlags = NIF_INFO;
+  nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+  ::wcsncpy_s(nid.szInfoTitle, title, _TRUNCATE);
+  ::wcsncpy_s(nid.szInfo, body, _TRUNCATE);
+  ::Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+void FlutterWindow::RestoreFromTray() {
+  HWND hwnd = GetHandle();
+  if (hwnd == nullptr) {
+    return;
+  }
+  if (::IsIconic(hwnd)) {
+    ::ShowWindow(hwnd, SW_RESTORE);
+  } else {
+    ::ShowWindow(hwnd, SW_SHOW);
+  }
+  ::SetForegroundWindow(hwnd);
+  if (flutter_controller_) {
+    flutter_controller_->ForceRedraw();
+  }
+}
+
+void FlutterWindow::CopyLocalDeviceIdToClipboard() {
+  HMODULE mod = ::GetModuleHandleW(kYqFfiDllName);
+  if (mod == nullptr) {
+    return;
+  }
+  auto get_state = reinterpret_cast<YqGetStateJsonFn>(
+      ::GetProcAddress(mod, "yq_ffi_get_state_json"));
+  auto free_str = reinterpret_cast<YqFreeStringFn>(
+      ::GetProcAddress(mod, "yq_ffi_free_string"));
+  if (get_state == nullptr || free_str == nullptr) {
+    return;
+  }
+  char* raw = get_state();
+  if (raw == nullptr) {
+    return;
+  }
+  const std::string json(raw);
+  free_str(raw);
+
+  const std::string dev_id = ExtractJsonStringField(json, "deviceId");
+  if (dev_id.empty()) {
+    ShowTrayBalloon(L"YQdesk", L"\u5f53\u524d\u5c1a\u672a\u83b7\u53d6\u5230\u8bbe\u5907 ID");
+    return;
+  }
+  const std::wstring wide = Utf8ToWide(dev_id);
+  if (wide.empty()) {
+    return;
+  }
+  HWND hwnd = GetHandle();
+  if (::OpenClipboard(hwnd)) {
+    ::EmptyClipboard();
+    const size_t bytes = (wide.size() + 1) * sizeof(wchar_t);
+    HGLOBAL mem = ::GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (mem != nullptr) {
+      void* ptr = ::GlobalLock(mem);
+      if (ptr != nullptr) {
+        std::memcpy(ptr, wide.c_str(), bytes);
+        ::GlobalUnlock(mem);
+        if (::SetClipboardData(CF_UNICODETEXT, mem) == nullptr) {
+          ::GlobalFree(mem);
+        }
+      } else {
+        ::GlobalFree(mem);
+      }
+    }
+    ::CloseClipboard();
+    const std::wstring msg =
+        L"\u5df2\u590d\u5236\u672c\u673a\u8bbe\u5907 ID\uff1a" + wide;
+    ShowTrayBalloon(L"YQdesk", msg.c_str());
+  }
+}
+
+void FlutterWindow::ShowTrayContextMenu() {
+  HWND hwnd = GetHandle();
+  if (hwnd == nullptr) {
+    return;
+  }
+  HMENU menu = ::CreatePopupMenu();
+  if (menu == nullptr) {
+    return;
+  }
+  ::AppendMenuW(menu, MF_STRING, kTrayCmdShow,
+                L"\u663e\u793a\u4e3b\u754c\u9762");
+  ::AppendMenuW(menu, MF_STRING, kTrayCmdCopyId,
+                L"\u590d\u5236\u672c\u673a\u8bbe\u5907 ID");
+  ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  ::AppendMenuW(menu, MF_STRING, kTrayCmdQuit,
+                L"\u9000\u51fa YQdesk");
+  ::SetMenuDefaultItem(menu, kTrayCmdShow, FALSE);
+
+  POINT pt{};
+  ::GetCursorPos(&pt);
+  ::SetForegroundWindow(hwnd);
+  const UINT cmd = static_cast<UINT>(::TrackPopupMenu(
+      menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RETURNCMD,
+      pt.x, pt.y, 0, hwnd, nullptr));
+  ::PostMessageW(hwnd, WM_NULL, 0, 0);
+  ::DestroyMenu(menu);
+
+  if (cmd == kTrayCmdShow) {
+    RestoreFromTray();
+  } else if (cmd == kTrayCmdCopyId) {
+    CopyLocalDeviceIdToClipboard();
+  } else if (cmd == kTrayCmdQuit) {
+    allow_quit_ = true;
+    ::DestroyWindow(hwnd);
+  }
+}
+
 LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (taskbar_created_msg_ != 0 && message == taskbar_created_msg_) {
+    tray_icon_added_ = false;
+    AddTrayIcon();
+    return 0;
+  }
+
+  if (show_window_msg_ != 0 && message == show_window_msg_) {
+    RestoreFromTray();
+    return 0;
+  }
+
+  if (quit_window_msg_ != 0 && message == quit_window_msg_) {
+    allow_quit_ = true;
+    ::DestroyWindow(hwnd);
+    return 0;
+  }
+
+  if (message == kWmTrayCallback) {
+    const UINT evt = LOWORD(lparam);
+    if (evt == WM_LBUTTONUP || evt == WM_LBUTTONDBLCLK) {
+      RestoreFromTray();
+    } else if (evt == WM_RBUTTONUP || evt == WM_CONTEXTMENU) {
+      ShowTrayContextMenu();
+    }
+    return 0;
+  }
+
+  if (message == WM_CLOSE && !allow_quit_ && tray_icon_added_) {
+    const bool was_locked = cursor_locked_;
+    ReleaseCursorClip();
+    if (was_locked && video_texture_bridge_) {
+      video_texture_bridge_->NotifyCursorUnlocked();
+    }
+    ::ShowWindow(hwnd, SW_HIDE);
+    if (!tray_balloon_shown_) {
+      tray_balloon_shown_ = true;
+      ShowTrayBalloon(
+          L"YQdesk \u5df2\u6700\u5c0f\u5316\u5230\u7cfb\u7edf\u6258\u76d8",
+          L"\u70b9\u51fb\u53f3\u4e0b\u89d2\u5e38\u9a7b\u56fe\u6807\u53ef\u968f\u65f6\u6062\u590d\uff0c\u53f3\u952e\u53ef\u5f7b\u5e95\u9000\u51fa\u3002");
+    }
+    return 0;
+  }
+
+  if (message == WM_ENDSESSION && wparam != FALSE) {
+    allow_quit_ = true;
+    ::DestroyWindow(hwnd);
+    return 0;
+  }
   if (message == kWmYqPickFilesComplete) {
     std::unique_ptr<YqPickFilesPayload> payload(
         reinterpret_cast<YqPickFilesPayload*>(lparam));
@@ -466,6 +732,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   switch (message) {
     case WM_DESTROY: {
       ReleaseCursorClip();
+      RemoveTrayIcon();
       if (hwnd != nullptr) {
         ::DragAcceptFiles(hwnd, FALSE);
         ::ShowWindow(hwnd, SW_HIDE);

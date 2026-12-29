@@ -138,8 +138,8 @@ impl DoctorHost {
                 state_name
             };
 
-            let report = run_network_doctor(DoctorConfig {
-                server_url,
+            let mut report = run_network_doctor(DoctorConfig {
+                server_url: server_url.clone(),
                 registration_code,
                 account_token,
                 secret_key: Some(secret_key),
@@ -151,6 +151,15 @@ impl DoctorHost {
                 overall_timeout: DOCTOR_MAX_DURATION,
             })
             .await;
+
+            let gnb_settings = crate::gnb_host::load_gnb_settings(&data_dir);
+            let gnb_index_opt = (!gnb_settings.index_addr.trim().is_empty())
+                .then_some(gnb_settings.index_addr.as_str());
+            report.proxy_rules_snippet = yq_core::net_iface::build_proxy_direct_rules_with_gnb(
+                &server_url,
+                None,
+                gnb_index_opt,
+            );
 
             let snapshot = report_to_snapshot(report);
             state.update(|s| {

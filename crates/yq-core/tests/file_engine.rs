@@ -4,7 +4,7 @@
 //! Task 5，本文件的后续用例往里追加。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -180,6 +180,14 @@ type Attached = (
 /// 主控端一侧的引擎装配：控制订阅泵 → `on_control`（途经消息记入 seen）、
 /// `next_file_stream` 泵 → `on_stream`。
 fn attach_controller(session: &Arc<ControllerSession>, receive_dir: PathBuf) -> Attached {
+    attach_controller_with_transport(session, receive_dir, Arc::new(Arc::clone(session)))
+}
+
+fn attach_controller_with_transport(
+    session: &Arc<ControllerSession>,
+    receive_dir: PathBuf,
+    transport: Arc<dyn FileTransport>,
+) -> Attached {
     let peer = session.peer_features();
     let (events_tx, events_rx) = mpsc::channel(64);
     let cfg = FileEngineConfig {
@@ -187,8 +195,8 @@ fn attach_controller(session: &Arc<ControllerSession>, receive_dir: PathBuf) -> 
         browse_root: receive_dir,
         granted_control: true,
     };
-    let engine = FileEngine::new(Arc::new(Arc::clone(session)), peer, cfg, events_tx)
-        .expect("引擎在 CONTROL 授予下必须启动");
+    let engine =
+        FileEngine::new(transport, peer, cfg, events_tx).expect("引擎在 CONTROL 授予下必须启动");
     let seen = Arc::new(Mutex::new(Vec::new()));
     let mut pumps = Vec::new();
     // 控制泵：订阅到的每条消息先记账再喂引擎。
@@ -364,6 +372,67 @@ async fn a_file_travels_end_to_end_and_verifies() {
     })
     .await;
     wait_seen(&c_seen, 2, |m| matches!(m, ControlMessage::FileDone { .. })).await;
+}
+
+#[tokio::test]
+async fn guarded_sender_reopens_source_and_receiver_refuses_unguarded_publish() {
+    let (controlled, controller) = feature_pair().await;
+    let tmp = tempdir().unwrap();
+    let receive_dir = tmp.path().join("recv");
+    let path = tmp.path().join("guarded.bin");
+    std::fs::write(&path, b"guarded content").unwrap();
+    let (sender, _, _, _send_pumps) = attach_controller(&controller, tmp.path().to_owned());
+    let (receiver, _, mut events, _recv_pumps) =
+        attach_controlled(&controlled, receive_dir.clone());
+
+    // Record entry and exit on the same thread. The sender must re-enter
+    // after planning, and the receiver must re-enter after accepting.
+    struct RecordingGuard(std::thread::ThreadId, Arc<AtomicUsize>);
+    impl Drop for RecordingGuard {
+        fn drop(&mut self) {
+            assert_eq!(self.0, std::thread::current().id());
+            self.1.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let sender_exits = Arc::new(AtomicUsize::new(0));
+    let exits = Arc::clone(&sender_exits);
+    sender.set_io_guard(Arc::new(move || {
+        Ok(Box::new(RecordingGuard(
+            std::thread::current().id(),
+            Arc::clone(&exits),
+        )))
+    }));
+    let receiver_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&receiver_calls);
+    let unlocked = Arc::new(AtomicBool::new(false));
+    let allow = Arc::clone(&unlocked);
+    receiver.set_io_guard(Arc::new(move || {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 || allow.load(Ordering::SeqCst) {
+            Ok(Box::new(()))
+        } else {
+            Err("desktop locked".into())
+        }
+    }));
+
+    let id = sender.offer(path).await.unwrap();
+    let failed = wait_update(&mut events, id, TransferState::Failed, 5).await;
+    assert_eq!(failed.error.as_deref(), Some("desktop locked"));
+    assert!(
+        sender_exits.load(Ordering::SeqCst) >= 2,
+        "planning and streaming"
+    );
+    assert!(receiver_calls.load(Ordering::SeqCst) >= 2);
+    assert!(!receive_dir.join("guarded.bin").exists());
+    let part = receive_dir.join("guarded.bin.part.yq");
+    let sidecar = receive_dir.join("guarded.bin.part.yq.json");
+    receiver.cancel(id);
+    assert!(
+        part.exists() && sidecar.exists(),
+        "cleanup must fail closed"
+    );
+    unlocked.store(true, Ordering::SeqCst);
+    receiver.cancel(id);
+    assert!(!part.exists() && !sidecar.exists());
 }
 
 /// 没宣告特性位的对端（两端都不宣告）：`offer` 本地就回 `FeatureOff`，
@@ -938,6 +1007,37 @@ async fn the_peer_hears_the_cancel() {
 /// resume 后传输完成；暂停期间流保持打开（任何一侧都没有 FileError）。
 #[tokio::test]
 async fn pause_holds_and_resume_continues() {
+    use iroh::endpoint::SendStream;
+    use std::future::Future;
+    use std::pin::Pin;
+    use tokio::sync::Semaphore;
+    use yq_core::transport::controlled::SessionError;
+
+    // 1 MiB 正好是四条流各一块。若同时放行，轮询到首块时四条流可能
+    // 都已经通过了读块前的暂停检查。只在建立首块进度时控制开流顺序。
+    struct StagedStreams {
+        session: Arc<ControllerSession>,
+        permits: Semaphore,
+    }
+
+    impl FileTransport for StagedStreams {
+        fn open_stream(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<SendStream, SessionError>> + Send + '_>> {
+            Box::pin(async move {
+                self.permits.acquire().await.unwrap().forget();
+                FileTransport::open_stream(&self.session).await
+            })
+        }
+
+        fn send_control(
+            &self,
+            msg: ControlMessage,
+        ) -> Pin<Box<dyn Future<Output = Result<(), SessionError>> + Send + '_>> {
+            FileTransport::send_control(&self.session, msg)
+        }
+    }
+
     let (controlled, controller) = feature_pair().await;
     let src_dir = tempdir().unwrap();
     let recv_dir = tempdir().unwrap();
@@ -946,8 +1046,15 @@ async fn pause_holds_and_resume_continues() {
     let src = synthetic_bytes(1024 * 1024);
     std::fs::write(&path, &src).unwrap();
 
-    let (c_engine, c_seen, mut c_events, _c_pumps) =
-        attach_controller(&controller, scratch.path().to_path_buf());
+    let transport = Arc::new(StagedStreams {
+        session: Arc::clone(&controller),
+        permits: Semaphore::new(0),
+    });
+    let (c_engine, c_seen, mut c_events, _c_pumps) = attach_controller_with_transport(
+        &controller,
+        scratch.path().to_path_buf(),
+        transport.clone(),
+    );
     let (r_engine, r_seen, _r_events, _r_pumps) =
         attach_controlled(&controlled, recv_dir.path().to_path_buf());
 
@@ -955,18 +1062,31 @@ async fn pause_holds_and_resume_continues() {
         .await
         .expect("offer 超时")
         .unwrap();
-    // 跑过一块（暂停武装在接受之前，不会抢跑过头），然后暂停。
+    // 先消费 offer 被接受时的预暂停事件，避免它被误作第二次暂停的确认。
     c_engine.set_paused(Some(id), true);
-    wait_accepted(&r_engine, id).await;
+    let ((), initial) = tokio::join!(
+        wait_accepted(&r_engine, id),
+        wait_update(&mut c_events, id, TransferState::Paused, 2),
+    );
+    assert_eq!(initial.done, 0);
     c_engine.set_paused(Some(id), false);
-    wait_done_beyond(&c_engine, id, u64::from(FILE_CHUNK_LEN), 2).await;
+    transport.permits.add_permits(1);
+    let chunk = u64::from(FILE_CHUNK_LEN);
+    tokio::join!(
+        wait_done_beyond(&c_engine, id, chunk, 2),
+        wait_done_beyond(&r_engine, id, chunk, 2),
+    );
     c_engine.set_paused(Some(id), true);
-    wait_update(&mut c_events, id, TransferState::Paused, 2).await;
+    // 立即放行所有剩余流。整个观察窗口只靠引擎自身的暂停机制。
+    transport.permits.add_permits(usize::from(FILE_STREAMS) - 1);
+    let paused = wait_update(&mut c_events, id, TransferState::Paused, 2).await;
+    assert_eq!(paused.done, chunk);
 
     // 在途字节 200 ms 落完，之后 500 ms 观察：done 一字节都不再前进。
     tokio::time::sleep(Duration::from_millis(200)).await;
     let c_done = done_of(&c_engine, id);
     let r_done = done_of(&r_engine, id);
+    assert_eq!((c_done, r_done), (chunk, chunk));
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(done_of(&c_engine, id), c_done, "暂停后发送端 done 还在前进");
     assert_eq!(done_of(&r_engine, id), r_done, "暂停后接收端 done 还在前进");

@@ -175,7 +175,10 @@ impl Encoder for FakeEncoder {
         frame: CapturedFrame,
         force_keyframe: bool,
     ) -> Result<EncodedBytes, PlatformError> {
-        std::thread::sleep(self.delay);
+        // Sleep(0) yields on Windows. A zero-delay fake has no work to do.
+        if !self.delay.is_zero() {
+            std::thread::sleep(self.delay);
+        }
         let marker = frame
             .texture
             .downcast_ref::<FakeFrame>()
@@ -210,7 +213,9 @@ pub struct FakeDecoder {
 
 impl Decoder for FakeDecoder {
     fn decode(&mut self, frame: &CodedFrame) -> Result<Option<VideoTexture>, PlatformError> {
-        std::thread::sleep(self.delay);
+        if !self.delay.is_zero() {
+            std::thread::sleep(self.delay);
+        }
         let mut bytes = [0u8; 8];
         let head = frame.data.len().min(bytes.len());
         bytes[..head].copy_from_slice(&frame.data[..head]);
@@ -231,7 +236,9 @@ pub struct FakePresenter {
 impl Presenter for FakePresenter {
     fn present(&mut self, _texture: &VideoTexture) -> Result<u64, PlatformError> {
         let submitted = monotonic_ns();
-        std::thread::sleep(self.render_delay);
+        if !self.render_delay.is_zero() {
+            std::thread::sleep(self.render_delay);
+        }
         let rendered = monotonic_ns();
         self.rendered
             .lock()

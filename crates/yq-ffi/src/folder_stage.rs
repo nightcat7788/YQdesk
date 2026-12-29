@@ -333,7 +333,7 @@ pub fn filter_service_clipboard_paths(
         }
         let raw = p.to_string_lossy();
         if svc
-            .check_file_path_allowed(&raw, &profile_dir, true)
+            .check_user_profile_boundary(&raw, &profile_dir, true)
             .is_err()
         {
             continue;
@@ -412,7 +412,7 @@ impl Clipboard for ServiceGatedClipboard {
         for p in paths {
             ensure_not_reparse_point(p).map_err(PlatformError::Other)?;
             self.service_ctx
-                .check_file_path_allowed(&p.to_string_lossy(), &profile_dir, false)
+                .check_user_profile_boundary(&p.to_string_lossy(), &profile_dir, false)
                 .map_err(PlatformError::Other)?;
         }
         self.inner.set_files(paths)

@@ -13,7 +13,7 @@ use core::ffi::c_void;
 
 use windows::Win32::Foundation::{ERROR_SUCCESS, FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{
-    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, LoadLibraryW,
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows::core::{PCWSTR, s, w};
 
@@ -88,7 +88,7 @@ impl XInputPoller {
         // loader calls on constant NUL-terminated strings; on failure `module`
         // is freed before returning `None`.
         unsafe {
-            let Ok(module) = LoadLibraryW(wide_name) else {
+            let Ok(module) = LoadLibraryExW(wide_name, None, LOAD_LIBRARY_SEARCH_SYSTEM32) else {
                 return None;
             };
             let Some(proc) = GetProcAddress(module, s!("XInputGetState")) else {

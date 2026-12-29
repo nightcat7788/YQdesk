@@ -492,6 +492,41 @@ impl Db {
     /// Binds `device_id` to `account_id`, optionally updating its cloud alias
     /// and Wake-on-LAN metadata, and returns the updated `DeviceRow`.
     #[allow(clippy::too_many_arguments)]
+    fn revoke_account_gnb_lease_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        account_id: i64,
+        pk_blob: Vec<u8>,
+    ) -> Result<(), DbError> {
+        let pk_bytes = key_from_blob(pk_blob)?;
+        let canonical_pk = PublicKey::from_bytes(&pk_bytes)
+            .map_err(|_| DbError::Corrupt("invalid Ed25519 public_key bytes".to_string()))?
+            .to_string();
+        tx.execute(
+            "DELETE FROM gnb_account_leases
+             WHERE account_id = ?1 AND lower(public_key) = lower(?2)",
+            params![account_id, canonical_pk],
+        )?;
+        let existing_passcode: Option<String> = tx
+            .query_row(
+                "SELECT passcode FROM gnb_account_pools WHERE account_id = ?1",
+                params![account_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(old_passcode) = existing_passcode {
+            let mut new_passcode = random_gnb_passcode_hex()?;
+            while new_passcode == old_passcode {
+                new_passcode = random_gnb_passcode_hex()?;
+            }
+            tx.execute(
+                "UPDATE gnb_account_pools SET passcode = ?1 WHERE account_id = ?2",
+                params![new_passcode, account_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn bind_device_to_account(
         &self,
         device_id: i64,
@@ -502,8 +537,19 @@ impl Db {
         now_unix_ms: u64,
         online_window: Duration,
     ) -> Result<Option<DeviceRow>, DbError> {
-        let conn = self.lock();
-        let changed = conn.execute(
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let prev: Option<(Option<i64>, Vec<u8>)> = tx
+            .query_row(
+                "SELECT account_id, public_key FROM devices WHERE id = ?1",
+                params![device_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((prev_account_id, prev_pk_blob)) = prev else {
+            return Ok(None);
+        };
+        let changed = tx.execute(
             "UPDATE devices
              SET account_id = ?1,
                  bound_unix_ms = ?2,
@@ -523,7 +569,12 @@ impl Db {
         if changed == 0 {
             return Ok(None);
         }
-        let raw = conn
+        if let Some(old_acct) = prev_account_id
+            && old_acct != account_id
+        {
+            Self::revoke_account_gnb_lease_in_tx(&tx, old_acct, prev_pk_blob)?;
+        }
+        let raw = tx
             .query_row(
                 "SELECT d.short_id, d.name, d.platform, d.public_key, d.alias,
                         d.wol_mac, d.wol_broadcast, d.account_id, p.last_seen_unix_ms
@@ -533,6 +584,7 @@ impl Db {
                 read_raw_device_row,
             )
             .optional()?;
+        tx.commit()?;
         raw.map(|r| build_device_row(r, now_unix_ms, online_window))
             .transpose()
     }
@@ -566,32 +618,7 @@ impl Db {
         if changed == 0 {
             return Ok(false);
         }
-        let pk_bytes = key_from_blob(pk_blob)?;
-        let canonical_pk = PublicKey::from_bytes(&pk_bytes)
-            .map_err(|_| DbError::Corrupt("invalid Ed25519 public_key bytes".to_string()))?
-            .to_string();
-        tx.execute(
-            "DELETE FROM gnb_account_leases
-             WHERE account_id = ?1 AND lower(public_key) = lower(?2)",
-            params![account_id, canonical_pk],
-        )?;
-        let existing_passcode: Option<String> = tx
-            .query_row(
-                "SELECT passcode FROM gnb_account_pools WHERE account_id = ?1",
-                params![account_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(old_passcode) = existing_passcode {
-            let mut new_passcode = random_gnb_passcode_hex()?;
-            while new_passcode == old_passcode {
-                new_passcode = random_gnb_passcode_hex()?;
-            }
-            tx.execute(
-                "UPDATE gnb_account_pools SET passcode = ?1 WHERE account_id = ?2",
-                params![new_passcode, account_id],
-            )?;
-        }
+        Self::revoke_account_gnb_lease_in_tx(&tx, account_id, pk_blob)?;
         tx.commit()?;
         Ok(true)
     }
@@ -1526,5 +1553,97 @@ mod tests {
             )
             .unwrap();
         assert_eq!(lc.node_id, 1001);
+    }
+
+    #[test]
+    fn rebinding_device_to_new_account_revokes_old_gnb_lease_and_rotates_passcode() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("rebind.sqlite")).unwrap();
+        let now = 1_700_000_000_000u64;
+        let acct1 = db.create_account("alice", "hash1", now).unwrap();
+        let acct2 = db.create_account("bob", "hash2", now).unwrap();
+        let key_a = iroh::SecretKey::from_bytes(&[71u8; 32]).public();
+        let key_b = iroh::SecretKey::from_bytes(&[72u8; 32]).public();
+        let (sid_a, _) = db.register(key_a.as_bytes(), "HostA", "windows").unwrap();
+        let (sid_b, _) = db.register(key_b.as_bytes(), "HostB", "windows").unwrap();
+        let dev_a = db.device_by_key(key_a.as_bytes()).unwrap().unwrap();
+        let dev_b = db.device_by_key(key_b.as_bytes()).unwrap().unwrap();
+
+        db.bind_device_to_account(
+            dev_a.id,
+            acct1.id,
+            None,
+            None,
+            None,
+            now,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        db.bind_device_to_account(
+            dev_b.id,
+            acct1.id,
+            None,
+            None,
+            None,
+            now,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+
+        let l1 = db
+            .allocate_gnb_account_lease(
+                acct1.id,
+                &key_a.to_string(),
+                &sid_a,
+                "HostA",
+                "107.172.127.175/9001",
+                now,
+            )
+            .unwrap();
+        let _ = db
+            .allocate_gnb_account_lease(
+                acct1.id,
+                &key_b.to_string(),
+                &sid_b,
+                "HostB",
+                "107.172.127.175/9001",
+                now,
+            )
+            .unwrap();
+        let old_pass = l1.passcode.clone();
+
+        // Rebind HostA directly to acct2 without explicit unbind first.
+        db.bind_device_to_account(
+            dev_a.id,
+            acct2.id,
+            None,
+            None,
+            None,
+            now + 1000,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+
+        let l1_after = db
+            .allocate_gnb_account_lease(
+                acct1.id,
+                &key_b.to_string(),
+                &sid_b,
+                "HostB",
+                "107.172.127.175/9001",
+                now + 2000,
+            )
+            .unwrap();
+        assert_ne!(
+            l1_after.passcode, old_pass,
+            "old account GNB passcode must rotate on rebind"
+        );
+        assert!(
+            l1_after
+                .peers
+                .iter()
+                .all(|p| p.public_key != key_a.to_string()),
+            "rebound device must be removed from old account GNB mesh"
+        );
     }
 }

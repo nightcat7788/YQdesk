@@ -227,8 +227,49 @@ pub fn can_reuse_prebuilt(codec: Codec) -> bool {
     codec == Codec::H264
 }
 
+/// Builds a controlled-side [`Capture`] with a 3-tier resilience ladder:
+/// 1. `DxgiCapture::new` (zero-copy Desktop Duplication, lowest latency)
+/// 2. `WgcCapture::new` (handles Windows HDR non-BGRA & hybrid GPU outputs)
+/// 3. `DxgiCapture::new_pending` (keeps locked / monitor-off sessions alive so
+///    mouse/keyboard wake events restore frames without dropping the session)
+pub fn controlled_capture_for(
+    gpu: &Gpu,
+    display_id: u8,
+    fallback_size: (u32, u32),
+) -> Result<Box<dyn Capture>, PlatformError> {
+    match DxgiCapture::new(gpu, display_id) {
+        Ok(cap) => Ok(Box::new(cap)),
+        Err(e @ PlatformError::DeviceLost(_)) => Err(e),
+        Err(dxgi_err) => {
+            tracing::warn!(
+                display_id,
+                error = %dxgi_err,
+                "DXGI 采集初始化失败（可能开启 HDR/锁屏/息屏），自动降级尝试 WGC 采集"
+            );
+            match crate::capture_wgc::WgcCapture::new(gpu, display_id) {
+                Ok(wgc) => Ok(Box::new(wgc)),
+                Err(e @ PlatformError::DeviceLost(_)) => Err(e),
+                Err(wgc_err) => {
+                    tracing::warn!(
+                        display_id,
+                        error = %wgc_err,
+                        "WGC 采集初始化失败，进入 DXGI 延迟恢复模式（保持会话存活等待亮屏/解锁）"
+                    );
+                    Ok(Box::new(DxgiCapture::new_pending(
+                        gpu,
+                        display_id,
+                        fallback_size,
+                    )?))
+                }
+            }
+        }
+    }
+}
+
 /// Builds a controlled-side [`Encoder`] on `gpu` for `codec` (`H264`/`Hevc`/`Av1`
-/// via Media Foundation at `fps`, or `Yuv444` via [`WinYuv444Encoder`]).
+/// via Media Foundation at `fps`, with automatic fallback to Windows inbox
+/// software H.264 MFT when hardware `H264` initialization fails; or `Yuv444`
+/// via [`WinYuv444Encoder`]).
 pub fn controlled_encoder_for(
     gpu: &Gpu,
     codec: Codec,
@@ -239,7 +280,33 @@ pub fn controlled_encoder_for(
     fps: u32,
 ) -> Result<Box<dyn Encoder>, PlatformError> {
     match codec {
-        Codec::H264 | Codec::Hevc | Codec::Av1 => Ok(Box::new(MfEncoder::with_options(
+        Codec::H264 => match MfEncoder::with_options(
+            gpu,
+            Codec::H264,
+            width,
+            height,
+            bitrate_kbps,
+            gop,
+            RateControl::default(),
+            fps,
+        ) {
+            Ok(hw) => Ok(Box::new(hw)),
+            Err(hw_err) => {
+                tracing::warn!(
+                    error = %hw_err,
+                    "硬件 H.264 编码器初始化失败，自动降级至 Windows 内置软件 H.264 编码器"
+                );
+                Ok(Box::new(crate::encoder_sw::SwMfH264Encoder::new(
+                    gpu,
+                    width,
+                    height,
+                    bitrate_kbps,
+                    gop,
+                    fps,
+                )?))
+            }
+        },
+        Codec::Hevc | Codec::Av1 => Ok(Box::new(MfEncoder::with_options(
             gpu,
             codec,
             width,

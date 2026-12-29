@@ -217,11 +217,7 @@ class YqPalette extends ThemeExtension<YqPalette> {
 /// `assets/brand/yqdesk_icon.png` with a 1px specular micro-shimmer rim and
 /// resilient `errorBuilder` fallback.
 class YqBrandMark extends StatelessWidget {
-  const YqBrandMark({
-    super.key,
-    this.size = 34,
-    this.borderRadius,
-  });
+  const YqBrandMark({super.key, this.size = 34, this.borderRadius});
 
   static const String assetPath = 'assets/brand/yqdesk_icon.png';
 
@@ -232,9 +228,7 @@ class YqBrandMark extends StatelessWidget {
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final radius = BorderRadius.circular(borderRadius ?? (size * 0.27));
-    final rimColor = isDark
-        ? const Color(0x2EFFFFFF)
-        : const Color(0x1F18181B);
+    final rimColor = isDark ? const Color(0x2EFFFFFF) : const Color(0x1F18181B);
 
     return Container(
       width: size,
@@ -243,9 +237,7 @@ class YqBrandMark extends StatelessWidget {
         borderRadius: radius,
         boxShadow: [
           BoxShadow(
-            color: isDark
-                ? const Color(0x4A000000)
-                : const Color(0x1A18181B),
+            color: isDark ? const Color(0x4A000000) : const Color(0x1A18181B),
             blurRadius: size * 0.24,
             offset: const Offset(0, 2),
           ),
@@ -289,15 +281,18 @@ class YqTheme {
   static const Color primary = Color(0xFFEA580C);
   static const Color primaryDark = Color(0xFFC2410C);
   static const Color primaryHover = Color(0xFFF97316);
+  // White labels need a deeper amber than the accent used on icons and strokes.
+  static const Color actionFill = Color(0xFFCC480B);
   static const Color emerald = Color(0xFF10B981);
   static const Color emeraldBright = Color(0xFF34D399);
   static const Color uuDeepSurface = Color(0xFF111214);
   static const Color uuPanelSurface = Color(0xFF17181B);
   static const double desktopBreakpoint = 760;
 
+  static const uiFontFamily = 'Microsoft YaHei UI';
+
   /// High-clarity CJK + desktop UI font fallback stack.
   static const List<String> cjkFontFallback = [
-    'Microsoft YaHei UI',
     'PingFang SC',
     'Noto Sans CJK SC',
     'Segoe UI',
@@ -311,6 +306,8 @@ class YqTheme {
     'SF Mono',
     'Menlo',
     'monospace',
+    uiFontFamily,
+    ...cjkFontFallback,
   ];
 
   /// Monospace tabular-figures style for 9-digit device IDs, codes, virtual IPs,
@@ -377,27 +374,28 @@ class YqTheme {
   static ThemeData _build(Brightness brightness, YqPalette palette) {
     final isDark = brightness == Brightness.dark;
     const brand = primary;
-    final buttonFill = primary;
-    final colorScheme = ColorScheme.fromSeed(
-      seedColor: const Color(0xFFEA580C),
-      brightness: brightness,
-    ).copyWith(
-      primary: brand,
-      onPrimary: Colors.white,
-      secondary: isDark ? primaryHover : const Color(0xFFD97706),
-      onSecondary: Colors.white,
-      error: isDark ? const Color(0xFFF87171) : const Color(0xFFDC2626),
-      onError: isDark ? const Color(0xFF2D0707) : Colors.white,
-      surface: palette.cardBg,
-      onSurface: palette.textPrimary,
-      surfaceContainerHighest: palette.cardSubtleBg,
-      outline: palette.border,
-      outlineVariant: palette.borderStrong,
-    );
+    final colorScheme =
+        ColorScheme.fromSeed(
+          seedColor: const Color(0xFFEA580C),
+          brightness: brightness,
+        ).copyWith(
+          primary: brand,
+          onPrimary: Colors.white,
+          secondary: isDark ? primaryHover : const Color(0xFFD97706),
+          onSecondary: Colors.white,
+          error: isDark ? const Color(0xFFF87171) : const Color(0xFFDC2626),
+          onError: isDark ? const Color(0xFF2D0707) : Colors.white,
+          surface: palette.cardBg,
+          onSurface: palette.textPrimary,
+          surfaceContainerHighest: palette.cardSubtleBg,
+          outline: palette.border,
+          outlineVariant: palette.borderStrong,
+        );
 
     return ThemeData(
       useMaterial3: true,
       brightness: brightness,
+      fontFamily: uiFontFamily,
       fontFamilyFallback: cjkFontFallback,
       colorScheme: colorScheme,
       scaffoldBackgroundColor: palette.canvasBg,
@@ -425,6 +423,7 @@ class YqTheme {
           color: palette.textPrimary,
           fontSize: 13.5,
           fontWeight: FontWeight.w500,
+          fontFamily: uiFontFamily,
           fontFamilyFallback: cjkFontFallback,
         ),
       ),
@@ -440,6 +439,7 @@ class YqTheme {
           color: Colors.white,
           fontSize: 12,
           fontWeight: FontWeight.w500,
+          fontFamily: uiFontFamily,
           fontFamilyFallback: cjkFontFallback,
         ),
       ),
@@ -453,6 +453,7 @@ class YqTheme {
           color: palette.textPrimary,
           fontSize: 17,
           fontWeight: FontWeight.w700,
+          fontFamily: uiFontFamily,
           fontFamilyFallback: cjkFontFallback,
         ),
       ),
@@ -506,39 +507,42 @@ class YqTheme {
         ),
       ),
       filledButtonTheme: FilledButtonThemeData(
-        style: FilledButton.styleFrom(
-          backgroundColor: buttonFill,
-          foregroundColor: Colors.white,
-          elevation: 0,
-          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 13),
-          textStyle: const TextStyle(
-            fontSize: 13.5,
-            fontWeight: FontWeight.w700,
-            letterSpacing: 0.2,
-          ),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(10),
-            side: BorderSide(
-              color: isDark
-                  ? const Color(0x55FDBA74)
-                  : const Color(0x2EFFFFFF),
-              width: 1.0,
+        style:
+            FilledButton.styleFrom(
+              backgroundColor: actionFill,
+              foregroundColor: Colors.white,
+              elevation: 0,
+              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 13),
+              textStyle: const TextStyle(
+                fontFamily: uiFontFamily,
+                fontFamilyFallback: cjkFontFallback,
+                fontSize: 13.5,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 0.2,
+              ),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10),
+                side: BorderSide(
+                  color: isDark
+                      ? const Color(0x55FDBA74)
+                      : const Color(0x2EFFFFFF),
+                  width: 1.0,
+                ),
+              ),
+            ).copyWith(
+              backgroundColor: WidgetStateProperty.resolveWith((states) {
+                if (states.contains(WidgetState.disabled)) {
+                  return palette.cardHoverBg;
+                }
+                if (states.contains(WidgetState.pressed)) {
+                  return const Color(0xFF9A3412);
+                }
+                if (states.contains(WidgetState.hovered)) {
+                  return primaryDark;
+                }
+                return actionFill;
+              }),
             ),
-          ),
-        ).copyWith(
-          backgroundColor: WidgetStateProperty.resolveWith((states) {
-            if (states.contains(WidgetState.disabled)) {
-              return palette.cardHoverBg;
-            }
-            if (states.contains(WidgetState.pressed)) {
-              return primaryDark;
-            }
-            if (states.contains(WidgetState.hovered)) {
-              return primaryHover;
-            }
-            return buttonFill;
-          }),
-        ),
       ),
       outlinedButtonTheme: OutlinedButtonThemeData(
         style: OutlinedButton.styleFrom(
@@ -549,6 +553,8 @@ class YqTheme {
           side: BorderSide(color: palette.border, width: 1.0),
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
           textStyle: const TextStyle(
+            fontFamily: uiFontFamily,
+            fontFamilyFallback: cjkFontFallback,
             fontSize: 13.5,
             fontWeight: FontWeight.w600,
           ),
@@ -564,11 +570,15 @@ class YqTheme {
         side: BorderSide(color: palette.border, width: 1.0),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
         labelStyle: TextStyle(
+          fontFamily: uiFontFamily,
+          fontFamilyFallback: cjkFontFallback,
           color: palette.textSecondary,
           fontSize: 12.5,
           fontWeight: FontWeight.w600,
         ),
         secondaryLabelStyle: TextStyle(
+          fontFamily: uiFontFamily,
+          fontFamilyFallback: cjkFontFallback,
           color: palette.navActiveFg,
           fontSize: 12.5,
           fontWeight: FontWeight.w700,
@@ -584,7 +594,7 @@ class YqTheme {
         }),
         trackColor: WidgetStateProperty.resolveWith((states) {
           if (states.contains(WidgetState.selected)) {
-            return buttonFill;
+            return brand;
           }
           return isDark ? const Color(0xFF23252B) : const Color(0xFFE4E2DC);
         }),

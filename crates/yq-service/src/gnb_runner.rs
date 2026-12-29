@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use yq_core::gnb::{GnbMode, parse_gnb_conf_dir, parse_gnb_ctl_status};
+use yq_core::gnb::{GnbCtlStatus, GnbMode, clear_gnb_ctl_map, parse_gnb_conf_dir, sample_gnb_ctl};
 use yq_ffi::{
     GnbPeerSnapshot, OwnerGnbSpec, ServiceGnbStatus, build_validated_gnb_cli_args,
     ensure_not_reparse_point, ensure_tree_no_reparse_points, read_owner_control, service_gnb_dir,
@@ -33,7 +33,6 @@ use crate::acl::{PRIVATE_DIR_SDDL, apply_sddl_to_path};
 pub const GNB_SERVICE_SAMPLE_INTERVAL: Duration = Duration::from_millis(2_500);
 /// Hard wall-clock timeout for a single `gnb_ctl.exe` invocation (`2s`).
 pub const GNB_CTL_TIMEOUT: Duration = Duration::from_secs(2);
-const GNB_CTL_MAX_STDOUT_BYTES: usize = 256 * 1024;
 
 /// Hard cap (`1 MiB`) on total bytes staged from a `custom_conf` directory.
 pub const MAX_CUSTOM_CONF_STAGED_BYTES: u64 = 1024 * 1024;
@@ -363,7 +362,10 @@ impl GnbServiceRunner {
     pub fn tick(&mut self) {
         let desired = read_owner_control(&self.root_dir).and_then(|c| c.gnb);
         let Some(spec) = desired.filter(|s| s.enabled) else {
-            if self.child.is_some() || self.was_active {
+            let has_stale_running = !self.was_active
+                && self.child.is_none()
+                && yq_ffi::read_service_gnb_status(&self.root_dir).is_some_and(|st| st.running);
+            if self.child.is_some() || self.was_active || has_stale_running {
                 self.stop_process_only();
                 self.was_active = false;
                 let bins = resolve_service_gnb_binaries(&self.service_exe_path);
@@ -384,12 +386,14 @@ impl GnbServiceRunner {
         };
 
         self.was_active = true;
+        let configuration_id = spec.configuration_id;
         let bins = resolve_service_gnb_binaries(&self.service_exe_path);
         if !bins.binary_found() || !bins.wintun_found() {
             self.stop_process_only();
             let _ = write_service_gnb_status(
                 &self.root_dir,
                 &ServiceGnbStatus {
+                    configuration_id,
                     binary_found: bins.binary_found(),
                     wintun_found: bins.wintun_found(),
                     running: false,
@@ -411,6 +415,7 @@ impl GnbServiceRunner {
                     let _ = write_service_gnb_status(
                         &self.root_dir,
                         &ServiceGnbStatus {
+                            configuration_id,
                             binary_found: true,
                             wintun_found: true,
                             running: false,
@@ -424,10 +429,36 @@ impl GnbServiceRunner {
                 }
             };
 
-        if let Some(child) = self.child.as_mut()
-            && !matches!(child.try_wait(), Ok(None))
-        {
-            self.stop_process_only();
+        if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(None) => {}
+                other => {
+                    let exit_desc = match other {
+                        Ok(Some(st)) => format!("进程意外退出 ({st})"),
+                        Err(e) => format!("检查进程状态失败 ({e})"),
+                        Ok(None) => unreachable!(),
+                    };
+                    self.stop_process_only();
+                    self.last_fail_spec = Some((spec.clone(), Instant::now()));
+                    let _ = write_service_gnb_status(
+                        &self.root_dir,
+                        &ServiceGnbStatus {
+                            configuration_id,
+                            binary_found: true,
+                            wintun_found: true,
+                            running: false,
+                            status_message: format!(
+                                "OpenGNB 虚拟网卡{exit_desc}，将在 {}s 后自动重试",
+                                GNB_RESPAWN_BACKOFF.as_secs()
+                            ),
+                            status_kind: "error".to_owned(),
+                            updated_unix_ms: unix_ms_now(),
+                            ..ServiceGnbStatus::default()
+                        },
+                    );
+                    return;
+                }
+            }
         }
 
         let need_spawn = self.child.is_none() || self.active_spec.as_ref() != Some(&spec);
@@ -439,6 +470,20 @@ impl GnbServiceRunner {
                 return;
             }
             self.stop_process_only();
+            // A service restart can reuse the configuration ID. Retire any
+            // previous successful sample before staging or spawning a child.
+            let _ = write_service_gnb_status(
+                &self.root_dir,
+                &ServiceGnbStatus {
+                    configuration_id,
+                    binary_found: true,
+                    wintun_found: true,
+                    status_message: "系统服务正在启动 GNB 虚拟网卡…".into(),
+                    status_kind: "info".into(),
+                    updated_unix_ms: unix_ms_now(),
+                    ..Default::default()
+                },
+            );
             let gnb_dir = service_gnb_dir(&self.root_dir);
             match spawn_service_gnb_child(&bins, &spec, &gnb_dir, &ctl_map_path) {
                 Ok(child) => {
@@ -470,6 +515,7 @@ impl GnbServiceRunner {
                     let _ = write_service_gnb_status(
                         &self.root_dir,
                         &ServiceGnbStatus {
+                            configuration_id,
                             binary_found: true,
                             wintun_found: true,
                             running: false,
@@ -493,7 +539,15 @@ impl GnbServiceRunner {
         self.last_sample_at = Some(Instant::now());
 
         let pid = self.child.as_ref().map_or(0, Child::id);
-        let status = sample_service_gnb_ctl(&bins, &spec, &ctl_map_path, pid);
+        let mut status = sample_service_gnb_ctl(&bins, &spec, &ctl_map_path, pid);
+        if status.running
+            && !self
+                .child
+                .as_mut()
+                .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+        {
+            status = service_ctl_status(&bins, &spec, 0, Err("GNB 进程已退出".into()));
+        }
         let _ = write_service_gnb_status(&self.root_dir, &status);
     }
 
@@ -561,7 +615,7 @@ fn spawn_service_gnb_child(
     };
 
     let args = build_validated_gnb_cli_args(&effective_spec, ctl_map_path)?;
-    let _ = std::fs::remove_file(ctl_map_path);
+    clear_gnb_ctl_map(ctl_map_path)?;
 
     let mut cmd = Command::new(gnb_exe);
     cmd.args(&args)
@@ -586,165 +640,74 @@ fn sample_service_gnb_ctl(
     ctl_map_path: &Path,
     pid: u32,
 ) -> ServiceGnbStatus {
-    let now_ms = unix_ms_now();
-    let Some(ctl_exe) = bins.gnb_ctl_exe.as_ref() else {
-        return ServiceGnbStatus {
-            binary_found: false,
-            wintun_found: bins.wintun_found(),
-            running: true,
-            pid,
-            local_node_id: spec.node_id,
-            virtual_ip: spec.virtual_ip.clone(),
-            status_message: "未找到 gnb_ctl.exe".to_owned(),
-            status_kind: "error".to_owned(),
-            updated_unix_ms: now_ms,
-            ..ServiceGnbStatus::default()
-        };
-    };
-
-    if ensure_not_reparse_point(ctl_exe).is_err()
-        || ensure_not_reparse_point(ctl_map_path).is_err()
-        || !ctl_map_path.is_file()
-    {
-        return ServiceGnbStatus {
-            binary_found: true,
-            wintun_found: true,
-            running: true,
-            pid,
-            local_node_id: spec.node_id,
-            virtual_ip: spec.virtual_ip.clone(),
-            status_message: format!(
-                "系统服务免 UAC 托管启动中 · 本机 {} (Node {})…",
-                spec.virtual_ip, spec.node_id
-            ),
-            status_kind: "info".to_owned(),
-            updated_unix_ms: now_ms,
-            ..ServiceGnbStatus::default()
-        };
-    }
-
-    let mut cmd = Command::new(ctl_exe);
-    cmd.arg("-b")
-        .arg(ctl_map_path)
-        .arg("-s")
-        .arg("--address-secure=off")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-
-    match run_command_stdout_with_timeout(cmd, GNB_CTL_TIMEOUT) {
-        Ok(stdout) => match parse_gnb_ctl_status(&stdout) {
-            Ok(parsed) => {
-                let local_id = parsed.local_node_id.unwrap_or(spec.node_id);
-                let vip = parsed
-                    .local_virtual_ip
-                    .map(|ip| ip.to_string())
-                    .unwrap_or_else(|| spec.virtual_ip.clone());
-                let mut peers: Vec<GnbPeerSnapshot> = parsed
-                    .peers()
-                    .map(|n| GnbPeerSnapshot {
-                        node_id: n.node_id,
-                        label: format!("Node {}", n.node_id),
-                        virtual_ip: n.tun_ipv4.map(|ip| ip.to_string()).unwrap_or_default(),
-                        direct: n.direct,
-                        latency_ms: n.latency_ms,
-                        rx_bytes: n.in_bytes,
-                        tx_bytes: n.out_bytes,
-                    })
-                    .collect();
-                peers.sort_by_key(|p| p.node_id);
-                let direct_count = peers.iter().filter(|p| p.direct).count() as u32;
-                ServiceGnbStatus {
-                    binary_found: true,
-                    wintun_found: true,
-                    running: true,
-                    pid,
-                    wan4_port: parsed.wan4_port,
-                    local_node_id: local_id,
-                    virtual_ip: vip.clone(),
-                    direct_peer_count: direct_count,
-                    status_message: format!(
-                        "系统服务免 UAC 托管中 · 本机 {vip} (Node {local_id}) · 直连 {direct_count}/{} 台",
-                        peers.len()
-                    ),
-                    status_kind: "ok".to_owned(),
-                    peers,
-                    updated_unix_ms: now_ms,
-                }
-            }
-            Err(_) => ServiceGnbStatus {
-                binary_found: true,
-                wintun_found: true,
-                running: true,
-                pid,
-                local_node_id: spec.node_id,
-                virtual_ip: spec.virtual_ip.clone(),
-                status_message: format!(
-                    "系统服务免 UAC 托管中 · 本机 {} (Node {})",
-                    spec.virtual_ip, spec.node_id
-                ),
-                status_kind: "info".to_owned(),
-                updated_unix_ms: now_ms,
-                ..ServiceGnbStatus::default()
-            },
-        },
-        Err(err) => ServiceGnbStatus {
-            binary_found: true,
-            wintun_found: true,
-            running: true,
-            pid,
-            local_node_id: spec.node_id,
-            virtual_ip: spec.virtual_ip.clone(),
-            status_message: format!("采样 gnb_ctl 失败：{err}"),
-            status_kind: "error".to_owned(),
-            updated_unix_ms: now_ms,
-            ..ServiceGnbStatus::default()
-        },
-    }
+    let sample = bins
+        .gnb_ctl_exe
+        .as_deref()
+        .ok_or_else(|| "未找到 gnb_ctl.exe".to_owned())
+        .and_then(|ctl| sample_gnb_ctl(ctl, ctl_map_path, GNB_CTL_TIMEOUT));
+    service_ctl_status(bins, spec, pid, sample)
 }
 
-fn run_command_stdout_with_timeout(mut cmd: Command, timeout: Duration) -> Result<String, String> {
-    let mut child = cmd.spawn().map_err(|e| format!("启动进程失败：{e}"))?;
-    let stdout_pipe = child
-        .stdout
-        .take()
-        .ok_or_else(|| "无法捕获子进程 stdout".to_owned())?;
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout_pipe
-            .take(GNB_CTL_MAX_STDOUT_BYTES as u64)
-            .read_to_end(&mut buf);
-        buf
-    });
-    let deadline = Instant::now() + timeout;
-    let timed_out = loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break false,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break true;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("等待子进程状态失败：{e}"));
-            }
+fn service_ctl_status(
+    bins: &ServiceGnbBinaries,
+    spec: &OwnerGnbSpec,
+    pid: u32,
+    sample: Result<GnbCtlStatus, String>,
+) -> ServiceGnbStatus {
+    let mut status = ServiceGnbStatus {
+        configuration_id: spec.configuration_id,
+        binary_found: bins.binary_found(),
+        wintun_found: bins.wintun_found(),
+        pid,
+        updated_unix_ms: unix_ms_now(),
+        status_kind: "info".into(),
+        ..Default::default()
+    };
+    let parsed = match sample {
+        Ok(parsed)
+            if status.binary_found
+                && status.wintun_found
+                && pid != 0
+                && parsed.matches_local(spec.node_id, &spec.virtual_ip) =>
+        {
+            parsed
+        }
+        Ok(_) => {
+            status.status_message = "等待与当前配置匹配的 GNB 本机节点和虚拟地址".into();
+            return status;
+        }
+        Err(err) => {
+            status.status_message = format!("GNB 尚未就绪，正在重试。{err}");
+            return status;
         }
     };
-    let bytes = reader.join().unwrap_or_default();
-    if timed_out {
-        return Err(format!("执行超时（>{}ms）", timeout.as_millis()));
-    }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    status.running = true;
+    status.local_node_id = spec.node_id;
+    status.virtual_ip = spec.virtual_ip.clone();
+    status.wan4_port = parsed.wan4_port;
+    status.peers = parsed
+        .peers()
+        .map(|n| GnbPeerSnapshot {
+            node_id: n.node_id,
+            label: format!("Node {}", n.node_id),
+            virtual_ip: n.tun_ipv4.map(|ip| ip.to_string()).unwrap_or_default(),
+            direct: n.direct,
+            latency_ms: n.latency_ms,
+            rx_bytes: n.in_bytes,
+            tx_bytes: n.out_bytes,
+        })
+        .collect();
+    status.peers.sort_by_key(|p| p.node_id);
+    status.direct_peer_count = parsed.direct_peer_count();
+    status.status_kind = "ok".into();
+    status.status_message = format!(
+        "系统服务托管中 · 本机 {} (Node {}) · 直连 {}/{} 台",
+        status.virtual_ip,
+        status.local_node_id,
+        status.direct_peer_count,
+        status.peers.len()
+    );
+    status
 }
 
 #[cfg(test)]
@@ -791,6 +754,44 @@ mod tests {
     }
 
     #[test]
+    fn service_never_publishes_a_pid_alone_as_a_ready_interface() {
+        let bins = ServiceGnbBinaries {
+            gnb_exe: Some("gnb.exe".into()),
+            gnb_ctl_exe: Some("gnb_ctl.exe".into()),
+            wintun_dll: Some("wintun.dll".into()),
+        };
+        let spec = OwnerGnbSpec {
+            configuration_id: 12,
+            enabled: true,
+            node_id: 1001,
+            virtual_ip: "172.25.0.9".into(),
+            ..Default::default()
+        };
+        let ctl = yq_core::gnb::parse_gnb_ctl_status(
+            "node 1001\ntun_ipv4 172.25.0.9\nipv4 Local node\nnode 1002\ntun_ipv4 172.25.0.10\nipv4 Direct Point to Point"
+        ).unwrap();
+        let mut old = ctl.clone();
+        old.local_node_id = Some(9001);
+        for failed in [
+            service_ctl_status(&bins, &spec, 23, Err("timeout".into())),
+            service_ctl_status(&bins, &spec, 23, Ok(Default::default())),
+            service_ctl_status(&bins, &spec, 23, Ok(old)),
+            service_ctl_status(&bins, &spec, 0, Ok(ctl.clone())),
+        ] {
+            assert_eq!(failed.configuration_id, 12);
+            assert!(!failed.running);
+            assert!(failed.virtual_ip.is_empty());
+            assert_eq!(failed.local_node_id, 0);
+            assert_eq!(failed.direct_peer_count, 0);
+            assert!(failed.peers.is_empty());
+        }
+        let recovered = service_ctl_status(&bins, &spec, 23, Ok(ctl));
+        assert!(recovered.running);
+        assert_eq!(recovered.virtual_ip, spec.virtual_ip);
+        assert_eq!(recovered.direct_peer_count, 1);
+    }
+
+    #[test]
     fn runner_rejects_option_injection_and_ctl_block_override_before_spawn() {
         let tmp = tempfile::tempdir().unwrap();
         let svc_dir = tmp.path().join("bin");
@@ -804,6 +805,7 @@ mod tests {
         record_owner_gnb_spec(
             &root_dir,
             Some(OwnerGnbSpec {
+                configuration_id: 1,
                 enabled: true,
                 mode: "room".to_owned(),
                 node_id: 1001,
@@ -822,6 +824,7 @@ mod tests {
         runner.tick();
 
         let st = read_service_gnb_status(&root_dir).expect("error status written");
+        assert_eq!(st.configuration_id, 1);
         assert!(!st.running);
         assert_eq!(st.status_kind, "error");
         assert!(st.status_message.contains("'-'"));

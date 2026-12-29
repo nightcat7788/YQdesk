@@ -59,8 +59,9 @@ use tracing::{debug, warn};
 use crate::clock::monotonic_ns;
 use crate::protocol::{
     Capabilities, ClipboardMessage, Codec, ControlMessage, ControlReadError, DisplayInfo,
-    FEATURE_FILE_TRANSFER, FrameHeader, PROTOCOL_VERSION, PeerFeatures, RejectReason, StreamKind,
-    our_features, permission, read_control, write_clipboard, write_control,
+    FEATURE_FILE_TRANSFER, FRAME_HEADER_LEN, FrameHeader, PROTOCOL_VERSION, PeerFeatures,
+    RejectReason, StreamKind, our_features, permission, read_control, write_clipboard,
+    write_control,
 };
 use crate::transport::NodeEndpoint;
 use crate::transport::priority;
@@ -1482,10 +1483,16 @@ impl ControlledSession {
             .await
             .map_err(|e| SessionError::Open(e.to_string()))?;
         priority::apply(&send, priority::for_frame(header.is_keyframe()));
-        send.write_all(&[StreamKind::Video as u8])
-            .await
-            .map_err(write_error)?;
-        send.write_all(&header.encode())
+        // A large IDR can leave several dependent frames ready at once.
+        // Finish the oldest P-frame first. Round-robin delivery starts all
+        // their read deadlines together and bursts completions at the decoder.
+        // Keyframes still share HIGH fairly with control, and FEC stripes
+        // keep their own interleaved scheduling.
+        if !header.is_keyframe() {
+            send.set_incremental(false)
+                .map_err(|e| SessionError::Open(e.to_string()))?;
+        }
+        send.write_all(&video_prefix(StreamKind::Video, header))
             .await
             .map_err(write_error)?;
         Ok(VideoWriter { send })
@@ -1505,10 +1512,9 @@ impl ControlledSession {
             .await
             .map_err(|e| SessionError::Open(e.to_string()))?;
         priority::apply(&send, priority::for_frame(frame.is_keyframe()));
-        send.write_all(&[StreamKind::VideoShard as u8])
+        send.write_all(&video_prefix(StreamKind::VideoShard, frame))
             .await
             .map_err(write_error)?;
-        send.write_all(&frame.encode()).await.map_err(write_error)?;
         Ok(send)
     }
 
@@ -1558,6 +1564,15 @@ impl ControlledSession {
     }
 }
 
+// Queue the kind and header in one transport write for both ordinary
+// frames and FEC stripes. The receiver still reads the same wire prefix.
+fn video_prefix(kind: StreamKind, header: &FrameHeader) -> [u8; 1 + FRAME_HEADER_LEN] {
+    let mut prefix = [0; 1 + FRAME_HEADER_LEN];
+    prefix[0] = kind as u8;
+    prefix[1..].copy_from_slice(&header.encode());
+    prefix
+}
+
 /// A per-frame video stream: the kind tag and frame header are already on the
 /// wire (see [`ControlledSession::open_video`]); payload follows here.
 #[derive(Debug)]
@@ -1568,13 +1583,22 @@ pub struct VideoWriter {
 impl VideoWriter {
     /// Writes one chunk of frame payload.
     pub async fn write_payload(&mut self, data: &[u8]) -> Result<(), SessionError> {
-        match self.send.write_all(data).await {
-            Ok(()) => Ok(()),
-            // The receiver's STOP is its own deliberate drop (see
-            // [`SessionError::Stopped`]); carry it typed instead of letting
-            // it dissolve into the string of a generic write error.
-            Err(WriteError::Stopped(code)) => Err(SessionError::Stopped(code)),
-            Err(err) => Err(write_error(err)),
+        self.send.write_all(data).await.map_err(Self::payload_error)
+    }
+
+    /// Transfer the encoder's allocation to QUIC without copying the payload.
+    pub(crate) async fn write_owned_payload(&mut self, data: Vec<u8>) -> Result<(), SessionError> {
+        self.send
+            .write_chunk(Bytes::from(data))
+            .await
+            .map_err(Self::payload_error)
+    }
+
+    fn payload_error(err: WriteError) -> SessionError {
+        // Receiver STOP is a deliberate discard, not a transport failure.
+        match err {
+            WriteError::Stopped(code) => SessionError::Stopped(code),
+            other => write_error(other),
         }
     }
 
@@ -1611,6 +1635,34 @@ mod tests {
     use super::*;
     use crate::protocol::{ALPN, Capabilities, Codec, InputEvent, InputKind, write_input};
     use crate::transport::{EndpointConfig, build_endpoint};
+
+    #[tokio::test]
+    async fn plain_delta_frames_finish_in_order_without_serializing_control_or_fec() {
+        let (remote, _controller) = crate::testutil::connected_pair().await;
+        let mut header = FrameHeader {
+            seq: 0,
+            capture_ns: 0,
+            codec: Codec::H264.as_u8(),
+            flags: crate::protocol::FLAG_KEYFRAME,
+            display_id: 0,
+            width: 1920,
+            height: 1080,
+            payload_len: 4096,
+        };
+        let idr = remote.open_video(&header).await.unwrap();
+        assert_eq!(idr.send.priority().unwrap(), priority::HIGH);
+        assert!(idr.send.incremental().unwrap());
+        header.seq = 1;
+        header.flags = 0;
+        let delta = remote.open_video(&header).await.unwrap();
+        assert_eq!(delta.send.priority().unwrap(), priority::VIDEO);
+        assert!(!delta.send.incremental().unwrap());
+        header.seq = 2;
+        let stripe = remote.open_shard_prefix(&header).await.unwrap();
+        assert_eq!(stripe.priority().unwrap(), priority::VIDEO);
+        assert!(stripe.incremental().unwrap());
+        remote.close().await;
+    }
 
     /// 一条授予 CONTROL 的最小会话：字段都在本模块可见，直接构造，省去整
     /// 套握手——这里只测 `next_incoming` 的取流循环。

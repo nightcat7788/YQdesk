@@ -16,8 +16,8 @@ use crate::account_host::{AccountHost, sync_account_state_from_disk};
 use crate::auth_store::{
     FfiAuthState, SecuritySettings, default_data_dir, generate_fixed_password, generate_temp_code,
     list_trusted_devices, load_or_create_node_key, load_security, recent_device_snapshots,
-    save_alias, save_direct_physical_nic, save_lan_discovery, save_network, save_overlay_show,
-    save_security, set_fixed_password, untrust,
+    save_alias, save_direct_physical_nic, save_lan_discovery, save_network,
+    save_network_route_mode, save_overlay_show, save_security, set_fixed_password, untrust,
 };
 use crate::controlled_host::{
     ControlledBridge, ControlledHostOptions, PromptAnswer, spawn_controlled_host_full,
@@ -143,7 +143,8 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
         s.device_id = device_id;
         s.device_code = auth_state.current_code();
         s.device_health = crate::service_ipc::collect_local_health();
-        s.allow_remote = true;
+        s.allow_remote = settings.allow_remote.unwrap_or(false);
+        s.needs_access_setup = settings.allow_remote.is_none();
         s.being_controlled = false;
         s.auth_summary = format_auth_summary(
             security.code,
@@ -155,8 +156,23 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
         s.registration_code = settings.registration_code.clone();
         s.lan_discovery = settings.lan_discovery;
         s.direct_physical_nic = settings.direct_physical_nic;
+        s.network_route_mode =
+            yq_core::settings::normalize_network_route_mode(&settings.network_route_mode)
+                .to_owned();
         s.machine_alias = settings.device_alias.clone();
         s.overlay_show = settings.overlay_show;
+        s.theme_mode = settings.theme_mode.clone();
+        s.default_color_mode = if settings.default_color_mode.eq_ignore_ascii_case("yuv444") {
+            "yuv444".to_owned()
+        } else {
+            "yuv420".to_owned()
+        };
+        s.default_target_fps = match settings.default_target_fps {
+            120 => 120,
+            144 => 144,
+            _ => 60,
+        };
+        s.default_gamepad_auto_enable = settings.default_gamepad_auto_enable;
         s.security = SecuritySnapshot {
             auth_code: security.code,
             auth_prompt: security.prompt,
@@ -205,7 +221,7 @@ pub fn init(data_dir_opt: Option<&str>) -> Result<(), String> {
         Arc::clone(&state),
         Arc::clone(&controlling_short_id),
         ControlledHostOptions {
-            initial_allow_remote: !initial_delegated,
+            initial_allow_remote: !initial_delegated && settings.allow_remote == Some(true),
             spawn_overlay: true,
             service_delegated_rx: delegated_rx,
             is_service_agent: false,
@@ -387,9 +403,25 @@ enum Command {
     SetDirectPhysicalNic {
         enabled: bool,
     },
+    #[serde(alias = "setNetworkRouteMode")]
+    SetNetworkRouteMode {
+        mode: String,
+    },
+    #[serde(alias = "triggerGnbHotUpgrade")]
+    TriggerGnbHotUpgrade,
     RefreshLan,
     SetOverlayShow {
         show: bool,
+    },
+    SaveUiPreferences {
+        #[serde(rename = "themeMode", default)]
+        theme_mode: Option<String>,
+        #[serde(rename = "defaultColorMode", default)]
+        default_color_mode: Option<String>,
+        #[serde(rename = "defaultTargetFps", default)]
+        default_target_fps: Option<u16>,
+        #[serde(rename = "defaultGamepadAutoEnable", default)]
+        default_gamepad_auto_enable: Option<bool>,
     },
     #[serde(alias = "saveSecurity")]
     SaveSecurity {
@@ -814,10 +846,15 @@ pub fn dispatch_json(cmd_str: &str) -> String {
             if !next {
                 rt.share.revoke_if_active();
             }
-            rt.service.set_user_allow_remote(next);
-            DispatchResponse::ok().to_json()
+            match rt.service.set_user_allow_remote(next) {
+                Ok(()) => DispatchResponse::ok().to_json(),
+                Err(message) => DispatchResponse::err(message).to_json(),
+            }
         }
         Command::NewTicket => {
+            if rt.service.is_delegated() {
+                return DispatchResponse::err("系统服务接管期间无法刷新直连票据").to_json();
+            }
             rt.controlled.request_new_ticket();
             DispatchResponse::ok().to_json()
         }
@@ -938,6 +975,37 @@ pub fn dispatch_json(cmd_str: &str) -> String {
                 }
             }
         }
+        Command::SetNetworkRouteMode { mode } => {
+            match save_network_route_mode(&rt.data_dir, &mode) {
+                Ok(normalized) => {
+                    rt.state.update(|s| {
+                        s.network_route_mode = normalized.clone();
+                    });
+                    rt.lan_cache
+                        .sync_to_state(&rt.data_dir, &rt.state, &rt.controlling_short_id);
+                    rt.lan_cache.trigger_refresh();
+                    relay_resolver::invalidate_relay_cache();
+                    rt.controlled.reload_presence();
+                    let msg = match normalized.as_str() {
+                        "standard" => {
+                            "已切换为「标准直连+中继」模式：严格跳过 GNB 探测，直走 QUIC/中继"
+                        }
+                        "gnb_first" => {
+                            "已切换为「GNB 专网优先」模式：优先 2.5s 零中继直拨并启用中继→GNB 热切"
+                        }
+                        _ => {
+                            "已切换为「自动推荐」模式：未开 GNB 零开销直连，开启 GNB 后自动优先直拨"
+                        }
+                    };
+                    DispatchResponse::ok_msg(msg).to_json()
+                }
+                Err(err) => DispatchResponse::err(format!("保存连接路由策略失败：{err}")).to_json(),
+            }
+        }
+        Command::TriggerGnbHotUpgrade => match rt.controller.trigger_gnb_hot_upgrade() {
+            Ok(()) => DispatchResponse::ok_msg("正在检查 OpenGNB 直连路径…").to_json(),
+            Err(err) => DispatchResponse::err(err).to_json(),
+        },
         Command::RefreshLan => {
             if rt.state.lock().lan_discovery {
                 rt.state.update(|s| s.lan_scanning = true);
@@ -961,6 +1029,62 @@ pub fn dispatch_json(cmd_str: &str) -> String {
                     DispatchResponse::ok().to_json()
                 }
                 Err(err) => DispatchResponse::err(format!("保存提示条设置失败：{err}")).to_json(),
+            }
+        }
+        Command::SaveUiPreferences {
+            theme_mode,
+            default_color_mode,
+            default_target_fps,
+            default_gamepad_auto_enable,
+        } => {
+            let _rmw = crate::auth_store::lock_settings_rmw();
+            let res = yq_core::settings::SettingsStore::open(&rt.data_dir).and_then(|store| {
+                let mut f = store.load()?;
+                if let Some(ref tm) = theme_mode {
+                    let norm = match tm.trim().to_ascii_lowercase().as_str() {
+                        "light" => "light",
+                        "system" => "system",
+                        _ => "dark",
+                    };
+                    f.theme_mode = norm.to_owned();
+                }
+                if let Some(ref cm) = default_color_mode {
+                    f.default_color_mode = if cm.trim().eq_ignore_ascii_case("yuv444") {
+                        "yuv444".to_owned()
+                    } else {
+                        "yuv420".to_owned()
+                    };
+                }
+                if let Some(fps) = default_target_fps
+                    && matches!(fps, 60 | 120 | 144)
+                {
+                    f.default_target_fps = fps;
+                }
+                if let Some(gp) = default_gamepad_auto_enable {
+                    f.default_gamepad_auto_enable = gp;
+                }
+                store.save(&f)?;
+                Ok(f)
+            });
+            match res {
+                Ok(f) => {
+                    rt.state.update(|s| {
+                        s.theme_mode = f.theme_mode.clone();
+                        s.default_color_mode = if f.default_color_mode == "yuv444" {
+                            "yuv444".to_owned()
+                        } else {
+                            "yuv420".to_owned()
+                        };
+                        s.default_target_fps = match f.default_target_fps {
+                            120 => 120,
+                            144 => 144,
+                            _ => 60,
+                        };
+                        s.default_gamepad_auto_enable = f.default_gamepad_auto_enable;
+                    });
+                    DispatchResponse::ok().to_json()
+                }
+                Err(err) => DispatchResponse::err(format!("保存偏好设置失败：{err}")).to_json(),
             }
         }
         Command::SaveSecurity {
@@ -1650,6 +1774,22 @@ mod tests {
             Ok(Command::SetDirectPhysicalNic { enabled: false })
         ));
         assert!(matches!(
+            parse_command_json(r#"{"op":"set_network_route_mode","mode":"gnb_first"}"#),
+            Ok(Command::SetNetworkRouteMode { mode }) if mode == "gnb_first"
+        ));
+        assert!(matches!(
+            parse_command_json(r#"{"op":"setNetworkRouteMode","mode":"standard"}"#),
+            Ok(Command::SetNetworkRouteMode { mode }) if mode == "standard"
+        ));
+        assert!(matches!(
+            parse_command_json(r#"{"op":"trigger_gnb_hot_upgrade"}"#),
+            Ok(Command::TriggerGnbHotUpgrade)
+        ));
+        assert!(matches!(
+            parse_command_json(r#"{"op":"triggerGnbHotUpgrade"}"#),
+            Ok(Command::TriggerGnbHotUpgrade)
+        ));
+        assert!(matches!(
             parse_command_json(r#"{"op":"ai_skill_install"}"#),
             Ok(Command::AiSkillInstall)
         ));
@@ -1723,6 +1863,7 @@ mod tests {
             tags: Vec::new(),
             health_summary: String::new(),
             gnb_ip: "10.199.0.2".to_owned(),
+            gnb_direct: true,
         });
         snap.lan_devices.push(crate::state::LanDeviceSnapshot {
             id: "lan:abc".to_owned(),
@@ -1735,6 +1876,7 @@ mod tests {
             account_bound: true,
             last_seen_unix_ms: 1000,
             gnb_ip: "10.199.0.2".to_owned(),
+            gnb_direct: true,
         });
 
         let json_val = serde_json::to_value(&snap).expect("serialize AppStateSnapshot");

@@ -1350,6 +1350,7 @@ fn ensure_service_user_file_engine(
         events_tx,
     )
     .map_err(|_| "被控端文件引擎拒绝启动：缺少控制权限".to_owned())?;
+    engine.set_io_guard(svc_ctx.make_io_impersonation_guard());
 
     let stage_for_events = stage_coord.clone();
     tokio::spawn(async move {
@@ -1431,6 +1432,20 @@ async fn run_service_gated_file_loop(
                         }
                         ControlMessage::FilePull { path, .. } => {
                             svc_ctx.check_user_profile_boundary(path, &profile_dir, true)
+                        }
+                        ControlMessage::FileOffer { name, .. }
+                        | ControlMessage::FileUltraOffer { name, .. }
+                        | ControlMessage::FileTreeOffer { root_name: name, .. } => {
+                            svc_ctx
+                                .ensure_user_receive_dir_safe(&profile_dir)
+                                .and_then(|recv_dir| {
+                                    let dest = recv_dir.join(name);
+                                    svc_ctx.check_user_profile_boundary(
+                                        &dest.to_string_lossy(),
+                                        &profile_dir,
+                                        false,
+                                    )
+                                })
                         }
                         _ => Ok(()),
                     };

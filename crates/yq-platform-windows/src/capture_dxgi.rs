@@ -60,9 +60,9 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::E_ACCESSDENIED;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_TEXTURE2D_DESC, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_TEXTURE2D_DESC, ID3D11DeviceContext, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM};
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
     IDXGIAdapter, IDXGIDevice, IDXGIOutput, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
@@ -71,12 +71,13 @@ use windows::core::Interface;
 
 use tracing::{info, warn};
 
-use yq_core::clock::monotonic_ns_at;
+use yq_core::clock::{monotonic_ns, monotonic_ns_at};
 use yq_core::platform::{Capture, CapturedFrame, PlatformError};
 use yq_core::protocol::DisplayInfo;
 
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, map_gpu_error};
 use crate::gpu_wait::GpuSync;
+use crate::hdr_tonemap::{HdrTonemapper, is_supported_capture_format, query_monitor_inv_white};
 use crate::texture::WinTexture;
 use crate::texture_pool::{PooledTexture, TexturePool};
 
@@ -115,11 +116,19 @@ fn acquire_poll_interval(since_last_frame: Option<Duration>) -> Duration {
     }
 }
 
-/// Pure decision for the re-create path: an attempt is due when no retry
-/// time is pending (nothing failed yet), or the backoff since the last
-/// failure has elapsed.
-pub(crate) fn retry_due(retry_at: Option<Instant>, now: Instant) -> bool {
-    retry_at.is_none_or(|at| now >= at)
+/// Wait for a retry without spinning or delaying cancellation past this
+/// poll. The same deadline bounds any frame wait after a successful retry.
+pub(crate) fn wait_for_retry(retry_at: Option<Instant>, deadline: Instant) -> bool {
+    let Some(retry_at) = retry_at else {
+        return true;
+    };
+    let wait = retry_at
+        .min(deadline)
+        .saturating_duration_since(Instant::now());
+    if !wait.is_zero() {
+        std::thread::sleep(wait);
+    }
+    retry_at <= deadline
 }
 
 /// Calibration pair recorded once per capture session: the session's
@@ -137,8 +146,10 @@ fn qpc_origin_pair() -> Result<QpcOrigin, PlatformError> {
     let mut freq = 0i64;
     let mut qpc = 0i64;
     unsafe {
-        QueryPerformanceFrequency(&mut freq).map_err(|e| other("QueryPerformanceFrequency", e))?;
-        QueryPerformanceCounter(&mut qpc).map_err(|e| other("QueryPerformanceCounter", e))?;
+        QueryPerformanceFrequency(&mut freq)
+            .map_err(|e| map_gpu_error("QueryPerformanceFrequency", e))?;
+        QueryPerformanceCounter(&mut qpc)
+            .map_err(|e| map_gpu_error("QueryPerformanceCounter", e))?;
     }
     let origin_100ns = (qpc as i128) * 10_000_000 / freq as i128;
     Ok((Instant::now(), origin_100ns))
@@ -154,6 +165,13 @@ fn instant_from_qpc_100ns(origin: QpcOrigin, stamp_100ns: i128) -> Instant {
     origin.0 + Duration::from_nanos(delta_ns)
 }
 
+/// Pure decision: skip pointer-only (`LastPresentTime == 0`) desktop updates
+/// once an initial desktop frame has already been delivered; allow the very
+/// first frame through so static/unattended desktops render immediately.
+fn should_skip_zero_present(last_present_100ns: i64, delivered_initial_frame: bool) -> bool {
+    last_present_100ns == 0 && delivered_initial_frame
+}
+
 /// One live duplication session: everything `DuplicateOutput` created that
 /// dies with it - on `DXGI_ERROR_ACCESS_LOST` (lock screen, secure desktop,
 /// display mode change, DWM restart) or on the mid-run size mismatch. Held
@@ -167,6 +185,18 @@ struct DxgiSession {
     /// The duplication's size at creation time; also what `display()`
     /// reports while this session is live.
     size: (u32, u32),
+    /// Expected DXGI format delivered by `AcquireNextFrame` (either direct
+    /// `B8G8R8A8_UNORM` or HDR/ACM/10-bit converted on GPU via `tonemapper`).
+    source_format: DXGI_FORMAT,
+    /// Present whenever `source_format != DXGI_FORMAT_B8G8R8A8_UNORM`.
+    tonemapper: Option<HdrTonemapper>,
+    /// SDR white divisor (`1.0` for ACM/SDR, `< 1.0` when Windows HDR is on).
+    inv_white: f32,
+    /// `true` when `source_format == R10G10B10A2_UNORM` and output color space
+    /// is HDR10 PQ ST.2084 / BT.2020.
+    is_hdr10: bool,
+    /// Whether this session has already delivered at least one desktop image.
+    delivered_initial_frame: bool,
     /// The QPC/`Instant` calibration pair that turns `LastPresentTime`
     /// stamps into `capture_ns` on the `monotonic_ns()` timeline.
     origin: QpcOrigin,
@@ -231,6 +261,31 @@ impl DxgiCapture {
         })
     }
 
+    /// Creates a `DxgiCapture` in deferred-recovery mode when the display is
+    /// temporarily unavailable at session start (monitor asleep, locked
+    /// desktop, or Winlogon transition). Keeps the remote session alive so
+    /// input/wake events can wake the display and capture resumes automatically.
+    pub fn new_pending(
+        gpu: &Gpu,
+        display_id: u8,
+        fallback_size: (u32, u32),
+    ) -> Result<Self, PlatformError> {
+        let sync = GpuSync::new(&gpu.device)?;
+        let safe_size = (fallback_size.0.max(2), fallback_size.1.max(2));
+        Ok(Self {
+            gpu: gpu.clone(),
+            context: gpu.context.clone(),
+            sync,
+            display_id,
+            size: safe_size,
+            session: None,
+            retry_at: Some(Instant::now() + CAPTURE_RETRY_BACKOFF),
+            last_update_at: None,
+            pointer_only_skips: 0,
+            dropped_pool_skips: 0,
+        })
+    }
+
     /// Frames skipped because every pool texture was still in flight (a
     /// slow consumer holds them); latest-wins, so the pipeline simply moves
     /// on to the next frame. Counts also the skips of torn-down sessions,
@@ -251,15 +306,9 @@ impl DxgiCapture {
         }
     }
 
-    /// Re-creates the duplication session if none is live and the backoff
-    /// has elapsed. `Ok` on success (session now live) and while the
-    /// backoff is still running; `Err(SessionUnavailable)` when a re-create
-    /// attempt failed (and backed off again).
-    fn recreate_if_due(&mut self) -> Result<(), PlatformError> {
+    /// Re-creates the duplication session once its retry delay has elapsed.
+    fn recreate(&mut self) -> Result<(), PlatformError> {
         debug_assert!(self.session.is_none());
-        if !retry_due(self.retry_at, Instant::now()) {
-            return Ok(());
-        }
         match open_session(&self.gpu, self.display_id) {
             Ok(session) => {
                 self.size = session.size;
@@ -272,6 +321,7 @@ impl DxgiCapture {
                 self.retry_at = None;
                 Ok(())
             }
+            Err(e @ PlatformError::DeviceLost(_)) => Err(e),
             Err(e) => {
                 self.retry_at = Some(Instant::now() + CAPTURE_RETRY_BACKOFF);
                 Err(PlatformError::SessionUnavailable(format!(
@@ -294,14 +344,15 @@ fn open_session(gpu: &Gpu, display_id: u8) -> Result<DxgiSession, PlatformError>
         let dxgi_device: IDXGIDevice = gpu
             .device
             .cast()
-            .map_err(|e| other("cast to IDXGIDevice", e))?;
+            .map_err(|e| map_gpu_error("cast to IDXGIDevice", e))?;
         let adapter = dxgi_device
             .GetAdapter()
-            .map_err(|e| other("GetAdapter", e))?;
+            .map_err(|e| map_gpu_error("GetAdapter", e))?;
         let output = attached_output(&adapter, display_id)?;
+        let out_desc = output.GetDesc().map_err(|e| map_gpu_error("GetDesc", e))?;
         let output1: IDXGIOutput1 = output
             .cast()
-            .map_err(|e| other("cast to IDXGIOutput1", e))?;
+            .map_err(|e| map_gpu_error("cast to IDXGIOutput1", e))?;
         let dup = output1.DuplicateOutput(&gpu.device).map_err(|e| {
             if is_session_unavailable(&e) {
                 session_unavailable(
@@ -310,26 +361,67 @@ fn open_session(gpu: &Gpu, display_id: u8) -> Result<DxgiSession, PlatformError>
                     e,
                 )
             } else {
-                other("DuplicateOutput", e)
+                map_gpu_error("DuplicateOutput", e)
             }
         })?;
 
         let dup_desc = dup.GetDesc();
-        if dup_desc.ModeDesc.Format
-            != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM
-        {
+        let source_format = dup_desc.ModeDesc.Format;
+        if !is_supported_capture_format(source_format) {
             return Err(PlatformError::Other(format!(
-                "desktop duplication delivers format {:?}, not BGRA; the owned copy assumes BGRA",
-                dup_desc.ModeDesc.Format
+                "desktop duplication delivers unsupported format {source_format:?}"
             )));
         }
         let (width, height) = (dup_desc.ModeDesc.Width, dup_desc.ModeDesc.Height);
-        let pool = TexturePool::new(gpu.device.clone(), (width, height));
+        let needs_tonemap = source_format != DXGI_FORMAT_B8G8R8A8_UNORM;
+        let is_hdr10 = source_format
+            == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R10G10B10A2_UNORM
+            && output
+                .cast::<windows::Win32::Graphics::Dxgi::IDXGIOutput6>()
+                .ok()
+                .and_then(|o6| o6.GetDesc1().ok())
+                .is_some_and(|d1| {
+                    d1.ColorSpace
+                        == windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                });
+        let (pool, tonemapper, inv_white) = if needs_tonemap {
+            let mapper = HdrTonemapper::new(&gpu.device)?;
+            let inv_w = query_monitor_inv_white(&out_desc.DeviceName);
+            info!(
+                display_id,
+                width,
+                height,
+                format = ?source_format,
+                inv_white = inv_w,
+                is_hdr10,
+                "DXGI 检测到 HDR/ACM/宽色域桌面格式，启用零拷贝 GPU 着色器实时转 BGRA8"
+            );
+            (
+                TexturePool::new_with_bind(
+                    gpu.device.clone(),
+                    (width, height),
+                    D3D11_BIND_RENDER_TARGET,
+                ),
+                Some(mapper),
+                inv_w,
+            )
+        } else {
+            (
+                TexturePool::new(gpu.device.clone(), (width, height)),
+                None,
+                1.0,
+            )
+        };
         let origin = qpc_origin_pair()?;
         Ok(DxgiSession {
             dup,
             pool,
             size: (width, height),
+            source_format,
+            tonemapper,
+            inv_white,
+            is_hdr10,
+            delivered_initial_frame: false,
             origin,
         })
     }
@@ -350,13 +442,15 @@ impl Capture for DxgiCapture {
     }
 
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>, PlatformError> {
+        let deadline = Instant::now() + timeout.min(ACQUIRE_MAX_TIMEOUT);
         // Dead session (previous ACCESS_LOST / size mismatch): wait out the
         // backoff, then re-run the `new` setup - see the module header.
         if self.session.is_none() {
-            self.recreate_if_due()?;
+            if !wait_for_retry(self.retry_at, deadline) {
+                return Ok(None);
+            }
+            self.recreate()?;
         }
-        // Backoff still running: no frame this poll; the pipeline logs and
-        // keeps polling, and frames flow again once the display is back.
         let Some(session) = self.session.as_mut() else {
             return Ok(None);
         };
@@ -364,7 +458,7 @@ impl Capture for DxgiCapture {
             &self.context,
             &self.sync,
             self.display_id,
-            timeout,
+            deadline,
             &mut self.last_update_at,
             &mut self.pointer_only_skips,
         ) {
@@ -407,7 +501,7 @@ enum BuildFailure {
 }
 
 impl DxgiSession {
-    /// Waits up to `timeout` for the next frame of this duplication
+    /// Waits until `deadline` for the next frame of this duplication
     /// session. `context` performs the per-frame copy; `display_id` stamps
     /// the returned frame; `last_update_at` is the capture's record of the
     /// duplication's last delivery (it selects the poll interval and is
@@ -418,7 +512,7 @@ impl DxgiSession {
         context: &ID3D11DeviceContext,
         sync: &GpuSync,
         display_id: u8,
-        timeout: Duration,
+        deadline: Instant,
         last_update_at: &mut Option<Instant>,
         pointer_only_skips: &mut u64,
     ) -> AcquireOutcome {
@@ -427,7 +521,6 @@ impl DxgiSession {
         // waiting is a sleep outside the call, until the caller's timeout.
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
-        let deadline = Instant::now() + timeout.min(ACQUIRE_MAX_TIMEOUT);
         unsafe {
             loop {
                 match self.dup.AcquireNextFrame(0, &mut info, &mut resource) {
@@ -446,17 +539,21 @@ impl DxgiSession {
                              display mode change, or DWM restart): {e}"
                         ));
                     }
-                    Err(e) => return AcquireOutcome::Frame(Err(other("AcquireNextFrame", e))),
+                    Err(e) => {
+                        return AcquireOutcome::Frame(Err(map_gpu_error("AcquireNextFrame", e)));
+                    }
                 }
             }
             *last_update_at = Some(Instant::now());
-            // Pointer-only / metadata-only update: no new desktop image.
-            // Release it and report no frame, keeping every returned frame
-            // compositor-stamped (see the module header).
-            if info.LastPresentTime == 0 {
+            // Pointer-only / metadata-only update: no new desktop image once an
+            // initial frame has been sent. On a static/unattended desktop, the
+            // very first AcquireNextFrame arrives with `LastPresentTime == 0`
+            // carrying the full desktop surface — accept that initial frame so
+            // remote viewers never stall on a black screen.
+            if should_skip_zero_present(info.LastPresentTime, self.delivered_initial_frame) {
                 *pointer_only_skips += 1;
                 if let Err(e) = self.dup.ReleaseFrame() {
-                    return AcquireOutcome::Frame(Err(other("ReleaseFrame", e)));
+                    return AcquireOutcome::Frame(Err(map_gpu_error("ReleaseFrame", e)));
                 }
                 return AcquireOutcome::Frame(Ok(None));
             }
@@ -470,7 +567,7 @@ impl DxgiSession {
             Ok(None) => {
                 unsafe {
                     if let Err(e) = self.dup.ReleaseFrame() {
-                        return AcquireOutcome::Frame(Err(other("ReleaseFrame", e)));
+                        return AcquireOutcome::Frame(Err(map_gpu_error("ReleaseFrame", e)));
                     }
                 }
                 return AcquireOutcome::Frame(Ok(None));
@@ -495,12 +592,13 @@ impl DxgiSession {
         );
         match built {
             Ok(frame) => {
+                self.delivered_initial_frame = true;
                 // The copy is complete and owned by the pool texture, so
                 // the duplicated image can go: hand the frame back to DXGI
                 // as soon as the texture has been handed out safely.
                 unsafe {
                     if let Err(e) = self.dup.ReleaseFrame() {
-                        return AcquireOutcome::Frame(Err(other("ReleaseFrame", e)));
+                        return AcquireOutcome::Frame(Err(map_gpu_error("ReleaseFrame", e)));
                     }
                 }
                 AcquireOutcome::Frame(Ok(Some(frame)))
@@ -530,7 +628,7 @@ impl DxgiSession {
     /// the mode or rotation changed mid-run: the caller tears this session
     /// down and re-creates it after the backoff.
     fn build_frame(
-        &self,
+        &mut self,
         context: &ID3D11DeviceContext,
         sync: &GpuSync,
         display_id: u8,
@@ -541,30 +639,51 @@ impl DxgiSession {
         let tex: ID3D11Texture2D = resource
             .ok_or_else(|| BuildFailure::Other(null("AcquireNextFrame returned no resource")))?
             .cast()
-            .map_err(|e| BuildFailure::Other(other("cast to ID3D11Texture2D", e)))?;
+            .map_err(|e| BuildFailure::Other(map_gpu_error("cast to ID3D11Texture2D", e)))?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { tex.GetDesc(&mut desc) };
         let mut dst_desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { pooled.texture().GetDesc(&mut dst_desc) };
-        // CopyResource needs identical extents and format; a mismatch means
-        // the desktop rotated or changed mode mid-run - the duplication is
-        // stale and a fresh one will pick up the new mode.
+        // CopyResource / tonemap shader expects identical dimensions and the
+        // session's negotiated source format; a mismatch means the desktop
+        // rotated, changed mode, or toggled HDR mid-run - recreate cleanly.
         if !image_fits_pool(
             (desc.Width, desc.Height, desc.Format),
-            (dst_desc.Width, dst_desc.Height, dst_desc.Format),
+            (dst_desc.Width, dst_desc.Height, self.source_format),
         ) {
             return Err(BuildFailure::SizeMismatch(PlatformError::Other(format!(
-                "desktop image {}x{} does not fit the pooled copy {}x{}; display mode or \
-                 rotation changed mid-run",
-                desc.Width, desc.Height, dst_desc.Width, dst_desc.Height
+                "desktop image {}x{} ({:?}) does not match session {}x{} ({:?}); display mode \
+                 or HDR state changed mid-run",
+                desc.Width,
+                desc.Height,
+                desc.Format,
+                dst_desc.Width,
+                dst_desc.Height,
+                self.source_format
             ))));
         }
-        unsafe {
-            context.CopyResource(pooled.texture(), &tex);
+        if let Some(mapper) = self.tonemapper.as_mut() {
+            mapper
+                .convert_to_bgra(
+                    context,
+                    &tex,
+                    pooled.texture(),
+                    self.inv_white,
+                    self.is_hdr10,
+                )
+                .map_err(BuildFailure::Other)?;
+        } else {
+            unsafe {
+                context.CopyResource(pooled.texture(), &tex);
+            }
         }
         sync.flush_and_wait(context).map_err(BuildFailure::Other)?;
 
-        let capture_ns = capture_ns_from_stamp(&self.origin, last_present_100ns);
+        let capture_ns = if last_present_100ns == 0 {
+            monotonic_ns()
+        } else {
+            capture_ns_from_stamp(&self.origin, last_present_100ns)
+        };
         Ok(CapturedFrame {
             texture: WinTexture::with_keepalive(pooled.texture().clone(), pooled)
                 .as_video_texture(),
@@ -598,10 +717,6 @@ fn null(what: &'static str) -> PlatformError {
     PlatformError::Other(format!("{what} (E_FAIL)"))
 }
 
-fn other(context: &str, e: windows::core::Error) -> PlatformError {
-    PlatformError::Other(format!("{context}: {e}"))
-}
-
 /// The `display_id`th desktop-attached output (0-based) of `adapter`, in
 /// the adapter's `EnumOutputs` order. Outputs not attached to the desktop
 /// are skipped, matching the WGC side's "attached monitors only" view.
@@ -620,10 +735,10 @@ fn attached_output(adapter: &IDXGIAdapter, display_id: u8) -> Result<IDXGIOutput
                     "no desktop-attached output #{display_id} on the render adapter (E_FAIL)"
                 )));
             }
-            Err(e) => return Err(other("EnumOutputs", e)),
+            Err(e) => return Err(map_gpu_error("EnumOutputs", e)),
         };
         index += 1;
-        let desc = unsafe { output.GetDesc() }.map_err(|e| other("GetDesc", e))?;
+        let desc = unsafe { output.GetDesc() }.map_err(|e| map_gpu_error("GetDesc", e))?;
         if !desc.AttachedToDesktop.as_bool() {
             continue;
         }
@@ -650,7 +765,18 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{ACQUIRE_IDLE_AFTER, ACQUIRE_POLL_ACTIVE, ACQUIRE_POLL_IDLE};
-    use super::{CAPTURE_RETRY_BACKOFF, acquire_poll_interval, image_fits_pool, retry_due};
+    use super::{
+        CAPTURE_RETRY_BACKOFF, acquire_poll_interval, image_fits_pool, should_skip_zero_present,
+        wait_for_retry,
+    };
+
+    #[test]
+    fn zero_present_time_delivers_first_static_frame_and_skips_later_pointer_updates() {
+        assert!(!should_skip_zero_present(0, false));
+        assert!(should_skip_zero_present(0, true));
+        assert!(!should_skip_zero_present(12345, false));
+        assert!(!should_skip_zero_present(12345, true));
+    }
 
     /// The acquire loop polls fast while frames keep coming and only slows
     /// down once the desktop has been still for the idle period; a frame
@@ -682,23 +808,36 @@ mod tests {
         );
     }
 
-    /// The re-creation backoff decision (pure logic; the COM re-creation
-    /// itself needs a real `ACCESS_LOST` on an unlocked desktop and that
-    /// run is owed by the controller).
     #[test]
     fn retry_decision_follows_the_backoff() {
         let now = Instant::now();
         // Nothing failed yet: an attempt is due immediately.
-        assert!(retry_due(None, now));
+        assert!(wait_for_retry(None, now));
         // A failure just scheduled a retry: inside the backoff, not due.
-        assert!(!retry_due(Some(now + CAPTURE_RETRY_BACKOFF), now));
+        assert!(!wait_for_retry(Some(now + CAPTURE_RETRY_BACKOFF), now));
         // Exactly at the retry time: due again.
-        assert!(retry_due(Some(now), now));
+        assert!(wait_for_retry(Some(now), now));
         // Backoff elapsed: due again.
         let earlier = now
             .checked_sub(Duration::from_secs(1))
             .expect("Instant supports stepping back one second on this platform");
-        assert!(retry_due(Some(earlier), now));
+        assert!(wait_for_retry(Some(earlier), now));
+    }
+
+    #[test]
+    fn pending_capture_blocks_until_the_poll_or_retry_deadline() {
+        // Until the retry is due each poll must actually wait, leaving
+        // the sender a chance to observe cancellation between polls.
+        let start = Instant::now();
+        let poll = Duration::from_millis(3);
+        let retry = start + poll * 3;
+        for n in 1..3 {
+            let deadline = start + poll * n;
+            assert!(!wait_for_retry(Some(retry), deadline));
+            assert!(Instant::now() >= deadline);
+        }
+        assert!(wait_for_retry(Some(retry), start + poll * 4));
+        assert!(Instant::now() >= retry);
     }
 
     /// 尺寸不匹配检查的回归防护：只改高度的显示模式变化必须被识别

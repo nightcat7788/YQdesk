@@ -247,15 +247,18 @@ impl PortForwardCoordinator {
             enabled: true,
         };
 
-        let store = SettingsStore::open(&self.data_dir)
-            .map_err(|e| format!("打开端口映射配置失败：{e}"))?;
-        let mut file = store
-            .load()
-            .map_err(|e| format!("读取端口映射配置失败：{e}"))?;
-        file.port_forwards.push(saved_rule.clone());
-        store
-            .save(&file)
-            .map_err(|e| format!("保存端口映射配置失败：{e}"))?;
+        {
+            let _rmw = crate::auth_store::lock_settings_rmw();
+            let store = SettingsStore::open(&self.data_dir)
+                .map_err(|e| format!("打开端口映射配置失败：{e}"))?;
+            let mut file = store
+                .load()
+                .map_err(|e| format!("读取端口映射配置失败：{e}"))?;
+            file.port_forwards.push(saved_rule.clone());
+            store
+                .save(&file)
+                .map_err(|e| format!("保存端口映射配置失败：{e}"))?;
+        }
 
         let snap = saved_to_snapshot(&saved_rule);
         self.state.update(|s| s.port_forwards.push(snap));
@@ -293,15 +296,18 @@ impl PortForwardCoordinator {
             });
         }
 
-        let store = SettingsStore::open(&self.data_dir)
-            .map_err(|e| format!("打开端口映射配置失败：{e}"))?;
-        let mut file = store
-            .load()
-            .map_err(|e| format!("读取端口映射配置失败：{e}"))?;
-        file.port_forwards.retain(|r| r.id != id);
-        store
-            .save(&file)
-            .map_err(|e| format!("保存端口映射配置失败：{e}"))?;
+        {
+            let _rmw = crate::auth_store::lock_settings_rmw();
+            let store = SettingsStore::open(&self.data_dir)
+                .map_err(|e| format!("打开端口映射配置失败：{e}"))?;
+            let mut file = store
+                .load()
+                .map_err(|e| format!("读取端口映射配置失败：{e}"))?;
+            file.port_forwards.retain(|r| r.id != id);
+            store
+                .save(&file)
+                .map_err(|e| format!("保存端口映射配置失败：{e}"))?;
+        }
 
         self.state
             .update(|s| s.port_forwards.retain(|r| r.id != id));
@@ -322,25 +328,29 @@ impl PortForwardCoordinator {
             }
         }
 
-        let store = SettingsStore::open(&self.data_dir)
-            .map_err(|e| format!("打开端口映射配置失败：{e}"))?;
-        let mut file = store
-            .load()
-            .map_err(|e| format!("读取端口映射配置失败：{e}"))?;
-        let mut target_rule: Option<SavedPortForwardRule> = None;
-        for rule in &mut file.port_forwards {
-            if rule.id == id {
-                rule.enabled = enabled;
-                target_rule = Some(rule.clone());
-                break;
+        let updated = {
+            let _rmw = crate::auth_store::lock_settings_rmw();
+            let store = SettingsStore::open(&self.data_dir)
+                .map_err(|e| format!("打开端口映射配置失败：{e}"))?;
+            let mut file = store
+                .load()
+                .map_err(|e| format!("读取端口映射配置失败：{e}"))?;
+            let mut target_rule: Option<SavedPortForwardRule> = None;
+            for rule in &mut file.port_forwards {
+                if rule.id == id {
+                    rule.enabled = enabled;
+                    target_rule = Some(rule.clone());
+                    break;
+                }
             }
-        }
-        let Some(updated) = target_rule else {
-            return Err("未找到指定的端口映射规则".to_owned());
+            let Some(updated) = target_rule else {
+                return Err("未找到指定的端口映射规则".to_owned());
+            };
+            store
+                .save(&file)
+                .map_err(|e| format!("保存端口映射配置失败：{e}"))?;
+            updated
         };
-        store
-            .save(&file)
-            .map_err(|e| format!("保存端口映射配置失败：{e}"))?;
 
         if !enabled {
             let removed_handle = {

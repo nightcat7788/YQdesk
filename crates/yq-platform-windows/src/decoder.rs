@@ -238,13 +238,40 @@ impl MfDecoder {
     pub fn new(gpu: &Gpu, codec: Codec, width: u16, height: u16) -> Result<Self, PlatformError> {
         init_mf();
         let matches = decoder_candidates(gpu, codec)?;
-        let Some(activate) = matches.into_iter().next() else {
+        if matches.is_empty() {
             return Err(PlatformError::Unsupported(format!(
                 "no {codec:?} decoder MFT found for the render GPU (adapter \
                  hardware list and inbox/Store decoder list are both empty)"
             )));
-        };
+        }
         let (w, h) = (u32::from(width), u32::from(height));
+        let mut last_err = None;
+        for (idx, activate) in matches.into_iter().enumerate() {
+            match Self::init_candidate(gpu, &activate, codec, w, h) {
+                Ok(dec) => return Ok(dec),
+                Err(err) => {
+                    tracing::debug!(
+                        ?codec,
+                        candidate_idx = idx,
+                        error = %err,
+                        "decoder MFT candidate failed; trying next fallback"
+                    );
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            PlatformError::Unsupported(format!("all {codec:?} decoder MFT candidates failed"))
+        }))
+    }
+
+    fn init_candidate(
+        gpu: &Gpu,
+        activate: &IMFActivate,
+        codec: Codec,
+        w: u32,
+        h: u32,
+    ) -> Result<Self, PlatformError> {
         unsafe {
             let transform: IMFTransform = activate
                 .ActivateObject()
@@ -253,10 +280,10 @@ impl MfDecoder {
                 .GetAttributes()
                 .map_err(|e| map_mf_err("GetAttributes", e))?;
             let async_mft = attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0;
-            // D3D11-awareness is advertised by the MFT, set here defensively.
-            attrs
-                .SetUINT32(&MF_SA_D3D11_AWARE, 1)
-                .map_err(|e| map_mf_err("set MF_SA_D3D11_AWARE", e))?;
+            // `MF_SA_D3D11_AWARE` is read-only on AMD AMF MFTs; keep best-effort.
+            if let Err(err) = attrs.SetUINT32(&MF_SA_D3D11_AWARE, 1) {
+                tracing::debug!("decoder MFT MF_SA_D3D11_AWARE is read-only ({err}); continuing");
+            }
             if async_mft {
                 // Async MFTs stay locked until the caller sets the unlock flag.
                 attrs
@@ -710,6 +737,8 @@ impl MfDecoder {
                 let mut buffers = [MFT_OUTPUT_DATA_BUFFER::default()];
                 let mut status = 0u32;
                 let res = self.transform.ProcessOutput(0, &mut buffers, &mut status);
+                // Always release any COM event collection returned by ProcessOutput.
+                let _ = ManuallyDrop::take(&mut buffers[0].pEvents);
                 match res {
                     Ok(()) => break buffers,
                     Err(err) => {
@@ -721,11 +750,13 @@ impl MfDecoder {
                         if err.code() == MF_E_TRANSFORM_STREAM_CHANGE && retries < 4 {
                             retries += 1;
                             self.renegotiate_output_type()?;
-                            self.pump_events()?;
-                            if !self.have_output {
-                                return Ok(None);
+                            if self.events.is_some() {
+                                self.pump_events()?;
+                                if !self.have_output {
+                                    return Ok(None);
+                                }
+                                self.have_output = false;
                             }
-                            self.have_output = false;
                             continue;
                         }
                         return Err(map_mf_err("ProcessOutput", err));
@@ -788,8 +819,9 @@ impl MfDecoder {
                 }];
                 let mut status = 0u32;
                 let outcome = self.transform.ProcessOutput(0, &mut buffers, &mut status);
-                // The sample sits in a ManuallyDrop slot; release our
-                // reference whether the call succeeded or not.
+                // The sample and optional event collection sit in ManuallyDrop
+                // slots; release our references whether the call succeeded or not.
+                let _ = ManuallyDrop::take(&mut buffers[0].pEvents);
                 let ours = ManuallyDrop::take(&mut buffers[0].pSample);
                 drop(ours);
                 (outcome, buffers[0].dwStatus)

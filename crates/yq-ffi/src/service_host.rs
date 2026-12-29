@@ -58,6 +58,8 @@ fn default_true() -> bool {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceGnbStatus {
+    #[serde(default)]
+    pub configuration_id: u64,
     pub binary_found: bool,
     pub wintun_found: bool,
     pub running: bool,
@@ -234,7 +236,12 @@ pub fn owner_code_path(root: &Path) -> PathBuf {
 /// Returns `true` when the heartbeat file reports `running == true` and its
 /// timestamp is within [`STATUS_FRESHNESS_MS`] of `now_unix_ms`.
 pub fn is_status_fresh(status: &ServiceStatusFile, now_unix_ms: u64) -> bool {
-    status.running && now_unix_ms.saturating_sub(status.updated_unix_ms) <= STATUS_FRESHNESS_MS
+    // A clock rollback must not delegate to a snapshot from a previous boot.
+    status.running
+        && status.updated_unix_ms != 0
+        && now_unix_ms
+            .checked_sub(status.updated_unix_ms)
+            .is_some_and(|age| age <= STATUS_FRESHNESS_MS)
 }
 
 /// Writes `bytes` in-place when `path` already exists so explicit Windows file
@@ -583,6 +590,13 @@ fn run_elevated_service_command(binary: &Path, args: &str) -> Result<u32, String
     result
 }
 
+// The service's latest heartbeat describes that service, not a new permission
+// for the GUI when it resumes. Serialize transitions with explicit user edits.
+struct GuiAccess {
+    choice: Option<bool>,
+    pending_service_change: Option<(bool, std::time::Instant)>,
+}
+
 /// Coordinates GUI controlled-host delegation, 1-second SCM/status watching,
 /// and UAC-elevated service lifecycle actions.
 pub struct ServiceCoordinator {
@@ -593,8 +607,7 @@ pub struct ServiceCoordinator {
     auth_state: Arc<FfiAuthState>,
     delegated_tx: watch::Sender<bool>,
     delegated_flag: AtomicBool,
-    user_allow_remote: AtomicBool,
-    pending_allow_override: Mutex<Option<(bool, std::time::Instant)>>,
+    access: Mutex<GuiAccess>,
     busy: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -612,6 +625,10 @@ impl ServiceCoordinator {
         initial_delegated: bool,
     ) -> Arc<Self> {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let choice = {
+            let s = state.lock();
+            (!s.needs_access_setup).then_some(s.allow_remote)
+        };
         let coord = Arc::new(Self {
             data_dir,
             status_root,
@@ -620,12 +637,18 @@ impl ServiceCoordinator {
             auth_state,
             delegated_tx,
             delegated_flag: AtomicBool::new(initial_delegated),
-            user_allow_remote: AtomicBool::new(true),
-            pending_allow_override: Mutex::new(None),
+            access: Mutex::new(GuiAccess {
+                choice,
+                pending_service_change: None,
+            }),
             busy: AtomicBool::new(false),
             shutdown_tx,
         });
 
+        if initial_delegated {
+            // Show the owner's actual access status from the first FFI snapshot.
+            coord.refresh_once();
+        }
         let watcher_coord = Arc::clone(&coord);
         rt_handle.spawn(async move {
             let mut ticker = tokio::time::interval(WATCHER_POLL_INTERVAL);
@@ -654,19 +677,56 @@ impl ServiceCoordinator {
     /// Records the user's preferred GUI `allow_remote` toggle without clobbering
     /// service delegation when `YQdeskService` is active, and relays the update
     /// via `owner_control.json` when delegated.
-    pub fn set_user_allow_remote(&self, enabled: bool) {
-        self.user_allow_remote.store(enabled, Ordering::Release);
-        self.state.update(|s| s.allow_remote = enabled);
-        if self.is_delegated() {
-            *self
-                .pending_allow_override
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some((enabled, std::time::Instant::now()));
-            let _ = crate::service_ipc::record_owner_allow_remote(&self.status_root, enabled);
-        } else {
-            self.controlled.set_allow_remote(enabled);
+    pub fn set_user_allow_remote(&self, enabled: bool) -> Result<(), &'static str> {
+        let mut access = self
+            .access
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let delegated = self.is_delegated();
+        let previous = access.choice;
+        // Never grant inbound access if the preference could not be persisted.
+        // Revocations still take effect for this session on a failed write.
+        let saved = crate::auth_store::save_allow_remote(&self.data_dir, Some(enabled)).is_ok();
+        if !saved && enabled {
+            return Err("无法保存远程访问设置，未开启远程协助。请检查设置文件和写入权限");
         }
+        if delegated {
+            if crate::service_ipc::record_owner_allow_remote(&self.status_root, enabled).is_err() {
+                if enabled {
+                    if crate::auth_store::save_allow_remote(&self.data_dir, previous).is_err() {
+                        return Err("无法更新系统服务或还原本机设置，请立即检查两处远程访问权限");
+                    }
+                } else {
+                    access.choice = Some(false);
+                }
+                return Err("无法更改系统服务的远程访问设置，请使用服务所有者账号重试");
+            }
+            access.pending_service_change = Some((enabled, std::time::Instant::now()));
+        }
+        if saved || previous.is_some() {
+            access.choice = Some(enabled);
+        }
+        self.state.update(|s| {
+            s.allow_remote = enabled;
+            s.needs_access_setup = !delegated && access.choice.is_none();
+            if !enabled {
+                s.prompt = None;
+                s.being_controlled = false;
+            }
+        });
+        if !delegated {
+            self.controlled.set_allow_remote(enabled);
+            if !enabled {
+                self.controlled.request_disconnect();
+            }
+            if previous.is_none() && saved {
+                self.controlled.reload_presence();
+            }
+        }
+        if !saved {
+            return Err("本次已关闭远程协助，但设置未保存。请检查文件权限，并在重启前重试");
+        }
+        Ok(())
     }
 
     /// Signals `YQdeskService` via `owner_control.json` to terminate any active
@@ -728,30 +788,25 @@ impl ServiceCoordinator {
     ) {
         let fresh_status = status_file.filter(|st| is_status_fresh(st, now_unix_ms));
         let delegated = scm.supported && scm.running && fresh_status.is_some();
+        let mut access = self
+            .access
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let prev_delegated = self.delegated_flag.swap(delegated, Ordering::AcqRel);
 
         if !prev_delegated && delegated {
             let _ = self.delegated_tx.send(true);
             self.controlled.set_allow_remote(false);
             self.controlled.request_disconnect();
-        } else if prev_delegated && !delegated {
-            let _ = self.delegated_tx.send(false);
-            let restore_allow = self.user_allow_remote.load(Ordering::Acquire);
-            self.controlled.set_allow_remote(restore_allow);
-            self.controlled.reload_presence();
         }
 
         let local_code = self.auth_state.current_code();
         let delegated_allow = if delegated && let Some(ref st) = fresh_status {
-            let mut guard = self
-                .pending_allow_override
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let eff = match *guard {
+            let eff = match access.pending_service_change {
                 Some((desired, since)) => {
                     if st.allow_remote == desired || since.elapsed() > Duration::from_millis(1_500)
                     {
-                        *guard = None;
+                        access.pending_service_change = None;
                         st.allow_remote
                     } else {
                         desired
@@ -759,17 +814,14 @@ impl ServiceCoordinator {
                 }
                 None => st.allow_remote,
             };
-            self.user_allow_remote.store(eff, Ordering::Release);
             Some(eff)
         } else {
-            *self
-                .pending_allow_override
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            access.pending_service_change = None;
             None
         };
 
         self.state.update(|s| {
+            s.needs_access_setup = !delegated && access.choice.is_none();
             s.service.supported = scm.supported;
             s.service.installed = scm.installed;
             s.service.running = delegated;
@@ -808,6 +860,7 @@ impl ServiceCoordinator {
                     .filter(|c| !c.trim().is_empty())
                     .unwrap_or_default();
             } else {
+                s.allow_remote = access.choice.unwrap_or(false);
                 s.service.active_desktop.clear();
                 s.service.console_session_id = 0;
                 s.service.account_username.clear();
@@ -824,6 +877,13 @@ impl ServiceCoordinator {
                 }
             }
         });
+        if prev_delegated && !delegated {
+            // Publish the GUI policy before waking its endpoint task.
+            self.controlled
+                .set_allow_remote(access.choice.unwrap_or(false));
+            let _ = self.delegated_tx.send(false);
+            self.controlled.reload_presence();
+        }
     }
 
     /// Launches a detached worker thread that runs `yq-service.exe` with UAC
@@ -1067,8 +1127,9 @@ pub async fn run_headless_service_agent_async(
     ctrl_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
-        if let Some(ctrl) = crate::service_ipc::read_owner_control(&root_dir) {
-            let actions = ctrl_tracker.diff(&ctrl);
+        let owner = crate::service_ipc::read_owner_control(&root_dir);
+        if let Some(ctrl) = owner.as_ref() {
+            let actions = ctrl_tracker.diff(ctrl);
             if actions.any() {
                 crate::service_ipc::apply_owner_control_actions(
                     &actions,
@@ -1079,13 +1140,19 @@ pub async fn run_headless_service_agent_async(
             }
         }
 
-        let svc_gnb = read_service_gnb_status(&root_dir);
+        // A fresh agent heartbeat must not renew a stale or replaced GNB sample.
+        let now_ms = unix_ms_now();
+        let svc_gnb = read_service_gnb_status(&root_dir).filter(|sample| {
+            owner
+                .as_ref()
+                .and_then(|c| c.gnb.as_ref())
+                .is_some_and(|spec| crate::gnb_host::service_sample_matches(spec, sample, now_ms))
+        });
         let gnb_running = svc_gnb.as_ref().is_some_and(|g| g.running);
         if state.lock().gnb.running != gnb_running {
             state.update(|s| s.gnb.running = gnb_running);
         }
 
-        let now_ms = unix_ms_now();
         let active_desktop = current_active_desktop_name();
         let snap = state.snapshot();
         let status = ServiceStatusFile {
@@ -1209,6 +1276,7 @@ mod tests {
 
         let loaded = read_service_status(dir.path()).unwrap();
         assert_eq!(loaded, status);
+        assert!(!is_status_fresh(&loaded, 99_999));
         assert!(is_status_fresh(&loaded, 100_000));
         assert!(is_status_fresh(&loaded, 105_000));
         assert!(!is_status_fresh(&loaded, 105_001));
@@ -1317,8 +1385,10 @@ mod tests {
             auth_state,
             delegated_tx,
             delegated_flag: AtomicBool::new(false),
-            user_allow_remote: AtomicBool::new(true),
-            pending_allow_override: Mutex::new(None),
+            access: Mutex::new(GuiAccess {
+                choice: Some(true),
+                pending_service_change: None,
+            }),
             busy: AtomicBool::new(false),
             shutdown_tx: coord_shut_tx,
         };
@@ -1397,7 +1467,7 @@ mod tests {
         );
         assert_eq!(state.snapshot().device_code, "");
         assert!(!state.snapshot().allow_remote);
-        coord.set_user_allow_remote(true);
+        coord.set_user_allow_remote(true).unwrap();
 
         // Transition 1c: SCM still reports SERVICE_RUNNING, but agent heartbeat
         // is stale (> STATUS_FRESHNESS_MS) -> must exit delegation, restore GUI
@@ -1444,9 +1514,9 @@ mod tests {
             ..fresh_status
         };
         coord.apply_snapshot(
-            running_scm,
+            running_scm.clone(),
             true,
-            Some(recovered_status),
+            Some(recovered_status.clone()),
             Some(OwnerCodeFile {
                 temp_code: "FRESH123".to_owned(),
                 updated_unix_ms: 60_000,
@@ -1456,7 +1526,7 @@ mod tests {
         assert!(*delegated_rx.borrow());
         assert_eq!(state.snapshot().device_code, "FRESH123");
 
-        coord.set_user_allow_remote(false);
+        coord.set_user_allow_remote(false).unwrap();
         assert!(!state.snapshot().allow_remote);
         assert!(!*allow_rx.borrow());
         // Delegated GUI actions also write owner_control.json for YQdeskService!
@@ -1476,7 +1546,7 @@ mod tests {
             state: "stopped",
             pid: 0,
         };
-        coord.apply_snapshot(stopped_scm, true, None, None, 65_000);
+        coord.apply_snapshot(stopped_scm.clone(), true, None, None, 65_000);
 
         assert!(!*delegated_rx.borrow());
         assert!(
@@ -1494,5 +1564,24 @@ mod tests {
         assert_eq!(snap_after.device_code, local_code);
         assert!(!snap_after.being_controlled);
         assert!(!snap_after.footer_online);
+
+        // A service with a different policy must not silently enable the GUI
+        // after the user explicitly disabled it.
+        coord.apply_snapshot(running_scm, true, Some(recovered_status), None, 61_000);
+        assert!(state.snapshot().allow_remote);
+        assert!(!state.snapshot().needs_access_setup);
+        coord.apply_snapshot(stopped_scm, true, None, None, 65_000);
+        assert!(!state.snapshot().allow_remote);
+        assert!(!*allow_rx.borrow());
+
+        // Denying access takes effect immediately, even on a storage error.
+        coord.set_user_allow_remote(true).unwrap();
+        assert!(*allow_rx.borrow());
+        std::fs::write(dir.path().join("settings.json"), b"broken").unwrap();
+        assert!(coord.set_user_allow_remote(false).is_err());
+        assert!(!*allow_rx.borrow());
+        assert!(!state.snapshot().allow_remote);
+        assert!(coord.set_user_allow_remote(true).is_err());
+        assert!(!*allow_rx.borrow());
     }
 }

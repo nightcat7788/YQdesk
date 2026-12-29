@@ -150,7 +150,7 @@ void main() {
   );
 
   testWidgets(
-    'R1 ConnectTransitionOverlay animates 4 stages, supports cancel, and Reconnecting banner displays Relay/Direct badge at 360x800',
+    'R1 Long waits keep the session pending, with cancel and reconnect at 360x800',
     (WidgetTester tester) async {
       final bridge = YqFfiBridge.mock(
         initialState: const YqState(
@@ -170,16 +170,29 @@ void main() {
       await tester.pumpWidget(YqDeskApp(bridge: bridge));
       await tester.pumpAndSettle();
 
-      expect(find.byKey(const Key('connect_transition_overlay')), findsOneWidget);
-      expect(find.text('节点寻址'), findsOneWidget);
-      expect(find.text('QUIC 端到端握手'), findsOneWidget);
-      expect(find.text('身份鉴权'), findsOneWidget);
-      expect(find.text('硬解管线就绪'), findsOneWidget);
+      expect(
+        find.byKey(const Key('connect_transition_overlay')),
+        findsOneWidget,
+      );
+      expect(find.text('正在连接 渲染工作站 Pro'), findsOneWidget);
+      expect(find.text('正在确认线路'), findsOneWidget);
+      expect(find.textContaining('连接时间较长'), findsNothing);
       expect(tester.takeException(), isNull);
 
-      // Advance stage timers.
-      await tester.pump(const Duration(milliseconds: 1200));
+      // Elapsed time alone cannot confirm a handshake, access or video.
+      await tester.pump(const Duration(seconds: 30));
       await tester.pumpAndSettle();
+      expect(find.textContaining('连接时间较长'), findsOneWidget);
+      expect(find.text('正在确认线路'), findsOneWidget);
+      expect(find.text('QUIC 端到端握手'), findsNothing);
+      expect(find.text('身份鉴权'), findsNothing);
+      expect(find.text('硬解管线就绪'), findsNothing);
+      expect(find.text('已完成'), findsNothing);
+      expect(
+        find.byKey(const Key('connect_cancel_button')).hitTestable(),
+        findsOneWidget,
+      );
+      expect(bridge.state.session.phase, YqSessionPhase.connecting);
       expect(tester.takeException(), isNull);
 
       // Reconnecting banner shows Relay 中继 badge cleanly without overflow.
@@ -202,10 +215,14 @@ void main() {
         bridge.state.copyWith(
           session: bridge.state.session.copyWith(
             phase: YqSessionPhase.connecting,
+            notice: '等待对方确认授权…',
           ),
         ),
       );
       await tester.pumpAndSettle();
+      expect(find.textContaining('连接时间较长'), findsNothing);
+      expect(find.text('等待对方确认授权…'), findsOneWidget);
+      expect(find.text('已完成'), findsNothing);
       await tester.tap(find.byKey(const Key('connect_cancel_button')));
       await tester.pumpAndSettle();
       expect(bridge.state.session.phase, YqSessionPhase.idle);

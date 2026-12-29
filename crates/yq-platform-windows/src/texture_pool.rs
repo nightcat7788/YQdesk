@@ -33,6 +33,7 @@ struct PoolInner {
     /// `CopyResource` never needs a resize check beyond the one
     /// `DxgiCapture` already performs against the delivered frame.
     size: (u32, u32),
+    bind: D3D11_BIND_FLAG,
     free: Vec<ID3D11Texture2D>,
     outstanding: usize,
     exhausted: u64,
@@ -56,10 +57,21 @@ impl TexturePool {
     /// Creates an empty pool; textures are created lazily in
     /// [`TexturePool::take`] at the given size.
     pub(crate) fn new(device: ID3D11Device, size: (u32, u32)) -> Self {
+        Self::new_with_bind(device, size, D3D11_BIND_FLAG(0))
+    }
+
+    /// Creates an empty pool whose BGRA textures carry `bind` (for example
+    /// `D3D11_BIND_RENDER_TARGET` when converting HDR/ACM FP16 frames on GPU).
+    pub(crate) fn new_with_bind(
+        device: ID3D11Device,
+        size: (u32, u32),
+        bind: D3D11_BIND_FLAG,
+    ) -> Self {
         Self {
             inner: Arc::new(Mutex::new(PoolInner {
                 device,
                 size,
+                bind,
                 free: Vec::new(),
                 outstanding: 0,
                 exhausted: 0,
@@ -88,7 +100,7 @@ impl TexturePool {
                 &inner.device,
                 inner.size.0,
                 inner.size.1,
-                D3D11_BIND_FLAG(0),
+                inner.bind,
                 D3D11_RESOURCE_MISC_FLAG(0),
             )?
         } else {

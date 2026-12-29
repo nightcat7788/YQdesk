@@ -393,40 +393,75 @@ pub fn classify_proxy_tun(inv: &LocalNetworkInventory, direct_physical_nic: bool
 }
 
 /// Builds a copy-ready Clash / Mihomo / Surge / Sing-box `DIRECT` bypass rules
-/// snippet covering YQdesk processes, configured directory/relay host, and N0
+/// snippet covering YQdesk + OpenGNB processes, configured directory/relay
+/// host, OpenGNB virtual subnet (`10.199.0.0/16`), default Index host, and N0
 /// fallback endpoints.
 pub fn build_proxy_direct_rules(server_url: &str, relay_url: Option<&str>) -> String {
+    build_proxy_direct_rules_with_gnb(
+        server_url,
+        relay_url,
+        Some(crate::gnb::DEFAULT_GNB_INDEX_ADDR),
+    )
+}
+
+/// Like [`build_proxy_direct_rules`], accepting an explicit OpenGNB Index
+/// address (`host/port`, e.g. `107.172.127.175/9001`).
+pub fn build_proxy_direct_rules_with_gnb(
+    server_url: &str,
+    relay_url: Option<&str>,
+    gnb_index_addr: Option<&str>,
+) -> String {
     let mut hosts: Vec<String> = Vec::new();
     let mut ips: Vec<String> = Vec::new();
-    let mut push_host = |raw: &str| {
-        if let Ok((_, host, _)) = parse_http_url_host_port(raw) {
-            if let Ok(ip) = host.parse::<IpAddr>() {
-                let cidr = match ip {
-                    IpAddr::V4(v4) => format!("{v4}/32"),
-                    IpAddr::V6(v6) => format!("{v6}/128"),
-                };
-                if !ips.contains(&cidr) {
-                    ips.push(cidr);
-                }
-            } else if !host.eq_ignore_ascii_case("localhost")
-                && !hosts.iter().any(|h| h.eq_ignore_ascii_case(&host))
-            {
-                hosts.push(host);
+    let mut push_raw_host = |raw_host: &str| {
+        let host = raw_host.trim().trim_matches(|c| c == '[' || c == ']');
+        if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+            return;
+        }
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            let cidr = match ip {
+                IpAddr::V4(v4) => format!("{v4}/32"),
+                IpAddr::V6(v6) => format!("{v6}/128"),
+            };
+            if !ips.contains(&cidr) {
+                ips.push(cidr);
             }
+        } else if !hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+            hosts.push(host.to_owned());
         }
     };
-    push_host(server_url);
+    let mut push_url = |raw: &str| {
+        if let Ok((_, host, _)) = parse_http_url_host_port(raw) {
+            push_raw_host(&host);
+        }
+    };
+    push_url(server_url);
     if let Some(relay) = relay_url {
-        push_host(relay);
+        push_url(relay);
     }
+    let gnb_index_port = gnb_index_addr
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|addr| {
+            let (host, port) = addr.split_once('/')?;
+            push_raw_host(host);
+            port.trim().parse::<u16>().ok()
+        })
+        .unwrap_or(9001);
 
     let mut lines = vec![
-        "# YQdesk 直连分流规则 (Clash / Mihomo / Surge)".to_owned(),
+        "# YQdesk + OpenGNB 直连分流规则 (Clash / Mihomo / Surge)".to_owned(),
+        format!(
+            "# 放行本地进程、OpenGNB 虚拟网段 (10.199.0.0/16)、Index 寻址 (UDP {gnb_index_port}) 与局域网信标 (UDP 48710)"
+        ),
         "rules:".to_owned(),
         "  - PROCESS-NAME,yqdesk_flutter.exe,DIRECT".to_owned(),
         "  - PROCESS-NAME,yq-service.exe,DIRECT".to_owned(),
         "  - PROCESS-NAME,yq-cli.exe,DIRECT".to_owned(),
         "  - PROCESS-NAME,yqdesk_flutter,DIRECT".to_owned(),
+        "  - PROCESS-NAME,gnb.exe,DIRECT".to_owned(),
+        "  - PROCESS-NAME,gnb,DIRECT".to_owned(),
+        "  - IP-CIDR,10.199.0.0/16,DIRECT,no-resolve".to_owned(),
     ];
     for host in &hosts {
         lines.push(format!("  - DOMAIN,{host},DIRECT"));
@@ -437,13 +472,12 @@ pub fn build_proxy_direct_rules(server_url: &str, relay_url: Option<&str>) -> St
     lines.push("  - DOMAIN-SUFFIX,iroh.link,DIRECT".to_owned());
     lines.push("  - DOMAIN-SUFFIX,n0.computer,DIRECT".to_owned());
 
-    if !hosts.is_empty() {
-        lines.push(String::new());
-        lines.push("# Fake-IP 跳过列表 (dns.fake-ip-filter)".to_owned());
-        for host in &hosts {
-            lines.push(format!("  - '{host}'"));
-        }
+    lines.push(String::new());
+    lines.push("# Fake-IP 跳过列表 (dns.fake-ip-filter)".to_owned());
+    for host in &hosts {
+        lines.push(format!("  - '{host}'"));
     }
+    lines.push("  - '+.199.10.in-addr.arpa'".to_owned());
     lines.join("\n")
 }
 
@@ -482,7 +516,7 @@ pub fn build_router_ai_prompt(
          - 本机网络：{v6_state}，物理 IPv4 数量 {}，{tun_state}\n\
          - UDP 探测：{udp_state}\n\
          请按步骤帮我排查并给出可执行配置：\n\
-         1. 如果本机开启了 Clash / Mihomo / Surge / Sing-box TUN 模式，如何为 YQdesk 进程和域名添加 DIRECT 与 fake-ip-filter 跳过规则？\n\
+         1. 如果本机开启了 Clash / Mihomo / Surge / Sing-box TUN 模式，如何为 YQdesk / OpenGNB 进程、虚拟网段 10.199.0.0/16、Index UDP 9001 与域名添加 DIRECT 与 fake-ip-filter 跳过规则？\n\
          2. 如何在家用光猫/路由器开启公网 IPv6（或关闭 IPv6 防火墙拦截 UDP）以及开启 UPnP / Full-Cone NAT，提高 P2P 直连率？",
         inv.physical_ipv4.len()
     )
@@ -569,8 +603,22 @@ mod tests {
         );
         assert!(rules.contains("PROCESS-NAME,yqdesk_flutter.exe,DIRECT"));
         assert!(rules.contains("PROCESS-NAME,yq-service.exe,DIRECT"));
+        assert!(rules.contains("PROCESS-NAME,gnb.exe,DIRECT"));
+        assert!(rules.contains("IP-CIDR,10.199.0.0/16,DIRECT,no-resolve"));
+        assert!(rules.contains("IP-CIDR,107.172.127.175/32,DIRECT,no-resolve"));
+        assert!(rules.contains("UDP 9001"));
         assert!(rules.contains("DOMAIN,desktop.homedns.net,DIRECT"));
         assert!(rules.contains("'desktop.homedns.net'"));
+        assert!(rules.contains("'+.199.10.in-addr.arpa'"));
+
+        let custom_rules = build_proxy_direct_rules_with_gnb(
+            "https://desktop.homedns.net",
+            None,
+            Some("gnb.example.com/9009"),
+        );
+        assert!(custom_rules.contains("DOMAIN,gnb.example.com,DIRECT"));
+        assert!(custom_rules.contains("UDP 9009"));
+        assert!(custom_rules.contains("'gnb.example.com'"));
 
         let ip_rules = build_proxy_direct_rules("http://107.172.127.175:8710", None);
         assert!(ip_rules.contains("IP-CIDR,107.172.127.175/32,DIRECT,no-resolve"));

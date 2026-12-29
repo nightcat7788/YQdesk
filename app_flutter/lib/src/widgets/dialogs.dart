@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../bridge/yq_ffi_bridge.dart';
@@ -637,7 +638,9 @@ class _YqAccountAuthDialogState extends State<YqAccountAuthDialog> {
           ? st.serverUrl
           : kYqBuiltinServerUrl,
     );
-    _regCodeController = TextEditingController(text: st.registrationCode);
+    _regCodeController = TextEditingController(
+      text: st.serverUrl.trim().isEmpty ? '' : st.registrationCode,
+    );
     widget.bridge.addListener(_onBridgeChanged);
   }
 
@@ -694,12 +697,7 @@ class _YqAccountAuthDialogState extends State<YqAccountAuthDialog> {
     final password = _passwordController.text;
     final confirmPassword = _confirmPasswordController.text;
 
-    final uri = Uri.tryParse(serverUrl);
-    final validUrl =
-        uri != null &&
-        (uri.scheme == 'http' || uri.scheme == 'https') &&
-        uri.host.isNotEmpty;
-    if (!validUrl) {
+    if (!isDirectoryAddress(serverUrl)) {
       setState(() {
         _errorMessage = '请输入有效的目录服务器地址（需以 http:// 或 https:// 开头）';
       });
@@ -837,7 +835,18 @@ class _YqAccountAuthDialogState extends State<YqAccountAuthDialog> {
                 key: const Key('account_server_url_field'),
                 controller: _serverUrlController,
                 enabled: !isBusy,
-                onChanged: (_) => _clearError(),
+                autocorrect: false,
+                enableSuggestions: false,
+                keyboardType: TextInputType.url,
+                onChanged: (_) {
+                  _regCodeController.clear();
+                  _passwordController.clear();
+                  _confirmPasswordController.clear();
+                  setState(() {
+                    _showRegCode = _showPassword = false;
+                    _errorMessage = '';
+                  });
+                },
                 decoration: const InputDecoration(
                   labelText: '目录服务器地址',
                   hintText: kYqBuiltinServerUrl,
@@ -849,6 +858,8 @@ class _YqAccountAuthDialogState extends State<YqAccountAuthDialog> {
                 TextField(
                   key: const Key('account_reg_code_field'),
                   controller: _regCodeController,
+                  autocorrect: false,
+                  enableSuggestions: false,
                   enabled: !isBusy,
                   obscureText: !_showRegCode,
                   onChanged: (_) => _clearError(),
@@ -1919,6 +1930,7 @@ class _QuickConnectEntry {
     required this.platform,
     required this.online,
     required this.searchBlob,
+    this.device,
     this.gnbIp = '',
   });
 
@@ -1930,6 +1942,7 @@ class _QuickConnectEntry {
   final String platform;
   final bool online;
   final String searchBlob;
+  final YqDeviceItem? device;
   final String gnbIp;
 }
 
@@ -1940,9 +1953,11 @@ class YqQuickConnectDialog extends StatefulWidget {
   const YqQuickConnectDialog({
     super.key,
     required this.bridge,
+    this.beforeConnect,
   });
 
   final YqFfiBridge bridge;
+  final Future<bool> Function()? beforeConnect;
 
   @override
   State<YqQuickConnectDialog> createState() => _YqQuickConnectDialogState();
@@ -1951,38 +1966,56 @@ class YqQuickConnectDialog extends StatefulWidget {
 class _YqQuickConnectDialogState extends State<YqQuickConnectDialog> {
   final TextEditingController _queryController = TextEditingController();
   final FocusNode _inputFocusNode = FocusNode();
+  final ScrollController _resultsScroll = ScrollController();
+  // Rebuild the result set on edits. A key repeat must not reorder devices
+  // under the selection or sort the entire directory for every arrow press.
+  late List<_QuickConnectEntry> _matches = _buildEntries(widget.bridge.state);
   int _selectedIndex = 0;
+  bool _submitting = false;
   ({String target, String code, String label})? _directTarget;
 
   @override
   void dispose() {
     _queryController.dispose();
     _inputFocusNode.dispose();
+    _resultsScroll.dispose();
     super.dispose();
   }
 
   void _onQueryChanged(String raw) {
     final nextDirect = _resolveDirectTarget(raw);
+    if (_resultsScroll.hasClients) _resultsScroll.jumpTo(0);
     setState(() {
       _selectedIndex = 0;
       _directTarget = nextDirect;
+      _matches =
+          nextDirect == null && !YqShareParseResult.containsCredentials(raw)
+          ? _filterEntries(widget.bridge.state, raw)
+          : const [];
     });
   }
 
+  Set<String> _localIds(YqState state) => {
+    '',
+    'local',
+    connectionTargetKey(state.deviceId),
+    for (final d in state.devices)
+      if (d.isSelf) ...[
+        connectionTargetKey(d.id),
+        connectionTargetKey(d.lanTarget),
+      ],
+  };
+
   List<_QuickConnectEntry> _buildEntries(YqState state) {
     final entries = <_QuickConnectEntry>[];
-    final seenIds = <String>{};
-    final selfCompact = state.deviceId.replaceAll(RegExp(r'\s+'), '');
-
-    String normKey(String raw) => raw.replaceAll(RegExp(r'\s+'), '').toLowerCase();
+    final seenIds = _localIds(state);
 
     for (final d in state.devices) {
-      final compact = normKey(d.id);
-      if (compact.isEmpty || compact == 'local') continue;
-      if (d.isSelf || (selfCompact.isNotEmpty && compact == selfCompact)) {
+      if (seenIds.contains(connectionTargetKey(d.effectiveTarget)) ||
+          !seenIds.add(connectionTargetKey(d.id))) {
         continue;
       }
-      if (!seenIds.add(compact)) continue;
+      seenIds.add(connectionTargetKey(d.effectiveTarget));
       final displayId = d.isLan && d.id.startsWith('lan:') && d.lanIp.isNotEmpty
           ? d.lanIp
           : formatGroupedDeviceId(d.id);
@@ -1990,6 +2023,7 @@ class _YqQuickConnectDialogState extends State<YqQuickConnectDialog> {
         _QuickConnectEntry(
           id: d.id,
           target: d.effectiveTarget,
+          device: d,
           title: d.name.isNotEmpty ? d.name : displayId,
           subtitle: displayId,
           sourceLabel: d.isLan ? '局域网' : '我的设备',
@@ -2006,14 +2040,14 @@ class _YqQuickConnectDialogState extends State<YqQuickConnectDialog> {
             d.gnbIp,
             d.platform,
             ...d.tags,
-          ].join(' ').toLowerCase(),
+          ].join('\n').toLowerCase(),
         ),
       );
     }
 
     for (final lan in state.lanDevices) {
-      final compactId = normKey(lan.id);
-      final compactShort = normKey(lan.shortId);
+      final compactId = connectionTargetKey(lan.id);
+      final compactShort = connectionTargetKey(lan.shortId);
       if (compactId.isEmpty) continue;
       if (seenIds.contains(compactId) ||
           (compactShort.isNotEmpty && seenIds.contains(compactShort))) {
@@ -2030,6 +2064,7 @@ class _YqQuickConnectDialogState extends State<YqQuickConnectDialog> {
         _QuickConnectEntry(
           id: lan.id,
           target: lan.id,
+          device: lan.toDeviceItem(),
           title: lan.name.isNotEmpty ? lan.name : sub,
           subtitle: sub,
           sourceLabel: '局域网',
@@ -2044,13 +2079,13 @@ class _YqQuickConnectDialogState extends State<YqQuickConnectDialog> {
             lan.displayIp,
             lan.gnbIp,
             lan.platform,
-          ].join(' ').toLowerCase(),
+          ].join('\n').toLowerCase(),
         ),
       );
     }
 
     for (final rec in state.recentDevices) {
-      final compact = normKey(rec.id);
+      final compact = connectionTargetKey(rec.id);
       if (compact.isEmpty || !seenIds.add(compact)) continue;
       entries.add(
         _QuickConnectEntry(
@@ -2068,7 +2103,7 @@ class _YqQuickConnectDialogState extends State<YqQuickConnectDialog> {
             rec.id,
             rec.displayId,
             rec.platform,
-          ].join(' ').toLowerCase(),
+          ].join('\n').toLowerCase(),
         ),
       );
     }
@@ -2080,93 +2115,193 @@ class _YqQuickConnectDialogState extends State<YqQuickConnectDialog> {
     return entries;
   }
 
+  static final _nineDigits = RegExp(r'^\d{9}$');
+
   ({String target, String code, String label})? _resolveDirectTarget(
     String raw,
   ) {
     final trimmed = raw.trim();
-    if (trimmed.isEmpty) return null;
-
-    if (trimmed.startsWith('YQ1.') || trimmed.startsWith('yq1://')) {
-      final parsed = widget.bridge.parseShareText(trimmed);
-      if (parsed.ok && parsed.id != null && parsed.id!.isNotEmpty) {
-        return (
-          target: parsed.id!,
-          code: parsed.code ?? '',
-          label: '直连票据 ${formatGroupedDeviceId(parsed.id!)}',
-        );
-      }
-      return (target: trimmed, code: '', label: '使用直连票据发起连接');
-    }
-
-    final compactDigits = trimmed.replaceAll(RegExp(r'[\s\-]+'), '');
-    if (RegExp(r'^\d{9}$').hasMatch(compactDigits)) {
+    final compact = connectionTargetKey(trimmed);
+    if (_nineDigits.hasMatch(compact) &&
+        !trimmed.startsWith('-') &&
+        !trimmed.endsWith('-')) {
       return (
-        target: compactDigits,
+        target: compact,
         code: '',
-        label: '直连设备 ${formatGroupedDeviceId(compactDigits)}',
+        label: '直连设备 ${formatGroupedDeviceId(compact)}',
       );
     }
-
-    final looksStructured =
-        trimmed.length >= 10 &&
-        (trimmed.contains('\n') ||
-            trimmed.contains('验证码') ||
-            trimmed.contains('密码') ||
-            trimmed.contains('code=') ||
-            trimmed.contains('：') ||
-            trimmed.contains(':'));
-    if (looksStructured) {
-      final parsed = widget.bridge.parseShareText(trimmed);
-      if (parsed.ok && parsed.id != null && parsed.id!.isNotEmpty) {
-        return (
-          target: parsed.id!,
-          code: parsed.code ?? '',
-          label: '智能解析并直连 ${formatGroupedDeviceId(parsed.id!)}',
-        );
-      }
+    if (trimmed.length < 5 ||
+        !(YqShareParseResult.containsCredentials(trimmed) ||
+            trimmed.contains(RegExp(r'[:：\n]')))) {
+      return null;
     }
-    return null;
+    final parsed = widget.bridge.parseShareText(trimmed);
+    final target = parsed.id?.trim() ?? '';
+    if (!parsed.ok || target.isEmpty) return null;
+    if (target.startsWith('YQ1.')) {
+      if (!RegExp(r'^YQ1\.[a-zA-Z0-9_-]+=*$').hasMatch(target)) return null;
+      // The ticket itself contains credentials. Never echo it as a device ID.
+      return (target: target, code: '', label: '使用直连票据发起连接');
+    }
+    if (!_nineDigits.hasMatch(target)) return null;
+    return (
+      target: target,
+      code: parsed.code ?? '',
+      label: '直连设备 ${formatGroupedDeviceId(target)}',
+    );
   }
 
-  List<_QuickConnectEntry> _filterEntries(
-    List<_QuickConnectEntry> all,
-    String query,
-  ) {
+  List<_QuickConnectEntry> _filterEntries(YqState state, String query) {
+    final all = _buildEntries(state);
     final trimmed = query.trim().toLowerCase();
     if (trimmed.isEmpty) return all;
-    final compactQuery = trimmed.replaceAll(RegExp(r'[\s\-]+'), '');
+    final tokens = trimmed.split(RegExp(r'\s+'));
+    final separators = RegExp(r'[ \t\u2009\u00a0-]+');
+    final compact = trimmed.replaceAll(separators, '');
     return all
-        .where((e) {
-          if (e.searchBlob.contains(trimmed)) return true;
-          final compactBlob = e.searchBlob.replaceAll(RegExp(r'[\s\-]+'), '');
-          return compactQuery.isNotEmpty && compactBlob.contains(compactQuery);
+        .where((entry) {
+          if (tokens.every(entry.searchBlob.contains)) return true;
+          // Keep field boundaries so fragments of different IDs never join.
+          return compact.isNotEmpty &&
+              entry.searchBlob.replaceAll(separators, '').contains(compact);
         })
         .toList(growable: false);
   }
 
-  void _dispatchConnect({required String target, String code = ''}) {
-    final res = widget.bridge.connect(
-      target: target,
-      code: code,
-      permission: 'control',
-    );
-    if (mounted) {
-      Navigator.of(context).pop(res);
+  Future<void> _connect({
+    required String target,
+    String code = '',
+    YqDeviceItem? device,
+  }) async {
+    if (_submitting || target.isEmpty) return;
+    _submitting = true;
+    try {
+      final confirm = widget.beforeConnect;
+      if (confirm != null) {
+        final proceed = await confirm();
+        if (!mounted) return;
+        if (!proceed) {
+          _inputFocusNode.requestFocus();
+          return;
+        }
+      }
+      final state = widget.bridge.state;
+      if (state.session.isActive ||
+          state.session.pinAlert != null ||
+          state.prompt != null ||
+          state.isLocalTarget(target)) {
+        return;
+      }
+      final isLan = target.startsWith('lan:') || device?.isLan == true;
+      final needsPassword =
+          !target.startsWith('YQ1.') &&
+          code.isEmpty &&
+          (state.requiresAccountPassword ||
+              (isLan && device?.accountBound != true));
+      final result = needsPassword
+          ? await showDialog<YqCommandResult>(
+              context: context,
+              builder: (_) => YqPasswordConnectDialog(
+                device:
+                    device ??
+                    YqDeviceItem(
+                      id: target,
+                      name: '',
+                      platform: '',
+                      online: true,
+                      controlled: false,
+                    ),
+                lanMode: isLan,
+                onConnect: (password, permission) => widget.bridge.connect(
+                  target: target,
+                  code: password,
+                  permission: permission,
+                ),
+              ),
+            )
+          : widget.bridge.connect(
+              target: target,
+              code: code,
+              permission: 'control',
+            );
+      if (!mounted) return;
+      if (result == null) {
+        _inputFocusNode.requestFocus();
+      } else {
+        Navigator.of(context).pop(result);
+      }
+    } finally {
+      _submitting = false;
     }
   }
 
-  void _submitCurrent(
-    List<_QuickConnectEntry> filtered,
-    ({String target, String code, String label})? direct,
-  ) {
-    if (filtered.isNotEmpty) {
-      final idx = _selectedIndex.clamp(0, filtered.length - 1);
-      _dispatchConnect(target: filtered[idx].target);
-      return;
-    }
+  void _select(_QuickConnectEntry item) {
+    _connect(target: item.target, device: item.device);
+  }
+
+  void _submitCurrent() {
+    // A typed ID or parsed share always wins over a fuzzy name/tag match.
+    final direct = _directTarget;
     if (direct != null) {
-      _dispatchConnect(target: direct.target, code: direct.code);
+      // A bare ID may identify a known device with its own LAN route. Never
+      // redirect credentials pasted in a share to a discovered LAN peer.
+      if (_nineDigits.hasMatch(direct.target) &&
+          connectionTargetKey(_queryController.text) == direct.target) {
+        for (final entry in _buildEntries(widget.bridge.state)) {
+          final device = entry.device;
+          if (device != null && connectionTargetKey(device.id) == direct.target) {
+            _select(entry);
+            return;
+          }
+        }
+      }
+      _connect(target: direct.target, code: direct.code);
+    } else if (_matches.isNotEmpty) {
+      _select(_matches[_selectedIndex]);
     }
+  }
+
+  KeyEventResult _handleKey(
+    KeyEvent event,
+    double extent,
+  ) {
+    final composing = _queryController.value.composing;
+    final keyboard = HardwareKeyboard.instance;
+    if (event is KeyUpEvent ||
+        (composing.isValid && !composing.isCollapsed) ||
+        keyboard.isControlPressed ||
+        keyboard.isAltPressed ||
+        keyboard.isMetaPressed ||
+        keyboard.isShiftPressed) {
+      return KeyEventResult.ignored;
+    }
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.numpadEnter) {
+      if (event is KeyDownEvent) _submitCurrent();
+      return KeyEventResult.handled;
+    }
+    if (_matches.isEmpty ||
+        (key != LogicalKeyboardKey.arrowUp &&
+            key != LogicalKeyboardKey.arrowDown)) {
+      return KeyEventResult.ignored;
+    }
+    final delta = key == LogicalKeyboardKey.arrowDown ? 1 : -1;
+    setState(() {
+      _selectedIndex = (_selectedIndex + delta).clamp(0, _matches.length - 1);
+    });
+    if (_resultsScroll.hasClients) {
+      final position = _resultsScroll.position;
+      final top = _selectedIndex * extent;
+      final bottom = top + extent - position.viewportDimension;
+      if (top < position.pixels) {
+        _resultsScroll.jumpTo(top.clamp(0.0, position.maxScrollExtent));
+      } else if (bottom > position.pixels) {
+        _resultsScroll.jumpTo(bottom.clamp(0.0, position.maxScrollExtent));
+      }
+    }
+    return KeyEventResult.handled;
   }
 
   IconData _platformIcon(String platform) {
@@ -2179,476 +2314,358 @@ class _YqQuickConnectDialogState extends State<YqQuickConnectDialog> {
     return Icons.desktop_windows_rounded;
   }
 
+  Widget _resultRow(
+    YqPalette p,
+    _QuickConnectEntry item, {
+    required bool active,
+    required bool narrow,
+  }) {
+    final status = item.online ? '在线' : '离线';
+    final source = item.gnbIp.isEmpty
+        ? item.sourceLabel
+        : '${item.sourceLabel} · GNB';
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      child: Semantics(
+        selected: active,
+        button: true,
+        label: status,
+        child: Material(
+          color: active ? p.navActiveBg : Colors.transparent,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(10),
+            side: active
+                ? BorderSide(color: p.navActiveBorder)
+                : BorderSide.none,
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            key: Key('quick_connect_item_${item.id}'),
+            onTap: () => _select(item),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: Row(
+                children: [
+                  Icon(
+                    _platformIcon(item.platform),
+                    size: 21,
+                    color: active ? p.navActiveFg : p.textSecondary,
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          item.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: p.textPrimary,
+                            fontSize: 14,
+                            height: 1.3,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          [
+                            item.subtitle,
+                            source,
+                          ].where((part) => part.isNotEmpty).join('  ·  '),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: p.textSecondary,
+                            fontSize: 12,
+                            height: 1.3,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Icon(
+                    Icons.circle,
+                    size: 7,
+                    color: item.online ? YqTheme.emerald : p.textMuted,
+                  ),
+                  if (!narrow) ...[
+                    const SizedBox(width: 5),
+                    ExcludeSemantics(
+                      child: Text(
+                        status,
+                        style: TextStyle(
+                          color: item.online ? p.okFg : p.textSecondary,
+                          fontSize: 12,
+                        ),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(width: 12),
+                  Icon(
+                    active
+                        ? Icons.keyboard_return_rounded
+                        : Icons.chevron_right_rounded,
+                    size: 17,
+                    color: active ? p.navActiveFg : p.textMuted,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _emptyState(YqPalette p, String headline, String detail) {
+    return SingleChildScrollView(
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 22),
+      child: Column(
+        children: [
+          Text(
+            headline,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              color: p.textPrimary,
+              fontSize: 15,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            detail,
+            textAlign: TextAlign.center,
+            style: TextStyle(color: p.textSecondary, fontSize: 13, height: 1.4),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final specular = YqTheme.glassSpecularHighlight(isDark);
-    final allEntries = _buildEntries(widget.bridge.state);
+    final state = widget.bridge.state;
     final query = _queryController.text;
-    final filtered = _filterEntries(allEntries, query);
     final direct = _directTarget;
-    final clampedIndex = filtered.isEmpty
-        ? 0
-        : _selectedIndex.clamp(0, filtered.length - 1);
+    final sensitive =
+        YqShareParseResult.containsCredentials(query) ||
+        direct?.code.isNotEmpty == true;
+    final isLocal = direct != null && state.isLocalTarget(direct.target);
+    final matches = _matches;
+    final scale = MediaQuery.textScalerOf(context);
+    final extent = 28 + 1.3 * (scale.scale(14) + scale.scale(12));
+    final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return Dialog(
       key: const Key('quick_connect_palette_dialog'),
-      backgroundColor: Colors.transparent,
-      insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 540, maxHeight: 500),
-        child: Container(
-          decoration: BoxDecoration(
-            color: p.cardBg,
-            gradient: YqTheme.glassCardGradient(isDark),
-            borderRadius: BorderRadius.circular(18),
-            border: Border.all(color: p.borderStrong, width: 1.0),
-            boxShadow: [
-              BoxShadow(
-                color: p.cardShadow,
-                blurRadius: 28,
-                offset: const Offset(0, 14),
-              ),
-            ],
-          ),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(18),
-            child: Stack(
-              children: [
-                Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 14, 14, 12),
+      insetPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+      constraints: const BoxConstraints(maxWidth: 540, maxHeight: 500),
+      backgroundColor: p.cardBg,
+      clipBehavior: Clip.antiAlias,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(18),
+        side: BorderSide(color: p.borderStrong),
+      ),
+      child: DecoratedBox(
+        decoration: BoxDecoration(gradient: YqTheme.glassCardGradient(isDark)),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final narrow = constraints.maxWidth < 380 || scale.scale(14) > 18;
+            final short = constraints.maxHeight < 205;
+            Widget results;
+            if (isLocal) {
+              results = _emptyState(p, '这是本机 ID', '请输入另一台设备的 ID 或粘贴对方的连接票据。');
+            } else if (direct != null) {
+              results = SingleChildScrollView(
+                padding: const EdgeInsets.all(10),
+                child: Material(
+                  color: p.navActiveBg,
+                  borderRadius: BorderRadius.circular(10),
+                  child: InkWell(
+                    key: const Key('quick_connect_direct_action'),
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: _submitCurrent,
+                    child: Padding(
+                      padding: const EdgeInsets.all(14),
                       child: Row(
                         children: [
-                          Container(
-                            width: 30,
-                            height: 30,
-                            decoration: BoxDecoration(
-                              color: p.navActiveBg,
-                              borderRadius: BorderRadius.circular(8),
-                              border: Border.all(
-                                color: p.navActiveBorder.withAlpha(150),
-                              ),
-                            ),
-                            child: Icon(
-                              Icons.bolt_rounded,
-                              size: 17,
-                              color: p.navActiveFg,
-                            ),
+                          Icon(
+                            Icons.bolt_rounded,
+                            color: p.navActiveFg,
+                            size: 20,
                           ),
-                          const SizedBox(width: 10),
+                          const SizedBox(width: 8),
                           Expanded(
-                            child: TextField(
-                              key: const Key('quick_connect_search_field'),
-                              controller: _queryController,
-                              focusNode: _inputFocusNode,
-                              autofocus: true,
-                              onChanged: _onQueryChanged,
-                              onSubmitted: (_) =>
-                                  _submitCurrent(filtered, direct),
+                            child: Text(
+                              direct.label,
                               style: TextStyle(
-                                color: p.textPrimary,
-                                fontSize: 14.5,
-                                fontWeight: FontWeight.w600,
-                              ),
-                              decoration: InputDecoration(
-                                isDense: true,
-                                filled: true,
-                                fillColor: p.cardSubtleBg,
-                                hintText: '搜索设备名、9 位 ID 或粘贴 YQ1. 票据直连…',
-                                contentPadding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                  vertical: 10,
-                                ),
-                                suffixIcon: query.isNotEmpty
-                                    ? IconButton(
-                                        tooltip: '清空',
-                                        onPressed: () {
-                                          _queryController.clear();
-                                          _onQueryChanged('');
-                                        },
-                                        icon: const Icon(
-                                          Icons.close_rounded,
-                                          size: 16,
-                                        ),
-                                      )
-                                    : null,
+                                color: p.navActiveFg,
+                                fontWeight: FontWeight.w700,
+                                fontSize: 14,
                               ),
                             ),
                           ),
                           const SizedBox(width: 8),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 7,
-                              vertical: 4,
-                            ),
-                            decoration: BoxDecoration(
-                              color: p.cardSubtleBg,
-                              borderRadius: BorderRadius.circular(6),
-                              border: Border.all(color: p.border),
-                            ),
-                            child: Text(
-                              'ESC',
-                              style: YqTheme.monoStyle(
-                                color: p.textMuted,
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    Divider(height: 1, color: p.border),
-                    if (direct != null) ...[
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
-                        child: Material(
-                          color: p.navActiveBg,
-                          borderRadius: BorderRadius.circular(11),
-                          child: InkWell(
-                            key: const Key('quick_connect_direct_action'),
-                            borderRadius: BorderRadius.circular(11),
-                            onTap: () => _dispatchConnect(
-                              target: direct.target,
-                              code: direct.code,
-                            ),
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 10,
-                              ),
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(11),
-                                border: Border.all(
-                                  color: p.navActiveBorder.withAlpha(170),
-                                ),
-                              ),
-                              child: Row(
-                                children: [
-                                  const Icon(
-                                    Icons.rocket_launch_rounded,
-                                    size: 17,
-                                    color: YqTheme.primary,
-                                  ),
-                                  const SizedBox(width: 10),
-                                  Expanded(
-                                    child: Text(
-                                      direct.label,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        color: p.navActiveFg,
-                                        fontSize: 13.2,
-                                        fontWeight: FontWeight.w700,
-                                      ),
-                                    ),
-                                  ),
-                                  Text(
-                                    'Enter 直连',
-                                    style: YqTheme.monoStyle(
-                                      color: p.navActiveFg,
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w700,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                    Flexible(
-                      child: filtered.isEmpty
-                          ? Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 20,
-                                vertical: 28,
-                              ),
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    Icons.search_off_rounded,
-                                    size: 26,
-                                    color: p.textMuted,
-                                  ),
-                                  const SizedBox(height: 8),
-                                  Text(
-                                    direct != null
-                                        ? '按 Enter 立即直连上方识别到的目标'
-                                        : '未找到匹配设备，可直接输入 9 位设备 ID 或 YQ1. 票据',
-                                    textAlign: TextAlign.center,
-                                    style: TextStyle(
-                                      color: p.textSecondary,
-                                      fontSize: 12.8,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            )
-                          : ListView.separated(
-                              shrinkWrap: true,
-                              padding: const EdgeInsets.fromLTRB(
-                                12,
-                                8,
-                                12,
-                                10,
-                              ),
-                              itemCount: filtered.length,
-                              separatorBuilder: (_, _) =>
-                                  const SizedBox(height: 5),
-                              itemBuilder: (context, index) {
-                                final item = filtered[index];
-                                final active = index == clampedIndex;
-                                return Material(
-                                  color: active
-                                      ? p.navActiveBg
-                                      : p.cardSubtleBg,
-                                  borderRadius: BorderRadius.circular(11),
-                                  child: InkWell(
-                                    key: Key('quick_connect_item_${item.id}'),
-                                    borderRadius: BorderRadius.circular(11),
-                                    onTap: () => _dispatchConnect(
-                                      target: item.target,
-                                    ),
-                                    child: Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 12,
-                                        vertical: 9.5,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        borderRadius: BorderRadius.circular(11),
-                                        border: Border.all(
-                                          color: active
-                                              ? p.navActiveBorder.withAlpha(150)
-                                              : p.border,
-                                        ),
-                                      ),
-                                      child: Row(
-                                        children: [
-                                          Stack(
-                                            clipBehavior: Clip.none,
-                                            children: [
-                                              Container(
-                                                width: 34,
-                                                height: 34,
-                                                decoration: BoxDecoration(
-                                                  color: p.cardBg,
-                                                  borderRadius:
-                                                      BorderRadius.circular(9),
-                                                  border: Border.all(
-                                                    color: p.border,
-                                                  ),
-                                                ),
-                                                child: Icon(
-                                                  _platformIcon(item.platform),
-                                                  size: 17,
-                                                  color: item.online
-                                                      ? p.navActiveFg
-                                                      : p.textMuted,
-                                                ),
-                                              ),
-                                              Positioned(
-                                                right: -2,
-                                                bottom: -2,
-                                                child: Container(
-                                                  width: 9,
-                                                  height: 9,
-                                                  decoration: BoxDecoration(
-                                                    shape: BoxShape.circle,
-                                                    color: item.online
-                                                        ? YqTheme.emerald
-                                                        : p.borderStrong,
-                                                    border: Border.all(
-                                                      color: p.cardBg,
-                                                      width: 1.5,
-                                                    ),
-                                                  ),
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                          const SizedBox(width: 10),
-                                          Expanded(
-                                            child: Column(
-                                              crossAxisAlignment:
-                                                  CrossAxisAlignment.start,
-                                              children: [
-                                                Row(
-                                                  children: [
-                                                    Flexible(
-                                                      child: Text(
-                                                        item.title,
-                                                        maxLines: 1,
-                                                        overflow: TextOverflow
-                                                            .ellipsis,
-                                                        style: TextStyle(
-                                                          color: p.textPrimary,
-                                                          fontSize: 13.5,
-                                                          fontWeight:
-                                                              FontWeight.w700,
-                                                        ),
-                                                      ),
-                                                    ),
-                                                    const SizedBox(width: 6),
-                                                    Container(
-                                                      padding:
-                                                          const EdgeInsets.symmetric(
-                                                            horizontal: 6,
-                                                            vertical: 1.5,
-                                                          ),
-                                                      decoration: BoxDecoration(
-                                                        color: p.cardBg,
-                                                        borderRadius:
-                                                            BorderRadius.circular(
-                                                              999,
-                                                            ),
-                                                        border: Border.all(
-                                                          color: p.border,
-                                                        ),
-                                                      ),
-                                                      child: Text(
-                                                        item.sourceLabel,
-                                                        style: TextStyle(
-                                                          color:
-                                                              p.textSecondary,
-                                                          fontSize: 10,
-                                                          fontWeight:
-                                                              FontWeight.w600,
-                                                        ),
-                                                      ),
-                                                    ),
-                                                    if (item
-                                                        .gnbIp
-                                                        .isNotEmpty) ...[
-                                                      const SizedBox(width: 5),
-                                                      Container(
-                                                        padding:
-                                                            const EdgeInsets.symmetric(
-                                                              horizontal: 6,
-                                                              vertical: 1.5,
-                                                            ),
-                                                        decoration: BoxDecoration(
-                                                          color: p.okBg,
-                                                          borderRadius:
-                                                              BorderRadius.circular(
-                                                                999,
-                                                              ),
-                                                          border: Border.all(
-                                                            color: p.okBorder
-                                                                .withAlpha(170),
-                                                          ),
-                                                        ),
-                                                        child: Text(
-                                                          'GNB',
-                                                          style:
-                                                              YqTheme.monoStyle(
-                                                                color: p.okFg,
-                                                                fontSize: 9.8,
-                                                                fontWeight:
-                                                                    FontWeight
-                                                                        .w700,
-                                                              ),
-                                                        ),
-                                                      ),
-                                                    ],
-                                                  ],
-                                                ),
-                                                const SizedBox(height: 2),
-                                                Text(
-                                                  item.subtitle,
-                                                  maxLines: 1,
-                                                  overflow:
-                                                      TextOverflow.ellipsis,
-                                                  style: YqTheme.monoStyle(
-                                                    color: p.textSecondary,
-                                                    fontSize: 11.5,
-                                                    fontWeight: FontWeight.w500,
-                                                  ),
-                                                ),
-                                              ],
-                                            ),
-                                          ),
-                                          const SizedBox(width: 8),
-                                          Icon(
-                                            Icons.arrow_forward_rounded,
-                                            size: 16,
-                                            color: active
-                                                ? p.navActiveFg
-                                                : p.textMuted,
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                );
-                              },
-                            ),
-                    ),
-                    Divider(height: 1, color: p.border),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 9,
-                      ),
-                      child: Row(
-                        children: [
                           Icon(
-                            Icons.keyboard_return_rounded,
-                            size: 14,
-                            color: p.textMuted,
-                          ),
-                          const SizedBox(width: 5),
-                          Expanded(
-                            child: Text(
-                              '回车直连选中设备，或粘贴 9 位 ID / YQ1. 票据即刻发起远控',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: p.textMuted,
-                                fontSize: 11.5,
-                              ),
-                            ),
-                          ),
-                          TextButton(
-                            onPressed: () => Navigator.of(context).pop(),
-                            child: const Text('关闭'),
+                            Icons.arrow_forward_rounded,
+                            color: p.navActiveFg,
+                            size: 18,
                           ),
                         ],
-                      ),
-                    ),
-                  ],
-                ),
-                Positioned(
-                  top: 0,
-                  left: 0,
-                  right: 0,
-                  child: IgnorePointer(
-                    child: Container(
-                      height: 1,
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          colors: [
-                            specular.withAlpha(0),
-                            specular,
-                            specular,
-                            specular.withAlpha(0),
-                          ],
-                          stops: const [0.0, 0.08, 0.92, 1.0],
-                        ),
                       ),
                     ),
                   ),
                 ),
+              );
+            } else if (sensitive) {
+              results = _emptyState(p, '未识别连接信息', '请粘贴完整的分享内容，或输入 9 位设备 ID。');
+            } else if (matches.isEmpty) {
+              results = _emptyState(
+                p,
+                query.isEmpty ? '还没有可用设备' : '未找到匹配设备',
+                '试试设备名、标签或 9 位 ID，也可以粘贴连接票据。',
+              );
+            } else {
+              results = ListView.builder(
+                controller: _resultsScroll,
+                padding: EdgeInsets.zero,
+                itemExtent: extent,
+                shrinkWrap: true,
+                itemCount: matches.length,
+                itemBuilder: (context, index) => _resultRow(
+                  p,
+                  matches[index],
+                  active: index == _selectedIndex,
+                  narrow: narrow,
+                ),
+              );
+            }
+
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    14,
+                    short ? 2 : 10,
+                    8,
+                    short ? 2 : 10,
+                  ),
+                  child: Row(
+                    children: [
+                      if (!narrow) ...[
+                        Icon(
+                          Icons.search_rounded,
+                          color: p.navActiveFg,
+                          size: 22,
+                        ),
+                        const SizedBox(width: 10),
+                      ],
+                      Expanded(
+                        child: Focus(
+                          canRequestFocus: false,
+                          onKeyEvent: (_, event) => _handleKey(event, extent),
+                          child: TextField(
+                            key: const Key('quick_connect_search_field'),
+                            controller: _queryController,
+                            focusNode: _inputFocusNode,
+                            autofocus: true,
+                            textInputAction: TextInputAction.done,
+                            autocorrect: false,
+                            enableSuggestions: false,
+                            obscureText: sensitive,
+                            onChanged: _onQueryChanged,
+                            onEditingComplete: () {},
+                            onSubmitted: (_) => _submitCurrent(),
+                            style: TextStyle(
+                              color: p.textPrimary,
+                              fontSize: 14.5,
+                            ),
+                            decoration: InputDecoration(
+                              isDense: true,
+                              filled: true,
+                              fillColor: p.cardSubtleBg,
+                              hintText: narrow
+                                  ? '设备名、ID 或票据'
+                                  : '搜索设备名、标签、9 位 ID 或粘贴连接票据',
+                              hintMaxLines: 1,
+                              contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 13,
+                              ),
+                              suffixIcon: query.isEmpty
+                                  ? null
+                                  : IconButton(
+                                      tooltip: '清空',
+                                      onPressed: () {
+                                        _queryController.clear();
+                                        _onQueryChanged('');
+                                        _inputFocusNode.requestFocus();
+                                      },
+                                      icon: const Icon(
+                                        Icons.cancel_outlined,
+                                        size: 18,
+                                      ),
+                                    ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: '关闭',
+                        onPressed: () => Navigator.of(context).pop(),
+                        icon: const Icon(Icons.close_rounded, size: 20),
+                      ),
+                    ],
+                  ),
+                ),
+                Divider(height: 1, color: p.border),
+                Flexible(child: results),
+                if (!short && !narrow) ...[
+                  Divider(height: 1, color: p.border),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 10,
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            matches.isNotEmpty
+                                ? '↑ ↓  选择     Enter  连接     Esc  关闭'
+                                : direct != null && !isLocal
+                                ? 'Enter  连接     Esc  关闭'
+                                : 'Esc  关闭',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: p.textSecondary,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ),
+                        if (matches.isNotEmpty)
+                          Text(
+                            '${_selectedIndex + 1} / ${matches.length}',
+                            style: YqTheme.monoStyle(
+                              color: p.textSecondary,
+                              fontSize: 12,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
               ],
-            ),
-          ),
+            );
+          },
         ),
       ),
     );

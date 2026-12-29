@@ -15,6 +15,37 @@ use yq_ffi::{
 // Serialize tests sharing the process-wide FFI runtime singleton.
 static FFI_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+// Integration tests link the normal library, so its cfg(test) service root
+// does not apply. Give each FFI lifetime its own owner-control directory too.
+fn isolated_profile() -> tempfile::TempDir {
+    let profile = tempfile::tempdir().unwrap();
+    #[cfg(windows)]
+    {
+        let root = profile.path().join("service");
+        // SAFETY: changing the environment is thread-safe on Windows. All
+        // runtime lifetimes in this test binary are serialized by FFI_TEST_LOCK.
+        unsafe { std::env::set_var("YQDESK_PROGRAM_DATA", &root) };
+        assert_eq!(yq_ffi::program_data_root(), root);
+    }
+    profile
+}
+
+// Loopback fixtures must neither resolve the public relay nor merge arbitrary
+// machines discovered on the test runner's network into the device list.
+fn loopback_profile() -> tempfile::TempDir {
+    use yq_core::settings::{SettingsFile, SettingsStore};
+    let profile = isolated_profile();
+    SettingsStore::open(profile.path())
+        .unwrap()
+        .save(&SettingsFile {
+            lan_discovery: false,
+            network_route_mode: "standard".into(),
+            ..SettingsFile::default()
+        })
+        .unwrap();
+    profile
+}
+
 fn take_c_string(ptr: *mut c_char) -> String {
     assert!(!ptr.is_null(), "FFI returned null string pointer");
     // SAFETY: `ptr` was allocated by `yq_ffi_*` and is freed immediately below.
@@ -40,9 +71,81 @@ fn dispatch(cmd: &Value) -> Value {
 }
 
 #[test]
+fn access_setup_survives_cancellation_directory_edits_and_both_explicit_choices() {
+    use yq_core::settings::SettingsStore;
+
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    assert_eq!(yq_ffi::yq_ffi_access_setup_version(), 1);
+    let tmp = isolated_profile();
+    let path = CString::new(tmp.path().to_str().unwrap()).unwrap();
+    let store = SettingsStore::open(tmp.path()).unwrap();
+    let restart = || {
+        unsafe {
+            yq_ffi_shutdown();
+            assert_eq!(yq_ffi_init(path.as_ptr()), 0);
+        }
+        get_state()
+    };
+    for _ in 0..2 {
+        let state = restart();
+        assert_eq!(state["serverUrl"], "https://desktop.homedns.net");
+        assert_eq!(state["needsAccessSetup"], true);
+        assert_eq!(state["allowRemote"], false);
+        assert_eq!(store.load().unwrap().allow_remote, None);
+    }
+    assert_eq!(
+        dispatch(&json!({"op":"save_network","serverUrl":"","registrationCode":""}))["ok"],
+        true
+    );
+    assert_eq!(
+        dispatch(&json!({"op":"set_lan_discovery","enabled":false}))["ok"],
+        true
+    );
+    let pending = restart();
+    assert_eq!(pending["serverUrl"], "");
+    assert_eq!(pending["needsAccessSetup"], true);
+    assert_eq!(pending["allowRemote"], false);
+    assert_eq!(pending["ticket"], "");
+
+    for enabled in [false, true, false] {
+        assert_eq!(
+            dispatch(&json!({"op":"set_allow_remote","enabled":enabled}))["ok"],
+            true
+        );
+        assert_eq!(store.load().unwrap().allow_remote, Some(enabled));
+        let reloaded = restart();
+        assert_eq!(reloaded["needsAccessSetup"], false);
+        assert_eq!(reloaded["allowRemote"], enabled);
+        assert_eq!(reloaded["serverUrl"], "");
+    }
+    unsafe { yq_ffi_shutdown() };
+}
+
+#[test]
+fn damaged_settings_cannot_silently_enable_inbound_access() {
+    let _guard = FFI_TEST_LOCK.lock().unwrap();
+    let tmp = isolated_profile();
+    let path = CString::new(tmp.path().to_str().unwrap()).unwrap();
+    let file = tmp.path().join("settings.json");
+    std::fs::write(&file, "invalid").unwrap();
+    unsafe {
+        yq_ffi_shutdown();
+        assert_eq!(yq_ffi_init(path.as_ptr()), 0);
+    }
+    let failed = dispatch(&json!({"op":"set_allow_remote","enabled":true}));
+    assert_eq!(failed["ok"], false);
+    assert!(!failed["message"].as_str().unwrap().is_empty());
+    let state = get_state();
+    assert_eq!(state["allowRemote"], false);
+    assert_eq!(state["needsAccessSetup"], true);
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "invalid");
+    unsafe { yq_ffi_shutdown() };
+}
+
+#[test]
 fn ffi_c_abi_exposes_r2_r3_schema_persists_crud_across_restart_and_guards_gamepad_bounds() {
     let _guard = FFI_TEST_LOCK.lock().unwrap();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = isolated_profile();
     let dir_c = CString::new(tmp.path().to_str().unwrap()).unwrap();
 
     unsafe {
@@ -267,7 +370,6 @@ fn ffi_c_abi_exposes_r2_r3_schema_persists_crud_across_restart_and_guards_gamepa
 #[test]
 fn read_only_session_refuses_media_fps_and_gamepad_dispatch_synchronously() {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
     use yq_core::protocol::{Codec, DisplayInfo, our_features};
     use yq_core::ticket::{TICKET_TTL, new_ticket};
@@ -279,8 +381,7 @@ fn read_only_session_refuses_media_fps_and_gamepad_dispatch_synchronously() {
         .enable_all()
         .build()
         .unwrap();
-    let stop_srv = Arc::new(AtomicBool::new(false));
-    let stop_srv_clone = Arc::clone(&stop_srv);
+    let (stop_srv, mut stopped) = tokio::sync::oneshot::channel::<()>();
     let (ticket_tx, ticket_rx) = std::sync::mpsc::channel::<String>();
 
     let srv = rt.spawn(async move {
@@ -305,20 +406,14 @@ fn read_only_session_refuses_media_fps_and_gamepad_dispatch_synchronously() {
             height: 720,
         };
         let mut sessions = Vec::new();
-        while !stop_srv_clone.load(Ordering::Relaxed) {
-            if let Ok(Ok(AcceptOutcome::Session(s))) = tokio::time::timeout(
-                Duration::from_millis(100),
-                accept_controller_within(
-                    &ep,
-                    token,
-                    offer.clone(),
-                    false,
-                    Duration::from_secs(5),
-                    our_features(),
-                ),
-            )
-            .await
-            {
+        loop {
+            let result = tokio::select! {
+                _ = &mut stopped => break,
+                result = accept_controller_within(
+                    &ep, token, offer.clone(), false, Duration::from_secs(5), our_features(),
+                ) => result,
+            };
+            if let Ok(AcceptOutcome::Session(s)) = result {
                 sessions.push(Arc::new(s));
             }
         }
@@ -326,7 +421,7 @@ fn read_only_session_refuses_media_fps_and_gamepad_dispatch_synchronously() {
     });
 
     let ticket = ticket_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = loopback_profile();
     let dir_c = CString::new(tmp.path().to_str().unwrap()).unwrap();
     unsafe {
         yq_ffi_shutdown();
@@ -368,7 +463,7 @@ fn read_only_session_refuses_media_fps_and_gamepad_dispatch_synchronously() {
     }
 
     unsafe { yq_ffi_shutdown() };
-    stop_srv.store(true, Ordering::Relaxed);
+    let _ = stop_srv.send(());
     let _ = rt.block_on(srv);
 }
 
@@ -401,7 +496,7 @@ fn account_c_abi_end_to_end_bind_rename_wol_sync_security_and_logout() {
         (srv, base)
     });
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = loopback_profile();
     let dir_c = CString::new(tmp.path().to_str().unwrap()).unwrap();
     unsafe {
         yq_ffi_shutdown();
@@ -571,7 +666,7 @@ fn account_c_abi_end_to_end_bind_rename_wol_sync_security_and_logout() {
 #[test]
 fn share_create_and_share_revoke_c_abi_end_to_end() {
     use std::time::{Duration, Instant};
-    use yq_server::{ServerOpts, run_api};
+    use yq_server::{RelayOpts, ServerOpts, run_api};
 
     let _guard = FFI_TEST_LOCK.lock().unwrap();
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -585,7 +680,14 @@ fn share_create_and_share_revoke_c_abi_end_to_end() {
             http_bind: "127.0.0.1:0".parse().unwrap(),
             db_path: srv_dir.path().join("yq.sqlite"),
             registration_code: Some("ffi-share-reg".into()),
-            relay: None,
+            // Presence starts only after the standby endpoint comes online.
+            // Supply a local relay so registration never needs a public one.
+            relay: Some(RelayOpts {
+                http_bind: Some("127.0.0.1:0".parse().unwrap()),
+                quic_bind: None,
+                public_host: Some("127.0.0.1".into()),
+                restrict_relay: false,
+            }),
             trust_proxy: false,
         })
         .await
@@ -594,7 +696,7 @@ fn share_create_and_share_revoke_c_abi_end_to_end() {
         (srv, base)
     });
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = isolated_profile();
     let dir_c = CString::new(tmp.path().to_str().unwrap()).unwrap();
     unsafe {
         yq_ffi_shutdown();
@@ -644,6 +746,23 @@ fn share_create_and_share_revoke_c_abi_end_to_end() {
         dispatch(&json!({ "op": "toggle_allow_remote", "enabled": false }))["ok"],
         true
     );
+    // Even outgoing-only setup must wake the directory supervisor, using the
+    // selected loopback directory and never the prefilled default directory.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let device_id = loop {
+        let s = get_state();
+        assert_eq!(s["needsAccessSetup"], false);
+        assert_eq!(s["allowRemote"], false);
+        assert_eq!(s["serverUrl"], base);
+        if let Some(id) = s["deviceId"].as_str().filter(|id| !id.is_empty()) {
+            break id.to_owned();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "loopback directory did not register"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
     assert_eq!(
         dispatch(&json!({ "op": "share_create", "ttlSecs": 900 }))["ok"],
         false
@@ -679,26 +798,30 @@ fn share_create_and_share_revoke_c_abi_end_to_end() {
         .expect("share token suffix")
         .to_owned();
 
-    async fn http_get_status(addr: std::net::SocketAddr, path: &str) -> u16 {
+    async fn http_get(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
         let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
         sock.write_all(req.as_bytes()).await.unwrap();
-        let mut buf = [0u8; 256];
-        let n = sock.read(&mut buf).await.unwrap();
-        let head = std::str::from_utf8(&buf[..n]).unwrap_or("");
-        head.lines()
+        let mut response = String::new();
+        sock.read_to_string(&mut response).await.unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").expect("HTTP response");
+        let status = head
+            .lines()
             .next()
             .and_then(|l| l.split_whitespace().nth(1))
             .and_then(|c| c.parse::<u16>().ok())
-            .unwrap_or(0)
+            .unwrap_or(0);
+        (status, body.to_owned())
     }
 
     // Verify the share exists on the server.
     let srv_addr = server.http_addr;
     let share_info_path = format!("/api/v1/share/{token}");
-    let info_status = rt.block_on(http_get_status(srv_addr, &share_info_path));
+    let (info_status, body) = rt.block_on(http_get(srv_addr, &share_info_path));
     assert_eq!(info_status, 200);
+    let info: Value = serde_json::from_str(&body).expect("share metadata");
+    assert_eq!(info["shortId"], device_id);
 
     // 4. Revoke share via `{"op": "share_revoke"}` -> immediate local clear + server 404.
     let rev_resp = dispatch(&json!({ "op": "share_revoke" }));
@@ -711,7 +834,7 @@ fn share_create_and_share_revoke_c_abi_end_to_end() {
     let rev_deadline = Instant::now() + Duration::from_secs(5);
     let mut server_gone = false;
     while Instant::now() < rev_deadline {
-        let code = rt.block_on(http_get_status(srv_addr, &share_info_path));
+        let (code, _) = rt.block_on(http_get(srv_addr, &share_info_path));
         if code == 404 {
             server_gone = true;
             break;

@@ -24,7 +24,9 @@ use std::ffi::c_void;
 use std::sync::{Mutex, PoisonError};
 
 use windows::Win32::Foundation::{FreeLibrary, HANDLE};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, GetThreadDesktop,
     GetUserObjectInformationW, HDESK, OpenInputDesktop, SetThreadDesktop, UOI_NAME,
@@ -38,12 +40,36 @@ const INPUT_DESKTOP_ACCESS: DESKTOP_ACCESS_FLAGS = DESKTOP_ACCESS_FLAGS(0x01FF);
 
 static LAST_OBSERVED_DESKTOP: Mutex<Option<String>> = Mutex::new(None);
 
+struct ThreadDesktopSlot(Cell<*mut c_void>);
+
+impl ThreadDesktopSlot {
+    const fn new() -> Self {
+        Self(Cell::new(std::ptr::null_mut()))
+    }
+
+    fn replace(&self, next: *mut c_void) -> *mut c_void {
+        self.0.replace(next)
+    }
+}
+
+impl Drop for ThreadDesktopSlot {
+    fn drop(&mut self) {
+        let raw = self.0.replace(std::ptr::null_mut());
+        if !raw.is_null() {
+            // SAFETY: Thread is exiting; closing our owned `OpenInputDesktop` handle
+            // releases the kernel reference without leaking across 24/7 sessions.
+            unsafe {
+                let _ = CloseDesktop(HDESK(raw));
+            }
+        }
+    }
+}
+
 thread_local! {
     /// Handle previously acquired via `OpenInputDesktop` and bound to this
-    /// thread via `SetThreadDesktop`. Stored as a raw pointer address so it
-    /// stays `Copy` and is only closed AFTER a newer `SetThreadDesktop` call
-    /// replaces it.
-    static ACTIVE_THREAD_HDESK: Cell<*mut c_void> = const { Cell::new(std::ptr::null_mut()) };
+    /// thread via `SetThreadDesktop`. Closed AFTER a newer `SetThreadDesktop`
+    /// replaces it, or automatically on thread exit via `Drop`.
+    static ACTIVE_THREAD_HDESK: ThreadDesktopSlot = const { ThreadDesktopSlot::new() };
 }
 
 fn record_observed_desktop(name: &str) {
@@ -199,8 +225,8 @@ pub fn try_send_sas() -> bool {
     // SAFETY: dynamically loading standard Windows `sas.dll` and resolving the
     // documented `VOID WINAPI SendSAS(BOOL AsUser)` export.
     unsafe {
-        let Ok(module) = LoadLibraryW(w!("sas.dll")) else {
-            tracing::debug!("LoadLibraryW(sas.dll) failed");
+        let Ok(module) = LoadLibraryExW(w!("sas.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else {
+            tracing::debug!("LoadLibraryExW(sas.dll, SYSTEM32) failed");
             return false;
         };
         let proc = GetProcAddress(module, s!("SendSAS"));

@@ -1,0 +1,317 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:yqdesk_flutter/main.dart';
+import 'package:yqdesk_flutter/src/bridge/yq_ffi_bridge.dart';
+import 'package:yqdesk_flutter/src/models/gnb_network.dart';
+import 'package:yqdesk_flutter/src/models/yq_state.dart';
+
+const _peer = YqGnbPeer(
+  nodeId: 2,
+  label: '工作站',
+  virtualIp: '10.199.0.2',
+  direct: true,
+  latencyMs: 8,
+);
+const _device = YqDeviceItem(
+  id: '619204831',
+  name: '设计部渲染主机',
+  platform: 'Windows',
+  online: true,
+  controlled: false,
+  gnbIp: '10.199.0.2',
+);
+const _lan = YqLanDeviceItem(
+  id: 'lan:ZGVzaWdu',
+  endpointId: '1234',
+  shortId: '619204831',
+  name: '设计部渲染主机',
+  gnbIp: '10.199.0.2',
+);
+const _state = YqState(
+  deviceId: '482910635',
+  networkRouteMode: 'gnb_first',
+  gnb: YqGnbState(
+    supported: true,
+    enabled: true,
+    running: true,
+    binaryFound: true,
+    wintunFound: true,
+    localNodeId: 1,
+    virtualIp: '10.199.0.1',
+    directPeerCount: 2,
+    peers: [
+      _peer,
+      YqGnbPeer(
+        nodeId: 3,
+        label: '异地节点',
+        virtualIp: '10.199.0.3',
+        direct: true,
+      ),
+    ],
+  ),
+  devices: [_device],
+);
+const _connectKey = Key('gnb_connect_10.199.0.2');
+
+Future<YqFfiBridge> _pump(
+  WidgetTester tester,
+  YqState state, {
+  Size size = const Size(1280, 860),
+  ThemeMode mode = ThemeMode.light,
+}) async {
+  final bridge = YqFfiBridge.mock(initialState: state);
+  addTearDown(bridge.dispose);
+  tester.view.physicalSize = size;
+  tester.view.devicePixelRatio = 1;
+  addTearDown(tester.view.reset);
+  await tester.pumpWidget(YqDeskApp(bridge: bridge, initialThemeMode: mode));
+  await tester.pumpAndSettle();
+  return bridge;
+}
+
+void main() {
+  test('A subnet, notice or name is not evidence of a session path', () {
+    expect(
+      const YqSessionState(
+        peerLabel: '10.199.0.2',
+        notice: 'GNB 连接失败',
+      ).resolvedLinkLabel,
+      '正在确认线路',
+    );
+    expect(
+      const YqSessionState(hudPathKind: 'p2p').resolvedLinkLabel,
+      'P2P 直连',
+    );
+    expect(
+      const YqSessionState(hudRelay: true, peerLabel: 'GNB').resolvedLinkLabel,
+      'Relay 中继',
+    );
+    expect(_device.isGnbDirect, isFalse);
+    expect(_lan.isGnbDirect, isFalse);
+  });
+
+  test('Only an active, positively reported tunnel and a known target enable connect', () {
+    final network = GnbNetwork(_state);
+    expect(network.nodes.first.device, _device);
+    expect(network.nodes.first.canConnect, isTrue);
+    expect(network.nodes.first.matches('619 204 831'), isTrue);
+    final changed = GnbNetwork(
+      _state.copyWith(gnb: _state.gnb.copyWith(generation: 1)),
+    );
+    expect(changed.stillMatches(network.nodes.first, _state.gnb), isFalse);
+    expect(network.nodes.last.direct, isTrue);
+    expect(network.nodes.last.canConnect, isFalse);
+    for (final state in [
+      _state.copyWith(gnb: _state.gnb.copyWith(running: false)),
+      _state.copyWith(
+        gnb: _state.gnb.copyWith(peers: []),
+        devices: [_device.copyWith(gnbDirect: true)],
+      ),
+      _state.copyWith(
+        gnb: _state.gnb.copyWith(peers: [_peer.copyWith(direct: false)]),
+        devices: [_device.copyWith(gnbDirect: true)],
+      ),
+      _state.copyWith(devices: [_device.copyWith(gnbDirect: false)]),
+    ]) {
+      final node = GnbNetwork(state).at(_peer.virtualIp)!;
+      expect(node.direct, isFalse);
+      expect(node.canConnect, isFalse);
+    }
+    for (final state in [
+      _state.copyWith(networkRouteMode: 'standard'),
+      _state.copyWith(gnb: _state.gnb.copyWith(busy: true)),
+      _state.copyWith(devices: [_device.copyWith(online: false)]),
+      _state.copyWith(
+        devices: [
+          YqDeviceItem.fromJson({..._device.toJson(), 'id': '10.199.0.2'}),
+        ],
+      ),
+    ]) {
+      final node = GnbNetwork(state).at(_peer.virtualIp)!;
+      expect(node.direct, isTrue);
+      expect(node.canConnect, isFalse);
+    }
+  });
+
+  test('Self and ambiguous addresses are never dialled. Aliases coalesce only with evidence', () {
+    final lan = GnbNetwork(_state.copyWith(lanDevices: [_lan]));
+    expect(lan.nodes, hasLength(2));
+    expect(lan.nodes.first.device!.effectiveTarget, _lan.id);
+    expect(lan.nodes.first.canConnect, isTrue);
+    expect(
+      GnbNetwork(_state.copyWith(deviceId: '619 204 831')).at(_peer.virtualIp),
+      isNull,
+    );
+    expect(
+      GnbNetwork(_state.copyWith(gnb: _state.gnb.copyWith(localNodeId: 2)))
+          .at(_peer.virtualIp),
+      isNull,
+    );
+    for (final state in [
+      _state.copyWith(
+        devices: [
+          _device,
+          YqDeviceItem.fromJson({..._device.toJson(), 'id': '111222333'}),
+        ],
+      ),
+      _state.copyWith(lanDevices: [_lan.copyWith(shortId: '')]),
+      _state.copyWith(
+        lanDevices: [
+          _lan,
+          _lan.copyWith(id: 'lan:different'),
+        ],
+      ),
+      _state.copyWith(
+        devices: [
+          _device,
+          _device.copyWith(gnbIp: '10.199.0.3'),
+        ],
+      ),
+      _state.copyWith(
+        gnb: _state.gnb.copyWith(peers: [_peer, _peer.copyWith(nodeId: 5)]),
+      ),
+    ]) {
+      final node = GnbNetwork(state).at(_peer.virtualIp)!;
+      expect(node.conflict, isTrue);
+      expect(node.canConnect, isFalse);
+    }
+  });
+
+  testWidgets(
+    'GNB-first opens directly. Filter and submit through normal authentication',
+    (tester) async {
+      final bridge = await _pump(tester, _state.copyWith(lanDevices: [_lan]));
+      expect(find.text('已打通 2 个内网节点'), findsOneWidget);
+      expect(find.textContaining('未匹配 YQdesk 设备'), findsOneWidget);
+      expect(find.byKey(const Key('gnb_connect_10.199.0.3')), findsNothing);
+      final search = find.byKey(const Key('gnb_search'));
+      await tester.enterText(search, '10.199.0.3');
+      await tester.pumpAndSettle();
+      expect(find.byKey(_connectKey), findsNothing);
+      await tester.enterText(search, '设计部');
+      await tester.pumpAndSettle();
+      bridge.clearMockInputLogs();
+      await tester.tap(find.byKey(_connectKey));
+      await tester.pumpAndSettle();
+      expect(bridge.mockDispatchedCommands, isEmpty);
+      await tester.enterText(
+        find.byKey(const Key('password_connect_code_field')),
+        '12345678',
+      );
+      await tester.tap(find.byKey(const Key('password_connect_submit_btn')));
+      await tester.pump();
+      final command = bridge.mockDispatchedCommands.singleWhere(
+        (c) => c['op'] == 'connect',
+      );
+      expect(command['target'], _lan.id);
+      expect(command['permission'], 'control');
+      expect(command['code'], '12345678');
+    },
+  );
+
+  testWidgets('Open the status badge without changing automatic routing', (
+    tester,
+  ) async {
+    final bridge = await _pump(
+      tester,
+      _state.copyWith(networkRouteMode: 'auto'),
+    );
+    bridge.clearMockInputLogs();
+    await tester.tap(find.byKey(const Key('open_gnb_status')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(_connectKey), findsOneWidget);
+    expect(bridge.mockDispatchedCommands, isEmpty);
+    expect(bridge.state.networkRouteMode, 'auto');
+    await tester.tap(find.byKey(const Key('gnb_refresh_status')));
+    await tester.pumpAndSettle();
+    expect(bridge.mockDispatchedCommands.single['op'], 'gnb_refresh');
+  });
+
+  testWidgets('A changed room while entering a password prevents dispatch', (
+    tester,
+  ) async {
+    final bridge = await _pump(tester, _state);
+    await tester.tap(find.byKey(_connectKey));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const Key('password_connect_code_field')),
+      '12345678',
+    );
+    bridge.clearMockInputLogs();
+    bridge.setMockState(
+      _state.copyWith(
+        gnb: _state.gnb.copyWith(mode: 'room', roomId: 'new'),
+      ),
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('password_connect_submit_btn')));
+    await tester.pumpAndSettle();
+    expect(bridge.mockDispatchedCommands, isEmpty);
+    expect(find.textContaining('内网状态已改变'), findsOneWidget);
+  });
+
+  testWidgets(
+    'Standard policy keeps normal home, shows why, and links to visible route controls',
+    (tester) async {
+      final bridge = await _pump(
+        tester,
+        _state.copyWith(networkRouteMode: 'standard'),
+      );
+      expect(find.byKey(_connectKey), findsNothing);
+      await tester.tap(find.byKey(const Key('nav_item_gnb')));
+      await tester.pumpAndSettle();
+      expect(find.text('标准连接已启用'), findsOneWidget);
+      expect(find.byKey(_connectKey), findsNothing);
+      await tester.tap(find.byKey(const Key('gnb_setup')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('route_mode_gnb_first_btn')).hitTestable(),
+        findsOneWidget,
+      );
+      expect(bridge.state.networkRouteMode, 'standard');
+    },
+  );
+
+  testWidgets(
+    'Missing components link to GNB configuration without starting a service',
+    (tester) async {
+      final bridge = await _pump(
+        tester,
+        _state.copyWith(gnb: const YqGnbState(supported: true)),
+      );
+      expect(find.text('组网组件不完整'), findsOneWidget);
+      expect(find.textContaining('gnb.exe 和 wintun.dll'), findsOneWidget);
+      bridge.clearMockInputLogs();
+      await tester.tap(find.byKey(const Key('gnb_setup')));
+      await tester.pumpAndSettle();
+      final y = tester.getTopLeft(find.byKey(const Key('network_gnb_card'))).dy;
+      expect(y, inInclusiveRange(0, 300));
+      expect(bridge.mockDispatchedCommands, isEmpty);
+    },
+  );
+
+  for (final mode in [ThemeMode.light, ThemeMode.dark]) {
+    testWidgets('Narrow GNB list, search and status updates in $mode', (
+      tester,
+    ) async {
+      final bridge = await _pump(
+        tester,
+        _state,
+        size: const Size(320, 720),
+        mode: mode,
+      );
+      expect(find.text('已打通 2 个内网节点'), findsOneWidget);
+      expect(find.text('内网'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.enterText(find.byKey(const Key('gnb_search')), 'no match');
+      await tester.pumpAndSettle();
+      expect(find.text('没有匹配的节点'), findsOneWidget);
+      bridge.setMockState(
+        _state.copyWith(gnb: _state.gnb.copyWith(running: false)),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('内网尚未就绪'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
+}

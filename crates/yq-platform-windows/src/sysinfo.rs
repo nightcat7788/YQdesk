@@ -594,6 +594,12 @@ pub struct SpawnedUserProcess {
     pub pid: u32,
 }
 
+impl std::os::windows::io::AsRawHandle for SpawnedUserProcess {
+    fn as_raw_handle(&self) -> RawHandle {
+        self.process.raw().0
+    }
+}
+
 impl SpawnedUserProcess {
     /// Non-blocking check for process exit, mirroring `Child::try_wait`.
     pub fn try_wait(&self) -> Result<Option<i32>, String> {

@@ -606,6 +606,24 @@ pub fn save_direct_physical_nic(data_dir: &Path, enabled: bool) -> Result<(), Se
     store.save(&loaded)
 }
 
+pub fn save_network_route_mode(data_dir: &Path, mode: &str) -> Result<String, SettingsError> {
+    let normalized = yq_core::settings::normalize_network_route_mode(mode).to_owned();
+    let _guard = lock_settings_rmw();
+    let store = SettingsStore::open(data_dir)?;
+    let mut loaded = store.load()?;
+    loaded.network_route_mode = normalized.clone();
+    store.save(&loaded)?;
+    Ok(normalized)
+}
+
+pub(crate) fn save_allow_remote(data_dir: &Path, allow: Option<bool>) -> Result<(), SettingsError> {
+    let _guard = lock_settings_rmw();
+    let store = SettingsStore::open(data_dir)?;
+    let mut loaded = store.load()?;
+    loaded.allow_remote = allow;
+    store.save(&loaded)
+}
+
 pub fn save_overlay_show(data_dir: &Path, show: bool) -> Result<(), SettingsError> {
     let _guard = lock_settings_rmw();
     let store = SettingsStore::open(data_dir)?;

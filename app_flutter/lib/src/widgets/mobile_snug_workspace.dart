@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
+import 'stream_hud.dart' show YqRouteStyle;
 
 /// Portrait mobile (`< 600dp`) 40pt top window & stream-mode capsule.
 ///
@@ -79,14 +80,16 @@ class YqMobileSnugTopCapsule extends StatelessWidget {
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            Container(
-                              width: 7,
-                              height: 7,
-                              decoration: BoxDecoration(
-                                color: session.hudRelay
-                                    ? const Color(0xFFF59E0B)
-                                    : const Color(0xFF22C55E),
-                                shape: BoxShape.circle,
+                            Semantics(
+                              label: session.resolvedLinkLabel,
+                              child: Container(
+                                key: const Key('snug_route_indicator'),
+                                width: 7,
+                                height: 7,
+                                decoration: BoxDecoration(
+                                  color: session.activeRoute.badgeColor,
+                                  shape: BoxShape.circle,
+                                ),
                               ),
                             ),
                             const SizedBox(width: 7),
@@ -174,7 +177,8 @@ class YqMobileSnugThumbDock extends StatelessWidget {
     required this.viewportScale,
     required this.onToggleTouchMode,
     required this.onCycleZoom,
-    required this.onOpenSoftKeyboard,
+    this.onToggleSoftKeyboard,
+    this.softKeyboardOpen = false,
     required this.onToggleVirtualKeybar,
     required this.onRightClick,
   });
@@ -183,7 +187,8 @@ class YqMobileSnugThumbDock extends StatelessWidget {
   final double viewportScale;
   final VoidCallback onToggleTouchMode;
   final VoidCallback onCycleZoom;
-  final VoidCallback onOpenSoftKeyboard;
+  final VoidCallback? onToggleSoftKeyboard;
+  final bool softKeyboardOpen;
   final VoidCallback onToggleVirtualKeybar;
   final VoidCallback onRightClick;
 
@@ -258,19 +263,29 @@ class YqMobileSnugThumbDock extends StatelessWidget {
                             ),
                           ),
                           if (!session.readOnly) ...[
-                            Expanded(
-                              child: _SnugDockBtn(
-                                key: const Key('narrow_ime_btn'),
-                                icon: Icons.translate_rounded,
-                                label: '输入',
-                                accent: const Color(0xFFFDE68A),
-                                onTap: onOpenSoftKeyboard,
+                            if (onToggleSoftKeyboard != null)
+                              Expanded(
+                                child: Semantics(
+                                  label: '虚拟键盘',
+                                  toggled: softKeyboardOpen,
+                                  child: _SnugDockBtn(
+                                    key: const Key('narrow_ime_btn'),
+                                    icon: softKeyboardOpen
+                                        ? Icons.keyboard_hide_rounded
+                                        : Icons.keyboard_alt_outlined,
+                                    label: softKeyboardOpen ? '收起' : '键盘',
+                                    accent: softKeyboardOpen
+                                        ? const Color(0xFFFB923C)
+                                        : const Color(0xFFFDE68A),
+                                    active: softKeyboardOpen,
+                                    onTap: onToggleSoftKeyboard!,
+                                  ),
+                                ),
                               ),
-                            ),
                             Expanded(
                               child: _SnugDockBtn(
                                 key: const Key('narrow_keybar_btn'),
-                                icon: Icons.keyboard_alt_outlined,
+                                icon: Icons.keyboard_command_key_rounded,
                                 label: '按键',
                                 accent: const Color(0xFFFDBA74),
                                 onTap: onToggleVirtualKeybar,

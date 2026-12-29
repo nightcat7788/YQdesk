@@ -8,6 +8,18 @@ import '../models/yq_state.dart';
 import '../theme/yq_theme.dart';
 import 'stream_viewport_controls.dart';
 
+/// Shared by the expanded HUD, the mobile header and the reconnect banner.
+extension YqRouteStyle on YqSessionRoute {
+  Color get badgeColor => switch (this) {
+    YqSessionRoute.lan || YqSessionRoute.gnb => YqTheme.emerald,
+    YqSessionRoute.p2p => const Color(0xFF22C55E),
+    YqSessionRoute.selfRelay ||
+    YqSessionRoute.legacyRelay => const Color(0xFFF59E0B),
+    YqSessionRoute.publicRelay => const Color(0xFFF97316),
+    YqSessionRoute.unknown => const Color(0xFF94A3B8),
+  };
+}
+
 /// Titanium Graphite draggable magnetic floating ball + flat Level-1 control
 /// center + optional compact Network Details overlay rendered above the stream
 /// canvas.
@@ -22,6 +34,8 @@ class YqStreamHud extends StatefulWidget {
     required this.isFileDrawerOpen,
     this.isTerminalDrawerOpen = false,
     this.isKeybarOpen = false,
+    this.onToggleSoftKeyboard,
+    this.softKeyboardOpen = false,
     this.isGamepadOpen = false,
     this.isKeymapOpen = false,
     this.isPortForwardDrawerOpen = false,
@@ -52,6 +66,7 @@ class YqStreamHud extends StatefulWidget {
     this.onToggleBorderless,
     this.onSelectViewportScale,
     this.onSelectDropTarget,
+    this.onTriggerGnbHotUpgrade,
     required this.onRequestDisconnect,
     required this.onTextInputFocusChanged,
   });
@@ -64,6 +79,8 @@ class YqStreamHud extends StatefulWidget {
   final bool isFileDrawerOpen;
   final bool isTerminalDrawerOpen;
   final bool isKeybarOpen;
+  final VoidCallback? onToggleSoftKeyboard;
+  final bool softKeyboardOpen;
   final bool isGamepadOpen;
   final bool isKeymapOpen;
   final bool isPortForwardDrawerOpen;
@@ -93,6 +110,7 @@ class YqStreamHud extends StatefulWidget {
   final VoidCallback onToggleFullscreen;
   final VoidCallback? onToggleBorderless;
   final ValueChanged<double>? onSelectViewportScale;
+  final VoidCallback? onTriggerGnbHotUpgrade;
   final ValueChanged<YqDropTarget>? onSelectDropTarget;
   final VoidCallback onRequestDisconnect;
   final ValueChanged<bool> onTextInputFocusChanged;
@@ -248,23 +266,8 @@ class _YqStreamHudState extends State<YqStreamHud> {
     return Alignment(ax, ay);
   }
 
-  (String, Color) _resolveLinkBadge(YqSessionState session) {
-    if (session.hudRelay) {
-      return ('Relay 中继', const Color(0xFFF59E0B));
-    }
-    final combined =
-        '${session.peerLabel} ${session.notice} ${session.hudTelemetry}'
-            .toLowerCase();
-    if (combined.contains('10.199.') || combined.contains('gnb')) {
-      return ('GNB P2P', YqTheme.emerald);
-    }
-    return ('P2P 直连', const Color(0xFF22C55E));
-  }
-
   String _formatTopTelemetry(YqSessionState session, {bool compact = false}) {
-    final fpsVal = session.fps > 0
-        ? '${session.fps}'
-        : (session.targetFps > 0 ? '${session.targetFps}' : '60');
+    final fpsVal = session.fps > 0 ? '${session.fps}' : '--';
     if (compact) {
       final rttCompact = session.rttMs > 0 ? '${session.rttMs}ms' : '--ms';
       return '${fpsVal}FPS·$rttCompact';
@@ -394,7 +397,6 @@ class _YqStreamHudState extends State<YqStreamHud> {
                     key: const Key('hud_network_details_card'),
                     session: session,
                     signalColor: _signalColor(session.signal),
-                    linkBadge: _resolveLinkBadge(session),
                     onClose: () => setState(() => _showNetworkDetails = false),
                   ),
                 ),
@@ -474,178 +476,177 @@ class _YqStreamHudState extends State<YqStreamHud> {
       duration: const Duration(milliseconds: 140),
       curve: Curves.easeOutCubic,
       child: DecoratedBox(
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(999),
-              boxShadow: [
-                const BoxShadow(
-                  color: Color(0x70000000),
-                  blurRadius: 18,
-                  offset: Offset(0, 6),
-                ),
-                BoxShadow(
-                  color: (session.privacyMode
-                          ? const Color(0xFFF97316)
-                          : signalColor)
-                      .withAlpha(_isHovered ? 64 : 28),
-                  blurRadius: _isHovered ? 16 : 10,
-                  spreadRadius: -2,
-                ),
-              ],
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(999),
+          boxShadow: [
+            const BoxShadow(
+              color: Color(0x70000000),
+              blurRadius: 18,
+              offset: Offset(0, 6),
             ),
-            child: ClipRRect(
+            BoxShadow(
+              color:
+                  (session.privacyMode ? const Color(0xFFF97316) : signalColor)
+                      .withAlpha(_isHovered ? 64 : 28),
+              blurRadius: _isHovered ? 16 : 10,
+              spreadRadius: -2,
+            ),
+          ],
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(999),
+          child: BackdropFilter(
+            filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+            child: Material(
+              color: Colors.transparent,
               borderRadius: BorderRadius.circular(999),
-              child: BackdropFilter(
-                filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
-                child: Material(
-                  color: Colors.transparent,
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 160),
+                height: _ballHeight,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(999),
-                  child: AnimatedContainer(
-                    duration: const Duration(milliseconds: 160),
-                    height: _ballHeight,
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(999),
-                      gradient: LinearGradient(
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                        colors: _isHovered
-                            ? const [Color(0xEB23252B), Color(0xF017181B)]
-                            : const [Color(0xDE1B1C20), Color(0xE8141518)],
-                      ),
-                      border: Border.all(
-                        color: session.privacyMode
-                            ? const Color(0xCCF97316)
-                            : (_isHovered
-                                  ? const Color(0xCCEA580C)
-                                  : const Color(0xFF2A2C32)),
-                        width: 1.0,
-                      ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        _SignalDot(color: signalColor),
-                        const SizedBox(width: 7),
-                        Text(
-                          metricText,
-                          style: YqTheme.monoStyle(
-                            color: const Color(0xFFF4F4F5),
-                            fontSize: 12.2,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                        if (session.colorMode == YqColorMode.yuv444) ...[
-                          const SizedBox(width: 6),
-                          Container(
-                            key: const Key('hud_ball_color_badge'),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 5,
-                              vertical: 1,
-                            ),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF2B190E),
-                              borderRadius: BorderRadius.circular(999),
-                              border: Border.all(
-                                color: const Color(0xAAEA580C),
-                                width: 1.0,
-                              ),
-                            ),
-                            child: Text(
-                              '4:4:4',
-                              style: YqTheme.monoStyle(
-                                color: const Color(0xFFFDBA74),
-                                fontSize: 9.5,
-                                fontWeight: FontWeight.w800,
-                              ),
-                            ),
-                          ),
-                        ],
-                        if (session.targetFps >= 120) ...[
-                          const SizedBox(width: 5),
-                          Container(
-                            key: const Key('hud_ball_fps_badge'),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 5,
-                              vertical: 1,
-                            ),
-                            decoration: BoxDecoration(
-                              color: const Color(0x2E10B981),
-                              borderRadius: BorderRadius.circular(999),
-                              border: Border.all(
-                                color: const Color(0x9910B981),
-                                width: 1.0,
-                              ),
-                            ),
-                            child: Text(
-                              '${session.targetFps}Hz',
-                              style: YqTheme.monoStyle(
-                                color: const Color(0xFF6EE7B7),
-                                fontSize: 9.5,
-                                fontWeight: FontWeight.w800,
-                              ),
-                            ),
-                          ),
-                        ],
-                        if (session.privacyMode) ...[
-                          const SizedBox(width: 6),
-                          const Tooltip(
-                            message: '隐私屏保护中',
-                            child: Icon(
-                              Icons.visibility_off_rounded,
-                              size: 14,
-                              color: Color(0xFFFDBA74),
-                            ),
-                          ),
-                        ],
-                        if (session.relativeMouse) ...[
-                          const SizedBox(width: 5),
-                          const Tooltip(
-                            message: '游戏鼠标锁定中 (Ctrl+Alt+M 解锁)',
-                            child: Icon(
-                              Icons.sports_esports_rounded,
-                              size: 14,
-                              color: Color(0xFFFBBF24),
-                            ),
-                          ),
-                        ],
-                        if (activeTransfers > 0) ...[
-                          const SizedBox(width: 6),
-                          Container(
-                            key: const Key('hud_ball_transfer_badge'),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 5,
-                              vertical: 1,
-                            ),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFFEA580C),
-                              borderRadius: BorderRadius.circular(999),
-                            ),
-                            child: Text(
-                              '$activeTransfers',
-                              style: YqTheme.monoStyle(
-                                color: Colors.white,
-                                fontSize: 10,
-                                fontWeight: FontWeight.w800,
-                              ),
-                            ),
-                          ),
-                        ],
-                        const SizedBox(width: 4),
-                        Icon(
-                          Icons.tune_rounded,
-                          size: 14,
-                          color: _isHovered
-                              ? const Color(0xFFF4F4F5)
-                              : const Color(0xFFA1A1AA),
-                        ),
-                      ],
-                    ),
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: _isHovered
+                        ? const [Color(0xEB23252B), Color(0xF017181B)]
+                        : const [Color(0xDE1B1C20), Color(0xE8141518)],
                   ),
+                  border: Border.all(
+                    color: session.privacyMode
+                        ? const Color(0xCCF97316)
+                        : (_isHovered
+                              ? const Color(0xCCEA580C)
+                              : const Color(0xFF2A2C32)),
+                    width: 1.0,
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _SignalDot(color: signalColor),
+                    const SizedBox(width: 7),
+                    Text(
+                      metricText,
+                      style: YqTheme.monoStyle(
+                        color: const Color(0xFFF4F4F5),
+                        fontSize: 12.2,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    if (session.colorMode == YqColorMode.yuv444) ...[
+                      const SizedBox(width: 6),
+                      Container(
+                        key: const Key('hud_ball_color_badge'),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 5,
+                          vertical: 1,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF2B190E),
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                            color: const Color(0xAAEA580C),
+                            width: 1.0,
+                          ),
+                        ),
+                        child: Text(
+                          '4:4:4',
+                          style: YqTheme.monoStyle(
+                            color: const Color(0xFFFDBA74),
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                    ],
+                    if (session.targetFps >= 120) ...[
+                      const SizedBox(width: 5),
+                      Container(
+                        key: const Key('hud_ball_fps_badge'),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 5,
+                          vertical: 1,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0x2E10B981),
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(
+                            color: const Color(0x9910B981),
+                            width: 1.0,
+                          ),
+                        ),
+                        child: Text(
+                          '${session.targetFps}Hz',
+                          style: YqTheme.monoStyle(
+                            color: const Color(0xFF6EE7B7),
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                    ],
+                    if (session.privacyMode) ...[
+                      const SizedBox(width: 6),
+                      const Tooltip(
+                        message: '隐私屏保护中',
+                        child: Icon(
+                          Icons.visibility_off_rounded,
+                          size: 14,
+                          color: Color(0xFFFDBA74),
+                        ),
+                      ),
+                    ],
+                    if (session.relativeMouse) ...[
+                      const SizedBox(width: 5),
+                      const Tooltip(
+                        message: '游戏鼠标锁定中 (Ctrl+Alt+M 解锁)',
+                        child: Icon(
+                          Icons.sports_esports_rounded,
+                          size: 14,
+                          color: Color(0xFFFBBF24),
+                        ),
+                      ),
+                    ],
+                    if (activeTransfers > 0) ...[
+                      const SizedBox(width: 6),
+                      Container(
+                        key: const Key('hud_ball_transfer_badge'),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 5,
+                          vertical: 1,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFEA580C),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          '$activeTransfers',
+                          style: YqTheme.monoStyle(
+                            color: Colors.white,
+                            fontSize: 10,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                    ],
+                    const SizedBox(width: 4),
+                    Icon(
+                      Icons.tune_rounded,
+                      size: 14,
+                      color: _isHovered
+                          ? const Color(0xFFF4F4F5)
+                          : const Color(0xFFA1A1AA),
+                    ),
+                  ],
                 ),
               ),
             ),
           ),
-        );
+        ),
+      ),
+    );
 
     if (_collapseEpoch > 0 && !disableAnimations) {
       ballVisual = TweenAnimationBuilder<double>(
@@ -763,11 +764,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
             blurRadius: 28,
             offset: Offset(0, 12),
           ),
-          BoxShadow(
-            color: Color(0x1FEA580C),
-            blurRadius: 22,
-            spreadRadius: -6,
-          ),
+          BoxShadow(color: Color(0x1FEA580C), blurRadius: 22, spreadRadius: -6),
         ],
       ),
       child: ClipRRect(
@@ -786,10 +783,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
                   end: Alignment.bottomCenter,
                   colors: [Color(0xEB1B1C20), Color(0xF2141518)],
                 ),
-                border: Border.all(
-                  color: const Color(0xFF2A2C32),
-                  width: 1.0,
-                ),
+                border: Border.all(color: const Color(0xFF2A2C32), width: 1.0),
               ),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -906,7 +900,15 @@ class _YqStreamHudState extends State<YqStreamHud> {
   }
 
   Widget _buildTopBar(YqSessionState session) {
-    final (linkLabel, linkColor) = _resolveLinkBadge(session);
+    final route = session.activeRoute;
+    final linkLabel = route.label;
+    final peerGnbIp = session.hudPeerGnbIp.trim();
+    final isGnbActive = route == YqSessionRoute.gnb;
+    final gnbChipColor = isGnbActive
+        ? YqTheme.emerald
+        : (session.canUpgradeToGnb
+              ? const Color(0xFFF59E0B)
+              : const Color(0xFF94A3B8));
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -916,6 +918,22 @@ class _YqStreamHudState extends State<YqStreamHud> {
           text: _formatTopTelemetry(session, compact: compact),
           compact: compact,
         );
+        final gnbIpChip = peerGnbIp.isNotEmpty
+            ? Tooltip(
+                message: isGnbActive
+                    ? '正在使用 GNB 内网，对端地址 $peerGnbIp'
+                    : (session.canUpgradeToGnb
+                          ? '已验证对端地址 $peerGnbIp，可切换至 GNB 内网'
+                          : '对端 GNB 地址 $peerGnbIp（$linkLabel）'),
+                child: _HudBadge(
+                  key: const Key('hud_top_gnb_ip_chip'),
+                  label: isGnbActive ? peerGnbIp : 'GNB $peerGnbIp',
+                  color: gnbChipColor,
+                  glowDot: isGnbActive || session.canUpgradeToGnb,
+                  mono: true,
+                ),
+              )
+            : null;
 
         final disconnectBtn = Material(
           color: const Color(0xFFDC2626),
@@ -976,9 +994,13 @@ class _YqStreamHudState extends State<YqStreamHud> {
                 _HudBadge(
                   key: const Key('hud_top_link_capsule'),
                   label: linkLabel,
-                  color: linkColor,
-                  glowDot: !session.hudRelay,
+                  color: route.badgeColor,
+                  glowDot: route.isDirect,
                 ),
+                if (gnbIpChip != null && !compact) ...[
+                  const SizedBox(width: 5),
+                  gnbIpChip,
+                ],
                 if (session.readOnly) ...[
                   const SizedBox(width: 5),
                   const _HudBadge(label: '仅观看', color: Color(0xFFF97316)),
@@ -992,12 +1014,48 @@ class _YqStreamHudState extends State<YqStreamHud> {
               alignment: WrapAlignment.spaceBetween,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                telemetryChip,
+                Wrap(
+                  spacing: compact ? 4 : 6,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    telemetryChip,
+                    if (gnbIpChip != null && compact) gnbIpChip,
+                  ],
+                ),
                 Wrap(
                   spacing: compact ? 3 : 4,
                   runSpacing: 4,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
+                    if (session.canUpgradeToGnb &&
+                        widget.onTriggerGnbHotUpgrade != null)
+                      _TopActionChip(
+                        key: const Key('hud_gnb_hot_upgrade_btn'),
+                        icon: Icons.bolt_rounded,
+                        label: compact ? '切换 GNB' : '切换至 GNB 内网',
+                        active: true,
+                        compact: compact,
+                        onTap: widget.onTriggerGnbHotUpgrade!,
+                      ),
+                    if (!session.readOnly &&
+                        widget.onToggleSoftKeyboard != null)
+                      Semantics(
+                        toggled: widget.softKeyboardOpen,
+                        child: _TopActionChip(
+                          key: const Key('hud_action_soft_keyboard'),
+                          icon: widget.softKeyboardOpen
+                              ? Icons.keyboard_hide_rounded
+                              : Icons.keyboard_alt_outlined,
+                          label: widget.softKeyboardOpen ? '收起键盘' : '虚拟键盘',
+                          active: widget.softKeyboardOpen,
+                          compact: compact,
+                          onTap: () {
+                            _collapsePanel();
+                            widget.onToggleSoftKeyboard?.call();
+                          },
+                        ),
+                      ),
                     _TopActionChip(
                       key: const Key('hud_net_details_toggle'),
                       icon: Icons.speed_rounded,
@@ -1148,9 +1206,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
 
               // Inline 3-tier quality segmented capsule.
               Tooltip(
-                message: session.qualitySupported
-                    ? '实时切换画面质量档位'
-                    : '远端暂不支持画质切换',
+                message: session.qualitySupported ? '实时切换画面质量档位' : '远端暂不支持画质切换',
                 child: Container(
                   key: const Key('hud_quality_switcher'),
                   padding: const EdgeInsets.all(2),
@@ -1459,7 +1515,7 @@ class _YqStreamHudState extends State<YqStreamHud> {
       (compact) => _ActionTile(
         key: const Key('hud_action_virtual_keybar'),
         icon: Icons.keyboard_alt_outlined,
-        label: '虚拟按键',
+        label: '功能按键',
         active: widget.isKeybarOpen,
         activeAccent: const Color(0xFFF97316),
         compactHorizontal: compact,
@@ -1529,7 +1585,9 @@ class _YqStreamHudState extends State<YqStreamHud> {
         compactHorizontal: compact,
         tooltip: session.readOnly
             ? '仅观看模式下不可使用手柄透传'
-            : (!session.gamepadSupported ? '远端暂不支持 XInput 手柄' : '打开虚拟 Xbox 手柄浮层与透传控制'),
+            : (!session.gamepadSupported
+                  ? '远端暂不支持 XInput 手柄'
+                  : '打开虚拟 Xbox 手柄浮层与透传控制'),
         onTap:
             (session.readOnly ||
                 !session.gamepadSupported ||
@@ -1558,20 +1616,14 @@ class _YqStreamHudState extends State<YqStreamHud> {
         active: false,
         activeAccent: const Color(0xFFF43F5E),
         compactHorizontal: compact,
-        tooltip: session.readOnly
-            ? '仅观看模式下不可录制或执行快捷键宏'
-            : '录制、管理并一键回放多键组合宏',
+        tooltip: session.readOnly ? '仅观看模式下不可录制或执行快捷键宏' : '录制、管理并一键回放多键组合宏',
         onTap: (session.readOnly || widget.onOpenMacroRecorder == null)
             ? null
             : widget.onOpenMacroRecorder,
       ),
     ];
 
-    return _buildUniformTileGrid(
-      wideCols: 4,
-      narrowCols: 2,
-      builders: tiles,
-    );
+    return _buildUniformTileGrid(wideCols: 4, narrowCols: 2, builders: tiles);
   }
 
   Widget _buildOpsSection(YqSessionState session) {
@@ -1746,13 +1798,11 @@ class _NetworkDetailsCard extends StatelessWidget {
     super.key,
     required this.session,
     required this.signalColor,
-    required this.linkBadge,
     required this.onClose,
   });
 
   final YqSessionState session;
   final Color signalColor;
-  final (String, Color) linkBadge;
   final VoidCallback onClose;
 
   String _formatBitrate(int kbps) {
@@ -1791,10 +1841,7 @@ class _NetworkDetailsCard extends StatelessWidget {
               padding: const EdgeInsets.fromLTRB(12, 9, 8, 9),
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(13),
-                border: Border.all(
-                  color: const Color(0xFF2A2C32),
-                  width: 1.0,
-                ),
+                border: Border.all(color: const Color(0xFF2A2C32), width: 1.0),
               ),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -1815,11 +1862,9 @@ class _NetworkDetailsCard extends StatelessWidget {
                       ),
                       const SizedBox(width: 10),
                       Text(
-                        linkBadge.$1,
+                        session.resolvedLinkLabel,
                         style: TextStyle(
-                          color: session.hudRelay
-                              ? const Color(0xFFFBBF24)
-                              : const Color(0xFF34D399),
+                          color: session.activeRoute.badgeColor,
                           fontSize: 11,
                           fontWeight: FontWeight.w700,
                         ),
@@ -1849,16 +1894,17 @@ class _NetworkDetailsCard extends StatelessWidget {
                         value: session.fps > 0 ? '${session.fps}' : '--',
                       ),
                       _MetricPair(
-                        label: '码率',
+                        label: '解码码率',
                         value: _formatBitrate(session.bitrateKbps),
                       ),
                       _MetricPair(
                         label: 'RTT',
-                        value: session.rttMs > 0
-                            ? '${session.rttMs} ms'
-                            : '--',
+                        value: session.rttMs > 0 ? '${session.rttMs} ms' : '--',
                       ),
-                      _MetricPair(label: '画质', value: session.qualityTier.label),
+                      _MetricPair(
+                        label: '画质',
+                        value: session.qualityTier.label,
+                      ),
                       _MetricPair(label: '色彩', value: session.colorMode.label),
                       _MetricPair(
                         label: '目标帧率',
@@ -1866,6 +1912,19 @@ class _NetworkDetailsCard extends StatelessWidget {
                             '${session.targetFps > 0 ? session.targetFps : 60} Hz',
                       ),
                       _MetricPair(label: '分辨率', value: res),
+                      if (session.hudPeerGnbIp.trim().isNotEmpty)
+                        _MetricPair(
+                          key: const Key('hud_net_peer_gnb_ip'),
+                          label: '对端 GNB',
+                          value:
+                              '${session.hudPeerGnbIp.trim()}${session.activeRoute == YqSessionRoute.gnb ? ' (使用中)' : (session.canUpgradeToGnb ? ' (可切换)' : '')}',
+                        ),
+                      if (session.hudLocalGnbIp.trim().isNotEmpty)
+                        _MetricPair(
+                          key: const Key('hud_net_local_gnb_ip'),
+                          label: '本机 GNB',
+                          value: session.hudLocalGnbIp.trim(),
+                        ),
                     ],
                   ),
                   if (session.hudTelemetry.isNotEmpty) ...[
@@ -1890,7 +1949,7 @@ class _NetworkDetailsCard extends StatelessWidget {
 }
 
 class _MetricPair extends StatelessWidget {
-  const _MetricPair({required this.label, required this.value});
+  const _MetricPair({super.key, required this.label, required this.value});
 
   final String label;
   final String value;
@@ -1932,8 +1991,16 @@ class _SignalDot extends StatelessWidget {
         shape: BoxShape.circle,
         border: Border.all(color: Colors.white.withAlpha(110), width: 1),
         boxShadow: [
-          BoxShadow(color: color.withAlpha(190), blurRadius: 8, spreadRadius: 1),
-          BoxShadow(color: color.withAlpha(90), blurRadius: 14, spreadRadius: 2),
+          BoxShadow(
+            color: color.withAlpha(190),
+            blurRadius: 8,
+            spreadRadius: 1,
+          ),
+          BoxShadow(
+            color: color.withAlpha(90),
+            blurRadius: 14,
+            spreadRadius: 2,
+          ),
         ],
       ),
     );
@@ -2013,9 +2080,7 @@ class _FilterTabPillState extends State<_FilterTabPill> {
               border: Border.all(
                 color: widget.selected
                     ? const Color(0x88FDBA74)
-                    : (_hovered
-                          ? const Color(0xFF3F424B)
-                          : Colors.transparent),
+                    : (_hovered ? const Color(0xFF3F424B) : Colors.transparent),
               ),
               boxShadow: widget.selected
                   ? const [
@@ -2056,11 +2121,13 @@ class _HudBadge extends StatelessWidget {
     required this.label,
     required this.color,
     this.glowDot = false,
+    this.mono = false,
   });
 
   final String label;
   final Color color;
   final bool glowDot;
+  final bool mono;
 
   @override
   Widget build(BuildContext context) {
@@ -2090,11 +2157,17 @@ class _HudBadge extends StatelessWidget {
           ],
           Text(
             label,
-            style: TextStyle(
-              color: color,
-              fontSize: 10.5,
-              fontWeight: FontWeight.w700,
-            ),
+            style: mono
+                ? YqTheme.monoStyle(
+                    color: color,
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w700,
+                  )
+                : TextStyle(
+                    color: color,
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w700,
+                  ),
           ),
         ],
       ),
@@ -2297,9 +2370,7 @@ class _DisplaySegmentChipState extends State<_DisplaySegmentChip> {
                     ? const Color(0xFF23252B)
                     : null,
                 boxShadow: widget.selected
-                    ? const [
-                        BoxShadow(color: Color(0x40EA580C), blurRadius: 6),
-                      ]
+                    ? const [BoxShadow(color: Color(0x40EA580C), blurRadius: 6)]
                     : null,
               ),
               child: Text(
@@ -2372,9 +2443,7 @@ class _QualityTierPillState extends State<_QualityTierPill> {
                   ? const Color(0xFF2A2C32)
                   : (activeHover ? const Color(0xFF23252B) : null),
               boxShadow: widget.selected && widget.enabled
-                  ? const [
-                      BoxShadow(color: Color(0x40EA580C), blurRadius: 7),
-                    ]
+                  ? const [BoxShadow(color: Color(0x40EA580C), blurRadius: 7)]
                   : null,
             ),
             child: Text(

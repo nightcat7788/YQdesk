@@ -54,7 +54,8 @@ class YqVirtualKeybar extends StatefulWidget {
     required this.onKey,
     required this.onToggleMacKeySwap,
     required this.onClose,
-    this.onOpenSoftKeyboard,
+    this.onToggleSoftKeyboard,
+    this.softKeyboardOpen = false,
     this.controller,
   });
 
@@ -63,7 +64,8 @@ class YqVirtualKeybar extends StatefulWidget {
   final void Function(int scancode, bool extended, bool down) onKey;
   final ValueChanged<bool> onToggleMacKeySwap;
   final VoidCallback onClose;
-  final VoidCallback? onOpenSoftKeyboard;
+  final VoidCallback? onToggleSoftKeyboard;
+  final bool softKeyboardOpen;
   final YqVirtualKeybarController? controller;
 
   @override
@@ -350,21 +352,26 @@ class _YqVirtualKeybarState extends State<YqVirtualKeybar> {
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
+                        if (widget.enabled &&
+                            widget.onToggleSoftKeyboard != null) ...[
+                          Semantics(
+                            label: '虚拟键盘',
+                            toggled: widget.softKeyboardOpen,
+                            child: _TogglePillChip(
+                              key: const Key('keybar_ime_btn'),
+                              label: widget.softKeyboardOpen ? '收起键盘' : '虚拟键盘',
+                              active: widget.softKeyboardOpen,
+                              onTap: widget.onToggleSoftKeyboard!,
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                        ],
                         for (final entry in _navKeys) ...[
                           _ActionKeyChip(
                             key: Key('keybar_key_${entry.$1}'),
                             label: entry.$2,
                             enabled: widget.enabled,
                             onTap: () => _tapKey(entry.$3),
-                          ),
-                          const SizedBox(width: 6),
-                        ],
-                        if (widget.onOpenSoftKeyboard != null) ...[
-                          _ActionKeyChip(
-                            key: const Key('keybar_ime_btn'),
-                            label: '中文/键盘',
-                            enabled: widget.enabled,
-                            onTap: widget.onOpenSoftKeyboard!,
                           ),
                           const SizedBox(width: 6),
                         ],

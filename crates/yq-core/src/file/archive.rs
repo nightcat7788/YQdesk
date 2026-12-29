@@ -119,6 +119,7 @@ impl From<ArchiveError> for io::Error {
 pub struct TempBundleGuard {
     bundle_path: PathBuf,
     stage_dir: PathBuf,
+    cleanup_io: super::engine::FileIo,
 }
 
 impl TempBundleGuard {
@@ -126,7 +127,15 @@ impl TempBundleGuard {
         Self {
             bundle_path,
             stage_dir,
+            cleanup_io: Default::default(),
         }
+    }
+
+    /// The final reference may be released by the supervisor, a control
+    /// handler, or task cancellation, long after the staging guard expired.
+    pub(super) fn with_cleanup_io(mut self, io: super::engine::FileIo) -> Self {
+        self.cleanup_io = io;
+        self
     }
 
     pub fn bundle_path(&self) -> &Path {
@@ -134,6 +143,9 @@ impl TempBundleGuard {
     }
 
     pub fn cleanup_now(&self) {
+        let Ok(_guard) = self.cleanup_io.enter() else {
+            return;
+        };
         let _ = fs::remove_file(&self.bundle_path);
         let _ = fs::remove_dir_all(&self.stage_dir);
     }

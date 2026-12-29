@@ -388,11 +388,24 @@ pub async fn probe_targets(
                     }
                 }
             }
+            Ok(Err(err)) if is_transient_udp_recv_err(&err) => continue,
             Ok(Err(_)) | Err(_) => break,
         }
     }
 
     Ok(devices)
+}
+
+/// Windows UDP sockets report ICMP Port Unreachable (`WSAECONNRESET = 10054`)
+/// and oversize datagrams (`WSAEMSGSIZE = 10040`) on `recv_from`; ignore those
+/// per-peer errors so replies from other live LAN/OpenGNB hosts are not dropped.
+fn is_transient_udp_recv_err(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+    ) || matches!(err.raw_os_error(), Some(10054 | 10040))
 }
 
 /// Active unicast UDP probe helper for Layer-3 point-to-point virtual adapters
@@ -405,6 +418,21 @@ pub async fn probe_unicast_addrs(
     timeout: Duration,
 ) -> Vec<LanDevice> {
     probe_unicast_addrs_filtered(addrs, port, timeout, None).await
+}
+
+fn verify_unicast_reply(
+    raw: &[u8],
+    src: SocketAddr,
+    targets: &[SocketAddr],
+    nonce: &str,
+    local_id: Option<&EndpointId>,
+) -> Option<LanDevice> {
+    // A multi-homed responder may reply over a different interface.
+    // Only the probed socket proves that a unicast route worked.
+    if !targets.contains(&src) {
+        return None;
+    }
+    verify_beacon_reply(raw, src, nonce, local_id)
 }
 
 /// Like [`probe_unicast_addrs`], additionally filtering out `local_id` when known.
@@ -467,13 +495,15 @@ pub async fn probe_unicast_addrs_filtered(
     while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
         match tokio::time::timeout(remaining, socket.recv_from(&mut buf)).await {
             Ok(Ok((len, src))) => {
-                if let Some(device) = verify_beacon_reply(&buf[..len], src, &nonce, local_id) {
+                if let Some(device) =
+                    verify_unicast_reply(&buf[..len], src, &targets, &nonce, local_id)
+                {
                     if let Some(existing) = devices.iter_mut().find(|d| d.id_b64 == device.id_b64) {
                         merge_lan_device_in_place(existing, device);
                     } else {
                         devices.push(device);
                     }
-                    if targets.contains(&src) && !replied_targets.contains(&src) {
+                    if !replied_targets.contains(&src) {
                         replied_targets.push(src);
                         if replied_targets.len() >= targets.len() {
                             break;
@@ -481,6 +511,7 @@ pub async fn probe_unicast_addrs_filtered(
                     }
                 }
             }
+            Ok(Err(err)) if is_transient_udp_recv_err(&err) => continue,
             Ok(Err(_)) | Err(_) => break,
         }
     }
@@ -577,6 +608,29 @@ mod tests {
 
         let _ = shut_tx.send(true);
         let _ = handle.await;
+    }
+
+    #[test]
+    fn unicast_requires_the_probed_socket_even_when_the_beacon_is_valid() {
+        let secret = SecretKey::from([55u8; 32]);
+        let identity = BeaconIdentity {
+            quic_port: 65057,
+            name: "OfficePC".to_owned(),
+            platform: "windows".to_owned(),
+            short_id: "987654321".to_owned(),
+        };
+        let wire = serde_json::to_vec(&build_signed_reply(
+            &secret,
+            &identity,
+            "challenge",
+            unix_ms_now(),
+        ))
+        .unwrap();
+        let target = "10.88.1.3:48710".parse().unwrap();
+        let physical = "192.168.31.93:48710".parse().unwrap();
+        assert!(verify_unicast_reply(&wire, target, &[target], "challenge", None).is_some());
+        assert!(verify_unicast_reply(&wire, physical, &[target], "challenge", None).is_none());
+        assert!(verify_beacon_reply(&wire, physical, "challenge", None).is_some());
     }
 
     #[test]

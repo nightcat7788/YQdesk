@@ -56,7 +56,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes};
 use iroh::endpoint::{Connection, ReadError, RecvStream, SendStream, WriteError};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -75,9 +75,9 @@ use crate::protocol::{
     write_input,
 };
 use crate::ticket::{Ticket, TicketError};
-use crate::transport::NodeEndpoint;
 use crate::transport::controlled::{SessionError, ZERO_TOKEN};
 use crate::transport::priority;
+use crate::transport::{NodeEndpoint, RouteKind, SelectedRoute};
 
 /// How long [`connect_controller`] may spend on the dial and the handshake.
 /// The address path's challenge rounds spend Argon2id inside this bound
@@ -205,18 +205,50 @@ impl ConnectError {
 /// never from a file, a command line or the environment), so `Debug` is
 /// hand-written and prints `<redacted>`; `Display` is deliberately not
 /// implemented, and nothing here ever logs the value.
-pub struct PasswordInput(String);
+pub struct PasswordInput {
+    code: String,
+    proof_slots: Option<Arc<tokio::sync::Semaphore>>,
+}
 
 impl PasswordInput {
     /// Wraps the code the caller collected from its user.
     pub fn new(code: String) -> Self {
-        Self(code)
+        Self {
+            code,
+            proof_slots: None,
+        }
+    }
+
+    /// Share a password-work budget with other operations on this host.
+    /// Dialing and waiting for the remote user's approval require no slot.
+    pub fn with_proof_slots(mut self, slots: Arc<tokio::sync::Semaphore>) -> Self {
+        self.proof_slots = Some(slots);
+        self
+    }
+
+    async fn derive_key(&self, salt: [u8; 16]) -> Result<[u8; 32], ConnectError> {
+        let permit =
+            match &self.proof_slots {
+                Some(slots) => Some(Arc::clone(slots).acquire_owned().await.map_err(|_| {
+                    ConnectError::Transport("password worker pool closed".to_owned())
+                })?),
+                None => None,
+            };
+        let code = self.expose().to_owned();
+        tokio::task::spawn_blocking(move || {
+            // The blocking task can outlive a cancelled handshake.
+            let _permit = permit;
+            proof_key(&code, &salt)
+        })
+        .await
+        .map_err(|e| ConnectError::Transport(format!("proof_key task failed: {e}")))?
+        .map_err(|e| ConnectError::Transport(e.to_string()))
     }
 
     /// The code itself — for computing a proof and nothing else. Never log
     /// it.
     pub fn expose(&self) -> &str {
-        &self.0
+        &self.code
     }
 }
 
@@ -264,7 +296,7 @@ pub enum PathKind {
     Direct,
     /// A path through a relay server.
     Relay,
-    /// No path is open, or the selected path is neither direct nor relay.
+    /// No path is selected, or it is neither direct nor relay.
     Unknown,
 }
 
@@ -729,8 +761,7 @@ async fn answer_challenge(
     getrandom::getrandom(&mut client_nonce).map_err(|e| {
         ConnectError::Transport(format!("the proof nonce's random source failed: {e}"))
     })?;
-    let key =
-        proof_key(password.expose(), salt).map_err(|e| ConnectError::Transport(e.to_string()))?;
+    let key = password.derive_key(*salt).await?;
     let proof = compute_proof(
         &key,
         salt,
@@ -1398,30 +1429,41 @@ impl ControllerSession {
         }
     }
 
-    /// The connection's own numbers: which kind of path is selected, its
-    /// round-trip time, and the transport's lost fraction. The path is the
-    /// one [`Connection::paths`] reports as selected, else the first; with
-    /// no open path at all the kind is [`PathKind::Unknown`]. Reading
-    /// statistics changes no state, so this may be called from any thread at
-    /// any rate.
+    /// Only the selected path contributes an RTT. The lost fraction covers
+    /// the whole connection, including previous paths.
     pub fn connection_info(&self) -> ConnectionInfo {
-        let paths = self.conn.paths();
-        let selected = paths
+        self.connection_snapshot(None).0
+    }
+
+    fn selected_route_and_rtt(
+        &self,
+        custom_relay_host: Option<&str>,
+    ) -> (SelectedRoute, Option<f64>) {
+        self.conn
+            .paths()
             .iter()
-            .find(|path| path.is_selected())
-            .or_else(|| paths.iter().next());
-        let (path, rtt_ms) = match selected {
-            None => (PathKind::Unknown, None),
-            Some(path) => {
-                let kind = if path.is_relay() {
-                    PathKind::Relay
-                } else if path.is_ip() {
-                    PathKind::Direct
-                } else {
-                    PathKind::Unknown
-                };
-                (kind, Some(path.rtt().as_secs_f64() * 1000.0))
-            }
+            .find_map(|path| {
+                let route = SelectedRoute::from_path(
+                    path.is_selected(),
+                    path.remote_addr(),
+                    custom_relay_host,
+                )?;
+                Some((route, Some(path.rtt().as_secs_f64() * 1000.0)))
+            })
+            .unwrap_or_default()
+    }
+
+    /// Capture the address, route and RTT from the same [`Connection::paths`]
+    /// snapshot, even if the connection is migrating between two paths.
+    pub fn connection_snapshot(
+        &self,
+        custom_relay_host: Option<&str>,
+    ) -> (ConnectionInfo, SelectedRoute) {
+        let (route, rtt_ms) = self.selected_route_and_rtt(custom_relay_host);
+        let path = match route.kind {
+            RouteKind::Lan | RouteKind::P2p | RouteKind::Gnb => PathKind::Direct,
+            RouteKind::SelfRelay | RouteKind::PublicRelay => PathKind::Relay,
+            RouteKind::Unknown => PathKind::Unknown,
         };
         let stats = self.conn.stats();
         let lost_fraction = if stats.sent_packets == 0 {
@@ -1429,11 +1471,23 @@ impl ControllerSession {
         } else {
             Some(stats.lost_packets as f32 / stats.sent_packets as f32)
         };
-        ConnectionInfo {
+        let info = ConnectionInfo {
             path,
             rtt_ms,
             lost_fraction,
-        }
+        };
+        (info, route)
+    }
+
+    /// Transport classification only, without overlay peer evidence.
+    pub fn route_kind(&self, custom_relay_host: Option<&str>) -> RouteKind {
+        self.selected_route_and_rtt(custom_relay_host).0.kind
+    }
+
+    /// Returns the remote IP address of the currently selected direct QUIC path,
+    /// or `None` when traversing a relay or unknown path.
+    pub fn selected_remote_ip(&self) -> Option<std::net::IpAddr> {
+        self.selected_route_and_rtt(None).0.remote_ip
     }
 
     /// Opens a raw bidirectional stream on the session connection (used by
@@ -1449,6 +1503,13 @@ impl ControllerSession {
     /// connection is lost).
     pub async fn wait_closed(&self) {
         self.conn.closed().await;
+    }
+
+    /// Gracefully closes the underlying QUIC connection to initiate a verified
+    /// route hot-upgrade reconnect (reusing the controlled peer's `RESUME_GRACE`
+    /// trust window for prompt-free re-entry).
+    pub fn close_for_upgrade(&self) {
+        self.conn.close(0u32.into(), b"route-upgrade");
     }
 }
 
@@ -1611,32 +1672,54 @@ impl FrameStream {
     ///
     /// A late frame stops its stream, so the writer learns it can skip ahead
     /// to the next frame.
-    pub async fn read_payload(self, deadline: Instant) -> Result<Vec<u8>, FrameReadError> {
-        let mut recv = self.recv;
-        // Second line of defence behind `next_frame_stream`'s cap: refuse
-        // before allocating, and stream in bounded chunks instead of trusting
-        // an unverified 27-byte header to reserve megabytes up front.
+    pub async fn read_payload(mut self, deadline: Instant) -> Result<Vec<u8>, FrameReadError> {
+        self.read_payload_counting(deadline)
+            .await
+            .map_err(|(err, _)| err)
+    }
+
+    /// Preserve partial progress for the receiver's late-frame classification.
+    /// Read directly into the final allocation, growing only as data arrives.
+    pub(crate) async fn read_payload_counting(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, (FrameReadError, usize)> {
         if let Err(reason) = self.header.validate_video_bounds() {
-            let _ = recv.stop(0u32.into());
-            return Err(FrameReadError::Read(format!(
-                "{reason} (payload_len={}, dims={}x{})",
-                self.header.payload_len, self.header.width, self.header.height
-            )));
+            let _ = self.recv.stop(0u32.into());
+            return Err((
+                FrameReadError::Read(format!(
+                    "{reason} (payload_len={}, dims={}x{})",
+                    self.header.payload_len, self.header.width, self.header.height
+                )),
+                0,
+            ));
         }
-        let target_len = self.header.payload_len as usize;
-        let mut payload = Vec::with_capacity(target_len.min(VIDEO_PAYLOAD_STREAM_INIT_CAP));
-        let mut chunk = [0u8; VIDEO_PAYLOAD_STREAM_INIT_CAP];
-        while payload.len() < target_len {
-            let want = (target_len - payload.len()).min(chunk.len());
-            match tokio::time::timeout_at(deadline.into(), recv.read(&mut chunk[..want])).await {
-                Ok(Ok(None)) => return Err(FrameReadError::Closed),
-                Ok(Ok(Some(n))) => payload.extend_from_slice(&chunk[..n]),
-                Ok(Err(ReadError::Reset(_))) => return Err(FrameReadError::Stopped),
-                Ok(Err(ReadError::ConnectionLost(_))) => return Err(FrameReadError::Closed),
-                Ok(Err(e)) => return Err(FrameReadError::Read(e.to_string())),
+        let target = self.header.payload_len as usize;
+        let mut payload = Vec::with_capacity(target.min(VIDEO_PAYLOAD_STREAM_INIT_CAP));
+        while payload.len() < target {
+            let want = (target - payload.len()).min(VIDEO_PAYLOAD_STREAM_INIT_CAP);
+            if payload.len() == payload.capacity() {
+                payload.reserve(want);
+            }
+            // AsyncRead appends to spare capacity. The limit prevents a read
+            // past the advertised frame even if the allocator rounded up.
+            let mut tail = (&mut payload).limit(want);
+            let read = tokio::io::AsyncReadExt::read_buf(&mut self.recv, &mut tail);
+            match tokio::time::timeout_at(deadline.into(), read).await {
+                Ok(Ok(0)) => return Err((FrameReadError::Closed, payload.len())),
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    // The QUIC AsyncRead adapter preserves the native error.
+                    let reason = match err.get_ref().and_then(|e| e.downcast_ref::<ReadError>()) {
+                        Some(ReadError::Reset(_)) => FrameReadError::Stopped,
+                        Some(ReadError::ConnectionLost(_)) => FrameReadError::Closed,
+                        _ => FrameReadError::Read(err.to_string()),
+                    };
+                    return Err((reason, payload.len()));
+                }
                 Err(_) => {
-                    let _ = recv.stop(0u32.into());
-                    return Err(FrameReadError::Late);
+                    let _ = self.recv.stop(0u32.into());
+                    return Err((FrameReadError::Late, payload.len()));
                 }
             }
         }
@@ -1668,6 +1751,25 @@ mod tests {
     use super::*;
     use crate::protocol::{Codec, FLAG_KEYFRAME, encode_clipboard};
     use crate::transport::{EndpointConfig, build_endpoint};
+
+    #[tokio::test]
+    async fn password_work_waits_for_a_slot_and_releases_it_before_returning() {
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let input = PasswordInput::new("test".into()).with_proof_slots(Arc::clone(&slots));
+        let login = slots.try_acquire().unwrap();
+        let key = input.derive_key([0; 16]);
+        tokio::pin!(key);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut key)
+                .await
+                .is_err()
+        );
+        drop(login);
+        key.await.unwrap();
+        assert_eq!(slots.available_permits(), 1);
+        slots.close();
+        assert!(input.derive_key([0; 16]).await.is_err());
+    }
 
     /// 一对回环连接：`peer` 是发流的远端（测试手里握着它的发送端），
     /// `conn` 上挂被测的分派任务。两个端点都必须活在测试作用域里——掉了
@@ -1716,6 +1818,44 @@ mod tests {
             height: 1080,
             payload_len,
         }
+    }
+
+    #[tokio::test]
+    async fn video_reads_cross_buffer_boundaries_without_consuming_extra_bytes() {
+        let (conn, _mine, _peer, peer) = loopback_pair().await;
+        let size = 2 * VIDEO_PAYLOAD_STREAM_INIT_CAP + 37;
+        let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let mut send = peer.open_uni().await.unwrap();
+        send.write_all(&data).await.unwrap();
+        send.write_all(&[0xab]).await.unwrap();
+        send.finish().unwrap();
+        let mut frame = FrameStream {
+            header: frame_header(1, size as u32),
+            recv: conn.accept_uni().await.unwrap(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let received = frame.read_payload_counting(deadline).await.unwrap();
+        assert_eq!(received, data);
+        let mut trailing = [0];
+        frame.recv.read_exact(&mut trailing).await.unwrap();
+        assert_eq!(trailing, [0xab]);
+    }
+
+    #[tokio::test]
+    async fn video_read_reports_exact_partial_progress_on_early_close() {
+        let (conn, _mine, _peer, peer) = loopback_pair().await;
+        let mut send = peer.open_uni().await.unwrap();
+        send.write_all(&[42; 123]).await.unwrap();
+        send.finish().unwrap();
+        let mut frame = FrameStream {
+            header: frame_header(2, 256),
+            recv: conn.accept_uni().await.unwrap(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(matches!(
+            frame.read_payload_counting(deadline).await,
+            Err((FrameReadError::Closed, 123))
+        ));
     }
 
     /// 在 peer 连接上开一条完整的视频流：kind 字节、帧头、一字节负载。

@@ -122,7 +122,6 @@ class YqVideoTextureBridge {
       pending_pick_results_;
 
   HMODULE ffi_module_ = nullptr;
-  bool owns_module_ = false;
   YqSetFrameCallbackFn set_frame_callback_ = nullptr;
   YqAcquireDxgiSurfaceFn acquire_surface_ = nullptr;
   YqReleaseDxgiSurfaceFn release_surface_ = nullptr;

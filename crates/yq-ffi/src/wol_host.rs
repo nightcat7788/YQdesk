@@ -220,6 +220,7 @@ mod tests {
                 tags: Vec::new(),
                 health_summary: String::new(),
                 gnb_ip: String::new(),
+                gnb_direct: false,
             });
         });
 

@@ -31,6 +31,18 @@ const ON_DEMAND_PEER_REFRESH_TIMEOUT: Duration = Duration::from_millis(1_800);
 
 static ON_DEMAND_PEER_REFRESH_GATE: Mutex<Option<HashMap<PathBuf, Instant>>> = Mutex::new(None);
 
+fn owner_sync_root(data_dir: &Path) -> PathBuf {
+    #[cfg(test)]
+    {
+        data_dir.join("_test_service_root")
+    }
+    #[cfg(not(test))]
+    {
+        let _ = data_dir;
+        crate::service_host::program_data_root()
+    }
+}
+
 fn normalize_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_owned()
 }
@@ -192,10 +204,7 @@ pub(crate) fn clear_invalid_account_session(
         cache.clear_directory_base();
         cache.sync_to_state(data_dir, state, controlling_short_id);
     }
-    crate::service_ipc::sync_owner_account_from_user_dir(
-        data_dir,
-        &crate::service_host::program_data_root(),
-    );
+    crate::service_ipc::sync_owner_account_from_user_dir(data_dir, &owner_sync_root(data_dir));
 }
 
 /// Evaluates whether `remote` is admitted for passwordless `permission::CONTROL`
@@ -386,10 +395,7 @@ fn refresh_account_peers_on_demand(
     if let Ok(peers_store) = AccountPeersStore::open(data_dir) {
         let _ = peers_store.save(&next);
     }
-    crate::service_ipc::sync_owner_account_from_user_dir(
-        data_dir,
-        &crate::service_host::program_data_root(),
-    );
+    crate::service_ipc::sync_owner_account_from_user_dir(data_dir, &owner_sync_root(data_dir));
     Some(next)
 }
 
@@ -553,10 +559,7 @@ pub(crate) fn apply_account_devices_and_peers_with_lan(
         s.account.this_device_bound = this_device_bound;
         s.account.peer_count = peer_count;
     });
-    crate::service_ipc::sync_owner_account_from_user_dir(
-        data_dir,
-        &crate::service_host::program_data_root(),
-    );
+    crate::service_ipc::sync_owner_account_from_user_dir(data_dir, &owner_sync_root(data_dir));
 }
 
 /// Manages asynchronous account commands from `yq_ffi_dispatch_json`.
@@ -1310,10 +1313,7 @@ fn revoke_local_binding(data_dir: &Path, state: &Arc<AppState>) {
         s.account.this_device_bound = false;
         s.account.peer_count = 0;
     });
-    crate::service_ipc::sync_owner_account_from_user_dir(
-        data_dir,
-        &crate::service_host::program_data_root(),
-    );
+    crate::service_ipc::sync_owner_account_from_user_dir(data_dir, &owner_sync_root(data_dir));
 }
 
 /// Ensures this device is registered on the directory server (ONLY `register`,

@@ -9,6 +9,7 @@ pub mod impair;
 pub mod keys;
 pub mod pin_alert;
 pub mod priority;
+pub mod route;
 
 pub use controlled::Incoming;
 pub use controlled::{AUTHORIZE_TIMEOUT, ConnectRequest, Decision};
@@ -20,3 +21,4 @@ pub use endpoint::{
     build_endpoint,
 };
 pub use keys::{KeyStoreError, NodeKey, SecretStore, load_or_create};
+pub use route::{RouteKind, SelectedRoute, classify_transport_addr, is_gnb_virtual_ip, is_lan_ip};

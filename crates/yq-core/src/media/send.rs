@@ -14,13 +14,14 @@
 //!    `DeviceLost` stops the pipeline.
 //! 2. **encode thread** (`std::thread`): takes a frame, decides the keyframe
 //!    (sequence 0, forced by the controller, or at the configured interval),
-//!    encodes, and puts the [`CodedFrame`] into the encoded slot; the frame
-//!    evicted there is counted in `dropped_unsent`. 30 consecutive encode
+//!    encodes, and gives the writer up to [`STREAM_OPEN_BOUND`] to take
+//!    the [`CodedFrame`] before encoding again. An eviction after that
+//!    wait is counted in `dropped_unsent`. 30 consecutive encode
 //!    failures stop the pipeline and [`SenderHandle::join`] names the last
 //!    error — after a timeout a hardware encoder stays one frame misaligned,
 //!    so logging forever is not an option.
-//! 3. **writer task** (`tokio::spawn`): takes one frame per `spawn_blocking`
-//!    call, opens one unidirectional stream per frame (the receiver frees the
+//! 3. **writer task** (`tokio::spawn`): takes each frame asynchronously,
+//!    opens one unidirectional stream per frame (the receiver frees the
 //!    stream's concurrency slot when it drops its `RecvStream`; iroh allows
 //!    100 concurrent uni streams per connection), writes the payload and
 //!    finishes. Both transport waits are bounded (`STREAM_OPEN_BOUND`,
@@ -866,6 +867,13 @@ fn encode_loop<E: Encoder>(
         let started_ns = monotonic_ns();
         match encoder.encode(frame, keyframe) {
             Ok(bytes) => {
+                if bytes.data.is_empty() {
+                    // Encoder buffered a warmup frame without emitting coded
+                    // bytes yet: keep `next_seq` and `force_key_from` intact so
+                    // the first real frame still claims `seq = 0` + keyframe.
+                    next_seq = seq;
+                    continue;
+                }
                 // 超过 MAX_PAYLOAD_LEN 的帧接收端在读头部时就会拒收整条流，
                 // 发出去也是浪费：直接丢弃并告警，绝不截断、绝不发送
                 //（`payload_len` 的 u32 转换在这道检查之后才不会悄悄溢出）。
@@ -919,6 +927,14 @@ fn encode_loop<E: Encoder>(
                     header,
                     data: bytes.data,
                 });
+                // Let the writer take this reference before numbering another
+                // frame. During a short scheduling stall the capture slot can
+                // coalesce raw frames without breaking the coded chain. Wait
+                // only for pickup, never for transmission. If the writer is
+                // blocked for a full open budget, resume newest-wins eviction.
+                if !*stop_rx.borrow() {
+                    encoded.wait_until_empty(STREAM_OPEN_BOUND);
+                }
             }
             Err(err) => {
                 refiner.clear();
@@ -1085,7 +1101,8 @@ async fn writer_task(
                     STREAM_WRITE_BOUND
                 };
                 let written =
-                    match tokio::time::timeout(write_bound, video.write_payload(&frame.data)).await
+                    match tokio::time::timeout(write_bound, video.write_owned_payload(frame.data))
+                        .await
                     {
                         Ok(written) => written,
                         Err(_) => {

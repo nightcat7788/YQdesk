@@ -59,6 +59,8 @@ class _StreamScreenState extends State<StreamScreen>
   final List<({String ch, DateTime at})> _recentHardwareChars =
       <({String ch, DateTime at})>[];
   TextInputConnection? _imeConnection;
+  bool _softKeyboardOpen = false;
+  bool _softKeyboardHadInset = false;
   TextEditingValue _imeValue = _kImeSentinelValue;
   int _imeCommittedEnd = _kImeSentinel.length;
   String _imeComposingText = '';
@@ -125,17 +127,22 @@ class _StreamScreenState extends State<StreamScreen>
   void didUpdateWidget(covariant StreamScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.bridge != widget.bridge) {
+      _detachImeConnection();
       oldWidget.bridge.removeListener(_handleBridgeChanged);
       widget.bridge.addListener(_handleBridgeChanged);
     }
     _syncOverlayVisibilityWithSession();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _syncImeConnection());
+    if (_shouldAttachIme != (_imeConnection?.attached ?? false)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _syncImeConnection());
+    }
   }
 
   void _handleBridgeChanged() {
     if (!mounted) return;
     setState(_syncOverlayVisibilityWithSession);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _syncImeConnection());
+    if (_shouldAttachIme != (_imeConnection?.attached ?? false)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _syncImeConnection());
+    }
   }
 
   void _syncOverlayVisibilityWithSession() {
@@ -186,6 +193,7 @@ class _StreamScreenState extends State<StreamScreen>
   }
 
   void _releaseAllRemoteInput() {
+    if (_softKeyboardOpen) _detachImeConnection();
     _keybarController.releaseAllModifiers();
     _activeDownKeys.clear();
     widget.bridge.releaseAllInput();
@@ -580,8 +588,8 @@ class _StreamScreenState extends State<StreamScreen>
     _syncImeConnection();
   }
 
-  bool get _shouldAttachIme {
-    if (!mounted || !_canvasFocusNode.hasFocus) return false;
+  bool get _canForwardIme {
+    if (!mounted) return false;
     final session = widget.bridge.state.session;
     return session.phase == YqSessionPhase.connected &&
         !session.readOnly &&
@@ -591,6 +599,13 @@ class _StreamScreenState extends State<StreamScreen>
         !_hudTextFocused &&
         !_hasAnyTextOverlayOpen;
   }
+
+  bool get _shouldAttachIme => _canForwardIme && _canvasFocusNode.hasFocus;
+
+  bool get _supportsSoftKeyboard =>
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS);
 
   bool get _isDesktopPlatform =>
       defaultTargetPlatform == TargetPlatform.windows ||
@@ -621,7 +636,7 @@ class _StreamScreenState extends State<StreamScreen>
         );
         _resetImeEditingState();
         _updateImeGeometry(_lastPointerLocalPos);
-        if (_isDesktopPlatform) {
+        if (_isDesktopPlatform || _softKeyboardOpen) {
           // Enables Win32 IMM32/TSF (Microsoft Pinyin / Sogou) & macOS/Linux IME
           // on the desktop canvas without popping an on-screen touch keyboard.
           _imeConnection!.show();
@@ -640,7 +655,9 @@ class _StreamScreenState extends State<StreamScreen>
   void _detachImeConnection({bool fromDispose = false}) {
     _imeCompactTimer?.cancel();
     _isImeComposing = false;
-    if (_imeComposingText.isNotEmpty) {
+    if (_imeComposingText.isNotEmpty || _softKeyboardOpen) {
+      _softKeyboardOpen = false;
+      _softKeyboardHadInset = false;
       if (!fromDispose &&
           mounted &&
           SchedulerBinding.instance.schedulerPhase !=
@@ -693,12 +710,33 @@ class _StreamScreenState extends State<StreamScreen>
     }
   }
 
-  void _openSoftKeyboard() {
-    if (!_canvasFocusNode.hasFocus) {
-      _canvasFocusNode.requestFocus();
+  void _toggleSoftKeyboard() {
+    if (!_supportsSoftKeyboard || !_canForwardIme) return;
+    if (_softKeyboardOpen) {
+      _detachImeConnection();
+      return;
     }
-    _syncImeConnection();
-    _imeConnection?.show();
+    setState(() => _softKeyboardOpen = true);
+    if (!_canvasFocusNode.hasFocus) {
+      // The focus listener attaches and shows the IME once focus arrives.
+      _canvasFocusNode.requestFocus();
+    } else if (_imeConnection?.attached ?? false) {
+      _imeConnection!.show();
+    } else {
+      _syncImeConnection();
+    }
+  }
+
+  @override
+  void didChangeMetrics() {
+    if (!mounted || !_softKeyboardOpen) return;
+    // Android Back and iOS drag dismissal can hide the keyboard without
+    // closing its client. Floating keyboards may never create an inset.
+    if (View.of(context).viewInsets.bottom > 0) {
+      _softKeyboardHadInset = true;
+    } else if (_softKeyboardHadInset) {
+      _detachImeConnection();
+    }
   }
 
   // ---- TextInputClient implementation for CJK IME & soft keyboard ----
@@ -730,6 +768,7 @@ class _StreamScreenState extends State<StreamScreen>
         value.composing.start < value.composing.end;
     _isImeComposing = composing;
     if (!wasComposing && composing) {
+      _updateImeGeometry(_lastPointerLocalPos);
       _releaseActiveNonModifierKeys();
     }
 
@@ -847,8 +886,10 @@ class _StreamScreenState extends State<StreamScreen>
 
   @override
   void connectionClosed() {
-    _isImeComposing = false;
-    _imeConnection = null;
+    if (_imeConnection?.attached ?? false) {
+      _imeConnection!.connectionClosedReceived();
+    }
+    _detachImeConnection();
   }
 
   @override
@@ -1268,6 +1309,9 @@ class _StreamScreenState extends State<StreamScreen>
     _syncNoticeToast(session);
     _syncRemoteCursorLockHint(session);
     final isNarrow = MediaQuery.sizeOf(context).width < 760.0;
+    final toggleSoftKeyboard = _supportsSoftKeyboard && _canForwardIme
+        ? _toggleSoftKeyboard
+        : null;
 
     if (session.headlessTerminal &&
         (session.phase == YqSessionPhase.connected ||
@@ -1440,7 +1484,8 @@ class _StreamScreenState extends State<StreamScreen>
                     : YqTouchMode.pointer,
               ),
               onCycleZoom: _cycleMobileViewportZoom,
-              onOpenSoftKeyboard: _openSoftKeyboard,
+              onToggleSoftKeyboard: toggleSoftKeyboard,
+              softKeyboardOpen: _softKeyboardOpen,
               onToggleVirtualKeybar: _toggleVirtualKeybar,
               onRightClick: () => _sendSnugRightClick(session),
             ),
@@ -1473,6 +1518,9 @@ class _StreamScreenState extends State<StreamScreen>
                 isFileDrawerOpen: _isFileDrawerOpen,
                 isTerminalDrawerOpen: _isTerminalDrawerOpen,
                 isKeybarOpen: _isKeybarOpen,
+                // On phones the dock (or open shortcut strip) already has it.
+                onToggleSoftKeyboard: isNarrow ? null : toggleSoftKeyboard,
+                softKeyboardOpen: _softKeyboardOpen,
                 isGamepadOpen: _isGamepadOpen,
                 isKeymapOpen: _isKeymapOpen,
                 isPortForwardDrawerOpen: _isPortForwardDrawerOpen,
@@ -1515,6 +1563,12 @@ class _StreamScreenState extends State<StreamScreen>
                   }
                 },
                 onToggleFileDrawer: _toggleFileDrawer,
+                onTriggerGnbHotUpgrade: () {
+                  final res = widget.bridge.triggerGnbHotUpgrade();
+                  if (res.message.isNotEmpty) {
+                    _showToast(res.message, isWarning: !res.ok);
+                  }
+                },
                 onToggleTerminalDrawer: _toggleTerminalDrawer,
                 onToggleTouchMode: (mode) {
                   widget.bridge.setTouchMode(mode);
@@ -1570,7 +1624,8 @@ class _StreamScreenState extends State<StreamScreen>
               onKey: widget.bridge.sendKey,
               onToggleMacKeySwap: (enabled) =>
                   _handleToggleMacKeySwap(enabled, showToast: false),
-              onOpenSoftKeyboard: _openSoftKeyboard,
+              onToggleSoftKeyboard: toggleSoftKeyboard,
+              softKeyboardOpen: _softKeyboardOpen,
               onClose: () => setState(() => _isKeybarOpen = false),
             ),
           _buildAnimatedWorkbenchDrawer(context, session),
@@ -2412,7 +2467,8 @@ class _StreamScreenState extends State<StreamScreen>
             onMouseButton: widget.bridge.sendMouseButton,
             onWheel: widget.bridge.sendWheel,
             onReleaseAll: widget.bridge.releaseAllInput,
-            onLocalPointerUpdate: _updateImeGeometry,
+            onLocalPointerUpdate: (pos) => _lastPointerLocalPos = pos,
+            onLocalPointerDown: _updateImeGeometry,
             child: _viewportScale > 1.001
                 ? ClipRect(
                     child: Stack(
@@ -2545,6 +2601,7 @@ class _StreamScreenState extends State<StreamScreen>
   }
 
   Widget _buildReconnectingOverlay(YqSessionState session) {
+    final routeColor = session.activeRoute.badgeColor;
     return Align(
       alignment: Alignment.bottomCenter,
       child: Padding(
@@ -2575,22 +2632,14 @@ class _StreamScreenState extends State<StreamScreen>
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                 decoration: BoxDecoration(
-                  color: session.hudRelay
-                      ? const Color(0x33F59E0B)
-                      : const Color(0x3322C55E),
+                  color: routeColor.withAlpha(51),
                   borderRadius: BorderRadius.circular(999),
-                  border: Border.all(
-                    color: session.hudRelay
-                        ? const Color(0xFFF59E0B)
-                        : const Color(0xFF22C55E),
-                  ),
+                  border: Border.all(color: routeColor),
                 ),
                 child: Text(
-                  session.hudRelay ? 'Relay 中继' : 'P2P 直连',
+                  session.resolvedLinkLabel,
                   style: TextStyle(
-                    color: session.hudRelay
-                        ? const Color(0xFFFBBF24)
-                        : const Color(0xFF4ADE80),
+                    color: routeColor,
                     fontSize: 10.5,
                     fontWeight: FontWeight.w700,
                   ),

@@ -524,18 +524,6 @@ pub(crate) enum UiaImpersonation {
     Token(crate::sysinfo::OwnedHandle),
 }
 
-/// Runs `f` on a dedicated MTA worker thread with `CoInitializeEx(COINIT_MULTITHREADED)`
-/// and an instantiated `IUIAutomation` COM client.
-pub(crate) fn run_with_uia<T, F>(f: F) -> Result<T, PlatformError>
-where
-    T: Send + 'static,
-    F: FnOnce(&IUIAutomation, &IUIAutomationTreeWalker) -> Result<T, PlatformError>
-        + Send
-        + 'static,
-{
-    run_with_uia_impersonated(UiaImpersonation::None, f)
-}
-
 /// Runs `f` on a dedicated MTA `yq-uia-worker` OS thread, entering optional
 /// [`crate::sysinfo::ConsoleUserImpersonationGuard`] inside that worker thread
 /// BEFORE `CoInitializeEx` and any UIA/Win32 operations so `ImpersonateLoggedOnUser`
@@ -736,12 +724,27 @@ pub(crate) fn extract_node_info(node_id: String, elem: &IUIAutomationElement) ->
 /// Traverses the UI Automation control tree of `hwnd` using bounded BFS
 /// (`max_depth <= 8`, `nodes <= 400`).
 pub fn inspect_ui_tree(hwnd: u64, max_depth: u8) -> Result<UiTreeResponse, PlatformError> {
+    inspect_ui_tree_with_impersonation(hwnd, max_depth, None)
+}
+
+/// Like [`inspect_ui_tree`], additionally entering the active console user's
+/// impersonation token inside the `yq-uia-worker` thread so `SYSTEM` service
+/// mode cannot read elevated/admin windows on behalf of a non-admin desktop user.
+pub fn inspect_ui_tree_with_impersonation(
+    hwnd: u64,
+    max_depth: u8,
+    impersonate_session_id: Option<u32>,
+) -> Result<UiTreeResponse, PlatformError> {
     let clamped_depth = if max_depth == 0 {
         5
     } else {
         max_depth.min(AGENT_UI_TREE_MAX_DEPTH)
     };
-    run_with_uia(move |uia, walker| {
+    let mode = match impersonate_session_id {
+        Some(sid) => UiaImpersonation::ConsoleSession(sid),
+        None => UiaImpersonation::None,
+    };
+    run_with_uia_impersonated(mode, move |uia, walker| {
         let target_hwnd = hwnd_from_u64(hwnd)?;
         let resolved_hwnd = hwnd_to_u64(target_hwnd);
         let window_title = read_window_title(target_hwnd);

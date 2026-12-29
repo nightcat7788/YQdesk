@@ -1,6 +1,6 @@
 //! The controller-side receiver pipeline: accept → read → decode → present.
 //!
-//! Five execution units cooperate through one [`LatestSlot`] of capacity 1,
+//! Five execution units cooperate through a single pending frame slot,
 //! a trace ring buffer and four watch channels, under one rule: latency
 //! never accumulates. A late frame is abandoned; every `KeyframeRequest`
 //! comes from the report task (unit 5), which re-asks while the receiver
@@ -81,7 +81,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use iroh::endpoint::{ReadError, RecvStream};
 use tokio::sync::watch;
 use tracing::{debug, warn};
 
@@ -89,12 +88,9 @@ use crate::clock::monotonic_ns;
 use crate::media::assembly::assembly_task;
 use crate::media::fec::FecCodec;
 use crate::media::freeze::{FreezeMeter, FreezeReport};
-use crate::media::slot::LatestSlot;
+use crate::media::slot::DecoderSlot;
 use crate::platform::{CodedFrame, Decoder, Presenter};
-use crate::protocol::{
-    Codec, ControlMessage, MAX_VIDEO_FRAME_BYTES, ReceiverReport, StreamReport,
-    VIDEO_PAYLOAD_STREAM_INIT_CAP,
-};
+use crate::protocol::{Codec, ControlMessage, ReceiverReport, StreamReport};
 use crate::stats::Samples;
 use crate::transport::controller::{ControllerSession, FrameReadError, FrameStream};
 
@@ -292,13 +288,13 @@ pub(crate) struct Pipeline {
     /// Becomes `Some(render_done_ns)` at the first render confirmation and
     /// never changes afterwards.
     first_frame_tx: watch::Sender<Option<u64>>,
-    /// Complete frames waiting for the decoder; capacity 1, newest wins. Its
-    /// eviction counter IS the `dropped_stale` statistic.
-    pub(crate) complete: Arc<LatestSlot<CompleteFrame>>,
+    /// A sleeping decoder gets the first arrival directly. While busy it
+    /// can have only one pending frame, with the latest arrival winning.
+    pub(crate) complete: DecoderSlot<CompleteFrame>,
     pub(crate) received: AtomicU64,
     decoded: AtomicU64,
     /// Out-of-order stale frames dropped by the decode thread (folded with
-    /// [`LatestSlot::evicted`] into `ReceiverReport::dropped_stale`).
+    /// [`DecoderSlot::evicted`] into `ReceiverReport::dropped_stale`).
     dropped_stale: AtomicU64,
     /// 解码成功的帧负载字节累计：接收码率按报告周期之间的差值折算成每秒。
     decoded_bytes: AtomicU64,
@@ -477,7 +473,7 @@ impl Pipeline {
     }
 }
 
-/// Locks a mutex, recovering from poisoning the way [`LatestSlot`] does.
+/// Locks a mutex, recovering from poisoning the way the decoder slot does.
 fn lock_shared<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -521,7 +517,7 @@ pub fn run_receiver<D: Decoder + 'static, P: Presenter + 'static>(
         running,
         snapshot_tx,
         first_frame_tx,
-        complete: Arc::new(LatestSlot::new(1)),
+        complete: DecoderSlot::new(),
         received: AtomicU64::new(0),
         decoded: AtomicU64::new(0),
         dropped_stale: AtomicU64::new(0),
@@ -831,41 +827,30 @@ pub(crate) fn codec_matches(expected_codec: Option<Codec>, header_codec: u8) -> 
 /// stream right away to free its concurrency slot.
 async fn read_task(
     pipeline: Arc<Pipeline>,
-    stream: FrameStream,
+    mut stream: FrameStream,
     header_ns: u64,
     frame_deadline: Duration,
     keyframe_deadline: Duration,
 ) {
-    // 按值拆开：头部留给后面的分支，流交给读取循环（FrameHeader 不带 Copy）
-    let FrameStream { header, mut recv } = stream;
-    if let Err(reason) = header.validate_video_bounds() {
-        warn!(
-            seq = header.seq,
-            width = header.width,
-            height = header.height,
-            payload_len = header.payload_len,
-            reason,
-            "rejecting video frame before payload allocation"
-        );
-        let _ = recv.stop(0u32.into());
-        return;
-    }
     // 关键帧不因大而作废：它之后的帧没有它都解不了，再要一条也一样大。
     // 等它的代价只是时间，有自己的上界
-    let budget = if header.is_keyframe() {
+    let budget = if stream.header.is_keyframe() {
         keyframe_deadline
     } else {
         frame_deadline
     };
     let deadline = Instant::now() + budget;
+    let result = stream.read_payload_counting(deadline).await;
+    let header = stream.header;
+    drop(stream.recv);
     let payload_len = header.payload_len;
-    match read_payload_counting(recv, payload_len, deadline).await {
+    match result {
         Ok(data) => {
             let recv_done_ns = monotonic_ns();
             pipeline
                 .completed_bytes
                 .fetch_add(u64::from(payload_len), Ordering::Relaxed);
-            // 槽满时挤掉旧帧：LatestSlot 的挤掉计数就是 dropped_stale。被挤掉
+            // 槽满时挤掉旧帧：DecoderSlot 的挤掉计数就是 dropped_stale。被挤掉
             // 的帧没进过解码器，它之后的 P 帧链就断了：按失步记断点（断点
             // 前进会唤醒请求路径）；请求本身由 report 任务统一发（R35b）
             if let Some(evicted) = pipeline.complete.put(CompleteFrame {
@@ -898,49 +883,6 @@ async fn read_task(
             warn!(error = %err, seq = header.seq, "reading a frame payload failed");
         }
     }
-}
-
-/// 逐段读一帧的载荷，到 `deadline` 为止。分支与
-/// [`FrameStream::read_payload`] 逐条相同（那边不动，别的调用者还在用）；
-/// 多出来的只有一样：放弃时手里还攥着已读的字节数，截止弃帧按它分成洞与
-/// 饥饿。流随函数结束落下——叫停过的流发 STOP(0)，并让出一个流名额。
-async fn read_payload_counting(
-    mut recv: RecvStream,
-    payload_len: u32,
-    deadline: Instant,
-) -> Result<Vec<u8>, (FrameReadError, usize)> {
-    // 第二道防线：强制上限 MAX_VIDEO_FRAME_BYTES (16 MiB)，并以最多 64 KiB
-    // 初始容量流式按块增长，绝不因 27 字节未校验/恶意大帧头一次性预分配大内存。
-    if payload_len > MAX_VIDEO_FRAME_BYTES {
-        let _ = recv.stop(0u32.into());
-        return Err((
-            FrameReadError::Read(format!(
-                "payload_len {payload_len} exceeds MAX_VIDEO_FRAME_BYTES ({MAX_VIDEO_FRAME_BYTES})"
-            )),
-            0,
-        ));
-    }
-    let target_len = payload_len as usize;
-    let mut payload = Vec::with_capacity(target_len.min(VIDEO_PAYLOAD_STREAM_INIT_CAP));
-    let mut chunk = [0u8; VIDEO_PAYLOAD_STREAM_INIT_CAP];
-    while payload.len() < target_len {
-        let want = (target_len - payload.len()).min(chunk.len());
-        match tokio::time::timeout_at(deadline.into(), recv.read(&mut chunk[..want])).await {
-            // 流提前结束：头部声称的载荷没有来齐
-            Ok(Ok(None)) => return Err((FrameReadError::Closed, payload.len())),
-            Ok(Ok(Some(n))) => payload.extend_from_slice(&chunk[..n]),
-            Ok(Err(ReadError::Reset(_))) => return Err((FrameReadError::Stopped, payload.len())),
-            Ok(Err(ReadError::ConnectionLost(_))) => {
-                return Err((FrameReadError::Closed, payload.len()));
-            }
-            Ok(Err(e)) => return Err((FrameReadError::Read(e.to_string()), payload.len())),
-            Err(_) => {
-                let _ = recv.stop(0u32.into());
-                return Err((FrameReadError::Late, payload.len()));
-            }
-        }
-    }
-    Ok(payload)
 }
 
 /// Unit 3: decodes the newest complete frame and presents it; unit 4's render
@@ -1289,6 +1231,8 @@ async fn report_task(
     // 接收码率的上一轮读数：decoded_bytes 与那一轮的时刻。第一轮没有上一轮，
     // 码率是 0；之后每轮按两轮的差值与经过的时间折算成每秒。
     let mut last_decoded: Option<(u64, Instant)> = None;
+    let mut zero_decode_ticks: u64 = 0;
+    let mut fresh_sent_fps = None;
     let mut control_rx = session.subscribe_control();
     let mut control_open = true;
     while !closed && !stopping {
@@ -1298,6 +1242,7 @@ async fn report_task(
                 let last_stats = pipeline.last_stats_ns.load(Ordering::Relaxed);
                 if last_stats != 0 && monotonic_ns().saturating_sub(last_stats) > STATS_STALE_NS {
                     *lock_shared(&pipeline.sender_silent_since) = None;
+                    fresh_sent_fps = None;
                 }
                 // 每次报告前都跑一遍请求步骤：被下限压住的点在下一个 tick 再问
                 request_keyframes(
@@ -1312,8 +1257,19 @@ async fn report_task(
             msg = control_rx.recv(), if control_open => {
                 match msg {
                     Ok(ControlMessage::SenderStats(stats)) => {
+                        if pipeline.decoded.load(Ordering::Relaxed) == 0 && zero_decode_ticks % 10 == 1
+                        {
+                            debug!(
+                                sent_fps = stats.sent_fps,
+                                encode_us_p50 = stats.encode_us_p50,
+                                dropped_unsent = stats.dropped_unsent,
+                                target_kbps = stats.target_bitrate_kbps,
+                                "等待首帧期间收到对端 SenderStats"
+                            );
+                        }
                         let now_ns = monotonic_ns();
                         pipeline.last_stats_ns.store(now_ns, Ordering::Relaxed);
+                        fresh_sent_fps = Some(stats.sent_fps);
                         let mut silent = lock_shared(&pipeline.sender_silent_since);
                         if stats.sent_fps == 0.0 {
                             if silent.is_none() {
@@ -1362,6 +1318,20 @@ async fn report_task(
             late: pipeline.late.load(Ordering::Relaxed),
             last_decoded_seq: pipeline.last_decoded_seq.load(Ordering::Relaxed),
         };
+        if report.decoded == 0 {
+            zero_decode_ticks = zero_decode_ticks.saturating_add(1);
+            if zero_decode_ticks == 1 || zero_decode_ticks.is_multiple_of(10) {
+                debug!(
+                    received = report.received,
+                    decoded = report.decoded,
+                    dropped_stale = report.dropped_stale,
+                    last_seq = pipeline.last_seq.load(Ordering::Relaxed),
+                    awaiting_kf = pipeline.awaiting(),
+                    kf_requests = pipeline.keyframe_requests.load(Ordering::Relaxed),
+                    "等待首帧解码诊断"
+                );
+            }
+        }
         let (glass_to_glass_p50_ns, capture_to_recv_p50_ns, decode_p50_ns, render_p50_ns, fps) = {
             // p50 用 crate 里现成的 Samples（线性插值百分位）；负数估计
             // （时钟抖动）照旧按 0 计。窗口里没有样本就是 None，单位纳秒。
@@ -1446,19 +1416,11 @@ async fn report_task(
         {
             debug!(error = %err, "sending StreamReport failed");
         }
-        // The freeze threshold follows the trailing second's presentation
-        // rate (1 / fps; 16.7 ms of 60 fps before any rate exists). The
-        // interval report is read-and-reset and folded into the session
-        // totals the snapshot carries.
-        let interval = if fps > 0.0 {
-            Duration::from_nanos((1_000_000_000.0 / f64::from(fps)) as u64)
-        } else {
-            Duration::from_nanos(1_000_000_000 / 60)
-        };
+        // Public FPS can fall to one on a lone recovery frame. The meter
+        // keeps its last reference rate until normal spacing resumes.
         let (longest_gap_ns, interval_report) = {
             let mut meter = lock_shared(&pipeline.freeze_meter);
-            meter.set_interval(interval);
-            let interval_report = meter.take();
+            let interval_report = meter.take_at_rate(fps, fresh_sent_fps);
             (meter.longest_gap_ns(), interval_report)
         };
         {
@@ -1546,7 +1508,10 @@ async fn request_keyframes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{FLAG_KEYFRAME, FrameHeader, MAX_VIDEO_FRAME_DIM};
+    use crate::protocol::{
+        FLAG_KEYFRAME, FrameHeader, MAX_VIDEO_FRAME_BYTES, MAX_VIDEO_FRAME_DIM,
+        VIDEO_PAYLOAD_STREAM_INIT_CAP,
+    };
 
     fn base_header() -> FrameHeader {
         FrameHeader {

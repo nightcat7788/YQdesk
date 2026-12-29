@@ -227,7 +227,7 @@ class YqSegmentedPills<T> extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = YqTheme.paletteOf(context);
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    const activeFill = YqTheme.primary;
+    const activeFill = YqTheme.actionFill;
 
     final children = options
         .map((opt) {
@@ -299,7 +299,13 @@ class YqSegmentedPills<T> extends StatelessWidget {
               ),
             ),
           );
-          return expand ? Expanded(child: pill) : pill;
+          final option = Semantics(
+            button: true,
+            selected: selected,
+            inMutuallyExclusiveGroup: true,
+            child: pill,
+          );
+          return expand ? Expanded(child: option) : option;
         })
         .toList(growable: false);
 

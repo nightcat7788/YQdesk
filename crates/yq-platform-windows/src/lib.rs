@@ -32,6 +32,8 @@ pub mod dpi;
 #[cfg(windows)]
 pub mod encoder;
 #[cfg(windows)]
+pub mod encoder_sw;
+#[cfg(windows)]
 pub mod flutter_present;
 #[cfg(windows)]
 pub mod gamepad;
@@ -39,6 +41,8 @@ pub mod gamepad;
 pub mod gpu;
 #[cfg(windows)]
 pub mod gpu_wait;
+#[cfg(windows)]
+pub(crate) mod hdr_tonemap;
 #[cfg(windows)]
 pub mod input;
 pub mod input_guard;

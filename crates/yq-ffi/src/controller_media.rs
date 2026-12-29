@@ -72,6 +72,7 @@ pub(crate) fn build_windows_receiver(
     width: u16,
     height: u16,
 ) -> Result<ReceiverHandle, String> {
+    tracing::info!(?codec, width, height, "启动主控端视频解码管线");
     let decoder = controller_decoder_for(gpu, codec, width, height).map_err(|e| e.to_string())?;
     let pool = VideoSurfaceBridge::global().pool();
     let presenter = FlutterDxgiPresenter::new(gpu, pool, u32::from(width), u32::from(height))

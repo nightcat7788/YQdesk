@@ -115,6 +115,44 @@ void main() {
   );
 
   testWidgets(
+    'Service delegation disables tickets and returns control on stop',
+    (WidgetTester tester) async {
+      final bridge = YqFfiBridge.mock();
+      addTearDown(bridge.dispose);
+      tester.view.physicalSize = const Size(1200, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(YqDeskApp(bridge: bridge));
+      await tester.pumpAndSettle();
+
+      OutlinedButton button(String key) =>
+          tester.widget<OutlinedButton>(find.byKey(Key(key)));
+      expect(button('refresh_ticket_button').onPressed, isNotNull);
+      final local = bridge.state;
+      bridge.setMockState(
+        local.copyWith(
+          service: local.service.copyWith(installed: true, running: true),
+          ticket: '',
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(bridge.state.allowRemote, isTrue);
+      expect(button('refresh_ticket_button').onPressed, isNull);
+      expect(button('copy_ticket_button').onPressed, isNull);
+      expect(find.textContaining('无法使用直连票据'), findsOneWidget);
+      expect(bridge.newTicket().ok, isFalse);
+      expect(bridge.state.ticket, isEmpty);
+
+      bridge.setMockState(local.copyWith(ticket: ''));
+      await tester.pumpAndSettle();
+      expect(button('refresh_ticket_button').onPressed, isNotNull);
+      expect(bridge.newTicket().ok, isTrue);
+      await tester.pumpAndSettle();
+      expect(button('copy_ticket_button').onPressed, isNotNull);
+    },
+  );
+
+  testWidgets(
     'Settings > Network renders green OK and red Error StatusBanner on registration',
     (WidgetTester tester) async {
       final bridge = YqFfiBridge.mock(
@@ -122,6 +160,8 @@ void main() {
           deviceId: '482910635',
           deviceCode: 'A7K9M2',
           devices: [],
+          serverUrl: 'https://saved.example',
+          registrationCode: 'SAVED',
         ),
       );
       addTearDown(bridge.dispose);
@@ -148,6 +188,10 @@ void main() {
         find.byKey(const Key('network_server_url_field')),
         'not-a-valid-url',
       );
+      await tester.enterText(
+        find.byKey(const Key('network_reg_code_field')),
+        'NEW-CODE',
+      );
       await tester.tap(find.byKey(const Key('save_network_button')));
       await tester.pumpAndSettle();
 
@@ -156,6 +200,12 @@ void main() {
       );
       expect(errorBanner.kind, YqNetworkStatusKind.error);
       expect(find.text('服务器注册失败'), findsOneWidget);
+      expect(bridge.state.serverUrl, 'https://saved.example');
+      expect(bridge.state.registrationCode, 'SAVED');
+      String? fieldText(String key) =>
+          tester.widget<TextField>(find.byKey(Key(key))).controller?.text;
+      expect(fieldText('network_server_url_field'), 'not-a-valid-url');
+      expect(fieldText('network_reg_code_field'), 'NEW-CODE');
 
       // Trigger success banner (green) with valid URL & registration code.
       await tester.enterText(
@@ -1977,6 +2027,18 @@ void main() {
       expect(localCardRect.bottom, closeTo(partnerCardRect.bottom, 0.5));
 
       // Recent devices grid renders cards + quick copy ID button.
+      String? copiedId;
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copiedId = (call.arguments as Map)['text'] as String?;
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
       expect(find.byKey(const Key('recent_devices_grid')), findsOneWidget);
       expect(
         find.byKey(const Key('recent_copy_id_619204831')),
@@ -1984,6 +2046,7 @@ void main() {
       );
       await tester.tap(find.byKey(const Key('recent_copy_id_619204831')));
       await tester.pumpAndSettle();
+      expect(copiedId, '619204831');
       expect(find.text('已复制设备 ID'), findsOneWidget);
 
       // 3. Settings > Security shows unsaved changes badge when _securityDirty is true and clears on save.

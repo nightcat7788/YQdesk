@@ -312,13 +312,12 @@ impl Sink {
     }
 
     fn flush_sidecar(&mut self) -> std::io::Result<()> {
-        let sidecar_file = match self.sidecar_file.as_mut() {
-            Some(f) => f,
-            None => {
-                let f = open_sidecar_file(&self.sidecar_path)?;
-                self.sidecar_file.insert(f)
-            }
-        };
+        // Drop may run on any thread. Only use the handle opened when the
+        // offer was accepted, never reopen a path with the process identity.
+        let sidecar_file = self
+            .sidecar_file
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("sink sidecar already closed"))?;
         write_sidecar_into(
             sidecar_file,
             &self.meta,

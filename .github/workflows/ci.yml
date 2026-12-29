@@ -60,6 +60,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/check.ps1
+      - name: Check GNB pair reports and Windows acceptance guards
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File tools/tests/test-gnb-pair.tests.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File tools/tests/test-admin-lifecycle.tests.ps1
+      - name: Check Windows and macOS GNB probe interoperability on loopback
+        shell: pwsh
+        run: |
+          python -B tools/tests/test_gnb_pair_macos.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File tools/tests/test-gnb-pair-interop.tests.ps1
 
   cross-target:
     name: yq-core checks for ${{ matrix.target }}

@@ -73,6 +73,12 @@ pub struct KillOnCloseJob {
 unsafe impl Send for KillOnCloseJob {}
 unsafe impl Sync for KillOnCloseJob {}
 
+impl AsRawHandle for KillOnCloseJob {
+    fn as_raw_handle(&self) -> std::os::windows::io::RawHandle {
+        self.handle
+    }
+}
+
 impl KillOnCloseJob {
     /// Creates an anonymous Win32 Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
     pub fn new() -> Result<Self, String> {

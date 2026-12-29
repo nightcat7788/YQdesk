@@ -5,10 +5,10 @@
 //! device `gnb_ip` enrichment, and `2.5s` zero-relay direct-dial priority.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use iroh::{EndpointId, SecretKey};
@@ -17,11 +17,11 @@ use tokio::sync::{Notify, watch};
 use yq_core::directory::{DirectoryError, GnbAccountRequest, GnbRoomRequest};
 use yq_core::gnb::{
     DEFAULT_GNB_INDEX_ADDR, DEFAULT_GNB_LISTEN_PORT, DEFAULT_GNB_WIRE_PASSCODE_HEX, GnbBinaryProbe,
-    GnbCtlStatus, GnbMeshLease, GnbMeshPeer, GnbMode, build_validated_gnb_args,
+    GnbCtlStatus, GnbMeshLease, GnbMeshPeer, GnbMode, build_validated_gnb_args, clear_gnb_ctl_map,
     compute_gnb_room_proof, derive_gnb_wire_passcode_hex, ensure_path_not_reparse_point,
-    normalize_and_validate_gnb_index_addr, parse_gnb_conf_dir, parse_gnb_ctl_status,
-    probe_gnb_in_dir, validate_gnb_node_id, validate_gnb_node_route, validate_gnb_passcode_hex,
-    validate_gnb_room_id, validate_gnb_room_proof,
+    normalize_and_validate_gnb_index_addr, parse_gnb_conf_dir, probe_gnb_in_dir, sample_gnb_ctl,
+    validate_gnb_node_id, validate_gnb_node_route, validate_gnb_passcode_hex, validate_gnb_room_id,
+    validate_gnb_room_proof,
 };
 use yq_core::settings::{AccountSessionStore, SettingsStore};
 
@@ -37,7 +37,6 @@ use crate::state::{
 pub const GNB_CTL_POLL_INTERVAL: Duration = Duration::from_millis(2_500);
 /// Hard wall-clock timeout for a single `gnb_ctl.exe` invocation (`2s`).
 pub const GNB_CTL_TIMEOUT: Duration = Duration::from_secs(2);
-const GNB_CTL_MAX_STDOUT_BYTES: usize = 256 * 1024;
 const GNB_LEASE_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 
 fn default_mode_string() -> String {
@@ -172,92 +171,79 @@ pub fn build_validated_gnb_cli_args(
     )
 }
 
-#[derive(Clone, Debug, Default)]
-struct GnbOverlayIndex {
-    running: bool,
-    local_ip: Option<Ipv4Addr>,
-    peer_ips: HashSet<Ipv4Addr>,
-    direct_ips: HashSet<Ipv4Addr>,
-    lease_peers: Vec<GnbMeshPeer>,
-}
-
-static GLOBAL_GNB_INDEX: OnceLock<Mutex<GnbOverlayIndex>> = OnceLock::new();
-
-fn lock_gnb_index() -> std::sync::MutexGuard<'static, GnbOverlayIndex> {
-    GLOBAL_GNB_INDEX
-        .get_or_init(|| Mutex::new(GnbOverlayIndex::default()))
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-}
-
-fn update_global_gnb_index(
-    running: bool,
-    local_ip: Option<Ipv4Addr>,
-    peers: &[GnbPeerSnapshot],
-    lease_peers: &[GnbMeshPeer],
-) {
-    let mut guard = lock_gnb_index();
-    guard.running = running;
-    guard.local_ip = if running { local_ip } else { None };
-    guard.peer_ips.clear();
-    guard.direct_ips.clear();
-    guard.lease_peers.clear();
-    if !running {
-        return;
-    }
-    for p in peers {
-        if let Ok(ip) = p.virtual_ip.trim().parse::<Ipv4Addr>()
-            && Some(ip) != local_ip
+// Routes and lease identities live in one snapshot, scoped to this runtime.
+// Never union an old process-wide index with a newer room or service sample.
+fn mesh_ips(gnb: &GnbSnapshot) -> HashSet<Ipv4Addr> {
+    let local = gnb.virtual_ip.trim().parse().ok();
+    let mut result = HashSet::new();
+    let mut add = |node, ip: &str| {
+        if (node == 0 || node != gnb.local_node_id)
+            && let Ok(ip) = ip.trim().parse::<Ipv4Addr>()
+            && Some(ip) != local
             && !ip.is_unspecified()
         {
-            guard.peer_ips.insert(ip);
-            if p.direct {
-                guard.direct_ips.insert(ip);
-            }
+            result.insert(ip);
+        }
+    };
+    if gnb.lease_peers.is_empty() {
+        for p in &gnb.peers {
+            add(p.node_id, &p.virtual_ip);
+        }
+    } else {
+        for p in gnb.lease_peers.iter() {
+            add(p.node_id, &p.virtual_ip);
         }
     }
-    for lp in lease_peers {
-        if let Ok(ip) = lp.virtual_ip.trim().parse::<Ipv4Addr>()
-            && Some(ip) != local_ip
-            && !ip.is_unspecified()
-        {
-            guard.peer_ips.insert(ip);
-        }
+    result
+}
+
+pub(crate) fn configured_gnb_peer_ips(state: &AppState) -> Vec<Ipv4Addr> {
+    let s = state.lock();
+    if !s.gnb.running && !s.gnb.enabled {
+        return Vec::new();
     }
-    guard.lease_peers = lease_peers.to_vec();
+    let mut ips: Vec<_> = mesh_ips(&s.gnb).into_iter().collect();
+    ips.sort_unstable();
+    ips
 }
 
 pub(crate) fn active_gnb_peer_ips(state: &AppState) -> Vec<Ipv4Addr> {
-    let mut set = HashSet::new();
-    let local_ip: Option<Ipv4Addr>;
-    {
-        let snap = state.lock();
-        if !snap.gnb.running {
-            return Vec::new();
-        }
-        local_ip = snap.gnb.virtual_ip.trim().parse::<Ipv4Addr>().ok();
-        for p in &snap.gnb.peers {
-            if let Ok(ip) = p.virtual_ip.trim().parse::<Ipv4Addr>()
-                && Some(ip) != local_ip
-                && !ip.is_unspecified()
-            {
-                set.insert(ip);
-            }
-        }
+    let s = state.lock();
+    if !crate::gnb_dial::should_attempt_gnb_direct(&s.network_route_mode, s.gnb.running) {
+        return Vec::new();
     }
-    let idx = lock_gnb_index();
-    if idx.running {
-        for &ip in &idx.peer_ips {
-            if Some(ip) != local_ip {
-                set.insert(ip);
-            }
-        }
-    }
-    let mut out: Vec<Ipv4Addr> = set.into_iter().collect();
-    out.sort();
-    out
+    let mut ips: Vec<_> = mesh_ips(&s.gnb).into_iter().collect();
+    ips.sort_unstable();
+    ips
 }
 
+fn reset_overlay(s: &mut crate::state::AppStateSnapshot, cache: &LanDiscoveryCache) {
+    cache.invalidate_gnb();
+    s.gnb.generation = s.gnb.generation.wrapping_add(1);
+    s.gnb.running = false;
+    s.gnb.local_node_id = 0;
+    s.gnb.virtual_ip.clear();
+    s.gnb.direct_peer_count = 0;
+    s.gnb.peers.clear();
+    s.gnb.lease_peers = Default::default();
+    for d in &mut s.devices {
+        d.gnb_ip.clear();
+        d.gnb_direct = false;
+    }
+    for d in &mut s.lan_devices {
+        d.gnb_ip.clear();
+        d.gnb_direct = false;
+    }
+    s.session.hud_local_gnb_ip.clear();
+    s.session.hud_peer_gnb_ip.clear();
+    s.session.hud_gnb_upgrade_ready = false;
+    if s.session.hud_path_kind == "gnb" {
+        s.session.hud_path_kind = "unknown".into();
+    }
+}
+
+// The same endpoint may have multiple interfaces. A short ID, an ordinary
+// mDNS announcement or a physical LAN refresh cannot prove an overlay path.
 pub(crate) fn enrich_gnb_ips_on_snapshots(
     state: &AppState,
     lan_cache: &LanDiscoveryCache,
@@ -265,153 +251,128 @@ pub(crate) fn enrich_gnb_ips_on_snapshots(
     lan_snaps: &mut [LanDeviceSnapshot],
     devices: &mut [DeviceSnapshot],
 ) {
-    let (running, local_ip, snap_peers) = {
-        let guard = state.lock();
-        (
-            guard.gnb.running,
-            guard.gnb.virtual_ip.trim().parse::<Ipv4Addr>().ok(),
-            guard.gnb.peers.clone(),
-        )
-    };
-    if !running {
-        for lan in lan_snaps {
-            lan.gnb_ip.clear();
-        }
-        for dev in devices {
-            dev.gnb_ip.clear();
-        }
-        return;
-    }
+    let gnb = state.lock().gnb.clone();
+    let active = mesh_ips(&gnb);
+    let mut bindings: HashMap<String, (String, bool)> = HashMap::new();
+    let mut by_lan = HashMap::new();
+    let mut by_sid = HashMap::new();
 
-    let mut active_ips = HashSet::new();
-    let mut direct_ips = HashSet::new();
-    for p in &snap_peers {
-        if let Ok(ip) = p.virtual_ip.trim().parse::<Ipv4Addr>()
-            && Some(ip) != local_ip
-            && !ip.is_unspecified()
-        {
-            active_ips.insert(ip);
-            if p.direct {
-                direct_ips.insert(ip);
+    if gnb.enabled || gnb.running {
+        for lp in gnb.lease_peers.iter() {
+            let Ok(ip) = lp.virtual_ip.trim().parse::<Ipv4Addr>() else {
+                continue;
+            };
+            if !active.contains(&ip) {
+                continue;
             }
-        }
-    }
-    let lease_peers = {
-        let idx = lock_gnb_index();
-        active_ips.extend(
-            idx.peer_ips
-                .iter()
-                .copied()
-                .filter(|&ip| Some(ip) != local_ip),
-        );
-        direct_ips.extend(
-            idx.direct_ips
-                .iter()
-                .copied()
-                .filter(|&ip| Some(ip) != local_ip),
-        );
-        idx.lease_peers.clone()
-    };
-
-    let mut lan_id_to_gnb = HashMap::new();
-    let mut endpoint_to_gnb = HashMap::new();
-    let mut sid_to_gnb = HashMap::new();
-
-    for lan in lan_snaps.iter_mut() {
-        lan.gnb_ip.clear();
-        let id_b64 = lan.id.strip_prefix("lan:").unwrap_or(&lan.id);
-        let matched = lan
-            .ip
-            .parse::<Ipv4Addr>()
-            .ok()
-            .filter(|v4| active_ips.contains(v4))
-            .or_else(|| {
-                lan_cache.get_by_id_b64(id_b64).and_then(|dev| {
-                    dev.addrs.iter().find_map(|s| match s.ip() {
-                        IpAddr::V4(v4) if active_ips.contains(&v4) => Some(v4),
-                        _ => None,
-                    })
-                })
-            });
-        if let Some(v4) = matched {
-            let ip_str = v4.to_string();
-            lan.gnb_ip = ip_str.clone();
-            lan_id_to_gnb.insert(lan.id.clone(), ip_str.clone());
-            if !lan.endpoint_id.is_empty() {
-                endpoint_to_gnb.insert(lan.endpoint_id.to_ascii_lowercase(), ip_str.clone());
-            }
-            let norm_sid = normalize_short_id(&lan.short_id);
-            if !norm_sid.is_empty() {
-                sid_to_gnb.insert(norm_sid, ip_str);
-            }
-        }
-    }
-
-    for lp in &lease_peers {
-        if let Ok(v4) = lp.virtual_ip.trim().parse::<Ipv4Addr>()
-            && direct_ips.contains(&v4)
-        {
-            let ip_str = v4.to_string();
+            let direct = gnb.running
+                && gnb.peers.iter().any(|p| {
+                    p.node_id == lp.node_id
+                        && p.virtual_ip.trim() == lp.virtual_ip.trim()
+                        && p.direct
+                });
+            let binding = (ip.to_string(), direct);
             if !lp.public_key.trim().is_empty() {
-                endpoint_to_gnb
-                    .entry(lp.public_key.trim().to_ascii_lowercase())
-                    .or_insert_with(|| ip_str.clone());
+                bindings.insert(lp.public_key.trim().to_ascii_lowercase(), binding.clone());
             }
-            let norm_sid = normalize_short_id(&lp.short_id);
-            if !norm_sid.is_empty() {
-                sid_to_gnb.entry(norm_sid).or_insert(ip_str);
+            // A short ID alone is just a label for an assigned address.
+            let sid = normalize_short_id(&lp.short_id);
+            if !sid.is_empty() {
+                by_sid.insert(sid, (binding.0, false));
             }
         }
     }
 
-    let dir_pk_by_id: HashMap<String, String> = directory_base
+    for lan in lan_snaps {
+        lan.gnb_ip.clear();
+        lan.gnb_direct = false;
+        if !gnb.enabled && !gnb.running {
+            continue;
+        }
+        let id = lan.id.strip_prefix("lan:").unwrap_or(&lan.id);
+        let pk = lan.endpoint_id.trim().to_ascii_lowercase();
+        if gnb.running
+            && !pk.is_empty()
+            && yq_core::discovery::id_from_txt(id).is_some_and(|v| v.to_string() == pk)
+            && let Some(ip) = lan_cache
+                .verified_gnb_addrs(id)
+                .into_iter()
+                .find_map(|sock| {
+                    let std::net::IpAddr::V4(ip) = sock.ip().to_canonical() else {
+                        return None;
+                    };
+                    (active.contains(&ip) && allows_peer(&gnb, &pk, ip)).then_some(ip)
+                })
+        {
+            bindings.insert(pk.clone(), (ip.to_string(), true));
+        }
+        let found = if pk.is_empty() {
+            by_sid.get(&normalize_short_id(&lan.short_id))
+        } else {
+            bindings.get(&pk)
+        };
+        if let Some(binding) = found {
+            lan.gnb_ip.clone_from(&binding.0);
+            lan.gnb_direct = binding.1;
+            by_lan.insert(lan.id.clone(), binding.clone());
+        }
+    }
+    let pk_by_id: HashMap<_, _> = directory_base
         .iter()
         .filter(|(_, pk)| !pk.trim().is_empty())
         .map(|(d, pk)| (normalize_short_id(&d.id), pk.trim().to_ascii_lowercase()))
         .collect();
-
-    for dev in devices.iter_mut() {
+    for dev in devices {
         dev.gnb_ip.clear();
-        if dev.is_self {
+        dev.gnb_direct = false;
+        if !gnb.enabled && !gnb.running {
             continue;
         }
-        let norm_id = normalize_short_id(&dev.id);
-        if let Some(ip) = (!dev.lan_target.is_empty())
-            .then(|| lan_id_to_gnb.get(&dev.lan_target))
-            .flatten()
-            .or_else(|| lan_id_to_gnb.get(&dev.id))
-            .or_else(|| {
-                (!norm_id.is_empty())
-                    .then(|| sid_to_gnb.get(&norm_id))
-                    .flatten()
-            })
-            .or_else(|| {
-                dir_pk_by_id
-                    .get(&norm_id)
-                    .and_then(|pk| endpoint_to_gnb.get(pk))
-            })
-        {
-            dev.gnb_ip = ip.clone();
+        if dev.is_self {
+            dev.gnb_ip = gnb.virtual_ip.trim().to_owned();
+            dev.gnb_direct = gnb.running && !dev.gnb_ip.is_empty();
+            continue;
+        }
+        let sid = normalize_short_id(&dev.id);
+        let found = if let Some(pk) = pk_by_id.get(&sid) {
+            bindings.get(pk)
+        } else {
+            by_lan
+                .get(&dev.lan_target)
+                .or_else(|| by_lan.get(&dev.id))
+                .or_else(|| by_sid.get(&sid))
+        };
+        if let Some((ip, direct)) = found {
+            dev.gnb_ip.clone_from(ip);
+            dev.gnb_direct = *direct;
         }
     }
 }
 
-/// Looks up a lease peer's `virtual_ip` by `EndpointId` or normalized `short_id`.
-pub(crate) fn lookup_lease_peer_virtual_ip(
-    target_id: &EndpointId,
-    short_id: &str,
-) -> Option<Ipv4Addr> {
-    let target_pk_lower = target_id.to_string().to_ascii_lowercase();
-    let norm_sid = normalize_short_id(short_id);
-    let idx = lock_gnb_index();
-    idx.lease_peers.iter().find_map(|lp| {
-        let pk_ok = !lp.public_key.is_empty()
-            && lp.public_key.trim().to_ascii_lowercase() == target_pk_lower;
-        let sid_ok = !norm_sid.is_empty() && normalize_short_id(&lp.short_id) == norm_sid;
-        (pk_ok || sid_ok)
-            .then(|| lp.virtual_ip.trim().parse::<Ipv4Addr>().ok())
-            .flatten()
+/// Reject contradictory leases even if a discovery record claims the same short ID.
+pub(crate) fn allows_peer(gnb: &GnbSnapshot, pk: &str, ip: Ipv4Addr) -> bool {
+    gnb.lease_peers.iter().all(|p| {
+        let key = p.public_key.trim();
+        key.is_empty()
+            || (key.eq_ignore_ascii_case(pk) == (p.virtual_ip.trim().parse::<Ipv4Addr>() == Ok(ip)))
     })
+}
+
+/// A lease can bind an endpoint to an overlay address, never just a short ID.
+pub(crate) fn lease_ip(gnb: &GnbSnapshot, target_id: &EndpointId) -> Option<Ipv4Addr> {
+    let pk = target_id.to_string();
+    let ip = gnb
+        .lease_peers
+        .iter()
+        .find(|p| p.public_key.trim().eq_ignore_ascii_case(&pk))?
+        .virtual_ip
+        .trim()
+        .parse::<Ipv4Addr>()
+        .ok()?;
+    (!ip.is_unspecified()
+        && Some(ip) != gnb.virtual_ip.trim().parse().ok()
+        && allows_peer(gnb, &pk, ip))
+    .then_some(ip)
 }
 
 pub trait GnbProcessBackend: Send + Sync {
@@ -561,7 +522,12 @@ fn terminate_elevated_handle_and_close(raw_handle: usize, pid: u32) {
         if WaitForSingleObject(h, 0) != WAIT_OBJECT_0 {
             let _ = TerminateProcess(h, 1);
             if WaitForSingleObject(h, 250) != WAIT_OBJECT_0 && pid > 0 {
-                let file_wide = to_wide_nul(r"C:\Windows\System32\taskkill.exe");
+                let sys_root = std::env::var_os("SystemRoot")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+                let taskkill_path = sys_root.join("System32").join("taskkill.exe");
+                let file_wide = to_wide_nul(&taskkill_path.to_string_lossy());
                 let params_wide = to_wide_nul(&format!("/PID {pid} /T /F"));
                 let mut sei = SHELLEXECUTEINFOW {
                     cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -652,8 +618,45 @@ impl GnbProcessBackend for OsGnbProcessBackend {
     ) -> Result<(), String> {
         #[cfg(not(windows))]
         {
-            let _ = (probe, spec, ctl_block_path, user_initiated);
-            Err("当前平台暂不支持 WinTun 虚拟网卡托管".to_owned())
+            let _ = user_initiated;
+            let gnb_bin = probe
+                .gnb_exe
+                .as_ref()
+                .ok_or_else(|| "未找到同目录 OpenGNB 可执行文件 (gnb)".to_owned())?;
+            ensure_path_not_reparse_point(gnb_bin)?;
+            if let Some(parent) = ctl_block_path.parent() {
+                ensure_path_not_reparse_point(parent)?;
+                std::fs::create_dir_all(parent).map_err(|e| format!("无法创建控制块目录：{e}"))?;
+                ensure_path_not_reparse_point(parent)?;
+            }
+            let args = build_validated_gnb_cli_args(spec, ctl_block_path)?;
+            let mut guard = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+            if check_alive_in_slot(&mut guard) {
+                if matches!(guard.as_ref(), Some(RunningLocalGnb::Child { spec: cur, .. }) if cur == spec)
+                {
+                    return Ok(());
+                }
+                stop_slot(&mut guard);
+            }
+            clear_gnb_ctl_map(ctl_block_path)?;
+            let mut cmd = std::process::Command::new(gnb_bin);
+            cmd.args(&args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            if let Some(bin_dir) = gnb_bin.parent() {
+                cmd.current_dir(bin_dir);
+            }
+            let child = cmd.spawn().map_err(|e| {
+                format!(
+                    "启动 OpenGNB (utun/tun) 失败：{e}（macOS/Linux 创建虚拟网卡通常需要 root/sudo 权限）"
+                )
+            })?;
+            *guard = Some(RunningLocalGnb::Child {
+                child,
+                spec: spec.clone(),
+            });
+            Ok(())
         }
         #[cfg(windows)]
         {
@@ -687,11 +690,11 @@ impl GnbProcessBackend for OsGnbProcessBackend {
                     && !is_current_process_elevated()
                     && !user_initiated
                 {
-                    return Ok(());
+                    return Err("组网配置已更新，请点击「保存并应用」授权重启 GNB".into());
                 }
                 stop_slot(&mut guard);
             }
-            let _ = std::fs::remove_file(ctl_block_path);
+            clear_gnb_ctl_map(ctl_block_path)?;
 
             if is_current_process_elevated() {
                 let mut cmd = std::process::Command::new(gnb_exe);
@@ -758,72 +761,8 @@ impl GnbProcessBackend for OsGnbProcessBackend {
             .gnb_ctl_exe
             .as_ref()
             .ok_or_else(|| "未找到 gnb_ctl.exe".to_owned())?;
-        ensure_path_not_reparse_point(ctl_exe)?;
-        ensure_path_not_reparse_point(ctl_block_path)?;
-        if !ctl_block_path.is_file() {
-            return Err("GNB 共享内存控制块尚未生成".to_owned());
-        }
-        let mut cmd = std::process::Command::new(ctl_exe);
-        cmd.arg("-b")
-            .arg(ctl_block_path)
-            .arg("-s")
-            .arg("--address-secure=off")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        let stdout = run_gnb_ctl_with_timeout(cmd, GNB_CTL_TIMEOUT)?;
-        parse_gnb_ctl_status(&stdout)
+        sample_gnb_ctl(ctl_exe, ctl_block_path, GNB_CTL_TIMEOUT)
     }
-}
-
-fn run_gnb_ctl_with_timeout(
-    mut cmd: std::process::Command,
-    timeout: Duration,
-) -> Result<String, String> {
-    use std::io::Read;
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("执行 gnb_ctl.exe 失败：{e}"))?;
-    let stdout_pipe = child
-        .stdout
-        .take()
-        .ok_or_else(|| "无法捕获 gnb_ctl.exe stdout".to_owned())?;
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout_pipe
-            .take(GNB_CTL_MAX_STDOUT_BYTES as u64)
-            .read_to_end(&mut buf);
-        buf
-    });
-    let deadline = Instant::now() + timeout;
-    let timed_out = loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break false,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break true;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("等待 gnb_ctl.exe 退出失败：{e}"));
-            }
-        }
-    };
-    let bytes = reader.join().unwrap_or_default();
-    if timed_out {
-        return Err(format!("gnb_ctl.exe 超时（>{}ms）", timeout.as_millis()));
-    }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 pub struct GnbHost {
@@ -933,7 +872,7 @@ impl GnbHost {
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
         self.backend.stop();
-        update_global_gnb_index(false, None, &[], &[]);
+        self.state.update(|s| reset_overlay(s, &self.lan_cache));
     }
 
     pub fn refresh(&self) -> Result<String, String> {
@@ -1041,12 +980,11 @@ impl GnbHost {
                     }),
                 );
             }
-            update_global_gnb_index(false, None, &[], &[]);
             self.state.update(|s| {
                 s.gnb.binary_found = probe.binary_found;
                 s.gnb.wintun_found = probe.wintun_found;
                 s.gnb.enabled = false;
-                s.gnb.running = false;
+                reset_overlay(s, &self.lan_cache);
                 s.gnb.busy = false;
                 s.gnb.service_managed = delegated;
                 s.gnb.mode = next.mode.clone();
@@ -1054,10 +992,6 @@ impl GnbHost {
                 s.gnb.passcode_set = next.passcode_set;
                 s.gnb.custom_conf_dir = next.custom_conf_dir.clone();
                 s.gnb.index_addr = next.index_addr.clone();
-                s.gnb.local_node_id = 0;
-                s.gnb.virtual_ip.clear();
-                s.gnb.direct_peer_count = 0;
-                s.gnb.peers.clear();
                 s.gnb.status_message = "OpenGNB 虚拟专网已关闭".to_owned();
                 s.gnb.status_kind = "info".to_owned();
             });
@@ -1070,6 +1004,7 @@ impl GnbHost {
         self.state.update(|s| {
             s.gnb.binary_found = probe.binary_found;
             s.gnb.wintun_found = probe.wintun_found;
+            reset_overlay(s, &self.lan_cache);
             s.gnb.enabled = true;
             s.gnb.busy = true;
             s.gnb.service_managed = delegated;
@@ -1088,18 +1023,14 @@ impl GnbHost {
         Ok("已保存 OpenGNB 配置，正在启动虚拟专网…".to_owned())
     }
 
-    fn set_error_snapshot(&self, settings: &GnbSettingsFile, err: &str) {
+    fn set_error_snapshot(&self, _settings: &GnbSettingsFile, err: &str) {
         let probe = self.backend.probe_binaries();
         let delegated = self.service.is_delegated();
         self.state.update(|s| {
             s.gnb.binary_found = probe.binary_found;
             s.gnb.wintun_found = probe.wintun_found;
             s.gnb.service_managed = delegated;
-            s.gnb.mode = settings.mode.clone();
-            s.gnb.room_id = settings.room_id.clone();
-            s.gnb.passcode_set = settings.passcode_set;
-            s.gnb.custom_conf_dir = settings.custom_conf_dir.clone();
-            s.gnb.index_addr = settings.index_addr.clone();
+            // A rejected edit must not relabel a still-running mesh.
             s.gnb.busy = false;
             s.gnb.status_message = err.to_owned();
             s.gnb.status_kind = "error".to_owned();
@@ -1129,6 +1060,10 @@ impl GnbHost {
                 if *shutdown_rx.borrow_and_update() {
                     break;
                 }
+                let (generation, was_delegated) = {
+                    let g = state.lock();
+                    (g.gnb.generation, g.gnb.service_managed)
+                };
                 let user_initiated = user_trigger.swap(false, Ordering::AcqRel);
                 let force_lease = force_lease_refresh.swap(false, Ordering::AcqRel);
                 let settings = load_gnb_settings(&data_dir);
@@ -1148,18 +1083,19 @@ impl GnbHost {
                         last_service_spec = Some(off_spec);
                     }
                     cached_lease = None;
-                    update_global_gnb_index(false, None, &[], &[]);
                     state.update(|s| {
+                        if s.gnb.generation != generation {
+                            return;
+                        }
+                        if s.gnb.running || s.gnb.enabled {
+                            reset_overlay(s, &lan_cache);
+                        }
                         s.gnb.binary_found = probe.binary_found;
                         s.gnb.wintun_found = probe.wintun_found;
                         s.gnb.enabled = false;
                         s.gnb.running = false;
                         s.gnb.busy = false;
                         s.gnb.service_managed = delegated;
-                        s.gnb.local_node_id = 0;
-                        s.gnb.virtual_ip.clear();
-                        s.gnb.direct_peer_count = 0;
-                        s.gnb.peers.clear();
                     });
                 } else {
                     busy.store(true, Ordering::Release);
@@ -1169,7 +1105,7 @@ impl GnbHost {
                         &settings,
                         &probe,
                         delegated,
-                        user_initiated,
+                        user_initiated || (delegated && !was_delegated),
                         force_lease,
                         &mut cached_lease,
                         &mut last_service_spec,
@@ -1185,14 +1121,21 @@ impl GnbHost {
                                 let g = state.lock();
                                 (g.gnb.running, g.gnb.direct_peer_count)
                             };
-                            let local_v4 = outcome.virtual_ip.parse::<Ipv4Addr>().ok();
-                            update_global_gnb_index(
-                                outcome.running,
-                                local_v4,
-                                &outcome.peers,
-                                &outcome.lease_peers,
-                            );
                             state.update(|s| {
+                                // A saved configuration can change while the network/ctl query
+                                // is awaiting I/O. Never publish the previous room's result.
+                                if s.gnb.generation != generation {
+                                    return;
+                                }
+                                if s.gnb.running != outcome.running
+                                    || s.gnb.service_managed != delegated
+                                    || s.gnb.local_node_id != outcome.local_node_id
+                                    || s.gnb.virtual_ip != outcome.virtual_ip
+                                    || s.gnb.lease_peers.as_ref() != outcome.lease_peers.as_slice()
+                                {
+                                    reset_overlay(s, &lan_cache);
+                                }
+                                s.gnb.lease_peers = outcome.lease_peers.into();
                                 s.gnb.binary_found = outcome.binary_found;
                                 s.gnb.wintun_found = outcome.wintun_found;
                                 s.gnb.enabled = true;
@@ -1215,12 +1158,16 @@ impl GnbHost {
                             if (outcome.running && !prev_running)
                                 || outcome.direct_peer_count > prev_direct
                             {
-                                lan_cache.trigger_refresh();
+                                lan_cache.trigger_gnb_network_change();
                             }
                         }
                         Err(err) => {
-                            update_global_gnb_index(false, None, &[], &[]);
+                            cached_lease = None;
                             state.update(|s| {
+                                if s.gnb.generation != generation {
+                                    return;
+                                }
+                                reset_overlay(s, &lan_cache);
                                 s.gnb.binary_found = probe.binary_found;
                                 s.gnb.wintun_found = probe.wintun_found;
                                 s.gnb.enabled = true;
@@ -1242,9 +1189,36 @@ impl GnbHost {
                 }
             }
             backend.stop();
-            update_global_gnb_index(false, None, &[], &[]);
+            state.update(|s| reset_overlay(s, &lan_cache));
         });
     }
+}
+
+pub(crate) fn service_sample_matches(
+    spec: &OwnerGnbSpec,
+    sample: &crate::service_host::ServiceGnbStatus,
+    now: u64,
+) -> bool {
+    spec.enabled
+        && sample.configuration_id != 0
+        && sample.configuration_id == spec.configuration_id
+        && sample.updated_unix_ms != 0
+        && now
+            .checked_sub(sample.updated_unix_ms)
+            .is_some_and(|age| age <= crate::service_host::STATUS_FRESHNESS_MS)
+        && (!sample.running
+            || (sample.pid != 0
+                && sample.binary_found
+                && sample.wintun_found
+                && sample.status_kind == "ok"
+                && sample.local_node_id != 0
+                && sample.local_node_id == spec.node_id
+                && sample
+                    .virtual_ip
+                    .trim()
+                    .parse::<Ipv4Addr>()
+                    .is_ok_and(|ip| !ip.is_unspecified())
+                && sample.virtual_ip.trim() == spec.virtual_ip.trim()))
 }
 
 struct ReconcileOutcome {
@@ -1306,11 +1280,31 @@ async fn reconcile_enabled_step(
             )
         }
         GnbMode::Account | GnbMode::Room => {
+            // A user or directory change invalidates an account lease even if
+            // the room fields and local virtual address happen to be identical.
+            let directory = SettingsStore::open(data_dir)
+                .and_then(|store| store.load())
+                .map_err(|e| format!("读取组网目录设置失败：{e}"))?;
+            let identity = if mode == GnbMode::Account {
+                let account = AccountSessionStore::open(data_dir)
+                    .and_then(|store| store.load())
+                    .map_err(|e| format!("读取组网账号失败：{e}"))?;
+                if !account.is_logged_in() {
+                    return Err("同账号自动组网需要先登录 YQdesk 账号".to_owned());
+                }
+                (account.username, account.expires_unix_ms)
+            } else {
+                Default::default()
+            };
             let cache_key = format!(
-                "{}:{}:{}",
-                mode.as_str(),
-                settings.room_id,
-                settings.room_proof
+                "{:?}",
+                (
+                    mode.as_str(),
+                    &directory.server_url,
+                    identity,
+                    &settings.room_id,
+                    &settings.room_proof
+                )
             );
             let need_fetch = force_lease
                 || cached_lease.as_ref().is_none_or(|(k, _, ts)| {
@@ -1340,6 +1334,7 @@ async fn reconcile_enabled_step(
             };
             (
                 OwnerGnbSpec {
+                    configuration_id: 0,
                     enabled: true,
                     mode: mode.as_str().to_owned(),
                     node_id: validate_gnb_node_id(lease.node_id)?,
@@ -1369,12 +1364,24 @@ async fn reconcile_enabled_step(
 
     if delegated {
         backend.stop();
-        if last_service_spec.as_ref() != Some(&spec) {
+        let mut spec = spec;
+        if let Some(last) = last_service_spec.as_ref() {
+            spec.configuration_id = last.configuration_id;
+        }
+        if user_initiated || last_service_spec.as_ref() != Some(&spec) {
+            spec.configuration_id =
+                crate::state::unix_ms_now().max(spec.configuration_id.saturating_add(1));
             record_owner_gnb_spec(service.status_root(), Some(spec.clone()))?;
             *last_service_spec = Some(spec.clone());
         }
-        if let Some(svc_gnb) = read_service_gnb_status(service.status_root()) {
-            let mut peers = svc_gnb.peers;
+        if let Some(svc_gnb) = read_service_gnb_status(service.status_root())
+            && service_sample_matches(&spec, &svc_gnb, crate::state::unix_ms_now())
+        {
+            let mut peers = if svc_gnb.running {
+                svc_gnb.peers
+            } else {
+                vec![]
+            };
             for p in &mut peers {
                 if (p.label.is_empty() || p.label.starts_with("Node "))
                     && let Some(lbl) = labels_by_node.get(&p.node_id)
@@ -1382,19 +1389,19 @@ async fn reconcile_enabled_step(
                     p.label = lbl.clone();
                 }
             }
-            if peers.is_empty() {
+            if svc_gnb.running && peers.is_empty() {
                 peers = fallback_peers_from_lease(spec.node_id, &lease_peers);
             }
             let direct_count = peers.iter().filter(|p| p.direct).count() as u32;
-            let local_id = if svc_gnb.local_node_id > 0 {
+            let local_id = if svc_gnb.running {
                 svc_gnb.local_node_id
             } else {
-                spec.node_id
+                0
             };
-            let vip = if !svc_gnb.virtual_ip.is_empty() {
+            let vip = if svc_gnb.running {
                 svc_gnb.virtual_ip
             } else {
-                spec.virtual_ip.clone()
+                String::new()
             };
             let msg = if !svc_gnb.status_message.is_empty() {
                 svc_gnb.status_message
@@ -1411,8 +1418,8 @@ async fn reconcile_enabled_step(
                 "info".to_owned()
             };
             return Ok(ReconcileOutcome {
-                binary_found: svc_gnb.binary_found || probe.binary_found,
-                wintun_found: svc_gnb.wintun_found || probe.wintun_found,
+                binary_found: svc_gnb.binary_found,
+                wintun_found: svc_gnb.wintun_found,
                 running: svc_gnb.running,
                 local_node_id: local_id,
                 virtual_ip: vip,
@@ -1428,11 +1435,11 @@ async fn reconcile_enabled_step(
             binary_found: probe.binary_found,
             wintun_found: probe.wintun_found,
             running: false,
-            local_node_id: spec.node_id,
-            virtual_ip: spec.virtual_ip,
+            local_node_id: 0,
+            virtual_ip: String::new(),
             effective_index_addr: spec.index_addr,
             direct_peer_count: 0,
-            peers: fallback_peers_from_lease(spec.node_id, &lease_peers),
+            peers: Vec::new(),
             lease_peers,
             status_message: "已下发配置至系统服务，等待 OpenGNB 隧道就绪…".to_owned(),
             status_kind: "info".to_owned(),
@@ -1440,9 +1447,17 @@ async fn reconcile_enabled_step(
     }
 
     let ctl_map_path = data_dir.join("gnb").join("gnb.map");
-    backend.start_or_restart(probe, &spec, &ctl_map_path, user_initiated)?;
-    let proc_running = backend.is_running();
-
+    {
+        let backend_start = Arc::clone(backend);
+        let probe_start = probe.clone();
+        let spec_start = spec.clone();
+        let ctl_start = ctl_map_path.clone();
+        tokio::task::spawn_blocking(move || {
+            backend_start.start_or_restart(&probe_start, &spec_start, &ctl_start, user_initiated)
+        })
+        .await
+        .map_err(|e| format!("启动 OpenGNB 任务异常：{e}"))??;
+    }
     let query_res = {
         let backend_bg = Arc::clone(backend);
         let probe_bg = probe.clone();
@@ -1462,13 +1477,37 @@ async fn reconcile_enabled_step(
         }
     };
 
+    local_ctl_outcome(
+        &spec,
+        probe,
+        backend.is_running(),
+        query_res,
+        lease_peers,
+        &labels_by_node,
+    )
+}
+
+fn local_ctl_outcome(
+    spec: &OwnerGnbSpec,
+    probe: &GnbBinaryProbe,
+    process_alive: bool,
+    query_res: Result<GnbCtlStatus, String>,
+    lease_peers: Vec<GnbMeshPeer>,
+    labels_by_node: &HashMap<u64, String>,
+) -> Result<ReconcileOutcome, String> {
+    if !process_alive {
+        return Err("OpenGNB 进程未运行，等待重新启动".into());
+    }
+    let ready = query_res
+        .as_ref()
+        .is_ok_and(|ctl| ctl.matches_local(spec.node_id, &spec.virtual_ip));
     let (local_id, vip, peers, direct_count, msg, kind) = match query_res {
         Ok(ctl) => {
-            let lid = ctl.local_node_id.unwrap_or(spec.node_id);
-            let lvip = ctl
-                .local_virtual_ip
-                .map(|ip| ip.to_string())
-                .unwrap_or_else(|| spec.virtual_ip.clone());
+            if !ready {
+                return Err("OpenGNB 采样与当前组网配置不匹配，等待新状态".to_owned());
+            }
+            let lid = spec.node_id;
+            let lvip = spec.virtual_ip.clone();
             let mut peer_snaps: Vec<GnbPeerSnapshot> = ctl
                 .peers()
                 .map(|n| GnbPeerSnapshot {
@@ -1492,27 +1531,23 @@ async fn reconcile_enabled_step(
             );
             (lid, lvip, peer_snaps, d_count, text, "ok".to_owned())
         }
-        Err(_) if proc_running => (
-            spec.node_id,
-            spec.virtual_ip.clone(),
-            fallback_peers_from_lease(spec.node_id, &lease_peers),
+        Err(err) => (
             0,
-            format!(
-                "OpenGNB 正在初始化 WinTun 网卡 · 本机 {} (Node {})…",
-                spec.virtual_ip, spec.node_id
-            ),
+            String::new(),
+            Vec::new(),
+            0,
+            format!("GNB 尚未就绪，正在重试。{err}"),
             "info".to_owned(),
         ),
-        Err(err) => return Err(format!("OpenGNB 进程未就绪：{err}")),
     };
 
     Ok(ReconcileOutcome {
         binary_found: probe.binary_found,
         wintun_found: probe.wintun_found,
-        running: proc_running,
+        running: ready,
         local_node_id: local_id,
         virtual_ip: vip,
-        effective_index_addr: spec.index_addr,
+        effective_index_addr: spec.index_addr.clone(),
         direct_peer_count: direct_count,
         peers,
         lease_peers,
@@ -1626,6 +1661,152 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
+    #[test]
+    fn service_samples_require_the_current_configuration_node_and_time() {
+        let spec = OwnerGnbSpec {
+            configuration_id: 22,
+            enabled: true,
+            node_id: 1001,
+            virtual_ip: "10.199.1.1".into(),
+            ..Default::default()
+        };
+        let now = 80_000;
+        let good = crate::service_host::ServiceGnbStatus {
+            configuration_id: 22,
+            pid: 8123,
+            binary_found: true,
+            wintun_found: true,
+            status_kind: "ok".into(),
+            local_node_id: 1001,
+            virtual_ip: spec.virtual_ip.clone(),
+            running: true,
+            updated_unix_ms: now,
+            ..Default::default()
+        };
+        assert!(service_sample_matches(&spec, &good, now));
+        assert!(service_sample_matches(
+            &spec,
+            &good,
+            now + crate::service_host::STATUS_FRESHNESS_MS
+        ));
+        for invalid in [
+            crate::service_host::ServiceGnbStatus {
+                pid: 0,
+                ..good.clone()
+            },
+            crate::service_host::ServiceGnbStatus {
+                status_kind: "info".into(),
+                ..good.clone()
+            },
+            crate::service_host::ServiceGnbStatus {
+                status_kind: "error".into(),
+                ..good.clone()
+            },
+            crate::service_host::ServiceGnbStatus {
+                wintun_found: false,
+                ..good.clone()
+            },
+        ] {
+            assert!(!service_sample_matches(&spec, &invalid, now));
+        }
+        let mut stopped = spec.clone();
+        stopped.enabled = false;
+        assert!(!service_sample_matches(&stopped, &good, now));
+        let mut old = good.clone();
+        old.configuration_id -= 1;
+        assert!(!service_sample_matches(&spec, &old, now));
+        assert!(!service_sample_matches(&spec, &good, now - 1));
+        assert!(!service_sample_matches(
+            &spec,
+            &good,
+            now + crate::service_host::STATUS_FRESHNESS_MS + 1
+        ));
+        old = good.clone();
+        old.local_node_id += 1;
+        assert!(!service_sample_matches(&spec, &old, now));
+        old = good;
+        old.virtual_ip = "10.199.1.9".into();
+        assert!(!service_sample_matches(&spec, &old, now));
+    }
+
+    #[test]
+    fn a_live_local_process_waits_for_ctl_and_recovers_without_a_restart() {
+        let spec = OwnerGnbSpec {
+            node_id: 1001,
+            virtual_ip: "10.199.1.1".into(),
+            ..Default::default()
+        };
+        let ready = yq_core::gnb::parse_gnb_ctl_status(
+            "node 1001\ntun_ipv4 10.199.1.1\nipv4 Local node\nnode 1002\ntun_ipv4 10.199.1.2\nipv4 Direct Point to Point"
+        ).unwrap();
+        let sample = |alive, result| {
+            local_ctl_outcome(
+                &spec,
+                &GnbBinaryProbe {
+                    binary_found: true,
+                    wintun_found: true,
+                    ..Default::default()
+                },
+                alive,
+                result,
+                Vec::new(),
+                &HashMap::new(),
+            )
+        };
+        assert!(sample(false, Ok(ready.clone())).is_err());
+        assert!(sample(true, Ok(GnbCtlStatus::default())).is_err());
+        let pending = sample(true, Err("timeout".into())).unwrap();
+        assert!(!pending.running);
+        assert!(pending.virtual_ip.is_empty());
+        assert_eq!(pending.local_node_id, 0);
+        assert_eq!(pending.direct_peer_count, 0);
+        assert!(pending.peers.is_empty());
+        let recovered = sample(true, Ok(ready)).unwrap();
+        assert!(recovered.running);
+        assert_eq!(recovered.virtual_ip, spec.virtual_ip);
+        assert_eq!(recovered.direct_peer_count, 1);
+    }
+
+    #[test]
+    fn overlay_failure_retires_all_routes_and_old_replies_even_if_ips_are_reused() {
+        let cache = LanDiscoveryCache::new();
+        let state = AppState::default();
+        let epoch = cache.gnb_epoch();
+        state.update(|s| {
+            s.gnb.enabled = true;
+            s.gnb.running = true;
+            s.gnb.local_node_id = 1001;
+            s.gnb.virtual_ip = "10.199.0.1".into();
+            s.gnb.direct_peer_count = 1;
+            s.gnb.peers = vec![GnbPeerSnapshot {
+                virtual_ip: "10.199.0.2".into(),
+                direct: true,
+                ..Default::default()
+            }];
+            s.gnb.lease_peers = vec![GnbMeshPeer {
+                virtual_ip: "10.199.0.2".into(),
+                ..Default::default()
+            }]
+            .into();
+            s.session.hud_path_kind = "gnb".into();
+            s.session.hud_gnb_upgrade_ready = true;
+            s.session.hud_peer_gnb_ip = "10.199.0.2".into();
+        });
+        assert_eq!(active_gnb_peer_ips(&state).len(), 1);
+        state.update(|s| reset_overlay(s, &cache));
+        assert!(!cache.upsert_gnb_batch(epoch, vec![], None, Instant::now(), 0));
+        assert!(active_gnb_peer_ips(&state).is_empty());
+        assert!(configured_gnb_peer_ips(&state).is_empty());
+        let s = state.lock();
+        assert!(!s.gnb.running && s.gnb.enabled);
+        assert!(s.gnb.peers.is_empty() && s.gnb.lease_peers.is_empty());
+        assert_eq!(s.gnb.direct_peer_count, 0);
+        assert!(s.gnb.virtual_ip.is_empty());
+        assert_eq!(s.session.hud_path_kind, "unknown");
+        assert!(!s.session.hud_gnb_upgrade_ready);
+        assert!(s.session.hud_peer_gnb_ip.is_empty());
+    }
+
     struct FakeGnbBackend {
         running: AtomicBool,
         starts: AtomicUsize,
@@ -1690,7 +1871,7 @@ mod tests {
             _probe: &GnbBinaryProbe,
             _ctl_block_path: &Path,
         ) -> Result<GnbCtlStatus, String> {
-            parse_gnb_ctl_status(&self.ctl_dump)
+            yq_core::gnb::parse_gnb_ctl_status(&self.ctl_dump)
         }
     }
 

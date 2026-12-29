@@ -55,42 +55,45 @@ jobs:
       - name: Build Rust FFI, Service, and CLI
         env:
           CMAKE_POLICY_VERSION_MINIMUM: "3.5"
-        run: cargo build --release -p yq-ffi -p yq-service -p yq-cli
+        run: |
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+          cargo build --locked --release -p yq-ffi -p yq-service -p yq-cli
       - name: Build Flutter Windows Release
         working-directory: app_flutter
         run: |
           flutter pub get
           flutter build windows --release
-      - name: Assemble portable Windows bundle
+      - name: Check first launch against the built Rust library
+        working-directory: app_flutter
         shell: pwsh
         run: |
-          $releaseDir = "app_flutter/build/windows/x64/runner/Release"
-          Copy-Item "target/release/yq_ffi.dll" "$releaseDir/yq_ffi.dll" -Force
-          Copy-Item "target/release/yq-service.exe" "$releaseDir/yq-service.exe" -Force
-          Copy-Item "target/release/yq-cli.exe" "$releaseDir/yq-cli.exe" -Force
-          if (Test-Path "vendor/gnb-win64") {
-            New-Item -ItemType Directory -Force -Path "$releaseDir/gnb" | Out-Null
-            Copy-Item "vendor/gnb-win64/*" "$releaseDir/gnb/" -Force
-          }
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path "$releaseDir/*" -DestinationPath "dist/YQdesk-windows-x64.zip" -Force
-      - name: Build Inno Setup installer (if ISCC installed)
+          $env:YQDESK_PROGRAM_DATA = Join-Path $env:RUNNER_TEMP ("yqdesk-startup-" + [guid]::NewGuid())
+          flutter test --no-pub test/windows_startup_smoke.dart
+      - name: Restore pinned OpenGNB and Wintun components
         shell: pwsh
+        env:
+          GNB_BUNDLE_URL: ${{ secrets.YQDESK_GNB_BUNDLE_URL }}
         run: |
-          $tag = if ("${{ github.ref_name }}" -like "v*") { "${{ github.ref_name }}".TrimStart("v") } else { "${{ inputs.tag }}".TrimStart("v") }
-          $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
-          $isccPath = if ($isccCmd) { $isccCmd.Source } elseif (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") { "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" } else { $null }
-          if ($isccPath) {
-            & $isccPath "/DAppVersion=$tag" packaging/windows/yqdesk.iss
-          } else {
-            Write-Host "ISCC not preinstalled on runner; skipping .exe installer step."
-          }
+          if (!$env:GNB_BUNDLE_URL) { throw 'YQDESK_GNB_BUNDLE_URL must point to a filtered Windows component bundle' }
+          ./packaging/windows/prepare-gnb.ps1 -BundleUrl $env:GNB_BUNDLE_URL
+          ./packaging/windows/prepare-gnb.ps1 -VerifyOnly
+      - name: Exercise installer service transitions with an isolated Inno Setup fixture
+        shell: pwsh
+        run: ./tools/tests/test-installer-state.tests.ps1
+      - name: Build and check portable and installer packages
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag }}
+        run: |
+          ./packaging/windows/package.ps1 -OutputDir dist/windows -Version $env:RELEASE_TAG -IncludeGnb
+          ./packaging/windows/test-package.ps1 -OutputDir dist/windows -IncludeGnb
       - uses: actions/upload-artifact@v4
         with:
           name: windows-desktop
+          if-no-files-found: error
           path: |
-            dist/YQdesk-windows-x64.zip
-            dist/installer/*.exe
+            dist/windows/YQdesk-windows-x64.zip
+            dist/windows/YQdesk-Setup-*-x64.exe
 
   build-android-apk:
     name: Build Android Controller APK (arm64-v8a)
