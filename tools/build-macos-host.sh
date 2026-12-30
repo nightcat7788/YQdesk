@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Native-architecture Mac lab build. The default Flutter sandbox target is
+# Mac lab build. Default to the current CPU. The default Flutter sandbox target is
 # left intact. The explicit host copy uses local ad-hoc signing and requires
 # interactive Screen Recording and Accessibility consent on the Mac.
 set -euo pipefail
@@ -8,7 +8,8 @@ if [[ "$(uname -s)" != Darwin ]]; then
   echo "Run on the target Mac with Xcode, Rust and Flutter installed." >&2
   exit 2
 fi
-case "$(uname -m)" in
+arch="${YQDESK_MAC_ARCH:-$(uname -m)}"
+case "$arch" in
   arm64) target=aarch64-apple-darwin ;;
   x86_64) target=x86_64-apple-darwin ;;
   *) echo "Unsupported Mac architecture" >&2; exit 2 ;;
@@ -32,8 +33,11 @@ install -m 644 LICENSE "$app/Contents/Resources/YQdesk-LICENSE.txt"
 exe="$(plutil -extract CFBundleExecutable raw -o - "$plist")"
 lib="$app/Contents/Frameworks/libyq_ffi.dylib"
 install -m 755 "$CARGO_TARGET_DIR/$target/release/libyq_ffi.dylib" "$lib"
-for binary in "$lib" "$app/Contents/MacOS/$exe"; do
-  lipo "$binary" -verify_arch "$(uname -m)"
+# Check the Dart AOT, Flutter engine and launcher as well as the Rust host.
+for binary in "$lib" "$app/Contents/MacOS/$exe" \
+  "$app/Contents/Frameworks/App.framework/App" \
+  "$app/Contents/Frameworks/FlutterMacOS.framework/FlutterMacOS"; do
+  lipo "$binary" -verify_arch "${arch}"
 done
 nm -gU "$lib" > "$out/exports.txt"
 grep -E '[[:space:]]_yq_ffi_init$' "$out/exports.txt"
@@ -47,7 +51,7 @@ if [[ -n "${YQDESK_MAC_GNB_DIR:-}" ]]; then
       echo "Missing regular executable $src" >&2
       exit 1
     }
-    lipo "$src" -verify_arch "$(uname -m)"
+    lipo "$src" -verify_arch "${arch}"
     dst="$app/Contents/MacOS/$name"
     install -m 755 "$src" "$dst"
     codesign --force --sign - --timestamp=none "$dst"
@@ -63,10 +67,10 @@ if grep -q 'com.apple.security.app-sandbox' "$out/entitlements.plist"; then
   echo "Unexpected sandbox in the direct host copy" >&2
   exit 1
 fi
-ditto -c -k --sequesterRsrc --keepParent "$app" "$out/YQdesk-macos-$(uname -m).zip"
+ditto -c -k --sequesterRsrc --keepParent "$app" "$out/YQdesk-macos-${arch}.zip"
 (
   cd "$out"
-  archive="YQdesk-macos-$(uname -m).zip"
+  archive="YQdesk-macos-${arch}.zip"
   # Check the actual archive, including the native library and code signature.
   unzip -tq "$archive"
   unzip -Z1 "$archive" > entries.txt

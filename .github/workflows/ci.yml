@@ -101,15 +101,20 @@ jobs:
       - run: cargo check -p yq-cli --all-targets --target ${{ matrix.target }}
 
   mac-host:
-    name: Build macOS host (${{ matrix.arch }})
+    name: Build macOS host (${{ matrix.arch }} on ${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-15
             arch: arm64
           - os: macos-15-intel
             arch: x86_64
+          # A separately labelled cross-build remains usable when native
+          # Apple silicon runners cannot acquire a job. Keep native tests.
+          - os: macos-15-intel
+            arch: arm64
+            suffix: -cross
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -126,15 +131,24 @@ jobs:
           channel: stable
           cache: true
       - run: cargo test --locked -p yq-ffi --lib mac_desktop
-      - name: Verify native runner and build Mac host
+      - name: Prepare Apple silicon target on Intel
+        if: matrix.suffix == '-cross'
         run: |
-          test "$(uname -m)" = "${{ matrix.arch }}"
+          test "$(uname -m)" = x86_64
+          rustup target add aarch64-apple-darwin
+      - name: Build and verify Mac host
+        env:
+          YQDESK_MAC_ARCH: ${{ matrix.arch }}
+        run: |
+          if [[ "${{ matrix.suffix }}" != "-cross" ]]; then
+            test "$(uname -m)" = "$YQDESK_MAC_ARCH"
+          fi
           bash tools/build-macos-host.sh
       - name: Upload verified Mac host only
         if: github.event_name == 'push'
         uses: actions/upload-artifact@v4
         with:
-          name: YQdesk-macos-${{ matrix.arch }}
+          name: YQdesk-macos-${{ matrix.arch }}${{ matrix.suffix }}
           path: |
             dist/mac-host-*/YQdesk-macos-${{ matrix.arch }}.zip
             dist/mac-host-*/SHA256SUMS.txt
